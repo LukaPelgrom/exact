@@ -114,7 +114,8 @@ verbs = 55 # Includes offline keys and sign (LLP 1172.014 E5).
 # +320 covers release sets and strict fleet membership (LLP 1265.006 D4).
 # +351 covers the Linux desktop CLI and Debian package options (LLP 1231.000).
 # +1657 documents offline key generation and signing (LLP 1172.014 E5).
-help_bytes = 50060
+# +19 lists the module inspection refusal (LLP 1172.008.003 D6).
+help_bytes = 50079
 
 [[flag]]
 name = "json"

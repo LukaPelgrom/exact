@@ -226,8 +226,20 @@ fn check_entry(entry: &Entry, emitted: &mut BTreeSet<(String, String)>) -> Vec<S
             entry.record
         ));
     }
+    // These commands share the diagnostic, but require different repairs
+    // from the attribute edit in the check.finding fixture.
+    let extra = (name == "check.finding").then(|| [
+        run("exact migrate --write", &[]),
+        run("exact module inspect ios", &[
+            ("app.json", br#"{"app":{"id":"com.example.probe","name":"Probe"},"packages":["local/probe"],"grants":["notifications.push"]}"#),
+            ("app.contract", b"use probe-view from \"local/probe\"\ncomponent App:\n  view:\n    probe-view(width=350, height=140)\n"),
+            ("modules/probe/module.contract", b"module:\n  requires notifications.push\n  view probe-view:\n    prop title: string = \"APNs\"\n"),
+            ("modules/probe/ios/Probe.swift", b""),
+        ]),
+    ]);
     for envelope in envelope
         .into_iter()
+        .chain(extra.into_iter().flatten())
         .chain(lines.map(|line| run(line, &files(entry.input))))
     {
         if envelope.findings.len() != 1 || envelope.findings[0].id != name {

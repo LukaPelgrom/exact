@@ -749,7 +749,6 @@ Failing input:
   $ exact check app.contract
 exact build ios --release --plan
 exact release ios
-exact migrate --write
 
 Its record:
   error[check.finding] finding: Contract compiler check reported an error
