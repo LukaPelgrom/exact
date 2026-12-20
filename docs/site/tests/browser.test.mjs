@@ -128,19 +128,20 @@ test('the document scrolls the article under the fixed sidebar, a page opened fr
 test('Back to a page opened at a fragment returns to where it was left', () => withPage({}, async page => {
   await visit(page, '/docs/start-site#routes-with-parameters');
   await headingInView(page);
-  await page.evaluate(async () => {
-    scrollTo(0, 650);
-    for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
-  });
+  const fragmentY = await page.evaluate(() => scrollY);
+  await page.getByTestId('h-add-pages').evaluate(heading => heading.scrollIntoView());
+  await headingInView(page, 'h-add-pages');
+  const leftAt = await page.evaluate(() => scrollY);
+  expect(leftAt).toBeGreaterThan(0);
+  expect(leftAt).toBeLessThan(fragmentY);
   await page.getByTestId('nav-startHere').click();
   await page.waitForURL('**/docs/start');
   await page.getByTestId('crumb-current').filter({ hasText: 'Run your first Exact app' }).waitFor();
   await page.goBack();
-  await page.waitForFunction(() => location.pathname === '/docs/start-site' && location.hash === '#routes-with-parameters' && scrollY === 650);
-  expect(await page.evaluate(async () => {
-    for (let i = 0; i < 10; i++) await new Promise(requestAnimationFrame);
-    return scrollY;
-  })).toBe(650);
+  await page.waitForURL('**/docs/start-site#routes-with-parameters');
+  await page.waitForSelector('html[data-boot-ms]');
+  await page.evaluate(() => document.fonts.ready);
+  expect(await page.evaluate(() => scrollY)).toBe(leftAt);
 }));
 
 for (const interactive of [true, false]) test(`at a phone's width a fragment opens its heading below the top bar ${interactive ? 'after activation' : 'without JavaScript'}`, () => withPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: interactive }, async page => {
