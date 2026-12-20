@@ -321,6 +321,7 @@ pub(super) fn read(
         });
     }
     let mut defaults = BTreeMap::new();
+    let mut push_line = None;
     let mut in_view = false;
     let mut names = BTreeSet::new();
     for (i, raw) in lines.iter().enumerate().skip(start + 1) {
@@ -337,6 +338,9 @@ pub(super) fn read(
         } else if indent == 2 {
             let text = line.trim_start();
             in_view = text.starts_with("view ");
+            if text == PUSH_REQUIREMENT {
+                push_line = Some(i as u32 + 1);
+            }
             if let Some(name) = member(&mut schema, text).map_err(error)? {
                 if !names.insert(name.clone()) {
                     return Err(error(format!("duplicate export {name}")));
@@ -352,6 +356,7 @@ pub(super) fn read(
     Ok((
         Interface {
             schema,
+            push_line,
             defaults,
             origins: BTreeMap::new(),
         },

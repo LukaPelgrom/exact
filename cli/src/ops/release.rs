@@ -309,7 +309,10 @@ fn build_ios(request: &Request, profile: DistributionProfile, release: bool) -> 
         }),
     }) {
         Ok(c) => c,
-        Err(e) if e.code == "stamp.compile-failed" => return source_finding("ios", e.message),
+        Err(e) if e.code == "stamp.compile-failed" => {
+            return contract::module_findings(&request.cwd, "ios")
+                .map_or_else(|| source_finding("ios", e.message), Outcome::refused);
+        }
         Err(e) => return refuse(e.message, "Inspect app.contract and app.json", &plan),
     };
 
@@ -1039,6 +1042,9 @@ fn build_macos(
         "bundle": null,
     });
     if plan_only {
+        if let Some(findings) = contract::module_findings(&request.cwd, "macos") {
+            return Outcome::refused(findings);
+        }
         let blockers = builder.err().into_iter().collect::<Vec<_>>();
         let state = if blockers.is_empty() {
             "prepared"
@@ -1086,7 +1092,8 @@ fn build_macos(
         match exact_macos::build::build_artifacts(&request.cwd, &options, &artifacts) {
             Ok(p) => p,
             Err(exact_macos::build::BuildError::Admission(reason)) => {
-                return source_finding("macos", reason);
+                return contract::module_findings(&request.cwd, "macos")
+                    .map_or_else(|| source_finding("macos", reason), Outcome::refused);
             }
             Err(exact_macos::build::BuildError::Presentation(failure)) => {
                 return macos_build_refusal(&request.cwd, *failure);

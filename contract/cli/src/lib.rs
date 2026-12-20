@@ -65,7 +65,7 @@ mod manifest;
 mod migrate_styles;
 pub use migrate_styles::migrate_source;
 mod preflight;
-pub use preflight::{preflight, PreflightDiagnostic};
+pub use preflight::{module_findings, preflight, PreflightDiagnostic};
 /// Multi-file preview listing and hostless layout + a11y verification (`LLP 1223.003` D3).
 pub mod previews;
 pub use previews::{previews_path_json, verify_previews_path_json};

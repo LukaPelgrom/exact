@@ -182,46 +182,57 @@ fn dev_server_serves_pages_routes_redirects_404_and_reload_script() {
 }
 
 #[test]
-fn dev_server_finishes_an_inspector_load_across_a_rebuild() {
+fn dev_server_finishes_development_scripts_across_a_rebuild() {
     let app = tempfile::tempdir().unwrap();
     fs::write(app.path().join("app.json"), SAMPLE_MANIFEST).unwrap();
     let entry = app.path().join("app.contract");
     let mut server = DevServer::bind(app.path().into(), Some(0), false).unwrap();
     let port = server.port();
-    let publish = |server: &mut DevServer, prefix: &str| {
-        let rows = "      text \"Row\"\n".repeat(320);
-        fs::write(&entry, format!("{prefix}{ROUTED_APP}{rows}")).unwrap();
+    let publish = |server: &mut DevServer, suffix: &str| {
+        let rows = format!("      text \"Row{suffix}\"\n").repeat(800);
+        fs::write(&entry, format!("{ROUTED_APP}{rows}")).unwrap();
         let built = server.rebuild();
         assert!(built.passed, "{}", built.summary);
         let (status, _, html) = http_get(port, "/about");
         assert_eq!(status, 200);
-        html.split_once(r#"<script src=""#)
-            .unwrap()
-            .1
-            .split_once('"')
-            .unwrap()
-            .0
-            .to_owned()
+        let paths: Vec<_> = html
+            .split(r#" src="/regions/"#)
+            .skip(1)
+            .map(|s| format!("/regions/{}", s.split_once('"').unwrap().0))
+            .collect();
+        assert_eq!(paths.len(), 3);
+        paths
     };
     let first = publish(&mut server, "");
-    let second = publish(&mut server, "\n");
-    assert_ne!(first, second);
-    // The first document reaches its script tag after the new routes take effect.
-    let (status, headers, script) = http_get(port, &first);
-    assert_eq!(status, 200);
-    assert!(headers.contains("text/javascript"));
-    let digest = exact_static_web::chunk_api::digest(script.as_bytes());
-    assert_eq!(first, format!("/regions/{digest}.js"));
+    let second = publish(&mut server, "s");
+    // The first document reaches its script tags after the new routes take effect.
+    let read = |path: &str| {
+        let (status, headers, script) = http_get(port, path);
+        assert_eq!(status, 200);
+        assert!(headers.contains("text/javascript"));
+        let digest = exact_static_web::chunk_api::digest(script.as_bytes());
+        assert_eq!(path, format!("/regions/{digest}.js"));
+        script
+    };
+    assert!(read(&first[0]).contains("exactInspector="));
+    assert!(read(&first[1]).contains("r.sessionHost="));
+    assert!(read(&first[2]).contains("location.reload()"));
 
     fs::write(&entry, "component").unwrap();
     assert!(!server.rebuild().passed);
     assert_eq!(http_get(port, "/about").0, 500);
-    assert_eq!(http_get(port, &first).2, script);
-    assert_eq!(http_get(port, &second).0, 200);
+    for path in first.iter().chain(&second) {
+        read(path);
+    }
 
-    publish(&mut server, "\n\n");
-    assert_eq!(http_get(port, &first).0, 404);
-    assert_eq!(http_get(port, &second).0, 200);
+    publish(&mut server, " 3");
+    assert_eq!(first[2], second[2]);
+    for old in &first[..2] {
+        assert_eq!(http_get(port, old).0, 404);
+    }
+    for current in second {
+        read(&current);
+    }
 }
 
 #[test]

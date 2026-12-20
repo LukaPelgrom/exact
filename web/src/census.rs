@@ -171,6 +171,10 @@ pub(crate) struct ShadowEdit {
 }
 
 impl Census {
+    pub(crate) fn defer_activation(&self) -> bool {
+        self.inspector_documents > 1 && self.inspector.is_some()
+    }
+
     pub(crate) fn read_settings(
         &mut self,
         manifest: &serde_json::Value,

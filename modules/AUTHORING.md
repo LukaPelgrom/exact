@@ -522,6 +522,19 @@ Authorize the same capability in the app's `grants`. A declaration and a
 platform prompt serve different purposes. The person using the device
 can still deny access.
 
+On iOS, macOS and Android, check, module inspection and build preflight
+refuse `requires notifications.push` in a selected app-owned module.
+Registration events for these modules are deferred to 1.0. For one iOS
+registration result, remove the requirement, keep the app grant and call
+`subscribePush()` from [`@exact/notifications`](PACKAGES.md#exactnotifications).
+
+Local reminders need no push grant. On iOS and macOS, use `scheduleLocal`
+with `notifications.deliver` or request authorization directly from
+`UNUserNotificationCenter` in your provider. On Android, declare
+`android.permission.POST_NOTIFICATIONS` in the module's
+`android/AndroidManifest.xml`, approve it in the app's `android.permissions`
+and request it from a foreground `present` operation.
+
 For camera capture, supply a localized, nonblank purpose in
 `apple.permissions.NSCameraUsageDescription`. On Android, declare
 `android.permission.CAMERA` as a literal `uses-permission` in the package's

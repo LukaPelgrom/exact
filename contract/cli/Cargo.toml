@@ -41,6 +41,7 @@ exact-layout = { path = "../../layout/api" }
 exact-layout-block = { path = "../../layout/block" }
 exact-layout-flex = { path = "../../layout/flex" }
 exact-layout-grid = { path = "../../layout/grid" }
+exact-diag = { path = "../../diag" }
 exact-module-schema = { path = "../../modules/schema" }
 exact-filesystem = { path = "../../filesystem" }
 # `contract forma`: the design's own check, eval and IR (LLP 1121 D2).

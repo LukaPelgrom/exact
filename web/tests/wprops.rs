@@ -40,6 +40,9 @@ fn publish(temp: tempfile::TempDir, development: bool) -> (tempfile::TempDir, ex
     });
     (temp, result)
 }
+#[path = "support/activation.rs"]
+mod activation;
+
 #[test]
 #[ignore = "hourly: wprops publication"]
 fn wprops_publication() {
@@ -297,7 +300,7 @@ component App:
         for development in [false, true] {
             let (temp, result) = publish(icon_fixture(source), development);
             assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-            let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+            let html = activation::document(&temp.path().join("site"), "index.html");
             let table = html.split_once("const $symbols=").unwrap().1;
             let symbols: serde_json::Value =
                 serde_json::from_str(table.split_once(";function").unwrap().0).unwrap();

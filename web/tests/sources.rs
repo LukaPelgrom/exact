@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "support/activation.rs"]
+mod activation;
 #[path = "support/bun.rs"]
 mod bun;
 
@@ -81,7 +83,7 @@ fn build_mode(source: &str, development: bool) -> String {
         fragment: None,
     });
     assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-    std::fs::read_to_string(out.join("index.html")).unwrap()
+    activation::document(&out, "index.html")
 }
 struct Mono;
 impl StyledPlatform for Mono {

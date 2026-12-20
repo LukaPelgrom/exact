@@ -631,7 +631,7 @@ fn home_publication_and_runner_trace() {
                     .filter_map(|file| file["file"].as_str())
                     .filter(|file| file.ends_with(".html"))
                 {
-                    let sizes = script_bytes::inline_script_sizes(&work.join(&mode).join(file));
+                    let sizes = script_bytes::inline_script_sizes(&work.join(&mode), file);
                     if let Some(ceiling) = scripts.remove(file) {
                         let ceiling: Vec<u64> = ceiling.try_into().unwrap();
                         failures.extend(script_bytes::script_failures(file, &sizes, &ceiling));

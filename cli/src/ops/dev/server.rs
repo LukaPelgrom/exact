@@ -541,7 +541,7 @@ enum Resolved {
 
 fn resolve_request(state: &ActiveState, raw_target: &str) -> Resolved {
     let raw_path = raw_target.split('?').next().unwrap_or("/");
-    // A document can reach its inspector script after a rebuild. Only immutable
+    // A document can reach its development scripts after a rebuild. Only immutable
     // scripts named by their own digest can come from a previous publication.
     let retained_script = |dirs: &[PathBuf]| {
         let hash = raw_path.strip_prefix("/regions/")?.strip_suffix(".js")?;

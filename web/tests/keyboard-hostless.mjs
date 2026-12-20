@@ -55,7 +55,7 @@ async function open(c,site){
     exactClockNow:()=>0,addEventListener(){},removeEventListener(){},
     fetch(url){const body=c.replies[url];return body===undefined?new Promise(()=>{}):Promise.resolve(new Response(JSON.stringify(body),{status:200}));},
   });
-  const scripts=documentScripts(html);
+  const scripts=documentScripts(html,site);
   if(!scripts.length)throw Error(`${c.name}: the document has no script`);
   runScripts(scripts,document,context);
   for(let n=0;n<20;n++){await new Promise(r=>setTimeout(r,0));}

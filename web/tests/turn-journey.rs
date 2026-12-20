@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[path = "support/activation.rs"]
+mod activation;
+
 #[test]
 fn journey_publications() {
     publish("turn-journey", "EXACT_JOURNEY_OUTPUT");
@@ -343,7 +346,7 @@ fn read_at_start(out: &Path, startup: [bool; 3]) -> Result<(), String> {
         .zip(startup);
     for mode in ["release", "development"] {
         for (page, startup) in pages.clone() {
-            let html = std::fs::read_to_string(out.join(mode).join(page)).unwrap();
+            let html = activation::document(&out.join(mode), page);
             if html.contains("function routeOpen(") != startup {
                 return Err(format!("{mode}/{page}: startup boundary {}", !startup));
             }
@@ -596,7 +599,7 @@ fn publish_to(app: &Path, output: Option<PathBuf>) {
             fragment: None,
         });
         assert_eq!(result.exit_code, 0, "{mode}: {:?}", result.findings);
-        let html = std::fs::read_to_string(dest.join("index.html")).unwrap();
+        let html = activation::document(&dest, "index.html");
         assert_eq!(html.contains("r.turnWork=$work;"), development);
     }
 }

@@ -1,7 +1,10 @@
 use std::path::Path;
 
-pub fn inline_script_sizes(document: &Path) -> Vec<u64> {
-    let html = std::fs::read_to_string(document).unwrap();
+#[path = "activation.rs"]
+pub mod activation;
+
+pub fn inline_script_sizes(root: &Path, file: &str) -> Vec<u64> {
+    let html = activation::document(root, file);
     let scripts = html
         .split("<script")
         .skip(1)

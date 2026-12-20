@@ -317,7 +317,7 @@ pub(crate) fn project_plan<'p>(
             provenance::sites(plan, map, app, census.session_selection).map_err(unsupported)?;
         census.sites = sites;
         census.selections = Some(selections);
-        if census.fragment.is_none() {
+        if census.fragment.is_none() && census.embed.is_none() {
             census.inspector_documents = routes.len();
         }
     }
@@ -495,19 +495,9 @@ pub(crate) fn project_plan<'p>(
         crate::shortcuts::publish(policy, &mut page);
     }
     crate::routes::requests::join_constant_launch(&mut page, context.census);
-    if let Some((path, _)) = context
-        .census
-        .inspector
-        .as_ref()
-        .and_then(|i| i.asset.as_ref())
-    {
-        let sri = crate::regions::sri_of(path);
-        page.activation.insert_str(
-            0,
-            &format!(r#"<script src="/{path}" integrity="{sri}"></script>"#),
-        );
+    if !context.census.defer_activation() {
+        page.html.push_str(&page.activation);
     }
-    page.html.push_str(&page.activation);
     page.control_needs = crate::control::needs(plan, map, context.app);
     page.animation_style = crate::keyframes::stylesheet(plan);
     page.part_style = plan.facts.part_rules.borrow().iter().cloned().collect();

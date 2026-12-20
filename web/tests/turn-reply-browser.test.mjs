@@ -3,6 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../tools/browser/launch.mjs';
+import { inlineDevelopment } from './support/route-scripts.mjs';
 import { tool } from '../../tools/browser/paths.mjs';
 import { editActivation, exactlyOne, excludedVisits, guardedVisitInputs, pinModules, resourceValue, syntax } from './support/reply-script.mjs';
 
@@ -131,8 +132,9 @@ function publish({shared, mode, origin, wide, noTabs, stale, refusal}) {
   const run = Bun.spawnSync([exact, '--static-web', 'build', app, '--out', out, '--json', ...(mode === 'development' ? ['--dev'] : [])]);
   if (run.exitCode) throw Error(run.stdout.toString() + run.stderr.toString());
   const routes = JSON.parse(readFileSync(resolve(out, 'routes.json'), 'utf8'));
-  const home = readFileSync(resolve(out, 'index.html'), 'utf8');
-  const detail = readFileSync(resolve(out, routes.find(row => row.pattern === '/detail').document), 'utf8');
+  const read = file => inlineDevelopment(out, readFileSync(resolve(out, file), 'utf8'));
+  const home = read('index.html');
+  const detail = read(routes.find(row => row.pattern === '/detail').document);
   const modules = new Map();
   function edit(source) {
     if (stale) source = maskPrefixMatch(source);

@@ -51,6 +51,14 @@ struct Interface {
     schema: ModuleSchema,
     origins: BTreeMap<String, String>,
     defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    push_line: Option<u32>,
+}
+
+pub const PUSH_REQUIREMENT: &str = "requires notifications.push";
+pub const PUSH_REFUSAL: &str = "Push registration events for app-owned modules are deferred to 1.0. Remove `requires notifications.push` from the module. On iOS, call `subscribePush()` from `@exact/notifications` for one registration result.";
+
+pub fn refuses_local_push(target: &str) -> bool {
+    matches!(target, "ios" | "macos" | "android")
 }
 
 /// Map a local export to a host tag without collisions between hyphenated slugs.
@@ -446,7 +454,15 @@ impl Workspace {
         };
         ws.visit(id)?;
         let mut unit = ws.cache.remove(id).unwrap();
-        let root = ws.app.join("modules").join(slug(id)?);
+        let slug = slug(id)?;
+        let root = ws.app.join("modules").join(slug);
+        if let (Some(line), [target]) = (unit.push_line, targets) {
+            if refuses_local_push(target.as_str()) {
+                return Err(format!(
+                    "modules/{slug}/module.contract:{line}:3: {PUSH_REFUSAL}"
+                ));
+            }
+        }
         if !targets.is_empty() {
             unit.schema.providers[0].targets.clear();
             add_sources(&root, targets, &mut unit.schema, &mut ws.consulted)?;
@@ -527,6 +543,9 @@ pub fn declaration(app: &Path, package_id: &str) -> Result<String, String> {
     let mut doc: Value = serde_json::from_str(&export::export_declaration_json(&unit.schema)?)
         .map_err(|e| e.to_string())?;
     doc["shapeOrigins"] = serde_json::json!(unit.origins);
+    if let Some(line) = unit.push_line {
+        doc["pushRequirementLine"] = line.into();
+    }
     for (tag, props) in unit.defaults {
         doc["views"][tag]["defaults"] = serde_json::json!(props);
     }

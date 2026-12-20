@@ -40,6 +40,129 @@ fn local_module_starter_preserves_the_manifest_and_refuses_overwrites() {
 }
 
 #[test]
+fn seeded_local_push_requirement_is_refused_at_its_declaration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path();
+    let file = "modules/probe/module.contract";
+    let write = |path: &str, text: &str| fs::write(app.join(path), text).unwrap();
+    for source in ["ios/Probe.swift", "macos/Probe.swift", "android/Probe.kt"] {
+        let path = app.join("modules/probe").join(source);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let view = "  view probe-view:\n    prop title: string = \"APNs\"\n";
+    let requirement = "requires notifications.push";
+    let declaration = format!("module:\n  // Registration\n  {requirement}\n{view}");
+    let run = |args: &[&str]| {
+        exact_cli::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), app)
+    };
+    let local = r#"use probe-view from "local/probe"
+component App:
+  view:
+    probe-view(width=350, height=140)
+"#;
+    let mixed = r#"use probe-view from "local/probe"
+use PushSubscription, subscribePush from "@exact/notifications"
+component App:
+  mutation token as shape PushSubscription
+  action enable:
+    send token = subscribePush()
+  view:
+    column:
+      probe-view(width=350, height=140)
+      button "Enable" press=enable
+"#;
+    let both = ["local/probe", "@exact/notifications"];
+    for (source, packages, hosts) in [
+        (local, &both[..1], &["ios", "macos", "android"][..]),
+        (mixed, &both[..], &["ios"]),
+    ] {
+        write("app.contract", source);
+        let manifest = serde_json::json!({
+            "name":"Probe", "app":{"name":"Probe","id":"com.example.probe"},
+            "packages":packages, "grants":["notifications.push"]
+        });
+        write("app.json", &manifest.to_string());
+        for host in hosts {
+            write(file, &declaration);
+            let errors = contract::preflight(app, Some(host)).unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].file.ends_with(file));
+            let expected = errors[0].to_json();
+            assert_eq!(expected["line"], 3);
+            assert_eq!(expected["col"], 3);
+            let commands: &[&[&str]] = &[
+                &["check", host],
+                &["check", host, "--strict"],
+                &["module", "inspect", host],
+                &["build", host, "--plan"],
+            ];
+            for args in commands {
+                let result = run(args);
+                assert_eq!(result.exit_code, 1, "{args:?}: {:?}", result.findings);
+                let [finding] = result.findings.as_slice() else {
+                    panic!("{args:?}: {:?}", result.findings);
+                };
+                assert_eq!(finding.id, "check.finding");
+                assert_eq!(finding.actual, Some(format!("[{}]", errors[0].code)));
+                assert!(finding.message.contains(&errors[0].remedy));
+                assert!(finding
+                    .message
+                    .contains("app-owned modules are deferred to 1.0"));
+                assert!(finding.message.contains("@exact/notifications"));
+                assert!(finding.message.contains("subscribePush()"));
+                let range = finding.range.as_ref().unwrap();
+                assert_eq!(range.file, file);
+                assert_eq!((range.line, range.column), (3, 3));
+                assert_eq!(&declaration[range.start..range.end], requirement);
+            }
+            write(file, &format!("module:\n{view}"));
+            contract::preflight(app, Some(host)).unwrap();
+            for args in commands {
+                let result = run(args);
+                assert_eq!(
+                    result.verdict,
+                    Verdict::Pass,
+                    "{args:?}: {:?}",
+                    result.findings
+                );
+            }
+        }
+    }
+    // Listing a provider without selecting it leaves standard registration available.
+    write(file, &declaration);
+    write(
+        "app.contract",
+        &mixed
+            .lines()
+            .filter(|line| !line.contains("probe-view"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert_eq!(run(&["check", "ios"]).verdict, Verdict::Pass);
+
+    // An approved Android manifest entry for local reminders is independent of push.
+    write("app.contract", local);
+    write(file, &format!("module:\n{view}"));
+    write(
+        "modules/probe/android/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+        </manifest>"#,
+    );
+    write(
+        "app.json",
+        r#"{"app":{"name":"Probe","id":"com.example.probe"},"packages":["local/probe"],
+            "android":{"permissions":["android.permission.POST_NOTIFICATIONS"]}}"#,
+    );
+    for host in ["ios", "macos", "android"] {
+        contract::preflight(app, Some(host)).unwrap();
+        assert_eq!(run(&["check", host, "--strict"]).verdict, Verdict::Pass);
+        assert_eq!(run(&["module", "inspect", host]).verdict, Verdict::Pass);
+    }
+}
+
+#[test]
 fn push_checks_signed_package_siblings_and_refuses_changed_provider_code() {
     use exact_module_schema::{local, Target};
     let tmp = tempfile::tempdir().unwrap();

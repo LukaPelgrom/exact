@@ -5,7 +5,7 @@ const globals = new Set(`
   RegExp Set String Symbol TypeError URL URLSearchParams WeakMap WeakSet undefined
   AbortController Blob CSS CustomEvent DOMException Element Event FormData Headers
   HTMLElement HTMLInputElement IntersectionObserver MutationObserver Node ResizeObserver
-  TextDecoder TextEncoder
+  TextDecoder TextEncoder Uint32Array
   addEventListener cancelAnimationFrame clearTimeout console crypto document fetch
   getComputedStyle globalThis history innerHeight innerWidth location matchMedia navigation navigator origin
   performance queueMicrotask removeEventListener requestAnimationFrame scrollTo setTimeout

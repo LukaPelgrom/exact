@@ -2,7 +2,18 @@ import {createHash} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 
+const classic = /<script( data-exact-(?:inspector|route-requests|retry))? src="(\/regions\/[\w-]{43}\.js)" integrity="(sha256-[^"]+)"><\/script>/g;
+
+// Probes that instrument a single string need the verified development code at its script tag.
+export function inlineDevelopment(dir, html) {
+  return html.replace(classic, (_, marker = '', path, integrity) =>
+    '<script' + marker + '>' + checkedSource(dir, {path, integrity, encoding: 'base64'}) + '</script>');
+}
+
 function reference(html) {
+  const activation = [...html.matchAll(classic)].find(([, marker]) =>
+    !marker || marker === ' data-exact-route-requests');
+  if (activation) return {path: activation[2], integrity: activation[3], encoding: 'base64'};
   const script = html.match(/<script defer src="(\/regions\/[\w-]{43}\.js)" integrity="(sha256-[^"]+)">/);
   if (script) return {path: script[1], integrity: script[2], encoding: 'base64'};
   // A split publication imports the runtime first, followed by the route data.

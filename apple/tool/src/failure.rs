@@ -64,7 +64,11 @@ impl Failure {
     pub fn compilation_refusals(errors: Vec<contract::CompileError>, rerun: &[&str]) -> Self {
         let findings = errors
             .into_iter()
-            .map(|error| check_failed(format!("app compilation refused: {error}"), rerun))
+            .map(|error| {
+                error.module_finding().unwrap_or_else(|| {
+                    check_failed(format!("app compilation refused: {error}"), rerun)
+                })
+            })
             .collect();
         Failure::Admission(findings)
     }

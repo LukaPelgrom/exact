@@ -23,7 +23,7 @@ afterAll(()=>{if(temp&&!published)rmSync(temp,{recursive:true,force:true})});
 function serveCase(name,mutate){
  const source=readFileSync(resolve(temp,name+'.html'),'utf8');
  const scripts=routeScripts();
- const site=name.startsWith('blur-')?resolve(temp,name):null;
+ const site=resolve(temp,name);
  let html,boot;
  if(name==='blur-shell-release'){
   const path=source.match(/<script src="(\/assets\/session\.[a-f0-9]+\.js)">/)[1];
@@ -35,13 +35,13 @@ function serveCase(name,mutate){
   expect(paths).toHaveLength(1);
   boot=seedChunk(site,paths[0],mutate);
   html=boot.seal(source);
- }else html=site?scripts.edit(site,source,mutate):mutate(source);
+ }else html=scripts.edit(site,source,mutate);
  return Bun.serve({hostname:'127.0.0.1',port:0,fetch(request){
   const {pathname}=new URL(request.url);
   if(pathname==='/__outside')return new Response('<!doctype html><title>Outside</title>',{headers:{'content-type':'text/html'}});
   if(pathname===boot?.path)return new Response(boot.body,{headers:{'content-type':'text/javascript'}});
-  if(site&&pathname.startsWith('/regions/'))return scripts.region(site,pathname);
-  if(site&&/^\/assets\/app\.[a-f0-9]+\.mjs$/.test(pathname)){
+  if(pathname.startsWith('/regions/'))return scripts.region(site,pathname);
+  if(/^\/assets\/app\.[a-f0-9]+\.mjs$/.test(pathname)){
    return new Response(readFileSync(resolve(site,pathname.slice(1))),{headers:{'content-type':'text/javascript'}});
   }
   return new Response(html,{headers:{'content-type':'text/html'}});

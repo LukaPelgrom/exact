@@ -1066,3 +1066,95 @@ component App:
         }
     }
 }
+
+#[test]
+fn development_documents_share_the_inspector_and_activation() {
+    let mut source = String::from(
+        "routes nav:\n  home \"/\" render=build\n  about \"/about\" render=build\n  notfound render=build\n\
+         component App:\n  view:\n    column:\n      text top(nav).url\n",
+    );
+    let (_temp, small) = crate::regressions_tests::fixture(&source);
+    let inline = crate::prepare(&small).unwrap();
+    for file in ["index.html", "about/index.html", "404.html"] {
+        let html = std::str::from_utf8(&inline.files[file]).unwrap();
+        assert!(html.contains("r.sessionHost="));
+        assert!(!html.contains(r#"src="/regions/"#));
+    }
+
+    source.push_str(&"      text \"Row\"\n".repeat(1024));
+    let (_temp, request) = crate::regressions_tests::fixture(&source);
+    let mut census = crate::census::Census::default();
+    let site = crate::prepare_recorded(&request, &mut census).unwrap();
+    let copies = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .matches(r#""origins":"#)
+            .count()
+    };
+    let rows = census.sites.len();
+    assert_eq!(rows, 1026);
+    assert_eq!(site.files.values().map(|b| copies(b)).sum::<usize>(), rows);
+    let (path, script) = site.files.iter().find(|(_, b)| copies(b) == rows).unwrap();
+    assert_eq!(
+        path,
+        &format!("regions/{}.js", crate::chunk_api::digest(script))
+    );
+    let documents = ["index.html", "about/index.html", "404.html"];
+    let retained: usize = documents.iter().map(|file| site.files[*file].len()).sum();
+    assert!(retained < 256 * 1024, "{retained} bytes of HTML");
+    let mut scripts = site.files.iter().filter(|(_, bytes)| {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .contains("let hostSites=")
+    });
+    let (activation, body) = scripts.next().unwrap();
+    assert!(scripts.next().is_none());
+    assert_eq!(
+        activation,
+        &format!("regions/{}.js", crate::chunk_api::digest(body))
+    );
+    for file in documents {
+        let html = std::str::from_utf8(&site.files[file]).unwrap();
+        let (_, after) = html.split_once(&format!(r#"src="/{path}""#)).unwrap();
+        let sri = crate::regions::sri_of(activation);
+        let (_, recovery) = after
+            .split_once(&format!(r#"src="/{activation}" integrity="{sri}""#))
+            .unwrap();
+        assert!(recovery.contains("<script data-exact-retry src="));
+    }
+}
+
+#[test]
+fn constant_launch_shares_its_activation_and_keeps_the_request_marker() {
+    let (_temp, request) = crate::regressions_tests::fixture(include_str!(
+        "../../apps/web-fixture/turn-shop/app.contract"
+    ));
+    let entries: Vec<_> = (1..=8).map(|id| format!("/products/{id}")).collect();
+    let manifest = serde_json::json!({
+        "app": {"id": "dev.exact.shop", "name": "Shop"},
+        "web_entries": entries,
+    });
+    std::fs::write(request.app.join("app.json"), manifest.to_string()).unwrap();
+    let site = crate::prepare(&request).unwrap();
+    let routes: Vec<serde_json::Value> =
+        serde_json::from_slice(&site.files["routes.json"]).unwrap();
+    let mut scripts = std::collections::BTreeSet::new();
+    for entry in entries {
+        let row = routes.iter().find(|row| row["url"] == entry).unwrap();
+        let html = std::str::from_utf8(&site.files[row["document"].as_str().unwrap()]).unwrap();
+        let (_, tag) = html
+            .split_once("<script data-exact-route-requests")
+            .unwrap();
+        let path = tag
+            .strip_prefix(" src=\"/")
+            .expect("shared launch")
+            .split_once('"')
+            .unwrap()
+            .0;
+        scripts.insert(path);
+    }
+    assert_eq!(scripts.len(), 1);
+    let body = std::str::from_utf8(&site.files[*scripts.first().unwrap()]).unwrap();
+    assert!(body.contains("r.sessionHost="));
+    assert!(body.contains("exactLaunchScript=document.currentScript"));
+}

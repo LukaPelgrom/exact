@@ -12,6 +12,9 @@ const _: &str = include_str!("../ratchets/turn_leaves.toml");
 #[path = "support/records.rs"]
 mod recorded;
 use std::path::Path;
+#[path = "support/activation.rs"]
+mod activation;
+
 #[test]
 fn turn_fixture_publications() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -32,7 +35,7 @@ fn turn_fixture_publications() {
                 fragment: None,
             });
             assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-            let html = std::fs::read_to_string(dest.join("index.html")).unwrap();
+            let html = activation::document(&dest, "index.html");
             assert_eq!(html.contains("r.turnWork=$work;"), development);
         }
     }

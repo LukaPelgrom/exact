@@ -124,7 +124,7 @@ fn covered_members_defer_baked_stack_views() {
         for (mode, dev) in [("release", false), ("dev", true)] {
             let name = format!("member-request-{name}-{mode}");
             publish_with(&name, source, dev, |out| {
-                let start = std::fs::read_to_string(out.join("index.html")).unwrap();
+                let start = script_bytes::activation::document(out, "index.html");
                 assert_eq!(start.contains("regionState={"), split && !dev, "{name}");
             });
         }
@@ -685,7 +685,7 @@ component App:
             ("covered-literal-outlet", mismatched.as_str(), true),
         ] {
             publish_with(name, source, development, |out| {
-                let document = std::fs::read_to_string(out.join("index.html")).unwrap();
+                let document = script_bytes::activation::document(out, "index.html");
                 assert!(
                     document.contains("function kept("),
                     "the binding graph must be selected"
@@ -859,13 +859,12 @@ fn covered_members_fixture_publishes() {
         toml::from_str(include_str!("../ratchets/route_redo_scripts.toml")).unwrap();
     let mut document_failures = Vec::new();
     let mut check = |name: &str, source: &str, development, digest| {
-        let site = publish_with(name, source, development, |out| {
-            failures.extend(ratchet.check(name, &out.join("index.html")));
-        });
-        if digest {
-            failures.extend(covered_fallback_digest(name, &site));
-        }
-        site
+        publish_with(name, source, development, |out| {
+            failures.extend(ratchet.check(name, out, "index.html"));
+            if digest {
+                failures.extend(covered_fallback_digest(name, out));
+            }
+        })
     };
     for development in [false, true] {
         let mode = if development { "dev" } else { "release" };
@@ -1022,7 +1021,7 @@ fn covered_members_fixture_publishes() {
             });
             assert_eq!(result.exit_code, 0, "{app}: {:?}", result.findings);
             for file in documents {
-                failures.extend(ratchet.check(&format!("{app}/{file}-{profile}"), &out.join(file)));
+                failures.extend(ratchet.check(&format!("{app}/{file}-{profile}"), &out, file));
             }
         }
     }
@@ -1052,7 +1051,7 @@ struct ScriptLimits {
 }
 
 impl RedoScriptRatchet {
-    fn check(&mut self, name: &str, document: &Path) -> Vec<String> {
+    fn check(&mut self, name: &str, root: &Path, file: &str) -> Vec<String> {
         let limits = &mut self.route_redo_scripts;
         let Some(base) = limits.base.remove(name) else {
             return vec![format!("{name} has no script baseline")];
@@ -1062,12 +1061,12 @@ impl RedoScriptRatchet {
             .remove(name)
             .or_else(|| limits.release_ceilings.remove(name))
             .unwrap_or_else(|| base.iter().map(|bytes| bytes + 130).collect());
-        let sizes = inline_script_sizes(document);
+        let sizes = inline_script_sizes(root, file);
         if matches!(
             name,
             "member-selector-12-release" | "member-selector-distinct-16-release"
         ) {
-            let html = std::fs::read_to_string(document).unwrap();
+            let html = std::fs::read_to_string(root.join(file)).unwrap();
             assert!(
                 split_boot(&html),
                 "{name} needs one import map and one boot"
@@ -1170,27 +1169,19 @@ fn member_vector_fixtures_publish(mut publish: impl FnMut(&str, &str, bool)) {
     }
 }
 
-fn covered_fallback_digest(name: &str, site: &exact_op::Envelope) -> Option<String> {
+fn covered_fallback_digest(name: &str, root: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
     let filename = format!("{name}.html");
     let expected = include_str!("fixtures/covered-fallback.sha256")
         .lines()
         .filter_map(|line| line.split_once("  "))
         .find_map(|(digest, file)| (file == filename).then_some(digest))
         .unwrap();
-    let artifact = site
-        .artifacts
-        .iter()
-        .filter(|file| {
-            Path::new(&file.path)
-                .file_name()
-                .is_some_and(|name| name == "index.html")
-        })
-        .min_by_key(|file| file.path.len())
-        .unwrap();
-    (artifact.revision != expected).then(|| {
+    let html = script_bytes::activation::document(root, "index.html");
+    let actual = format!("{:x}", Sha256::digest(html));
+    (actual != expected).then(|| {
         format!(
-            "{name}: digest {} differs from the recorded membership publication {expected}",
-            artifact.revision
+            "{name}: digest {actual} differs from the recorded membership publication {expected}"
         )
     })
 }
@@ -1206,7 +1197,7 @@ fn distinct_member_version_references_are_linear() {
                 &member_selector(gates, true),
                 development,
                 |out| {
-                    let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+                    let html = script_bytes::activation::document(out, "index.html");
                     // A large route table can move the reader into an imported region.
                     let mut scripts = String::new();
                     for import in html.split("import(\"regions/").skip(1) {

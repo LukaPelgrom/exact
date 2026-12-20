@@ -96,6 +96,7 @@ pub(crate) fn project(
         without_drawing,
         readers,
     } = alone;
+    let mut development_scripts = BTreeMap::<String, Vec<&str>>::new();
     let mut tab_cache = BTreeMap::new();
     let mut list_hint_cache = list_hint::Cache::default();
     let mut tx_route_cache = activation_cache::TxRouteCache::default();
@@ -419,6 +420,13 @@ pub(crate) fn project(
             }
             continue;
         }
+        // Group the finished scripts. Control hooks and launch code can differ by route.
+        if census.defer_activation() {
+            development_scripts
+                .entry(std::mem::take(&mut page.activation))
+                .or_default()
+                .push(file);
+        }
         if !viewport.is_empty() {
             page.html.insert_str(0, &viewport);
         }
@@ -516,6 +524,13 @@ pub(crate) fn project(
             out.document_files.insert(file.clone());
         }
         out.files.insert(file.clone(), html.into_bytes());
+    }
+    if let Some(inspector) = census.inspector.take() {
+        inspector.publish(
+            &mut out.files,
+            development_scripts,
+            plan.facts.replies.enabled(),
+        );
     }
     Ok(())
 }

@@ -1,5 +1,9 @@
 use super::*;
 
+#[allow(dead_code)]
+#[path = "../tests/support/activation.rs"]
+mod activation;
+
 #[test]
 fn seeded_scroller_mount_template_rejects_an_absent_or_duplicate_part() {
     let source = include_str!("mutation-dom.js");
@@ -249,6 +253,7 @@ fn visit_mount_emits_one_route_frame() {
     let (_temp, request) = crate::regressions_tests::fixture(source);
     let site = crate::prepare(&request).unwrap();
     let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    let html = activation::expand(html, |f| String::from_utf8(site.files[f].clone()).unwrap());
     assert_eq!(html.matches("'data-route-frame':k").count(), 1);
 }
 

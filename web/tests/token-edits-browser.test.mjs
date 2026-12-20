@@ -223,8 +223,10 @@ test('a changed keyed node-style record reaches its mounted readers', async () =
   law(work);
 }, 30000);
 
-test('a missing inspector script leaves the page interactive until reload', async () => {
+test('a missing inspector script leaves the page interactive after the recovery reload', async () => {
   await page('keyed-512', 'development', async evaluate => {
+    await fixtureReady({evaluate}, 'interactive without the inspector',
+      "performance.getEntriesByType('navigation')[0].type==='reload'&&!!document.querySelector('[data-testid=remove]')?.onclick");
     expect(await evaluate(`(() => {
       const first = document.querySelector('[data-testid=draft-0]');
       document.querySelector('[data-testid=remove]').click();

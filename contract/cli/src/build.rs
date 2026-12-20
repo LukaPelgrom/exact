@@ -61,10 +61,11 @@ fn report_preflight(errors: &[contract::PreflightDiagnostic], json: bool) -> Exi
         println!("{}", serde_json::Value::Array(rows));
     } else {
         for error in errors {
+            let location = error.source_span().map(|span| format!(":{span}"));
             eprintln!(
                 "{}{} [{}] {}",
                 error.file.display(),
-                error.pointer,
+                location.as_deref().unwrap_or(&error.pointer),
                 error.code,
                 error.remedy
             );

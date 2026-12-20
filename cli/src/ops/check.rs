@@ -372,6 +372,10 @@ pub(super) fn check_source(
     };
     for item in &report.diagnostics {
         let err = &item.error;
+        if let Some(finding) = err.module_finding() {
+            findings.push(finding);
+            continue;
+        }
         let id = diag_id_for(err);
         let is_generic = id == ids::CHECK_FINDING || id == ids::CHECK_WARNING;
         let mut diag = compiler_diagnostic(id, err);

@@ -2659,7 +2659,7 @@ args = [
 side_effects = ["writes-files"]
 progress = "none"
 cancellation = "instant"
-refusals = []
+refusals = ["check.finding"]
 output = '''
 {"type":"object","additionalProperties":false,"required":["files"],"properties":{"package":{"type":"string"},"target":{"type":"string"},"link":{"type":"array","items":{"type":"string"}},"surface":{"type":"object"},"linked_capabilities":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"string"}}}}
 '''

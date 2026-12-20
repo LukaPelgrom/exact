@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { RouteNode, routeCSS, routeMedia } from '../../routes-hostless.mjs';
 import { world, apply, run, see, topOf, TODAY, RULE, SAME, GO, FORM, SCALAR_SCHEMA } from './session.mjs';
 import { once } from '../../support/differential.mjs';
-import { checkedSource, routeSource } from '../../support/route-scripts.mjs';
+import { checkedSource, inlineDevelopment, routeSource } from '../../support/route-scripts.mjs';
 import { privateDraft, sequences, fragmentOpens, SHOP, TABS, WORDS, TRIPS, AWAY, redoScalar, redoDraft, savedDraft, savedDraftEvents, forwardJumpEvents, draftRepublication, identicalDraft, passwordDraft, legacyDeparture, legacyStamp, legacyValue } from './sequences.mjs';
 import { delivery, deliveryFixtures } from './delivery.mjs';
 
@@ -303,8 +303,8 @@ export function site(out, prepareScript, variant = '') {
         && r.pattern.split('/').every((p, i) => (p.startsWith(':') ? !!segments[i] : p === segments[i])));
       if (!row) throw Error('no published document at ' + path);
       if (!scripts.has(row.document)) {
-        const html = readFileSync(join(out, row.document), 'utf8');
-        const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+        const html = inlineDevelopment(out, readFileSync(join(out, row.document), 'utf8'));
+        const blocks = [...html.matchAll(/<script(?: data-exact-(?:inspector|route-requests))?>([\s\S]*?)<\/script>/g)].map(match => match[1]);
         const activation = blocks.pop();
         if (!activation) throw Error('no activation in ' + row.document);
         if (html.includes('<script type="importmap">')) {

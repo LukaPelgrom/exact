@@ -61,9 +61,11 @@ pub(crate) fn load_admitted(
 }
 
 fn has_manifest_refusal(diagnostics: &[PreflightDiagnostic]) -> bool {
-    diagnostics
-        .iter()
-        .any(|issue| !issue.pointer.is_empty() || issue.code.starts_with("manifest-"))
+    diagnostics.iter().any(|issue| {
+        !issue.pointer.is_empty()
+            || issue.code.starts_with("manifest-")
+            || issue.source_span().is_some()
+    })
 }
 
 fn finish_admission(mut loader: Loader<'_, '_>, path: &Path, refused: &mut Refused) -> Loaded {
@@ -617,6 +619,7 @@ impl Loader<'_, '_> {
             }
         }
         check_packages(
+            app_root,
             &mut issues,
             &manifest,
             target,

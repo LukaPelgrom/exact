@@ -520,38 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn development_documents_share_one_large_inspector_table() {
-        let mut source = String::from(
-            "routes nav:\n  home \"/\" render=build\n  about \"/about\" render=build\n\
-             component App:\n  view:\n    column:\n      text top(nav).url\n",
-        );
-        source.push_str(&"      text \"Row\"\n".repeat(1024));
-        let (_temp, request) = crate::regressions_tests::fixture(&source);
-        let mut census = crate::census::Census::default();
-        let site = crate::prepare_recorded(&request, &mut census).unwrap();
-        let copies = |bytes: &[u8]| {
-            std::str::from_utf8(bytes)
-                .unwrap()
-                .matches(r#""origins":"#)
-                .count()
-        };
-        let rows = census.sites.len();
-        assert_eq!(rows, 1026);
-        assert_eq!(site.files.values().map(|b| copies(b)).sum::<usize>(), rows);
-        let (path, script) = site.files.iter().find(|(_, b)| copies(b) == rows).unwrap();
-        assert_eq!(
-            path,
-            &format!("regions/{}.js", crate::chunk_api::digest(script))
-        );
-        for file in ["index.html", "about/index.html"] {
-            let html = std::str::from_utf8(&site.files[file]).unwrap();
-            let (before, after) = html.split_once(&format!(r#"src="/{path}""#)).unwrap();
-            assert!(!before.contains("let hostSites="));
-            assert!(after.contains("let hostSites="));
-        }
-    }
-
-    #[test]
     fn web_open_reports_publication_progress_without_measuring_compression() {
         use exact_session_host::stage;
         let temp = tempfile::tempdir().unwrap();

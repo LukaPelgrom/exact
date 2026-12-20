@@ -2,11 +2,53 @@
 
 use crate::{CompileError, Manifest, MODULE_TARGETS};
 use contract_syntax::Span;
-use exact_module_schema::GrantSpec;
+use exact_diag::{ids, Diagnostic, Range};
+use exact_module_schema::{local, GrantSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+const MODULE_REQUIREMENT: &str = "contract-module-requirement-unsupported";
+
+impl CompileError {
+    /// A local requirement belongs to the module source, whose compiled declaration
+    /// contains JSON instead of the text the author wrote.
+    pub fn module_finding(&self) -> Option<Diagnostic> {
+        if self.id != MODULE_REQUIREMENT {
+            return None;
+        }
+        let code = format!("[{}]", self.id);
+        let mut finding =
+            Diagnostic::new(ids::CHECK_FINDING, format!("{code} {}", self.message)).actual(code);
+        let path = self.file.as_deref()?;
+        let root = path.ancestors().nth(3)?;
+        let file = path
+            .strip_prefix(root)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Ok(text) = crate::resolve::read_under(root, path) {
+            if let Some((start, end)) = crate::edits::span_byte_range(&text, self.span) {
+                finding.range = Some(Range::in_text(file, &text, start, end));
+            }
+        }
+        Some(finding)
+    }
+}
+
+/// Recover source findings for packagers that otherwise report only a string.
+pub fn module_findings(app: &Path, host: &str) -> Option<Vec<Diagnostic>> {
+    if !local::refuses_local_push(host) || !app.join("modules").is_dir() {
+        return None;
+    }
+    let errors = preflight(app, Some(host)).err()?;
+    let findings: Vec<_> = errors
+        .into_iter()
+        .filter_map(|error| error.compile_error().module_finding())
+        .collect();
+    (!findings.is_empty()).then_some(findings)
+}
 
 /// A refusal from the offline package preflight.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,12 +68,23 @@ pub struct PreflightDiagnostic {
 }
 
 impl PreflightDiagnostic {
+    /// A refusal in authored source has a span in place of a manifest pointer.
+    pub fn source_span(&self) -> Option<Span> {
+        let (_, span) = self.call.as_deref()?;
+        self.pointer.is_empty().then_some(*span)
+    }
+
     /// Render this refusal with the build CLI's diagnostic fields.
     pub fn to_json(&self) -> Value {
         let mut row = json!({"code": self.code, "id": self.code, "file": self.file,
             "pointer": self.pointer, "remedy": self.remedy, "message": self.remedy, "severity": "error"});
         if let Some(name) = &self.name {
             row["name"] = json!(name);
+        }
+        if let Some(span) = self.source_span() {
+            row["line"] = span.line.into();
+            row["col"] = span.col.into();
+            row["end_col"] = span.end_col.into();
         }
         row
     }
@@ -78,6 +131,8 @@ pub(crate) fn source_diagnostic(error: CompileError, path: &Path) -> PreflightDi
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModuleRequirements {
+    #[serde(default)]
+    push_requirement_line: Option<u32>,
     pub(crate) operations: Vec<ModuleOperation>,
     #[serde(default)]
     config: LegacyConfig,
@@ -364,6 +419,7 @@ pub(crate) struct PackageUse<'a> {
 }
 
 pub(crate) fn check_packages<'a>(
+    app: &Path,
     issues: &mut Issues<'_>,
     manifest: &Manifest,
     target: Option<&str>,
@@ -470,7 +526,7 @@ pub(crate) fn check_packages<'a>(
             }
         }
         if let Some(PackageRequirements::Module(metadata)) = package.metadata {
-            metadata.check(issues, package, pointer, json, &targets);
+            metadata.check(app, issues, package, pointer, json, &targets);
         }
     }
     for (name, known) in known_settings {
@@ -608,6 +664,7 @@ impl ModuleRequirements {
 
     fn check(
         &self,
+        app: &Path,
         issues: &mut Issues<'_>,
         package: &PackageUse<'_>,
         pointer: &str,
@@ -616,8 +673,26 @@ impl ModuleRequirements {
     ) {
         let name = package.name;
         // A shared type's owner contributes its shape without a provider.
-        if name.starts_with("local/") && package.operations.is_empty() {
-            return;
+        if let Some(slug) = name.strip_prefix("local/") {
+            if package.operations.is_empty() {
+                return;
+            }
+            if let Some(line) = self
+                .push_requirement_line
+                .filter(|_| targets.iter().any(|t| local::refuses_local_push(t)))
+            {
+                let file = app.join("modules").join(slug).join("module.contract");
+                let span = Span::at(line, 3, 3 + local::PUSH_REQUIREMENT.len() as u32, 0);
+                issues.diagnostics.push(PreflightDiagnostic {
+                    code: MODULE_REQUIREMENT.into(),
+                    file: file.clone(),
+                    pointer: String::new(),
+                    name: Some(name.into()),
+                    remedy: local::PUSH_REFUSAL.into(),
+                    call: Some(Box::new((file, span))),
+                });
+                return;
+            }
         }
         for target in targets {
             if let Some(reason) = self.target_refusals.get(*target) {
