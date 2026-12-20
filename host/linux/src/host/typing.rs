@@ -120,13 +120,12 @@ where
         self.modifiers &= !Held::bit(code).unwrap_or(0);
     }
 
-    /// A key of a keyboard to type on, named as UI Events names it (`KeyboardEvent.key`),
-    /// with the modifiers held, against the frame presented. In order:
+    /// A keyboard key (`KeyboardEvent.key`) and its modifiers act on the presented frame.
+    /// An open menu takes Escape, Browser Back and Alt+Left before these steps.
     ///
     /// 1. A shown button whose `aria-keyshortcuts` names the chord takes it, and is
-    ///    pressed unless it is disabled or the key is a repeat. A field keeps its typing:
-    ///    while the focus is in one, only Escape or a chord with Control or Meta is a
-    ///    button's.
+    ///    pressed unless it is disabled or the key is a repeat. While a field has focus,
+    ///    only Escape or a chord with Control or Meta can trigger a button shortcut.
     /// 2. The page's `keydown` handlers hear it, and one that calls `preventDefault()`
     ///    keeps it.
     /// 3. The key does what it does on the web. Tab moves the focus to the next stop and
@@ -135,22 +134,20 @@ where
     ///    Escape dismisses an open dialog. The Back key, and Alt with the left arrow, go
     ///    one step back. The arrows, Page Up, Page Down, Home and End scroll.
     pub fn stroke(&mut self, name: &str, held: Held, repeat: bool) -> Result<After, String> {
-        let field = |host: &Self| host.live_focus().filter(|&focus| host.editable(focus));
-        let typed = field(self).is_some() && name != "Escape" && !(held.control || held.meta);
-        if let Some(button) = self.answers(name, held).filter(|_| !typed) {
-            if !repeat && self.enabled(button) {
-                self.press(button)?;
-            }
+        let back = name == "BrowserBack" || (name == "ArrowLeft" && held.alt && !held.control);
+        if (back || name == "Escape") && self.menu_back(repeat) {
             return Ok(self.after());
         }
-        if self.heard(name, held, repeat)? || matches!(name, "Shift" | "Control" | "Alt" | "Meta") {
+        let field = |host: &Self| host.live_focus().filter(|&focus| host.editable(focus));
+        let typed = field(self).is_some() && name != "Escape" && !(held.control || held.meta);
+        let modifier = matches!(name, "Shift" | "Control" | "Alt" | "Meta");
+        if self.heard(name, held, repeat, typed)? || modifier {
             return Ok(self.after());
         }
         // A key shows where the focus is, wherever a pointer left it unshown.
         if !std::mem::replace(&mut self.ring, true) {
             self.stale = true;
         }
-        let back = name == "BrowserBack" || (name == "ArrowLeft" && held.alt && !held.control);
         if name == "Tab" && held.types() {
             self.tab(held.shift);
         } else if back || name == "Escape" {

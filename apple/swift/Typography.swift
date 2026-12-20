@@ -143,7 +143,7 @@ private struct TextInsets: Equatable {
 }
 
 class PlainTypographyLabel: UILabel {
-  fileprivate var applied: (ObjectIdentifier, String, TypographyAttrKey, UInt32)?
+  fileprivate var applied: ((ObjectIdentifier, TypographyAttrKey, UInt32), String)?
   var textContentBounds: CGRect { bounds }
   func selectionBounds(for display: UILabel) -> CGRect {
     var content = textContentBounds
@@ -328,14 +328,13 @@ extension SessionView {
       UInt64(label.textAlignment.rawValue & 0xff) | (UInt64(mode.rawValue & 0xff) << 8)
       | (UInt64(dir.rawValue & 0xff) << 16) | (UInt64(dec) << 24)
       | (height != nil ? 1 << 56 : 0) | (hyphenate ? 1 << 57 : 0)
-    let (key, cache) = (
-      TypographyAttrKey(
-        font: label.font, height: Double(height ?? 0).bitPattern,
-        spacing: Double(spacing).bitPattern, packed: packed), typoCache
-    )
-    let next = (ObjectIdentifier(cache), text, key, white)
-    if let prev = cached?.applied, prev == next { return }
-    cached?.applied = next
+    let cache = typoCache
+    let key = TypographyAttrKey(
+      font: label.font, height: Double(height ?? 0).bitPattern,
+      spacing: Double(spacing).bitPattern, packed: packed)
+    let next = (ObjectIdentifier(cache), key, white)
+    if let (key, old) = cached?.applied, key == next, old.utf8.elementsEqual(text.utf8) { return }
+    cached?.applied = (next, text)
     typo?.wrapHints = prewrap && needsPrewrapHints(text)
     // Uniform runs already tell us whether they use tracking. Inline runs still need the scan.
     if spacing != 0 { typo?.hadTracking = true }

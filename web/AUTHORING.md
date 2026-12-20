@@ -110,7 +110,6 @@ component App:
 
 The [element and style reference](ELEMENTS-AND-STYLES.md) lists the HTML and CSS emitted for each Contract spelling. Some properties, values and interactions have further limits: omit unsupported CSS such as `text-underline-offset`. For build errors, see the [refusal codes](README.md#refusals).
 
-- For a static list, use `column role="list"` with `role="listitem"` on each row. For a heading with a related link, place the `link` beside the heading.
 - Use `markup="markdown"` on constant text (or baked static `data` fields). Write numeric `line-height` without quotes.
 - To show a local date, bind epoch milliseconds with `time datetime=event.at`. Add `format="relative"` for a live age. The browser sets the UTC `datetime` and updates the label. For a page without script, use formatted `text`.
 - Local `assets/*` `image` tags emit intrinsic `width`/`height` (PNG/JPEG/WebP/GIF) with responsive `auto` CSS when one axis is set; pass `loading="eager"` for above-the-fold hero images.

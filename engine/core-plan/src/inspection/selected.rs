@@ -9,6 +9,7 @@ pub(super) struct CheckedBinding {
     pub(super) computed: bool,
     pub(super) themed_display: bool,
     pub(super) block_choice: Option<bool>,
+    pub(super) reverse_scroll: bool,
     pub(super) check_press_target: bool,
     pub(super) percent_block_offset: bool,
     pub(super) border: u8,
@@ -87,7 +88,6 @@ impl BoxCache {
 }
 
 pub(super) fn needs_node_check<const SELECT: u32>(
-    p: &Plan,
     b: &exact_plan::BindingsRow,
     rule: Option<Lower>,
     computed: bool,
@@ -103,7 +103,6 @@ pub(super) fn needs_node_check<const SELECT: u32>(
             ControlSize | ClipRule | FieldSizing | Resize | BackgroundImage | TransformOrigin
             | SymbolRendering | SymbolPalette | Rotate | RotateAxis | LayoutTransition,
         ) => true,
-        Some(FlexDirection) => sites::reverses_scroll(p, b),
         Some(OverflowX | GridTemplateColumns | Display) => SELECT & BOUND_STYLE != 0 && computed,
         _ => {
             (const { SELECT & support::PLAIN_TEXT_NONE != 0 }

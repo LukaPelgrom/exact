@@ -1,6 +1,5 @@
 use super::{
-    build, fs, json, prepare_native, root, walk, walk_capturing, Options, PathBuf, Result,
-    Simulator, Value,
+    build, fixture, json, prepare_native, walk, walk_capturing, Options, Result, Simulator, Value,
 };
 #[path = "painted_back_transition.rs"]
 mod painted_back_transition;
@@ -14,14 +13,6 @@ mod painted_margins;
 mod painted_sheet;
 #[path = "painted_updates.rs"]
 mod painted_updates;
-
-fn fixture(name: &str, contract: &str) -> PathBuf {
-    let dir = root().join("target/navigation-phase").join(name);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("app.contract"), contract).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), dir.join("app.json")).unwrap();
-    dir.join("app.contract")
-}
 
 fn last(record: &Value) -> &Value {
     record["walk"].as_array().unwrap().last().unwrap()

@@ -94,6 +94,7 @@ mod shapes;
 pub(crate) mod snapshot;
 mod static_pages;
 mod tab_keys;
+mod texts;
 pub(crate) mod tokens;
 pub(crate) mod turn_work;
 pub(crate) mod tx_lazy;
@@ -701,6 +702,7 @@ fn prepare_inner(
     motion::Motion::init(&app, &mut plan, census, &mut assets, &mut external_inputs)
         .map_err(|why| refusal(INPUT, why, motion::WASM_FIX))?;
     media::Media::init(&mut plan, census);
+    texts::assets(&plan, &mut assets);
     editable_inputs.retain(|name| !external_inputs.contains_key(provenance::key(name).as_ref()));
     inputs.extend(external_inputs);
     let literal_mode =
@@ -1033,6 +1035,9 @@ fn prepare_inner(
         };
         route_documents::project(&shared, &plan, census, &routes, alone, &mut out)?;
     }
+    if let Some((path, script)) = census.inspector.take().and_then(|i| i.asset) {
+        out.files.insert(path, script);
+    }
     OpenStage::Assemble.report(options, census)?;
     let route_documents::Out {
         mut files,
@@ -1087,6 +1092,7 @@ fn prepare_inner(
             tab_keys::emit(bytes, options.fragment.as_deref(), script);
         }
         if options.fragment.is_none() {
+            bytes.reserve_exact(output::DOCUMENT_END.len());
             bytes.extend_from_slice(output::DOCUMENT_END.as_bytes());
         }
     }

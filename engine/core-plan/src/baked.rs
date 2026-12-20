@@ -251,7 +251,7 @@ fn table_clear(v: &Value) -> Option<&str> {
 #[inline]
 pub fn scalar_clear(p: &Plan, word: Option<&str>) -> bool {
     let Some(s) = word else { return false };
-    exact_core::style_ir::literal::clears(s) && crate::theme::any_token(p, s).is_none()
+    exact_core::style_ir::literal::clears(s) && crate::theme::entry(p, s).is_none()
 }
 
 /// Only the keyed forest publishes raw computed values. Static boxes select their

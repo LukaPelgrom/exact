@@ -54,6 +54,7 @@ fn native_core_components_match_inline_and_decouple_decoder_from_execution() {
     );
 
     let decoder = exact_core_plan::Links {
+        decoder: exact_core_plan::Decoder::new(mask, routed.needs_code_paging()),
         property_mask: mask,
         data: None,
         ..exact_core_link::DYNAMIC

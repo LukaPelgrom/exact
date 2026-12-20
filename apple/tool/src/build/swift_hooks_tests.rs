@@ -14,6 +14,13 @@ fn a_resident_session_is_not_asked_to_keep_turn_records() {
 }
 
 #[test]
+fn the_label_fallback_uses_foundation_literal_equality() {
+    let mut links = String::new();
+    SwiftHooks::default().emit(&mut links);
+    assert!(links.contains("(label.text as NSString?)?.isEqual(to: t)"));
+}
+
+#[test]
 fn a_label_defers_only_to_the_controls_a_product_selects() {
     let hook = |hooks: SwiftHooks| {
         host_hooks(hooks)

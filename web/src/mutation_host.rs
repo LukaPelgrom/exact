@@ -380,10 +380,82 @@ pub(super) fn transaction_with_requests(
     Ok(crate::routes::select_template(&source, "delivery", !local))
 }
 
+const LARGE_TABLE: usize = 128 * 1024;
+
+pub(crate) struct Inspector {
+    declarations: String,
+    pub(crate) asset: Option<(String, Vec<u8>)>,
+}
+
+pub(super) fn install_inspector(
+    census: &mut Census,
+    js: &mut String,
+    inline: usize,
+) -> Option<std::ops::Range<usize>> {
+    let inspector = census.inspector.get_or_insert_with(|| {
+        Inspector::new(
+            &census.sites,
+            &census.styles,
+            census.inspector_documents,
+            census.edit_only,
+        )
+    });
+    // A failed fetch must disable the session surface after its hooks are installed.
+    let at = if inspector.asset.is_some() {
+        js.len()
+    } else {
+        inline
+    };
+    js.insert_str(at, &inspector.declarations);
+    census
+        .edit_scripts
+        .as_ref()
+        .map(|_| at..at + inspector.declarations.len())
+}
+
+impl Inspector {
+    fn new(
+        sites: &[serde_json::Value],
+        styles: &std::collections::BTreeMap<usize, String>,
+        documents: usize,
+        edit_only: bool,
+    ) -> Self {
+        if edit_only {
+            return Self {
+                declarations: String::new(),
+                asset: None,
+            };
+        }
+        let sites = crate::sanitize::escape_inline_script(&serde_json::to_string(sites).unwrap());
+        let styles = crate::sanitize::escape_inline_script(&serde_json::to_string(styles).unwrap());
+        // Bound the extra copies in a publication, including many small documents.
+        let repeated = (sites.len() + styles.len()).saturating_mul(documents.saturating_sub(1));
+        let sites = inspector_sites(sites);
+        if repeated >= LARGE_TABLE {
+            let script = format!("document.currentScript.parentElement.exactInspector={{sites:{sites},styles:{styles}}};document.currentScript.remove();");
+            let path = format!("regions/{}.js", crate::chunk_api::digest(script.as_bytes()));
+            Self {
+                declarations: concat!(
+                    "let hostSites=r.exactInspector?.sites;const hostStyles=r.exactInspector?.styles;",
+                    "delete r.exactInspector;",
+                    "if(!hostStyles){delete r.sessionHost;",
+                    "hostBindStyle=(node,site,suffix)=>{if(suffix)node.style.cssText=suffix;};}",
+                ).into(),
+                asset: Some((path, script.into_bytes())),
+            }
+        } else {
+            Self {
+                declarations: format!("let hostSites={sites};const hostStyles={styles};"),
+                asset: None,
+            }
+        }
+    }
+}
+
 /// Large development pages load the site table as data. The compact JSON
 /// has already been escaped for an inline script, including line separators.
 pub(super) fn inspector_sites(json: String) -> String {
-    if json.len() < 128 * 1024 {
+    if json.len() < LARGE_TABLE {
         return json;
     }
     let mut out = String::with_capacity(json.len() + 16);

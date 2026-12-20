@@ -60,6 +60,8 @@ mod cluster_rank;
 mod cluster_reference;
 #[path = "cluster_revision.rs"]
 mod cluster_revision;
+#[path = "cluster_side.rs"]
+mod cluster_side;
 #[path = "cluster_slack.rs"]
 mod cluster_slack;
 #[path = "cluster_slices.rs"]

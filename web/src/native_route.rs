@@ -192,7 +192,11 @@ fn node_location(site: exact_plan::NodesId, map: &contract::SourceMap, app: &Pat
 }
 
 fn authored_name(name: &str) -> String {
-    name.split_once('#').map_or(name, |(name, _)| name).into()
+    // A leading # belongs to a synthetic slot such as #locale.
+    name.split_once('#')
+        .filter(|(base, _)| !base.is_empty())
+        .map_or(name, |(base, _)| base)
+        .into()
 }
 
 fn persist_tainted_slots(plan: &Plan) -> BTreeSet<u32> {
@@ -335,7 +339,11 @@ fn invariants<'a>(plan: &'a Plan) -> &'a Invariants {
             .map(|e| e.action.0)
             .chain(plan.tools.iter().map(|t| t.action.0))
             .chain(plan.sequences.iter().filter_map(|s| s.ended).map(|a| a.0));
-        let boot = extend_written(plan, &persisted, Written::default(), boot_actions);
+        let mut written = Written::default();
+        if let Some(locale) = plan.locale.filter(|_| crate::texts::enabled(plan)) {
+            written.slots.insert(locale.0);
+        }
+        let boot = extend_written(plan, &persisted, written, boot_actions);
         let resources = plan
             .resources
             .iter()

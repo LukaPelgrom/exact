@@ -52,16 +52,16 @@ pub struct RouteRow {
     pub redirect: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct ActiveState {
     revision: String,
-    dir: Option<PathBuf>,
-    routes: Arc<[RouteRow]>,
-    error_html: Option<Arc<str>>,
+    retained: Vec<PathBuf>,
+    routes: Vec<RouteRow>,
+    error_html: Option<String>,
 }
 
 struct Publication {
-    active: Mutex<ActiveState>,
+    active: Mutex<Arc<ActiveState>>,
     changed: Condvar,
 }
 
@@ -79,7 +79,6 @@ pub struct DevServer {
     run_root: PathBuf,
     bound: SocketAddr,
     generation: u64,
-    retained: Vec<PathBuf>,
     session: exact_static_web::DevSession,
     state: Arc<Publication>,
     worker: Option<(Wake, JoinHandle<()>)>,
@@ -117,10 +116,10 @@ impl DevServer {
 
         let state = Arc::new(Publication {
             changed: Condvar::new(),
-            active: Mutex::new(ActiveState {
+            active: Mutex::new(Arc::new(ActiveState {
                 revision: format!("{run_id}-0"),
                 ..ActiveState::default()
-            }),
+            })),
         });
         let worker_state = Arc::clone(&state);
         let worker = thread::spawn(move || serve_loop(listener, bound, worker_state, stop));
@@ -131,7 +130,6 @@ impl DevServer {
             run_root,
             bound,
             generation: 0,
-            retained: Vec::new(),
             session: Default::default(),
             state,
             worker: Some((wake, worker)),
@@ -167,24 +165,25 @@ impl DevServer {
         let mut summary = envelope.text;
         let mut next = ActiveState {
             revision: revision.clone(),
+            retained: self.state.active.lock().unwrap().retained.clone(),
             ..ActiveState::default()
         };
         if passed {
-            next.routes = read_routes(&out).into();
-            next.dir = Some(out.clone());
-            self.retained.push(out);
+            next.routes = read_routes(&out);
+            next.retained.push(out);
         } else {
             let _ = fs::remove_dir_all(&out);
             if !warnings.is_empty() {
                 summary = warnings.join("\n\n");
                 warnings.clear();
             }
-            next.error_html = Some(render_error_page(&summary).into());
+            next.error_html = Some(render_error_page(&summary));
         }
-        *self.state.active.lock().unwrap() = next;
+        let expired = (next.retained.len() > 2).then(|| next.retained.remove(0));
+        *self.state.active.lock().unwrap() = Arc::new(next);
         self.state.changed.notify_all();
-        while self.retained.len() > 2 {
-            let _ = fs::remove_dir_all(self.retained.remove(0));
+        if let Some(dir) = expired {
+            let _ = fs::remove_dir_all(dir);
         }
         BuildOutcome {
             source_paths,
@@ -586,33 +585,7 @@ fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publicati
         );
         return;
     }
-    if let Some(ref error_html) = state.error_html {
-        let body = inject_reload(error_html.as_bytes(), &state.revision);
-        write_response(
-            &mut stream,
-            500,
-            "Internal Server Error",
-            "text/html; charset=utf-8",
-            &body,
-            None,
-            method == "HEAD",
-        );
-        return;
-    }
-    let Some(ref dir) = state.dir else {
-        write_response(
-            &mut stream,
-            503,
-            "Service Unavailable",
-            "text/plain; charset=utf-8",
-            b"Building...",
-            None,
-            method == "HEAD",
-        );
-        return;
-    };
-
-    match resolve_request(dir, &state.routes, &raw_target) {
+    match resolve_request(&state, &raw_target) {
         Resolved::Redirect { status, location } => {
             if location.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 write_response(
@@ -671,8 +644,43 @@ enum Resolved {
     },
 }
 
-fn resolve_request(dir: &Path, routes: &[RouteRow], raw_target: &str) -> Resolved {
+fn resolve_request(state: &ActiveState, raw_target: &str) -> Resolved {
     let raw_path = raw_target.split('?').next().unwrap_or("/");
+    // A document can reach its inspector script after a rebuild. Only immutable
+    // scripts named by their own digest can come from a previous publication.
+    let retained_script = |dirs: &[PathBuf]| {
+        let hash = raw_path.strip_prefix("/regions/")?.strip_suffix(".js")?;
+        if hash.len() != 43
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        dirs.iter().rev().find_map(|dir| {
+            let (path, body) = read_confined_file(dir, &raw_path[1..])?;
+            (exact_static_web::chunk_api::digest(&body) == hash).then(|| Resolved::File {
+                status: 200,
+                content_type: content_type_for(&path),
+                body,
+            })
+        })
+    };
+    if let Some(html) = &state.error_html {
+        return retained_script(&state.retained).unwrap_or_else(|| Resolved::File {
+            status: 500,
+            content_type: "text/html; charset=utf-8",
+            body: html.as_bytes().to_vec(),
+        });
+    }
+    let Some((dir, previous)) = state.retained.split_last() else {
+        return Resolved::File {
+            status: 503,
+            content_type: "text/plain; charset=utf-8",
+            body: b"Building...".to_vec(),
+        };
+    };
+    let routes = &state.routes;
     let file = |name: &str, status| {
         read_confined_file(dir, name).map(|(path, body)| Resolved::File {
             status,
@@ -696,7 +704,7 @@ fn resolve_request(dir: &Path, routes: &[RouteRow], raw_target: &str) -> Resolve
     let rel = if path.is_empty() { "index.html" } else { &path };
     let ext = Path::new(rel).extension().unwrap_or_default();
     let html = ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm");
-    let direct = || file(rel, 200);
+    let direct = || file(rel, 200).or_else(|| retained_script(previous));
     let pattern = || match_pattern(routes, raw_path).and_then(serve);
     // As in static publication, an escaped slash belongs to the parameter.
     if html || raw_path.contains("%2F") || raw_path.contains("%2f") {

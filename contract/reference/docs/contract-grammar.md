@@ -83,7 +83,7 @@ others are called as functions.
 | `searchParam(entry, name)` | String | `searchParam(top(push(nav, "/item/7?tab=notes")), "tab")` is `"notes"` |
 | `fragment(entry)` | String: what the entry's location had after `#`, fragment-encoded as the browser's `hash` is, `""` when none. It is no part of the screen: `/item/7#moves` is the visit to `/item/7`, and a `push`, `replace` or `go` that changes only the fragment changes it on that visit. Written as `path("item", id) + "#moves"`, or `href="#moves"` on a `link` to the screen shown. Once the route's content has arrived, each host scrolls to the element with that `id` in the entry's route, as a browser scrolls to a fragment (`top`, or no such element: the route's top) | `fragment(top(push(nav, "/item/7#moves")))` is `"moves"` |
 | `sharedFiles(entry, name)` | `SharedFiles`: `{files: Picked[], dropped, pending}`, the files a received share carried, by the token in the entry's `name` parameter; `pending` counts those still being copied, and a token the host did not set this launch answers no files | `sharedFiles(top(nav), "files").files.length` is the count of shared files that have landed |
-| `t("key", name=value, …)` | Looks up text using the launch locale on iOS, Android, macOS and Linux. The web build refuses runtime lookups. | `t("greeting", name=user.name)` is the `greeting` string of the app's locale with `{name}` filled |
+| `t("key", name=value, …)` | Looks up text using the launch locale on iOS, Android, macOS and Linux, and the browser's language on the web. | `t("greeting", name=user.name)` is the `greeting` string of the app's locale with `{name}` filled |
 | `frame(id)` | `Geometry`, actions only; last layout where the viewer sees it, as `getBoundingClientRect`: in the viewport, every scroll offset and transform applied | `frame("card").height`, in an action, is the card's height as drawn |
 | `rangeFrame(id, start, end)` | `Geometry` (actions only). The web host reads `start` and `end` as UTF-16 offsets in a text control such as a `textarea` and returns the range's bounding rectangle. Equal offsets give the caret's rectangle. A missing control or a range past the text sets `unavailable`. Browsers without `createValueRange` measure a temporary text node and set `provisional`. | `rangeFrame("composer", caret, caret)`, in an action, is where a mention popover goes |
 | `measure("id")` | `Geometry`, actions only; literal id, the border box as if `height` were `auto`, other styles kept (padding, border, `min-height`, `max-height`, insets): 0 for a bare box whose children are all absolutely positioned (a navigation root); `frame` is the laid-out box | `measure("note").height`, in an action, is the note's natural height |
@@ -248,7 +248,7 @@ Exact 3 runtimes do not yet execute all of them:
   `formatNumber`, and `formatDay` currently accept the default `en-US` locale only.
 - **Static web compiler (`web/`)** — For expressions that run in the browser,
   the compiler refuses `sin`, `cos`, `depth`, `params`,
-  `formatDecimal`, `calendarDiff`, `t`, `elementFromPoint`,
+  `formatDecimal`, `calendarDiff`, `elementFromPoint`,
   `elementsFromPoint`, and `sharedFiles`.
   Live `formatNumber` calls support all four styles, including an optional
   fraction digit count for `"decimal"`. Like `formatTime`, `formatDate` and

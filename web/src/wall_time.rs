@@ -1,8 +1,5 @@
 //! The browser supplies the same launch and place record as the native clock.
-use crate::{
-    plan::Plan,
-    resource::{quote, sources::value},
-};
+use crate::{plan::Plan, resource::sources::value};
 use exact_plan::{Opcode, ResourcesRow, TypeKind};
 use std::collections::BTreeSet;
 
@@ -181,14 +178,10 @@ pub(crate) fn sample(plan: &Plan) -> String {
     if fields.contains("formatLocale") || fields.contains("timeZone") {
         js.push_str("const format=Intl.DateTimeFormat().resolvedOptions();");
     }
-    let locale = if fields.contains("resolvedLocale") && !plan.locales.is_empty() {
-        let tags = plan
-            .locales
-            .iter()
-            .map(|row| quote(plan.str(row.name)))
-            .collect::<Vec<_>>()
-            .join(",");
-        js.push_str(&format!("const tags=[{tags}];let requested=navigator.language.toLowerCase(),resolved;while(requested){{resolved=tags.find(tag=>tag.toLowerCase()===requested);if(resolved)break;const end=requested.lastIndexOf('-');if(end<0)break;requested=requested.slice(0,end);}}"));
+    let locale = if crate::texts::clock_slot(plan).is_some() {
+        "$textsReady"
+    } else if fields.contains("resolvedLocale") && !plan.locales.is_empty() {
+        js.push_str(&crate::texts::lookup(plan));
         "resolved??tags[0]"
     } else {
         "''"

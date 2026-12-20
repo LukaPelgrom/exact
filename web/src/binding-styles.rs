@@ -5,11 +5,15 @@ use crate::{
     mode::{self, Ink, Tuples},
     plan::Plan,
     projection::styles::{disposition, Disposition},
-    resource::{quote, shadow_binding},
+    resource::quote,
 };
 use exact_kernel_style::{StyleId, StyleMask};
 use exact_plan::{BindingsId, BindingsRow};
 use std::collections::BTreeMap;
+
+fn shadow_binding(b: &BindingsRow) -> bool {
+    b.kind == exact_plan::BindingKind::Style && b.id == StyleId::BoxShadow as u16
+}
 
 pub(crate) fn live_choice(plan: &Plan, b: &BindingsRow) -> bool {
     b.kind == exact_plan::BindingKind::Style

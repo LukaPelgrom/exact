@@ -303,16 +303,24 @@ pub struct Links {
     pub native: Option<&'static native_tables::NativeTables>,
 }
 
-fn word_property(b: &exact_plan::BindingsRow) -> bool {
-    use crate::vocab::PropId;
-    b.kind == BindingKind::Prop
-        && (b.id == PropId::AccessibilityRole as u16
-            || b.id == PropId::SemanticTag as u16
-            || b.id == PropId::Type as u16
-            || cfg!(exact_native) && b.id == PropId::NavigationBar as u16)
+fn word_binding(b: &exact_plan::BindingsRow, native: bool) -> bool {
+    use crate::{sites::BindingKey, vocab::PropId::*};
+    button_size_binding(b)
+        || b.is_style(vocab::StyleId::PressHaptic)
+        || b.is_prop(Type)
+        || b.is_prop(SemanticTag)
+        || b.is_prop(AccessibilityRole)
+        || (native && b.is_prop(NavigationBar))
+        || (!native && (b.is_prop(NavigationDetent) || b.is_prop(NavigationGrabber)))
 }
+
 pub fn needs_property_words(p: &Plan) -> bool {
-    p.bindings.iter().any(|b| word_property(&b))
+    needs_property_words_for(p, cfg!(exact_native))
+}
+
+/// Native archives validate sheet words through their dialog table.
+pub fn needs_property_words_for(p: &Plan, native: bool) -> bool {
+    p.bindings.iter().any(|b| word_binding(&b, native))
 }
 
 fn binds_property(plan: &Plan, prop: crate::vocab::PropId) -> bool {
@@ -486,7 +494,7 @@ impl Links {
         let appkit = host == AdmissionHost::AppKit;
         let uikit = native_tables::uikit_scene(host, self.style_column);
         let apple = appkit || uikit;
-        let rotation = apple || preview || host == AdmissionHost::AndroidCanvas;
+        let rotation_and_gradient = apple || preview || host == AdmissionHost::AndroidCanvas;
         let clipboard_writer = self.property_mask & CLIPBOARD_WRITER != 0
             && (host.supports_clipboard()
                 || host == AdmissionHost::Portable && self.clipboard.is_some());
@@ -545,7 +553,7 @@ impl Links {
             }
             support::lookup_for(key, uikit, host)
                 .filter(|rule| {
-                    (rotation || !matches!(key, "style.rotate" | "style.rotate_axis"))
+                    (rotation_and_gradient || !matches!(key, "style.rotate" | "style.rotate_axis" | "style.background_image"))
                         && (host == AdmissionHost::UIKit || !matches!(rule, Lower::Paint(id) if *id == crate::vocab::StyleId::Filter as u16))
                         && (host != AdmissionHost::Portable || uikit || !matches!(rule, Lower::Style(p) if p.scroll_spacing()))
                         && (appkit || host == AdmissionHost::Gtk || !matches!(rule, Lower::Paint(id) if *id == crate::vocab::StyleId::CaretColor as u16))

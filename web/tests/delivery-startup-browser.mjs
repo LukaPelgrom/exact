@@ -1256,6 +1256,7 @@ describe('cold shell', () => {
       let witness;
       const server = Bun.serve({hostname:'127.0.0.1', port:0, async fetch(request) {
         const path = new URL(request.url).pathname;
+        if (path.startsWith('/regions/')) return routeScripts().region(join(output, mode), path);
         if (path === '/witness') {
           witness = await request.json();
           return new Response();
@@ -1264,10 +1265,9 @@ describe('cold shell', () => {
           attempts.push(path);
           return Response.json({rows:[{id:0, label:'Item 0'}]});
         }
-        const body = path === '/trigger'
+        return new Response(path === '/trigger'
           ? '<script type="speculationrules">{"prerender":[{"source":"list","urls":["/"]}]}</script>'
-          : html;
-        return new Response(body, {headers:{'content-type':'text/html'}});
+          : html, {headers:{'content-type':'text/html'}});
       }});
       // Attaching a page debugger causes Chromium to refuse prerendering.
       const {targetId} = await browser.cdp.send('Target.createTarget', {

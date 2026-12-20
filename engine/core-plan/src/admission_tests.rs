@@ -296,6 +296,35 @@ fn a_product_checks_each_nonempty_range_once_and_counts_every_reference() {
 }
 
 #[test]
+fn property_words_are_required_for_each_binding_that_reads_them() {
+    let missing = |node: &str| {
+        let plan = contract::compile(&format!("component App:\n  view:\n    {node}\n")).unwrap();
+        DYNAMIC
+            .admit_linked::<true, { DYNAMIC.selection() & !PROPERTY_WORDS }>(&plan)
+            .unwrap()
+            .missing
+            .get("property-words.unlinked")
+            .copied()
+            .unwrap_or(0)
+    };
+    let button = r#"button "OK""#;
+    let dialog = r#"dialog id="sheet""#;
+    for (node, attribute, required) in [
+        (button, r#"-exact-control-size="small""#, true),
+        ("view", r#"-exact-press-haptic="none""#, true),
+        (dialog, r#"navigationDetent="medium""#, !cfg!(exact_native)),
+        (dialog, r#"navigationGrabber="hidden""#, !cfg!(exact_native)),
+        ("view", "width=44", false),
+    ] {
+        assert_eq!(
+            missing(&format!("{node} {attribute}")),
+            missing(node) + usize::from(required),
+            "{attribute}"
+        );
+    }
+}
+
+#[test]
 fn routed_grabbers_are_portable_and_require_closed_values() {
     let source = r#"routes nav:
   home "/":

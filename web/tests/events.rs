@@ -108,6 +108,53 @@ fn plain_toggle_button_passes_web_admission() {
 }
 
 #[test]
+fn event_payloads_only_require_a_picker_for_a_drop_that_takes_files() {
+    let source = r#"component App:
+  state count = 0
+  action receive(e: DragEvent):
+    count = count + e.files.length
+  view:
+    column drop=receive:
+      text count.toString()
+"#;
+    let (temp, result) = build_source(source);
+    assert_ne!(result.exit_code, 0);
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|d| d.message.contains("pickFiles")),
+        "{:?}",
+        result.findings
+    );
+    let app = temp.path().join("app");
+    std::fs::write(
+        app.join("app.contract"),
+        source
+            .replace("(e: DragEvent)", "")
+            .replace("e.files.length", "1"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"app":{"id":"dev.example.drop","name":"Drop"},"modules":["app-sources"]}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("app.ts"), "export const unused = 1").unwrap();
+    let out = temp.path().join("plain");
+    let result = exact_static_web::build_unmeasured(&exact_static_web::Build {
+        app,
+        out: out.clone(),
+        development: false,
+        fragment: None,
+    });
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+    assert!(html.contains("dragover"));
+    assert!(!out.join("exact-modules.mjs").exists());
+}
+
+#[test]
 fn wheel_observer_publishes_without_commands_or_resources() {
     let html = published_html(
         r#"component App:

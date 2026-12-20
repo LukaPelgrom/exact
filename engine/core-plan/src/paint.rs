@@ -735,6 +735,7 @@ impl PaintRows {
         (0..plan.nodes.len() as u32).any(|id| (self.prepare_node)(self, plan, &mut cache, id) >= 2)
     }
 
+    #[cfg(any(test, not(exact_core_no_std)))]
     pub(crate) fn reads_body(&self, plan: &Plan, id: u32) -> bool {
         self.body_dependency(plan, id, &mut BodyReads::new())
     }

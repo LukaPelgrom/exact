@@ -3,6 +3,10 @@ use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use exact_core::{scene_delta::Field, style_ir::StylePropId};
 use exact_plan::{Plan, Value};
 
+pub(crate) fn entry<'p>(p: &'p Plan, name: &str) -> Option<&'p exact_plan::ThemeRow> {
+    p.theme.iter().find(|r| p.str(r.name) == name)
+}
+
 fn is_hex(s: &str) -> bool {
     s.strip_prefix('#')
         .is_some_and(|hex| matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -12,8 +16,7 @@ fn is_hex(s: &str) -> bool {
 /// literal or a `light-dark(#hex, #hex)` pair, as the current engine's row setter reads
 /// the name with the plan's theme bound.
 pub fn colour<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
-    fixed_colour(p, row)
+    fixed_colour(p, entry(p, name)?)
 }
 
 fn fixed_colour<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option<&'p str> {
@@ -30,7 +33,7 @@ fn fixed_colour<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option<&'p str> 
 /// A fixed `family` theme entry (`kind == 6`): its raw stack string when it varies by no axis
 /// and resolves to a declared stack in `plan.stacks`.
 pub fn family<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     if row.kind != 6 || row.slices.len != 0 || !p.str(row.role).is_empty() {
         return None;
     }
@@ -40,7 +43,7 @@ pub fn family<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
 
 /// A number or length literal, including a single base name for the column reader.
 pub fn fixed_scalar<'p>(p: &'p Plan, name: &str) -> Option<(u8, &'p str)> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     match row.kind {
         1 | 2 => Some((row.kind, fixed_style(p, row, true)?)),
         _ => None,
@@ -77,7 +80,7 @@ pub(crate) fn fixed_style<'p>(
 
 /// A fixed colour, length, number or box shadow.
 pub fn fixed_literal<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     if row.kind == 0 {
         fixed_colour(p, row)
     } else {
@@ -126,10 +129,7 @@ pub fn rows<const FULL: bool>(p: &Plan, rows: &mut [exact_core::keyed::tree::Nod
 
 /// Any theme entry's default value by name (colours, lengths, numbers, font families).
 pub fn any_token<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    p.theme
-        .iter()
-        .find(|r| p.str(r.name) == name)
-        .map(|r| p.str(r.value))
+    entry(p, name).map(|r| p.str(r.value))
 }
 
 /// Full theme link admitting all token kinds and axes for development/origin hosts.

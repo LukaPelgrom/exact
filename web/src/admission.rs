@@ -363,10 +363,9 @@ pub(crate) fn admit(
     }
 }
 
-/// Whether the document changes without navigation input, so every route keeps the live
-/// session: a clock ticks, or the account's login can change.
+/// A clock tick, login or language change can update a route without navigation.
 pub(crate) fn live(plan: &Plan) -> bool {
-    clock::enabled(plan) || auth::declared(plan)
+    clock::enabled(plan) || auth::declared(plan) || crate::texts::enabled(plan)
 }
 
 pub(crate) fn account_sources(

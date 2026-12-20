@@ -46,6 +46,19 @@ test('classic scripts read declarations available in document order', () => {
   }
 });
 
+test('a shared classic script runs in document order and its file is examined', () => {
+  const path = 'regions/' + 'a'.repeat(43) + '.js';
+  const html = `<script>const first=1</script><script src="/${path}"></script><script>const last=second</script>`;
+  const files = new Map([['index.html', html], [path, 'const second=first']]);
+  const failures = [];
+  expect(scan(files, 'site', failures).scripts).toBe(3);
+  expect(failures).toEqual([]);
+  files.set(path, 'const second=last');
+  scan(files, 'site', failures);
+  expect(failures).toEqual([`site/index.html: /${path}: last`]);
+  expect(inspect(html, () => undefined).errors).toContain(`/${path}: missing region file`);
+});
+
 test('region modules named by the import map are read each in its own module scope', () => {
   const template = '/regions/' + 'a'.repeat(43) + '.js';
   const continuation = '/regions/' + 'b'.repeat(43) + '.js';
@@ -134,7 +147,7 @@ async function readPublication(directory) {
   return new Map(await Promise.all(paths.map(async path => [path, await readFile(join(directory, path))])));
 }
 
-// Reads a module a document's import map names; `assets` maps each URL to the file read.
+// Record the file read for each script URL in this document.
 function regionReader(files, document) {
   const assets = new Map();
   const read = path => {
@@ -167,7 +180,7 @@ function scan(files, label, failures) {
     documents++;
     const read = regionReader(files, path);
     const result = inspect(bytes.toString(), read);
-    for (const [url, kind] of result.modules) if (read.assets.has(url)) loaded.set(read.assets.get(url), kind);
+    for (const [url, file] of read.assets) loaded.set(file, result.modules.get(url) ?? 'classic');
     scripts += result.scripts;
     for (const error of result.errors) failures.push(label + '/' + path + ': ' + error);
   }
@@ -175,7 +188,8 @@ function scan(files, label, failures) {
     if (path.endsWith('.js') && !loaded.has(path)) failures.push(label + '/' + path + ': region file not examined');
   if (!documents || !scripts) failures.push(label + ': no publication scripts examined');
   const continuations = [...loaded.values()].filter(kind => kind === 'continuation').length;
-  return { documents, scripts, templates: loaded.size - continuations, continuations };
+  const templates = [...loaded.values()].filter(kind => kind === 'template').length;
+  return { documents, scripts, templates, continuations };
 }
 
 function onlyHelperAdded(before, after, missing) {

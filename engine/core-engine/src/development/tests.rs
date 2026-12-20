@@ -182,6 +182,45 @@ fn preview_cannot_answer_a_url_request_or_present_a_share_sheet() {
 }
 
 #[test]
+fn hostless_engines_carry_a_gradient_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = compile(
+        &dir,
+        r#"component App:
+  state warm = true
+  action flip:
+    warm = !warm
+  view:
+    main width="100%" height="100%":
+      column testId="fixed" background-image="linear-gradient(90deg, #c8102e, #1d4ed8)":
+        button "Flip" press=flip testId="flip"
+      column testId="bound" background-image=(warm ? "linear-gradient(#f97316, #facc15)" : "none"):
+        text "Two"
+"#,
+    );
+    let first_stop = |engine: &CoreEngine, name: &str| {
+        let session = engine.session.as_ref().unwrap();
+        let id = session.target(name).unwrap();
+        let row = session.reader().get(id).unwrap();
+        let declaration = session.node_site(id).unwrap();
+        session
+            .style_reader()
+            .paint(declaration.0, &row, [0.; 2])
+            .and_then(|paint| paint.gradient)
+            .map(|fill| fill.ramps[0][0][1])
+    };
+    let mut engine = CoreEngine::compiled(&app, 1).unwrap();
+    engine.open("/").unwrap();
+    assert_eq!(first_stop(&engine, "fixed"), Some(0xc8102eff));
+    assert_eq!(first_stop(&engine, "bound"), Some(0xf97316ff));
+    let node = find(&mut engine, "flip");
+    assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    assert_eq!(first_stop(&engine, "fixed"), Some(0xc8102eff));
+    assert_eq!(first_stop(&engine, "bound"), None);
+}
+
+#[test]
 fn clipboard_package_writes_share_the_committed_command_order() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("app.contract");

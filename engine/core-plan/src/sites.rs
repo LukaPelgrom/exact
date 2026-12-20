@@ -482,6 +482,7 @@ pub(super) fn control_sizing<const SELECT: u32>(
                 .is_some_and(|id| p.str(StrId(id)) == "-exact-grouped-switch-size");
     }
     BUTTON_METRICS
+        && SELECT & crate::PROPERTY_WORDS != 0
         && button(p, n)
         && button_sizes(p, b, |_| {})
         && node_bindings(p, n).all(|style| {

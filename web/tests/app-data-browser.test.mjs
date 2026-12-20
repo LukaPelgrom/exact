@@ -795,6 +795,7 @@ test('a hidden file picker sends typed metadata and saves via its app host', asy
       await page.getByRole('button', { name: 'Attach' }).click();
       await (await chooser).setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('memo') });
     }
+    expect(readFileSync(join(site, 'index.html'), 'utf8').includes('dataTransfer')).toBe(false);
     await pick('retired.txt');
     const toggle = page.getByRole('button', { name: 'Toggle picker' });
     await toggle.click();
@@ -806,6 +807,94 @@ test('a hidden file picker sends typed metadata and saves via its app host', asy
     await page.getByText('memo.txt text/plain').waitFor();
     await page.waitForFunction(() => window.saved);
     expect(await page.evaluate(() => window.saved)).toEqual([['picked', 'memo.txt']]);
+  } finally {
+    await browser?.close();
+    rmSync(app, { recursive: true, force: true });
+  }
+}, 30000);
+
+test('a file drop reaches only the nearest mounted receiver when the picker loads', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-drop-'));
+  const site = join(app, 'site');
+  let browser;
+  try {
+    mkdirSync(join(app, 'modules/web'), { recursive: true });
+    writeFileSync(join(app, 'modules/web/index.mjs'), `await new Promise(resolve => window.enablePicker = resolve);
+    export function implementation() {
+      const files = new Map();
+      window.picked = [];
+      return {
+        pickFiles: list => Array.from(list, f => {
+          const path = 'doc:/' + (files.size + 1);
+          files.set(path, f);
+          window.picked.push(f.name);
+          return { path, name: f.name, type: f.type, size: f.size };
+        }),
+        saveFile: (path, name) => (window.saved ??= []).push([files.get(path).name, files.get(path).size, name]),
+      }
+    }`);
+    writeFileSync(join(app, 'app.json'), JSON.stringify({ app: { id: 'dev.example.drop', name: 'Drop' }, modules: ['app-sources'] }));
+    writeFileSync(join(app, 'app.contract'), `component App:
+  state result = ""
+  state shown = true
+  action toggle:
+    shown = !shown
+  action got(zone: string, e: DragEvent):
+    let detail = zone + " " + e.files.join(",") + " " + e.types.join(",") + " " + e.offsetX.toString() + "," + e.offsetY.toString()
+    result = detail + " " + e.clientX.toString() + "," + e.clientY.toString() + (e.shiftKey && !e.ctrlKey && e.altKey && !e.metaKey ? " shift-alt" : "")
+    match first(e.files)
+      case some(p)
+        saveFile("files", p, "copy.txt")
+      case none
+  view:
+    column:
+      button "Toggle" height=44 press=toggle
+      if shown:
+        column padding=10 drop=got("outer"):
+          column width=200 height=200 testId="zone" drop=got("inner")
+      text result testId="result"
+`);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, site, browser);
+    const zone = page.getByTestId('zone');
+    const client = await page.context().newCDPSession(page);
+    async function drop(names) {
+      const box = await zone.boundingBox();
+      const x = box.x + 20, y = box.y + 30;
+      const files = names.map(name => join(app, name));
+      for (const path of files) writeFileSync(path, 'memo');
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await client.send('Input.dispatchDragEvent', {
+          type, x, y, modifiers: 9, data: { items: [], files, dragOperationsMask: 1 },
+        });
+      }
+      return [x, y];
+    }
+    await drop(['retired.txt']);
+    const toggle = page.getByRole('button', { name: 'Toggle' });
+    await toggle.click();
+    await zone.waitFor({ state: 'detached' });
+    await toggle.click();
+    await zone.evaluate(node => {
+      for (const type of ['dragover', 'drop']) {
+        node.addEventListener(type, e => { window[type] = e.defaultPrevented; }, { once: true });
+      }
+    });
+    const point = await drop(['memo.txt', 'second.txt']);
+    expect(await page.evaluate(() => [window.dragover, window.drop])).toEqual([true, true]);
+    await page.waitForFunction(() => typeof window.enablePicker === 'function');
+    await page.evaluate(() => window.enablePicker());
+    await page.waitForFunction(() => window.saved);
+    expect(await page.evaluate(() => [window.picked, window.saved])).toEqual([
+      ['memo.txt', 'second.txt'], [['memo.txt', 4, 'copy.txt']],
+    ]);
+    expect(await page.getByTestId('result').textContent()).toBe(`inner doc:/1,doc:/2 Files 20,30 ${point} shift-alt`);
+    expect(await zone.evaluate(node => {
+      const transfer = new DataTransfer();
+      transfer.setData('text/plain', 'a native text edit');
+      return ['dragover', 'drop'].map(type =>
+        node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })));
+    })).toEqual([true, true]);
   } finally {
     await browser?.close();
     rmSync(app, { recursive: true, force: true });

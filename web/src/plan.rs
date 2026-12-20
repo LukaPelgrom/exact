@@ -152,7 +152,6 @@ type ChildrenIndex = BTreeMap<(Option<u32>, Option<u32>), Children>;
 
 #[derive(Default)]
 pub(crate) struct ViewIndex {
-    pub(crate) selection_table: OnceLock<Result<Box<exact_style::SelectionTable>, String>>,
     pub(crate) url_prelude: [OnceLock<String>; 2],
     pub(crate) has_navigate_handler: OnceLock<bool>,
     pub(crate) has_href: OnceLock<bool>,

@@ -334,6 +334,7 @@ pub(crate) fn script(
         }
         js.push_str(&session);
     }
+    js.push_str(&crate::texts::runtime(plan));
     let persisted_slots = crate::web_persist::eligible_slots(plan, census, &reached);
     if !persisted_slots.is_empty() {
         js.push_str(&crate::web_persist::runtime(
@@ -1264,15 +1265,6 @@ pub(crate) fn script(
             .map(|id| plan.str(plan.slots[*id as usize].name))
             .collect();
         let state_schema = exact_plan_observe::state_schema(plan)?;
-        let (sites, styles) = if census.edit_only {
-            ("[]".into(), "{}".into())
-        } else {
-            (
-                esc(&serde_json::to_string(&census.sites).unwrap()),
-                esc(&serde_json::to_string(&census.styles).unwrap()),
-            )
-        };
-        let sites = host::inspector_sites(sites);
         let targets = esc(&serde_json::to_string(&(&res_names, &mut_names)).unwrap());
         let state_schema = esc(&serde_json::to_string(&state_schema).unwrap());
         let slots_js = esc(&serde_json::to_string(&held).unwrap());
@@ -1280,11 +1272,7 @@ pub(crate) fn script(
             js,
             "const hostSlots={slots_js},hostTargets={targets},hostStateSchema={state_schema};"
         );
-        let start = js.len();
-        let _ = write!(js, "let hostSites={sites};const hostStyles={styles};");
-        if census.edit_scripts.is_some() {
-            edit_tables = Some(start..js.len());
-        }
+        let inline = js.len();
         host::push_host_style_schema(plan, &mut js);
         js.push_str(if routed {
             "const hostURL=()=>routeTop()[2];function hostOpen(raw){let url;try{url=routeURL(raw,true).url;}catch(error){return {Err:error};}const result=turn(()=>{nav=routeMove(hostApplied?'go':'open',nav,url);});if(result==='CommitRefused')throw turn.error;return {Ok:url};}"
@@ -1296,6 +1284,7 @@ pub(crate) fn script(
             host_runtime(plan, census, reply_cause)?,
             crate::shapes::HOST,
         )?);
+        edit_tables = host::install_inspector(census, &mut js, inline);
         if routed {
             js.push_str("r.routeCheck.open=raw=>{const result=hostOpen(raw);if(result.Err)throw result.Err;return verdict;};");
         }
@@ -1491,6 +1480,7 @@ pub(crate) use gates::{
 mod host;
 #[cfg(test)]
 pub(crate) use host::template_tests::{full_transaction, plan_transaction};
+pub(crate) use host::Inspector;
 pub(crate) use host::{check_local_delivery, replace_many, request};
 use host::{
     checkpoint, host_runtime, local_request_rows, reply_recovery, route_turn,

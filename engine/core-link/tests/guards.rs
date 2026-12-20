@@ -256,19 +256,55 @@ fn empty_panel_guards_require_the_selected_calls_on_kept_rows() {
     assert_eq!(refused(&unsupported), COMPUTED);
 }
 
+fn mask(links: &str) -> u32 {
+    links
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("property_mask: "))
+        .and_then(|mask| mask.trim_end_matches(',').parse().ok())
+        .unwrap_or_else(|| panic!("{links}"))
+}
+
+#[test]
+fn property_words_follow_the_target_archive() {
+    use exact_core_plan::PROPERTY_WORDS;
+    for (attribute, portable, native) in [
+        ("", false, false),
+        (r#"navigationBar="none""#, false, true),
+        (r#"navigationGrabber="hidden""#, true, false),
+        (r#"-exact-press-haptic="none""#, true, true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"routes nav:
+  home "/":
+    detail "/detail" modal-on-compact
+component App:
+  view:
+    view navigationBack="back":
+      view navigationKey="1" {attribute}:
+        text "Detail"
+"#
+        ))
+        .unwrap();
+        let selected = |links: String| mask(&links) & PROPERTY_WORDS != 0;
+        let current = selected(exact_core_link::emit(&plan).unwrap());
+        assert_eq!(
+            current,
+            if cfg!(exact_native) { native } else { portable },
+            "{attribute}"
+        );
+        for emit in [exact_core_link::emit_uikit, exact_core_link::emit_appkit] {
+            let links = emit(&plan, false, false, true, false).unwrap();
+            assert_eq!(selected(links), native, "{attribute}");
+        }
+    }
+}
+
 /// The product generator selects the block only for a plan whose guard calls: the links
 /// it emits hold the block's bit in their mask and in their region link, and name the
 /// binder and the baked values that admit the call; a plan whose `display` is a literal,
 /// or is bound to a slot, is given none of the three.
 #[test]
 fn the_generator_selects_the_block_only_for_a_plan_whose_guard_calls() {
-    let mask = |links: &str| {
-        let mask = links
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("property_mask: "))
-            .and_then(|mask| mask.trim_end_matches(',').parse::<u32>().ok());
-        mask.unwrap_or_else(|| panic!("{links}"))
-    };
     let block = exact_core_plan::GUARD_CALLS;
     let selected = [
         "exact_core_plan::bind_guarded_style".to_owned(),

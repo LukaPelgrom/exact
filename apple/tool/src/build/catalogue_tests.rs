@@ -1,4 +1,5 @@
 use super::*;
+use inputs::lockfile_config;
 
 #[path = "catalogue_recipe_runner_tests.rs"]
 mod recipe_runner_tests;
@@ -269,26 +270,16 @@ fn catalogue_store_reuses_and_repairs_an_archive() {
 #[ignore = "reads the selected Cargo, Rust and iPhone SDK inputs"]
 fn catalogue_keys_select_the_changed_archive_inputs() {
     use std::time::Instant;
+    let base = Catalogue::load(false).unwrap();
+    assert_eq!(base.inputs.bypass, None);
+    assert_eq!(base.entries.len(), 50);
     let compare = |path: &str, expected: usize| {
         let started = Instant::now();
-        let base = Catalogue::load(false).unwrap();
-        assert!(
-            base.inputs.bypass.is_none(),
-            "catalogue bypassed for {path}: {:?}",
-            base.inputs.bypass
-        );
         let mut changed_inputs = 0;
         let edited = Catalogue::load_with(false, |file| {
             let mut bytes = fs::read(file)?;
             if file.ends_with(path) {
-                let edit: &[u8] = if path.ends_with(".toml") {
-                    b"\n# changed archive input\n"
-                } else if path.ends_with(".json") {
-                    b"\n "
-                } else {
-                    b"\n// changed archive input\n"
-                };
-                bytes.extend_from_slice(edit);
+                bytes.push(b'\n');
             }
             Ok(bytes)
         })
@@ -304,7 +295,6 @@ fn catalogue_keys_select_the_changed_archive_inputs() {
                 }
             }
         }
-        assert_eq!(base.entries.len(), 50);
         assert_eq!(changed_inputs, expected, "{path}");
         eprintln!(
             "{path}: {changed_inputs} misses, {} hits, {:?}",
@@ -313,6 +303,7 @@ fn catalogue_keys_select_the_changed_archive_inputs() {
         );
     };
 
+    compare("apple/inset_readers.rs", 50);
     compare("apple/transport/carrier.rs", 46);
     compare("apple/transport/tests/bridge.rs", 46);
     compare("scene/src/lib.rs", 50);
@@ -348,15 +339,10 @@ fn catalogue_keys_select_the_changed_archive_inputs() {
             .zip(&edited.entries)
             .filter(|(base, edited)| {
                 assert_eq!(base.archive, edited.archive);
-                let moved = base.key != edited.key;
-                if moved {
-                    assert_ne!(
-                        package(&base.args).unwrap(),
-                        "exact-num",
-                        "Cargo.lock {what} moved the independent archive"
-                    );
+                if package(&base.args).unwrap() == "exact-num" {
+                    assert_eq!(base.key, edited.key, "Cargo.lock {what}");
                 }
-                moved
+                base.key != edited.key
             })
             .count();
         assert_eq!(changed, expected, "Cargo.lock {what}");
@@ -680,6 +666,7 @@ fn catalogue_configuration_is_keyed_by_position_and_contents() {
             &|p| fs::read(p),
             Some(user.clone()),
             &inputs::compiler_loader(),
+            Some(&checkout.join("Cargo.lock")),
         )
         .unwrap()
     };
@@ -754,7 +741,7 @@ fn catalogue_cargo_records_reject_an_undeclared_environment_input() {
         use std::ffi::OsStr;
         let roots = [Path::new("/toolchain"), Path::new("/sdk")];
         assert_eq!(
-            inputs::environment_bypass(OsStr::new(name), OsStr::new(value), roots),
+            inputs::environment_bypass(OsStr::new(name), OsStr::new(value), roots, None),
             Some(reason)
         );
     }
@@ -776,13 +763,6 @@ pub(super) fn fixture_host() -> Result<String> {
         .lines()
         .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
         .ok_or_else(|| "rustc -vV did not report a host".into())
-}
-
-fn lockfile_config(path: &Path) -> String {
-    format!(
-        "resolver.lockfile-path={}",
-        toml::Value::String(path.display().to_string())
-    )
 }
 
 pub(super) fn fixture_manifest(manifest: &Path) -> Vec<String> {
@@ -1197,9 +1177,10 @@ fn catalogue_miss_refuses_an_unkeyed_include_and_build_script_file() {
 }
 
 #[test]
-fn catalogue_refuses_response_files_and_external_build_directories() {
+fn catalogue_refuses_untracked_cargo_inputs() {
     use std::ffi::OsStr;
     let roots = [Path::new("/toolchain"), Path::new("/sdk")];
+    let lock = Path::new("/app/Cargo.lock");
     for (name, value, reason) in [
         ("RUSTFLAGS", "-C link-arg=@flags.rsp", "response file flags"),
         (
@@ -1212,42 +1193,40 @@ fn catalogue_refuses_response_files_and_external_build_directories() {
             "/outside",
             "external Cargo build directory",
         ),
+        (
+            "CARGO_RESOLVER_LOCKFILE_PATH",
+            "/other/Cargo.lock",
+            "external Cargo lockfile",
+        ),
         ("ICU4X_DATA_DIR", "/outside", "external ICU data directory"),
     ] {
         assert_eq!(
-            inputs::environment_bypass(OsStr::new(name), OsStr::new(value), roots),
+            inputs::environment_bypass(OsStr::new(name), OsStr::new(value), roots, Some(lock)),
             Some(reason),
             "{name}"
         );
     }
-    for (recipe, expected) in [
+    let own = lockfile_config(lock);
+    let external = Some("unkeyed recipe Cargo configuration");
+    let response = Some("response file flags");
+    let recipe = |config: &str| strings(&["rustc", "--config", config]);
+    for (config, expected) in [
+        ("build.rustflags=['-C','link-arg=@flags.rsp']", response),
         (
-            strings(&["rustc", "--", "@flags.rsp"]),
-            Some("response file flags"),
-        ),
-        (
-            strings(&[
-                "rustc",
-                "--config",
-                "build.rustflags=['-C','link-arg=@flags.rsp']",
-            ]),
-            Some("response file flags"),
-        ),
-        (
-            strings(&["rustc", "--config", "build.build-dir='/outside'"]),
+            "build.build-dir='/outside'",
             Some("external Cargo build directory"),
         ),
-        (
-            strings(&[
-                "rustc",
-                "--config",
-                "build.rustflags=['--cfg','exact_native']",
-            ]),
-            None,
-        ),
+        ("build.rustflags=['--cfg','exact_native']", None),
+        (&own, None),
+        (&lockfile_config(Path::new("/other/Cargo.lock")), external),
+        (&format!("{own}\nnet.offline=true"), external),
     ] {
-        assert_eq!(inputs::recipe_bypass(&recipe), expected, "{recipe:?}");
+        assert_eq!(inputs::recipes_bypass(&[recipe(config)], lock), expected);
     }
+    let mixed = [recipe(&own), recipe(RELEASE_CONFIG)];
+    assert_eq!(inputs::recipes_bypass(&mixed, lock), external);
+    let flags = strings(&["rustc", "--", "@flags.rsp"]);
+    assert_eq!(inputs::recipes_bypass(&[flags], lock), response);
 }
 
 #[test]

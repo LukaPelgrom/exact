@@ -32,10 +32,19 @@ fn both_scene_archives_key_the_shared_generator() {
 }
 
 #[test]
-fn core_plan_keys_the_clipboard_identity_it_compiles() {
-    assert!(
-        declared_sources("exact-core-plan").contains(&"modules/packages/clipboard/src/identity.rs")
-    );
+fn archives_key_shared_modules_outside_their_source_directories() {
+    for (package, source) in [
+        (
+            "exact-core-plan",
+            "modules/packages/clipboard/src/identity.rs",
+        ),
+        ("exact-apple-session", "apple/inset_readers.rs"),
+    ] {
+        assert!(
+            declared_sources(package).contains(&source),
+            "{package}: {source}"
+        );
+    }
 }
 
 #[test]
@@ -68,15 +77,24 @@ fn dispatched_test_loader_prefix_leaves_explicit_overrides_keyed() {
 }
 
 #[test]
-fn release_metadata_refuses_resolution_overrides() {
+fn catalogue_refuses_resolution_overrides_in_cargo_files() {
     let release = include_str!("../../../../toolchain/device/release.toml");
-    let tool_roots = [Path::new(""), Path::new("")];
-    assert_eq!(config_bypass(release.as_bytes(), tool_roots, true), None);
+    let roots = [Path::new(""); 2];
+    assert_eq!(config_bypass(release.as_bytes(), roots, true, None), None);
     let seed = format!("paths = [\"alternate\"]\n{release}");
     assert_eq!(
-        config_bypass(seed.as_bytes(), tool_roots, true),
+        config_bypass(seed.as_bytes(), roots, true, None),
         Some("release configuration may change Cargo metadata")
     );
+
+    let config = b"[resolver]\nlockfile-path = '/app/Cargo.lock'";
+    let inherited = |lock| config_bypass(config, roots, false, lock);
+    assert_eq!(
+        inherited(Some(Path::new("/other/Cargo.lock"))),
+        Some("external Cargo lockfile")
+    );
+    assert_eq!(inherited(Some(Path::new("/app/Cargo.lock"))), None);
+    assert_eq!(inherited(None), None);
 }
 
 #[test]
@@ -152,7 +170,7 @@ fn metadata_follows_recipe_override_and_classifies_its_local_source() {
     )
     .unwrap();
     assert_eq!(
-        config_bypass(&fs::read(&config).unwrap(), [Path::new(""); 2], false),
+        config_bypass(&fs::read(&config).unwrap(), [Path::new(""); 2], false, None),
         Some("Cargo configuration overrides dependency paths")
     );
     let mut recipe = lock_fixture(&manifest);

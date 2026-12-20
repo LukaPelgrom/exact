@@ -15,7 +15,7 @@ const globals = new Set(`
 
 // A document's classic scripts share one global scope, in document order. The
 // region modules its import map authenticates are each read in a module scope of
-// their own, after every inline script: their free names must be globals. This
+// their own, after every classic script: their free names must be globals. This
 // walks lexical scopes and does not execute code. The guard exceptions follow
 // direct calls, parameter writes and indexed reads within one script or module.
 
@@ -58,7 +58,7 @@ function noMutationWrite(test, current) {
     writeIndex(test.left.property, current);
 }
 
-// `readRegion(url)` returns the text of a module the document's import map names.
+// readRegion returns the text of a published classic script or region module.
 export function inspect(html, readRegion) {
   const root = scope(null, true);
   const failed = new Set(), modules = new Map();
@@ -326,7 +326,7 @@ export function inspect(html, readRegion) {
   }
 
   for (const [, attributes, source] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-    if (/\bsrc\s*=/i.test(attributes) || /\btype\s*=\s*["']?(?:application\/json|application\/ld\+json)/i.test(attributes)) continue;
+    if (/\btype\s*=\s*["']?(?:application\/json|application\/ld\+json)/i.test(attributes)) continue;
     // An import map is data: it names, by URL, every module the document may load.
     if (/\btype\s*=\s*["']?importmap\b/i.test(attributes)) {
       try {
@@ -336,9 +336,18 @@ export function inspect(html, readRegion) {
       }
       continue;
     }
-    scripts++;
     const module = /\btype\s*=\s*["']?module\b/i.test(attributes);
-    check(() => parseAst(source), module ? scope(root, true) : root);
+    const src = attributes.match(/\bsrc\s*=\s*["']?([^"'\s>]+)/i)?.[1];
+    if (src && (module || !readRegion || !/^\/regions\/[\w-]{43}\.js$/.test(src))) continue;
+    const text = src ? readRegion(src) : source;
+    if (text === undefined) {
+      diagnostic('missing region file', src);
+      continue;
+    }
+    scripts++;
+    asset = src;
+    check(() => parseAst(text), module ? scope(root, true) : root);
+    asset = undefined;
   }
   for (const url of [...modules.keys()].sort()) {
     if (!readRegion) break;

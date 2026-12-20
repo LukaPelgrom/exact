@@ -1,12 +1,8 @@
 use super::{
-    build, fs, json, prepare_native, root, walk_with_capture, Options, PathBuf, Result, Simulator,
+    build, fixture, json, prepare_native, walk_with_capture, Options, PathBuf, Result, Simulator,
 };
 
 fn source(fit: &str, paint: bool) -> PathBuf {
-    let directory = root().join(format!(
-        "target/navigation-phase/viewport-work-{fit}-{paint}"
-    ));
-    fs::create_dir_all(&directory).unwrap();
     let mut contract = String::from("routes nav\n  home \"/\"\n");
     for i in 1..8 {
         contract += &format!("{}r{i} \"/r{i}\"\n", "  ".repeat(i + 1));
@@ -33,14 +29,7 @@ fn source(fit: &str, paint: bool) -> PathBuf {
         column width=1 height=1 position="absolute"
 "#
     );
-    let path = directory.join("app.contract");
-    fs::write(&path, contract).unwrap();
-    fs::copy(
-        root().join("apps/hello/app.json"),
-        directory.join("app.json"),
-    )
-    .unwrap();
-    path
+    fixture(&format!("viewport-work-{fit}-{paint}"), &contract)
 }
 
 #[test]
@@ -192,11 +181,7 @@ fn status_bar_samples_refuse_a_late_or_missing_move() {
 }
 
 fn check_bars(device: &mut Simulator, app: &str, contract: &str) -> Result<()> {
-    let dir = root().join("target/navigation-phase").join(app);
-    fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("app.contract");
-    fs::write(&source, contract).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), dir.join("app.json")).unwrap();
+    let source = fixture(app, contract);
     let product = build::build_app_from(
         Options {
             simulator: true,

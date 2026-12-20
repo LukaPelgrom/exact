@@ -405,21 +405,39 @@ final class Observe: XCTestCase {
   }
 
   @MainActor
-  func testHoldConsumesButtonPress() {
+  func testCommittedGesturesConsumeButtonPress() {
+    continueAfterFailure = false
     let app = XCUIApplication(bundleIdentifier: "org.exact.skeleton.hold-press-core.release")
     app.launch()
     defer { app.terminate() }
 
+    func checkTotals(taps: Int, holds: Int, swipes: Int) {
+      // Read on a later press to include any touchUpInside sent after the gesture.
+      app.buttons["Read totals"].tap()
+      let totals = app.staticTexts["totals"]
+      let expected = "Taps \(taps), holds \(holds), swipes \(swipes)"
+      XCTAssertTrue(totals.wait(for: \.label, toEqual: expected, timeout: 5), totals.label)
+    }
     for (count, label) in ["Direct", "Nested"].enumerated() {
       let button = app.buttons[label]
       XCTAssertTrue(button.waitForExistence(timeout: 5))
       button.press(forDuration: 0.8)
       button.tap()
-      app.buttons["Read totals"].tap()
-      let expected = count + 1
-      XCTAssertTrue(
-        app.staticTexts["Taps \(expected), holds \(expected)"].waitForExistence(timeout: 5))
+      checkTotals(taps: count + 1, holds: count + 1, swipes: 0)
     }
+
+    func drag(_ label: String, by dx: CGFloat) {
+      let center = app.buttons[label].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      let start = center.withOffset(CGVector(dx: -dx / 2, dy: 0))
+      start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: dx, dy: 0)))
+    }
+    drag("Swipe left", by: -128)
+    drag("Swipe right", by: 128)
+    checkTotals(taps: 2, holds: 2, swipes: 2)
+    drag("Swipe left", by: -20)
+    checkTotals(taps: 3, holds: 2, swipes: 2)
+    app.buttons["Swipe right"].tap()
+    checkTotals(taps: 4, holds: 2, swipes: 2)
   }
 
   @MainActor

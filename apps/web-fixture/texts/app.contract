@@ -1,0 +1,9 @@
+component App:
+  state count = 1
+  action add:
+    count = count + 1
+  view:
+    column:
+      text t("count", n=count.toString()) testId="label"
+      button press=add testId="run":
+        text t("add")

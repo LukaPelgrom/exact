@@ -1513,3 +1513,4 @@
 {"command":"prepare: bun install --frozen-lockfile\ncheck: bun test web/tests/numeric-units-browser.test.mjs","seconds":6.12,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"cargo test -p exact-static-web --test events --test source_state -- every_generated_event event_payloads editor_and_key seeded_missing seeded_route_landing events_public_scroll plain_toggle wheel_observer seeded_events_same_trace development_surface_representatives reach_fixture_and_helper_cost seeded_reach declared_http_failure_reason","seconds":1.854,"build_seconds":0.0,"evidence":"apportioned"}
 {"command":"prepare: bun install --frozen-lockfile\ncheck: bun test web/tests/fonts-browser.test.mjs","seconds":0.0,"build_seconds":0.0,"evidence":"apportioned"}
+{"command":"prepare: bun install --frozen-lockfile\ncheck: bun test web/tests/texts-browser.test.mjs","build_prepare":"cargo build --locked -p exact-cli --bin exact","seconds":4.6,"build_seconds":0.0,"evidence":"apportioned"}

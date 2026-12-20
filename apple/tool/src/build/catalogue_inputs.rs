@@ -12,7 +12,11 @@ const MANIFESTS: &str = ":(glob)**/Cargo.toml";
 fn declared_sources(package: &str) -> &'static [&'static str] {
     const SCHEMA: &str = "kernel/tables/schema.json";
     match package {
-        "exact-apple-session" => &["apple/canvas/commands.rs", "apple/canvas/session.rs"],
+        "exact-apple-session" => &[
+            "apple/canvas/commands.rs",
+            "apple/canvas/session.rs",
+            "apple/inset_readers.rs",
+        ],
         "exact-apple-inputs" | "exact-apple-shown" => &[
             "apple/link_table.rs",
             "apple/transport/carrier.rs",
@@ -412,9 +416,7 @@ fn cargo_metadata(recipe: &[String], loader: &[PathBuf]) -> Result<Metadata> {
         args.extend(strings(&["--manifest-path", manifest]));
     }
     // The release config is checked to contain only compiler and profile settings.
-    for config in
-        recipe_configs(recipe).filter(|config| *config != RELEASE_CONFIG && !only_rustflags(config))
-    {
+    for config in resolution_configs(recipe).filter(|config| *config != RELEASE_CONFIG) {
         args.extend(strings(&["--config", config]));
     }
     let mut metadata: Metadata = serde_json::from_str(&run_catalogue_tool("cargo", &args, loader)?)
@@ -496,13 +498,26 @@ impl Inputs {
         };
         let cargo_home = cargo_home(workspace);
         let loader = compiler_loader();
+        let representative = recipes.first().ok_or("Apple catalogue has no recipes")?;
+        let lockfile = workspace.join("Cargo.lock");
+        // A recipe setting takes precedence over the environment and Cargo files.
+        // recipes_bypass checks its exact value and agreement across recipes.
+        let pinned =
+            recipe_configs(representative).any(|c| c.starts_with("resolver.lockfile-path="));
         let Settings {
             hash: common,
             mut bypass,
             wrapper,
             sysroot,
             host,
-        } = settings(workspace, sdk, &read_file, cargo_home.clone(), &loader)?;
+        } = settings(
+            workspace,
+            sdk,
+            &read_file,
+            cargo_home.clone(),
+            &loader,
+            (!pinned).then_some(lockfile.as_path()),
+        )?;
         // The resolver watches the root manifest, but the key only includes its projection.
         let root_manifest = workspace.join("Cargo.toml");
         let common_files = snapshot
@@ -515,25 +530,10 @@ impl Inputs {
             .chain(cargo_home.map(|home| home.join("registry/src")))
             .filter_map(|directory| directory.canonicalize().ok())
             .collect();
-        let representative = recipes.first().ok_or("Apple catalogue has no recipes")?;
-        // Inline Rust flags select Rust code after dependency resolution.
-        let configs: Vec<_> = recipe_configs(representative)
-            .filter(|c| !only_rustflags(c))
-            .collect();
-        bypass = bypass.or_else(|| recipes.iter().find_map(|recipe| recipe_bypass(recipe)));
-        if configs.iter().any(|&c| c != RELEASE_CONFIG)
-            || recipes.iter().any(|r| {
-                recipe_configs(r)
-                    .filter(|c| !only_rustflags(c))
-                    .ne(configs.iter().copied())
-            })
-        {
-            bypass = bypass.or(Some("unkeyed recipe Cargo configuration"));
-        }
+        bypass = bypass.or_else(|| recipes_bypass(recipes, &lockfile));
         // Watch the resolver's lockfile for races. A compiler record that reads
         // the whole lockfile keeps that archive local.
-        let lock = read_file(&workspace.join("Cargo.lock"))
-            .map_err(|e| format!("read Cargo.lock: {e}"))?;
+        let lock = read_file(&lockfile).map_err(|e| format!("read Cargo.lock: {e}"))?;
         let mut shared_watch: Vec<_> = snapshot.borrow().files.keys().cloned().collect();
         if bypass.is_some() {
             return Ok(Self {
@@ -553,7 +553,7 @@ impl Inputs {
         let manifests = run("git", &source_args(workspace, [Path::new(MANIFESTS)]))?;
         let manifests: BTreeSet<_> = listed_manifests(&manifests).map(str::to_owned).collect();
         let mut resolver_files: Vec<_> = manifests.iter().map(|n| workspace.join(n)).collect();
-        resolver_files.push(workspace.join("Cargo.lock"));
+        resolver_files.push(lockfile);
         for path in &resolver_files {
             watch(path)
                 .map_err(|error| format!("watch archive input {}: {error}", path.display()))?;
@@ -1075,6 +1075,7 @@ pub(super) fn settings(
     read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     cargo_home: Option<PathBuf>,
     loader: &[PathBuf],
+    mut inherited_lock: Option<&Path>,
 ) -> Result<Settings> {
     let mut hash = Sha256::new();
     frame(&mut hash, b"apple-archive-v6");
@@ -1110,7 +1111,7 @@ pub(super) fn settings(
         .ok_or("rustc did not report its host target")?
         .to_owned();
     let tool_roots = [Path::new(&sysroot), Path::new(&sdk_path)];
-    let mut bypass = config_bypass(&release, tool_roots, true);
+    let mut bypass = config_bypass(&release, tool_roots, true, None);
     for identity in [
         tool("cargo", &["-V", "-v"])?,
         rustc,
@@ -1126,7 +1127,10 @@ pub(super) fn settings(
     let mut vars: Vec<_> = std::env::vars_os().collect();
     vars.sort_unstable();
     for (name, value) in vars {
-        bypass = bypass.or_else(|| environment_bypass(&name, &value, tool_roots));
+        bypass = bypass.or_else(|| environment_bypass(&name, &value, tool_roots, inherited_lock));
+        if name == "CARGO_RESOLVER_LOCKFILE_PATH" {
+            inherited_lock = None;
+        }
         if name == LOADER {
             let lib = Path::new(&sysroot).join("lib");
             // Cargo adds these two directories to its test processes.
@@ -1164,7 +1168,8 @@ pub(super) fn settings(
                     }
                     frame(&mut hash, file.as_bytes());
                     frame(&mut hash, &bytes);
-                    bypass = bypass.or_else(|| config_bypass(&bytes, tool_roots, false));
+                    bypass =
+                        bypass.or_else(|| config_bypass(&bytes, tool_roots, false, inherited_lock));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("read Cargo configuration: {e}").into()),
@@ -1211,16 +1216,35 @@ fn flags_bypass(value: &str) -> Option<&'static str> {
         .or_else(|| profile_flags(value).then_some("profile-guided flags"))
 }
 
-pub(super) fn recipe_bypass(args: &[String]) -> Option<&'static str> {
-    if args.iter().any(|a| response_file_flags(a)) {
-        Some("response file flags")
-    } else if recipe_configs(args).any(|c| c.starts_with("build.build-dir=")) {
-        Some("external Cargo build directory")
-    } else {
-        args.iter()
-            .any(|a| profile_flags(a))
-            .then_some("profile-guided flags")
+pub(super) fn lockfile_config(path: &Path) -> String {
+    format!(
+        "resolver.lockfile-path={}",
+        toml::Value::String(path.display().to_string())
+    )
+}
+
+// Inline Rust flags select code after dependency resolution.
+fn resolution_configs(args: &[String]) -> impl Iterator<Item = &str> {
+    recipe_configs(args).filter(|config| !only_rustflags(config))
+}
+
+pub(super) fn recipes_bypass(recipes: &[Vec<String>], lock: &Path) -> Option<&'static str> {
+    let first: Vec<_> = resolution_configs(recipes.first()?).collect();
+    for recipe in recipes {
+        if let Some(reason) = recipe.iter().find_map(|arg| flags_bypass(arg)) {
+            return Some(reason);
+        }
+        if recipe_configs(recipe).any(|c| c.starts_with("build.build-dir=")) {
+            return Some("external Cargo build directory");
+        }
+        if resolution_configs(recipe).ne(first.iter().copied()) {
+            return Some("unkeyed recipe Cargo configuration");
+        }
     }
+    first
+        .iter()
+        .any(|&c| c != RELEASE_CONFIG && c != lockfile_config(lock))
+        .then_some("unkeyed recipe Cargo configuration")
 }
 
 fn profile_flags(value: &str) -> bool {
@@ -1250,6 +1274,7 @@ pub(super) fn environment_bypass(
     name: &OsStr,
     value: &OsStr,
     tool_roots: [&Path; 2],
+    lock: Option<&Path>,
 ) -> Option<&'static str> {
     let name = name.to_str()?;
     match name {
@@ -1268,12 +1293,20 @@ pub(super) fn environment_bypass(
         }
         "ICU4X_DATA_DIR" => Some("external ICU data directory"),
         "CARGO_BUILD_BUILD_DIR" => Some("external Cargo build directory"),
+        "CARGO_RESOLVER_LOCKFILE_PATH" if lock.is_some_and(|p| p.as_os_str() != value) => {
+            Some("external Cargo lockfile")
+        }
         _ if build_environment(OsStr::new(name)) => flags_bypass(&value.to_string_lossy()),
         _ => None,
     }
 }
 
-fn config_bypass(bytes: &[u8], tool_roots: [&Path; 2], release: bool) -> Option<&'static str> {
+fn config_bypass(
+    bytes: &[u8],
+    tool_roots: [&Path; 2],
+    release: bool,
+    lock: Option<&Path>,
+) -> Option<&'static str> {
     let Some(config) = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
@@ -1285,6 +1318,11 @@ fn config_bypass(bytes: &[u8], tool_roots: [&Path; 2], release: bool) -> Option<
     }
     if !release && config.contains_key("paths") {
         return Some("Cargo configuration overrides dependency paths");
+    }
+    if let Some(path) = config.get("resolver").and_then(|r| r.get("lockfile-path")) {
+        if lock.is_some_and(|p| path.as_str().map(OsStr::new) != Some(p.as_os_str())) {
+            return Some("external Cargo lockfile");
+        }
     }
     let build = config.get("build").and_then(toml::Value::as_table);
     if release && build.is_none() {

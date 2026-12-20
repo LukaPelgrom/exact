@@ -522,7 +522,10 @@ def opcodes : List (String × List Operand) :=
    ("PendingResource", [.idx]), ("PendingMutation", [.idx]), ("FailedResource", [.idx]),
    ("NativeProps", [.u32]), ("LoadIndex", [.u16]), ("Map", [.u32]), ("Filter", [.u32]),
    ("FailureResource", [.idx]), ("FailedMutation", [.idx]), ("FailureMutation", [.idx]),
-   ("CurrentResource", [.idx])]
+   ("CurrentResource", [.idx]), ("MoreResource", [.idx]), ("RetryResource", [.idx]),
+   ("HasMoreResource", [.idx]), ("CappedResource", [.idx]), ("PendingMoreResource", [.idx]),
+   ("FailedMoreResource", [.idx]), ("FailureMoreResource", [.idx]),
+   ("CallActionProp", [.idx, .u16])]
 
 /-- What decoding needs from the plan besides the bytes: its string pool,
 each type's (name, field count), and the roster in wire order with each

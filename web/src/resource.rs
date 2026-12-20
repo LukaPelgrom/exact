@@ -36,6 +36,7 @@ fn extended_events(plan: &Plan) -> bool {
 }
 fn independent_turns(plan: &Plan) -> bool {
     !plan.component_defs.is_empty() && crate::projection::nodes::turns(plan)
+        || crate::texts::enabled(plan)
         || plan.takes_mouse_record()
         || !plan.mutations.is_empty()
         || plan.facts.replies.enabled()
@@ -83,9 +84,6 @@ pub(crate) fn transactional(plan: &Plan) -> bool {
         .facts
         .transactional
         .get_or_init(|| transactional_fact(plan))
-}
-pub(crate) fn shadow_binding(b: &exact_plan::BindingsRow) -> bool {
-    b.kind == BindingKind::Style && b.id == exact_kernel_style::StyleId::BoxShadow as u16
 }
 pub(crate) fn has_live_style(plan: &Plan) -> bool {
     plan.view_bindings().any(|b| {
@@ -616,46 +614,54 @@ fn nested(
         }
         let mut choice = String::new();
         if let Some(site) = census.sites.get_mut(id) {
-            if editable_button {
-                site["button_layout"] = serde_json::json!(layout);
-            }
-            if let Some(selection) =
-                crate::provenance::selection_expression(plan, &census.selections, id, scope)?
-            {
+            if let Some(selection) = crate::provenance::selection_expression(
+                plan,
+                census.selections.as_ref().expect("development sites"),
+                id,
+                scope,
+            )? {
                 if retained_modes {
                     choice = format!(",selection:()=>{selection}");
                 } else {
                     attrs.push(format!("'data-selection':{selection}"));
                 }
             }
-            if let Some(tuple) = folded.filter(|_| !tokens.is_empty() && retained_modes) {
-                site["tuple"] = crate::mode::words(plan, tuple).join(" ").into();
-            }
-            site["site"]["tokens"] = serde_json::json!(tokens.into_iter().collect::<Vec<_>>());
             attrs.push(format!("'data-site':{}", site_expr()));
-            let mut css = String::new();
-            let mut parts = Vec::new();
-            let mut paint_parts = paint_parts.into_iter().peekable();
-            for (index, part) in styles.iter().enumerate() {
-                if let Ok(part) = serde_json::from_str::<String>(part) {
-                    let start = css.len();
-                    css.push_str(&part);
-                    if let Some((binding, _)) = paint_parts.next_if(|(_, part)| *part == index) {
-                        parts.push((binding, start..css.len()));
+            // Each development view emits every route arm. Its fixed styles, token names
+            // and layout markers belong to the plan. Selection expressions use this scope.
+            if census.inspector.is_none() {
+                if editable_button {
+                    site["button_layout"] = serde_json::json!(layout);
+                }
+                if let Some(tuple) = folded.filter(|_| !tokens.is_empty() && retained_modes) {
+                    site["tuple"] = crate::mode::words(plan, tuple).join(" ").into();
+                }
+                site["site"]["tokens"] = serde_json::json!(tokens.into_iter().collect::<Vec<_>>());
+                let mut css = String::new();
+                let mut parts = Vec::new();
+                let mut paint_parts = paint_parts.into_iter().peekable();
+                for (index, part) in styles.iter().enumerate() {
+                    if let Ok(part) = serde_json::from_str::<String>(part) {
+                        let start = css.len();
+                        css.push_str(&part);
+                        if let Some((binding, _)) = paint_parts.next_if(|(_, part)| *part == index)
+                        {
+                            parts.push((binding, start..css.len()));
+                        }
                     }
                 }
+                if let Some(paint) = &mut census.paint {
+                    paint.record(
+                        id,
+                        crate::paint_edit::Record {
+                            css: css.clone(),
+                            parts,
+                        },
+                        omitted_color,
+                    );
+                }
+                census.styles.insert(id, css);
             }
-            if let Some(paint) = &mut census.paint {
-                paint.record(
-                    id,
-                    crate::paint_edit::Record {
-                        css: css.clone(),
-                        parts,
-                    },
-                    omitted_color,
-                );
-            }
-            census.styles.insert(id, css);
             let suffix = link_ink.into_iter().chain(live_styles).collect::<Vec<_>>();
             attrs.push(format!(
                 "style:{}",

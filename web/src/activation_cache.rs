@@ -128,8 +128,7 @@ pub(crate) struct ActivationCache {
 
 impl ActivationCache {
     /// Whether `resource::script` can be safely memoized for this build mode.
-    /// Development / paint-edit / provenance / fragment-embed builds record per-document
-    /// mutable site maps (`census.sites`, `census.paint`, `census.styles`), so stay uncached.
+    /// Development builds collect inspector and edit records while emitting the view.
     pub(crate) fn eligible(plan: &Plan, census: &Census) -> bool {
         !census.development
             && census.paint.is_none()

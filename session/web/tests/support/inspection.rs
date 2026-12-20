@@ -302,13 +302,18 @@ fn mounted_keys_follow_emitted_frames_and_refuse_missing_or_reversed_keys() {
 fn shared_component_inspection_reads_the_mounted_caller_and_repeat_keys() {
     let app = tempfile::tempdir().unwrap();
     let source = r#"use Card from "./card.contract"
+routes nav:
+  home "/" render=build
+  other "/other" render=build
 component App:
   view:
     column:
       text "Edit" testId="edit" opacity=1
       Card(label="one")
       Card(label="two")
+      if top(nav).name == "other":
 "#;
+    let source = source.to_owned() + &"        text \"Other\"\n".repeat(800);
     let card = r#"component Card:
   props:
     label: string
@@ -324,7 +329,7 @@ component Head:
     text name testId=name role="heading" aria-level=2
 "#;
     std::fs::write(app.path().join("card.contract"), card).unwrap();
-    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    std::fs::write(app.path().join("app.contract"), &source).unwrap();
     std::fs::write(
         app.path().join("app.json"),
         r#"{"name":"Calls","app":{"id":"dev.exact.calls","name":"Calls"}}"#,
@@ -332,7 +337,11 @@ component Head:
     .unwrap();
     let mut running = Running::app("", app.path());
     running.host.send(Record::Open("/".into())).result.unwrap();
-    let mut current = source.to_string();
+    assert_eq!(
+        running.probe("performance.getEntriesByType('resource').filter(e=>new URL(e.name).pathname.startsWith('/regions/')).length"),
+        1
+    );
+    let mut current = source.clone();
     for id in ["one", "two"] {
         let Answered::Inspected { site, file } = running
             .host

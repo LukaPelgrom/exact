@@ -182,6 +182,49 @@ fn dev_server_serves_pages_routes_redirects_404_and_reload_script() {
 }
 
 #[test]
+fn dev_server_finishes_an_inspector_load_across_a_rebuild() {
+    let app = tempfile::tempdir().unwrap();
+    fs::write(app.path().join("app.json"), SAMPLE_MANIFEST).unwrap();
+    let entry = app.path().join("app.contract");
+    let mut server = DevServer::bind(app.path().into(), Some(0), false).unwrap();
+    let port = server.port();
+    let publish = |server: &mut DevServer, prefix: &str| {
+        let rows = "      text \"Row\"\n".repeat(320);
+        fs::write(&entry, format!("{prefix}{ROUTED_APP}{rows}")).unwrap();
+        let built = server.rebuild();
+        assert!(built.passed, "{}", built.summary);
+        let (status, _, html) = http_get(port, "/about");
+        assert_eq!(status, 200);
+        html.split_once(r#"<script src=""#)
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let first = publish(&mut server, "");
+    let second = publish(&mut server, "\n");
+    assert_ne!(first, second);
+    // The first document reaches its script tag after the new routes take effect.
+    let (status, headers, script) = http_get(port, &first);
+    assert_eq!(status, 200);
+    assert!(headers.contains("text/javascript"));
+    let digest = exact_static_web::chunk_api::digest(script.as_bytes());
+    assert_eq!(first, format!("/regions/{digest}.js"));
+
+    fs::write(&entry, "component").unwrap();
+    assert!(!server.rebuild().passed);
+    assert_eq!(http_get(port, "/about").0, 500);
+    assert_eq!(http_get(port, &first).2, script);
+    assert_eq!(http_get(port, &second).0, 200);
+
+    publish(&mut server, "\n\n");
+    assert_eq!(http_get(port, &first).0, 404);
+    assert_eq!(http_get(port, &second).0, 200);
+}
+
+#[test]
 fn dev_server_serves_root_files_before_a_parameter_route() {
     let dir = tempfile::tempdir().unwrap();
     let app = r#"use dismiss from "@exact/keyboard"

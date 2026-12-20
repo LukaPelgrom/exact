@@ -1,0 +1,6 @@
+# Standalone localized counter in the release test document.
+[texts]
+raw = 5497
+brotli = 2131
+script = 4963
+script_brotli = 1966

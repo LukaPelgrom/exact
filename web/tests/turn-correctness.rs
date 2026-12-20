@@ -63,12 +63,17 @@ fn publish_files(
     inspect(&out);
     if let Some(dest) = dest {
         std::fs::copy(out.join("index.html"), dest.join(format!("{name}.html"))).unwrap();
+        let regions = out.join("regions");
         if name.starts_with("member-request-")
-            || name.starts_with("blur-")
-                && (out.join("regions").is_dir() || out.join("assets").is_dir())
-            || (name.starts_with("member-selector-") && out.join("regions").is_dir())
+            || name.starts_with("blur-") && (regions.is_dir() || out.join("assets").is_dir())
+            || !development && name.starts_with("member-selector-") && regions.is_dir()
         {
             std::fs::rename(&out, dest.join(name)).unwrap();
+        } else if regions.is_dir() {
+            // A stand-alone document still needs its external scripts.
+            let site = dest.join(name);
+            std::fs::create_dir(&site).unwrap();
+            std::fs::rename(regions, site.join("regions")).unwrap();
         }
     }
     result

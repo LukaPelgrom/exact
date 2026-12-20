@@ -88,7 +88,7 @@ pub(super) fn valid(id: u16) -> bool {
 /// mark and a body change's visit of the marked boxes. A session without the link runs
 /// none of them.
 pub struct Named {
-    lengths: &'static [[f32; BODY_COUNT]],
+    length: Option<fn(u8, f32) -> Option<f32>>,
     start: fn(&mut ComputedStyle, Start) -> Result<(), CoreFault>,
     id: fn(&str) -> Option<u16>,
     pub(super) rem_line_height: fn(&str) -> Option<StyleValue>,
@@ -108,7 +108,7 @@ pub(crate) type Restyle = fn(
 ) -> Result<(), CoreFault>;
 /// The link every session whose links are not selected holds.
 pub const NAMED_STYLES: NamedStyles = &Named {
-    lengths: &[],
+    length: None,
     start,
     id,
     rem_line_height: literal::rem_line_height,
@@ -127,11 +127,11 @@ pub const BODY_READERS: NamedStyles = &Named {
 
 /// Products that use a body-dependent box metric share the body invalidation set.
 pub const WITH_LENGTHS: NamedStyles = &Named {
-    lengths: LENGTHS,
+    length: Some(|id, body| LENGTHS.get(usize::from(id)).map(|row| ramp(row, body))),
     ..*NAMED_STYLES
 };
 pub const LENGTHS_ONLY: NamedStyles = &Named {
-    lengths: LENGTHS,
+    length: WITH_LENGTHS.length,
     ..*BODY_READERS
 };
 
@@ -141,7 +141,7 @@ pub(super) fn valid_length(id: u8) -> bool {
 
 impl Named {
     pub fn has_length(&self, id: u8) -> bool {
-        usize::from(id) < self.lengths.len()
+        self.length.is_some() && valid_length(id)
     }
 }
 
@@ -323,11 +323,10 @@ pub struct Start {
 pub struct FontColumn(u8, Option<NamedStyles>);
 impl FontColumn {
     pub(super) fn length(self, id: u8, body: BodyFont) -> Result<f32, CoreFault> {
-        let row = self
-            .1
-            .and_then(|styles| styles.lengths.get(usize::from(id)))
-            .ok_or(CoreFault::InvalidPlan)?;
-        Ok(ramp(row, body.points()))
+        self.1
+            .and_then(|styles| styles.length)
+            .and_then(|read| read(id, body.points()))
+            .ok_or(CoreFault::InvalidPlan)
     }
 
     pub(super) fn tracks_body(self) -> bool {

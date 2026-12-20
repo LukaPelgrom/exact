@@ -26,9 +26,11 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let host = target.presenter();
     let preview = links.preview(host);
     let controls = || SELECT & links.property_mask & CONTROLS != 0;
-    let (styles, clips) = (links.styles, links.clips);
+    let styled = SELECT & STYLED != 0;
+    let (styles, clips) = (links.styles.filter(|_| styled), links.clips);
     let uikit = native_tables::uikit_scene(host, links.style_column);
     let apple = uikit || host == AppKit;
+    let words = SELECT & PROPERTY_WORDS != 0;
     let commands = SELECT & HOST_COMMANDS != 0;
     let one_way_url = commands && url_opener(host, apple, preview);
     let mut a = Admission::default();
@@ -311,18 +313,14 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             record("regions.kept-unlinked", 1);
         }
         let columns = links.selected_columns::<SELECT>();
-        let unmounted = styles.map(|s| StyleUnit { baked: None, ..*s });
-        let region_styles = if SELECT & STYLED == 0 {
-            None
-        } else if SELECT & MOUNTED_STYLE != 0 || styles.is_none_or(|s| s.baked.is_none()) {
-            styles
-        } else {
-            unmounted.as_ref()
-        };
+        let region_styles = styles.map(|s| StyleUnit {
+            baked: s.baked.filter(|_| SELECT & MOUNTED_STYLE != 0),
+            ..*s
+        });
         if let Err(r) = links
             .region_shape::<SELECT>(p)
             .ok_or("regions.unlinked")
-            .and_then(|f| f(p, region_styles, columns))
+            .and_then(|f| f(p, region_styles.as_ref(), columns))
         {
             record(r, 1);
         }
@@ -351,6 +349,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let block_guard = bound_styles.and_then(|u| u.block);
     let (mut has_block, mut has_computed) = (false, false);
     let (mut missing_typography, mut missing_stacking) = (false, false);
+    let named = styles.and_then(|s| s.named);
     let display_scope = styles.and_then(|unit| unit.display_scope);
     let mut scope = DisplayScope {
         plan: p,
@@ -433,7 +432,8 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         rules.by_index_mut(rule_idx).2 += 1;
         let (key, rule, _, _) = rules.by_index(rule_idx);
         let rule = *rule;
-        if b.is_style(exact_schema::StyleId::SafeArea)
+        if styled
+            && b.is_style(StyleId::SafeArea)
             && code::binding_values::<SELECT>(p, &b, true, false, |value| {
                 exact_schema::safe_area::Ignore::from_plan(value.as_str()?).map(|_| ())
             })
@@ -460,11 +460,11 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         // A style row nothing lowers asks no style link of its product.
         let lowered = b.kind == BindingKind::Style && !matches!(rule, Some(Lower::Metadata));
         let controls_need_style = controls() && matches!(style, Some(P::GRID_COLUMNS | P::DISPLAY));
-        let unlinked = if SELECT & STYLED == 0 && (lowered || style.is_some()) {
+        let unlinked = if !styled && (lowered || style.is_some()) {
             Some("style.unlinked")
         } else if SELECT & BORDERS == 0 && style.is_some_and(|p| p.border_style_side().is_some()) {
             Some("style.border-unlinked")
-        } else if SELECT & PROPERTY_WORDS == 0 && word_property(&b) {
+        } else if !words && word_binding(&b, cfg!(exact_native)) {
             Some("property-words.unlinked")
         } else {
             None
@@ -486,7 +486,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                 refused_layout += 1;
                 c.refused_layout = true;
             }
-        } else if host != UIKit && key == "style.press_haptic" {
+        } else if words && host != UIKit && key == "style.press_haptic" {
             c.check_press_target = code::selected_press_cue::<SELECT>(p, &b, links.property_mask);
         } else if let Some(rule) = rule {
             match scan.literal(&code_at(b.expr)) {
@@ -500,27 +500,24 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                         code::Value::Str(id) => Some(p.str(id)),
                         _ => None,
                     };
-                    use translate::Binding::Linked;
+                    use {translate::Binding::Linked, StyleValue::LengthRamp};
+                    let missing_name = match c.literal {
+                        Some(Linked(_, LengthRamp(id))) => named.is_none_or(|s| !s.has_length(id)),
+                        Some(Linked(_, v)) => named.is_none() && v.named_font().is_some(),
+                        // A named font size or its alias starts with '-'.
+                        None if named.is_none() && matches!(rule, Lower::Style(P::FONT_SIZE)) => {
+                            word.is_some_and(|s| s.trim_start().starts_with('-'))
+                        }
+                        _ => false,
+                    };
                     if matches!(rule, Lower::Style(P::COLOR | P::FONT_FAMILY))
                         && links.theme.is_none()
-                        && word.is_some_and(|s| p.theme.iter().any(|t| p.str(t.name) == s))
+                        && word.is_some_and(|s| theme::entry(p, s).is_some())
                     {
                         // The token takes its colour or family from the missing theme.
-                    } else if matches!(c.literal, Some(Linked(_, StyleValue::LengthRamp(id)))
-                        if !styles.and_then(|s| s.named).is_some_and(|n| n.has_length(id)))
-                    {
+                    } else if missing_name {
                         emit("style.named-unlinked");
-                    } else if styles.and_then(|s| s.named).is_none()
-                        && (matches!(c.literal, Some(Linked(_, v)) if v.named_font().is_some())
-                            || c.literal.is_none()
-                                && matches!(rule, Lower::Style(P::FONT_SIZE))
-                                && word.is_some_and(|s| s.trim_start().starts_with('-')))
-                    {
-                        // A literal that names a text style has no value without the
-                        // names' link: every name and alias begins `-`, as no other
-                        // font size a literal gives does.
-                        emit("style.named-unlinked");
-                    } else if SELECT & STYLED != 0
+                    } else if styled
                         && links.product.is_some()
                         && !b.written
                         && c.literal.is_none()
@@ -531,7 +528,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                     } else if matches!(rule, Lower::Style(_))
                         && !matches!(c.literal, Some(translate::Binding::Style(..)))
                         && !matches!(c.literal, Some(translate::Binding::Clear(_))
-                            if SELECT & STYLED != 0 && baked::scalar_clear(p, word))
+                            if styled && baked::scalar_clear(p, word))
                         && (SELECT & MOUNTED_STYLE == 0
                             || (c.literal.is_some() || links.product.is_some())
                                 && styles.and_then(|s| s.baked).is_none())
@@ -549,9 +546,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                             && word.is_some_and(|s| s.trim_start().starts_with("color("))
                         {
                             // Deferred to scene projection when mounted.
-                        } else if SELECT & STYLED != 0
-                            && links.product.is_some()
-                            && b.kind == BindingKind::Style
+                        } else if styled && links.product.is_some() && b.kind == BindingKind::Style
                         {
                             emit("style.value-unlinked");
                         } else {
@@ -561,7 +556,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                 }
                 Err(code::ExpressionError::Shape) => emit("expression.literal-shape"),
                 Err(code::ExpressionError::Opcode(op)) => {
-                    if SELECT & PROPERTY_WORDS != 0
+                    if words
                         && matches!(
                             rule,
                             Lower::Property(
@@ -652,7 +647,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
                         c.block_choice = Some(none);
                     }
                     let dynamic_field_type = matches!(rule, Lower::ControlType)
-                        && SELECT & PROPERTY_WORDS != 0
+                        && words
                         && links.selected_columns::<SELECT>().is_some()
                         && theme::dynamic_text_input_type(p, &b);
                     if !c.computed && style == Some(P::OVERFLOW_X) {
@@ -714,9 +709,12 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         c.percent_block_offset = SELECT & BOUND_STYLE != 0
             && c.computed
             && style_selection::percent_block_offset::<SELECT>(p, &b, styles);
-        c.node_check = c.check_press_target
+        c.reverse_scroll =
+            styled && b.is_style(StyleId::FlexDirection) && sites::reverses_scroll(p, &b);
+        c.node_check = c.reverse_scroll
+            || c.check_press_target
             || c.refused_axis.is_some()
-            || selected::needs_node_check::<SELECT>(p, &b, rule, c.computed);
+            || selected::needs_node_check::<SELECT>(&b, rule, c.computed);
         next += 1;
         if s % PAGE == 0 {
             pages.push(BindingPage {
@@ -768,7 +766,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     if links.layout.is_none() && needs_layout(p) {
         a.count_str("layout.container-unlinked", 1, true);
     }
-    if SELECT & STYLED != 0 {
+    if styled {
         if let Some(product) = links.product.filter(|g| !g.flex || !g.grid) {
             let (flex, grid) = if SELECT & links.property_mask & LISTS != 0 {
                 computed::solvers::<SELECT>(p)
@@ -812,7 +810,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let mut offsets = bound_styles.and_then(|s| Some((s.offsets?, s.parse, Default::default())));
     let opt_outs = StyleOptOuts::<SELECT>::new(p, if uikit { UIKit } else { host });
     let filters = host == UIKit && has_style(StyleId::Filter);
-    let has_semantic_tag = has_prop(PropId::SemanticTag);
+    let has_semantic_tag = words && has_prop(PropId::SemanticTag);
     let has_refreshing = has_prop(PropId::Refreshing);
     let has_submit = lookup("handlers.event.submit").is_some();
     let has_error = lookup("handlers.event.error").is_some();
@@ -823,14 +821,15 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
     let has_drag_start = lookup("handlers.event.scrolldragstart").is_some();
     let has_refresh = lookup("handlers.event.refresh").is_some();
     #[cfg(not(exact_core_no_std))]
-    let android_motion = host == AndroidCanvas
+    let android_motion = styled
+        && host == AndroidCanvas
         && (has_style(StyleId::Rotate)
             || has_style(StyleId::RotateAxis)
             || has_style(StyleId::LayoutTransition));
     let mut node_counts = [0usize; 256];
     let mut node_info: [Option<(Option<&'static str>, bool)>; 256] = [None; 256];
     let (mut arm_nodes, mut surface_nodes) = (0usize, 0usize);
-    let cache_boxes = const { SELECT & STYLED != 0 } && p.nodes.len() >= 128;
+    let cache_boxes = styled && p.nodes.len() >= 128;
     let mut box_cache = selected::BoxCache::new();
     let mut sig = Vec::new();
     let mut display_checked = KeyTable::<bool>::new();
@@ -901,7 +900,6 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             a.count_str("layout.covered-header", 1, true);
         }
         let regional_description = has_semantic_tag
-            && SELECT & PROPERTY_WORDS != 0
             && tags::inspect(
                 p,
                 &n,
@@ -943,7 +941,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             }
         }
         #[cfg(exact_native)]
-        if SELECT & PROPERTY_WORDS != 0 && name == Some("TextInput") {
+        if words && name == Some("TextInput") {
             let bad = n.bindings.iter().filter(|&id| {
                 binding(id).literal.is_some()
                     && native_tables::unsupported_field_type(p, &p.binding(id)).is_some()
@@ -1155,10 +1153,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
             {
                 mark(location, "value.style.press_haptic", true);
             }
-            if b.is_style(StyleId::FlexDirection)
-                && matches!(name, Some("ScrollView" | "List"))
-                && sites::reverses_scroll(p, &b)
-            {
+            if checked.reverse_scroll && matches!(name, Some("ScrollView" | "List")) {
                 mark(location, ReverseScroll.key(), true);
             }
             if name != Some("View") && b.is_style(StyleId::BackgroundImage) {
@@ -1403,7 +1398,9 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32>(
         native.admit(p, sheet_host, &mut a);
     }
     #[cfg(not(any(exact_native, exact_core_no_std)))]
-    native_tables::check_sheet_bindings(p, sheet_host, &mut a);
+    if words {
+        native_tables::check_sheet_bindings(p, sheet_host, &mut a);
+    }
     if DATA
         && !p.fetches.is_empty()
         && needs_failure_records(&a.used)
