@@ -54,9 +54,13 @@ What to know:
 - **Which window.** `exactPage().name` is `main` in the app's first window on
   every host, the `target` in a window a link opened, and empty in a `_blank`
   one. Every window runs the root's `task`s, so gate work the app does once:
-  `task sync when page.name == "main"`.
+  `task sync when page.name == "main"`. A task keyed on a `persist` state
+  runs once in each window that takes the saved value.
 - **One store.** A `persist` state or a store write in one window reaches the
-  others' readers.
+  others' readers. On a Mac, a window reads the others' saves of a `persist`
+  state before its own next action, so a change made in each window in turn
+  keeps both, and the last save wins. Elsewhere a native window reads a
+  `persist` state when it opens, and its next save replaces the others'.
 - **Closing.** Closing a window ends its session. `main` holds the app: under
   `keepRunning` or with a status item placed, closing it hides it, and a Dock
   click shows it again.
