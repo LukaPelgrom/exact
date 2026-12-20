@@ -5,16 +5,13 @@ use exact_plan::Operand;
 fn body(op: Opcode, call: u8) -> Vec<u8> {
     let mut body = vec![op as u8];
     for operand in op.operands() {
-        body.resize(
-            body.len()
-                + match operand {
-                    Operand::U8 | Operand::Enum(_) => 1,
-                    Operand::U16 => 2,
-                    Operand::U32 | Operand::Idx(_) | Operand::Str => 4,
-                    Operand::F64 => 8,
-                },
-            0,
-        );
+        let width = match operand {
+            Operand::U8 | Operand::Enum(_) => 1,
+            Operand::U16 => 2,
+            Operand::U32 | Operand::Idx(_) | Operand::Str => 4,
+            Operand::F64 => 8,
+        };
+        body.resize(body.len() + width, 0);
     }
     if op == Opcode::Call {
         body[1] = call;
@@ -27,9 +24,10 @@ fn body(op: Opcode, call: u8) -> Vec<u8> {
 /// writes anything but the item and its index is refused, by name.
 #[test]
 fn a_body_that_branches_or_reads_beyond_its_item_is_not_its_items_own() {
-    let refused: Vec<String> = (Opcode::ALL.iter())
-        .filter(|op| **op != Opcode::Call && !own(&body(**op, 0)))
-        .map(|op| format!("{op:?}"))
+    let refused: Vec<_> = Opcode::ALL
+        .iter()
+        .copied()
+        .filter(|&op| op != Opcode::Call && !own(&body(op, 0)))
         .collect();
     assert_eq!(refused, REFUSED);
     assert!(!own(&[Opcode::LoadItem as u8]), "a body cut short");
@@ -40,36 +38,37 @@ fn a_body_that_branches_or_reads_beyond_its_item_is_not_its_items_own() {
         assert!(!own(&outer), "{op:?} of an enclosing occurrence");
     }
 }
-const REFUSED: [&str; 29] = [
-    "LoadSlot",
-    "LoadDerive",
-    "LoadResource",
-    "LoadParam",
-    "LoadBound",
-    "Jump",
-    "JumpIfFalse",
-    "JumpIfNone",
-    "StoreSlot",
-    "Command",
-    "Send",
-    "Refresh",
-    "PendingResource",
-    "PendingMutation",
-    "FailedResource",
-    "NativeProps",
-    "Map",
-    "Filter",
-    "FailureResource",
-    "FailedMutation",
-    "FailureMutation",
-    "CurrentResource",
-    "MoreResource",
-    "RetryResource",
-    "HasMoreResource",
-    "CappedResource",
-    "PendingMoreResource",
-    "FailedMoreResource",
-    "FailureMoreResource",
+const REFUSED: &[Opcode] = &[
+    Opcode::LoadSlot,
+    Opcode::LoadDerive,
+    Opcode::LoadResource,
+    Opcode::LoadParam,
+    Opcode::LoadBound,
+    Opcode::Jump,
+    Opcode::JumpIfFalse,
+    Opcode::JumpIfNone,
+    Opcode::StoreSlot,
+    Opcode::Command,
+    Opcode::Send,
+    Opcode::Refresh,
+    Opcode::PendingResource,
+    Opcode::PendingMutation,
+    Opcode::FailedResource,
+    Opcode::NativeProps,
+    Opcode::Map,
+    Opcode::Filter,
+    Opcode::FailureResource,
+    Opcode::FailedMutation,
+    Opcode::FailureMutation,
+    Opcode::CurrentResource,
+    Opcode::MoreResource,
+    Opcode::RetryResource,
+    Opcode::HasMoreResource,
+    Opcode::CappedResource,
+    Opcode::PendingMoreResource,
+    Opcode::FailedMoreResource,
+    Opcode::FailureMoreResource,
+    Opcode::CallActionProp,
 ];
 
 /// Each library entry that answers from the router, the clock, the plan's words or the
