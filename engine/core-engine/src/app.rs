@@ -90,6 +90,11 @@ impl ExactApp {
     /// and wake all sibling windows using collect-unlock-wake (`LLP 1258.001` D3, `P12`).
     pub fn set_app_scheme(&self, origin_session: u64, scheme: u8) {
         self.app_scheme.store(scheme, Ordering::Release);
+        self.wake_siblings(origin_session);
+    }
+
+    // Collect, unlock, then wake: no callback runs under the `windows` lock.
+    fn wake_siblings(&self, origin_session: u64) {
         let siblings: Vec<Arc<WindowWaker>> = {
             let windows = self.windows.lock().expect("ExactApp windows lock poisoned");
             windows
@@ -183,17 +188,7 @@ impl ExactApp {
             self.auth_epoch.store(fence.epoch, Ordering::Release);
             fence.epoch
         };
-        let siblings: Vec<Arc<WindowWaker>> = {
-            let windows = self.windows.lock().expect("ExactApp windows lock poisoned");
-            windows
-                .iter()
-                .filter(|(&sid, reg)| sid != origin_session && !reg.waker.is_closed())
-                .map(|(_, reg)| reg.waker.clone())
-                .collect()
-        };
-        for waker in siblings {
-            waker.wake();
-        }
+        self.wake_siblings(origin_session);
         next_epoch
     }
 }
