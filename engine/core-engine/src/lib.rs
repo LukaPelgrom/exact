@@ -119,6 +119,11 @@ mod publisher;
 mod refusal;
 #[cfg(any(exact_native, not(exact_core_no_std)))]
 mod reorder;
+#[cfg(all(
+    not(exact_core_no_std),
+    any(not(exact_core_product), exact_shared_settings)
+))]
+mod shared_settings;
 #[cfg(any(exact_native, not(exact_core_no_std)))]
 mod transfer;
 #[cfg(all(feature = "development", not(exact_core_no_std)))]
@@ -243,6 +248,12 @@ pub struct CoreEngine<
     /// The plan as construction admitted it under `links`, which open boots.
     admitted: Admitted<DATA, SELECT>,
     session: Option<Session<DATA, SELECT>>,
+    /// This window's handle on the store its app shares.
+    #[cfg(all(
+        not(exact_core_no_std),
+        any(not(exact_core_product), exact_shared_settings)
+    ))]
+    shared_settings: Option<alloc::sync::Arc<shared_settings::Shared>>,
     #[cfg(all(not(exact_core_no_std), feature = "typed-drag"))]
     drag_owner: Option<drag::Owner>,
     /// The release queue of a session a launch booted and the routes table refused.
@@ -475,6 +486,11 @@ where
             links,
             admitted,
             session: None,
+            #[cfg(all(
+                not(exact_core_no_std),
+                any(not(exact_core_product), exact_shared_settings)
+            ))]
+            shared_settings: None,
             #[cfg(all(not(exact_core_no_std), feature = "typed-drag"))]
             drag_owner: None,
             closed: None,

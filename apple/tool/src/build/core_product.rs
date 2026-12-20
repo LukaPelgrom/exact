@@ -716,6 +716,7 @@ const REMAP: [&str; 2] = [
 const SELECTS: &str = "exact_core_product";
 const DYNAMIC: &str = "exact_core_dynamic";
 const NO_STD: &str = "exact_core_no_std";
+const SHARED_SETTINGS: &str = "exact_shared_settings";
 const TIER2_TEXT: &str = "exact_tier2_text";
 
 fn core_archive_args(directory: &str, target: &str, piece: &str) -> Vec<String> {
@@ -976,6 +977,9 @@ pub struct CoreArchivePlan {
     pub bundle_version: bool,
     pub button_metrics: bool,
     pub root_settings: bool,
+    /// An AppKit plan that opens a second window and persists root state: its
+    /// windows tell each other about a save (`exact_shared_settings`, LLP 1172.009 E7).
+    pub shared_settings: bool,
     pub timer_delays: bool,
     pub mac_store: Option<PathBuf>,
     pub mac_store_package: Option<mac_store::Package>,
@@ -1045,6 +1049,7 @@ fn host_cfgs(
         (mac, "exact_host_appkit"),
         (mac && dynamic, SELECTS),
         (mac && dynamic, DYNAMIC),
+        (mac && plan.shared_settings, SHARED_SETTINGS),
         (mac && plan.geometry_observers, "exact_geometry_observers"),
         (plan.markdown_runs, "exact_apple_markdown"),
         (plan.selection_events, "exact_selection_events"),

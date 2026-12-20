@@ -137,6 +137,7 @@ selection_flags! {
         bundle_version: false,
         button_metrics: false,
         root_settings: false,
+        shared_settings: false,
         timer_delays: true,
     }
     swift {
@@ -541,6 +542,7 @@ pub(crate) fn select_with_modules(
         wall_clock: selection::reads_wall_clock(plan),
         bundle_version: exact_core_plan::host_facts::reads_bundle_version(plan),
         root_settings: plan.root_settings_required(),
+        shared_settings: s.multi_window && plan.root_settings_required(),
         timer_delays: plan.has_timer_delays(),
         mac_store: config.store.then(|| "store.rs".into()),
         mac_store_sources: if config.store && config.store_sources.is_empty() {

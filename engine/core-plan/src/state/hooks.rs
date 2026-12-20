@@ -32,6 +32,11 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
     pub fn set_root_settings(&mut self, settings: alloc::sync::Arc<dyn RootSettings>) {
         self.settings = Some(settings);
     }
+
+    /// The attached store, for a host that shares it between sessions.
+    pub fn root_settings(&self) -> Option<&alloc::sync::Arc<dyn RootSettings>> {
+        self.settings.as_ref()
+    }
 }
 
 /// Hook registered by an origin collection engine to observe marked action write sites

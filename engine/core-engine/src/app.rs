@@ -64,6 +64,8 @@ pub struct ExactApp {
     app_scheme: AtomicU8,
     fence: Mutex<AuthFence>,
     windows: Mutex<BTreeMap<u64, WindowRegistration>>,
+    #[cfg(any(not(exact_core_product), exact_shared_settings))]
+    pub(crate) saves: crate::shared_settings::Saves,
 }
 
 impl ExactApp {
@@ -78,6 +80,8 @@ impl ExactApp {
                 url: "/".into(),
             }),
             windows: Mutex::new(BTreeMap::new()),
+            #[cfg(any(not(exact_core_product), exact_shared_settings))]
+            saves: Default::default(),
         })
     }
 
@@ -94,7 +98,7 @@ impl ExactApp {
     }
 
     // Collect, unlock, then wake: no callback runs under the `windows` lock.
-    fn wake_siblings(&self, origin_session: u64) {
+    pub(crate) fn wake_siblings(&self, origin_session: u64) {
         let siblings: Vec<Arc<WindowWaker>> = {
             let windows = self.windows.lock().expect("ExactApp windows lock poisoned");
             windows
@@ -539,6 +543,8 @@ where
         let target = self.target_content_identifier();
         app.register_window(self.view.scene.session(), target, wake);
         self.window.app = Some(app);
+        #[cfg(any(not(exact_core_product), exact_shared_settings))]
+        self.share_root_settings();
     }
 
     /// Drain commit-scoped outbound [`exact_engine_api::WindowIntent`]s (`LLP 1212.000` D3).
@@ -610,6 +616,13 @@ where
     /// input or landing any async reply (`LLP 1212.000` D4, P14). Returns `true` if a
     /// sibling auth-fence was applied.
     pub fn sync_auth_fence(&mut self) -> bool {
+        let fenced = self.apply_sibling_fence();
+        #[cfg(any(not(exact_core_product), exact_shared_settings))]
+        self.adopt_saved_settings();
+        fenced
+    }
+
+    fn apply_sibling_fence(&mut self) -> bool {
         let Some(app) = self.window.app.as_ref() else {
             return false;
         };
