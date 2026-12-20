@@ -82,14 +82,29 @@ pub(super) fn kernel_kind(kind: forma::Kind) -> Option<exact_kernel_style::style
     })
 }
 
+/// A role's id without allocating its canonical row name.
+pub(crate) fn role_id(name: &str) -> Option<u8> {
+    roles::role(name).or_else(|| {
+        if name.starts_with('-') {
+            return None;
+        }
+        const PREFIX: &[u8] = b"-exact-";
+        let mut buf = [0u8; 64];
+        if PREFIX.len() + name.len() <= buf.len() {
+            buf[..PREFIX.len()].copy_from_slice(PREFIX);
+            buf[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name.as_bytes());
+            let s = std::str::from_utf8(&buf[..PREFIX.len() + name.len()]).ok()?;
+            roles::role(s)
+        } else {
+            roles::role(&format!("-exact-{name}"))
+        }
+    })
+}
+
 /// A role's id, as a row writes it (`-exact-label`, `CanvasText`) or as a
 /// theme key may (LLP 1095 D4's bare `secondary-label`).
 pub(crate) fn role_named(name: &str) -> Option<(u8, String)> {
-    let id = roles::role(name).or_else(|| {
-        (!name.starts_with('-'))
-            .then(|| roles::role(&format!("-exact-{name}")))
-            .flatten()
-    })?;
+    let id = role_id(name)?;
     let role = roles::role_of(id)?;
     let row = if roles::is_css_system(role) {
         role.name.to_string()
@@ -362,17 +377,16 @@ impl Lowerer<'_> {
         // A component that isn't Contract reads its params outside the views:
         // its declaration keeps each (D15), a package design's too (stage
         // 12 B1). Cache the roots; their closure is the current design's.
-        let designed = file
-            .design
-            .iter()
-            .chain(&file.package_designs)
-            .flat_map(|d| crate::params::design_tokens(d).0);
+        let component_params: usize = file.components.iter().map(|c| c.params.list.len()).sum();
         let mut retention = forma::Retention {
             bindable,
             computed: said.computed,
             computed_measure: said.computed_measure,
             words: std::mem::take(&mut said.words),
-            native_params: designed.map(|p| p.token).collect(),
+            native_params: params[component_params..]
+                .iter()
+                .map(|p| p.token.clone())
+                .collect(),
             folded: said.folded.clone(),
         };
         self.cx.retention = Some(retention.clone());

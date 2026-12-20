@@ -2,8 +2,9 @@
 //! and props on the kernel, the keyframes resolved onto the `animation` row,
 //! the longhands composed, and every refusal by its id.
 
-use crate::exact_runner::{DataError, DataSource, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner};
+use crate::style_snapshot::{node, project};
 use exact_kernel_style::{NodeType, PropId, StyleId};
 use exact_motion::{Direction, Easing, FillMode, Property};
 use exact_plan::Value;
@@ -177,6 +178,60 @@ component A
         );
         assert!(animations.0[0].iterations.is_infinite());
     }
+}
+
+#[test]
+fn animation_names_past_the_shorthand_list_repeat_it() {
+    let r = boot(
+        r#"keyframes spin
+  to rotate="360deg"
+keyframes fade
+  to opacity=0
+keyframes dim
+  to opacity=0.5
+style Spin
+  animation="spin 1s"
+component A
+  view
+    column
+      box testId="single" animation="spin 1s" animation-name="spin, fade"
+      box testId="pair" animation="spin 1s 250ms, fade 2s" animation-name="spin, fade, dim"
+      box testId="class" class=Spin animation-name="spin, fade"
+      box testId="none" animation="none" animation-name="spin, fade" animation-duration="3s"
+      box testId="shorter" animation="spin 1s, fade 2s" animation-name="fade" animation-duration="3s, 4s"
+      box testId="gap" animation="spin 1s, none" animation-name="spin, fade, dim"
+      box testId="unnamed" animation="1s linear" animation-name="spin, fade"
+      box testId="offset" animation="none, spin 1s" animation-duration="3s, 4s"
+"#,
+    );
+    let k = r.kernel();
+    let timings = |id: &str| {
+        let style = k.node_by_key(k.find_by_test_id(id)[0]).unwrap().style;
+        style
+            .animation
+            .0
+            .iter()
+            .map(|a| (a.name.as_str(), a.duration, a.delay))
+            .collect::<Vec<_>>()
+    };
+    for id in ["single", "class", "unnamed"] {
+        assert_eq!(
+            timings(id),
+            [("spin", 1.0, 0.0), ("fade", 1.0, 0.0)],
+            "{id}"
+        );
+    }
+    assert_eq!(
+        timings("pair"),
+        [("spin", 1.0, 0.25), ("fade", 2.0, 0.0), ("dim", 1.0, 0.25)]
+    );
+    assert_eq!(timings("none"), [("spin", 3.0, 0.0), ("fade", 3.0, 0.0)]);
+    assert_eq!(timings("shorter"), [("fade", 3.0, 0.0)]);
+    assert_eq!(
+        timings("gap"),
+        [("spin", 1.0, 0.0), ("fade", 0.0, 0.0), ("dim", 1.0, 0.0)]
+    );
+    assert_eq!(timings("offset"), [("spin", 4.0, 0.0)]);
 }
 
 #[test]
@@ -613,9 +668,8 @@ component Tick
 #[test]
 fn stage_one_geometry_transforms_and_classes() {
     use exact_kernel_style::Dimension::{Percent, Points};
-    let r = boot(STAGE1);
-    let k = r.kernel();
-    let node = |id: &str| k.node_by_key(k.find_by_test_id(id)[0]).unwrap();
+    let r = project(STAGE1);
+    let node = |id: &str| node(&r, id);
     let e = node("e");
     assert_eq!(e.node_type, NodeType::SvgEllipse);
     assert_eq!(
@@ -877,8 +931,7 @@ fn d_transitions_and_all_covers_it() {
 
 #[test]
 fn box_transforms_lower_to_their_rows_inline_through_classes_and_choices() {
-    let mut r = boot(
-        r#"style Shifted
+    let src = r#"style Shifted
   transform="translate(0px, 25px)"
 style Scaled
   transform="scale(0.8)"
@@ -910,8 +963,16 @@ component App
       svg testId="svg" transform="scale(0.8)"
         foreignObject width=10 height=10
           view testId="foreign" transform="scale(0.8)"
-"#,
-    );
+"#;
+    let plan = contract::bake(contract::compile(src).unwrap(), NoData).unwrap();
+    let mut r = Runner::boot_native(
+        plan,
+        NoData,
+        Default::default(),
+        "/",
+        &exact_core_plan::native_tables::NativeTables::UIKIT_TEST,
+    )
+    .unwrap();
     let rows = |r: &Runner<NoData>, id: &str| {
         let k = r.kernel();
         let s = &k.node_by_key(k.find_by_test_id(id)[0]).unwrap().style;
@@ -946,12 +1007,19 @@ component App
     ] {
         assert_eq!(rows(&r, id), expected, "{id}");
     }
+    let rotated = |r: &Runner<NoData>| {
+        let k = r.kernel();
+        let mixed = k.node_by_key(k.find_by_test_id("choice-mixed")[0]).unwrap();
+        [StyleId::Rotate, StyleId::RotateAxis].map(|row| mixed.style.mask.has(row))
+    };
+    assert_eq!(rotated(&r), [false; 2]);
     // An SVG element keeps the property itself.
     let k = r.kernel();
     let svg = k.node_by_key(k.find_by_test_id("svg")[0]).unwrap();
     assert_eq!(svg.style.transform.matrix(), [0.8, 0.0, 0.0, 0.8, 0.0, 0.0]);
     assert_eq!(svg.style.scale, 1.0);
     r.act("change", vec![]).unwrap();
+    assert_eq!(rotated(&r), [true; 2]);
     for (id, expected) in [
         ("class-choice", shifted),
         ("class-unset", none),

@@ -11,7 +11,7 @@
 //! by name.
 
 use crate::easing::{Easing, LinearStop, StepPosition};
-use crate::word;
+use crate::word::{self, split_top_level};
 
 use crate::spring::SpringConfig;
 use crate::transition::{
@@ -97,20 +97,25 @@ impl Transitions {
             return Ok(Transitions::NONE);
         }
         let mut out = Vec::new();
-        let declarations = split_top_level(text, ',');
-        for decl in &declarations {
-            let parts: Vec<&str> = split_top_level(decl.trim(), ' ')
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .collect();
+        let mut declarations = split_top_level(text, ',').peekable();
+        let mut seen_decl = false;
+        while let Some(decl) = declarations.next() {
+            let multiple_declarations = seen_decl || declarations.peek().is_some();
+            seen_decl = true;
             let decl = decl.trim();
-            if parts.is_empty() {
+            let mut parts = [""; 4];
+            let mut nparts = 0usize;
+            for p in split_top_level(decl, ' ').filter(|p| !p.is_empty()) {
+                if nparts == 4 {
+                    return Err(ParseError::BadShape(format!("`{decl}` has more than four parts: a transition is a property, a duration, an easing and a delay")));
+                }
+                parts[nparts] = p;
+                nparts += 1;
+            }
+            if nparts == 0 {
                 return Err(ParseError::BadShape(format!(
                     "`{text}` has an empty entry: each comma separates two transitions"
                 )));
-            }
-            if parts.len() > 4 {
-                return Err(ParseError::BadShape(format!("`{decl}` has more than four parts: a transition is a property, a duration, an easing and a delay")));
             }
             let mut property = None;
             let mut disabled = false;
@@ -118,8 +123,8 @@ impl Transitions {
             let mut delay = 0.0;
             let mut timing = None;
             let mut times = 0;
-            for part in &parts {
-                if let Ok(t) = time(part) {
+            for &part in &parts[..nparts] {
+                if let Some(t) = word::time(part) {
                     match times {
                         0 => duration = t,
                         1 => delay = t,
@@ -127,21 +132,19 @@ impl Transitions {
                     }
                     times += 1;
                 } else if word::time_like(part) {
-                    return Err(ParseError::BadTime((*part).to_string()));
+                    return Err(ParseError::BadTime(part.to_string()));
                 } else if word::is_number(part) {
                     // A number is never a property or an easing here: a time
                     // written without its unit.
-                    return Err(ParseError::BadTime((*part).to_string()));
+                    return Err(ParseError::BadTime(part.to_string()));
                 } else if part.eq_ignore_ascii_case("none") {
-                    if declarations.len() != 1 || property.is_some() || disabled {
+                    if multiple_declarations || property.is_some() || disabled {
                         return Err(ParseError::BadShape(format!(
                             "`{text}` must name `none` as its only transition property"
                         )));
                     }
                     disabled = true;
-                } else if let Some(named) =
-                    TransitionProperty::from_name(&part.to_ascii_lowercase())
-                {
+                } else if let Some(named) = transition_property_ascii_ci(part) {
                     if property.is_some() || disabled {
                         return Err(ParseError::BadShape(format!("`{decl}` names two properties: a transition names one (`all` for every one)")));
                     }
@@ -155,7 +158,7 @@ impl Transitions {
                             )))
                         }
                         Err(ParseError::BadEasing(_)) if property.is_none() && !disabled => {
-                            return Err(ParseError::UnknownProperty((*part).to_string()))
+                            return Err(ParseError::UnknownProperty(part.to_string()))
                         }
                         Err(error) => return Err(error),
                     }
@@ -170,6 +173,9 @@ impl Transitions {
             t.validate().map_err(ParseError::Invalid)?;
             if disabled {
                 return Ok(Transitions::NONE);
+            }
+            if !multiple_declarations {
+                return Ok(Transitions(vec![t]));
             }
             out.push(t);
         }
@@ -210,7 +216,7 @@ pub(crate) fn easing(s: &str) -> Result<TimingFunction, ParseError> {
                 position: StepPosition::JumpEnd,
             },
             None => {
-                let (function, args) =
+                let (function, inner) =
                     call(s).ok_or_else(|| ParseError::BadEasing(s.to_string()))?;
                 let bad = || ParseError::BadArguments {
                     text: s.to_string(),
@@ -218,24 +224,21 @@ pub(crate) fn easing(s: &str) -> Result<TimingFunction, ParseError> {
                 };
                 match function {
                     "cubic-bezier" => {
-                        let n = numbers(&args).ok_or_else(bad)?;
-                        if n.len() != 4 {
-                            return Err(bad());
-                        }
-                        Easing::CubicBezier {
-                            x1: n[0],
-                            y1: n[1],
-                            x2: n[2],
-                            y2: n[3],
-                        }
+                        let [x1, y1, x2, y2] = fixed_numbers::<4>(inner).ok_or_else(bad)?;
+                        Easing::CubicBezier { x1, y1, x2, y2 }
                     }
                     // A count and at most one position (CSS Easing 1 §3.1).
-                    "steps" if !(1..=2).contains(&args.len()) => return Err(bad()),
                     "steps" => {
-                        let count = args
-                            .first()
-                            .and_then(|a| a.parse::<u16>().ok())
-                            .ok_or_else(bad)?;
+                        if inner.trim().is_empty() {
+                            return Err(bad());
+                        }
+                        let mut iter = split_top_level(inner, ',');
+                        let first = iter.next().ok_or_else(bad)?.trim();
+                        let second = iter.next().map(str::trim);
+                        if iter.next().is_some() {
+                            return Err(bad());
+                        }
+                        let count = first.parse::<u16>().ok().ok_or_else(bad)?;
                         const POSITIONS: [&str; 6] = [
                             "jump-end",
                             "end",
@@ -244,7 +247,7 @@ pub(crate) fn easing(s: &str) -> Result<TimingFunction, ParseError> {
                             "jump-none",
                             "jump-both",
                         ];
-                        let position = match args.get(1).map(|a| word::keyword(a, &POSITIONS)) {
+                        let position = match second.map(|a| word::keyword(a, &POSITIONS)) {
                             None | Some(Some("jump-end" | "end")) => StepPosition::JumpEnd,
                             Some(Some("jump-start" | "start")) => StepPosition::JumpStart,
                             Some(Some("jump-none")) => StepPosition::JumpNone,
@@ -253,17 +256,18 @@ pub(crate) fn easing(s: &str) -> Result<TimingFunction, ParseError> {
                         };
                         Easing::Steps { count, position }
                     }
-                    "linear" => Easing::PiecewiseLinear(linear_stops(&args).ok_or_else(bad)?),
+                    "linear" => Easing::PiecewiseLinear(linear_stops(inner).ok_or_else(bad)?),
                     _ => {
-                        let n = numbers(&args).ok_or_else(bad)?;
-                        let config = match n.len() {
-                            0 => SpringConfig::default(),
-                            3 => SpringConfig {
-                                stiffness: n[0],
-                                damping: n[1],
-                                mass: n[2],
-                            },
-                            _ => return Err(bad()),
+                        let config = if inner.trim().is_empty() {
+                            SpringConfig::default()
+                        } else {
+                            let [stiffness, damping, mass] =
+                                fixed_numbers::<3>(inner).ok_or_else(bad)?;
+                            SpringConfig {
+                                stiffness,
+                                damping,
+                                mass,
+                            }
                         };
                         return Ok(TimingFunction::Spring(config));
                     }
@@ -273,126 +277,120 @@ pub(crate) fn easing(s: &str) -> Result<TimingFunction, ParseError> {
     ))
 }
 
-/// `linear()`'s stops, `None` when an argument is not one, or when fewer
-/// than two are written (a stop with two positions is still one).
-fn linear_stops(args: &[String]) -> Option<Vec<LinearStop>> {
-    if args.len() < 2 {
+fn transition_property_ascii_ci(part: &str) -> Option<TransitionProperty> {
+    let bytes = part.as_bytes();
+    if bytes.len() > 32 || !bytes.is_ascii() {
         return None;
     }
-    let mut stops: Vec<(Option<f64>, f64)> = Vec::new();
-    for arg in args {
-        let fields: Vec<&str> = arg.split_whitespace().collect();
-        if fields.is_empty() || fields.len() > 3 {
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return TransitionProperty::from_name(part);
+    }
+    let mut lower = [0u8; 32];
+    for (dst, &src) in lower.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let name = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
+    TransitionProperty::from_name(name)
+}
+
+/// `linear()`'s stops, `None` when an argument is not one, or when fewer
+/// than two are written (a stop with two positions is still one).
+fn linear_stops(inner: &str) -> Option<Vec<LinearStop>> {
+    if inner.trim().is_empty() {
+        return None;
+    }
+    let mut stops: Vec<LinearStop> = Vec::with_capacity(4);
+    let mut raw_args = 0usize;
+    for raw in split_top_level(inner, ',') {
+        raw_args += 1;
+        let arg = raw.trim();
+        let mut fields = arg.split_whitespace();
+        let first = fields.next()?;
+        let output = word::number(first)?;
+        let Some(p1) = fields.next() else {
+            stops.push(LinearStop {
+                input: f64::NAN,
+                output,
+            });
+            continue;
+        };
+        let p2 = fields.next();
+        if fields.next().is_some() {
             return None;
         }
-        let output = word::number(fields[0])?;
-        if fields.len() == 1 {
-            stops.push((None, output));
-            continue;
-        }
-        for field in &fields[1..] {
+        for field in std::iter::once(p1).chain(p2) {
             let input = field
                 .strip_suffix('%')
                 .and_then(word::number)
                 .map(|value| value / 100.0)?;
-            stops.push((Some(input), output));
+            stops.push(LinearStop { input, output });
         }
     }
-    if stops.is_empty() {
+    if raw_args < 2 || stops.is_empty() {
         return None;
     }
 
     // CSS Easing 2's fixup: default the endpoints, clamp authored positions
     // to the greatest preceding position, then evenly distribute each run of
     // omitted positions between its authored neighbours.
-    if stops[0].0.is_none() {
-        stops[0].0 = Some(0.0);
+    if stops[0].input.is_nan() {
+        stops[0].input = 0.0;
     }
     let last = stops.len() - 1;
-    if stops[last].0.is_none() {
-        stops[last].0 = Some(1.0);
+    if stops[last].input.is_nan() {
+        stops[last].input = 1.0;
     }
     let mut greatest = f64::NEG_INFINITY;
-    for (input, _) in &mut stops {
-        if let Some(value) = input {
-            if *value < greatest {
-                *value = greatest;
+    for stop in &mut stops {
+        if !stop.input.is_nan() {
+            if stop.input < greatest {
+                stop.input = greatest;
             }
-            greatest = *value;
+            greatest = stop.input;
         }
     }
     let mut start = 0;
     while start + 1 < stops.len() {
-        if stops[start + 1].0.is_some() {
+        if !stops[start + 1].input.is_nan() {
             start += 1;
             continue;
         }
         let end = (start + 2..stops.len())
-            .find(|i| stops[*i].0.is_some())
+            .find(|&i| !stops[i].input.is_nan())
             .expect("the last linear stop has a position");
-        let from = stops[start]
-            .0
-            .expect("the first linear stop has a position");
-        let to = stops[end].0.unwrap();
+        let from = stops[start].input;
+        let to = stops[end].input;
         let width = (end - start) as f64;
         for (offset, stop) in stops[start + 1..end].iter_mut().enumerate() {
-            stop.0 = Some(from + (to - from) * (offset + 1) as f64 / width);
+            stop.input = from + (to - from) * (offset + 1) as f64 / width;
         }
         start = end;
     }
-    Some(
-        stops
-            .into_iter()
-            .map(|(input, output)| LinearStop {
-                input: input.unwrap(),
-                output,
-            })
-            .collect(),
-    )
+    Some(stops)
 }
 
 /// An easing function's call: the function, by its name in any case
-/// ([`word::easing_call`]), and its arguments, each trimmed.
-fn call(s: &str) -> Option<(&'static str, Vec<String>)> {
+/// ([`word::easing_call`]), and its borrowed argument text.
+fn call(s: &str) -> Option<(&'static str, &str)> {
     let function = word::easing_call(s)?;
     let inner = s[function.len() + 1..].strip_suffix(')')?;
-    let args = if inner.trim().is_empty() {
-        Vec::new()
-    } else {
-        split_top_level(inner, ',')
-            .into_iter()
-            .map(|a| a.trim().to_string())
-            .collect()
-    };
-    Some((function, args))
+    Some((function, inner))
 }
 
-fn numbers(args: &[String]) -> Option<Vec<f64>> {
-    args.iter().map(|a| word::number(a)).collect()
-}
-
-/// Split on `sep` outside parentheses. A space stands for any CSS white
-/// space (CSS Syntax 3 §4.2): a tab, a line feed, a carriage return or a form
-/// feed separates words as a space does.
-pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if depth == 0
-                && (c == sep || (sep == ' ' && matches!(c, '\t' | '\n' | '\r' | '\u{c}'))) =>
-            {
-                out.push(&s[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
+fn fixed_numbers<const N: usize>(inner: &str) -> Option<[f64; N]> {
+    if inner.trim().is_empty() {
+        return None;
     }
-    out.push(&s[start..]);
-    out
+    let mut out = [0.0; N];
+    let mut count = 0usize;
+    for arg in split_top_level(inner, ',') {
+        if count == N {
+            return None;
+        }
+        out[count] = word::number(arg.trim())?;
+        count += 1;
+    }
+    (count == N).then_some(out)
 }
 
 #[cfg(test)]

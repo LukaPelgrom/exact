@@ -1,5 +1,5 @@
 //! JavaScript helpers selected by the expressions that reach them.
-use super::{Checked, Plan, Stdlib};
+use super::{function, Checked, Disposition, Plan, Stdlib};
 
 macro_rules! range_source {
     ($args:literal, $limit:literal, $body:literal) => {
@@ -74,9 +74,22 @@ helpers! {
     Number => "const $num=s=>{s=s.trim();if(!/^[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?$/.test(s))return null;const n=+s;return isFinite(n)&&(n||!/[1-9]/.test(s.split(/e/i)[0]))?n:null};",
     Parsed => include_str!("number-rows.js"),
     Fixed => "const $fixed=(n,d)=>isFinite(n)?n.toFixed(d):'';",
+    Decimal => concat!(
+        "const $group=Intl.NumberFormat('en-US').format;",
+        "const $decimal=n=>Number.isFinite(n)?$group(n):'';",
+    ),
+    // Style and currency or digit count are literals, so each page bounds its own cache.
+    Styled => concat!(
+        "const $formats=Object.create(null);",
+        "const $styled=(n,s,c)=>Number.isFinite(n)?($formats[s+c]??=Intl.NumberFormat('en-US',",
+        "s==='compact'?{notation:s,roundingMode:'trunc',signDisplay:'negative'}:",
+        "s==='decimal'?{minimumFractionDigits:c,maximumFractionDigits:c}:",
+        "{style:s,currency:c||undefined}).format)(n):'';",
+    ),
     Range => range_source(false, false),
     RangeLimit => range_source(false, true),
-    Time => "const $time=(t,o,s)=>{const w=Math.trunc(t)+o*6e4;if(!isFinite(w)||Math.abs(o)>1080||w<-621355968e5||w>2534023007999.99e2)return'';const m=Math.floor((w%864e5+864e5)%864e5/6e4),h=m/60|0,d=h%12||12;return(s=='2-digit'&&d<10?'0':'')+d+':'+String(m%60).padStart(2,'0')+(h<12?' AM':' PM')};",
+    // Adding a day to a positive remainder can round a fractional offset up to the next minute.
+    Time => "const $time=(t,o,s)=>{const w=Math.trunc(t)+o*6e4;if(!(Math.abs(o)<=1080&&w>=-621355968e5&&w<=253402300799999))return'';const m=(w%864e5+(w<0?864e5:0))%864e5/6e4|0,h=m/60|0,d=h%12||12;return(s=='2-digit'&&d<10?'0':'')+d+':'+String(m%60).padStart(2,'0')+(h<12?' AM':' PM')};",
     Sort => "const $sort=(a,k,d)=>{const c=(x,y)=>(x=x!==x?0:x,y=y!==y?0:y,x<y?-1:x>y?1:0);return a.map((_,i)=>i).sort((i,j)=>d?c(k[j],k[i]):c(k[i],k[j])).map(i=>a[i])};",
     EscapeHtml => concat!(
         r#"const $entities={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};"#,
@@ -123,18 +136,28 @@ impl Helper {
     }
 }
 
-pub(crate) fn function_helper(f: Stdlib) -> Option<Helper> {
-    match f {
-        Stdlib::Slice => Some(Helper::Slice),
-        Stdlib::ParseNumber => Some(Helper::Number),
-        Stdlib::ToFixed => Some(Helper::Fixed),
-        Stdlib::Range => Some(Helper::Range),
-        Stdlib::FormatTime => Some(Helper::Time),
-        Stdlib::FormatDay => Some(Helper::Day),
-        Stdlib::SortBy => Some(Helper::Sort),
-        Stdlib::EscapeHtml => Some(Helper::EscapeHtml),
-        _ => None,
+pub(crate) fn call_form<'a>(
+    f: Stdlib,
+    text: impl Fn(usize) -> Option<&'a str>,
+) -> (Disposition, Option<Helper>) {
+    use Helper::*;
+    if f == Stdlib::FormatNumber && (text(1), text(2)) != (Some("decimal"), Some("")) {
+        return (Disposition::Lowered("$styled({0},{1},{2})"), Some(Styled));
     }
+    let helper = match f {
+        Stdlib::Slice => Some(Slice),
+        Stdlib::ParseNumber => Some(Number),
+        Stdlib::ToFixed => Some(Fixed),
+        Stdlib::FormatNumber => Some(Decimal),
+        Stdlib::Range => Some(Range),
+        Stdlib::FormatTime => Some(Time),
+        Stdlib::FormatDate => Some(Date),
+        Stdlib::FormatDay => Some(Day),
+        Stdlib::SortBy => Some(Sort),
+        Stdlib::EscapeHtml => Some(EscapeHtml),
+        _ => None,
+    };
+    (function(f), helper)
 }
 
 #[derive(Clone, Copy, Default)]

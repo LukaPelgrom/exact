@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -121,7 +121,7 @@
+@@ -128,7 +128,7 @@
              envelope,
              embedded: embedded.schema,
              embedded_assets: embedded.assets,

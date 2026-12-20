@@ -3,6 +3,12 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DiffKey<'a> {
+    Text(&'a str),
+    Number(u64),
+}
+
 impl OriginState {
     /// Whether `answer` answers the work outstanding, checked before the door spends its
     /// capability: an open's head names an operation exactly when its sequence is past
@@ -126,7 +132,7 @@ impl OriginState {
         rows: &[Value],
         order: Order,
     ) -> Result<(), &'static str> {
-        let mut keys = std::collections::BTreeSet::new();
+        let mut keys = HashSet::with_capacity(rows.len());
         let mut last = None;
         let mut visited = 0;
         let fits = rows.iter().all(|row| {
@@ -154,32 +160,39 @@ impl OriginState {
             return (links.base)(self, incoming);
         }
         // Each row the projection traverses is counted where it is visited.
-        let visited = std::cell::Cell::new(0);
+        let mut visited = 0;
         // A served number key is held by its bits: one collection's keys share a kind.
-        let key_of = |row: &Value| {
-            visited.set(visited.get() + 1);
-            self.row_key(row).map(|key| match key {
-                RowKey::Text(text) => text.to_owned(),
-                RowKey::Number(n) => n.to_bits().to_string(),
+        fn key_of<'a>(
+            state: &OriginState,
+            visited: &mut usize,
+            row: &'a Value,
+        ) -> Option<DiffKey<'a>> {
+            *visited += 1;
+            state.row_key(row).map(|key| match key {
+                RowKey::Text(text) => DiffKey::Text(text),
+                RowKey::Number(n) => DiffKey::Number(n.to_bits()),
             })
-        };
-        let copied = std::cell::Cell::new(self.base.rows.len());
-        let mut old: BTreeMap<String, Value> = (self.base.rows.iter())
-            .filter_map(|row| key_of(row).map(|key| (key, row.clone())))
-            .collect();
+        }
+        let mut copied = self.base.rows.len();
+        let mut old: HashMap<DiffKey<'_>, Value> = HashMap::with_capacity(self.base.rows.len());
+        for row in &self.base.rows {
+            if let Some(key) = key_of(self, &mut visited, row) {
+                old.insert(key, row.clone());
+            }
+        }
         let held = (self.admitted.iter())
             .filter(|e| !e.covered && e.posted.is_some_and(|stamped| head.seq > stamped.seq));
         for step in held.flat_map(|e| &e.steps) {
             match step {
                 Step::Add(row) | Step::Put(row) => {
-                    if let Some(key) = key_of(row) {
-                        copied.set(copied.get() + 1);
+                    if let Some(key) = key_of(self, &mut visited, row) {
+                        copied += 1;
                         old.insert(key, row.clone());
                     }
                 }
                 Step::Set(key, fields, made) => {
-                    if let Some(row) = old.get_mut(key) {
-                        copied.set(copied.get() + 1);
+                    if let Some(row) = old.get_mut(&DiffKey::Text(key.as_str())) {
+                        copied += 1;
                         // The fold applied this step to this same row object and kept
                         // the row it made: the one shown, or the one a later pending
                         // step was folded over, so that step keeps the row it made too.
@@ -187,14 +200,14 @@ impl OriginState {
                     }
                 }
                 Step::Remove(key) => {
-                    old.remove(key);
+                    old.remove(&DiffKey::Text(key.as_str()));
                 }
             }
         }
         let (mut entering, mut changed) = (0, 0);
-        let rows: Vec<Value> = incoming
-            .iter()
-            .map(|row| match key_of(row).and_then(|key| old.remove(&key)) {
+        let mut rows = Vec::with_capacity(incoming.len());
+        for row in incoming {
+            let next = match key_of(self, &mut visited, row).and_then(|key| old.remove(&key)) {
                 Some(kept) if exact_core_eval::equivalent(&kept, row) => kept,
                 Some(_) => {
                     changed += 1;
@@ -204,15 +217,16 @@ impl OriginState {
                     entering += 1;
                     row.clone()
                 }
-            })
-            .collect();
+            };
+            rows.push(next);
+        }
         let leaving = old.len();
         let asked = self.reading.map_or(self.limit, |(_, asked)| asked);
         let cutoff =
             usize::from(self.projected.is_some() && !rows.is_empty() && rows.len() >= asked);
         self.count(|c| {
-            c.diffed += visited.get();
-            c.copied += copied.get() + rows.len() + cutoff;
+            c.diffed += visited;
+            c.copied += copied + rows.len() + cutoff;
             c.read_rows += incoming.len();
             c.entering += entering;
             c.changed += changed;
@@ -226,12 +240,12 @@ impl OriginState {
     }
 
     #[inline(never)]
-    pub(super) fn projected_base(
-        &self,
+    pub(super) fn projected_base<'a>(
+        &'a self,
         head: Head,
         rows: Vec<Value>,
         asked: usize,
-        mut outside: BTreeMap<String, Value>,
+        mut outside: HashMap<DiffKey<'a>, Value>,
     ) -> Run {
         let keep_tail = rows.len() >= asked && !outside.is_empty();
         let mut base = Shape::projected_base(rows, asked);
@@ -247,7 +261,7 @@ impl OriginState {
                     Step::Put(_) | Step::Remove(_) => continue,
                 };
                 self.count(|c| c.diffed += 1);
-                base.rows.extend(outside.remove(key));
+                base.rows.extend(outside.remove(&DiffKey::Text(key)));
             }
         }
         base
@@ -342,7 +356,7 @@ impl OriginState {
         let key = self.window_key();
         let served = self.declaration.is_in_served_order();
         let mut last = None;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(if served { rows.len() } else { 0 });
         let mut visited = 0;
         let valid = rows.iter().all(|row| {
             visited += 1;
@@ -371,33 +385,28 @@ impl OriginState {
         // order, which the port checked before dropping the served positions.
         let key = self.window_key();
         let mut visited = 0;
-        let mut old: HashMap<_, _> = self
-            .base
-            .rows
-            .iter()
-            .map(|row| {
-                visited += 1;
-                (key(row), row)
-            })
-            .collect();
+        let mut old = HashMap::with_capacity(self.base.rows.len());
+        for row in &self.base.rows {
+            visited += 1;
+            old.insert(key(row), row);
+        }
         let (mut entering, mut changed) = (0, 0);
-        let rows = incoming
-            .iter()
-            .map(|row| {
-                visited += 1;
-                match old.remove(&key(row)) {
-                    Some(kept) if exact_core_eval::equivalent(kept, row) => kept.clone(),
-                    Some(_) => {
-                        changed += 1;
-                        row.clone()
-                    }
-                    None => {
-                        entering += 1;
-                        row.clone()
-                    }
+        let mut rows = Vec::with_capacity(incoming.len());
+        for row in incoming {
+            visited += 1;
+            let next = match old.remove(&key(row)) {
+                Some(kept) if exact_core_eval::equivalent(kept, row) => kept.clone(),
+                Some(_) => {
+                    changed += 1;
+                    row.clone()
                 }
-            })
-            .collect();
+                None => {
+                    entering += 1;
+                    row.clone()
+                }
+            };
+            rows.push(next);
+        }
         if cfg!(any(test, debug_assertions)) {
             self.count(|c| {
                 c.diffed += visited;
@@ -565,7 +574,7 @@ impl OriginState {
             }
             OriginAnswer::Served(Err(why)) => {
                 let released = self.ask == Ask::Replacing;
-                let unstored = released && why.code != RECOVERY;
+                let unstored = released && why.code != Some(RECOVERY);
                 read = unstored;
                 self.unshown_refusal = unstored;
                 if released && self.page_links.is_some() {
@@ -576,7 +585,7 @@ impl OriginState {
                     self.fence = self.reads;
                 }
                 writes.push((pending, Value::Bool(false)));
-                if why.code == RECOVERY && retakes {
+                if why.code == Some(RECOVERY) && retakes {
                     self.retake = Retake::Owed;
                 }
                 writes.push((failure, refusal_value(&why)));

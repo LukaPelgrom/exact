@@ -21,6 +21,15 @@
     "secret": "auth.access_token"
   },
   "host": {
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 402,
+        "height": 700,
+        "minWidth": 320,
+        "minHeight": 420
+      }
+    },
     "ios": {
       "minimumOS": "17.0",
       "deviceFamily": ["iphone", "ipad"]

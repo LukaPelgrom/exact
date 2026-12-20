@@ -1,0 +1,6 @@
+module:
+  requires storage.files
+  async listFiles(cache: boolean) -> string[]
+  async readFile(name: string, cache: boolean) -> bytes
+  async writeFile(name: string, cache: boolean, data: bytes, append: boolean) -> boolean
+  async removeFile(name: string, cache: boolean) -> boolean

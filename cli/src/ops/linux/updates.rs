@@ -34,10 +34,11 @@ const NATIVE: &str = "linux-native.json";
 impl Setting {
     pub(super) fn prepare(
         self,
-        root: &Path,
+        map: &contract::SourceMap,
         plan: &exact_plan::Plan,
         release: Option<api::delivery::Release<'_>>,
     ) -> Result<(api::App, Package), String> {
+        let root = map.compiled_app_root();
         let mut data = Vec::new();
         fs::File::open(root.join("delivery.json"))
             .and_then(|file| {
@@ -90,7 +91,7 @@ impl Setting {
                     build_number: None,
                 })
             });
-            let (app, _) = ordinary(root, plan, false, identity)?;
+            let (app, _) = ordinary(map, plan, false, identity)?;
             if boot.domain != app.id {
                 return Err("Match delivery.json to app.id.".into());
             }

@@ -2,8 +2,13 @@ import UIKit
 
 // Dynamic Type supplies the body size. A weighted system heading can also
 // carry a text style, so normalize only the body to a regular face.
+func bodyTextStyle(_: SessionView.Type, _ size: Float)
+  -> (font: UIFont, breaks: NSParagraphStyle.LineBreakStrategy?)
+{
+  (.systemFont(ofSize: CGFloat(size)), [])
+}
 func bodyTextFont(_: SessionView, _: UIFont, _ size: Float) -> UIFont {
-  .systemFont(ofSize: CGFloat(size))
+  bodyTextStyle(SessionView.self, size).font
 }
 
 func textWeight(_ css: UInt32) -> UIFont.Weight {
@@ -47,10 +52,9 @@ extension SessionView {
       applyAlignment(label, id)
       applyTypography(label, id, text: content)
     #else
-      if let text, label.text != text { label.text = text }
+      if let text, label.text?.utf8.elementsEqual(text.utf8) != true { label.text = text }
       applyAlignment(label, id)
     #endif
   }
 }
-@inline(__always)
-private func clearAttributedForTypography<T: UIView>(_: T, _: UILabel) {}
+private func clearAttributedForTypography(_: some UIView, _: UILabel) {}

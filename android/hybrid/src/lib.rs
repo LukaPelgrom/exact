@@ -11,7 +11,7 @@ use exact_engine_api::{
 };
 use exact_loader::Loader;
 #[cfg(exact_native)]
-use exact_scene::{FieldHints, Gesture};
+use exact_scene::{FieldHints, Gesture, NativeEvent};
 use exact_scene::{Snapshot, Target};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -27,8 +27,10 @@ pub mod entries_delta;
 pub mod fields;
 pub mod flight;
 pub mod gestures;
+#[cfg(all(exact_native, exact_gradients))]
+mod gradients;
 pub mod http;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", exact_android_open_url))]
 mod jni;
 mod jni_measure;
 #[cfg(any(test, exact_layout_motion))]
@@ -40,6 +42,8 @@ mod material;
 mod measure;
 #[cfg(all(exact_native, exact_native_views))]
 pub mod native_views;
+#[cfg(all(exact_native, exact_android_placement))]
+mod placement;
 #[cfg(exact_canvas_images)]
 pub mod symbols;
 #[cfg(all(feature = "tier2-text", exact_tier2_text))]
@@ -148,6 +152,8 @@ pub struct Session {
     transport: QueueTransport,
     #[cfg(all(target_os = "android", feature = "clipboard-writer"))]
     clipboard: clipboard::Writes,
+    #[cfg(exact_android_open_url)]
+    open_urls: (u64, Vec<String>),
     pub(crate) snapshot: Snapshot,
     pub(crate) roots: Vec<u32>,
     pub(crate) cover_roots: BTreeSet<u32>,
@@ -162,7 +168,7 @@ pub struct Session {
     pub(crate) dynamic_colours: dynamic_colours::DynamicColourState,
     pub(crate) gesture_nodes: BTreeSet<u32>,
     pub(crate) prev_gesture_styles: HashMap<u32, (u8, [u32; 6])>,
-    pub(crate) test_id_cursor: Option<(u64, u64)>,
+    dynamic_test_ids: bool,
     pub(crate) test_ids: HashMap<u32, String>,
     pub(crate) delta_buf: Vec<u8>,
     dark: bool,
@@ -197,10 +203,14 @@ pub struct Session {
     local_calls: local_calls::LocalCalls,
     #[cfg(all(exact_native, exact_transforms))]
     pub(crate) live_transforms: BTreeSet<u32>,
+    #[cfg(all(exact_native, exact_gradients))]
+    pub(crate) gradient_schemes: BTreeMap<u32, bool>,
     #[cfg(all(exact_native, exact_hrefs))]
     pub(crate) snapshot_auth_epoch: u64,
     #[cfg(all(exact_native, exact_dialogs))]
     pub(crate) dialogs: dialogs::DialogHostState,
+    #[cfg(any(exact_list_reveals, exact_field_commands))]
+    host_commands: Vec<exact_core_engine::HostCommand>,
     #[cfg(all(exact_native, exact_native_views))]
     pub(crate) live_native_views: BTreeSet<u32>,
     #[cfg(all(exact_native, exact_native_views))]
@@ -239,9 +249,16 @@ impl Session {
         &mut self.engine
     }
 
-    #[inline]
-    fn run_engine(&mut self) -> Verdict {
-        self.engine.run()
+    fn post_one(&mut self, event: Event, now_ms: u64) -> bool {
+        if self.engine.post(event) != Verdict::Queued {
+            return false;
+        }
+        let verdict = self.engine.run();
+        self.pump_loader(now_ms);
+        matches!(
+            verdict,
+            Verdict::Accepted | Verdict::Idle | Verdict::Dropped
+        )
     }
 
     /// Run queued engine work until `Idle`, returning the last non-idle verdict (`LLP 1246.000` D3).
@@ -388,6 +405,12 @@ impl Session {
             }
             d
         };
+        let plan = engine.plan();
+        let dynamic_test_ids = plan.bindings.iter().any(|b| {
+            b.kind == exact_plan::BindingKind::Prop
+                && b.id == exact_core_plan::vocab::PropId::TestId as u16
+                && exact_core_plan::direct(&plan.code_at(b.expr), exact_plan::Opcode::Str).is_none()
+        });
         Self {
             engine,
             #[cfg(exact_native)]
@@ -396,6 +419,8 @@ impl Session {
             transport: QueueTransport::new(),
             #[cfg(all(target_os = "android", feature = "clipboard-writer"))]
             clipboard: Default::default(),
+            #[cfg(exact_android_open_url)]
+            open_urls: Default::default(),
             snapshot: Snapshot::default(),
             roots: Vec::new(),
             cover_roots: BTreeSet::new(),
@@ -410,8 +435,8 @@ impl Session {
             dynamic_colours: dynamic_colours::DynamicColourState::default(),
             gesture_nodes: BTreeSet::new(),
             prev_gesture_styles: HashMap::new(),
-            test_id_cursor: None,
-            test_ids: HashMap::with_capacity(256),
+            dynamic_test_ids,
+            test_ids: HashMap::new(),
             delta_buf: Vec::with_capacity(16 * 1024),
             dark: false,
             pending_theme_refresh: false,
@@ -445,8 +470,12 @@ impl Session {
             local_calls: Default::default(),
             #[cfg(all(exact_native, exact_transforms))]
             live_transforms: BTreeSet::new(),
+            #[cfg(all(exact_native, exact_gradients))]
+            gradient_schemes: BTreeMap::new(),
             #[cfg(all(exact_native, exact_hrefs))]
             snapshot_auth_epoch,
+            #[cfg(any(exact_list_reveals, exact_field_commands))]
+            host_commands: Vec::new(),
             #[cfg(all(exact_native, exact_dialogs))]
             dialogs: dialogs::DialogHostState {
                 dialog_commands_enabled,
@@ -606,12 +635,7 @@ impl Session {
         }
         #[cfg(not(exact_native))]
         {
-            if self.engine_mut().post(event) != Verdict::Queued {
-                return false;
-            }
-            let v = self.run_engine();
-            self.pump_loader(now_ms);
-            matches!(v, Verdict::Accepted | Verdict::Idle | Verdict::Dropped)
+            self.post_one(event, now_ms)
         }
     }
 
@@ -752,9 +776,21 @@ impl Session {
         #[cfg(exact_native)]
         {
             let target = Target::new(revision, node, generation);
-            let Some(kind) = exact_scene::NativeEvent::of(wire_kind) else {
+            let Some(kind) = NativeEvent::of(wire_kind) else {
                 return false;
             };
+            // A source can change in place without renewing the node generation.
+            // Other captured inputs may legitimately refer to an older revision.
+            #[cfg(exact_canvas_images)]
+            if matches!(kind, NativeEvent::ImageError | NativeEvent::Load)
+                && (revision != self.snapshot.header.revision || self.has_pending_revision())
+                && self
+                    .snapshot
+                    .item(node)
+                    .is_some_and(|item| item.node.kind == exact_scene::Kind::Image as u32)
+            {
+                return false;
+            }
             let ev = Event::Native {
                 target,
                 kind,
@@ -777,12 +813,7 @@ impl Session {
             motion: ScrollMotion::Offset(offset),
             position: None,
         };
-        if self.engine_mut().post(event) != Verdict::Queued {
-            return false;
-        }
-        let v = self.run_engine();
-        self.pump_loader(now_ms);
-        matches!(v, Verdict::Accepted | Verdict::Idle | Verdict::Dropped)
+        self.post_one(event, now_ms)
     }
 
     /// Post and run a back navigation event, refusing while a native dialog is open or opening.

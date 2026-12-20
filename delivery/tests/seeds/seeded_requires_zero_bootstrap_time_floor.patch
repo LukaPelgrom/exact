@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -151,7 +151,7 @@
+@@ -158,7 +158,7 @@
                  let boot = store.embedded_boot();
                  if store.can_bootstrap()? {
                      match store.stored_trust()? {

@@ -4,6 +4,7 @@
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 use crate::Time;
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use exact_engine_api::Reply;
 
@@ -29,26 +30,32 @@ impl CanonicalKey {
         body: &[u8],
         hash_body: bool,
     ) -> Self {
-        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        let mut merged: Vec<(String, String)> = Vec::with_capacity(headers.len());
         for (name, value) in headers {
-            let lower = name.trim().to_ascii_lowercase();
+            let trimmed = name.trim();
             // Conditional validators belong to wire revalidation, never to cache/coalescing identity.
-            if lower == "if-none-match" || lower == "if-modified-since" {
+            if trimmed.eq_ignore_ascii_case("if-none-match")
+                || trimmed.eq_ignore_ascii_case("if-modified-since")
+            {
                 continue;
             }
             let val = value.trim_matches(|c| matches!(c, ' ' | '\t'));
-            merged
-                .entry(lower)
-                .and_modify(|existing| {
-                    existing.push_str(", ");
-                    existing.push_str(val);
-                })
-                .or_insert_with(|| val.into());
+            merged.push((trimmed.to_ascii_lowercase(), val.into()));
         }
+        // A stable sort keeps duplicate field values in request order (RFC 9110 §5.3).
+        merged.sort_by(|a, b| a.0.cmp(&b.0));
+        merged.dedup_by(|next, first| {
+            if first.0 != next.0 {
+                return false;
+            }
+            first.1.push_str(", ");
+            first.1.push_str(&next.1);
+            true
+        });
         Self {
             method: method.into(),
             url: url.into(),
-            headers: merged.into_iter().collect(),
+            headers: merged,
             body_sha256: (hash_body && !body.is_empty()).then(|| crate::exls::sha256_bytes(body)),
         }
     }
@@ -170,16 +177,11 @@ impl Cache {
         self.eviction_steps = 0;
     }
 
-    pub(crate) fn invalidate_url(&mut self, url: &str) {
-        let target_norm = normalize_http_url(url);
+    fn invalidate_where(&mut self, matches: impl Fn(&str) -> bool) {
         let mut removed_bytes = 0usize;
         let recency = &mut self.recency;
         self.entries.retain(|k, v| {
-            let matched = k.url == url
-                || target_norm
-                    .as_deref()
-                    .is_some_and(|t| normalize_http_url(&k.url).as_deref() == Some(t));
-            if matched {
+            if matches(&k.url) {
                 removed_bytes = removed_bytes.saturating_add(v.bytes);
                 recency.remove(&v.touched);
                 false
@@ -195,19 +197,21 @@ impl Cache {
         request_url: &str,
         response_headers: &[(String, String)],
     ) {
-        self.invalidate_url(request_url);
-        let Some(base) = ParsedUrl::parse(request_url) else {
+        let base = ParsedUrl::parse(request_url);
+        self.invalidate_where(|url| {
+            url == request_url || base.as_ref().is_some_and(|b| b.matches(url))
+        });
+        let Some(base) = base else {
             return;
         };
-        let base_origin = base.normalized_origin();
         for (name, value) in response_headers {
             if name.eq_ignore_ascii_case("location")
                 || name.eq_ignore_ascii_case("content-location")
             {
                 let trimmed = value.trim();
                 if let Some(resolved) = resolve_uri_reference(&base, trimmed) {
-                    if resolved.normalized_origin() == base_origin {
-                        self.invalidate_url(&resolved.normalized_url());
+                    if base.same_origin(&resolved) {
+                        self.invalidate_where(|url| resolved.matches(url));
                     }
                 }
             }
@@ -234,30 +238,28 @@ impl Cache {
         let elapsed = now.checked_sub(entry.at);
         let fresh =
             (!entry.no_cache && elapsed.is_some_and(|e| e < entry.fresh_ms)) || serve_stale_seed;
-        if fresh {
-            let old_touched = entry.touched;
-            self.clock_seq = self.clock_seq.saturating_add(1);
-            entry.touched = self.clock_seq;
-            self.recency.remove(&old_touched);
-            self.recency.insert(self.clock_seq, key.clone());
-            return Lookup::Fresh(entry.reply.clone(), entry.at);
-        }
         let mr = entry.must_revalidate && !ignore_must_revalidate_seed;
-        let in_swr = !entry.no_cache
+        let in_swr = !fresh
+            && !entry.no_cache
             && !mr
             && entry.stale_until_ms > entry.at
             && now >= entry.at
             && now < entry.stale_until_ms;
-        if in_swr {
+        if fresh || in_swr {
             let old_touched = entry.touched;
             self.clock_seq = self.clock_seq.saturating_add(1);
             entry.touched = self.clock_seq;
-            self.recency.remove(&old_touched);
-            self.recency.insert(self.clock_seq, key.clone());
-            return Lookup::StaleWhileRevalidate {
-                reply: entry.reply.clone(),
-                at: entry.at,
-                stored: entry.clone(),
+            let reply = entry.reply.clone();
+            let at = entry.at;
+            let stored = (!fresh).then(|| entry.clone());
+            let owned = self
+                .recency
+                .remove(&old_touched)
+                .unwrap_or_else(|| key.clone());
+            self.recency.insert(self.clock_seq, owned);
+            return match stored {
+                None => Lookup::Fresh(reply, at),
+                Some(stored) => Lookup::StaleWhileRevalidate { reply, at, stored },
             };
         }
         if entry.has_validator() {
@@ -531,39 +533,42 @@ fn entry_bytes(body: &[u8], headers: &[(String, String)]) -> usize {
     })
 }
 
-struct ParsedUrl {
-    scheme: String,
-    host: String,
+#[derive(Clone)]
+struct ParsedUrl<'a> {
+    is_https: bool,
+    host: &'a str,
     port: Option<u16>,
-    path: String,
-    query: Option<String>,
+    path: Cow<'a, str>,
+    query: Option<&'a str>,
 }
 
-impl ParsedUrl {
-    fn parse(raw: &str) -> Option<Self> {
-        let (scheme_raw, after_scheme) = raw.split_once("://")?;
-        if !scheme_raw.eq_ignore_ascii_case("http") && !scheme_raw.eq_ignore_ascii_case("https") {
+impl<'a> ParsedUrl<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        let (scheme, after) = raw.split_once("://")?;
+        let is_https = scheme.eq_ignore_ascii_case("https");
+        if !is_https && !scheme.eq_ignore_ascii_case("http") {
             return None;
         }
-        let scheme = scheme_raw.to_ascii_lowercase();
+        Self::parse_after_scheme(after, is_https)
+    }
+
+    fn parse_after_scheme(after_scheme: &'a str, is_https: bool) -> Option<Self> {
         let auth_end = after_scheme
             .find(['/', '?', '#'])
             .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..auth_end];
-        let (host, port) = parse_authority(authority, &scheme)?;
-        let rest = &after_scheme[auth_end..];
-        let without_frag = rest.split('#').next().unwrap_or("");
+        let (host, port) = parse_authority(&after_scheme[..auth_end], is_https)?;
+        let without_frag = after_scheme[auth_end..].split('#').next().unwrap_or("");
         let (raw_path, query) = match without_frag.split_once('?') {
-            Some((p, q)) => (p, Some(q.to_owned())),
+            Some((p, q)) => (p, Some(q)),
             None => (without_frag, None),
         };
         let path = if raw_path.is_empty() {
-            "/".to_owned()
+            Cow::Borrowed("/")
         } else {
             remove_dot_segments(raw_path)
         };
         Some(Self {
-            scheme,
+            is_https,
             host,
             port,
             path,
@@ -571,102 +576,63 @@ impl ParsedUrl {
         })
     }
 
-    fn normalized_origin(&self) -> (String, String, u16) {
-        let port = self.port.unwrap_or_else(|| default_port(&self.scheme));
-        (self.scheme.clone(), self.host.clone(), port)
+    fn same_origin(&self, other: &ParsedUrl<'_>) -> bool {
+        self.is_https == other.is_https
+            && self.port == other.port
+            && self.host.eq_ignore_ascii_case(other.host)
     }
 
-    fn normalized_url(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&self.scheme);
-        out.push_str("://");
-        if self.host.contains(':') {
-            out.push('[');
-            out.push_str(&self.host);
-            out.push(']');
-        } else {
-            out.push_str(&self.host);
-        }
-        if let Some(p) = self.port {
-            if p != default_port(&self.scheme) {
-                out.push(':');
-                out.push_str(&format!("{p}"));
-            }
-        }
-        out.push_str(&self.path);
-        if let Some(q) = &self.query {
-            out.push('?');
-            out.push_str(q);
-        }
-        out
+    fn matches(&self, url: &str) -> bool {
+        ParsedUrl::parse(url).is_some_and(|other| {
+            self.same_origin(&other) && self.path == other.path && self.query == other.query
+        })
     }
 }
 
-fn default_port(scheme: &str) -> u16 {
-    if scheme == "https" {
+fn default_port(is_https: bool) -> u16 {
+    if is_https {
         443
     } else {
         80
     }
 }
 
-fn parse_authority(authority: &str, scheme: &str) -> Option<(String, Option<u16>)> {
+fn parse_authority(authority: &str, is_https: bool) -> Option<(&str, Option<u16>)> {
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() {
-        return None;
-    }
     let (raw_host, raw_port) = if let Some(rest) = host_port.strip_prefix('[') {
         let (ipv6, after) = rest.split_once(']')?;
-        if ipv6.is_empty() {
-            return None;
-        }
-        let port = if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            Some(p)
-        } else {
-            return None;
+        let port = match after {
+            "" => None,
+            a => Some(a.strip_prefix(':')?),
         };
         (ipv6, port)
     } else if let Some((h, p)) = host_port.split_once(':') {
-        if h.is_empty() {
-            return None;
-        }
         (h, Some(p))
     } else {
         (host_port, None)
     };
+    if raw_host.is_empty() {
+        return None;
+    }
     let port = match raw_port {
         None | Some("") => None,
-        Some(p) => {
-            if !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
             let n = p.parse::<u16>().ok()?;
-            (n != default_port(scheme)).then_some(n)
+            (n != default_port(is_https)).then_some(n)
         }
+        Some(_) => return None,
     };
-    Some((raw_host.to_ascii_lowercase(), port))
-}
-
-fn normalize_http_url(url: &str) -> Option<String> {
-    ParsedUrl::parse(url).map(|u| u.normalized_url())
+    Some((raw_host, port))
 }
 
 /// Resolve an RFC 3986 §5.2 URI reference (absolute, scheme-relative, root-relative,
 /// path-relative, query-only, or empty) against `base`.
-fn resolve_uri_reference(base: &ParsedUrl, reference: &str) -> Option<ParsedUrl> {
+fn resolve_uri_reference<'a>(base: &ParsedUrl<'a>, reference: &'a str) -> Option<ParsedUrl<'a>> {
     if reference.is_empty() {
-        return Some(ParsedUrl {
-            scheme: base.scheme.clone(),
-            host: base.host.clone(),
-            port: base.port,
-            path: base.path.clone(),
-            query: base.query.clone(),
-        });
+        return Some(base.clone());
     }
     if let Some(after) = reference.strip_prefix("//") {
-        return ParsedUrl::parse(&format!("{}://{after}", base.scheme));
+        return ParsedUrl::parse_after_scheme(after, base.is_https);
     }
     // Absolute URI with explicit scheme (`scheme ":" ...`).
     if let Some((scheme_part, _)) = reference.split_once(':') {
@@ -679,60 +645,44 @@ fn resolve_uri_reference(base: &ParsedUrl, reference: &str) -> Option<ParsedUrl>
     }
     let without_frag = reference.split('#').next().unwrap_or("");
     if without_frag.is_empty() {
-        return Some(ParsedUrl {
-            scheme: base.scheme.clone(),
-            host: base.host.clone(),
-            port: base.port,
-            path: base.path.clone(),
-            query: base.query.clone(),
-        });
+        return Some(base.clone());
     }
     if let Some(q) = without_frag.strip_prefix('?') {
         return Some(ParsedUrl {
-            scheme: base.scheme.clone(),
-            host: base.host.clone(),
-            port: base.port,
-            path: base.path.clone(),
-            query: Some(q.to_owned()),
+            query: Some(q),
+            ..base.clone()
         });
     }
     let (ref_path, query) = match without_frag.split_once('?') {
-        Some((p, q)) => (p, Some(q.to_owned())),
+        Some((p, q)) => (p, Some(q)),
         None => (without_frag, None),
     };
-    let merged = if ref_path.starts_with('/') {
+    let path = if ref_path.starts_with('/') {
         remove_dot_segments(ref_path)
     } else if ref_path.is_empty() {
         base.path.clone()
     } else {
-        let base_dir = match base.path.rfind('/') {
-            Some(idx) => &base.path[..=idx],
-            None => "/",
-        };
-        remove_dot_segments(&format!("{base_dir}{ref_path}"))
+        let base_dir = base.path.rfind('/').map_or("/", |idx| &base.path[..=idx]);
+        Cow::Owned(remove_dot_segments(&format!("{base_dir}{ref_path}")).into_owned())
     };
     Some(ParsedUrl {
-        scheme: base.scheme.clone(),
-        host: base.host.clone(),
-        port: base.port,
-        path: merged,
+        path,
         query,
+        ..*base
     })
 }
 
 /// RFC 3986 §5.2.4 `remove_dot_segments` for HTTP absolute paths.
-fn remove_dot_segments(path: &str) -> String {
+fn remove_dot_segments(path: &str) -> Cow<'_, str> {
+    if path.starts_with('/') && !path.contains("//") && !path.contains("/.") {
+        return Cow::Borrowed(path);
+    }
     let mut segments: Vec<&str> = Vec::new();
     let trimmed = path.strip_prefix('/').unwrap_or(path);
     let mut trailing_slash = path.ends_with('/');
     for seg in trimmed.split('/') {
         match seg {
-            "" => {
-                trailing_slash = true;
-            }
-            "." => {
-                trailing_slash = true;
-            }
+            "" | "." => trailing_slash = true,
             ".." => {
                 segments.pop();
                 trailing_slash = true;
@@ -743,7 +693,8 @@ fn remove_dot_segments(path: &str) -> String {
             }
         }
     }
-    let mut out = String::from("/");
+    let mut out = String::with_capacity(path.len().max(1));
+    out.push('/');
     for (i, seg) in segments.iter().enumerate() {
         if i > 0 {
             out.push('/');
@@ -753,5 +704,5 @@ fn remove_dot_segments(path: &str) -> String {
     if trailing_slash && out.len() > 1 {
         out.push('/');
     }
-    out
+    Cow::Owned(out)
 }

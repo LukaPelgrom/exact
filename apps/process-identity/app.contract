@@ -1,0 +1,11 @@
+component App:
+  resource host = readHost() as shape string
+  action again:
+    refresh host
+  view:
+    column padding=16 gap=12:
+      if failed(host):
+        text "Could not read the identifier"
+      if !pending(host) && !failed(host):
+        text host testId="identity"
+      button "Read again" press=again testId="refresh"

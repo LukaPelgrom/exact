@@ -1,25 +1,16 @@
 use crate::tool_command;
-use exact_session_host::lease::process_identity;
+use exact_session_host::lease::{process_identity, PROCESS_START_ENV};
 use std::time::Duration;
 
 const CHECKSUM: &str = "executable.sha256";
 
 impl Recipe {
     fn ordinary_swift_selection(&self) -> String {
-        let mut flags: Vec<_> = self
+        let flags: Vec<_> = self
             .ordinary_swift_flags()
             .chain(strings(SWIFT_OBSERVATION))
-            .chain(strings(SWIFT_FRAMEWORKS))
+            .chain(frameworks(!self.kind.draws(), true))
             .collect();
-        if !self.kind.draws() {
-            flags.extend(strings(&[
-                "-framework",
-                "AVFoundation",
-                "-framework",
-                "CoreMedia",
-            ]));
-        }
-        flags.extend(strings(&["-framework", "CoreText"]));
         swift_flag_selection(&flags)
     }
 }
@@ -45,6 +36,7 @@ impl BuilderIdentity {
         // An unreaped process still has a start time but can no longer own a lock.
         let output = tool_command("ps")
             .args(["-p", &self.pid.to_string(), "-o", "stat=", "-o", "lstart="])
+            .envs(PROCESS_START_ENV)
             .output()
             .map_err(|e| format!("cannot inspect the host builder: {e}; restore ps"))?;
         if output.status.code() == Some(1) {
@@ -291,7 +283,7 @@ pub(super) fn prepare_for(
     );
     rust_args.extend(strings(&[
         "--config",
-        &format!("build.rustflags={}", recipe.rust_flags(true)),
+        &format!("build.rustflags={}", recipe.rust_flags(true, true)),
     ]));
     if kind == ResidentKind::Calls {
         rust_args.extend(strings(&["--features", "app-calls"]));

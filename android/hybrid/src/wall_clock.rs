@@ -29,6 +29,8 @@ pub struct WallClockSample {
     pub locale: String,
     /// BCP 47 formatting locale tag (`Locale.getDefault(Category.FORMAT).toLanguageTag()`).
     pub format_locale: String,
+    /// Installed version name and decimal version code, supplied only at launch.
+    pub installed_version: Option<(String, String)>,
 }
 
 impl WallClockSample {
@@ -114,12 +116,19 @@ pub(crate) fn launch_facts(
     sample: Option<WallClockSample>,
 ) -> HostFacts {
     let mut facts = HostFacts::default();
-    if let Some(sample) =
-        sample.filter(|_| exact_origin_state::time::reads_wall_clock(engine.plan()))
-    {
+    let Some(sample) = sample else { return facts };
+    let clock = exact_origin_state::time::reads_wall_clock(engine.plan());
+    let version = exact_core_plan::host_facts::reads_bundle_version(engine.plan());
+    if clock || version {
         engine.update_host_facts(|dst| {
-            sample.apply(dst, 0.0);
-            copy_wall_clock_facts(&mut facts, dst);
+            if clock {
+                sample.apply(dst, 0.0);
+                copy_wall_clock_facts(&mut facts, dst);
+            }
+            if let Some((name, code)) = sample.installed_version.as_ref().filter(|_| version) {
+                dst.delivery.version.clone_from(name);
+                dst.delivery.build_number.clone_from(code);
+            }
         });
     }
     facts

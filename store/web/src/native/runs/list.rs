@@ -18,10 +18,11 @@
 //! it are counted from the tree, which both decoders read whole. A list page dying so
 //! changes no entry, and a page lies only in a file a stream appends to, whose entry the
 //! slot holds, so no rewrite reaches past the entries a publication changed.
-use super::super::parts::table::Ref;
+use super::super::parts::table::{seal_page, Ref};
 use super::RunFile;
 use crate::format::{checksum, damage};
 use exact_store_api::Refusal;
+use std::io::Write;
 
 pub const PAGE: usize = 4096;
 const HEAD: usize = 20;
@@ -98,33 +99,28 @@ impl Tree {
     }
 }
 
-fn encode(level: u8, items: &[Item], store: u128) -> Vec<u8> {
-    let mut b = vec![LEVEL | level, 0];
-    b.extend((items.len() as u16).to_le_bytes());
-    b.extend(store.to_le_bytes());
+fn encode_into(level: u8, items: &[Item], store: u128, b: &mut [u8; PAGE]) -> u32 {
+    b[4..HEAD].copy_from_slice(&store.to_le_bytes());
+    let mut out = &mut b[HEAD..];
     for item in items {
         match *item {
             Item::File(f) => {
-                b.extend(f.number.to_le_bytes());
-                b.extend(f.id.to_le_bytes());
-                b.extend(f.stated_end().to_le_bytes());
-                b.extend(f.referenced.to_le_bytes());
+                out.write_all(&f.number.to_le_bytes()).unwrap();
+                out.write_all(&f.id.to_le_bytes()).unwrap();
+                out.write_all(&f.stated_end().to_le_bytes()).unwrap();
+                out.write_all(&f.referenced.to_le_bytes()).unwrap();
             }
             Item::Child { first, at } => {
-                b.extend(first.to_le_bytes());
-                b.extend(at.file.to_le_bytes());
-                b.extend(at.offset.to_le_bytes());
-                b.extend(at.checksum.to_le_bytes());
+                out.write_all(&first.to_le_bytes()).unwrap();
+                at.write_into(&mut out);
             }
         }
     }
-    b.resize(PAGE - 4, 0);
-    let sum = checksum(&[&b]);
-    b.extend(sum.to_le_bytes());
-    b
+    let used = PAGE - out.len();
+    seal_page(b, LEVEL | level, items.len() as u16, used)
 }
 
-/// Seals a page whose entries a check changed, as `encode` seals it.
+/// Seals a page whose entries a check changed, as `encode_into` seals it.
 #[cfg(any(test, feature = "observe"))]
 pub fn reseal(page: &mut [u8]) {
     let sum = checksum(&[&page[..PAGE - 4]]);
@@ -235,8 +231,9 @@ pub fn read(
         count,
         levels,
     };
-    let numbers: Vec<u32> = tree.files().map(|f| f.number).collect();
-    if numbers.len() != count as usize || numbers.windows(2).any(|w| w[0] >= w[1]) {
+    let mut seen = 0usize;
+    let files = tree.files().inspect(|_| seen += 1);
+    if !files.is_sorted_by(|a, b| a.number < b.number) || seen != count as usize {
         return Err(bad());
     }
     Ok(tree)
@@ -296,34 +293,24 @@ fn regroup(
     write: &mut dyn FnMut(&[u8]) -> Result<(u32, u64), Refusal>,
 ) -> Result<Vec<Page>, Refusal> {
     let most = if level == 0 { LEAF } else { INNER };
-    let mut groups: Vec<(Option<&Page>, Vec<Item>)> = Vec::new();
-    let mut rest = items.into_iter().peekable();
+    let (mut out, mut pool) = (Vec::with_capacity(old.len().max(1)), Vec::new());
+    let mut rest = items.as_slice();
     for (at, page) in old.iter().enumerate() {
         let below = old.get(at + 1).map(Page::first);
-        let mut mine = Vec::new();
-        while let Some(item) = rest.next_if(|i| below.is_none_or(|b| i.key() < b)) {
-            mine.push(item);
-        }
-        groups.push((Some(page), mine));
-    }
-    groups.push((None, rest.collect()));
-    let (mut out, mut pool, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-    for (page, mine) in groups {
+        let belongs = |i: &&Item| below.is_none_or(|b| i.key() < b);
+        let len = rest.iter().take_while(belongs).count();
+        let mine = rest.split_off(..len).unwrap();
         let small = !pool.is_empty() && pool.len() < most / 4;
-        match page {
-            Some(p) if p.items == mine && !moving(p.at.file) && !small => {
-                pack(&mut pool, &mut out, level, store, most, write)?;
-                kept.push(out.len());
-                out.push(p.clone());
-            }
-            _ => pool.extend(mine),
+        if page.items.as_slice() == mine && !moving(page.at.file) && !small {
+            pack(&mut pool, &mut out, level, store, most, write)?;
+            out.push(page.clone());
+        } else {
+            pool.extend_from_slice(mine);
         }
     }
+    pool.extend_from_slice(rest);
     // A short stretch at the end takes the kept page before it.
-    if !pool.is_empty()
-        && pool.len() < most / 4
-        && kept.last() == Some(&(out.len().wrapping_sub(1)))
-    {
+    if !pool.is_empty() && pool.len() < most / 4 && !out.is_empty() {
         let page: Page = out.pop().expect("a kept page");
         pool.splice(0..0, page.items);
     }
@@ -345,10 +332,10 @@ fn pack(
     }
     let pages = pool.len().div_ceil(most);
     let each = pool.len().div_ceil(pages);
+    let mut bytes = [0u8; PAGE];
     for items in pool.chunks(each) {
-        let bytes = encode(level, items, store);
+        let sum = encode_into(level, items, store, &mut bytes);
         let (file, offset) = write(&bytes)?;
-        let sum = u32::from_le_bytes(bytes[PAGE - 4..].try_into().expect("4 bytes"));
         let at = Ref {
             file,
             offset,
@@ -379,19 +366,19 @@ impl super::Parts {
         out: &mut super::write::Appends,
         dead: &[u32],
     ) -> Result<Tree, Refusal> {
-        let kept: Vec<RunFile> = (self.files.values())
-            .filter(|f| !dead.contains(&f.number))
-            .copied()
-            .collect();
+        let live = self.files.values().filter(|f| !dead.contains(&f.number));
+        let kept_len = live.clone().count();
         let most = crate::native::SLOT_FILES;
         #[cfg(any(test, feature = "observe"))]
         let most = if self.slot == 0 { most } else { self.slot };
-        let slot = kept.len() <= most;
+        let slot = kept_len <= most;
         #[cfg(any(test, feature = "observe"))]
         let slot = slot || self.seed == super::Seed::SlotOnly;
         if slot {
             return Ok(Tree::default());
         }
+        let mut kept = Vec::with_capacity(kept_len);
+        kept.extend(live.copied());
         let mut over: std::collections::BTreeSet<u32> = (self.listed.files())
             .map(|f| f.number)
             .filter(|n| !dead.contains(n))
@@ -451,7 +438,8 @@ impl super::Parts {
         }
         let level = (tree.levels.len() - 1) as u8;
         let top = &mut tree.levels.last_mut().expect("a level")[0];
-        let page = encode(level, &top.items, self.store);
+        let mut page = [0u8; PAGE];
+        encode_into(level, &top.items, self.store, &mut page);
         files
             .write(old.file, old.offset, &page)
             .map_err(crate::format::file_error)?;

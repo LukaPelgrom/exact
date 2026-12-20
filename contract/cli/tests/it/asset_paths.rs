@@ -328,19 +328,25 @@ fn a_windows_crate_makes_svg_parser_refusals_errors() {
         r#"{"app":{"id":"dev.test.svg","name":"SVG"},"host":{"web":{}}}"#,
     )
     .unwrap();
+    let entry = dir.0.join("app.contract");
+    let image = dir.0.join("assets/picture.svg");
+    let invalid = "<!DOCTYPE svg [<!ENTITY a 'x'>]><svg/>";
+    std::fs::write(&image, invalid).unwrap();
+    let mut session = contract::CompileSession::new();
+    session.compile_path(&entry).unwrap();
+
     std::fs::create_dir(dir.0.join("windows")).unwrap();
     std::fs::write(dir.0.join("windows/Cargo.toml"), "").unwrap();
-    std::fs::write(
-        dir.0.join("assets/picture.svg"),
-        "<!DOCTYPE svg [<!ENTITY a 'x'>]><svg/>",
-    )
-    .unwrap();
-    let errors = contract::compile_path_all(&dir.0.join("app.contract"), false)
-        .err()
-        .expect("SVG refused");
-    assert!(
-        errors.iter().any(|e| e.id == "lower-image-svg"),
-        "{errors:?}"
+    assert_eq!(
+        session.compile_path(&entry).unwrap_err().id,
+        "lower-image-svg"
+    );
+    std::fs::remove_file(&image).unwrap();
+    session.compile_path(&entry).unwrap();
+    std::fs::write(image, invalid).unwrap();
+    assert_eq!(
+        session.compile_path(&entry).unwrap_err().id,
+        "lower-image-svg"
     );
 }
 

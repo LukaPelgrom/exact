@@ -2,40 +2,42 @@
 //! its state under `dir`, as `exact open` starts it. It prints one line, `ready` once it
 //! answers on its socket, `attached` when a session already does, or the reason it could
 //! not start, and then runs until a client closes it.
+use exact_session_host_engine::Interim;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn main() {
     let args: Vec<PathBuf> = std::env::args_os().skip(2).map(PathBuf::from).collect();
-    let [app, dir] = args.as_slice() else {
+    let [app, dir, rest @ ..] = args.as_slice() else {
         println!("usage: exact --session <app> <dir>");
         std::process::exit(2);
     };
-    let app = app.clone();
+
     let hosts = exact_session::Hosts::default()
         .carrier_with_candidate_style(
             "engine",
-            std::sync::Arc::new(|app, dir| {
-                Ok(Box::new(exact_session_host_engine::Interim::launch(
-                    app, dir,
-                )?))
-            }),
+            Arc::new(|app, dir| Ok(Box::new(Interim::launch(app, dir)?))),
         )
         .carrier_with_in_place_style(
             "web",
-            std::sync::Arc::new(|app, dir| {
-                Ok(Box::new(exact_session_web::Web::launch_at(app, dir)?))
-            }),
+            Arc::new(|app, dir| Ok(Box::new(exact_session_web::Web::launch_at(app, dir)?))),
         )
         .carrier_with_staged_style(
             "ios",
-            std::sync::Arc::new(|app, dir| {
-                Ok(Box::new(exact_session_ios::Ios::launch_at(app, dir)?))
-            }),
+            Arc::new(|app, dir| Ok(Box::new(exact_session_ios::Ios::launch_at(app, dir)?))),
         );
-    let verifier: exact_session::Verifier = std::sync::Arc::new(exact_session_verify::served);
-    let carrier = exact_session::built_carrier();
-    let started = exact_session::start_app_verifying(dir, &app, hosts, carrier, Some(verifier));
+    let builder = exact_cli::APP_BUILDER;
+    let verifier = exact_session_verify::with_builder(builder);
+    let started = match rest {
+        [] => {
+            let carrier =
+                exact_session::AppCarriers::with_builder(exact_session::built_carrier(), builder);
+            exact_session::start_app_verifying(dir, app, hosts, carrier, Some(verifier))
+        }
+        [host] if host == "web" => exact_session::start_web(dir, app, hosts, builder, verifier),
+        _ => Err("unexpected session host".into()),
+    };
     let (line, handle) = match started {
         Ok(exact_session::Started::New(handle)) => ("ready".to_string(), Some(handle)),
         Ok(exact_session::Started::Attached) => ("attached".to_string(), None),

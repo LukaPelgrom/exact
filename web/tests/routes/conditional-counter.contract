@@ -1,0 +1,24 @@
+routes nav:
+  home "/":
+    detail "/studio/:id"
+component App:
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    main navigationKey=top(nav).id.toString() navigate=follow:
+      text top(nav).url
+      if top(nav).name == "home":
+        Group0()
+component Group0:
+  state count = 0
+  state mask = 0
+  action add:
+    count = count + 1
+  action step:
+    mask = mask + 1
+  view:
+    column:
+      button "Add" press=add
+      button "Step" press=step
+      text (mask == 1 ? "hidden" : count.toString()) testId="value"
+      text mask.toString()

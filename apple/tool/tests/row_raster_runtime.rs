@@ -38,7 +38,63 @@ struct RowRasterRuntimeTests {
     return ctx.makeImage()!
   }
 
+  static func checkPaint() {
+    let rect = CGRect(x: 2, y: 2, width: 44, height: 36)
+    let red = RowRasterRGBA(r: 1, g: 0, b: 0)
+    func pixels(_ items: [RowRasterDrawItem], cache: RowRasterRenderCache? = nil) -> Data {
+      let snapshot = RowRasterSnapshot(
+        key: RowRasterKey(contentDigest: 0, envEpoch: 1, widthPx: 48, heightPx: 40),
+        sizePt: CGSize(width: 48, height: 40), scale: 1, isOpaque: false, items: items)
+      return RowRasterPainter.render(snapshot, cache: cache)!.dataProvider!.data! as Data
+    }
+    var differences: [String] = []
+    let reference = CGContext(
+      data: nil, width: 48, height: 40, bitsPerComponent: 8, bytesPerRow: 192,
+      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)!
+    reference.translateBy(x: 0, y: 40)
+    reference.scaleBy(x: 1, y: -1)
+    reference.setStrokeColor(red: 1, green: 0, blue: 0, alpha: 1)
+    reference.setLineWidth(0.5)
+    reference.addRect(rect.insetBy(dx: 0.25, dy: 0.25))
+    reference.strokePath()
+    let sharp = pixels([.box(rect: rect, fill: nil, borderColor: red, borderWidth: 0.5, cornerRadius: 0)])
+    if sharp != reference.makeImage()!.dataProvider!.data! as Data { differences.append("sharp stroke") }
+
+    // Coverage at a fractional edge must be applied only once.
+    let top = RowRasterBorderSide(width: 0.5, color: red)
+    let side = RowRasterDrawItem.styledBox(
+      rect: rect, fill: nil, top: top, right: .init(), bottom: .init(), left: .init(), cornerRadius: 5)
+    let strip = RowRasterDrawItem.box(
+      rect: CGRect(x: 2, y: 2, width: 44, height: 0.5), fill: red,
+      borderColor: nil, borderWidth: 0, cornerRadius: 0)
+    if pixels([side]) != pixels([.pushClip(rect: rect, cornerRadius: 5), strip, .popClip]) {
+      differences.append("rounded hairline")
+    }
+
+    let line = CGRect(x: 2, y: 2, width: 44, height: 12)
+    let text = RowRasterDrawItem.styledText(
+      rect: line, text: "Ay", fontSize: 9, style: .init(clamp: 1, lineHeight: 30), color: red)
+    if pixels([text]) != pixels([.pushClip(rect: line, cornerRadius: 0), text, .popClip]) {
+      differences.append("single-line clip")
+    }
+
+    // Reuse a single-line entry after unrelated fills evict its color.
+    let cache = RowRasterRenderCache()
+    _ = pixels([.text(rect: line, text: "Red", fontSize: 10, bold: false, color: red)], cache: cache)
+    let fills: [RowRasterDrawItem] = (0..<128).map {
+      .box(rect: rect, fill: RowRasterRGBA(r: 0, g: CGFloat($0) / 128, b: 1),
+           borderColor: nil, borderWidth: 0, cornerRadius: 0)
+    }
+    _ = pixels(fills, cache: cache)
+    let wrapped = RowRasterDrawItem.text(
+      rect: rect, text: "Red text wraps", fontSize: 10, bold: false, color: red)
+    if pixels([wrapped], cache: cache) != pixels([wrapped]) { differences.append("evicted color") }
+    if !differences.isEmpty { fatalError("Raster mismatch in \(differences)") }
+  }
+
   static func main() {
+    checkPaint()
     // 1. Checked 16-byte aligned stride math (1170 * 4 = 4680 -> align16 = 4688; * 216 = 1,012,608).
     let iphoneRowKey = RowRasterKey(contentDigest: 1, envEpoch: 1, widthPx: 1170, heightPx: 216)
     precondition(
@@ -215,6 +271,48 @@ struct RowRasterRuntimeTests {
       shelf.cachedCount == 0 && shelf.residentBytes == 0,
       "resting trim must reclaim unpinned tiles"
     )
+
+    let cache = RowRasterShelf(sessionId: 8, maxBytes: tileBytes * 9)
+    let keys = (0..<9).map {
+      RowRasterKey(contentDigest: UInt64($0), envEpoch: 1, widthPx: 100, heightPx: 100)
+    }
+    for key in keys { cache.storeRendered(key: key, image: out) }
+    cache.pin(keys[0])
+    cache.pin(keys[0])
+    cache.unpin(keys[0])
+    precondition(cache.cachedImage(for: keys[1]) === out)
+    precondition(cache.reserve(node: 2, nodeGeneration: 1, key: keys[2]) == .hitCached)
+
+    // Both ways of hitting the cache must refresh the tile's age.
+    cache.trimUnpinnedForRefill(neededBytes: tileBytes)
+    precondition(cache.cachedCount == 8 && cache.cachedImage(for: keys[3]) == nil)
+    cache.trimUnpinnedForRefill(neededBytes: 6 * tileBytes)
+    precondition(cache.totalChargedBytes == 3 * tileBytes)
+    for key in keys.prefix(3) { precondition(cache.cachedImage(for: key) === out) }
+    cache.handleMemoryWarning()
+    precondition(cache.residentBytes == tileBytes && cache.cachedImage(for: keys[0]) === out)
+    cache.unpin(keys[0])
+    cache.trimUnpinnedForRefill(neededBytes: Int.max)
+    precondition(cache.cachedCount == 0 && cache.totalChargedBytes == 0)
+
+    // Two rows mount before a worker returns. A synchronous render wins the race
+    // to the shelf, and the worker replaces it without charging a second image.
+    cache.pin(keys[0])
+    cache.pin(keys[0])
+    guard case .admitted(let worker) = cache.reserve(node: 1, nodeGeneration: 1, key: keys[0]) else {
+      fatalError("expected a reservation for the pending tile")
+    }
+    cache.storeRendered(key: keys[0], image: fitImg)
+    cache.storeRendered(key: keys[1], image: out)
+    cache.unpin(keys[0])
+    precondition(cache.finishWorker(stamp: worker, image: out, currentNodeGeneration: 1))
+    cache.handleMemoryWarning()
+    guard cache.cachedImage(for: keys[0]) === out, cache.totalChargedBytes == tileBytes else {
+      fatalError("worker replacement lost the remaining pin or charged the tile twice")
+    }
+    cache.unpin(keys[0])
+    cache.trimRestingTo(targetBytes: 0)
+    precondition(cache.cachedCount == 0 && cache.totalChargedBytes == 0)
 
     // 4. Monospace font rendering and RowRasterRenderCache key separation between sans and monospace.
     let fontCache = RowRasterRenderCache()

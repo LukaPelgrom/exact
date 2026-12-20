@@ -377,7 +377,8 @@ export function createClipboardSession(env = globalThis) {
         throw makeError("UNAVAILABLE", "navigator.clipboard.readText is unavailable");
       }
       const value = await clipboard.readText();
-      if (typeof value !== "string") return { text: null };
+      // A browser answers "" when the clipboard holds no text.
+      if (typeof value !== "string" || value === "") return { text: null };
       if (new TextEncoder().encode(value).byteLength > maxBytes) {
         throw makeError("PAYLOAD_TOO_LARGE", `clipboard text exceeds ${maxBytes} byte cap`);
       }
@@ -429,6 +430,15 @@ export function createClipboardSession(env = globalThis) {
 }
 
 /**
+ * A refusal's string code: the host takes no other. A browser's `DOMException` has a numeric
+ * legacy `code`, which is 0 for a permission the person denied.
+ */
+function refusalCode(err) {
+  if (err?.name === "NotAllowedError") return "PERMISSION_DENIED";
+  return typeof err?.code === "string" ? err.code : "UNAVAILABLE";
+}
+
+/**
  * The runtime's entry (`host/web-js/modules.js` calls `implementation(context)`): a session
  * over the page's clipboard whose call context is the app's grant lines, the page's
  * foreground and the browser's transient user activation. `host` is the page's globals;
@@ -449,7 +459,7 @@ export function implementation(context, host = globalThis) {
   });
   const answer = (run) => run().then(
     (value) => value ?? null,
-    (err) => ({ error: err.code ?? "UNAVAILABLE" }),
+    (err) => ({ error: refusalCode(err) }),
   );
   return {
     readText: () => answer(() => session.readText(callContext())),

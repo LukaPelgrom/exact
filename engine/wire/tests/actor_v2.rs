@@ -23,6 +23,11 @@ fn envelope_and_all_v2_messages_round_trip_exactly() {
     let bytes = env.encode().expect("encode envelope");
     let decoded = Envelope::decode(&bytes, &budget).expect("decode envelope");
     assert_eq!(decoded, env);
+    assert_eq!(bytes.capacity(), bytes.len());
+    let mut scratch = vec![0xab];
+    env.encode_into(&mut scratch).unwrap();
+    assert_eq!(&scratch[1..], bytes);
+    assert_eq!(scratch[0], 0xab);
 
     let messages = vec![
         Message::StreamDeltaMsg(StreamDeltaMsg {
@@ -66,6 +71,11 @@ fn envelope_and_all_v2_messages_round_trip_exactly() {
     ];
     for msg in messages {
         let encoded = msg.encode().expect("encode message");
+        assert_eq!(encoded.capacity(), encoded.len());
+        scratch.truncate(1);
+        msg.encode_into(&mut scratch).unwrap();
+        assert_eq!(&scratch[1..], encoded);
+        assert_eq!(scratch[0], 0xab);
         let back = Message::decode(&encoded, &budget).expect("decode message");
         assert_eq!(back, msg);
     }
@@ -152,6 +162,14 @@ fn generated_js_module_matches_rust_wire_bytes_byte_for_byte() {
     .encode()
     .unwrap();
 
+    let reply = Message::StatelessReply(StatelessReply {
+        correlation: 99,
+        ok: false,
+        value_bytes: vec![0, 255],
+        error_text: "échec".into(),
+    })
+    .encode()
+    .unwrap();
     let dir = std::env::temp_dir().join(format!("exact-wire-v2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -169,6 +187,10 @@ const env = decodeEnvelope(expectedEnv);
 if (env.version !== VERSION || env.ordering_key !== "notes" || env.seq !== 1n) {{
   throw new Error("env decode mismatch");
 }}
+const empty = decodeEnvelope(encodeEnvelope({{ ...env, ordering_key: "", payload: new Uint8Array(0) }}));
+if (empty.ordering_key !== "" || !(empty.payload instanceof Uint8Array) || empty.payload.length !== 0) {{
+  throw new Error("empty fields changed");
+}}
 const reEnv = encodeEnvelope(env);
 if (reEnv.length !== expectedEnv.length || reEnv.some((b, i) => b !== expectedEnv[i])) {{
   throw new Error("env re-encode mismatch");
@@ -180,6 +202,14 @@ if (msg.kind !== "GrantCredit" || msg.body.add_items !== 8) {{
 const reMsg = encodeMessage(msg.kind, msg.body);
 if (reMsg.length !== expectedMsg.length || reMsg.some((b, i) => b !== expectedMsg[i])) {{
   throw new Error("msg re-encode mismatch");
+}}
+const reply = new Uint8Array({reply:?});
+const {{ kind, body }} = decodeMessage(reply);
+let reads = 0;
+const encoded = encodeMessage(kind, {{ ...body, get error_text() {{ reads++; return body.error_text; }} }});
+if (reads !== 1) throw new Error("read the reply text " + reads + " times");
+if (body.error_text !== "échec" || encoded.length !== reply.length || encoded.some((b, i) => b !== reply[i])) {{
+  throw new Error("reply payload or text changed");
 }}
 if (OwnerLife.Retired !== 4) throw new Error("OwnerLife mismatch");
 "#
@@ -197,5 +227,218 @@ if (OwnerLife.Retired !== 4) throw new Error("OwnerLife mismatch");
         "bun wire parity failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn encode_into_reuses_buffers_handles_empty_fields_and_keeps_buf_clean_on_budget_error() {
+    use exact_engine_wire::{CumulativeBudget, MAX_TEXT};
+
+    let budget = DecodeBudget::default();
+    let empty_env = Envelope {
+        version: VERSION,
+        correlation: 0,
+        grant_id: 0,
+        stream_id: 0,
+        seq: 0,
+        account_partition_epoch: 0,
+        shape_id: 0,
+        ordering_key: String::new(),
+        payload: Vec::new(),
+    };
+    let mut scratch = Vec::new();
+    empty_env.encode_into(&mut scratch).unwrap();
+    assert_eq!(scratch, empty_env.encode().unwrap());
+    assert_eq!(Envelope::decode(&scratch, &budget).unwrap(), empty_env);
+
+    // Repeated buffer reuse across all 7 message variants including empty fields.
+    let messages = [
+        Message::StreamDeltaMsg(StreamDeltaMsg {
+            seq: 0,
+            ordering_key: String::new(),
+            shape_id: 0,
+            account_partition_epoch: 0,
+            payload: Vec::new(),
+        }),
+        Message::GrantCredit(GrantCredit {
+            stream_id: u64::MAX,
+            add_items: u32::MAX,
+            add_bytes: u32::MAX,
+        }),
+        Message::RetireCarrier(RetireCarrier {
+            carrier_generation: u64::MAX,
+        }),
+        Message::Prepare(Prepare {
+            op_id: 1,
+            attempt_id: 2,
+            idempotency_key: String::new(),
+        }),
+        Message::Ack(Ack {
+            op_id: 1,
+            attempt_id: 2,
+            ok: false,
+            detail: String::new(),
+        }),
+        Message::StatelessCall(StatelessCall {
+            correlation: 7,
+            grant_id: 8,
+            export_name: String::new(),
+            args_bytes: Vec::new(),
+        }),
+        Message::StatelessReply(StatelessReply {
+            correlation: 7,
+            ok: false,
+            value_bytes: Vec::new(),
+            error_text: "refused".into(),
+        }),
+    ];
+    for msg in &messages {
+        scratch.clear();
+        msg.encode_into(&mut scratch).unwrap();
+        let expected = msg.encode().unwrap();
+        assert_eq!(scratch, expected);
+        assert_eq!(Message::decode(&scratch, &budget).unwrap(), *msg);
+
+        // Truncating at every byte offset must fail cleanly without panic.
+        for cut in 0..expected.len() {
+            assert!(
+                matches!(
+                    Message::decode(&expected[..cut], &budget),
+                    Err(WireError::Truncated | WireError::Budget(_))
+                ),
+                "cut={cut} len={}",
+                expected.len()
+            );
+        }
+    }
+
+    // Budget refusal must leave caller's buffer untouched.
+    let mut untouched = vec![0xaa, 0xbb];
+    let oversized_msg = Message::Prepare(Prepare {
+        op_id: 1,
+        attempt_id: 1,
+        idempotency_key: "x".repeat(MAX_TEXT + 1),
+    });
+    assert!(matches!(
+        oversized_msg.encode_into(&mut untouched),
+        Err(WireError::Budget(_))
+    ));
+    assert_eq!(untouched, vec![0xaa, 0xbb]);
+
+    let oversized_env = Envelope {
+        ordering_key: "y".repeat(MAX_TEXT + 1),
+        ..empty_env.clone()
+    };
+    assert!(matches!(
+        oversized_env.encode_into(&mut untouched),
+        Err(WireError::Budget(_))
+    ));
+    assert_eq!(untouched, vec![0xaa, 0xbb]);
+
+    let oversized_payload = Envelope {
+        payload: vec![0; budget.max_bytes + 1],
+        ..empty_env.clone()
+    };
+    assert!(matches!(
+        oversized_payload.encode_into(&mut untouched),
+        Err(WireError::Budget(_))
+    ));
+    assert_eq!(untouched, [0xaa, 0xbb]);
+
+    // Malformed bool and UTF-8 bytes are refused cleanly.
+    let mut bad_bool = Message::Ack(Ack {
+        op_id: 1,
+        attempt_id: 2,
+        ok: true,
+        detail: "ok".into(),
+    })
+    .encode()
+    .unwrap();
+    bad_bool[3 + 8 + 8] = 2;
+    assert_eq!(
+        Message::decode(&bad_bool, &budget),
+        Err(WireError::InvalidBool(2))
+    );
+
+    let mut bad_utf8 = Envelope {
+        ordering_key: "ab".into(),
+        ..empty_env
+    }
+    .encode()
+    .unwrap();
+    let text_start = 2 + 8 * 5 + 4 + 4;
+    bad_utf8[text_start] = 0xff;
+    assert_eq!(
+        Envelope::decode(&bad_utf8, &budget),
+        Err(WireError::InvalidUtf8)
+    );
+
+    // CumulativeBudget exact boundary vs overflow.
+    let mut tracker = CumulativeBudget::sandboxed_widget();
+    tracker.charge_bytes(131_072).unwrap();
+    assert_eq!(tracker.charge_bytes(1).unwrap_err().field, "max_bytes");
+}
+
+#[test]
+fn zero_copy_frame_encode_and_decode_match_owned_codecs() {
+    let budget = DecodeBudget::default();
+    let mut buf = Vec::new();
+    StatelessCall::encode_frame_into(&mut buf, 7, 13, "fetchFeed", b"[1,2,3]").unwrap();
+    let owned = Message::StatelessCall(StatelessCall {
+        correlation: 7,
+        grant_id: 13,
+        export_name: "fetchFeed".into(),
+        args_bytes: b"[1,2,3]".to_vec(),
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(buf, owned);
+    let call = StatelessCall::decode_frame_ref(&buf, &budget).unwrap();
+    assert_eq!(call, (7, 13, "fetchFeed", &b"[1,2,3]"[..]));
+    assert!(buf.as_ptr_range().contains(&call.2.as_ptr()));
+    assert!(buf.as_ptr_range().contains(&call.3.as_ptr()));
+    for limit in [
+        DecodeBudget {
+            max_text: 8,
+            ..budget
+        },
+        DecodeBudget {
+            max_bytes: 6,
+            ..budget
+        },
+        DecodeBudget {
+            max_alloc_bytes: 8,
+            ..budget
+        },
+    ] {
+        assert!(matches!(
+            StatelessCall::decode_frame_ref(&buf, &limit),
+            Err(WireError::Budget(_))
+        ));
+    }
+    assert!(matches!(
+        StatelessReply::decode_frame_ref(&buf, &budget),
+        Err(WireError::UnknownMessage(_))
+    ));
+
+    buf.push(0);
+    assert_eq!(
+        StatelessCall::decode_frame_ref(&buf, &budget),
+        Err(WireError::TrailingBytes { remaining: 1 })
+    );
+    buf.clear();
+    StatelessReply::encode_frame_into(&mut buf, 7, false, &[], "boom").unwrap();
+    let owned_reply = Message::StatelessReply(StatelessReply {
+        correlation: 7,
+        ok: false,
+        value_bytes: Vec::new(),
+        error_text: "boom".into(),
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(buf, owned_reply);
+    assert_eq!(
+        StatelessReply::decode_frame_ref(&buf, &budget).unwrap(),
+        (7, false, &[][..], "boom")
     );
 }

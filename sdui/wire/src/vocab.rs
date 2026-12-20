@@ -139,23 +139,79 @@ pub fn chart_mark_from_name(name: &str) -> Option<u8> {
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0..=0x1f => {
+                out.push_str(&s[start..i]);
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0xf) as usize],
+                ];
+                out.push_str(core::str::from_utf8(&buf).unwrap());
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(core::str::from_utf8(esc).unwrap());
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
+}
+
+fn push_i64_dec(out: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
         }
     }
-    out.push('"');
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    out.push_str(core::str::from_utf8(&buf[pos..]).unwrap());
+}
+
+fn push_canonical_json_number(out: &mut String, n: f64) {
+    let v = canonical_f64(n);
+    if !v.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let abs = libm::fabs(v);
+    if abs == 0.0 {
+        out.push('0');
+        return;
+    }
+    if abs < 1e15 && libm::trunc(v) == v {
+        push_i64_dec(out, v as i64);
+        return;
+    }
+    out.push_str(&format_canonical_json_number(v));
 }
 
 /// Format a finite `f64` matching ECMAScript `JSON.stringify` (`Number::toString`) across the
@@ -194,7 +250,7 @@ pub fn format_canonical_json_number(n: f64) -> String {
 /// hosts and Web `JSON.stringify` emit identical UTF-8 bytes (`LLP 1222.000` D2, `LLP 1222.002` D5).
 /// Refuses duplicate keys or UTF-8 payloads exceeding `MAX_EVENT_PAYLOAD_BYTES` (4,096 B).
 pub fn encode_widget_event_json(fields: &[(&str, &ScalarValue)]) -> Result<String, WireError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(2 + fields.len() * 24);
     out.push('{');
     for (idx, (k, v)) in fields.iter().enumerate() {
         if fields[..idx].iter().any(|(prev, _)| prev == k) {
@@ -206,7 +262,7 @@ pub fn encode_widget_event_json(fields: &[(&str, &ScalarValue)]) -> Result<Strin
         push_json_escaped(&mut out, k);
         out.push(':');
         match v {
-            ScalarValue::Number(n) => out.push_str(&format_canonical_json_number(*n)),
+            ScalarValue::Number(n) => push_canonical_json_number(&mut out, *n),
             ScalarValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             ScalarValue::Str(s) => {
                 if s.len() > MAX_STRING_BYTES {

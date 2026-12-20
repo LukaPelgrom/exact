@@ -6,6 +6,9 @@ component App:
   state cancels = 0
   state actionLabel = "Keep"
   state actionDisabled = false
+  state expanded = false
+  action resize:
+    expanded = !expanded
   action remove:
     chosen = "remove"
   action keep:
@@ -47,9 +50,11 @@ component App:
         text "Closing is prevented."
         button commandfor="guarded" command="close":
           text "Done guarded"
-      dialog id="sheet" width=360 height=240 close=closed testId="sheet":
+      dialog id="sheet" width=360 height=(expanded ? 288 : 240) close=closed testId="sheet":
         column:
           text "Edit item"
           input value="" aria-label="Item name" placeholder="Name"
-          button commandfor="sheet" command="close" testId="close-sheet":
-            text "Done"
+          button press=resize:
+            text "Resize"
+        button commandfor="sheet" command="close" position="absolute" bottom=0 testId="close-sheet":
+          text "Done"

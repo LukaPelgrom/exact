@@ -46,13 +46,7 @@ fn prepare_reserves_the_entire_release_and_cancellation_batch() {
     let m = builder.mutation("save", SlotsId(0), TypesId(0));
     builder.mutation_refreshes(m, &[feed]);
     let plan = builder.plan();
-    let call = || {
-        Work::Call(Call {
-            target: "save".into(),
-            source: "read".into(),
-            args: vec![],
-        })
-    };
+    let call = || host_call("save", "read", vec![]);
     let mut data: Data = Data {
         resources: vec![Resource {
             name: "feed".into(),
@@ -61,23 +55,25 @@ fn prepare_reserves_the_entire_release_and_cancellation_batch() {
             context: 0,
             placeholder: Value::NONE,
             baked: None,
-            args: vec![],
+            args: Box::default(),
             gate: None,
             mount: None,
             held: Default::default(),
             family: None,
             binding: 0,
+            sample: SampleKind::None,
             fetch: None,
         }],
         mutations: vec![Mutation::default()],
         next: 1,
         ..Data::default()
     };
-    let mut changes = MutationChanges {
+    let mut changes = MutationChanges::<0> {
         refresh: vec![0; 5],
         ..MutationChanges::default()
     };
     changes.rows.insert(0, Mutation::default());
+    changes.opening.insert(0, 5);
     for seq in 1..=5 {
         changes.opens.push((
             0,
@@ -93,22 +89,23 @@ fn prepare_reserves_the_entire_release_and_cancellation_batch() {
     let questions = [(
         0,
         Question::Ask {
-            args: vec![],
+            args: Items::default(),
             work: call(),
         },
     )]
     .into();
+    let book: &mut dyn Book = &mut data;
+    let effects: MutationEffects = changes.into();
+    assert_eq!(effects.refresh, [0; 5]);
     let prepared = core
-        .turn(|t| data.prepare(plan, t, questions, changes, &|_| unreachable!()))
+        .turn(|t| book.prepare(plan, t, questions, Some(effects), &|_| unreachable!()))
         .unwrap();
-    assert!(
-        data.issued.capacity() >= 10,
-        "only {} of ten releases reserved",
-        data.issued.capacity()
-    );
+    assert!(data.issued.capacity() >= 10);
     assert!(data.events.released.capacity() >= 10);
-    assert!(data.cancelled.capacity() >= prepared.cancelled.len());
-    assert!(data.events.cancelled.capacity() >= prepared.cancelled.len());
-    data.install(prepared, 0.);
+    assert!(data.cancelled.capacity() >= 8);
+    assert!(data.events.cancelled.capacity() >= 8);
+    Book::install(&mut data, prepared, 0.);
+    // Four requests and four newest sends give way to their successors.
+    assert_eq!(data.cancelled, [1, 2, 3, 4, 6, 7, 8, 9]);
     assert_eq!(data.issued.len(), 10);
 }

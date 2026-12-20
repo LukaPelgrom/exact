@@ -1,4 +1,4 @@
-use super::format::{checksum, damage, file_error, header, kind, u32_at, u64_at};
+use super::format::{checksum, damage, file_error, header_bytes, kind, u32_at, u64_at};
 use super::run;
 #[cfg(test)]
 use crate::checks::Defect;
@@ -190,23 +190,31 @@ pub(crate) fn write(
     slot: FileNumber,
     manifest: Manifest,
 ) -> Result<(), Refusal> {
-    let mut bytes = header(1);
-    bytes.extend(manifest.generation.to_le_bytes());
-    bytes.extend(manifest.epoch.to_le_bytes());
-    bytes.extend(manifest.next.to_le_bytes());
-    bytes.extend((manifest.runs().count() as u32).to_le_bytes());
+    let mut bytes = [0; MAX_BYTES];
+    bytes[..16].copy_from_slice(&header_bytes(1));
+    bytes[16..24].copy_from_slice(&manifest.generation.to_le_bytes());
+    bytes[24..32].copy_from_slice(&manifest.epoch.to_le_bytes());
+    bytes[32..36].copy_from_slice(&manifest.next.to_le_bytes());
+    let mut at = 40;
+    let mut runs = 0u32;
     for run in manifest.runs() {
-        bytes.extend(run.number.to_le_bytes());
-        bytes.extend(run.length.to_le_bytes());
-        bytes.extend(run.checksum.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&run.number.to_le_bytes());
+        bytes[at + 4..at + 12].copy_from_slice(&run.length.to_le_bytes());
+        bytes[at + 12..at + 16].copy_from_slice(&run.checksum.to_le_bytes());
+        at += 16;
+        runs += 1;
     }
+    bytes[36..40].copy_from_slice(&runs.to_le_bytes());
     let count = u32::from(manifest.log.is_some()) + u32::from(manifest.frozen.is_some());
-    bytes.extend(count.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    at += 4;
     for log in [manifest.frozen, manifest.log].into_iter().flatten() {
-        bytes.extend(log.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&log.to_le_bytes());
+        at += 4;
     }
-    bytes.extend(manifest.first.to_le_bytes());
-    bytes.extend(checksum(&[&bytes]).to_le_bytes());
-    bytes.resize(MAX_BYTES, 0);
+    bytes[at..at + 8].copy_from_slice(&manifest.first.to_le_bytes());
+    at += 8;
+    let sum = checksum(&[&bytes[..at]]);
+    bytes[at..at + 4].copy_from_slice(&sum.to_le_bytes());
     crate::write_span!(Write, bytes.len(), files.write(slot, 0, &bytes)).map_err(file_error)
 }

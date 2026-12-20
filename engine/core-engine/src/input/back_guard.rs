@@ -37,6 +37,9 @@ where
     }
 
     pub(crate) fn find_active_back_guard(&self) -> Option<BackGuard> {
+        if !ROUTES {
+            return None;
+        }
         let session = self.session.as_ref()?;
         let (routes, value) = session.route()?;
         let router = routes.router(value)?;
@@ -62,7 +65,7 @@ where
         }
         let disabled = exact_core_plan::vocab::PropId::Disabled as u16;
         let inert = exact_core_plan::vocab::PropId::Inert as u16;
-        let entry_is_modal = self.view.is_active_modal_slot(Some(&reader), entry_slot);
+        let entry_is_modal = self.view.is_active_modal_slot(&reader, entry_slot);
         let entry_inert = !entry_is_modal
             && reader
                 .get(entry_slot)

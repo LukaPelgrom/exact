@@ -86,14 +86,49 @@ impl<T> BatchQueue<T> {
     }
 }
 
+/// Reusable submission-encoding buffers kept on `Painter` to avoid per-step reallocations.
+#[derive(Default)]
+pub(crate) struct EncodeScratch {
+    atlas: Vec<u8>,
+    instances: Vec<u8>,
+    steps: Vec<Step>,
+    blur_tiles: Vec<(BlurTile, Option<u32>)>,
+}
+
+#[inline]
+fn push_instance(instances: &mut Vec<u8>, rect: [f32; 4], origin: u32, color: [f32; 4]) {
+    let mut rec = [0u8; STRIDE as usize];
+    for (i, v) in rect.into_iter().enumerate() {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    rec[16..20].copy_from_slice(&origin.to_le_bytes());
+    for (i, v) in color.into_iter().enumerate() {
+        rec[20 + i * 4..24 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    instances.extend_from_slice(&rec);
+}
+
 /// Encode up to one submission's worth of work from `replay` into `state.frame`.
 /// Returns `true` if any work was encoded, or `false` if blocked (e.g. glyph atlas shelves
 /// are all pinned by in-flight submissions so the caller should return `Pending`).
+#[cfg(test)]
 pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
-    let mut atlas = Vec::new();
-    let mut instances = Vec::new();
-    let mut steps = Vec::<Step>::new();
-    let mut blur_tiles = Vec::<(BlurTile, Option<u32>)>::new();
+    encode_with_scratch(state, replay, &mut EncodeScratch::default())
+}
+
+pub(crate) fn encode_with_scratch(
+    state: &mut EncodeState<'_>,
+    replay: &mut Replay,
+    scratch: &mut EncodeScratch,
+) -> bool {
+    scratch.atlas.clear();
+    scratch.instances.clear();
+    scratch.steps.clear();
+    scratch.blur_tiles.clear();
+    let atlas = &mut scratch.atlas;
+    let instances = &mut scratch.instances;
+    let steps = &mut scratch.steps;
+    let blur_tiles = &mut scratch.blur_tiles;
     let mut glyph_upload_bytes = 0u32;
     let dim = state.dim;
     let atlas_base = state.slot * dim * dim / 2;
@@ -173,18 +208,11 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
                 );
                 start
             };
-            instances.extend(
-                [x as f32, s.y as f32, width as f32, 1.]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes),
-            );
-            instances.extend(origin.to_le_bytes());
-            instances.extend(
-                batch
-                    .ink
-                    .sample(x, s.y)
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes),
+            push_instance(
+                instances,
+                [x as f32, s.y as f32, width as f32, 1.],
+                origin,
+                batch.ink.sample(x, s.y),
             );
             if let Some(Step::Draw(pipe, scissor, constant, n, false)) = steps.last_mut()
                 && *pipe == batch.pipeline
@@ -248,18 +276,17 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
                         GlyphFormat::Rgba8 => GLYPH_COLOR_PIPELINE,
                     };
                     let origin = u32::from(cached.atlas_x) | (u32::from(cached.atlas_y) << 16);
-                    instances.extend(
+                    push_instance(
+                        instances,
                         [
                             g.screen_x,
                             g.screen_y,
                             f32::from(cached.width),
                             f32::from(cached.height),
-                        ]
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes),
+                        ],
+                        origin,
+                        g.color,
                     );
-                    instances.extend(origin.to_le_bytes());
-                    instances.extend(g.color.into_iter().flat_map(f32::to_le_bytes));
                     if let Some(Step::Draw(p, sc, k, n, true)) = steps.last_mut()
                         && *p == pipe
                         && *sc == batch.scissor
@@ -369,7 +396,7 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
 
     // Upload vertex instance buffer if any span or glyph draws were encoded.
     if !instances.is_empty() {
-        let bytes = append(f, &instances);
+        let bytes = append(f, instances);
         f.commands.push(Command::WriteBuffer {
             buffer: r.h(0),
             offset: u64::from(instance_base),
@@ -378,12 +405,9 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
     }
 
     // Upload per-slot viewport uniform.
-    let mut viewport = Vec::with_capacity(16);
-    viewport.extend(
-        [replay.size.width as f32, replay.size.height as f32, 0., 0.]
-            .into_iter()
-            .flat_map(f32::to_le_bytes),
-    );
+    let mut viewport = [0u8; 16];
+    viewport[0..4].copy_from_slice(&(replay.size.width as f32).to_le_bytes());
+    viewport[4..8].copy_from_slice(&(replay.size.height as f32).to_le_bytes());
     let bytes = append(f, &viewport);
     f.commands.push(Command::WriteBuffer {
         buffer: r.h(1),
@@ -393,10 +417,10 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
 
     // Upload per-tile blur uniform pairs into this flight slot's region of BLUR_UNIFORM_BUFFER.
     if !blur_tiles.is_empty() {
-        let mut uniform_blob = Vec::with_capacity(
-            blur_tiles.len() * 2 * crate::gpu_blur::BLUR_UNIFORM_STRIDE as usize,
-        );
-        for (tile, mask_origin) in &blur_tiles {
+        let start = f.bytes.len() as u32;
+        f.bytes
+            .reserve(blur_tiles.len() * 2 * crate::gpu_blur::BLUR_UNIFORM_STRIDE as usize);
+        for (tile, mask_origin) in blur_tiles.iter() {
             let [hw, hh] = tile.halo_size;
             // Horizontal pass: BLUR_TEX_A -> BLUR_TEX_B over `(0, 0, hw, hh)`.
             let h_u = encode_blur_uniform(
@@ -409,7 +433,7 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
                 &tile.weights,
                 None,
             );
-            uniform_blob.extend_from_slice(&h_u);
+            f.bytes.extend_from_slice(&h_u);
             // Vertical pass: BLUR_TEX_B -> canvas over `tile.interior`.
             let v_off_x = tile.halo_left as i32 - tile.interior.x as i32;
             let v_off_y = tile.halo_top as i32 - tile.interior.y as i32;
@@ -428,9 +452,12 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
                 &tile.weights,
                 mask_origin.map(|origin| (origin, tile.interior.width)),
             );
-            uniform_blob.extend_from_slice(&v_u);
+            f.bytes.extend_from_slice(&v_u);
         }
-        let bytes = append(f, &uniform_blob);
+        let bytes = d::ByteRange {
+            offset: start,
+            length: f.bytes.len() as u32 - start,
+        };
         f.commands.push(Command::WriteBuffer {
             buffer: r.h(BLUR_UNIFORM_BUFFER),
             offset: blur_uniform_offset(state.slot, 0, false),
@@ -439,7 +466,7 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
     }
 
     // Lazily create every required pipeline on first use.
-    for step in &steps {
+    for step in steps.iter() {
         match step {
             Step::Draw(blend, ..) => {
                 let p = crate::resources::pipeline(*blend);
@@ -493,9 +520,10 @@ pub(crate) fn encode(state: &mut EncodeState<'_>, replay: &mut Replay) -> bool {
         f.commands.push(Command::SetBindGroup(0, group0));
     };
 
+    f.commands.reserve(steps.len() * 4 + 4);
     let mut offset = instance_base;
     let (mut open, mut bound_scratch, mut bound_glyph, mut constant) = (false, false, false, None);
-    for step in steps {
+    for step in steps.drain(..) {
         match step {
             Step::Copy(region) => {
                 if std::mem::take(&mut open) {

@@ -258,8 +258,7 @@ pub(super) fn item_alternatives(
         let printed = entry(format!("({condition}?{}:{})", yes.js, result.js), true);
         let condition = Condition {
             js: condition,
-            key: None,
-            taken: None,
+            ..Condition::default()
         };
         result = choice(printed, (condition, yes, result), bounded);
     }

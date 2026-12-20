@@ -20,7 +20,7 @@ use exact_module_schema::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 
-pub const PACKAGE_ID: &str = "@exact/media";
+pub use exact_module_schema::local::media::{AUDIO, PACKAGE_ID, START, STOP};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -183,8 +183,16 @@ pub fn schema() -> ModuleSchema {
                     optional: false,
                     doc: "Whether crash-safe fragmented MP4 framing was written.".into(),
                 },
+                FieldDecl {
+                    name: "path".into(),
+                    ty: TypeRef::String {
+                        max_bytes: Some(128),
+                    },
+                    optional: true,
+                    doc: "Temporary app file until removal or session end.".into(),
+                },
             ],
-            doc: "Completed media recording metadata.".into(),
+            doc: "Completed media recording.".into(),
         }],
         enums: vec![EnumDecl {
             name: "AudioCodec".into(),
@@ -193,7 +201,7 @@ pub fn schema() -> ModuleSchema {
         }],
         slices: vec![
             SliceDecl {
-                name: "audio".into(),
+                name: AUDIO.into(),
                 link_unit: "exact_pkg_media_audio".into(),
                 shared_rust_core: Some("exact-pkg-media".into()),
                 host_services: vec![],
@@ -310,13 +318,13 @@ pub fn schema() -> ModuleSchema {
         }],
         operations: vec![
             OperationDecl {
-                name: "startAudioRecording".into(),
-                slice: "audio".into(),
+                name: START.into(),
+                slice: AUDIO.into(),
                 affinity: ExecutionAffinity::Pool,
                 sync_from_owner: false,
                 args: vec![],
                 result: TypeRef::Unit,
-                errors: vec!["AlreadyRecording".into()],
+                errors: vec!["AlreadyRecording".into(), "Unavailable".into()],
                 resources: vec![ResourceKey::new(PACKAGE_ID, "microphone")],
                 coordinators: vec!["audio-capture-session".into()],
                 contention: ContentionPolicy::Busy,
@@ -331,8 +339,8 @@ pub fn schema() -> ModuleSchema {
                 doc: "Start audio-only recording without touching camera slice.".into(),
             },
             OperationDecl {
-                name: "stopAudioRecording".into(),
-                slice: "audio".into(),
+                name: STOP.into(),
+                slice: AUDIO.into(),
                 affinity: ExecutionAffinity::Pool,
                 sync_from_owner: false,
                 args: vec![],
@@ -343,6 +351,7 @@ pub fn schema() -> ModuleSchema {
                     "NotRecording".into(),
                     "DurationExceeded".into(),
                     "PayloadTooLarge".into(),
+                    "RecordingFailed".into(),
                 ],
                 resources: vec![ResourceKey::new(PACKAGE_ID, "microphone")],
                 coordinators: vec!["audio-capture-session".into()],
@@ -355,7 +364,7 @@ pub fn schema() -> ModuleSchema {
                 }],
                 requires_user_activation: false,
                 requires_foreground: false,
-                doc: "Stop the session's audio recording and return its metadata.".into(),
+                doc: "Finish the recording and return its metadata and available app file.".into(),
             },
             OperationDecl {
                 name: "takePhoto".into(),
@@ -384,7 +393,7 @@ pub fn schema() -> ModuleSchema {
         published_values: vec![],
         streams: vec![StreamDecl {
             name: "pcmTap".into(),
-            slice: "audio".into(),
+            slice: AUDIO.into(),
             item: TypeRef::Bytes {
                 max_bytes: Some(65536),
             },
@@ -459,7 +468,7 @@ impl L1Reducer for MediaReducer {
                 request_id,
                 operation,
                 ..
-            } if operation == "startAudioRecording" => {
+            } if operation == START => {
                 let result = if next.session["recording"] == json!(true) {
                     Err("AlreadyRecording".to_string())
                 } else {
@@ -480,7 +489,7 @@ impl L1Reducer for MediaReducer {
                 request_id,
                 operation,
                 ..
-            } if operation == "stopAudioRecording" => {
+            } if operation == STOP => {
                 let result = if next.session["recording"] == json!(true) {
                     let started = next.session["startedAtMs"].as_u64().unwrap_or(env.now_ms);
                     let duration = env.now_ms.saturating_sub(started);
@@ -490,21 +499,18 @@ impl L1Reducer for MediaReducer {
                     let fragmented = next.session["recordedBoxes"]
                         .as_array()
                         .is_some_and(|boxes| boxes.iter().any(|b| b == "moof"));
-                    match env.target {
-                        Target::Web => {
-                            if duration > crate::native::MAX_RECORDING_DURATION_MS {
-                                Err("DurationExceeded".to_string())
-                            } else {
-                                Ok(json!({
-                                    "durationMs": duration,
-                                    "fragmentedMp4": fragmented,
-                                }))
-                            }
-                        }
-                        _ => Ok(json!({
-                            "durationMs": duration.min(crate::native::MAX_RECORDING_DURATION_MS),
+                    let limit = crate::native::MAX_RECORDING_DURATION_MS;
+                    if env.target == Target::Web && duration > limit {
+                        Err("DurationExceeded".into())
+                    } else {
+                        let mut output = json!({
+                            "durationMs": duration.min(limit),
                             "fragmentedMp4": fragmented,
-                        })),
+                        });
+                        if env.target == Target::Web {
+                            output["path"] = json!(format!("app:/tmp/{request_id}"));
+                        }
+                        Ok(output)
                     }
                 } else {
                     Err("NotRecording".to_string())

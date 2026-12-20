@@ -369,9 +369,9 @@ test('the engine retains an unanchored node through a typed spacing edit and und
 
 function withOtherRoute(source) {
   return source.replace('  home "/" render=build', '  home "/" render=build\n  other "/other" render=build')
-  .replace('  view\n', '  derive current = top(nav)\n  action follow(url: string)\n    nav = go(nav, url)\n  view\n')
-  .replace(/    main[\s\S]+/, home => '    view navigationKey=`${current.id}` navigate=follow\n'
-    + '      if current.name == "other"\n        text "selectionNode(" testId="other"\n      else\n'
+  .replace('  view:\n', '  derive current = top(nav)\n  action follow(url: string):\n    nav = go(nav, url)\n  view:\n')
+  .replace(/    main[\s\S]+/, home => '    view navigationKey=`${current.id}` navigate=follow:\n'
+    + '      if current.name == "other":\n        text "selectionNode(" testId="other"\n      else:\n'
     + home.trimEnd().replace(/^/gm, '    ') + '\n');
 }
 

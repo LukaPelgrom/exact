@@ -52,7 +52,7 @@ final class RasterRowHostView: UIView {
       layer.isOpaque = isOpaque
     }
     if layer.contentsScale != scale { layer.contentsScale = scale }
-    layer.contents = image
+    if (layer.contents as AnyObject?) !== image { layer.contents = image }
     let interactive = !hitRects.isEmpty
     if isUserInteractionEnabled != interactive { isUserInteractionEnabled = interactive }
     if interactive && tapRecognizer == nil {
@@ -66,10 +66,10 @@ final class RasterRowHostView: UIView {
   }
 
   func clearForReuse() {
-    layer.contents = nil
-    hitRects.removeAll(keepingCapacity: true)
+    if layer.contents != nil { layer.contents = nil }
+    if !hitRects.isEmpty { hitRects.removeAll(keepingCapacity: true) }
     onTap = nil
-    isUserInteractionEnabled = false
+    if isUserInteractionEnabled { isUserInteractionEnabled = false }
     tapRecognizer?.isEnabled = false
   }
 
@@ -133,12 +133,13 @@ extension RowRasterHost {
     let visMax = scroll.contentOffset.y + port * 1.5
     let vel = currentScrollVelocity(scrollId)
     var ready: [(rowId: UInt32, nodeGeneration: UInt32)] = []
+    var stale: [UInt32] = []
     for (rowId, entry) in deferredAssetRepaints where entry.scrollId == scrollId {
       guard let rowNode = scene.node(rowId),
         rowNode.generation == entry.nodeGeneration,
         activeTiles[rowId]?.nodeGeneration == entry.nodeGeneration
       else {
-        deferredAssetRepaints.removeValue(forKey: rowId)
+        stale.append(rowId)
         continue
       }
       if vel >= 10_000 { continue }
@@ -146,6 +147,7 @@ extension RowRasterHost {
         ready.append((rowId, entry.nodeGeneration))
       }
     }
+    for rowId in stale { deferredAssetRepaints.removeValue(forKey: rowId) }
     guard !ready.isEmpty else { return }
     let scale = currentScale(view)
     for item in ready {
@@ -257,12 +259,10 @@ extension RowRasterHost {
         // Retain the decoded CGImage on the row even if `ImageLoader.decoded` skipped caching
         // (e.g., > decodedLimit) or later evicted it under memory pressure.
         if let cgImage {
-          var perRow = self.warmDecodedImages[rowId] ?? [:]
-          perRow[asset.nodeId] = (
+          self.warmDecodedImages[rowId, default: [:]][asset.nodeId] = (
             generation: asset.nodeGeneration, cgImage: cgImage, mode: asset.mode,
             radius: asset.cornerRadius
           )
-          self.warmDecodedImages[rowId] = perRow
           self.reportedNaturalSizes[asset.nodeId] = asset.nodeGeneration
         }
         // Defer repaint if the row is currently more than half a viewport away (avoiding
@@ -305,13 +305,15 @@ extension RowRasterHost {
   ) {
     guard !deferredAssetRepaints.isEmpty else { return }
     let scale = currentScale(view)
-    for (rowId, entry) in Array(deferredAssetRepaints) {
+    var completed: [UInt32] = []
+    for (rowId, entry) in deferredAssetRepaints {
       if repaintTileAfterWarm(
         rowId: rowId, nodeGeneration: entry.nodeGeneration, view: view, scene: scene, scale: scale)
       {
-        deferredAssetRepaints.removeValue(forKey: rowId)
+        completed.append(rowId)
       }
     }
+    for rowId in completed { deferredAssetRepaints.removeValue(forKey: rowId) }
   }
 }
 

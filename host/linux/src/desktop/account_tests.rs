@@ -4,8 +4,93 @@ use exact_secrets::OAuthMemoryStore;
 use origin::tests::{page, target, wait_for, Pages};
 use std::sync::Mutex;
 
+#[test]
+fn seeded_https_account_rejects_another_profile_without_swallowing_a_refresh() {
+    let reply = |status, body: &str| {
+        profile(
+            Reply::Response {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            },
+            "first",
+        )
+    };
+    assert!(matches!(
+        reply(401, ""),
+        Reply::Response { status: 401, .. }
+    ));
+    assert!(matches!(
+        reply(200, r#"{"subject":"first"}"#),
+        Reply::Response { status: 200, .. }
+    ));
+    for body in [
+        r#"{"subject":"other"}"#,
+        r#"{"subject":"first","subject":"other"}"#,
+        "{}",
+        "",
+    ] {
+        assert!(matches!(reply(200, body), Reply::Failed { .. }));
+    }
+}
+
+#[test]
+fn seeded_account_open_observes_close_and_latest_size() {
+    let (send, events) = mpsc::channel();
+    send.send(Action::End).unwrap();
+    assert!(open_at_size::<()>(&events, || panic!("opened after close"))
+        .unwrap()
+        .is_none());
+
+    send.send(Action::Size(540, 480)).unwrap();
+    let result = open_at_size(&events, || {
+        send.send(Action::End).unwrap();
+        Ok(())
+    });
+    assert!(result.unwrap().is_none());
+
+    send.send(Action::Wake).unwrap();
+    send.send(Action::Size(540, 480)).unwrap();
+    let result = open_at_size(&events, || {
+        send.send(Action::Size(620, 440)).unwrap();
+        Ok(())
+    });
+    assert_eq!(result.unwrap(), Some(((), (620, 440))));
+
+    send.send(Action::Size(540, 480)).unwrap();
+    assert_eq!(
+        open_at_size::<()>(&events, || Err("unavailable".into())),
+        Err("unavailable".into())
+    );
+}
+
+fn north(url: &str) -> Result<String, AuthError> {
+    let provider = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    let reply = provider.get(url).query("account", "north").call().unwrap();
+    Ok(reply.headers()["Location"].to_str().unwrap().to_owned())
+}
+
 fn signed_in(
     source: &str,
+    check: impl FnOnce(&Sender<Action>, &mut Pages, Frame, u64, &SharedStore<OAuthMemoryStore>),
+) {
+    session(
+        source,
+        #[cfg(feature = "script")]
+        None,
+        check,
+    )
+}
+
+fn session(
+    source: &str,
+    #[cfg(feature = "script")] script: Option<&str>,
     check: impl FnOnce(&Sender<Action>, &mut Pages, Frame, u64, &SharedStore<OAuthMemoryStore>),
 ) {
     let fixture::Notebook {
@@ -13,21 +98,12 @@ fn signed_in(
         provider: _provider,
         data: _data,
     } = fixture::notebook(source).unwrap();
-    let (frames, mut pages) = unbounded();
-    let (input, events) = mpsc::channel();
-    let channels = worker::Channels {
-        scale: 1,
-        drain_on_close: true,
-        system: Default::default(),
-        entry: Default::default(),
+    let (channels, mut pages) = origin::tests::channels(
+        Default::default(),
         #[cfg(feature = "commands")]
-        commands: true,
-        #[cfg(feature = "commands")]
-        port: None,
-        frames,
-        input: input.clone(),
-        events,
-    };
+        true,
+    );
+    let input = channels.input.clone();
     let (started, active) = mpsc::channel();
     let (allow, waiting) = mpsc::channel();
     let waiting = Mutex::new(waiting);
@@ -38,17 +114,21 @@ fn signed_in(
             .unwrap()
             .recv_timeout(Duration::from_secs(8))
             .unwrap();
-        let provider = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .proxy(None)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .new_agent();
-        let reply = provider.get(url).query("account", "north").call().unwrap();
-        Ok(reply.headers()["Location"].to_str().unwrap().to_owned())
+        north(url)
     });
     let store = Arc::new(SharedStore::new(OAuthMemoryStore::new()));
+    #[cfg(feature = "script")]
+    let program = script.map(|source| {
+        use exact_plan::collection::{Admission, CollectionPlan};
+        let plan =
+            CollectionPlan::decode_with_account(&config.envelope, Admission::Open, config.read)
+                .unwrap()
+                .into_plan();
+        let module = exact_js_ibex_compile::compile_module("app.ts", source)
+            .unwrap()
+            .bytes;
+        (plan, module)
+    });
     let worker_store = store.clone();
     let handle = std::thread::spawn(move || {
         let font = text::Font {
@@ -56,9 +136,25 @@ fn signed_in(
             round: true,
             description: "Sans 12".into(),
         };
-        run(config, &worker_store, authorize, font, channels)
+        let (store, size) = open_at_size(&channels.events, || Ok(worker_store))?.unwrap();
+        #[cfg(feature = "script")]
+        let calls = program
+            .map(|(plan, module)| Calls::open(plan, module))
+            .transpose()?;
+        run(
+            config,
+            &store,
+            authorize,
+            font,
+            channels,
+            size,
+            false,
+            #[cfg(feature = "script")]
+            calls,
+        )
     });
     let send = |action| input.send(action).unwrap();
+    send(Action::Wake);
     send(Action::Size(540, 480));
     let initial = page(&mut pages);
     let sign_in = target(&initial, "Sign in").unwrap();
@@ -75,12 +171,17 @@ fn signed_in(
     let blank = page(&mut pages);
     assert!(matches!(blank.screen, Screen::Waiting));
     assert!(blank.controls.is_empty());
+    assert!(blank.background.is_none());
     assert!(held.screen.expired());
     let next = page(&mut pages);
     let field = target(&next, "New note").expect("first account screen has its rows");
     assert_ne!(field.visit, sign_in.visit);
     send(Action::Presented(held.receipt.id));
     send(Action::Presented(next.receipt.id));
+    #[cfg(feature = "script")]
+    if script.is_some() {
+        allow.send(()).unwrap();
+    }
     check(&input, &mut pages, next, sign_in.visit, &store);
     send(Action::End);
     handle.join().unwrap().unwrap();
@@ -522,4 +623,216 @@ fn seeded_collection_markdown_retires_the_editor_before_a_late_edit() {
         assert!(target(&locked, "Title").is_none());
         assert!(note_ids(&locked).is_empty());
     });
+}
+
+#[cfg(feature = "commands")]
+#[test]
+fn seeded_collection_hover_stays_with_its_account() {
+    let source = fixture::NOTES
+        .replace("  state draftText", "  state trace = \"\"\n  state draftText")
+        .replace("  action typeDraft", "  action over(inside: bool):\n    trace = trace + (inside ? \"+\" : \"-\")\n  action typeDraft")
+        .replace("    column gap=8:", "    column gap=8:\n      text `Trace ${trace}`")
+        .replace("input value=draft ", "input hover=over value=draft ");
+    signed_in(&source, |input, pages, list, retired, _| {
+        let field = target(&list, "New note").unwrap();
+        let stale = Target {
+            visit: retired,
+            ..field
+        };
+        for (t, entered) in [(stale, true), (field, true), (stale, false), (field, false)] {
+            input.send(Action::Hover(t, entered)).unwrap();
+        }
+        input.send(Action::Size(520, 460)).unwrap();
+        let frame = wait_for(input, pages, |f| f.size == (520, 460));
+        assert!(target(&frame, "Trace +-").is_some());
+    });
+}
+
+#[test]
+fn seeded_field_group_only_sees_the_live_account_visit() {
+    let source = fixture::NOTES
+        .replace("  state draftText", "  state trace = \"\"\n  state draftText")
+        .replace("  action typeDraft", "  action visit(tag: string, e: FocusEvent):\n    trace = trace + tag + e.target\n  action typeDraft")
+        .replace("    column gap=8:", "    column gap=8 focusin=visit(\"+\") focusout=visit(\"-\"):\n      text `Trace ${trace}`")
+        .replace("input value=draft ", "input id=\"draft\" value=draft ");
+    signed_in(&source, |input, pages, next, retired, _| {
+        let field = target(&next, "New note").unwrap();
+        let stale = Target {
+            visit: retired,
+            ..field
+        };
+        for (target, serial, entered) in [
+            (stale, 1, true),
+            (field, 2, true),
+            (stale, 2, false),
+            (field, 1, false),
+            (field, 2, false),
+        ] {
+            input.send(Action::Editor(target, serial, entered)).unwrap();
+        }
+        input.send(Action::Size(520, 460)).unwrap();
+        let log = wait_for(input, pages, |f| f.size == (520, 460));
+        assert!(target(&log, "Trace +draft-draft").is_some());
+    });
+}
+
+#[cfg(feature = "commands")]
+#[test]
+fn seeded_text_commands_ignore_a_retired_account() {
+    let source = fixture::NOTES
+        .replace(
+            "  action typeDraft",
+            "  action choose:\n    setRangeText(\"note\", \"Oak\")\n  action typeDraft",
+        )
+        .replace("input value=draft ", "input id=\"note\" value=draft ")
+        .replace(
+            "    column gap=8:",
+            "    column gap=8:\n      button \"Choose\" press=choose",
+        );
+    signed_in(&source, |input, pages, list, retired, _| {
+        let press = target(&list, "Choose").unwrap();
+        let field = target(&list, "New note").unwrap();
+        input
+            .send(Action::Press(Target {
+                visit: retired,
+                ..press
+            }))
+            .unwrap();
+        input.send(Action::Size(520, 460)).unwrap();
+        let resized = wait_for(input, pages, |f| f.size == (520, 460));
+        assert!(resized.aim.is_empty());
+        input.send(Action::Presented(resized.receipt.id)).unwrap();
+        input.send(Action::Press(press)).unwrap();
+        let command = page(pages);
+        use crate::host::Aimed;
+        use exact_core_engine::EditorCommand;
+        let [(node, Aimed::Edit(EditorCommand::Replace(edit)))] = command.aim.as_slice() else {
+            panic!("expected one replacement");
+        };
+        assert_eq!(*node, field.node);
+        assert_eq!(edit.text, "Oak");
+    });
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn seeded_account_script_restarts_for_the_same_login_and_keeps_the_saved_note() {
+    let source = fixture::NOTES
+        .replace("  action typeDraft", "  resource preview = heading(draft) when signedIn as shape string else empty()\n  action typeDraft")
+        .replace("          input value=draft", "          text preview\n          input value=draft");
+    let module = r#"
+        let previous = "";
+        export function heading(s: string): string {
+            if (s !== "") previous = s;
+            return previous ? "Preview " + previous : "Fresh";
+        }"#;
+    session(&source, Some(module), |input, pages, next, _, _| {
+        let send = |action| input.send(action).unwrap();
+        let field = target(&next, "New note").unwrap();
+        send(Action::Edit(field, 1, "Fir".into()));
+        let preview = wait_for(input, pages, |f| target(f, "Preview Fir").is_some());
+        send(Action::Presented(preview.receipt.id));
+        send(Action::Press(target(&preview, "Add note").unwrap()));
+        let saved = wait_for(input, pages, |f| target(f, "Fir").is_some());
+        send(Action::Presented(saved.receipt.id));
+        send(Action::Press(target(&saved, "Sign out").unwrap()));
+        let outside = wait_for(input, pages, |f| target(f, "Sign in").is_some());
+        assert!(saved.screen.expired());
+        assert!(target(&outside, "Preview Fir").is_none());
+        send(Action::Presented(outside.receipt.id));
+        send(Action::Press(target(&outside, "Sign in").unwrap()));
+        let again = wait_for(input, pages, |f| {
+            target(f, "Fresh").is_some() && target(f, "Profile north").is_some()
+        });
+        assert!(target(&again, "Fir").is_some());
+        assert_ne!(target(&again, "New note").unwrap().visit, field.visit);
+    });
+}
+
+#[test]
+fn seeded_retry_only_opens_the_refused_partition_after_release() {
+    let fixture = fixture::notebook(fixture::NOTES).unwrap();
+    let store = Arc::new(SharedStore::new(OAuthMemoryStore::new()));
+    let launch = |authorize: Authorize, dev: bool| {
+        let cfg = &fixture.config;
+        let config = DoorConfig {
+            auth: cfg.auth.clone(),
+            envelope: cfg.envelope.clone(),
+            read: cfg.read,
+            base: cfg.base.clone(),
+            grants: cfg.grants.clone(),
+            url: cfg.url.clone(),
+            silent: cfg.silent,
+        };
+        let (channels, pages) = origin::tests::channels(
+            Default::default(),
+            #[cfg(feature = "commands")]
+            true,
+        );
+        let input = channels.input.clone();
+        let store = store.clone();
+        let (finished, result) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let outcome = run(
+                config,
+                &store,
+                authorize,
+                text::Font {
+                    row: 20.,
+                    round: true,
+                    description: "Sans 12".into(),
+                },
+                channels,
+                (540, 480),
+                dev,
+                #[cfg(feature = "script")]
+                None,
+            );
+            finished.send(outcome).unwrap();
+        });
+        let join = move || {
+            let outcome = result.recv_timeout(Duration::from_secs(8)).unwrap();
+            handle.join().unwrap();
+            outcome
+        };
+        (input, pages, join)
+    };
+    let (owner, mut first, running) = launch(Arc::new(north), false);
+    let sign_in = page(&mut first);
+    owner.send(Action::Presented(sign_in.receipt.id)).unwrap();
+    owner
+        .send(Action::Press(target(&sign_in, "Sign in").unwrap()))
+        .unwrap();
+    let list = wait_for(&owner, &mut first, |f| target(f, "New note").is_some());
+    owner.send(Action::Presented(list.receipt.id)).unwrap();
+    let detail = open_first(&owner, &mut first, &list);
+    owner.send(Action::Presented(detail.receipt.id)).unwrap();
+
+    let no_login: Authorize = Arc::new(|_| panic!("repeated browser login"));
+    let (_input, _pages, development) = launch(no_login.clone(), true);
+    assert!(development().unwrap_err().contains("cannot open"));
+
+    let (other, mut pages, retrying) = launch(no_login, false);
+    let prompt = |pages: &mut Pages| {
+        let frame = page(pages);
+        assert!(frame.controls.is_empty());
+        frame
+            .refusal
+            .expect("offer recovery before showing any editor")
+            .id
+    };
+    let id = prompt(&mut pages);
+    other.send(Action::Retry(id)).unwrap();
+    let next = prompt(&mut pages);
+    assert_ne!(id, next);
+    owner.send(Action::End).unwrap();
+    running().unwrap();
+
+    other.send(Action::Size(510, 470)).unwrap();
+    other.send(Action::Retry(id)).unwrap();
+    other.send(Action::Retry(next)).unwrap();
+    let restored = wait_for(&other, &mut pages, |f| target(f, "first").is_some());
+    assert_eq!(restored.size, (510, 470));
+    other.send(Action::End).unwrap();
+    retrying().unwrap();
 }

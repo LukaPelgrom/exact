@@ -55,7 +55,14 @@ pub(crate) fn retained(plan: &Plan) -> bool {
 }
 
 pub(crate) fn parent(plan: &Plan, node: &exact_plan::NodesRow) -> Option<NodesId> {
-    let (mut at, mut arm) = (node.parent, node.arm);
+    dom_parent(plan, node.parent, node.arm)
+}
+
+pub(crate) fn dom_parent(
+    plan: &Plan,
+    mut at: Option<NodesId>,
+    mut arm: Option<ArmsId>,
+) -> Option<NodesId> {
     while let (None, Some(id)) = (at, arm) {
         let region = plan.region(plan.arm(id).region);
         (at, arm) = (region.parent, region.arm);
@@ -64,7 +71,10 @@ pub(crate) fn parent(plan: &Plan, node: &exact_plan::NodesRow) -> Option<NodesId
 }
 
 /// Walk plan parents, crossing an arm through its region's parent.
-fn ancestry<'a>(plan: &'a Plan, site: Option<NodesId>) -> impl Iterator<Item = NodesId> + 'a {
+pub(crate) fn ancestry<'a>(
+    plan: &'a Plan,
+    site: Option<NodesId>,
+) -> impl Iterator<Item = NodesId> + 'a {
     std::iter::successors(site, |id| parent(plan, &plan.node(*id)))
 }
 
@@ -328,7 +338,6 @@ pub(crate) fn ink_reach(plan: &Plan) -> Lowered<Vec<Ink>> {
         return Ok(reach);
     }
     let mut colors = vec![None; plan.nodes.len()];
-    let scope = |arm: Option<ArmsId>| arm.map_or_else(Scope::default, |id| Scope::at_arm(plan, id));
     for (site, node) in plan.nodes.iter().enumerate() {
         let pin = style(plan, &node, StyleId::Mode).is_some();
         let scheme = style(plan, &node, StyleId::ColorScheme).is_some();
@@ -340,8 +349,9 @@ pub(crate) fn ink_reach(plan: &Plan) -> Lowered<Vec<Ink>> {
                 let ancestor = plan.node(id);
                 let binding = style(plan, &ancestor, StyleId::TextColor)?;
                 let index = id.0 as usize;
-                let token = colors[index]
-                    .get_or_insert_with(|| ink_token(plan, &binding, &scope(ancestor.arm)));
+                let token = colors[index].get_or_insert_with(|| {
+                    ink_token(plan, &binding, &Scope::at_arm(plan, ancestor.arm))
+                });
                 Some((index, *token))
             })
             .collect();
@@ -351,7 +361,7 @@ pub(crate) fn ink_reach(plan: &Plan) -> Lowered<Vec<Ink>> {
         }
         let mut themed = false;
         let tuples = varies
-            .then(|| compose(plan, NodesId(site as u32), &scope(node.arm)))
+            .then(|| compose(plan, NodesId(site as u32), &Scope::at_arm(plan, node.arm)))
             .transpose()?
             .map_or_else(Tuples::new, |(_, set)| set);
         for (ancestor, token) in path.into_iter().rev() {

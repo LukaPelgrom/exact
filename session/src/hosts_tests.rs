@@ -916,3 +916,26 @@ fn failed_style_commit_and_reopen_leave_plain_and_candidate_hosts_unchanged() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[test]
+fn a_scoped_rewind_releases_the_discarded_journal_and_replay_points() {
+    let mut running = Running::new(scoped(|_| {}), Path::new("."), None, None);
+    record(&mut running, Record::Open("/".into()));
+    let point = running.checkpoint("staged");
+    for _ in 0..80 {
+        record(&mut running, Record::Inspect("missing".into()));
+    }
+    let held = &running.held["staged"];
+    assert_eq!(held.journal.len(), 81);
+    running.reopen("staged", &point).unwrap();
+    assert_eq!(running.checkpoint("staged"), point);
+    let held = &running.held["staged"];
+    let replay = &held.replay.as_ref().unwrap().points;
+    assert_eq!(
+        (held.journal.len(), held.points.len(), replay.len()),
+        (1, 2, 2)
+    );
+    assert!(held.journal.capacity() <= 32);
+    assert!(held.points.capacity() <= 32);
+    assert!(replay.capacity() <= 32);
+}

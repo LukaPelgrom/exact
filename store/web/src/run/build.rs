@@ -61,9 +61,9 @@ impl Tree {
         self.made += 1;
     }
 
-    /// The next bytes of the index, which the writer puts at `offset`: the leaf level
-    /// first, then one page of a level above. None once the root is written.
-    pub(crate) fn page(&mut self, offset: u64) -> Option<Vec<u8>> {
+    /// Appends the next bytes of the index at `offset` into `out`: the leaf level
+    /// first, then one page of a level above. False once the root is written.
+    pub(crate) fn write_page_into(&mut self, offset: u64, out: &mut Vec<u8>) -> bool {
         #[cfg(test)]
         let _part = crate::checks::span(crate::checks::Part::Index);
         let leaves = real!(self.depth) == 0;
@@ -79,69 +79,95 @@ impl Tree {
         }
         if leaves {
             self.start += self.leaves.len() as u64;
-            return Some(std::mem::take(&mut self.leaves));
+            if out.is_empty() {
+                *out = std::mem::take(&mut self.leaves);
+            } else {
+                out.append(&mut self.leaves);
+            }
+            return true;
         }
         if self.pages == 1 {
-            return None;
+            return false;
         }
-        let mut page = Vec::with_capacity(BLOCK_BYTES);
+        let start = out.len();
+        out.reserve((self.below.len() - self.paged + CHECKSUM).min(BLOCK_BYTES));
         while let Some((child, after)) = entry(&self.below, self.paged, 2) {
-            if page.len() + after - self.paged + CHECKSUM > BLOCK_BYTES {
+            if out.len() - start + after - self.paged + CHECKSUM > BLOCK_BYTES {
                 break;
             }
             let offset = self.base + child.offset;
             let named = child.sum.to_le_bytes();
-            put(
-                &mut page,
-                child.first,
-                offset,
-                child.length as usize,
-                &named,
-            );
+            put(out, child.first, offset, child.length as usize, &named);
             self.paged = after;
         }
-        let sum = checksum_by(self.wide.as_deref(), &page);
-        let first = entry(&page, 0, 2)?.0.first;
+        let page = &out[start..];
+        let named = checksum_by(self.wide.as_deref(), page).to_le_bytes();
+        let Some((Entry { first, .. }, _)) = entry(page, 0, 2) else {
+            return false;
+        };
         let length = page.len() + CHECKSUM;
-        let named = sum.to_le_bytes();
-        put(&mut self.above, first, offset - self.start, length, &named);
+        let relative = offset - self.start;
+        put(&mut self.above, first, relative, length, &named);
         self.made += 1;
         self.root.clear();
-        self.root.extend(&page);
-        page.extend(sum.to_le_bytes());
-        Some(page)
+        self.root.extend_from_slice(page);
+        out.extend_from_slice(&named);
+        true
     }
 
-    /// The footer of the run whose index ends at `end`, and the footer's checksum.
-    pub(crate) fn footer(
+    #[cfg(test)]
+    pub(crate) fn page(&mut self, offset: u64) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.write_page_into(offset, &mut out).then_some(out)
+    }
+
+    /// Appends the footer of the run whose index ends at `end` to `out`, returning its checksum.
+    pub(crate) fn write_footer_into(
         &self,
         end: u64,
         (rows, deletes): (u64, u64),
         max_key: usize,
         last: u64,
-    ) -> Option<(Vec<u8>, u32)> {
+        out: &mut Vec<u8>,
+    ) -> Option<u32> {
         let (root, _) = entry(&self.below, 0, 2).filter(|_| real!(self.depth) <= MAX_DEPTH)?;
-        let mut bytes = Vec::with_capacity(FOOTER);
-        bytes.extend(u32::try_from(end - self.index_at).ok()?.to_le_bytes());
-        bytes.extend((root.length as u16).to_le_bytes());
-        bytes.extend((real!(self.depth) as u16).to_le_bytes());
-        bytes.extend(root.sum.to_le_bytes());
+        let index_len = u32::try_from(end - self.index_at).ok()?;
+        let mut bytes = [0; FOOTER];
+        bytes[0..4].copy_from_slice(&index_len.to_le_bytes());
+        bytes[4..6].copy_from_slice(&(root.length as u16).to_le_bytes());
+        bytes[6..8].copy_from_slice(&(real!(self.depth) as u16).to_le_bytes());
+        bytes[8..12].copy_from_slice(&root.sum.to_le_bytes());
         // The index has a 32-bit byte length, so 48 bits suffice for the row count.
         let shape = rows | ((max_key as u64) << ROW_BITS);
-        bytes.extend(shape.to_le_bytes());
-        bytes.extend(deletes.to_le_bytes());
-        bytes.extend(last.to_le_bytes());
-        let crc = append_checksum(&mut bytes, None);
-        Some((bytes, crc))
+        bytes[12..20].copy_from_slice(&shape.to_le_bytes());
+        bytes[20..28].copy_from_slice(&deletes.to_le_bytes());
+        bytes[28..36].copy_from_slice(&last.to_le_bytes());
+        let crc = checksum_by(None, &bytes[..36]);
+        bytes[36..40].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&bytes);
+        Some(crc)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footer(
+        &self,
+        end: u64,
+        shape: (u64, u64),
+        max_key: usize,
+        last: u64,
+    ) -> Option<(Vec<u8>, u32)> {
+        let mut out = Vec::with_capacity(FOOTER);
+        let crc = self.write_footer_into(end, shape, max_key, last, &mut out)?;
+        Some((out, crc))
     }
 
     /// The run this tree indexes, once its footer is written. It holds the root.
     pub(crate) fn run(&self, file: File, shape: (usize, u64, u64, u64), cache: usize) -> Run {
-        let root = Page {
-            entries: Rc::from(&self.root[..]),
-            offset: file.length - (FOOTER + self.root.len() + CHECKSUM) as u64,
-            level: self.depth,
-        };
+        let root = Page::from_entries(
+            &self.root[..],
+            file.length - (FOOTER + self.root.len() + CHECKSUM) as u64,
+            self.depth,
+        );
         Run::new(file, shape, self.index_at, root, cache)
     }
 }
@@ -314,9 +340,9 @@ impl Cursor {
         #[cfg(test)]
         let prune = prune && defect != Defect::ScanEveryRun;
         if prune
-            && entry(&run.root.entries, 0, run.root.level).is_none_or(|(first, _)| match hi {
-                Bound::Included(key) => first.first > key,
-                Bound::Excluded(key) => first.first >= key,
+            && run.root.first_at(0).is_none_or(|first| match hi {
+                Bound::Included(key) => first > key,
+                Bound::Excluded(key) => first >= key,
                 Bound::Unbounded => false,
             })
         {

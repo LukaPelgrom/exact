@@ -4,9 +4,9 @@
 use crate::{
     certify::{cmap_ascii_mask, cmap_gid, FaceCert},
     ffi::*,
+    FastHashMap,
 };
 use exact_layout::{FontId, FontMetrics, Lang};
-use std::collections::HashMap;
 
 struct Face {
     name: String,
@@ -63,24 +63,26 @@ pub enum StackMember {
 pub struct Fonts {
     faces: Vec<Face>,
     /// System faces keyed by CSS weight and italic. Regular upright is face zero.
-    system_faces: HashMap<(u16, bool), u32>,
+    system_faces: FastHashMap<(u16, bool), u32>,
     /// Lazily interned generic `(family: 0..4, italic: 0..2, bold: 0..2)` face indices.
     generic_faces: [Option<u32>; 16],
     /// Custom font stacks keyed by plan stack index (`>= 8`).
-    custom_stacks: HashMap<u16, Vec<StackMember>>,
+    custom_stacks: FastHashMap<u16, Vec<StackMember>>,
     /// Bundled font face sources keyed by declared family alias name (`Wave 5a B6`).
-    bundled_families: HashMap<String, Vec<BundledFaceSpec>>,
+    bundled_families: FastHashMap<String, Vec<BundledFaceSpec>>,
     /// Lazily loaded bundled font files keyed by relative resource path.
-    bundled_face_ids: HashMap<String, Option<u32>>,
+    bundled_face_ids: FastHashMap<String, Option<u32>>,
+    /// Instances of a bundled source by its catalogue index and clamped weight.
+    variations: FastHashMap<(u32, u16), u32>,
     /// Lazily resolved `(stack_idx, italic, weight)` face indices for custom stacks.
-    custom_resolved: HashMap<(u16, bool, u16), u32>,
-    sized: HashMap<FontId, CtFont>,
+    custom_resolved: FastHashMap<(u16, bool, u16), u32>,
+    sized: FastHashMap<FontId, CtFont>,
     /// Cached Core Text attribute dictionaries keyed by `(FontId, Lang)`.
-    attrs_cache: HashMap<(FontId, Lang), CfDictionary>,
+    attrs_cache: FastHashMap<(FontId, Lang), CfDictionary>,
     /// Cached metrics per sized `FontId`.
-    metrics_cache: HashMap<FontId, FontMetrics>,
+    metrics_cache: FastHashMap<FontId, FontMetrics>,
     /// The fonts Core Text has reported for runs, by address.
-    met: HashMap<usize, (CtFont, FontId)>,
+    met: FastHashMap<usize, (CtFont, FontId)>,
     langs: Vec<(String, CfString)>,
 }
 
@@ -97,16 +99,17 @@ impl Fonts {
         let name = font.postscript_name();
         Self {
             faces: vec![Face::new(name, font)],
-            system_faces: HashMap::new(),
+            system_faces: FastHashMap::default(),
             generic_faces: [None; 16],
-            custom_stacks: HashMap::new(),
-            bundled_families: HashMap::new(),
-            bundled_face_ids: HashMap::new(),
-            custom_resolved: HashMap::new(),
-            sized: HashMap::new(),
-            attrs_cache: HashMap::new(),
-            metrics_cache: HashMap::new(),
-            met: HashMap::new(),
+            custom_stacks: FastHashMap::default(),
+            bundled_families: FastHashMap::default(),
+            bundled_face_ids: FastHashMap::default(),
+            variations: FastHashMap::default(),
+            custom_resolved: FastHashMap::default(),
+            sized: FastHashMap::default(),
+            attrs_cache: FastHashMap::default(),
+            metrics_cache: FastHashMap::default(),
+            met: FastHashMap::default(),
             langs: vec![],
         }
     }
@@ -155,33 +158,37 @@ impl Fonts {
 
     fn resolve_bundled_family(&mut self, alias: &str, weight: u16, italic: bool) -> Option<FontId> {
         let specs = self.bundled_families.get(alias)?;
-        let want_w = if weight == 0 { 400 } else { weight };
-        let best = specs.iter().min_by_key(|f| {
-            let slant_penalty: u32 = if f.italic == italic { 0 } else { 1000 };
-            let dist: u32 = if want_w >= f.weight && want_w <= f.weight_max {
-                0
-            } else if want_w < f.weight {
-                u32::from(f.weight - want_w)
-            } else {
-                u32::from(want_w - f.weight_max)
-            };
-            slant_penalty + dist
-        })?;
-        let source = best.source.clone();
-        if let Some(cached) = self.bundled_face_ids.get(&source) {
-            return cached.map(FontId);
+        let axis = |f: &BundledFaceSpec| weight.clamp(f.weight, f.weight_max.max(f.weight));
+        let best = specs
+            .iter()
+            .min_by_key(|f| (f.italic != italic, weight.abs_diff(axis(f))))?;
+        let weight = axis(best);
+        let base = if let Some(cached) = self.bundled_face_ids.get(&best.source) {
+            (*cached)?
+        } else {
+            let source = best.source.clone();
+            let loaded = CtFont::main_bundle_resources_dir().and_then(|res| {
+                let rel = source.trim_start_matches("./").trim_start_matches('/');
+                let bytes = std::fs::read(res.join(rel)).ok()?;
+                let font = CtFont::from_bytes(&bytes, 16.)?;
+                let ps = font.postscript_name();
+                let name = if ps.is_empty() { source.clone() } else { ps };
+                Some(self.push(name, font).0)
+            });
+            self.bundled_face_ids.insert(source, loaded);
+            loaded?
+        };
+        if let Some(&id) = self.variations.get(&(base, weight)) {
+            return Some(FontId(id));
         }
-        let loaded = CtFont::main_bundle_resources_dir().and_then(|res| {
-            let rel = source.trim_start_matches("./").trim_start_matches('/');
-            let full = res.join(rel);
-            let bytes = std::fs::read(&full).ok()?;
-            let font = CtFont::from_bytes(&bytes, 16.)?;
-            let ps = font.postscript_name();
-            let id = self.push(if ps.is_empty() { source.clone() } else { ps }, font);
-            Some(id.0)
-        });
-        self.bundled_face_ids.insert(source, loaded);
-        loaded.map(FontId)
+        let font = &self.faces[base as usize].font;
+        if !font.has_table(*b"fvar") {
+            return Some(FontId(base));
+        }
+        let font = font.with_weight(FontWeight::Axis(weight));
+        let id = self.push(font.postscript_name(), font);
+        self.variations.insert((base, weight), id.0);
+        Some(id)
     }
 
     /// Match a font by PostScript or family name via Core Text, returning its catalogue `FontId`
@@ -258,7 +265,9 @@ impl Fonts {
         if let Some(&index) = self.system_faces.get(&(weight, italic)) {
             return FontId(index);
         }
-        let font = self.faces[0].font.with_traits(weight_trait(weight), italic);
+        let font = self.faces[0]
+            .font
+            .with_weight(FontWeight::System(weight_trait(weight), italic));
         let id = self.intern(&font);
         self.system_faces.insert((weight, italic), id.0);
         id
@@ -277,28 +286,17 @@ impl Fonts {
                 return FontId(idx).at_size(size);
             }
             let members = self.custom_stacks.get(&stack).cloned().unwrap_or_default();
-            let mut resolved_idx: Option<u32> = None;
-            for member in &members {
-                match member {
-                    StackMember::Family(name) => {
-                        if let Some(id) = self
-                            .resolve_bundled_family(name, weight, italic)
-                            .or_else(|| self.named_or_family(name, bold, italic))
-                        {
-                            resolved_idx = Some(id.0);
-                            break;
-                        }
-                    }
-                    StackMember::Generic(fam) => {
-                        let id = self.resolve_font(FontId::generic(*fam, italic), size, weight);
-                        resolved_idx = Some(id.0);
-                        break;
-                    }
+            let face = members.iter().find_map(|member| match member {
+                StackMember::Family(name) => self
+                    .resolve_bundled_family(name, weight, italic)
+                    .or_else(|| self.named_or_family(name, bold, italic)),
+                StackMember::Generic(fam) => {
+                    Some(self.resolve_font(FontId::generic(*fam, italic), size, weight))
                 }
-            }
-            let idx = resolved_idx.unwrap_or_else(|| self.system_face(weight, italic).0);
-            self.custom_resolved.insert(key, idx);
-            return FontId(idx).at_size(size);
+            });
+            let id = face.unwrap_or_else(|| self.system_face(weight, italic));
+            self.custom_resolved.insert(key, id.0);
+            return id.at_size(size);
         }
         if let Some((family, italic)) = base.generic_spec() {
             if family == 0 {
@@ -334,15 +332,15 @@ impl Fonts {
     /// Clears cached sized handles, attribute dictionaries, and metrics on host
     /// typography environment changes (Dynamic Type, Bold Text, locale, fonts).
     pub(crate) fn clear_environment_caches(&mut self) {
-        self.sized.clear();
-        self.attrs_cache.clear();
-        self.metrics_cache.clear();
-        self.met.clear();
+        self.sized = FastHashMap::default();
+        self.attrs_cache = FastHashMap::default();
+        self.metrics_cache = FastHashMap::default();
+        self.met = FastHashMap::default();
         self.generic_faces = [None; 16];
-        self.custom_resolved.clear();
+        self.custom_resolved = FastHashMap::default();
         let sys = CtFont::system(16.);
         for (&(weight, italic), &idx) in &self.system_faces {
-            let font = sys.with_traits(weight_trait(weight), italic);
+            let font = sys.with_weight(FontWeight::System(weight_trait(weight), italic));
             self.faces[idx as usize] = Face::new(font.postscript_name(), font);
         }
         self.faces[0] = Face::new(sys.postscript_name(), sys);
@@ -411,17 +409,6 @@ impl Fonts {
             .and_then(|d| cmap_gid(d.bytes(), ch as u32))
             .is_some()
     }
-    /// Returns `true` when every byte of `text` is printable ASCII (`0x20..=0x7E`)
-    /// and mapped to a non-zero glyph ID in the face's OpenType `cmap` table.
-    pub(crate) fn covers_printable_ascii(&mut self, id: FontId, text: &str) -> bool {
-        let Some(mask) = self.ascii_cmap_mask(id) else {
-            return false;
-        };
-        text.bytes().all(|b| {
-            (0x20..=0x7E).contains(&b)
-                && (mask[(b as usize) >> 6] & (1u64 << ((b as usize) & 63))) != 0
-        })
-    }
     /// The catalogue id of a font Core Text reports for a run. The
     /// catalogue retains it.
     pub(crate) fn intern(&mut self, font: &CtFont) -> FontId {
@@ -451,8 +438,14 @@ impl Fonts {
         let idx = (id.0 as usize).min(self.faces.len() - 1);
         let face = &mut self.faces[idx];
         let font = &face.font;
-        let cert = face.cert.get_or_insert_with(|| FaceCert::analyze(font));
-        (cert, font)
+        if face.cert.is_none() {
+            let cmap = face.cmap.get_or_insert_with(|| font.table(*b"cmap"));
+            face.cert = Some(FaceCert::analyze_with_cmap(
+                font,
+                cmap.as_ref().map(CfData::bytes),
+            ));
+        }
+        (face.cert.as_mut().unwrap(), font)
     }
     pub fn metrics(&mut self, id: FontId) -> FontMetrics {
         let id = self.concrete_id(id);
@@ -473,3 +466,7 @@ impl Fonts {
         metrics
     }
 }
+
+#[cfg(test)]
+#[path = "fonts_tests.rs"]
+mod tests;

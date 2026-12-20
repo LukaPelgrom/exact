@@ -23,7 +23,7 @@ impl Parser<'_> {
             base: None,
             params: Vec::new(),
             attrs,
-            reduced_motion: Vec::new(),
+            media: Vec::new(),
             span,
         })
     }
@@ -51,7 +51,7 @@ impl Parser<'_> {
             base: None,
             params: Vec::new(),
             attrs,
-            reduced_motion: Vec::new(),
+            media: Vec::new(),
             span,
         })
     }

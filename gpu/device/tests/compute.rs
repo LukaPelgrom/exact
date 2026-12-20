@@ -641,3 +641,48 @@ fn render_pass_mip_view_requires_single_mip_and_enforces_mip_scissor_bounds() {
     };
     validate(&matched, &table).expect("32x32 mip-1 color and 32x32 depth attachments match");
 }
+
+#[test]
+fn dispatch_checks_aliases_after_eight_groups_and_buffers() {
+    let mut frame = dispatch_alias_frame(None, false, false, false);
+    let mut setup = Vec::new();
+    for slot in 1..9 {
+        setup.extend([
+            Command::CreateBuffer(
+                h(slot + 1),
+                BufferDesc {
+                    usage: BufferUsage::STORAGE | BufferUsage::INDIRECT,
+                    size: 64,
+                },
+            ),
+            Command::CreateBindGroup(
+                h(slot),
+                h(0),
+                vec![Binding {
+                    binding: 0,
+                    resource: BindingResource::Buffer(h(slot + 1), 0, 64),
+                }],
+            ),
+        ]);
+    }
+    for mut command in std::mem::take(&mut frame.commands) {
+        match &mut command {
+            Command::CreatePipelineLayout(_, groups) => {
+                groups.resize(9, h(0));
+                frame.commands.append(&mut setup);
+            }
+            Command::DispatchWorkgroups(..) => frame
+                .commands
+                .extend((1..9).map(|slot| Command::SetComputeBindGroup(slot, h(slot)))),
+            _ => {}
+        }
+        frame.commands.push(command);
+    }
+    let table = ResourceTable::new(1, Capabilities::default());
+    validate(&frame, &table).unwrap();
+    let dispatch = frame.commands.len() - 2;
+    frame.commands[dispatch] = Command::DispatchWorkgroupsIndirect(h(9), 0);
+    let refusal = validate(&frame, &table).unwrap_err();
+    assert_eq!(refusal.command_index, dispatch as u32);
+    assert!(refusal.reason.starts_with("aliased storage buffer"));
+}

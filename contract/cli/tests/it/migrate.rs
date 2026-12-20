@@ -255,6 +255,25 @@ fn migration_preserves_compound_receivers_multiline_arguments_and_utf8_templates
 }
 
 #[test]
+fn check_fixes_both_method_calls_without_losing_the_comment_or_receiver() {
+    let src = r#"component App
+  state a = " a "
+  derive v = (trim // receiver
+    (a))
+  derive w = trim(a)
+  view
+    text `${v} ${w}`
+"#;
+    let app = App::new("method-trivia");
+    let path = app.write("app.contract", src);
+    let (report, _) = contract::check_and_fix_path(&path).unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let fixed = std::fs::read_to_string(&path).unwrap();
+    assert!(fixed.contains("// receiver"));
+    assert_eq!(fixed.matches(".trim()").count(), 2, "{fixed}");
+}
+
+#[test]
 fn migration_preserves_call_and_type_trivia_and_accepts_trailing_commas() {
     let before = r#"fn first(xs: list // type-name trivia
   <list // inner-type-name trivia
@@ -419,6 +438,31 @@ fn scoped_properties_keep_source_trivia_and_unrelated_design_reads() {
 }
 
 #[test]
+fn captured_safe_area_suggests_padding_on_the_declaring_box() {
+    let source = r#"component App
+  view
+    column -exact-safe-area="left right bottom" --diary-right="var(--exact-safe-area-inset-right)"
+      text "Today" padding-right="var(--diary-right)"
+"#;
+    let error = contract::migrate_source(source).unwrap_err().remove(0);
+    assert_eq!(error.id, "migrate-scoped-property");
+    assert_eq!((error.span.line, error.span.col), (3, 49));
+    let padding = r#"padding-right="var(--exact-safe-area-inset-right)""#;
+    assert!(
+        error
+            .message
+            .contains(&format!("`{padding}` on the declaring box"))
+            && error.message.contains("env(safe-area-inset-right)")
+            && error.message.contains("`-exact-safe-area`"),
+        "{error:?}"
+    );
+    contract::compile(&format!(
+        "component App:\n  view:\n    column {padding}:\n      text \"Today\"\n"
+    ))
+    .unwrap();
+}
+
+#[test]
 fn migration_refuses_properties_whose_value_or_read_would_move() {
     let app = App::new("refuse-scoped-css");
     for (decl, reader, why) in [
@@ -439,9 +483,14 @@ fn migration_refuses_properties_whose_value_or_read_would_move() {
             "cascade keyword",
         ),
         (
-            "--ink=\"var(--exact-safe-area-inset-top)\"",
+            "--ink=\"var(--exact-safe-area-inset-top, 0px)\"",
             "text \"hi\"",
-            "declaring box",
+            r#"padding-top="var(--exact-safe-area-inset-top)""#,
+        ),
+        (
+            "--ink=\"var(--exact-safe-area-inset-middle)\"",
+            "text \"hi\"",
+            "resolve --exact-safe-area-inset-middle",
         ),
         ("--ink=\"red\"", "Child()", "component or slot"),
         ("--ink=\"red\"", "outlet", "routed component"),

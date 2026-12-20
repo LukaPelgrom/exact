@@ -1,5 +1,5 @@
-use super::{copy_slice, ComputedStyle, CoreFault, StyleOperand, StyleValue, TokenWork};
-use alloc::vec::Vec;
+use super::{copy_slice, ComputedStyle, CoreFault, StyleOperand, StyleValue, TokenWork, Tokens};
+use alloc::{sync::Arc, vec::Vec};
 
 #[derive(Clone, Copy)]
 enum Resolution {
@@ -26,10 +26,13 @@ pub(super) fn resolve_tokens(
     mut local: Vec<Declaration>,
     parent: Option<&ComputedStyle>,
     work: &TokenWork,
-) -> Result<Vec<(u16, Option<StyleValue>)>, CoreFault> {
+) -> Result<Tokens, CoreFault> {
     let inherited = parent.map_or(&[][..], ComputedStyle::custom_tokens);
     if local.is_empty() {
-        return copy_slice(inherited);
+        if let Some(p) = parent.filter(|p| p.tokens.len() == inherited.len()) {
+            return Ok(p.tokens.clone());
+        }
+        return Ok(Tokens(Some(Arc::new(copy_slice(inherited)?))));
     }
     // Within a token the last matching declaration wins the cascade.
     local.sort_unstable_by(|a, b| {
@@ -38,7 +41,6 @@ pub(super) fn resolve_tokens(
     });
     local.dedup_by_key(|d| d.token);
     let mut path: Vec<(usize, Option<StyleValue>)> = Vec::new();
-    path.try_reserve_exact(local.len())?;
     for start in 0..local.len() {
         let mut at = start;
         let mut value = loop {
@@ -58,6 +60,9 @@ pub(super) fn resolve_tokens(
                     break Some(v);
                 }
                 Resolution::Fresh(StyleOperand::Var { token, fallback }) => {
+                    if path.capacity() < local.len() {
+                        path.try_reserve_exact(local.len() - path.len())?;
+                    }
                     local[at].resolution = Resolution::Active(path.len());
                     path.push((at, fallback));
                     let next = local.binary_search_by_key(&token, |d| {
@@ -78,8 +83,26 @@ pub(super) fn resolve_tokens(
         }
     }
 
+    let exact_len = if inherited.is_empty() {
+        local.len()
+    } else {
+        let mut overlap = 0usize;
+        let mut inh_idx = 0usize;
+        for d in &local {
+            work.visit();
+            while inh_idx < inherited.len() && inherited[inh_idx].0 < d.token {
+                work.visit();
+                inh_idx += 1;
+            }
+            if inh_idx < inherited.len() && inherited[inh_idx].0 == d.token {
+                overlap += 1;
+                inh_idx += 1;
+            }
+        }
+        local.len() + inherited.len() - overlap
+    };
     let mut tokens = Vec::new();
-    tokens.try_reserve_exact(local.len() + inherited.len())?;
+    tokens.try_reserve_exact(exact_len)?;
     let mut inherited = inherited.iter().copied().peekable();
     for d in local {
         while inherited.peek().is_some_and(|p| p.0 < d.token) {
@@ -95,5 +118,5 @@ pub(super) fn resolve_tokens(
         tokens.push((d.token, value));
     }
     tokens.extend(inherited);
-    Ok(tokens)
+    Ok(Tokens(Some(Arc::new(tokens))))
 }

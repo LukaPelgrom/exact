@@ -1,10 +1,8 @@
 //! Synchronous polled live module substitutes (`plan.modules` rows with `live = true`,
 //! `send = false`, and `"poll"` in their substitute JSON). Allocated only for plans that
 //! declare a live module, so products without modules pay zero bytes.
-use super::{zero, Due, Plan, TypeKind, TypesId, Value};
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use super::{viewport::project_record, zero, Due, Plan, TypesId, Value};
+use alloc::vec::Vec;
 
 pub struct Entry {
     pub resource: usize,
@@ -71,28 +69,17 @@ fn build_value(
     marker: Option<f64>,
     seq: u64,
 ) -> Option<Value> {
-    let record = plan.type_(ty);
-    if record.kind != TypeKind::Record {
-        return None;
-    }
-    let fields = record
-        .fields
-        .iter()
-        .map(|index| {
-            let field = plan.field(index);
-            let value = match plan.str(field.name) {
-                "timestamp" => Value::Number(timestamp),
-                "marker" => Value::Number(marker.unwrap_or(0.)),
-                "sequence" => Value::Number(seq as f64),
-                "dropped" => Value::Number(0.),
-                "interrupted" => Value::Bool(false),
-                "samples" => Value::list(Vec::new()),
-                _ => zero(plan, field.ty)?,
-            };
-            value.conforms(plan, field.ty).then_some(value)
+    project_record::<16>(plan, ty, |name, field_ty| {
+        Some(match name {
+            "timestamp" => Value::Number(timestamp),
+            "marker" => Value::Number(marker.unwrap_or(0.)),
+            "sequence" => Value::Number(seq as f64),
+            "dropped" => Value::Number(0.),
+            "interrupted" => Value::Bool(false),
+            "samples" => Value::list(Vec::new()),
+            _ => zero(plan, field_ty)?,
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Value::record(fields))
+    })
 }
 
 #[cfg(not(exact_core_no_std))]
@@ -226,35 +213,5 @@ impl Samples {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn beat_after_handles_large_clocks_and_small_periods_without_overflow_or_hang() {
-        const MAX_CLOCK: f64 = 9_007_199_254_740_991.0;
-
-        // Ordinary advance still lands on the first beat strictly after cutoff.
-        assert_eq!(beat_after(10.0, 10.0, 10.0), 20.0);
-        assert_eq!(beat_after(10.0, 10.0, 35.0), 40.0);
-        assert_eq!(beat_after(10.0, 10.0, 40.0), 50.0);
-
-        // Case A: small positive period at large wall/MAX_CLOCK timestamp where
-        // (cutoff - nominal) / period exceeds u64::MAX (or saturates u64).
-        let huge = beat_after(0.0, 1e-4, MAX_CLOCK);
-        assert!(huge == f64::INFINITY || huge > MAX_CLOCK);
-        let wall = beat_after(0.0, 1e-4, 1.7e12);
-        assert!(wall == f64::INFINITY || wall > 1.7e12, "wall={wall}");
-        // Representable step count at a realistic 1e12 ms timestamp with 1 ms period advances cleanly.
-        let ms_wall = beat_after(0.0, 1.0, 1.7e12);
-        assert_eq!(ms_wall, 1.7e12 + 1.0);
-        let tiny = beat_after(0.0, 1e-10, MAX_CLOCK);
-        assert!(tiny == f64::INFINITY || tiny > MAX_CLOCK);
-
-        // Case B: ULP precision stall at MAX_CLOCK where adding `period` cannot advance f64.
-        let ulp_stall = beat_after(0.5, 0.5, MAX_CLOCK);
-        assert_eq!(ulp_stall, f64::INFINITY);
-
-        // Overflowing period returns INFINITY cleanly (which `Samples::due` filters out).
-        assert_eq!(beat_after(f64::MAX, f64::MAX, f64::MAX), f64::INFINITY);
-    }
-}
+#[path = "polls_tests.rs"]
+mod tests;

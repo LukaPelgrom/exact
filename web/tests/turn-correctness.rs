@@ -1,8 +1,14 @@
-use std::path::Path;
+use exact_static_web::ColdEntries;
+use std::path::{Path, PathBuf};
 
+#[path = "support/blur_redirects.rs"]
+mod blur_redirects;
+use blur_redirects::change_before_blur;
 #[path = "support/script_bytes.rs"]
 mod script_bytes;
 use script_bytes::{inline_script_sizes, script_failures};
+
+const MANIFEST: (&str, &str) = ("app.json", include_str!("../../apps/hello/app.json"));
 
 fn publish(name: &str, source: &str, development: bool) -> exact_op::Envelope {
     publish_with(name, source, development, |_| {})
@@ -14,33 +20,60 @@ fn publish_with(
     development: bool,
     inspect: impl FnOnce(&Path),
 ) -> exact_op::Envelope {
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        temp.path().join("app.json"),
-        include_str!("../../apps/hello/app.json"),
+    publish_files(
+        name,
+        source,
+        development,
+        &[MANIFEST],
+        ColdEntries::Automatic,
+        inspect,
     )
+}
+
+fn publish_files(
+    name: &str,
+    source: &str,
+    development: bool,
+    files: &[(&str, &str)],
+    entries: ColdEntries,
+    inspect: impl FnOnce(&Path),
+) -> exact_op::Envelope {
+    let dest = std::env::var_os("EXACT_TURN_CASES").map(PathBuf::from);
+    // Moving a complete site into the browser fixtures requires the same volume.
+    let temp = if let Some(dir) = &dest {
+        std::fs::create_dir_all(dir).unwrap();
+        tempfile::tempdir_in(dir)
+    } else {
+        tempfile::tempdir()
+    }
     .unwrap();
+    for (file, contents) in files {
+        std::fs::write(temp.path().join(file), contents).unwrap();
+    }
     std::fs::write(temp.path().join("app.contract"), source).unwrap();
     let out = temp.path().join("site");
-    let result = exact_static_web::build(&exact_static_web::Build {
+    let build = exact_static_web::Build {
         app: temp.path().into(),
         out: out.clone(),
         development,
         fragment: None,
-    });
+    };
+    let result = exact_static_web::build_with_cold_entries(&build, entries);
     assert_eq!(result.exit_code, 0, "{name}: {:?}", result.findings);
     inspect(&out);
-    if let Some(dest) = std::env::var_os("EXACT_TURN_CASES") {
-        std::fs::create_dir_all(&dest).unwrap();
-        std::fs::copy(
-            out.join("index.html"),
-            Path::new(&dest).join(format!("{name}.html")),
-        )
-        .unwrap();
+    if let Some(dest) = dest {
+        std::fs::copy(out.join("index.html"), dest.join(format!("{name}.html"))).unwrap();
+        let regions = out.join("regions");
         if name.starts_with("member-request-")
-            || (name.starts_with("member-selector-") && out.join("regions").is_dir())
+            || name.starts_with("blur-") && (regions.is_dir() || out.join("assets").is_dir())
+            || !development && name.starts_with("member-selector-") && regions.is_dir()
         {
-            std::fs::rename(&out, Path::new(&dest).join(name)).unwrap();
+            std::fs::rename(&out, dest.join(name)).unwrap();
+        } else if regions.is_dir() {
+            // A stand-alone document still needs its external scripts.
+            let site = dest.join(name);
+            std::fs::create_dir(&site).unwrap();
+            std::fs::rename(regions, site.join("regions")).unwrap();
         }
     }
     result
@@ -154,6 +187,22 @@ fn covered_conditional_owner_fixture_publishes() {
     covered_publications("covered-arm", &source.replace(from, "for id in [0, 1] key=id:\n                if id != 0 || shown:\n                  Editor(id=id)"));
 }
 
+/// Expanding a styled view must keep the split and leave no sheet tokens in its modules.
+#[test]
+fn literal_regions_survive_css_expansion() {
+    let source = concat!(
+        include_str!("commit-windows/handoff-literal/app.contract"),
+        "      text \"End\" height=1800\n      for entry in [\"One\", \"Two\"] key=entry:\n        text entry\n",
+    );
+    let site = publish_with("literal-css", source, false, |out| {
+        for module in std::fs::read_dir(out.join("regions")).expect("split literal routes") {
+            let script = std::fs::read(module.unwrap().path()).unwrap();
+            assert!(!script.contains(&0x1d));
+        }
+    });
+    assert!(site.result["regions"]["templates"]["detail"].is_string());
+}
+
 #[test]
 fn release_literal_fixture_publishes() {
     publish(
@@ -180,6 +229,310 @@ fn nested_focus_commit_fixture_publishes() {
     publish("focus", include_str!("fixtures/turn-focus.contract"), true);
 }
 
+const FORWARDED_FIELD: &str = r#"
+component Wrapper(onExit: action(), keyName: string):
+  view:
+    column:
+      Trigger(onExit=onExit, keyName=keyName)
+
+component Trigger(onExit: action(), keyName: string):
+  view:
+    column:
+      input blur=onExit aria-label="Redirect" testId=keyName
+"#;
+
+#[test]
+fn route_blur_fixtures_publish() {
+    covered_publications(
+        "blur-static",
+        r#"routes nav:
+  home "/" render=build
+  about "/about" render=build
+  notfound render=build
+component App:
+  state count = 0
+  action leave:
+    count = count + 1
+    setScheme("light")
+  view:
+    column:
+      input blur=leave aria-label="Name" testId="name"
+      text `${count}` testId="count"
+"#,
+    );
+    let source = include_str!("fixtures/turn-blur.contract");
+    covered_publications("blur", source);
+    let whole = replace_fixture(source, "    showModal(\"notice\")\n", "");
+    let whole = replace_fixture(
+        &whole,
+        "  action pushDetail:",
+        "  state saved = nav\n  action pushDetail:\n    saved = nav",
+    );
+    let whole = replace_fixture(
+        &whole,
+        "    nav = select(nav, \"other\")",
+        "    nav = saved",
+    );
+    let whole = replace_fixture(
+        &whole,
+        "    detail \"/detail\"",
+        "    detail \"/detail\"\n    later \"/later\"",
+    );
+    let whole = replace_fixture(
+        &whole,
+        "  action previous:",
+        "  action later:\n    nav = push(nav, \"/later\")\n  action previous:",
+    );
+    let whole = replace_fixture(
+        &whole,
+        "      text top(nav).url",
+        r#"      button press=later testId="later":
+        text "Later"
+      text top(nav).url"#,
+    );
+    covered_publications("blur-whole", &whole);
+    let private = replace_fixture(source, "    showModal(\"notice\")\n", "");
+    let private = replace_fixture(
+        &private,
+        "      text top(nav).url",
+        r#"      input type="password" aria-label="Password"
+      for key in ["private-key"] key=key:
+        button press=pushDetail testId="inside":
+          text "Detail"
+      text top(nav).url"#,
+    );
+    publish("blur-private-release", &private, false);
+    blur_redirects::painted_leaves(source);
+    let viewport = replace_fixture(
+        source,
+        "component App:",
+        "type Window = { width: number }\ncomponent App:\n  resource viewport = exactViewport() as shape Window",
+    );
+    let viewport = replace_fixture(
+        &viewport,
+        "      text top(nav).url",
+        "      text `${viewport.width}` testId=\"width\"\n      text top(nav).url",
+    );
+    covered_publications("blur-viewport", &viewport);
+    let redirect = "    nav = select(nav, \"other\")\n";
+    let fragment = replace_fixture(source, redirect, "    nav = go(nav, \"/#summary\")\n");
+    let fragment = replace_fixture(
+        &fragment,
+        "            text e.name",
+        "            text e.fragment testId=`fragment-${e.name}`\n            text e.name",
+    );
+    covered_publications("blur-frag", &fragment);
+    blur_redirects::publish_redirects(source, redirect);
+    let effects = "    send reply = storeDraft(\"redirect\")\n    showModal(\"notice\")\n";
+    assert_eq!(source.matches(redirect).count(), 1);
+    assert_eq!(source.matches(effects).count(), 1);
+    let dialog = replace_fixture(
+        &source.replace(redirect, ""),
+        "  action receive:",
+        "  action showOther:\n    showModal(\"second\")\n  action receive:",
+    );
+    let dialog = replace_fixture(
+        &dialog,
+        r#"      dialog id="notice""#,
+        r#"      button press=showOther testId="second-open":
+        text "Open second"
+      dialog id="second" testId="second":
+        input focus=receive autofocus=true aria-label="Ordinary" testId="second-field"
+      dialog id="notice""#,
+    );
+    covered_publications("blur-dialog", &dialog);
+    let button = replace_fixture(&dialog, "    showModal(\"notice\")\n", "");
+    covered_publications("blur-button", &button);
+    // Two uses keep the callback in the component frame instead of inlining it.
+    let forwarded = replace_fixture(
+        &dialog,
+        r#"      input blur=redirect aria-label="Redirect" testId="modal-blur""#,
+        r#"      Wrapper(onExit=redirect, keyName="modal-blur")
+      Wrapper(onExit=receive, keyName="quiet-blur")"#,
+    ) + FORWARDED_FIELD;
+    covered_publications("blur-forwarded", &forwarded);
+    let (plain, _) = source
+        .split_once("      for t in nav.tabs key=t.name:")
+        .unwrap();
+    publish("blur-plain", plain, true);
+    publish_with("blur-plain-release", plain, false, |out| {
+        let modules = std::fs::read_dir(out.join("regions")).unwrap();
+        for module in modules {
+            let path = module.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            for unused in [
+                "turn.receive=",
+                "turn.waits",
+                "function regionWait(",
+                "/*split-blur{*/",
+            ] {
+                assert!(!source.contains(unused), "{unused} in {}", path.display());
+            }
+        }
+    });
+    covered_publications("blur-edit", &change_before_blur(source));
+    covered_publications("blur-plain-edit", &change_before_blur(plain));
+    let (_, editor) = source.split_once("component Editor:").unwrap();
+    let instances = format!(
+        "{plain}      for id in [0, 1] key=id:\n        Editor(id=id)\ncomponent Editor:{editor}"
+    );
+    covered_publications("blur-instance", &instances);
+    let pop = source
+        .replace(redirect, "    nav = back(nav)\n")
+        .replace(effects, "");
+    covered_publications("blur-pop", &pop);
+    let shell = replace_fixture(
+        source,
+        "  action pushDetail:",
+        "  action follow(url: string):\n    nav = go(nav, url)\n  action pushDetail:",
+    );
+    let shell = replace_fixture(
+        &shell,
+        "main navigationKey=",
+        "main navigate=follow navigationKey=",
+    );
+    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST.1).unwrap();
+    manifest["web_routes"] = serde_json::json!({"client_shell": true});
+    covered_files("blur-shell", &shell, &[("app.json", &manifest.to_string())]);
+    let link = replace_fixture(
+        &source.replace(redirect, "    nav = back(nav)\n"),
+        "      text top(nav).url",
+        r#"      link href="/detail" testId="link":
+        text "Follow"
+      text top(nav).url"#,
+    );
+    covered_publications("blur-link", &link);
+    let timed = replace_fixture(
+        &source.replace(effects, ""),
+        "  state blurred = 0",
+        "  state blurred = 0\n  state ticks = 0",
+    );
+    let timed = replace_fixture(
+        &timed,
+        "  view:\n    main",
+        "  action count:\n    ticks = ticks + 1\n  task countLater when blurred > 0:\n    after(300, count)\n  view:\n    main",
+    );
+    let timed = replace_fixture(
+        &timed,
+        "      text top(nav).url",
+        "      text `${ticks}` testId=\"ticks\"\n      text top(nav).url",
+    );
+    covered_publications("blur-timer", &timed);
+    let computed = replace_fixture(&timed, "after(300, count)", "after(blurred * 300, count)");
+    covered_publications("blur-delay", &computed);
+    let scheme = replace_fixture(source, effects, "    setScheme(\"dark\")\n");
+    let scheme = replace_fixture(
+        &scheme,
+        "  action pushDetail:\n",
+        "  action pushDetail:\n    setScheme(\"light\")\n",
+    );
+    let scheme = replace_fixture(
+        &scheme,
+        "      input blur=redirect",
+        "      input blur=receive aria-label=\"Keep\" testId=\"keep-blur\"\n      input blur=redirect",
+    );
+    covered_publications("blur-scheme", &scheme);
+    let mode = replace_fixture(source, effects, "    setMode(\"density\", \"roomy\")\n");
+    let mode = replace_fixture(
+        &mode,
+        "      text top(nav).url",
+        r#"      column gap="space" testId="reader":
+        text "Spacing"
+      text top(nav).url"#,
+    );
+    let design = include_str!("fixtures/mode-viewport/app.forma");
+    covered_files("blur-mode", &mode, &[MANIFEST, ("app.forma", design)]);
+    let axes = replace_fixture(
+        &mode,
+        "  action pushDetail:\n",
+        "  action pushDetail:\n    setMode(\"tone\", \"strong\")\n",
+    );
+    let axes = replace_fixture(
+        &axes,
+        "      text top(nav).url",
+        r#"      column -exact-mode=(blurred == 1 ? "density=compact" : "density=roomy") gap="space" testId="pin"
+      text top(nav).url"#,
+    );
+    let tone = replace_fixture(design, "axes\n", "axes\n  tone = soft | strong\n");
+    covered_files("blur-mode-axes", &axes, &[MANIFEST, ("app.forma", &tone)]);
+    let module = replace_fixture(
+        source,
+        "  state blurred = 0",
+        r#"  state blurred = 0
+  state wanted = false
+  state query = "answer"
+  resource result = message(query) when wanted as shape string else empty()
+  action changeQuery:
+    query = "latest"
+  action cancelQuery:
+    wanted = false"#,
+    );
+    let module = replace_fixture(
+        &module,
+        "  action pushDetail:\n",
+        "  action pushDetail:\n    wanted = true\n",
+    );
+    let module = replace_fixture(
+        &module,
+        "      text top(nav).url",
+        r#"      input blur=changeQuery aria-label="Change" testId="change-blur"
+      input blur=cancelQuery aria-label="Cancel" testId="cancel-blur"
+      text result testId="answer"
+      text top(nav).url"#,
+    );
+    let message = r#"export async function message(key: string): Promise<string> { return key + " received"; }"#;
+    covered_files("blur-module", &module, &[MANIFEST, ("app.ts", message)]);
+    let persisted = replace_fixture(
+        source,
+        "  state blurred = 0",
+        "  state pushed = 0 persist\n  state blurred = 0 persist",
+    );
+    let persisted = replace_fixture(
+        &persisted,
+        "    nav = push(nav,",
+        "    pushed = pushed + 1\n    nav = push(nav,",
+    );
+    let persisted = replace_fixture(
+        &persisted,
+        "      text top(nav).url",
+        "      text `${pushed}` testId=\"pushed\"\n      text top(nav).url",
+    );
+    covered_publications("blur-persist", &persisted);
+}
+
+#[test]
+fn split_routes_follow_field_action_arguments() {
+    let storefront = include_str!("fixtures/storefront/app.contract");
+    let fields = replace_fixture(
+        storefront,
+        r#"    column navigationKey="main" navigate=goTo:"#,
+        r#"    column navigationKey="main" navigate=goTo:
+      text top(nav).url testId="route"
+      Wrapper(onExit=leave, keyName="first")
+      Wrapper(onExit=leave, keyName="second")"#,
+    ) + FORWARDED_FIELD;
+    for (case, action, split) in [
+        ("control", "zero = 1", true),
+        ("redir", r#"nav = go(nav, "/")"#, false),
+        ("nested", r#"nav = go(nav, "/catering")"#, false),
+    ] {
+        let source = replace_fixture(
+            &fields,
+            "  view:\n    column navigationKey=\"main\"",
+            &format!("  state zero = 0\n  action leave:\n    {action}\n  view:\n    column navigationKey=\"main\""),
+        );
+        publish_with(&format!("blur-tx-{case}"), &source, false, |out| {
+            let home = std::fs::read_to_string(out.join("index.html")).unwrap();
+            assert_eq!(home.contains("verifiedRegion"), split, "{case}");
+        });
+    }
+}
+
+#[test]
+fn deferred_navigation_blur_fixture_publishes() {
+    blur_redirects::deferred_fields(include_str!("fixtures/storefront/app.contract"));
+}
+
 #[test]
 fn signed_zero_cache_fixture_publishes() {
     publish("zero", include_str!("fixtures/turn-zero.contract"), true);
@@ -204,8 +557,20 @@ fn covered_nested_owner_fixture_publishes() {
 }
 
 fn covered_publications(name: &str, source: &str) {
-    publish(name, source, true);
-    publish(&format!("{name}-release"), source, false);
+    covered_files(name, source, &[MANIFEST]);
+}
+
+fn covered_files(name: &str, source: &str, files: &[(&str, &str)]) {
+    for (suffix, dev) in [("", true), ("-release", false)] {
+        publish_files(
+            &format!("{name}{suffix}"),
+            source,
+            dev,
+            files,
+            ColdEntries::Automatic,
+            |_| {},
+        );
+    }
 }
 
 #[test]

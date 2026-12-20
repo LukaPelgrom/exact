@@ -998,7 +998,7 @@ impl<'a> JsonParser<'a> {
                 "incomplete `\\uXXXX` escape in JSON string",
             );
         };
-        let value = u16::from_str_radix(slice, 16).map_err(|_| {
+        let value = exact_plan::value::json_hex4(slice.chars()).ok_or_else(|| {
             TypeError::new(
                 "data-invalid-json",
                 format!("`{}`: invalid `\\uXXXX` hex escape `{slice}`", self.display),

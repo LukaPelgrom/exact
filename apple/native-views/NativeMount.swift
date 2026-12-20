@@ -125,16 +125,19 @@ final class NativeMount {
     measure: @escaping (CGSize) -> Void = { _ in },
     deliver: @escaping (SceneNativeEvent, String) -> Void
   ) throws {
-    let parts = payload.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false)
-    guard let name = parts.first, !name.isEmpty else {
+    let sep = payload.utf8.firstIndex(of: 0)
+    let name = sep.map { payload[..<$0] } ?? payload[...]
+    guard !name.isEmpty else {
       teardown()
       return
     }
-    let json = parts.count == 2 ? String(parts[1]) : "{}"
+    let jsonSlice = sep.map { payload[payload.utf8.index(after: $0)...] }
     let host = AppModuleHost.owned(by: owner)
     let unchanged =
       self.host === host && self.node == node && self.generation == generation && tag == name
-    if unchanged && instance != nil && json == propsJSON { return }
+    let sameProps = jsonSlice.map { $0 == propsJSON } ?? (propsJSON == "{}")
+    if unchanged && instance != nil && sameProps { return }
+    let json = jsonSlice.map(String.init) ?? "{}"
     var props = Self.decodeProps(json)
     let identifier = props.removeValue(forKey: "@exact:id")
     if let instance, unchanged, self.identifier == identifier {

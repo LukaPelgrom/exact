@@ -98,7 +98,8 @@ pub(super) fn infer_call(
                 span,
             );
         }
-        let mut given = Vec::with_capacity(args.len());
+        let need_first = matches!(f, Stdlib::First | Stdlib::At);
+        let mut first_ty: Option<Ty> = None;
         for (i, (arg, spec)) in args.iter().zip(f.params()).enumerate() {
             // String literals that end in a digit range (`formatNumber`'s
             // code or fraction digits) dispatch on the style when known so
@@ -117,37 +118,35 @@ pub(super) fn infer_call(
                         literals::currency_code(args, span)?;
                     }
                     literals::digits_argument(name, i, range, arg)?;
-                    given.push(Ty::Number);
                     continue;
                 }
                 if no_third_arg_style {
                     literals::currency_code(args, span)?;
-                    given.push(Ty::String);
                     continue;
                 }
                 if matches!(arg, Expr::Number(..)) {
                     literals::digits_argument(name, i, range, arg)?;
-                    given.push(Ty::Number);
                     continue;
                 }
             }
             if spec.starts_with('"') {
-                let spec = spec
-                    .split(" | ")
-                    .filter(|c| c.starts_with('"'))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                literals::literal_argument(name, i, &spec, arg)?;
-                given.push(Ty::String);
+                if spec.contains("..=") {
+                    let filtered = spec
+                        .split(" | ")
+                        .filter(|c| c.starts_with('"'))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    literals::literal_argument(name, i, &filtered, arg)?;
+                } else {
+                    literals::literal_argument(name, i, spec, arg)?;
+                }
                 continue;
             }
             if let Some(range) = spec.split_once("..=") {
                 literals::digits_argument(name, i, range, arg)?;
-                given.push(Ty::Number);
                 continue;
             }
             let t = infer(arg, scope, shapes)?;
-            given.push(t.clone());
             if !checks::roster_accepts(f, spec, &t) {
                 // @ref LLP 1116.016 D5 — the web's `String.prototype.at`.
                 let text = if f == Stdlib::At && i == 0 && t.is_string() {
@@ -155,7 +154,8 @@ pub(super) fn infer_call(
                 } else {
                     ""
                 };
-                return err(
+                return crate::err_for_type(
+                    &t,
                     "type-argument",
                     format!(
                         "{} expects `{}`, given `{t}`{text}",
@@ -165,20 +165,19 @@ pub(super) fn infer_call(
                     arg.span(),
                 );
             }
+            if need_first && i == 0 {
+                first_ty = Some(t);
+            }
         }
         routes::location(f, args, scope, shapes)?;
         if f == Stdlib::FormatNumber {
             literals::currency_code(args, span)?;
         }
-        Ok(match (f, given.first()) {
+        Ok(match (f, first_ty) {
             // `first(list<T>)` is `option<T>` (LLP 1054.000 C4).
-            (Stdlib::First, Some(Ty::List(item) | Ty::BoundedList(item, _))) => {
-                Ty::Option(item.clone())
-            }
+            (Stdlib::First, Some(Ty::List(item) | Ty::BoundedList(item, _))) => Ty::Option(item),
             // `at(list<T>, number)` is `option<T>` (LLP 1006 §3).
-            (Stdlib::At, Some(Ty::List(item) | Ty::BoundedList(item, _))) => {
-                Ty::Option(item.clone())
-            }
+            (Stdlib::At, Some(Ty::List(item) | Ty::BoundedList(item, _))) => Ty::Option(item),
             _ => Ty::from_roster(f.returns()),
         })
     } else {

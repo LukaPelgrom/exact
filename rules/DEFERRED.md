@@ -59,6 +59,10 @@ Without one of the two, a reviewer refuses the change.
   `host/web/`, `host/web-capabilities/`, `markdown/editor/`, and exact2-only `tools/browser/`
   scripts): `8f99fc310` (shared `web/serve/`, `web/motion/`, `store/collection-host/typed-slab.js`,
   `modules/web/`, and `tools/browser/` browser/schema/test helpers remain).
+- **Server rendering of web routes at request time** (LLP 1153.004, LLP 1207 D8).
+  No shipping app needs it. Reopen when a shipping app declares a `render=request` route
+  and names its serving entry point and a delivery date. Static publication keeps serving
+  the route's shell.
 - **Further investment in Thin Hermes** (`js/hermes`, `js/hermes-sys`, `tools/hermes-thin`). Retired
   in favor of `ibex3` behind `js/api` (LLP 1207 D3, LLP 1208).
 - **The earlier custom JavaScript prototype** (`js/vm`, `js/builtins`, LLP 1189) and W3 interim
@@ -95,6 +99,11 @@ Without one of the two, a reviewer refuses the change.
 
 ## Authoring and verification
 
+- **Compile-time selection of `page.platform` branches** ([LLP 1258.003 D4](../llp/1258.003-button-sizing-layered-shadows-and-admission-parity.rfc.md)).
+  Both arms remain subject to target admission in the beta. Reopen selection
+  after beta once every reader shares one resolved tree, both arms pass the
+  language checks now in lowering, and the migration preserves plan bytes,
+  web output and diagnostics across the app corpus.
 - **Verification-only syntax in ordinary app source** (`Id<T, carrier>`, `parseId`, `formatId`;
   LLP 1196). It stays opt-in until real apps show it earns its place (D6).
 - **A second primary authoring surface.** Contract is the primary surface (LLP 1207 D6).
@@ -112,7 +121,135 @@ Without one of the two, a reviewer refuses the change.
   waiver. A package directory that is a schema and a reducer double with no native code is not a
   package. Last commit holding the 49 retired schema-only stub package directories: `700ac3ab9`.
 
-## Recorded beta waivers (2026-12-04, amended 2026-12-14)
+## Recorded beta waivers (2026-12-04, amended 2026-12-20)
+
+- **Web workspace routes** (LLP 1172.011 §1, LLP 1212.002 D3). The panel
+  granted a narrow beta waiver on 2026-12-19 pending owner ratification.
+  With `web_routes.reserved_literals`, two capture patterns may overlap in a
+  table of plain literals and untyped captures. The earlier row must hold
+  the literal at the first literal versus capture position. It owns the
+  shared URLs. Redirects and static pages remain excluded.
+
+- **Web session admission** (LLP 1172.025 A2a). Granted on 2026-12-19
+  under the owner's delegation, pending ratification. The CLI and session
+  implementers may start a web session from the development publication
+  and defer engine admission until an operation needs it. This covers
+  interactive sessions only.
+
+- **Declared HTTP refusal codes** (LLP 1172.000 E16). The panel granted
+  this beta waiver and renewed it on 2026-12-20, pending owner ratification.
+  A source can name one fallback field after `reason`. An `api` can set the
+  default. Nested paths and automatic field selection remain deferred.
+
+- **Local iPhone development signing** (LLP 1242 D3, LLP 1246 §3).
+  The panel granted this beta waiver on 2026-12-19, pending owner
+  ratification. It authorizes the Apple toolchain to sign a separate
+  development build on macOS with an explicitly supplied identity and
+  profile. Shop’s native modules are the beta consumer. Physical iPhone
+  verification is pending. Account access, automatic provisioning, device
+  registration and installation remain outside this waiver.
+
+- **One TypeScript data actor per session between navigation resets** (LLP 1192 D1,
+  LLP 1209.001 D1). The panel granted this beta waiver on 2026-12-19,
+  pending owner ratification, for the session client port. It covers one
+  declared source in ordinary standalone iOS and macOS development apps.
+  The Apple worker retains its realm from first use until navigation
+  resets, the session ends or code changes. Standalone apps must reset
+  navigation on every account change. Changing only the user in state
+  or following a guard redirect to login leaves the client intact.
+  Neither `exact check` nor `exact build` can detect a missing reset.
+  Release stays closed until the owner decides whether this contract
+  protects users and the client passes qualification on a physical iPhone.
+  New globals, durable state, streaming and heap migration remain deferred.
+
+- **Foreground-started iOS location recording** (LLP 1207 D8, LLP 1172.008.003 D2,
+  LLP 1266.003 D2). Granted on 2026-12-19 under the owner's delegation,
+  pending ratification before shipment. The modules and Apple builders
+  admit the paired grants for the port of a shipped track recorder under
+  When In Use authorization. Always access, background starts and relaunch
+  remain deferred. Recording on a locked physical iPhone is unverified.
+  Withhold the support announcement until D7 passes and revert the waiver
+  at beta exit if that evidence is missing.
+
+- **Web sign-out continuation** (LLP 1172.009 E5). The panel granted a
+  beta waiver under the owner's delegation on 2026-12-20, pending
+  ratification. After confirming local sign-out, only the initiating tab
+  may follow a destination on the account origin. The account server
+  controls any onward redirect to the provider.
+
+- **Routed cookie sessions and persisted drafts** (LLP 1172.009 E5, E15).
+  Granted on 2026-12-18 under the owner's delegation for this backlog run,
+  pending the owner's ratification. Refuse `persist` on routed web pages
+  with an account operation until restoration can prove that the draft
+  belongs to the confirmed login. A draft can contain a private reply.
+
+- **Computed one-shot delays** (LLP 1172.013 E11, LLP 1217.000 D4).
+  The 2026-12-18 beta waiver covers `after(expr, action)` on a task with
+  `when` or `key=` for the C1 client’s reconnect backoff. Native and static
+  web sessions read the delay once per arm. Mount tasks, repeating intervals
+  and scheduling options keep their literal rules.
+
+- **Mutation failure handlers** (LLP 1217.000 D4, LLP 1172.013 E11), granted 2026-12-18 under the owner's delegation, pending ratification.
+  The waiver covers only `on failed(e)` on mutations. Answers keep `then`.
+  Cancellation arms and sending the same mutation from its handler remain deferred.
+
+- **Live decimal numbers on the web** (LLP 1172.011 E1 and E10). Granted
+  on 2026-12-18 under the owner's delegation for the backlog run, pending
+  the owner's ratification. A changing value may use `formatNumber(n, "decimal")`
+  in the default `en-US` locale. Explicit fraction digits, other styles and
+  other format locales remain deferred for live calls.
+
+- **Live number styles on the web** (LLP 1172.011 E1 and E10). On
+  2026-12-20 the panel extended the live decimal waiver, pending owner
+  ratification. Live `formatNumber` calls may use currency, percent, compact
+  and decimal with explicit fraction digits in the default `en-US` locale.
+  Other format locales remain deferred. The contributor reports a shipping
+  app that displays changing prices, percentages and compact counts. The
+  app is unnamed and unverified. The Contract reference uses currency and percent
+  in its [dashboard pattern](../contract/reference/docs/patterns/dashboard/app.contract)
+  and [money recipe](../contract/reference/docs/recipes/money.md).
+
+- **Manual iOS update checks** (LLP 1207 D8, LLP 1172.014 E8), granted 2026-12-18 under the owner's delegation, pending ratification.
+  The food log settings screen can call `deliveryCheck()` when the app
+  links signed delivery. It reads the result through `exactDelivery()`.
+  The host keeps the installed origin and the next-launch policy.
+
+- **Request counts and header presence in authored tests** (LLP 1172.025.000 §1.1). Granted on
+  2026-12-18 under the owner's delegation for the backlog run, pending the
+  owner's ratification. A hostless test may count HTTP requests by URL
+  prefix and optional method from its first launch and check for a header
+  name on the last match. The waiver covers only these assertions in the
+  test syntax and driver. Header values remain inaccessible.
+
+- **Fixed card insets in inset-grouped lists** (LLP 1245.000 S3 and LLP 1263.004 D6),
+  granted 2026-12-18 under the owner's delegation, pending ratification.
+  The two-column meal editor in the interactions guide uses a literal
+  `cardInset` to keep rounded cards within the panel’s own margins. Automatic
+  insets remain the default.
+
+- **Accessible names in hostless tests** (LLP 1172.025.000 §1.3). Granted on
+  2026-12-18 under the owner's delegation for the backlog run, pending the
+  owner's ratification. `expect name` may check the accessible name of a
+  control by test ID in the hostless scene. The check adds no app code.
+
+- **Stored settings in authored tests** (LLP 1172.025.000 §1.1). Granted on
+  2026-12-18 under the owner's delegation for the backlog run, pending the
+  owner's ratification. A hostless test may supply a declared root `persist`
+  setting before its first launch to reproduce a value the app can no
+  longer write. The waiver covers only the test driver and its syntax.
+
+- **Press click counts on web and AppKit** (LLP 1190 C10, LLP 1252 D3).
+  Granted on 2026-12-18 under the owner’s delegation for the backlog run,
+  pending the owner’s ratification. Expose numeric `MouseEvent.detail` on
+  `press`. Refuse reads on UIKit and Android until they can distinguish
+  pointer clicks from keyboard and assistive activation.
+
+- **Beta Notes voice notes on iOS and the web** (LLP 1209.003 D1, LLP 1172.008.000 §3.5).
+  Granted on 2026-12-18 under the owner's delegation for the backlog run,
+  pending the owner's ratification. An app-owned provider on iOS or the web may read,
+  retry and discard a finished `@exact/media` recording through the
+  session's temporary app files. Speech recognition and persistent storage
+  remain outside this waiver.
 
 - **App-owned native modules** (owner waiver 2026-12-14, LLP 1172.008.003).
   Shop item lookup may use app-local packages on web, iOS and Android.
@@ -129,6 +266,16 @@ Without one of the two, a reviewer refuses the change.
 - **Optional layout pan cancellation** (owner waiver, LLP 1215.003 D1). A sheet can restore its
   last settled position when a recognized layout drag is interrupted.
 
+- **Web dialog backdrop colors** (LLP 1207 D8, LLP 1172.011 E6). The panel
+  granted this waiver on 2026-12-19, pending owner ratification. A dialog
+  editor can use the panel’s typed colors in `::backdrop`, inline or in a
+  reusable style, so a scheme change preserves the open draft. Native
+  backdrop painting remains deferred.
+
+- **Sites sharing a web origin** (LLP 1172.011 E6). The panel granted a beta
+  waiver on 2026-12-19 pending owner ratification. It covers only root-relative
+  links under `web_routes.external_paths`. Local query rules stay unchanged.
+
 - **Web editor controls** (owner waiver, LLP 1172.011). The web host may draw authored keyboard
   outlines on native checkboxes, ranges and selects, position opt-in tooltips on resize and
   dispatch opt-in shortcuts for collapsed toolbars.
@@ -142,9 +289,23 @@ Without one of the two, a reviewer refuses the change.
   LLP 1187.003). Each operation is a separate opt-in for the external OpenXR
   host. Exact owns the device and queue, and the host owns the presentation images.
 
+- **UIKit Markdown selection menu** (LLP 1207 D8, LLP 1253.000 D5, waiver granted 2026-12-19).
+  Only an already admitted writable Markdown field may offer Format actions
+  in the selection menu. These actions use the same edit path as AppKit.
+
+- **UIKit transition choices** (LLP 1207 D8, LLP 1172.012 E1), granted 2026-12-18 under the owner's delegation, pending ratification.
+  The food-log voice control fixture selects a duration and easing for each
+  property or disables playback with `none`. Active lists share the same
+  properties and delays. Adding or removing properties stays deferred.
+
 - **UIKit press haptics and foreground blur** (owner waiver, LLP 1172.012).
   The diary port may request feedback at touch-down and blur the contents of a
   view. Ship press haptics first. Each capability is selected by the app.
+
+- **UIKit length aliases in Forma** (LLP 1190), granted 2026-12-18 under the owner's delegation, pending ratification.
+  A length token may name one base length without axes, conditions or a role
+  override. The app's definition takes precedence over the host scale.
+  Expressions over base lengths remain deferred.
 
 - **Native Contract rotation and layout transitions** (owner waiver 2026-12-13,
   LLP 1172.012 E1 and E4). The diary port uses rotation at eight sites and layout
@@ -261,6 +422,14 @@ Without one of the two, a reviewer refuses the change.
   (`ExactModule` / `ExactNativeInstance` / `NativeViewHost`), plus pay-for-use Web `<video>` /
   `<audio>` playback, media events, local asset hashing, and gallery/route transition pause/cleanup,
   preserving `+0 B` on `apps/hello` (`P9`) and session-scoped isolation (`P12`).
+- **Cross-platform background tasks (`@exact/background`, `background_tasks` manifest, and host adapters)**
+  ([LLP 1266.003](../llp/1266.003-background-launch-and-ownership.rfc.md) D1–D5; owner waiver
+  2026-12-18): extends `@exact/background` beyond the Notes durable outbox wake (`LLP 1209.003` D2)
+  with single-source `background_tasks` manifest declarations, opt-in iOS pre-scene
+  `BGTaskScheduler` registration and bundled zero-argument handler dispatch, Android `WorkManager`
+  scheduling, macOS `NSBackgroundActivityScheduler` coordination, and the Windows/Linux
+  `AppBackgroundScheduler` / `DesktopBackgroundHost` state machine, preserving `+0 B` and zero
+  background plist keys or symbols on plain apps (`P9`, `P12`).
 
 ## Named debt carried past M2
 

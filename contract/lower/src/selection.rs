@@ -20,7 +20,7 @@ use std::{
 pub(crate) struct Input {
     pub name: Option<&'static str>,
     pub condition: Expr,
-    pub attribute: Option<Span>,
+    pub class: Option<(Span, Span)>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Choice {
@@ -87,7 +87,7 @@ impl Choice {
         mut yes: Self,
         mut no: Self,
         name: Option<&'static str>,
-        attribute: Option<Span>,
+        class: Option<(Span, Span)>,
     ) -> Result<Self, LowerError> {
         let offset = yes.candidates.len() as f64;
         no.value = leaves(&no.value, &|e| match e {
@@ -96,11 +96,22 @@ impl Choice {
         });
         yes.candidates.extend(no.candidates);
         let span = condition.span();
-        let value = crate::states::choose(condition.clone(), yes.value, no.value, span)?;
+        // State overrides fall through to their base. A class arm with
+        // no declaration has no winner, even if another arm sets the row.
+        let value = if class.is_some() {
+            Expr::Ternary(
+                Box::new(condition.clone()),
+                Box::new(yes.value),
+                Box::new(no.value),
+                span,
+            )
+        } else {
+            crate::states::choose(condition.clone(), yes.value, no.value, span)?
+        };
         let mut inputs = vec![Input {
             name,
             condition,
-            attribute,
+            class,
         }];
         inputs.extend(yes.inputs);
         inputs.extend(no.inputs);
@@ -202,13 +213,17 @@ impl<'a> Lowerer<'a> {
             .map(|input| {
                 let sites = self.sites.as_ref().expect("mapped");
                 let range = input
-                    .attribute
-                    .and_then(|span| {
-                        self.authored_choices
-                            .as_ref()
-                            .unwrap_or(authored)
-                            .get(span)?
-                            .condition_range()
+                    .class
+                    .and_then(|(attribute, guard)| {
+                        let source = self.authored_choices.as_ref().unwrap_or(authored);
+                        let tree = &source.get(attribute)?.attribute().value;
+                        let mut range = None;
+                        contract_syntax::class::for_each_cond(tree, &mut |cond| {
+                            if cond.span() == guard {
+                                range = source.file.names.expression(cond);
+                            }
+                        });
+                        range
                     })
                     .unwrap_or_else(|| {
                         let span = input.condition.span();
@@ -372,24 +387,19 @@ impl<'a> Authored<'a> {
             return None;
         }
         // A same-name class binding is removed by class expansion before it
-        // reaches the deduplicator. Check the two possible class sources.
+        // reaches the deduplicator. Check every style the class may apply.
         if class.is_some_and(|class| {
-            let binds = |value: &Expr| {
-                let Expr::Ident(name, _) = value else {
-                    return false;
-                };
-                styles.get(name).is_some_and(|attrs| {
-                    attrs.iter().any(|a| {
-                        crate::anatomy::rows_of(a)
-                            .iter()
-                            .any(|row| rows.contains(row))
+            contract_syntax::class::style_names(&class.value)
+                .into_iter()
+                .any(|(name, _)| {
+                    styles.get(name).is_some_and(|attrs| {
+                        attrs.iter().any(|a| {
+                            crate::anatomy::rows_of(a)
+                                .iter()
+                                .any(|row| rows.contains(row))
+                        })
                     })
                 })
-            };
-            match &class.value {
-                Expr::Ternary(_, yes, no, _) => binds(yes) || binds(no),
-                value => binds(value),
-            }
         }) {
             return None;
         }
@@ -575,6 +585,24 @@ mod tests {
             assertions += actual.len();
         }
         assert_eq!(assertions, 8);
+    }
+
+    #[test]
+    fn an_unwritten_class_arm_has_no_winning_declaration() {
+        let span = Span::default();
+        let selected = Choice::choose(
+            Expr::Ident("flag".into(), span),
+            Choice::unwritten(span),
+            Choice::row(&Expr::Number(1.0, span), span),
+            None,
+            Some((span, span)),
+        )
+        .unwrap();
+        let Expr::Ternary(_, yes, no, _) = selected.value else {
+            panic!("expected a class choice");
+        };
+        assert!(matches!(*yes, Expr::None(_)));
+        assert!(matches!(*no, Expr::Number(0.0, _)));
     }
 
     #[test]

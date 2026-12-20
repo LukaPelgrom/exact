@@ -473,6 +473,143 @@ fn sources_without_mutations_match_engine() {
     );
 }
 
+fn route_gates(html: &str) -> &str {
+    let start = html.find("function routeGates(){").unwrap();
+    html[start..].split_once("function routePop(").unwrap().0
+}
+
+fn observe_script(script: &str) -> Value {
+    let run = bun::run(script);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    serde_json::from_slice(&run.stdout).unwrap()
+}
+
+#[test]
+fn gated_route_reads_use_the_selected_source() {
+    let gated = include_str!("fixtures/delivery-covered.contract")
+        .replace(
+            "component App:",
+            "source detail(key: string) -> Reply:\n  url \"https://delivery.example/detail/{key}\"\n\ncomponent App:",
+        )
+        .replace("read(\"a\") when", "detail(\"a\") when")
+        .replace("read(\"home\") as", "read(\"home\") when askedA as");
+    let request = |html: &str| {
+        let start = html.find("const sources=[").unwrap();
+        let (tables, _) = html[start..].split_once("];").unwrap();
+        observe_script(&format!(
+            "const encode=encodeURIComponent;{tables}];console.log(JSON.stringify(resources[0].request().url));"
+        ))
+    };
+    for development in [false, true] {
+        let read = build_mode(&gated, development);
+        assert!(!read.contains("const requestFor="));
+        assert!(!read.contains("requestFor("));
+        assert_eq!(request(&read), "https://delivery.example/reply/home");
+        let changed = read.replacen("sources[1]([\"home\"])", "sources[0]([\"home\"])", 1);
+        assert_eq!(request(&changed), "https://delivery.example/detail/home");
+    }
+}
+
+#[test]
+fn routed_scalar_gate_cycles_refuse_before_dispatch() {
+    let cyclic = include_str!("fixtures/delivery-covered.contract").replace(
+        "read(\"home\") as",
+        "read(\"home\") when askedA && !pending(homeAnswer) as",
+    );
+    let observe = |gates: &str| {
+        observe_script(&format!(
+            r#"
+            {gates}
+            let checks=0, result='accepted';
+            const row={{request:()=>"/home",gate:()=>{{
+                if(++checks>4)throw Error('unbounded');
+                return !row.pending;
+            }}}},resources=[row];
+            try{{routeGates();}}catch(e){{result=e.message;}}
+            console.log(JSON.stringify([result,checks]));
+            "#
+        ))
+    };
+    for development in [false, true] {
+        let html = build_mode(&cyclic, development);
+        let gates = route_gates(&html);
+        assert_eq!(observe(gates), json!(["resource gate cycle", 2]));
+        let single_pass = gates.replace("while(changed)", "while(false)");
+        assert_eq!(observe(&single_pass), json!(["accepted", 1]));
+    }
+}
+
+#[test]
+fn a_reenabled_route_read_reloads_even_without_an_authored_refresh() {
+    let gated = include_str!("fixtures/delivery-covered.contract")
+        .replace("read(\"home\") as", "read(\"home\") when askedA as");
+    let observe = |html: &str| {
+        let gates = route_gates(html);
+        observe_script(&format!(
+            r#"
+            {gates}
+            let enabled = false;
+            const row = {{gate:()=>enabled, request:()=>"/rows"}}, resources = [row];
+            function read(on) {{
+                enabled=on;
+                routeGates();
+                const result=row.active?.forced;
+                row.active=null;
+                return result;
+            }}
+            const results=[read(false),read(true),read(true),read(false),read(true)];
+            console.log(JSON.stringify(results));
+        "#
+        ))
+    };
+    for development in [false, true] {
+        let read = build_mode(&gated, development);
+        assert!(!read.contains("forced=new Set()"));
+        assert!(!read.contains("row.force"));
+        assert_eq!(observe(&read), json!([null, true, null, null, true]));
+        let stale = read.replacen("forced:row.enabled===false", "forced:false", 1);
+        assert_eq!(observe(&stale), json!([null, false, null, null, false]));
+    }
+}
+
+#[test]
+fn resource_reads_keep_authored_timers_without_mutation_scheduling() {
+    let mixed = source().replace("text f.message", "text f.code").replace(
+        "  view:\n    column:",
+        "  state filter = \"\"\n  action edit(value: string):\n    filter = value\n  view:\n    column:\n      input value=filter input=edit aria-label=\"Filter\"",
+    );
+    let reads = mixed.replace("  mutation saved as shape Row\n", "");
+    let timed = reads.replace(
+        "  view:\n    column:",
+        "  action reset:\n    filter = \"\"\n  task clear when filter != \"\":\n    after(300, reset)\n  view:\n    column:",
+    );
+    for development in [false, true] {
+        let read = build_mode(&timed, development);
+        let write = build_mode(&mixed, development);
+        assert!(read.contains("function decodeReply("));
+        assert!(read.contains("tick(timing);"));
+        assert!(!read.contains("exactClockNow"));
+        assert_eq!(write.contains("exactClockNow"), development);
+        for declaration in [
+            "sourceNames=",
+            "origins=",
+            ",mutations=[",
+            "function sync(",
+            "sync();",
+            "function schedule(",
+            ",sample=",
+            "pumping=false,wake=null",
+        ] {
+            assert!(write.contains(declaration), "{declaration}");
+            assert!(!read.contains(declaration), "{declaration}");
+        }
+    }
+}
+
 #[test]
 fn source_failure_preparation_ships_only_the_selected_rollback() {
     fn has_recovery_code(html: &str, code: &str) -> bool {

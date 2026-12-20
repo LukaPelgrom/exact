@@ -21,7 +21,7 @@ pub(super) use compute::*;
 use encode::contents;
 pub(super) use encode::{
     TextureCopy, bind, bind_buffer, copy_buffer, copy_image, copy_region, draw, pass_color,
-    pass_depth, pipeline_color, read, sizes, texture, write, zero,
+    pass_depth, pipeline_color, read, sizes, texture, write, write_rows, zero,
 };
 pub(super) use link::{LinkConfig, LinkControl, LinkThread, SendDrawable};
 pub(super) use present::*;
@@ -292,18 +292,22 @@ pub(super) fn consumed_payload_refusal(error: &NSError) -> bool {
         && !write_failed_depth(error, 0, true)
 }
 
-/// An error with `code` in Foundation's POSIX domain, or else its Cocoa domain.
 #[cfg(test)]
-pub(super) fn foundation_error(posix: bool, code: isize) -> Retained<NSError> {
+fn error_domain(posix: bool) -> &'static NSString {
     // SAFETY: both domains are process-lifetime Foundation constants.
-    let domain = unsafe {
+    unsafe {
         if posix {
             objc2_foundation::NSPOSIXErrorDomain
         } else {
             objc2_foundation::NSCocoaErrorDomain
         }
-    };
-    NSError::new(code, domain)
+    }
+}
+
+/// An error with `code` in Foundation's POSIX domain, or else its Cocoa domain.
+#[cfg(test)]
+pub(super) fn foundation_error(posix: bool, code: isize) -> Retained<NSError> {
+    NSError::new(code, error_domain(posix))
 }
 
 /// A Foundation error carrying `underlying` under `NSUnderlyingErrorKey`.
@@ -313,22 +317,13 @@ pub(super) fn foundation_error_with_underlying(
     code: isize,
     underlying: &NSError,
 ) -> Retained<NSError> {
-    // SAFETY: domain and key are process-lifetime Foundation constants.
-    let (domain, key) = unsafe {
-        (
-            if posix {
-                objc2_foundation::NSPOSIXErrorDomain
-            } else {
-                objc2_foundation::NSCocoaErrorDomain
-            },
-            objc2_foundation::NSUnderlyingErrorKey,
-        )
-    };
+    // SAFETY: key is a process-lifetime Foundation constant.
+    let key = unsafe { objc2_foundation::NSUnderlyingErrorKey };
     let info = objc2_foundation::NSDictionary::from_slices(
         &[key],
         &[underlying as &objc2::runtime::AnyObject],
     );
-    unsafe { NSError::errorWithDomain_code_userInfo(domain, code, Some(&*info)) }
+    unsafe { NSError::errorWithDomain_code_userInfo(error_domain(posix), code, Some(&*info)) }
 }
 
 /// Classification of a failed `MTLCommandBuffer` completion error (LLP 1187.000 A9 / M4).

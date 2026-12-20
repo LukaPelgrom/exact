@@ -1,0 +1,6 @@
+{
+  "app": {"name": "Voice", "id": "dev.exact.voice"},
+  "packages": ["@exact/media", "local/voice"],
+  "grants": ["media.microphone", "fs.read app:/tmp", "fs.write app:/tmp"],
+  "apple": {"permissions": {"NSMicrophoneUsageDescription": "Record a voice note."}}
+}

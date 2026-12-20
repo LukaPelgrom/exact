@@ -236,8 +236,7 @@ pub fn check_beta_ota_evolution(
 ) -> Result<OtaEvolutionVerdict, EvolutionRefusal> {
     validate_manifest(recovery)?;
     validate_manifest(candidate)?;
-    check_range("byte_store", recovery.byte_store, candidate.byte_store)?;
-    check_optional_range("game_save", recovery.game_save, candidate.game_save)?;
+    check_header(recovery, candidate)?;
     for (name, rec_col) in &recovery.collections {
         let Some(cand_col) = candidate.collections.get(name) else {
             return Err(EvolutionRefusal::RemovedPersistedSurface {
@@ -254,16 +253,7 @@ pub fn check_beta_ota_evolution(
                 });
             }
         } else {
-            check_range(
-                &format!("collection.{name}.shape"),
-                rec_col.shape,
-                cand_col.shape,
-            )?;
-            check_optional_range(
-                &format!("collection.{name}.outbox_ops"),
-                rec_col.outbox_ops,
-                cand_col.outbox_ops,
-            )?;
+            check_collection(name, rec_col, cand_col)?;
         }
     }
     Ok(OtaEvolutionVerdict::RollbackSafe)
@@ -297,30 +287,38 @@ fn check_pair_readable(
     reader: &EvolutionManifest,
     writer: &EvolutionManifest,
 ) -> Result<(), EvolutionRefusal> {
-    check_range("byte_store", reader.byte_store, writer.byte_store)?;
-    check_optional_range("game_save", reader.game_save, writer.game_save)?;
+    check_header(reader, writer)?;
     for (name, r_col) in &reader.collections {
         let Some(w_col) = writer.collections.get(name) else {
             return Err(EvolutionRefusal::RemovedPersistedSurface {
                 surface: format!("collection.{name}"),
             });
         };
-        check_range(
-            &format!("collection.{name}.shape"),
-            r_col.shape,
-            w_col.shape,
-        )?;
-        check_optional_range(
-            &format!("collection.{name}.outbox_ops"),
-            r_col.outbox_ops,
-            w_col.outbox_ops,
-        )?;
+        check_collection(name, r_col, w_col)?;
     }
     Ok(())
 }
 
+fn check_header(r: &EvolutionManifest, w: &EvolutionManifest) -> Result<(), EvolutionRefusal> {
+    check_range((None, "byte_store"), r.byte_store, w.byte_store)?;
+    check_optional_range((None, "game_save"), r.game_save, w.game_save)
+}
+
+fn check_collection(
+    name: &str,
+    r: &CollectionEvolutionEntry,
+    w: &CollectionEvolutionEntry,
+) -> Result<(), EvolutionRefusal> {
+    check_range((Some(name), "shape"), r.shape, w.shape)?;
+    check_optional_range((Some(name), "outbox_ops"), r.outbox_ops, w.outbox_ops)
+}
+
+fn surface_name((col, field): (Option<&str>, &str)) -> String {
+    col.map_or_else(|| field.into(), |n| format!("collection.{n}.{field}"))
+}
+
 fn check_optional_range(
-    surface: &str,
+    surface: (Option<&str>, &str),
     reader: Option<VersionRange>,
     writer: Option<VersionRange>,
 ) -> Result<(), EvolutionRefusal> {
@@ -328,10 +326,10 @@ fn check_optional_range(
         (None, None) => Ok(()),
         (Some(r), Some(w)) => check_range(surface, r, w),
         (Some(_), None) => Err(EvolutionRefusal::RemovedPersistedSurface {
-            surface: surface.into(),
+            surface: surface_name(surface),
         }),
         (None, Some(w)) => Err(EvolutionRefusal::RequiresStagedRecovery {
-            surface: surface.into(),
+            surface: surface_name(surface),
             recovery_max_reader: 0,
             candidate_written: w.written_version,
         }),
@@ -339,13 +337,13 @@ fn check_optional_range(
 }
 
 fn check_range(
-    surface: &str,
+    surface: (Option<&str>, &str),
     reader: VersionRange,
     writer: VersionRange,
 ) -> Result<(), EvolutionRefusal> {
     if !reader.reads(writer.written_version) {
         return Err(EvolutionRefusal::RequiresStagedRecovery {
-            surface: surface.into(),
+            surface: surface_name(surface),
             recovery_max_reader: reader.written_version,
             candidate_written: writer.written_version,
         });

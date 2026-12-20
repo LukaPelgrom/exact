@@ -106,15 +106,6 @@ impl Values {
     }
 }
 
-/// One CSS colour as a half: a legacy one as written, which an
-/// interpolation reads (`hsl()` in `hsl`, its `none`s missing).
-fn half(text: &str) -> Option<Wide> {
-    match exact_color::parse(text)? {
-        exact_color::Parsed::Wide(w) | exact_color::Parsed::Legacy(_, w) => Some(w),
-        exact_color::Parsed::Current => None,
-    }
-}
-
 /// A legacy colour that is its bytes, as written.
 fn bytes(c: exact_color::Rgba8) -> Wide {
     Wide::new(
@@ -124,15 +115,81 @@ fn bytes(c: exact_color::Rgba8) -> Wide {
     )
 }
 
-/// `#rrggbbaa`, as a legacy half is written back.
-fn hex(c: exact_color::Rgba8) -> String {
-    format!(
+/// Write `#rrggbbaa`, as a legacy half is written back.
+fn write_hex(out: &mut String, c: exact_color::Rgba8) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
         "#{:02x}{:02x}{:02x}{:02x}",
         c.r,
         c.g,
         c.b,
         (c.a * 255.0).round() as u8
-    )
+    );
+}
+
+enum ParsedHalf {
+    Wide(Wide),
+    Legacy {
+        rgba: exact_color::Rgba8,
+        wide: Wide,
+        unrounded: bool,
+    },
+}
+
+impl ParsedHalf {
+    fn parse(text: &str) -> Option<Self> {
+        match exact_color::parse(text)? {
+            exact_color::Parsed::Wide(w) => Some(Self::Wide(w)),
+            exact_color::Parsed::Legacy(rgba, wide) => {
+                let unrounded = wide != bytes(rgba);
+                Some(Self::Legacy {
+                    rgba,
+                    wide,
+                    unrounded,
+                })
+            }
+            exact_color::Parsed::Current => None,
+        }
+    }
+
+    fn is_modern(&self) -> bool {
+        matches!(self, Self::Wide(_))
+    }
+
+    fn is_unrounded(&self) -> bool {
+        matches!(
+            self,
+            Self::Legacy {
+                unrounded: true,
+                ..
+            }
+        )
+    }
+
+    fn wide(&self) -> Wide {
+        match *self {
+            Self::Wide(w) | Self::Legacy { wide: w, .. } => w,
+        }
+    }
+
+    fn write_css(&self, raw: &str, out: &mut String) {
+        match *self {
+            Self::Legacy {
+                rgba,
+                unrounded: false,
+                ..
+            } => write_hex(out, rgba),
+            Self::Legacy {
+                unrounded: true, ..
+            } => {
+                for ch in raw.chars() {
+                    out.push(ch.to_ascii_lowercase());
+                }
+            }
+            Self::Wide(w) => out.push_str(&w.css()),
+        }
+    }
 }
 
 /// A legacy colour, or a `light-dark()` of two, whose bytes are not all a
@@ -152,42 +209,43 @@ pub fn parse_wide(text: &str) -> Option<ColorValue> {
 /// What [`parse_wide`] interns, or with `legacy`, what [`parse_written`] does.
 fn intern(text: &str, legacy: bool) -> Option<ColorValue> {
     let text = text.trim();
-    let modern = |t: &str| matches!(exact_color::parse(t), Some(exact_color::Parsed::Wide(_)));
-    // A legacy colour that its bytes do not give exactly.
-    let unrounded = |t: &str| match exact_color::parse(t) {
-        Some(exact_color::Parsed::Legacy(c, w)) => w != bytes(c),
-        _ => false,
-    };
-    // A legacy one as `#rrggbbaa` when its bytes are all it says, else as
-    // written, so the text reads back the same colour.
-    let css = |w: Wide, t: &str| match exact_color::parse(t) {
-        Some(exact_color::Parsed::Legacy(c, _)) if w == bytes(c) => hex(c),
-        Some(exact_color::Parsed::Legacy(..)) => t.to_ascii_lowercase(),
-        _ => w.css(),
-    };
     let (light, dark, canonical, modern) = if let Some(inner) = text
         .strip_prefix("light-dark(")
         .and_then(|t| t.strip_suffix(')'))
     {
         let comma = super::top_level_comma(inner)?;
         let (a, b) = (inner[..comma].trim(), inner[comma + 1..].trim());
+        let pa = ParsedHalf::parse(a)?;
+        let pb = ParsedHalf::parse(b)?;
         let wanted = if legacy {
-            !modern(a) && !modern(b) && (unrounded(a) || unrounded(b))
+            !pa.is_modern() && !pb.is_modern() && (pa.is_unrounded() || pb.is_unrounded())
         } else {
-            modern(a) || modern(b)
+            pa.is_modern() || pb.is_modern()
         };
         if !wanted {
             return None;
         }
-        let (l, d) = (half(a)?, half(b)?);
-        let canonical = format!("light-dark({}, {})", css(l, a), css(d, b));
-        (l, Some(d), canonical, [modern(a), modern(b)])
+        let mut canonical = String::with_capacity(text.len() + 8);
+        canonical.push_str("light-dark(");
+        pa.write_css(a, &mut canonical);
+        canonical.push_str(", ");
+        pb.write_css(b, &mut canonical);
+        canonical.push(')');
+        (
+            pa.wide(),
+            Some(pb.wide()),
+            canonical,
+            [pa.is_modern(), pb.is_modern()],
+        )
     } else {
-        match exact_color::parse(text)? {
-            exact_color::Parsed::Wide(w) if !legacy => (w, None, w.css(), [true; 2]),
-            exact_color::Parsed::Legacy(_, w) if legacy && unrounded(text) => {
-                (w, None, css(w, text), [false; 2])
-            }
+        let parsed = ParsedHalf::parse(text)?;
+        match parsed {
+            ParsedHalf::Wide(w) if !legacy => (w, None, w.css(), [true; 2]),
+            ParsedHalf::Legacy {
+                wide: w,
+                unrounded: true,
+                ..
+            } if legacy => (w, None, text.to_ascii_lowercase(), [false; 2]),
             _ => return None,
         }
     };
@@ -196,14 +254,13 @@ fn intern(text: &str, legacy: bool) -> Option<ColorValue> {
             return None;
         }
     }
-    let value = WideValue {
+    let mut table = table().ok()?;
+    let interned = table.intern_by(canonical, |text| WideValue {
         light,
         dark,
-        text: canonical.into(),
+        text,
         modern,
-    };
-    let mut table = table().ok()?;
-    let interned = table.intern(value);
+    });
     drop(table);
     interned.map(ColorValue::Wide)
 }

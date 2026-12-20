@@ -9,7 +9,8 @@ use exact_sdui_server::{
     MAX_DIAGRAM_NODES,
 };
 use exact_sdui_wire::math_layout::{
-    decode_math_ast, layout_math, GlyphMetrics, MathTextMeasurer, PositionedTextRun,
+    decode_math_ast, layout_math, GlyphMetrics, MathBox, MathTextMeasurer, PositionedTextRun,
+    ProportionalMathMeasurer,
 };
 use exact_vector::record::validate_runtime_wire;
 
@@ -82,6 +83,12 @@ fn seeded_math_depth_and_command_bombs_fail_closed() {
     }
     assert!(parse_tex_to_math_ast(&deep).is_err());
 
+    // Six nested groups put the innermost atom at parser depth 13.
+    for atom in ["x", r"\,"] {
+        let nested = format!("{}{}{}", "{".repeat(6), atom, "}".repeat(6));
+        assert!(parse_tex_to_math_ast(&nested).is_err(), "{nested}");
+    }
+
     // Seeded > 4 KiB TeX input must be refused.
     let huge = "x+".repeat(2500);
     assert!(parse_tex_to_math_ast(&huge).is_err());
@@ -94,6 +101,62 @@ fn seeded_math_depth_and_command_bombs_fail_closed() {
     assert!(parse_tex_to_math_ast("x} + 999").is_err());
     assert!(parse_tex_to_math_ast("a & b").is_err());
     assert!(parse_tex_to_math_ast(r"a \\ b").is_err());
+}
+
+#[test]
+fn tex_text_keeps_its_word_spaces() {
+    for (tex, expected) in [
+        (r"\text{monthly payment}", "monthly\u{a0}payment"),
+        (r"\text{ if  so }", "\u{a0}if\u{a0}so\u{a0}"),
+        (
+            r"\text{{50\% off} at \pi m}",
+            "50%\u{a0}off\u{a0}at\u{a0}πm",
+        ),
+        (r"\mathrm{a b}", "ab"),
+    ] {
+        assert_eq!(
+            parse_tex_to_math_ast(tex).unwrap(),
+            MathBox::Text(expected.into()),
+            "{tex}"
+        );
+    }
+
+    // The letters alone nearly fill the node budget.
+    let long = parse_tex_to_math_ast(&format!(r"\text{{{}}}", "a ".repeat(240))).unwrap();
+    assert_eq!(long, MathBox::Text("a\u{a0}".repeat(240)));
+
+    let width = |text| ProportionalMathMeasurer.measure(text, 17.0, false).width;
+    assert_eq!(width("if\u{a0}so"), width("if so"));
+}
+
+#[test]
+fn tex_spacing_commands_become_spaces() {
+    for (command, space) in [
+        (r"\,", "\u{2009}"),
+        (r"\:", "\u{2005}"),
+        (r"\>", "\u{2005}"),
+        (r"\;", "\u{2005}"),
+        (r"\ ", "\u{a0}"),
+    ] {
+        assert_eq!(
+            parse_tex_to_math_ast(&format!("a{command}b")).unwrap(),
+            MathBox::Row(vec![
+                MathBox::Ident("a".into()),
+                MathBox::Text(space.into()),
+                MathBox::Ident("b".into()),
+            ]),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        parse_tex_to_math_ast(r"a\!b").unwrap(),
+        parse_tex_to_math_ast("ab").unwrap()
+    );
+    assert_eq!(
+        parse_tex_to_math_ast(r"\%").unwrap(),
+        MathBox::Op("%".into())
+    );
+    assert!(parse_tex_to_math_ast(&r"\,".repeat(256)).is_err());
 }
 
 #[test]

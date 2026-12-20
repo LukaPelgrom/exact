@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -473,8 +473,7 @@
+@@ -500,8 +500,7 @@
          }
          let generation = self.open_generation(suspended.active)?;
          let (_lock, mut boot, binary) = self.lock_selection(None)?;

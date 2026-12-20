@@ -827,6 +827,7 @@ fn android_control_writer_development_and_release_parity() {
         "unexpected seeded divergence message: {err}"
     );
 
+    eprintln!();
     eprintln!(
         "seed refused: android-control-writer-parity :: release control writer diverged from development at step rewrite: dev=server-v2 release=stale-writer"
     );

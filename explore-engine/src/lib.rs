@@ -168,20 +168,20 @@ impl<'a, E: Boundary> Subject<'a, E> {
             Command::Deliver { .. } if queued && self.harness.app == Fixture::Timer => {
                 "fixture timer payload configuration cannot overtake queued presses"
             }
-            _ if visibility && self.hides_beyond_owner(command) => {
-                "the fixture's visibility control covers a sibling sender the model's step leaves as it was"
-            }
-            _ if visibility && self.hides_only_a_sibling(command) => {
-                "the fixture has no control for a sibling sender's visibility alone"
-            }
-            _ if hiding && queued => "fixture visibility cannot overtake queued presses",
-            _ if hiding && retires_work && !retires_on_both => {
-                "hiding the sender cannot retire or inactivate its root-owned work"
-            }
             Command::Drop(_) if queued => {
                 "authored cancellation cannot overtake earlier queued presses"
             }
-            _ => return Ok(()),
+            _ => match visibility
+                .then(|| self.sender_visibility_lacks(command))
+                .flatten()
+            {
+                Some(lacks) => lacks,
+                None if hiding && queued => "fixture visibility cannot overtake queued presses",
+                None if hiding && retires_work && !retires_on_both => {
+                    "hiding the sender cannot retire or inactivate its root-owned work"
+                }
+                None => return Ok(()),
+            },
         };
         Err(CannotTake {
             transition: command.to_text(),
@@ -193,32 +193,28 @@ impl<'a, E: Boundary> Subject<'a, E> {
     /// fixture's one visibility control shows or hides every sender at once
     /// and follows the first sender, so a step that changes some senders and
     /// not others is not that control.
-    fn sender_changes(&self, command: &Command) -> Vec<bool> {
+    fn sender_visibility_lacks(&self, command: &Command) -> Option<&'static str> {
         if self.senders.len() < 2 {
-            return Vec::new();
+            return None;
         }
         let after = self.model.clone().step(command.clone()).observation;
-        self.senders
-            .iter()
-            .map(|&sender| {
-                owner_live(&self.observed, sender, None) != owner_live(&after, sender, None)
+        let changed = |sender: OwnerId| {
+            owner_live(&self.observed, sender, None) != owner_live(&after, sender, None)
+        };
+        let first = changed(self.senders[0]);
+        if self.senders[1..].iter().any(|&s| changed(s) != first) {
+            Some(if first {
+                "the fixture's visibility control covers a sibling sender the model's step leaves as it was"
+            } else {
+                "the fixture has no control for a sibling sender's visibility alone"
             })
-            .collect()
-    }
-
-    fn hides_beyond_owner(&self, command: &Command) -> bool {
-        let changes = self.sender_changes(command);
-        changes.first() == Some(&true) && changes[1..].contains(&false)
-    }
-
-    fn hides_only_a_sibling(&self, command: &Command) -> bool {
-        let changes = self.sender_changes(command);
-        changes.first() == Some(&false) && changes[1..].contains(&true)
+        } else {
+            None
+        }
     }
 
     pub fn try_step(&mut self, command: Command) -> Result<Response, CannotTake> {
         self.can_step(&command)?;
-        let before = self.observed.clone();
         let mut response = self.model.step(command.clone());
         self.not_driven = None;
         self.dropped = false;
@@ -226,7 +222,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
         if let Some(host) = &mut self.host {
             host.effects = Effects::default();
         }
-        let barrier = match self.drive(&command, &before, &response) {
+        let barrier = match self.drive(&command, &response) {
             Ok(driven) => {
                 response.verdict = driven.verdict();
                 match driven {
@@ -239,26 +235,23 @@ impl<'a, E: Boundary> Subject<'a, E> {
                 None
             }
         };
-        self.project(&mut response, &before, barrier.as_deref());
+        self.project(&mut response, barrier.as_deref());
         let record = response.records.last_mut().expect("witness record");
         record.verdict = response.verdict;
-        record.waited = response
-            .waited
-            .iter()
-            .flat_map(|waited| waited.records.clone())
-            .collect();
+        if !response.waited.is_empty() {
+            record.waited = response
+                .waited
+                .iter()
+                .flat_map(|waited| waited.records.iter().cloned())
+                .collect();
+        }
         self.records.push(record.clone());
         Ok(response)
     }
 
-    fn drive(
-        &mut self,
-        command: &Command,
-        before: &Observation,
-        witness: &Response,
-    ) -> Result<Driven, &'static str> {
+    fn drive(&mut self, command: &Command, witness: &Response) -> Result<Driven, &'static str> {
         match *command {
-            Command::End if !before.ended => {
+            Command::End if !self.observed.ended => {
                 self.host = None;
                 self.senders.clear();
                 self.queue.clear();
@@ -269,7 +262,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
                 }
                 return Err("host destruction has no engine entry");
             }
-            Command::Restore if before.ended => {
+            Command::Restore if self.observed.ended => {
                 self.host = Some(Host::new(
                     (self.build)(&self.harness.plan, witness.observation.session),
                     self.harness.app == Fixture::Timer,
@@ -311,13 +304,12 @@ impl<'a, E: Boundary> Subject<'a, E> {
                     .senders
                     .iter()
                     .position(|&id| id == owner)
-                    .filter(|_| owner_live(before, owner, None))
+                    .filter(|_| owner_live(&self.observed, owner, None))
                     .ok_or("no shown control for that owner")?;
                 // Only a press reaches here (`can_step` refuses the other synchronous
                 // calls), and it meets the barrier when the subject's press is synchronous.
                 let at_barrier = call != Call::Posted && self.press == PressMode::Synchronous;
-                let mut turns = Vec::new();
-                let refuse = self.queue.is_empty() && before.refuse_next;
+                let refuse = self.queue.is_empty() && self.observed.refuse_next;
                 let posted = host
                     .action(action, refuse, sender == 1)
                     .ok_or("no shown control for that action")?;
@@ -330,8 +322,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
                 Ok(match host.barrier() {
                     Ok(drained) => {
                         self.queue.clear();
-                        turns.extend(drained);
-                        Driven::Barrier(turns)
+                        Driven::Barrier(drained)
                     }
                     Err(verdict) => Driven::Turn(verdict),
                 })
@@ -359,8 +350,8 @@ impl<'a, E: Boundary> Subject<'a, E> {
                     .bindings
                     .get(&ticket)
                     .ok_or("no retained issued capability for this ticket")?;
-                let current = *session == before.session;
-                let verdict = host.deliver(work, completion, before.refuse_next, current);
+                let current = *session == self.observed.session;
+                let verdict = host.deliver(work, completion, self.observed.refuse_next, current);
                 if current
                     && (verdict.delivered()
                         || matches!(verdict, Verdict::Consumed | Verdict::Cancelled))
@@ -374,7 +365,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
                 session,
                 ticket: 1,
                 completion,
-            } if session != before.session => {
+            } if session != self.observed.session => {
                 let mut foreign = Host::new((self.build)(&self.harness.foreign, session), false);
                 if foreign.action(0, false, false) == Some(Verdict::Queued) {
                     foreign.run();
@@ -393,7 +384,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
                     .bindings
                     .get(&ticket)
                     .ok_or("no held work for the authored cancellation")?;
-                if *session != before.session {
+                if *session != self.observed.session {
                     return Err("the prior session has no cancellation receiver");
                 }
                 let control = match work {
@@ -424,7 +415,7 @@ impl<'a, E: Boundary> Subject<'a, E> {
             Command::Retire(_) | Command::Life { .. } => {
                 let sender = *self.senders.first().ok_or("no fixture sender")?;
                 let visible = owner_live(&witness.observation, sender, None);
-                if visible == owner_live(before, sender, None) {
+                if visible == owner_live(&self.observed, sender, None) {
                     return Err("no change to a fixture sender's visibility");
                 }
                 Ok(Driven::Turn(host.control(if visible {
@@ -437,27 +428,17 @@ impl<'a, E: Boundary> Subject<'a, E> {
         }
     }
 
-    fn project(
-        &mut self,
-        response: &mut Response,
-        before: &Observation,
-        barrier: Option<&[TurnOutcome]>,
-    ) {
+    fn project(&mut self, response: &mut Response, barrier: Option<&[TurnOutcome]>) {
         if let Some(host) = &mut self.host {
             self.waiting.extend(host.deliveries());
             self.settled.extend(host.cancelled());
         }
-        self.project_collected(response, before, barrier);
+        self.project_collected(response, barrier);
     }
 
     /// Projects the step onto the witness. `barrier` holds the turns a synchronous
     /// press drained, its own turn last; each earlier one fills a waited response.
-    fn project_collected(
-        &mut self,
-        response: &mut Response,
-        before: &Observation,
-        barrier: Option<&[TurnOutcome]>,
-    ) {
+    fn project_collected(&mut self, response: &mut Response, barrier: Option<&[TurnOutcome]>) {
         if self.host.is_some() {
             let mut missing = BTreeSet::new();
             for record in response
@@ -516,8 +497,12 @@ impl<'a, E: Boundary> Subject<'a, E> {
                     waited.verdict = turn.verdict;
                     waited.observation.state = state.clone();
                     waited.observation.revision = revision;
-                    waited.observation.queued =
-                        before.queued.get(index + 1..).unwrap_or_default().to_vec();
+                    waited.observation.queued = self
+                        .observed
+                        .queued
+                        .get(index + 1..)
+                        .unwrap_or_default()
+                        .to_vec();
                     waited
                         .records
                         .last_mut()
@@ -579,7 +564,13 @@ impl<E: Boundary> DoorSubject for Subject<'_, E> {
     }
 
     fn state_key(&self) -> Vec<u8> {
-        let inputs: Vec<_> = self.records.iter().map(|r| r.input.to_text()).collect();
-        inputs.join("\n").into_bytes()
+        let mut out = String::new();
+        for (i, r) in self.records.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&r.input.to_text());
+        }
+        out.into_bytes()
     }
 }

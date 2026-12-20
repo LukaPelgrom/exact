@@ -3,7 +3,7 @@
 //! Declared support derives solely from schema predicates and compiled implementation
 //! bindings. Qualification receipts never enter this table, breaking any build/receipt cycle.
 
-use crate::digest::target_schema_digest;
+use crate::digest::SliceDigestInputs;
 use crate::{ModuleSchema, ReceiptClass, SchemaError, SupportPredicate, Target, SLICE_PREDICATE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -49,18 +49,49 @@ impl HostSupportTable {
 
         let mut sorted: Vec<&ModuleSchema> = schemas.to_vec();
         sorted.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+        for pair in sorted.windows(2) {
+            if pair[0].package_id == pair[1].package_id {
+                return Err(vec![SchemaError {
+                    code: "module.schema.id",
+                    path: "package_id".into(),
+                    message: format!("multiple schemas declare {}", pair[0].package_id),
+                    fix: "supply one schema per package ID".into(),
+                }]);
+            }
+        }
 
-        let mut rows = Vec::new();
+        let total_rows: usize = sorted
+            .iter()
+            .map(|s| s.slices.len() * s.providers.iter().map(|p| p.targets.len()).sum::<usize>())
+            .sum();
+        let mut rows = Vec::with_capacity(total_rows);
+        let mut tail_buf = Vec::with_capacity(2048);
+        let mut prefix_buf = Vec::with_capacity(256);
         for schema in sorted {
             let mut providers: Vec<_> = schema.providers.iter().collect();
             providers.sort_by(|a, b| a.name.cmp(&b.name));
             let mut slices: Vec<_> = schema.slices.iter().collect();
             slices.sort_by(|a, b| a.name.cmp(&b.name));
+            let slice_inputs: Vec<SliceDigestInputs<'_>> = slices
+                .iter()
+                .map(|slice| SliceDigestInputs::new(schema, slice))
+                .collect();
 
             for provider in providers {
                 let mut targets: Vec<_> = provider.targets.iter().collect();
                 targets.sort_by_key(|t| t.target);
-                for slice in &slices {
+                for (slice, digest_inputs) in slices.iter().zip(&slice_inputs) {
+                    let digest_err = |msg| {
+                        vec![SchemaError {
+                            code: "module.support.digest",
+                            path: format!("{}:{}:{}", schema.package_id, provider.name, slice.name),
+                            message: msg,
+                            fix: "ensure schema provider and slice declarations are valid".into(),
+                        }]
+                    };
+                    digest_inputs
+                        .write_provider_tail(provider, &mut tail_buf)
+                        .map_err(digest_err)?;
                     for ts in &targets {
                         let status = match ts.refusal_for_slice(&slice.name) {
                             None => DeclaredSupportStatus::Supported {
@@ -68,20 +99,9 @@ impl HostSupportTable {
                             },
                             Some(reason) => DeclaredSupportStatus::DeclaredRefusal { reason },
                         };
-                        let digest =
-                            target_schema_digest(schema, &provider.name, &slice.name, ts.target)
-                                .map_err(|msg| {
-                                    vec![SchemaError {
-                                code: "module.support.digest",
-                                path: format!(
-                                    "{}:{}:{}",
-                                    schema.package_id, provider.name, slice.name
-                                ),
-                                message: msg,
-                                fix: "ensure schema provider and slice declarations are valid"
-                                    .into(),
-                            }]
-                                })?;
+                        let digest = digest_inputs
+                            .digest_with_tail(provider, ts, &tail_buf, &mut prefix_buf)
+                            .map_err(digest_err)?;
                         rows.push(SupportRow {
                             package_id: schema.package_id.clone(),
                             provider: provider.name.clone(),
@@ -121,6 +141,67 @@ impl HostSupportTable {
         })
     }
 
+    /// Binary-search lookup for tables produced by [`Self::generate`], whose rows are
+    /// lexicographically ordered by `(package_id, provider, slice, target)`.
+    pub fn lookup_sorted(
+        &self,
+        package_id: &str,
+        provider: &str,
+        slice: &str,
+        target: Target,
+    ) -> Option<&SupportRow> {
+        let key = (package_id, provider, slice, target);
+        self.rows
+            .binary_search_by(|r| {
+                (
+                    r.package_id.as_str(),
+                    r.provider.as_str(),
+                    r.slice.as_str(),
+                    r.target,
+                )
+                    .cmp(&key)
+            })
+            .ok()
+            .map(|idx| &self.rows[idx])
+    }
+
+    /// Evaluates a previously looked-up row against `options` without scanning `self.rows` again.
+    pub fn evaluate_row(
+        row: &SupportRow,
+        options: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        match &row.status {
+            DeclaredSupportStatus::DeclaredRefusal { reason } => Err(format!(
+                "{} ({}/{}) is a declared refusal on {}: {reason}",
+                row.package_id,
+                row.provider,
+                row.slice,
+                row.target.as_str()
+            )),
+            DeclaredSupportStatus::Supported { .. } => {
+                if !options.is_empty() {
+                    for pred in &row.predicates {
+                        if let Some(val) = options.get(&pred.field) {
+                            if !pred.allowed_values.iter().any(|a| a == val) {
+                                return Err(format!(
+                                    "{} ({}/{}) on {} refuses option {}={:?}; allowed: {}",
+                                    row.package_id,
+                                    row.provider,
+                                    row.slice,
+                                    row.target.as_str(),
+                                    pred.field,
+                                    val,
+                                    pred.allowed_values.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Evaluates whether a given `(package, provider, slice, target)` supports the supplied
     /// option values according to its immutable schema predicates.
     pub fn evaluate_declared_support(
@@ -137,27 +218,6 @@ impl HostSupportTable {
                 target.as_str()
             ));
         };
-        match &row.status {
-            DeclaredSupportStatus::DeclaredRefusal { reason } => Err(format!(
-                "{package_id} ({provider}/{slice}) is a declared refusal on {}: {reason}",
-                target.as_str()
-            )),
-            DeclaredSupportStatus::Supported { .. } => {
-                for pred in &row.predicates {
-                    if let Some(val) = options.get(&pred.field) {
-                        if !pred.allowed_values.iter().any(|a| a == val) {
-                            return Err(format!(
-                                "{package_id} ({provider}/{slice}) on {} refuses option {}={:?}; allowed: {}",
-                                target.as_str(),
-                                pred.field,
-                                val,
-                                pred.allowed_values.join(", ")
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-        }
+        Self::evaluate_row(row, options)
     }
 }

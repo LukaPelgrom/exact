@@ -1,22 +1,22 @@
 use super::*;
 use exact_kernel_style::style::metrics::Column;
 
-fn uikit_links() -> exact_core_plan::Links {
-    use exact_core_plan::{native_tables::NativeTables, AdmissionHost};
+pub(super) fn uikit(plan: &Plan, inputs: exact_core_engine::HostInputs) -> CoreEngine {
+    with_row_inset(plan, inputs, 20.)
+}
 
-    // UIKit uses shared metrics. A portable native test selects UIKit through the iOS column.
-    let column = if cfg!(exact_native) && AdmissionHost::CURRENT == AdmissionHost::Portable {
-        Column::Ios
-    } else {
-        Column::Web
+fn with_row_inset(
+    plan: &Plan,
+    mut inputs: exact_core_engine::HostInputs,
+    inset: f32,
+) -> CoreEngine {
+    inputs.column = Column::Ios;
+    let links = exact_core_plan::Links {
+        uikit_row_inset: Some(exact_core::layout_seam::point_units(inset).unwrap()),
+        native: Some(&exact_core_plan::native_tables::NativeTables::UIKIT_TEST),
+        ..exact_core_link::DYNAMIC.in_column(Column::Web)
     };
-    exact_core_plan::Links {
-        #[cfg(exact_native)]
-        native: Some(&const { NativeTables::select::<{ u8::MAX }>() }),
-        #[cfg(not(exact_native))]
-        native: Some(&NativeTables::UIKIT_TEST),
-        ..exact_core_link::DYNAMIC.in_column(column)
-    }
+    CoreEngine::product(plan, 1, inputs, links).unwrap()
 }
 
 fn press_toggle(engine: &mut CoreEngine) {
@@ -85,12 +85,13 @@ component App:
 
 #[test]
 fn grouped_list_pays_the_remaining_sides_once_inside_its_width() {
-    for style in ["inset-grouped", "grouped", "plain", ""] {
-        let attrs = if style.is_empty() {
-            r#"width="100%" class=Cards"#
-        } else {
-            r#"width="100%""#
-        };
+    for (style, attrs) in [
+        ("inset-grouped", r#"width="100%""#),
+        ("inset-grouped", r#"width="100%" cardInset=8"#),
+        ("grouped", r#"width="100%""#),
+        ("plain", r#"width="100%""#),
+        ("", r#"width="100%" class=Cards"#),
+    ] {
         let (mut engine, mut scene, owner) = list(style, attrs);
         let port = node_id(&mut engine, "list");
         let initial = node_frame(&mut engine, &scene, "row").2;
@@ -444,6 +445,12 @@ fn check_controller_margins(column: Column) {
 
 #[test]
 fn inset_section_labels_follow_the_card_and_keep_authored_edges() {
+    for inset in [16., 20., 17.5] {
+        check_label_inset(inset);
+    }
+}
+
+fn check_label_inset(inset: f32) {
     let plan = compile(
         r#"
 routes nav:
@@ -468,10 +475,7 @@ component App:
                 text "More"
 "#,
     );
-    let mut inputs = host(sample_at(466., 678.).viewport());
-    inputs.column = Column::Ios;
-    let links = uikit_links();
-    let mut engine = CoreEngine::product(&plan, 1, inputs, links).unwrap();
+    let mut engine = with_row_inset(&plan, host(sample_at(466., 678.).viewport()), inset);
     engine.open("/").unwrap();
     let mut scene = Snapshot::default();
     sync_snapshot(&mut engine, &mut scene);
@@ -499,8 +503,8 @@ component App:
         sync_snapshot(&mut engine, &mut scene);
         let [left, right] = margins.unwrap_or([16., 16.]);
         for (parent, text, start) in [
-            ("header", "heading", left + 20.),
-            ("footer", "note", left + 20.),
+            ("header", "heading", left + inset),
+            ("footer", "note", left + inset),
             ("custom", "override", 7.),
         ] {
             let frame = node_frame(&mut engine, &scene, parent);
@@ -508,11 +512,11 @@ component App:
             assert_eq!(x, start, "{text} at {margins:?}");
             assert_eq!(
                 frame.2 - x - w,
-                right + 20.,
+                right + inset,
                 "{text} trailing at {margins:?}"
             );
         }
-        assert_eq!(node_frame(&mut engine, &scene, "label").0, 20.);
+        assert_eq!(node_frame(&mut engine, &scene, "label").0, inset);
         if let Some(sides) = margins {
             assert_eq!(
                 engine.update_controller(owner, report, None, sides),
@@ -820,206 +824,6 @@ component App
     }
 }
 
-const ROUTE_SCROLL: &str = r#"
-routes nav:
-  home "/"
-style Flush:
-  padding-right=0
-style Ordinary:
-  background-color="white"
-component App:
-  state custom = false
-  action toggle:
-    custom = !custom
-  view:
-    main navigationKey=`${top(nav).id}` viewport-fit="cover" width="100%" height="100%":
-      for e in stack(nav) key=e.id:
-        column navigationKey=`${e.id}` navigationScroll="photos" position="absolute" inset=0 testId="owner":
-          scroll id="photos" testId="port" width="100%" height=300 class=(custom ? Flush : Ordinary):
-            column padding-left=26 padding-right=26:
-              view testId="cards" height=500
-          scroll id="other" testId="other" height=80:
-            view width=900 height=60
-          button "Toggle" testId="toggle" press=toggle
-"#;
-
-#[test]
-fn dynamic_fit_keeps_primary_and_grouped_documents_inside_the_same_safe_width() {
-    let source = ROUTE_SCROLL
-        .replace(
-            r#"viewport-fit="cover""#,
-            r#"viewport-fit=(custom ? "cover" : "auto")"#,
-        )
-        .replace("class=(custom ? Flush : Ordinary)", "padding-top=9");
-    let grouped = source
-        .replace(
-            "scroll id=\"photos\"",
-            "list listStyle=\"plain\" id=\"photos\"",
-        )
-        .replace("column padding-left=26 padding-right=26:", "section:")
-        .replace("view testId=", "row testId=");
-    for (source, column) in [
-        (&source, Column::Web),
-        (&source, Column::Ios),
-        (&grouped, Column::Ios),
-    ] {
-        let plan = compile(source);
-        let mut inputs = host(sample_at(412., 678.).viewport());
-        inputs.column = column;
-        let mut engine = CoreEngine::new(&plan, 1, inputs).unwrap();
-        engine.open("/").unwrap();
-        let mut scene = Snapshot::default();
-        sync_snapshot(&mut engine, &mut scene);
-        let owner = mounted(&mut engine, &scene, "owner");
-        let port = node_id(&mut engine, "port");
-        for (index, cover) in [0, 1, 0, 1].into_iter().enumerate() {
-            if index > 0 {
-                press_toggle(&mut engine);
-                sync_snapshot(&mut engine, &mut scene);
-            }
-            let mut sample = OwnerSample {
-                width: 412.,
-                height: 678.,
-                cover,
-                safe_area: SafeAreaInsets::default(),
-            };
-            sample.safe_area.left = 17.;
-            sample.safe_area.right = 13.;
-            assert!(matches!(
-                engine.update_owner(owner, Some(sample)),
-                Verdict::Accepted | Verdict::Idle
-            ));
-            sync_snapshot(&mut engine, &mut scene);
-            let p = engine
-                .scroll_clearance(scene.header.revision, port)
-                .unwrap();
-            let sides = if cover == 1 { [17., 13.] } else { [0., 0.] };
-            assert_eq!([p.credit.left, p.credit.right], sides);
-            assert_eq!([p.padding.left, p.padding.right], sides);
-            assert_eq!(p.padding.top, 9.);
-            assert_eq!(
-                node_frame(&mut engine, &scene, "port").2 - sides[0] - sides[1],
-                382.
-            );
-        }
-    }
-}
-
-#[test]
-fn named_route_scroll_pays_local_sides_without_widening_the_document() {
-    let plan = compile(ROUTE_SCROLL);
-    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(636., 440.).viewport())).unwrap();
-    engine.open("/").unwrap();
-    let mut scene = Snapshot::default();
-    sync_snapshot(&mut engine, &mut scene);
-    let owner = mounted(&mut engine, &scene, "owner");
-    let port = node_id(&mut engine, "port");
-    let other = node_id(&mut engine, "other");
-    for (left, right, toggle, paid) in [
-        (0., 62., false, 62.),
-        (0., 62., true, 0.),
-        (18., 42., false, 0.),
-        (18., 42., true, 42.),
-        (0., 0., false, 0.),
-    ] {
-        if toggle {
-            press_toggle(&mut engine);
-        } else {
-            let sample = OwnerSample {
-                width: 636.,
-                height: 440.,
-                cover: 1,
-                safe_area: SafeAreaInsets {
-                    left,
-                    right,
-                    top: 78.,
-                    bottom: 21.,
-                },
-            };
-            assert!(matches!(
-                engine.update_owner(owner, Some(sample)),
-                Verdict::Accepted | Verdict::Idle
-            ));
-        }
-        sync_snapshot(&mut engine, &mut scene);
-        let clearance = engine
-            .scroll_clearance(scene.header.revision, port)
-            .unwrap();
-        assert_eq!(
-            [clearance.credit.left, clearance.credit.right],
-            [left, paid]
-        );
-        assert_eq!([clearance.padding.top, clearance.padding.bottom], [0., 0.]);
-        assert_eq!(node_frame(&mut engine, &scene, "port").2, 636.);
-        assert_eq!(
-            node_frame(&mut engine, &scene, "cards").2,
-            636. - 52. - left - paid
-        );
-        let secondary = engine
-            .scroll_clearance(scene.header.revision, other)
-            .unwrap();
-        assert_eq!([secondary.padding.left, secondary.padding.right], [0., 0.]);
-    }
-}
-
-#[test]
-fn named_route_scroll_leaves_explicit_sides_and_overflow_to_the_app() {
-    let plain = ROUTE_SCROLL.replace("class=(custom ? Flush : Ordinary)", "EXTRA");
-    let scroll = |attrs: &str| plain.replace("EXTRA", attrs);
-    for (source, expected) in [
-        (scroll(""), [30., 62.]),
-        (scroll("padding-top=7 padding-bottom=13"), [30., 62.]),
-        (scroll("padding-left=5"), [5., 62.]),
-        (scroll("padding-inline=9"), [9., 9.]),
-        (scroll(r#"overflow-x="scroll""#), [0., 0.]),
-        (
-            scroll("class=Ordinary").replace(r#"background-color="white""#, r#"overflow-x="auto""#),
-            [0., 0.],
-        ),
-        (scroll("").replace(r#"viewport-fit="cover""#, ""), [0., 0.]),
-        (
-            scroll("").replace(
-                r#"navigationScroll="photos""#,
-                r#"navigationScroll="other""#,
-            ),
-            [0., 0.],
-        ),
-    ] {
-        let plan = compile(&source);
-        let mut engine = CoreEngine::new(&plan, 1, host(sample_at(636., 440.).viewport())).unwrap();
-        engine.open("/").unwrap();
-        let mut scene = Snapshot::default();
-        sync_snapshot(&mut engine, &mut scene);
-        let owner = mounted(&mut engine, &scene, "owner");
-        let sample = OwnerSample {
-            width: 636.,
-            height: 440.,
-            cover: 1,
-            safe_area: SafeAreaInsets {
-                left: 30.,
-                right: 62.,
-                top: 78.,
-                bottom: 21.,
-            },
-        };
-        assert!(matches!(
-            engine.update_owner(owner, Some(sample)),
-            Verdict::Accepted | Verdict::Idle
-        ));
-        sync_snapshot(&mut engine, &mut scene);
-        let port = node_id(&mut engine, "port");
-        let p = engine
-            .scroll_clearance(scene.header.revision, port)
-            .unwrap()
-            .padding;
-        assert_eq!([p.left, p.right], expected, "{source}");
-        if source.contains("padding-top=7") {
-            assert_eq!([p.top, p.bottom], [7., 13.]);
-            assert_eq!(node_frame(&mut engine, &scene, "port").3, 300.);
-        }
-    }
-}
-
 #[test]
 fn grouped_headers_leave_ios_leading_to_the_host() {
     use std::{cell::Cell, rc::Rc};
@@ -1063,10 +867,8 @@ component App:
             font,
         };
         let mut inputs = host(at(17.));
-        inputs.column = Column::Ios;
         inputs.platform = Box::new(label.clone());
-        let links = uikit_links();
-        let mut engine = CoreEngine::product(&plan, 1, inputs, links).unwrap();
+        let mut engine = uikit(&plan, inputs);
         engine.open("/").unwrap();
         let mut scene = Snapshot::default();
         sync_snapshot(&mut engine, &mut scene);
@@ -1102,14 +904,12 @@ component App:
             text "Notes" testId="notes"
 "#,
     );
-    let mut inputs = host(Viewport {
+    let inputs = host(Viewport {
         width: 466.,
         height: 678.,
         font: 17.,
     });
-    inputs.column = Column::Ios;
-    let links = uikit_links();
-    let mut engine = CoreEngine::product(&plan, 1, inputs, links).unwrap();
+    let mut engine = uikit(&plan, inputs);
     engine.open("/").unwrap();
     let mut scene = Snapshot::default();
     sync_snapshot(&mut engine, &mut scene);
@@ -1167,9 +967,8 @@ component App:
         } else {
             column
         };
-        let mut engine =
-            CoreEngine::product(&plan, 1, inputs, exact_core_link::DYNAMIC.in_column(column))
-                .unwrap_or_else(|err| panic!("{column:?} {err}"));
+        let mut engine = CoreEngine::product(&plan, 1, inputs, exact_core_link::dynamic(column))
+            .unwrap_or_else(|err| panic!("{column:?} {err}"));
         engine.open("/").unwrap();
         let mut scene = Snapshot::default();
         sync_snapshot(&mut engine, &mut scene);
@@ -1187,6 +986,11 @@ component App:
         let expected = ink("reference");
         let red = ink("red");
         assert!(expected.0.is_some(), "{column:?}");
+        if column == Column::Ios {
+            use exact_kernel_style::style::roles;
+            let role = roles::role(reference).and_then(roles::role_of).unwrap();
+            assert_eq!(expected, (Some((role.light, role.dark)), None));
+        }
         assert_ne!(expected, red);
         assert_eq!(ink("override"), red);
         assert_eq!(ink("heading"), expected, "{column:?}");
@@ -1415,10 +1219,7 @@ component App:
             image "symbol:forward-chevron"
 "##,
     );
-    let mut inputs = host(sample_at(402., 874.).viewport());
-    inputs.column = Column::Ios;
-    let links = uikit_links();
-    let mut engine = CoreEngine::product(&plan, 1, inputs, links).unwrap();
+    let mut engine = uikit(&plan, host(sample_at(402., 874.).viewport()));
     engine.open("/").unwrap();
     let mut scene = Snapshot::default();
     sync_snapshot(&mut engine, &mut scene);
@@ -1482,3 +1283,8 @@ component App:
         }
     }
 }
+
+#[path = "grouped/card_inset.rs"]
+mod card_inset;
+#[path = "grouped/route_scroll.rs"]
+mod route_scroll;

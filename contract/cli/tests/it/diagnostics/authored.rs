@@ -9,27 +9,27 @@ fn authored_refusals_name_the_fix() {
         assert_eq!(refused(src), (id.to_string(), message.to_string()), "{src}");
     };
     // D4: an initializer's scope is said, not guessed at.
-    let reads = "a state's initializer runs before any resource answers, and reads only props, injects and earlier states";
+    let reads = "State initializers run before resources answer and can read props, injects, static data and other states";
     says(
         "type Col = {\n  id: string,\n}\ntype Board = {\n  cols: Col[],\n}\ncomponent App:\n  resource board = loadBoard() as shape Board\n  resource boardX = loadBoard() as shape Board\n  state scrolls = board.cols.map(c => c.id)\n  view:\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`board` is a resource; {reads}. Derive it from `board`, or keep per-row state in a component used inside `for … in board.cols`"),
+        &format!("`board` is a resource. {reads}. Derive it from `board`, or keep per-row state in a component used inside `for … in board.cols`"),
     );
     says(
         "component App\n  derive two = 2\n  state n = two\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`two` is a derive; {reads}. Make `n` a derive too, or start it from a value and write it in an action"),
+        &format!("`two` is a derive. {reads}. Make `n` a derive too, or start it from a value and write it in an action"),
     );
     says(
-        "component App\n  state a = b\n  state b = 1\n  view\n    text \"a\"\n",
+        "component App\n  state a = b\n  state b = a + 1\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`b` is declared after `a`; {reads}: declare `b` above `a`"),
+        "The initializers for `a` and `b` depend on each other, directly or through other states. Start one from a value and write it in an action",
     );
     // A row's state is held to the same scope in its component.
     says(
         "component App\n  view\n    Row(n=1)\ncomponent Row\n  props\n    n: number\n  derive twice = n * 2\n  state x = twice\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`twice` is a derive; {reads}. Make `x` a derive too, or start it from a value and write it in an action"),
+        &format!("`twice` is a derive. {reads}. Make `x` a derive too, or start it from a value and write it in an action"),
     );
     // D7.1: the declaration that fits, payload named and typed.
     says(
@@ -58,17 +58,20 @@ fn authored_refusals_name_the_fix() {
         "type-refused-idiom",
         "`len` is not in Contract: write `x.length`, of text or of a list",
     );
-    // A switch's value pattern in `match`, inline, in a view and in an action.
+    // LLP 1259.000 §2.3 admits plain strings when a wildcard covers the remaining values.
+    says(
+        "fn label(f: string) -> string = match f { case \"unread\" => \"Unread\" }\ncomponent App:\n  view:\n    text (label(\"unread\"))\n",
+        "type-match-nonexhaustive",
+        "`match` on `string` requires a wildcard arm: `_`",
+    );
+    says(
+        "component App:\n  state n = 1\n  view:\n    text (match n { case _ => \"All\" })\n",
+        "type-match-subject",
+        "exhaustive `match` needs a declared `enum`, string `enum<...>`, `string`, or `resource`/`mutation` outcome, given `number`",
+    );
     let not_a_switch = |found: &str| {
         format!("a `match` case is `some(x)` or `none`, found {found}: `match` takes an option; to choose by a value, compare it: `if x == \"a\"` in a view or an action, `x == \"a\" ? a : b` in an expression")
     };
-    // `match` on a plain `string` with string-literal/wildcard arms parses as multi-arm `match`
-    // and is refused at type-check time (`LLP 1223.001` D6).
-    says(
-        "fn label(f: string) -> string = match f { case \"unread\" => \"Unread\", case _ => \"All\" }\ncomponent App:\n  view:\n    text (label(\"unread\"))\n",
-        "type-match-subject",
-        "exhaustive `match` needs a declared `enum`, string `enum<...>`, or `resource`/`mutation` outcome, given `string`",
-    );
     says(
         "component App\n  state f = 1\n  view\n    match f\n      case 1\n        text \"one\"\n      case none\n        text \"none\"\n",
         "syntax-expected",

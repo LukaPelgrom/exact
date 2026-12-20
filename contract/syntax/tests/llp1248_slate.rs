@@ -341,6 +341,21 @@ fn multiline_route_with_a_declaration_name_keeps_its_child_block() {
 }
 
 #[test]
+fn braced_match_with_aligned_arms_preserves_a_nested_match() {
+    let source = r#"fn sum(x: number?, y: number?) -> number =
+  match x {
+  case some(a) => match y { case some(b) => a + b, case none => a },
+  case none => 0
+  }
+"#;
+    let before = parse_source_partial_raw(source, 0).unwrap();
+    let slate = format_slate(source).unwrap();
+    let after = parse_source_partial_raw(&slate, 0).unwrap();
+    assert!(semantic_eq(before, after));
+    assert_eq!(format_slate(&slate).unwrap(), slate);
+}
+
+#[test]
 fn matches_in_ternary_arms_keep_their_braces() {
     let source = "fn f(x: number?) -> number = true ? match x {\n  case some(y) => y,\n  case none => 0\n} : match x {\n  case some(y) => 1,\n  case none => 2\n}\n";
     let slate = format_slate(source).unwrap();
@@ -359,4 +374,40 @@ fn element_header_keeps_its_colon_before_continued_attributes() {
     let slate = format_slate(source).unwrap();
     assert!(slate.contains("min-height=0:\n"), "{slate}");
     assert_eq!(format_slate(&slate).unwrap(), slate);
+}
+
+#[test]
+fn a_string_enum_may_list_one_member_per_line() {
+    let inline = "enum Sort = \"price-asc\" | *\"featured\"\n";
+    let lines = "enum Sort =\n  | \"price-asc\"\n  | *\"featured\"\n";
+    let slate = format_slate(lines).unwrap();
+    let expected = parse_source_partial_raw(inline, 0).unwrap();
+    let sort = &expected.vnext().unwrap().enum_vocabs["Sort"];
+    assert_eq!(sort.values, ["price-asc", "featured"]);
+    assert_eq!(sort.default.as_deref(), Some("featured"));
+    for source in [
+        lines,
+        &slate,
+        "enum Sort = | \"price-asc\" | *\"featured\"\n",
+        "enum Sort =\n  \"price-asc\"\n  *\"featured\"\n",
+    ] {
+        let actual = parse_source_partial_raw(source, 0).unwrap();
+        assert!(semantic_eq(expected.clone(), actual), "{source}");
+    }
+    assert_eq!(format_slate(&slate).unwrap(), slate);
+}
+
+#[test]
+fn a_string_enum_reports_the_invalid_member() {
+    for (member, col, reason) in [
+        ("draft", 5, "quoted strings"),
+        ("\"uploaded\"", 5, "duplicate"),
+        ("*\"draft\"", 6, "at most one"),
+    ] {
+        let source = format!("enum Status =\n  | *\"uploaded\"\n  | {member}\n");
+        let err = contract_syntax::parse(&source).unwrap_err();
+        assert_eq!(err.id, "syntax-enum", "{source}");
+        assert_eq!((err.span.line, err.span.col), (3, col), "{source}");
+        assert!(err.message.contains(reason), "{err}");
+    }
 }

@@ -64,6 +64,17 @@ fn a_wait_over_the_longest_bound_is_refused_and_the_session_runs_on() {
 }
 
 #[test]
+fn invalid_reply_data_is_distinct_from_a_closed_session() {
+    use std::io::Write;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let client = Client::over(stream).unwrap();
+    peer.write_all(b"{}\n").unwrap();
+    let refused = client.call(Op::Url).unwrap_err();
+    assert_eq!(refused.code, Code::Malformed);
+    assert!(refused.message.contains("missing field"));
+}
+
+#[test]
 fn a_session_whose_engine_fails_gives_up_its_socket_and_the_next_start_is_new() {
     let scratch = Scratch::new("fails");
     let dir = scratch.start_with("s", || Stub::new(None));

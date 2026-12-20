@@ -1,7 +1,17 @@
+type Rect = { x: number, y: number, width: number, height: number }
+type Insets = { top: number, right: number, bottom: number, left: number }
+type ChainEntry = { number: number?, relation: string?, kinds: string[], frame: Rect?, insets: Insets? }
+type Chain = { available: bool, generation: number, entries: ChainEntry[]? }
+fn raw(e: ChainEntry) -> number = match e.insets { case some(i) => i.top, case none => -1 }
+fn entriesOf(c: Chain) -> ChainEntry[] = match c.entries { case some(list) => list, case none => [] }
+fn related(c: Chain, kind: string) -> ChainEntry? = entriesOf(c).filter(e => match e.relation { case some(r) => r == kind, case none => false }).at(0)
+fn relationTop(c: Chain, kind: string) -> number = match related(c, kind) { case some(e) => raw(e), case none => -2 }
+fn firstTop(c: Chain) -> number = match c.entries { case some(es) => match es.at(0) { case some(e) => raw(e), case none => -2 }, case none => -3 }
 routes nav:
   home "/":
     preview "/preview" fullscreen
 component App:
+  resource chain = exactNativeChain("nested-probe") as shape Chain
   state expanded = false
   state full = true
   action fill:
@@ -45,6 +55,9 @@ component App:
               button commandfor="finish-dialog" command="close":
                 text "Cancel"
             dialog id="details" aria-label="Details" navigationDetent="medium" testId="detail-sheet":
+              column id="nested-probe" width=4 height=8
+              text `${round(firstTop(chain))},${round(relationTop(chain, "presenter"))}` testId="chain"
+              text `${round(relationTop(chain, "session"))}` testId="document-inset"
               button commandfor="details" command="close" testId="done":
                 text "Done"
               button press=resize testId="resize-parent":

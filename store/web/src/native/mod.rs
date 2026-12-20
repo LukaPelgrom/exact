@@ -22,14 +22,8 @@ pub fn change_header(bytes: &mut [u8], from: u8, to: u8) -> Result<u8, Refusal> 
     Ok(kind)
 }
 
-fn version_kind(b: &[u8], version: u8) -> Result<u8, Refusal> {
-    if b.get(..8) != Some(b"ExBS\r\n\x1a\0")
-        || b.len() < 16
-        || u32_at(b, 12) != Some(checksum(&[&b[..12]]))
-    {
-        return Err(damage("invalid native file header"));
-    }
-    let v = u16::from_le_bytes([b[8], b[9]]);
+pub(super) fn version_kind(b: &[u8], version: u8) -> Result<u8, Refusal> {
+    let v = header_version(b).ok_or_else(|| damage("invalid native file header"))?;
     if v != u16::from(version) {
         return Err(Refusal::UnsupportedFormat {
             version: u32::from(v),
@@ -64,10 +58,12 @@ fn version_of(kind: u8) -> u8 {
     }
 }
 
-fn header(kind: u8) -> Vec<u8> {
-    let mut b = b"ExBS\r\n\x1a\0".to_vec();
-    b.extend([version_of(kind), 0, kind, 0]);
-    b.extend(checksum(&[&b]).to_le_bytes());
+fn header_with_capacity(kind: u8, cap: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(cap);
+    b.extend_from_slice(b"ExBS\r\n\x1a\0");
+    let tear = if matches!(kind, 2 | 3) { 12 } else { 0 };
+    b.extend_from_slice(&[version_of(kind), 0, kind, tear]);
+    b.extend_from_slice(&checksum(&[&b]).to_le_bytes());
     b
 }
 
@@ -175,11 +171,11 @@ pub struct Selector {
 }
 
 pub fn selector_bytes(s: Selector) -> Vec<u8> {
-    let mut b = header(4);
-    b.extend(s.partition.to_le_bytes());
-    b.extend(s.store.to_le_bytes());
+    let mut b = header_with_capacity(4, 64);
+    b.extend_from_slice(&s.partition.to_le_bytes());
+    b.extend_from_slice(&s.store.to_le_bytes());
     // Backend 2 selects the native files.
-    b.extend(2u32.to_le_bytes());
+    b.extend_from_slice(&2u32.to_le_bytes());
     finish(b, 64)
 }
 pub fn read_selector(b: &[u8]) -> Result<Selector, Refusal> {
@@ -256,59 +252,60 @@ pub fn slot_bytes(s: Slot, head: bool) -> Vec<u8> {
 /// commit. A head puts the root's generation, the synced ends and the durable generation, 32 bytes,
 /// before the same layout.
 pub fn layout_slot_bytes(s: Slot, head: bool, layout: &runs::Layout) -> Vec<u8> {
-    let mut b = header(if head { 6 } else { 5 });
-    b.extend(s.store.to_le_bytes());
-    b.extend(s.generation.to_le_bytes());
-    b.extend(s.epoch.to_le_bytes());
-    b.extend(s.next.to_le_bytes());
+    let mut b = header_with_capacity(if head { 6 } else { 5 }, UNIT);
+    b.extend_from_slice(&s.store.to_le_bytes());
+    b.extend_from_slice(&s.generation.to_le_bytes());
+    b.extend_from_slice(&s.epoch.to_le_bytes());
+    b.extend_from_slice(&s.next.to_le_bytes());
     let flags = s.flags | if head && s.synced { SYNCED } else { 0 };
-    b.extend(flags.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
     for i in 0..2 {
-        b.extend(s.logs[i].to_le_bytes());
-        b.extend(s.files[i].to_le_bytes());
+        b.extend_from_slice(&s.logs[i].to_le_bytes());
+        b.extend_from_slice(&s.files[i].to_le_bytes());
         for n in [s.ids[i], s.frames[i], s.firsts[i], s.epochs[i]] {
-            b.extend(n.to_le_bytes());
+            b.extend_from_slice(&n.to_le_bytes());
         }
     }
-    b.extend(s.end.to_le_bytes());
-    b.extend(s.commit.to_le_bytes());
+    b.extend_from_slice(&s.end.to_le_bytes());
+    b.extend_from_slice(&s.commit.to_le_bytes());
     if head {
         for n in [s.root, s.ends[0], s.ends[1], s.durable] {
-            b.extend(n.to_le_bytes());
+            b.extend_from_slice(&n.to_le_bytes());
         }
     }
     for at in 0..6 {
         let root = layout.tables.get(at).copied();
-        b.extend(root.map_or(0, |r| r.file).to_le_bytes());
-        b.extend(root.map_or(0, |r| r.offset).to_le_bytes());
-        b.extend(root.map_or(0, |r| r.checksum).to_le_bytes());
+        b.extend_from_slice(&root.map_or(0, |r| r.file).to_le_bytes());
+        b.extend_from_slice(&root.map_or(0, |r| r.offset).to_le_bytes());
+        b.extend_from_slice(&root.map_or(0, |r| r.checksum).to_le_bytes());
     }
     let hydrated = !layout.list.levels.is_empty();
-    let inline: Vec<&runs::RunFile> = layout
-        .files
-        .iter()
-        .filter(|f| !layout.list.holds(f.number))
-        .collect();
     assert!(
         if layout.list.root.is_some() && !hydrated {
-            layout.list.count > 0 && inline.len() <= LISTED_FILES
+            layout.list.count > 0 && layout.files.len() <= LISTED_FILES
         } else {
             fits(layout)
         },
         "the slot holds the layout's inline files"
     );
-    b.extend((inline.len() as u32).to_le_bytes());
-    for f in inline {
-        b.extend(f.number.to_le_bytes());
-        b.extend(f.id.to_le_bytes());
-        b.extend(f.stated_end().to_le_bytes());
-        b.extend(f.referenced.to_le_bytes());
+    let count_at = b.len();
+    b.extend_from_slice(&0u32.to_le_bytes());
+    for f in &layout.files {
+        if hydrated && layout.list.holds(f.number) {
+            continue;
+        }
+        b.extend_from_slice(&f.number.to_le_bytes());
+        b.extend_from_slice(&f.id.to_le_bytes());
+        b.extend_from_slice(&f.stated_end().to_le_bytes());
+        b.extend_from_slice(&f.referenced.to_le_bytes());
     }
+    let inline_len = (b.len() - count_at - 4) / RUN_ENTRY;
+    b[count_at..count_at + 4].copy_from_slice(&(inline_len as u32).to_le_bytes());
     if let Some(root) = layout.list.root {
-        b.extend(root.file.to_le_bytes());
-        b.extend(root.offset.to_le_bytes());
-        b.extend(root.checksum.to_le_bytes());
-        b.extend(layout.list.count.to_le_bytes());
+        b.extend_from_slice(&root.file.to_le_bytes());
+        b.extend_from_slice(&root.offset.to_le_bytes());
+        b.extend_from_slice(&root.checksum.to_le_bytes());
+        b.extend_from_slice(&layout.list.count.to_le_bytes());
     }
     finish(b, UNIT)
 }
@@ -362,27 +359,32 @@ fn layout_end(b: &[u8], base: usize) -> Option<(usize, Option<(parts::table::Ref
     named.then_some((at + LIST_REF, Some((root, listed))))
 }
 
+fn layout_tables(b: &[u8], base: usize, mut emit: impl FnMut(parts::table::Ref)) -> Option<()> {
+    for at in (base..base + 96).step_by(16) {
+        let file = u32_at(b, at)?;
+        if file == 0 {
+            return b.get(at..base + 96)?.iter().all(|&x| x == 0).then_some(());
+        }
+        emit(parts::table::Ref {
+            file,
+            offset: u64_at(b, at + 4)?,
+            checksum: u32_at(b, at + 12)?,
+        });
+    }
+    Some(())
+}
+
 fn layout_at(b: &[u8], base: usize) -> Option<runs::Layout> {
     let count = u32_at(b, base + 96)? as usize;
     let (_, list) = layout_end(b, base)?;
     let mut layout = runs::Layout {
         store: u128::from_le_bytes(word(b, 16)?),
+        tables: Vec::with_capacity(6),
+        files: Vec::with_capacity(count),
         commit: u64_at(b, 144)?,
         ..runs::Layout::default()
     };
-    for at in (base..base + 96).step_by(16) {
-        let file = u32_at(b, at)?;
-        let root = parts::table::Ref {
-            file,
-            offset: u64_at(b, at + 4)?,
-            checksum: u32_at(b, at + 12)?,
-        };
-        match (file, layout.tables.len() * 16 + base == at) {
-            (0, _) if root.offset == 0 && root.checksum == 0 => {}
-            (0, _) | (_, false) => return None,
-            _ => layout.tables.push(root),
-        }
-    }
+    layout_tables(b, base, |root| layout.tables.push(root))?;
     for i in 0..count {
         let at = base + 100 + RUN_ENTRY * i;
         layout.files.push(runs::RunFile::stated(
@@ -417,7 +419,7 @@ pub fn read_slot(b: &[u8], head: bool) -> Option<Slot> {
     if !valid(b, if head { 6 } else { 5 }, UNIT, used) {
         return None;
     }
-    layout_at(b, base)?;
+    layout_tables(b, base, |_| {})?;
     let at = |i: usize, k: usize| 56 + 40 * i + k;
     let wire_flags = u32_at(b, 52)?;
     let allowed_flags = SELECTED | if head { SYNCED } else { 0 };
@@ -672,19 +674,18 @@ pub fn read_slots_by(b: &[u8], store: u128, rule: Heads) -> Result<Slots, Refusa
 /// at the second unit.
 pub const RUN_HEADER: usize = 64;
 
+fn file_header(kind: u8, size: usize, store: u128, id: u64, values: bool) -> Vec<u8> {
+    let mut b = header_with_capacity(kind, size);
+    b.push(u8::from(values));
+    b.resize(36, 0);
+    b.extend_from_slice(&store.to_le_bytes());
+    b.extend_from_slice(&id.to_le_bytes());
+    finish(b, size)
+}
+
 /// A run file's header, written and synced before the file is named.
 pub fn run_header(store: u128, id: u64, values: bool) -> Vec<u8> {
-    let mut two = header(3);
-    two[11] = 12;
-    let sum = checksum(&[&two[..12]]);
-    two[12..16].copy_from_slice(&sum.to_le_bytes());
-    two.push(u8::from(values));
-    two.resize(36, 0);
-    two.extend(store.to_le_bytes());
-    two.extend(id.to_le_bytes());
-    let sum = crc32(&[&two]);
-    two.extend(sum.to_le_bytes());
-    two
+    file_header(3, RUN_HEADER, store, id, values)
 }
 
 /// Checks a run file's header against what names it: its sum, its kind, and the store's
@@ -733,16 +734,18 @@ pub fn manifest_with(
     if b.len() != MAX_BYTES || u32_at(b, 36) != Some(0) {
         return None;
     }
-    let mut out = b[..40].to_vec();
-    out[24..32].copy_from_slice(&epoch.to_le_bytes());
-    out[32..36].copy_from_slice(&next.to_le_bytes());
-    let named: Vec<u32> = logs.into_iter().filter(|&n| n != 0).collect();
-    out.extend((named.len() as u32).to_le_bytes());
+    let mut out = Vec::with_capacity(MAX_BYTES);
+    out.extend_from_slice(&b[..24]);
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&next.to_le_bytes());
+    out.extend_from_slice(&b[36..40]);
+    let named = logs.into_iter().filter(|&n| n != 0);
+    out.extend_from_slice(&(named.clone().count() as u32).to_le_bytes());
     for n in named {
-        out.extend(n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
     }
-    out.extend(first.to_le_bytes());
-    out.extend(checksum(&[&out]).to_le_bytes());
+    out.extend_from_slice(&first.to_le_bytes());
+    out.extend_from_slice(&checksum(&[&out]).to_le_bytes());
     out.resize(MAX_BYTES, 0);
     Some(out)
 }
@@ -750,9 +753,8 @@ pub fn manifest_with(
 /// What an open shows the engine from the root: a slot of the root's generation, the
 /// open's epoch, the root's next file number and logs, no run and first commit 1.
 pub fn manifest_shown(generation: u64, epoch: u64, next: u32, logs: [u32; 2]) -> Option<Vec<u8>> {
-    let mut b = header(1);
-    change_header(&mut b, 2, 1).ok()?;
-    b.resize(super::manifest::MAX_BYTES, 0);
+    let mut b = [0; super::manifest::MAX_BYTES];
+    b[..16].copy_from_slice(&crate::format::header_bytes(1));
     b[16..24].copy_from_slice(&generation.to_le_bytes());
     manifest_with(&b, logs, 1, epoch, next)
 }

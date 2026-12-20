@@ -614,7 +614,7 @@ impl ModuleSchema {
         let type_names = self.validate_types(&mut errors);
         let slice_names = self.validate_slices(&mut errors);
         let coord_names = self.validate_coordinators(&mut errors);
-        self.validate_providers(&mut errors);
+        self.validate_providers(&slice_names, &mut errors);
         self.validate_operations(&type_names, &slice_names, &coord_names, &mut errors);
         self.validate_published_and_streams(&type_names, &slice_names, &mut errors);
         self.validate_views(&type_names, &slice_names, &mut errors);
@@ -641,10 +641,10 @@ impl ModuleSchema {
         }
     }
 
-    fn validate_types(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<String> {
+    fn validate_types(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<&str> {
         let mut names = BTreeSet::new();
         for e in &self.enums {
-            if !is_ident(&e.name) || !names.insert(e.name.clone()) {
+            if !is_ident(&e.name) || !names.insert(e.name.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.enum",
                     path: format!("enums.{}", e.name),
@@ -673,7 +673,7 @@ impl ModuleSchema {
             }
         }
         for s in &self.shapes {
-            if !is_ident(&s.name) || !names.insert(s.name.clone()) {
+            if !is_ident(&s.name) || !names.insert(s.name.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.shape",
                     path: format!("shapes.{}", s.name),
@@ -696,7 +696,7 @@ impl ModuleSchema {
                 validate_type_ref(
                     &field.ty,
                     &names,
-                    &format!("shapes.{}.{}", s.name, field.name),
+                    &|| format!("shapes.{}.{}", s.name, field.name),
                     errors,
                 );
             }
@@ -704,7 +704,7 @@ impl ModuleSchema {
         names
     }
 
-    fn validate_slices(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<String> {
+    fn validate_slices(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<&str> {
         let mut slices = BTreeSet::new();
         if self.slices.is_empty() {
             errors.push(SchemaError {
@@ -715,7 +715,7 @@ impl ModuleSchema {
             });
         }
         for slice in &self.slices {
-            if !is_slug(&slice.name) || !slices.insert(slice.name.clone()) {
+            if !is_slug(&slice.name) || !slices.insert(slice.name.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.slice",
                     path: format!("slices.{}", slice.name),
@@ -727,10 +727,10 @@ impl ModuleSchema {
         slices
     }
 
-    fn validate_coordinators(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<String> {
+    fn validate_coordinators(&self, errors: &mut Vec<SchemaError>) -> BTreeSet<&str> {
         let mut coords = BTreeSet::new();
         for c in &self.coordinators {
-            if !is_slug(&c.name) || !coords.insert(c.name.clone()) {
+            if !is_slug(&c.name) || !coords.insert(c.name.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.coordinator",
                     path: format!("coordinators.{}", c.name),
@@ -742,7 +742,7 @@ impl ModuleSchema {
         coords
     }
 
-    fn validate_providers(&self, errors: &mut Vec<SchemaError>) {
+    fn validate_providers(&self, slice_names: &BTreeSet<&str>, errors: &mut Vec<SchemaError>) {
         if self.providers.is_empty() {
             errors.push(SchemaError {
                 code: "module.schema.no-providers",
@@ -753,9 +753,9 @@ impl ModuleSchema {
             return;
         }
         let mut pnames = BTreeSet::new();
-        let mut default_by_target: BTreeMap<Target, String> = BTreeMap::new();
+        let mut default_by_target = [None; Target::ALL.len()];
         for p in &self.providers {
-            if !is_slug(&p.name) || !pnames.insert(p.name.clone()) {
+            if !is_slug(&p.name) || !pnames.insert(p.name.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.provider",
                     path: format!("providers.{}", p.name),
@@ -764,7 +764,8 @@ impl ModuleSchema {
                 });
             }
             for &t in &p.default_for_targets {
-                if let Some(prev) = default_by_target.insert(t, p.name.clone()) {
+                let slot = &mut default_by_target[t as usize];
+                if let Some(prev) = slot.replace(p.name.as_str()) {
                     errors.push(SchemaError {
                         code: "module.schema.duplicate-default-provider",
                         path: format!("providers.{}.default_for_targets", p.name),
@@ -777,9 +778,9 @@ impl ModuleSchema {
                     });
                 }
             }
-            let mut seen_targets = BTreeSet::new();
+            let mut seen_targets = [false; Target::ALL.len()];
             for ts in &p.targets {
-                if !seen_targets.insert(ts.target) {
+                if std::mem::replace(&mut seen_targets[ts.target as usize], true) {
                     errors.push(SchemaError {
                         code: "module.schema.duplicate-target",
                         path: format!("providers.{}.targets.{}", p.name, ts.target.as_str()),
@@ -792,7 +793,7 @@ impl ModuleSchema {
                     let unknown = pred
                         .allowed_values
                         .iter()
-                        .any(|v| !self.slices.iter().any(|s| &s.name == v));
+                        .any(|v| !slice_names.contains(v.as_str()));
                     let no_reason = ts.refusal_reason.as_deref().unwrap_or("").trim().is_empty();
                     if unknown || no_reason {
                         errors.push(SchemaError {
@@ -835,7 +836,7 @@ impl ModuleSchema {
                 }
             }
             for t in Target::ALL {
-                if !seen_targets.contains(&t) {
+                if !seen_targets[t as usize] {
                     errors.push(SchemaError {
                         code: "module.schema.unhandled-target",
                         path: format!("providers.{}.targets.{}", p.name, t.as_str()),
@@ -853,12 +854,13 @@ impl ModuleSchema {
 
     fn validate_operations(
         &self,
-        type_names: &BTreeSet<String>,
-        slice_names: &BTreeSet<String>,
-        coord_names: &BTreeSet<String>,
+        type_names: &BTreeSet<&str>,
+        slice_names: &BTreeSet<&str>,
+        coord_names: &BTreeSet<&str>,
         errors: &mut Vec<SchemaError>,
     ) {
         let mut op_map: BTreeMap<&str, &OperationDecl> = BTreeMap::new();
+        let mut any_reentrant = false;
         for op in &self.operations {
             if !is_ident(&op.name) || op_map.insert(op.name.as_str(), op).is_some() {
                 errors.push(SchemaError {
@@ -868,7 +870,7 @@ impl ModuleSchema {
                     fix: "rename duplicate or invalid operation names".into(),
                 });
             }
-            if !slice_names.contains(&op.slice) {
+            if !slice_names.contains(op.slice.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.unknown-slice",
                     path: format!("operations.{}.slice", op.name),
@@ -885,7 +887,7 @@ impl ModuleSchema {
                 });
             }
             for coord in &op.coordinators {
-                if !coord_names.contains(coord) {
+                if !coord_names.contains(coord.as_str()) {
                     errors.push(SchemaError {
                         code: "module.schema.unknown-coordinator",
                         path: format!("operations.{}.coordinators", op.name),
@@ -898,17 +900,18 @@ impl ModuleSchema {
                 validate_type_ref(
                     &arg.ty,
                     type_names,
-                    &format!("operations.{}.args.{}", op.name, arg.name),
+                    &|| format!("operations.{}.args.{}", op.name, arg.name),
                     errors,
                 );
             }
             validate_type_ref(
                 &op.result,
                 type_names,
-                &format!("operations.{}.result", op.name),
+                &|| format!("operations.{}.result", op.name),
                 errors,
             );
             for cb in &op.callbacks {
+                any_reentrant |= !cb.allowed_reentrant_ops.is_empty();
                 if cb.budget_ms == 0 {
                     errors.push(SchemaError {
                         code: "module.schema.callback-budget",
@@ -923,23 +926,35 @@ impl ModuleSchema {
                     validate_type_ref(
                         &arg.ty,
                         type_names,
-                        &format!(
-                            "operations.{}.callbacks.{}.args.{}",
-                            op.name, cb.name, arg.name
-                        ),
+                        &|| {
+                            format!(
+                                "operations.{}.callbacks.{}.args.{}",
+                                op.name, cb.name, arg.name
+                            )
+                        },
                         errors,
                     );
                 }
                 validate_type_ref(
                     &cb.result,
                     type_names,
-                    &format!("operations.{}.callbacks.{}.result", op.name, cb.name),
+                    &|| format!("operations.{}.callbacks.{}.result", op.name, cb.name),
                     errors,
                 );
             }
         }
+        if !any_reentrant {
+            return;
+        }
         // Validate statically declared reentrant callback targets form subsets of the outer lease (E2).
         for op in &self.operations {
+            if !op
+                .callbacks
+                .iter()
+                .any(|cb| !cb.allowed_reentrant_ops.is_empty())
+            {
+                continue;
+            }
             let outer_resources: BTreeSet<ResourceKey> = effective_resources(self, op);
             for cb in &op.callbacks {
                 for target_name in &cb.allowed_reentrant_ops {
@@ -986,8 +1001,8 @@ impl ModuleSchema {
 
     fn validate_published_and_streams(
         &self,
-        type_names: &BTreeSet<String>,
-        slice_names: &BTreeSet<String>,
+        type_names: &BTreeSet<&str>,
+        slice_names: &BTreeSet<&str>,
         errors: &mut Vec<SchemaError>,
     ) {
         let mut pseen = BTreeSet::new();
@@ -1000,7 +1015,7 @@ impl ModuleSchema {
                     fix: "rename duplicate or invalid published value".into(),
                 });
             }
-            if !slice_names.contains(&pv.slice) {
+            if !slice_names.contains(pv.slice.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.unknown-slice",
                     path: format!("published_values.{}.slice", pv.name),
@@ -1011,7 +1026,7 @@ impl ModuleSchema {
             validate_type_ref(
                 &pv.ty,
                 type_names,
-                &format!("published_values.{}", pv.name),
+                &|| format!("published_values.{}", pv.name),
                 errors,
             );
         }
@@ -1025,7 +1040,7 @@ impl ModuleSchema {
                     fix: "rename duplicate or invalid stream".into(),
                 });
             }
-            if !slice_names.contains(&st.slice) {
+            if !slice_names.contains(st.slice.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.unknown-slice",
                     path: format!("streams.{}.slice", st.name),
@@ -1056,7 +1071,7 @@ impl ModuleSchema {
             validate_type_ref(
                 &st.item,
                 type_names,
-                &format!("streams.{}.item", st.name),
+                &|| format!("streams.{}.item", st.name),
                 errors,
             );
         }
@@ -1064,8 +1079,8 @@ impl ModuleSchema {
 
     fn validate_views(
         &self,
-        type_names: &BTreeSet<String>,
-        slice_names: &BTreeSet<String>,
+        type_names: &BTreeSet<&str>,
+        slice_names: &BTreeSet<&str>,
         errors: &mut Vec<SchemaError>,
     ) {
         let mut vseen = BTreeSet::new();
@@ -1079,7 +1094,7 @@ impl ModuleSchema {
                     fix: "rename duplicate or invalid view".into(),
                 });
             }
-            if !slice_names.contains(&v.slice) {
+            if !slice_names.contains(v.slice.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.unknown-slice",
                     path: format!("views.{}.slice", v.name),
@@ -1091,7 +1106,7 @@ impl ModuleSchema {
                 validate_type_ref(
                     &prop.ty,
                     type_names,
-                    &format!("views.{}.props.{}", v.name, prop.name),
+                    &|| format!("views.{}.props.{}", v.name, prop.name),
                     errors,
                 );
             }
@@ -1109,7 +1124,7 @@ impl ModuleSchema {
                     validate_type_ref(
                         &arg.ty,
                         type_names,
-                        &format!("views.{}.commands.{}.args.{}", v.name, cmd.name, arg.name),
+                        &|| format!("views.{}.commands.{}.args.{}", v.name, cmd.name, arg.name),
                         errors,
                     );
                 }
@@ -1127,7 +1142,7 @@ impl ModuleSchema {
                 validate_type_ref(
                     &ev.payload,
                     type_names,
-                    &format!("views.{}.events.{}.payload", v.name, ev.name),
+                    &|| format!("views.{}.events.{}.payload", v.name, ev.name),
                     errors,
                 );
             }
@@ -1136,7 +1151,7 @@ impl ModuleSchema {
 
     fn validate_activation_roots(
         &self,
-        slice_names: &BTreeSet<String>,
+        slice_names: &BTreeSet<&str>,
         errors: &mut Vec<SchemaError>,
     ) {
         let mut seen = BTreeSet::new();
@@ -1149,7 +1164,7 @@ impl ModuleSchema {
                     fix: "rename duplicate or invalid activation root".into(),
                 });
             }
-            if !slice_names.contains(&root.slice) {
+            if !slice_names.contains(root.slice.as_str()) {
                 errors.push(SchemaError {
                     code: "module.schema.unknown-slice",
                     path: format!("activation_roots.{}.slice", root.id),
@@ -1194,8 +1209,8 @@ pub fn effective_resources(schema: &ModuleSchema, op: &OperationDecl) -> BTreeSe
 
 fn validate_type_ref(
     ty: &TypeRef,
-    known: &BTreeSet<String>,
-    path: &str,
+    known: &BTreeSet<&str>,
+    path: &dyn Fn() -> String,
     errors: &mut Vec<SchemaError>,
 ) {
     match ty {
@@ -1205,7 +1220,7 @@ fn validate_type_ref(
         } if lo > hi => {
             errors.push(SchemaError {
                 code: "module.schema.range",
-                path: path.into(),
+                path: path(),
                 message: format!("integer min ({lo}) exceeds max ({hi})"),
                 fix: "ensure min <= max".into(),
             });
@@ -1214,7 +1229,7 @@ fn validate_type_ref(
             if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
                 errors.push(SchemaError {
                     code: "module.schema.range",
-                    path: path.into(),
+                    path: path(),
                     message: "float bounds must be finite".into(),
                     fix: "use finite min/max values".into(),
                 });
@@ -1222,7 +1237,7 @@ fn validate_type_ref(
                 if lo > hi {
                     errors.push(SchemaError {
                         code: "module.schema.range",
-                        path: path.into(),
+                        path: path(),
                         message: format!("float min ({lo}) exceeds max ({hi})"),
                         fix: "ensure min <= max".into(),
                     });
@@ -1231,10 +1246,10 @@ fn validate_type_ref(
         }
         TypeRef::Option { inner } => validate_type_ref(inner, known, path, errors),
         TypeRef::List { item, .. } => validate_type_ref(item, known, path, errors),
-        TypeRef::Named { name } if !known.contains(name) => {
+        TypeRef::Named { name } if !known.contains(name.as_str()) => {
             errors.push(SchemaError {
                 code: "module.schema.unknown-type",
-                path: path.into(),
+                path: path(),
                 message: format!("unknown named type {:?}", name),
                 fix: "declare the shape or enum in the same schema".into(),
             });

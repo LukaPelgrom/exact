@@ -2,6 +2,7 @@
 //! @ref LLP 1016 D6 / LLP 1018 D3. Presenter and device grants remain
 //! with their owning executors, exactly as `io_grants` treats them.
 pub use exact_grants::{is_service_type, DEVELOPMENT, LOCAL_NETWORK};
+use std::fmt::Write as _;
 
 /// A grant spec that parsed: its lines, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,17 +89,19 @@ pub fn parse_with(spec: &str, link: GrantsLink) -> Result<Grants<'_>, Vec<String
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(why) = own(line)
+        let is_process = exact_grants::process::is_process_line(line);
+        let is_own = is_process || own_non_process(line);
+        if let Some(why) = is_own
             .then(|| listen_refusal(line).or_else(|| launch_refusal(line)))
             .flatten()
         {
             errors.push(format!("line {}: {why}", index + 1));
-        } else if exact_grants::process::is_process_line(line) {
+        } else if is_process {
             match exact_grants::process::validate(line) {
                 Ok(()) => lines.push(line),
                 Err(error) => errors.push(format!("line {}: {error}", index + 1)),
             }
-        } else if own(line) {
+        } else if is_own {
             lines.push(line);
         } else {
             let read = match link {
@@ -180,10 +183,13 @@ pub fn admitting<'a>(spec: &'a str, scope: Option<&'a str>, url: &str) -> Option
 /// all the parser does, and more where a backslash ends a special URL's
 /// authority before an `@`.
 pub fn redacted(url: &str) -> (String, bool) {
-    let url: String = url
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
+    let clean;
+    let url = if url.contains(['\t', '\n', '\r']) {
+        clean = url.replace(['\t', '\n', '\r'], "");
+        clean.as_str()
+    } else {
+        url
+    };
     let url = url.split(['?', '#']).next().unwrap_or_default();
     let Some((scheme, rest)) = url.split_once(':') else {
         return (url.to_owned(), false);
@@ -192,7 +198,7 @@ pub fn redacted(url: &str) -> (String, bool) {
     let slashes = &rest[..rest.len() - authority.len()];
     let end = authority.find('/').unwrap_or(authority.len());
     match authority[..end].rfind('@') {
-        Some(at) => (format!("{scheme}:{slashes}{}", &authority[at + 1..]), true),
+        Some(at) => ([scheme, ":", slashes, &authority[at + 1..]].concat(), true),
         None => (url.to_owned(), false),
     }
 }
@@ -234,19 +240,25 @@ pub fn refusal(errors: &[String]) -> String {
 /// checks (LLP 1133.005 D11), and `env.launch`, which the data executor
 /// reads ([`launch_names`]).
 pub fn own(line: &str) -> bool {
+    exact_grants::process::is_process_line(line) || own_non_process(line)
+}
+
+fn own_non_process(line: &str) -> bool {
+    let trimmed = line.trim_start();
     line == "doc.keep"
-        || exact_grants::process::is_process_line(line)
-        || line.starts_with("net.dns-sd ")
-        || line.split_whitespace().next() == Some("net.listen")
         || line == "browser.automation"
         || line == "payment.google-pay"
+        || line.starts_with("net.dns-sd ")
         || line.starts_with("payment.apple-pay ")
         || line.starts_with("surface.read ")
         || line.starts_with("surface.write ")
-        || line.trim_start().starts_with("device.")
-        || line.trim_start().starts_with("runtime.")
         || line.starts_with("auth.")
-        || line.split_whitespace().next() == Some(LAUNCH)
+        || trimmed.starts_with("device.")
+        || trimmed.starts_with("runtime.")
+        || matches!(
+            trimmed.split_whitespace().next(),
+            Some("net.listen" | LAUNCH)
+        )
 }
 
 /// A setting a launch may give (LLP 1153.002 D2): `env.launch <NAME>`, one
@@ -358,7 +370,6 @@ fn quote(text: &str, out: &mut String) {
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
             c if c <= '\u{1f}' => {
-                use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -387,7 +398,7 @@ fn grant_json(grant: &exact_grants::Grant, out: &mut String) {
             out.push(',');
             quote(&origin.host, out);
             out.push(',');
-            out.push_str(&origin.port.to_string());
+            let _ = write!(out, "{}", origin.port);
             out.push(']');
         }
         Grant::FetchLocalNetwork { loopback } | Grant::WebSocketLocalNetwork { loopback } => {
@@ -515,7 +526,7 @@ fn grant_json(grant: &exact_grants::Grant, out: &mut String) {
     }
 }
 
-fn seal(text: &str) -> String {
+fn seal(text: &str) -> u64 {
     // An integrity marker, not a sandbox boundary: app code is the page. It
     // distinguishes Rust parser output from a merely plausible object.
     let mut hash = 0xcbf29ce484222325_u64;
@@ -523,20 +534,22 @@ fn seal(text: &str) -> String {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{hash:016x}")
+    hash
 }
 
 /// A sealed, typed grant set for browser matchers. This is the only producer
 /// of runtime grant objects on either web target.
 pub fn normalized_json(spec: &str) -> String {
     let (lines, error) = normalized(spec);
-    let mut body = String::from("{\"version\":1,\"entries\":[");
+    // Estimate the sealed envelope, a [1,"",null,null] row and both forms of each grant.
+    let mut body = String::with_capacity(65 + 17 * lines.len() + 2 * spec.len());
+    body.push_str("{\"version\":1,\"entries\":[");
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             body.push(',');
         }
         body.push('[');
-        body.push_str(&line.number.to_string());
+        let _ = write!(body, "{}", line.number);
         body.push(',');
         quote(&line.source, &mut body);
         body.push(',');
@@ -559,9 +572,7 @@ pub fn normalized_json(spec: &str) -> String {
     body.push('}');
     let marker = seal(&body);
     body.pop();
-    body.push_str(",\"seal\":");
-    quote(&marker, &mut body);
-    body.push('}');
+    let _ = write!(body, ",\"seal\":\"{marker:016x}\"}}");
     body
 }
 

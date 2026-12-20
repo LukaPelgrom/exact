@@ -1,10 +1,11 @@
 //! A development publication keeps the positions of its editable CSS declarations.
+use crate::plan::style_literal as value;
 use crate::{census::Census, paint_ranges::Shift, plan::Plan as WebPlan};
 use exact_kernel_style::{
     style::theme::{self, Kind},
     Color, StyleId,
 };
-use exact_plan::{BindingKind, BindingsRow, Code, Opcode, Operand, Plan, StrId, Value};
+use exact_plan::{BindingKind, BindingsRow, Code, Operand, Plan, StrId, Value};
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -328,19 +329,6 @@ pub(crate) fn eligible(row: &BindingsRow) -> bool {
         )
 }
 
-fn value(plan: &Plan, code: Code) -> Option<Value> {
-    let mut ops = exact_plan::bytecode::instructions(plan.code(code));
-    let value = ops.next()?.ok()?;
-    if ops.next()?.ok()?.op != Opcode::Return || ops.next().is_some() {
-        return None;
-    }
-    match value.op {
-        Opcode::Number => Some(Value::Number(value.number)),
-        Opcode::Str => Some(Value::str(plan.str(StrId(value.args[0] as u32)))),
-        _ => None,
-    }
-}
-
 fn literal(plan: &Plan, row: BindingsRow) -> Option<Value> {
     if !eligible(&row) {
         return None;
@@ -445,16 +433,16 @@ fn token_reader(
 }
 
 fn same_code(old: &Plan, before: Code, new: &Plan, after: Code, same_strings: bool) -> bool {
-    let a = old.code(before);
-    let start = after.offset as usize;
-    let Some(b) = new.code.get(start..start + after.len as usize) else {
+    if u64::from(after.offset) + u64::from(after.len) > new.code_len() as u64 {
         return false;
-    };
+    }
+    let a = old.code_at(before);
+    let b = new.code_at(after);
     if same_strings {
         return a == b;
     }
-    let a = exact_plan::bytecode::instructions(a);
-    let b = exact_plan::bytecode::instructions(b);
+    let a = exact_plan::bytecode::instructions(&a);
+    let b = exact_plan::bytecode::instructions(&b);
     a.zip(b).all(|(a, b)| {
         let (Ok(a), Ok(b)) = (a, b) else { return false };
         a.op == b.op
@@ -474,8 +462,8 @@ fn same_code(old: &Plan, before: Code, new: &Plan, after: Code, same_strings: bo
 /// string universe makes the unused literals immaterial. Code and theme values are
 /// compared separately, since the generated structure excludes theme values.
 fn same_tables(mut old: Plan, mut next: Plan, same_strings: bool, #[cfg(test)] seed: Seed) -> bool {
-    old.code = Default::default();
-    next.code = Default::default();
+    old.replace_code(Vec::new());
+    next.replace_code(Vec::new());
     #[cfg(test)]
     if seed == Seed::SkipNodes {
         next.nodes.clone_from(&old.nodes);

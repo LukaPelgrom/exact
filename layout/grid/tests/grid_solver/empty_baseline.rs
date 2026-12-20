@@ -62,6 +62,38 @@ fn empty_aware_registry() -> SolverRegistry {
     reg
 }
 
+#[test]
+fn projected_subgrid_edges_do_not_supply_the_parents_baselines() {
+    for budget in [1, u32::MAX] {
+        let style = source(vec![length(45.)], vec![length(30.); 3]);
+        let (mut tree, root, items) = fixture(style, 2);
+        let mut wrapper = source(vec![], vec![]);
+        wrapper.grid_item.placement = [place(Some(0), 1), place(Some(0), 3)];
+        wrapper.grid_container.projected_subgrid = true;
+        tree.set_style(items[0], wrapper.clone());
+        let mut child = BoxStyle::default();
+        child.grid_item.placement = [place(Some(0), 1), place(Some(1), 1)];
+        child.size[1] = LengthValue::Px(13.);
+        tree.set_style(items[1], child);
+        let mut job = LayoutReleases::default().into_job(1, 1, tree, empty_aware_registry());
+        let check = |job: &mut LayoutJob, edge| {
+            let (id, _, spent) = run(job, root, budget);
+            assert!(spent <= budget);
+            let fragment = job.arena().get(id);
+            assert_eq!(fragment.size.height, px(90));
+            assert_eq!(fragment.baselines.first, Some(px(edge)));
+            assert_eq!(fragment.baselines.last, Some(px(edge)));
+        };
+        check(&mut job, 43);
+        wrapper.grid_container.projected_subgrid = false;
+        assert_eq!(
+            job.write(move |tree| tree.set_style(items[0], wrapper)),
+            WriteDisposition::Applied
+        );
+        check(&mut job, 90);
+    }
+}
+
 /// W1 verification: empty grid items synthesize a baseline at their border-box
 /// block-end edge (`size[1]`) across contribution (`record_contribution`), shared
 /// row ascent (`record_layout`), and placement (`place_child`), matching Chrome 156
@@ -185,4 +217,24 @@ fn last_baseline_shares_the_orthogonal_border_edge_unless_a_margin_is_auto() {
     assert_eq!(items[0].0.y, px(80));
     assert_eq!(items[1].0.y, px(72));
     assert_eq!(items[2].0.y, px(84));
+}
+
+#[test]
+fn empty_grid_padding_uses_the_parents_inline_axis() {
+    for budget in [1, u32::MAX] {
+        let mut parent = source(vec![length(80.)], vec![length(40.)]);
+        parent.writing.mode = WritingMode::VerticalRl;
+        let (mut tree, root, items) = fixture(parent, 1);
+        let mut child = source(vec![], vec![]);
+        child.padding = [LengthValue::Percent(0.125); 4];
+        tree.set_style(items[0], child);
+        let mut job = LayoutReleases::default().into_job(1, 1, tree, registry());
+        let (id, _, _) = run(&mut job, root, budget);
+        let cell = job.arena().get(id).children.get(0).unwrap().fragment;
+        assert_eq!(
+            job.arena().get(cell).padding.left,
+            px(10),
+            "budget {budget}"
+        );
+    }
 }

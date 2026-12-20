@@ -15,7 +15,12 @@ pub(crate) fn link_named_board(compile: &mut Command, ws: &Path, work: &Path, ro
                 adapter,
                 "ExactClipboardSession(sessionId: session, pasteboardName: fixtureBoardName,",
             )
-            .replace(activity, "fixtureAppActive && window.isVisible"),
+            .replace(activity, "fixtureAppActive && window.isVisible")
+            .replace(
+                "NSApp.activate(ignoringOtherApps: true)",
+                "fixtureActivationRequested = true",
+            )
+            + "\nvar fixtureActivationRequested = false\n",
     )
     .unwrap();
     compile

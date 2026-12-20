@@ -4,19 +4,15 @@ use exact_op::{Outcome, Request};
 use serde_json::Value;
 
 pub fn test(request: &Request) -> Outcome {
-    exact_session::cli::test_with_builder(request, |app, declarations, expected| {
-        exact_js_ts_build::app_bytecode(
-            app,
-            declarations,
-            expected,
-            exact_js_ts_build::BuildMode::Development {
-                skip_typecheck: false,
-            },
-        )
-    })
+    exact_session::cli::test_with_builder(request, crate::APP_BUILDER)
 }
 
 pub fn verify(request: &Request) -> Outcome {
+    if let Some(out) = super::check::configured(request, "app.contract", false) {
+        if out.result["ok"] != true {
+            return Outcome::refused(out.findings);
+        }
+    }
     with_replays(exact_session::cli::verify(request))
 }
 

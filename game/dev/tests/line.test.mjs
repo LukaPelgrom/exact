@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { stat, utimes } from 'node:fs/promises';
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BODIES, main as command, NAMES } from '../tool.mjs';
+import { BODIES, main as command, NAMES, stripPublishedBanner } from '../tool.mjs';
 import { assertLock, cargoEnv, engineState, holds, INPUTS, OUTPUTS, readGame, Refusal } from '../line.mjs';
 import { gained, scaffold as copy } from '../new.mjs';
 import { apart, copiedLock, ENGINE, git, scratch, scratched, scratchEngine, unconfigured } from './games.mjs';
@@ -278,7 +278,7 @@ describe('law 2: the engine line holds', () => {
   });
 
   test('test and prove give Cargo the game\'s target directory and the flags they state, whatever the environment held, and prove runs three histories a leg', async () => {
-    const { at, game } = fresh(), stubs = join(at, 'stubs'), trace = join(at, 'trace'), module = join(at, 'module.wasm');
+    const { at, engine, game } = fresh(), stubs = join(at, 'stubs'), trace = join(at, 'trace'), module = join(at, 'module.wasm');
     const stub = (name, text) => { mkdirSync(stubs, { recursive: true }); writeFileSync(join(stubs, name), `#!/bin/sh\n${text}`, { mode: 0o755 }); };
     const said = 'printf \'%s|%s|%s|%s|%s\\n\' "$1" "${CARGO_TARGET_DIR-unset}" "$(printf %s "${CARGO_ENCODED_RUSTFLAGS-unset}" | tr \'\\037\' +)" "${RUSTFLAGS-unset}" "${RUSTUP_TOOLCHAIN-unset}" >> "$TRACE"\n';
     const artifact = { reason: 'compiler-artifact', target: { name: 'skiff', kind: ['cdylib'] }, filenames: [module] };
@@ -292,8 +292,15 @@ ${said.replace('"$1"', '"cargo $1 $history"')}case "$*" in
   *" -- "*) echo '0 0x1234 0x5678';;
 esac
 `);
-    stub('bun', `case "$1" in */line.mjs|*/artifact.mjs) exec "${process.execPath}" "$@";; */optimizer.mjs) exit 0;; esac\necho "wasm \${4:-run}" >> "$TRACE"\necho '0 0x1234 0x5678'\n`);
-    stub('uname', 'echo arm64\n');
+    writeFileSync(join(engine, 'game/scripts/optimizer.mjs'), '');
+    writeFileSync(join(engine, 'game/scripts/architectures.mjs'), `
+      import { appendFileSync } from 'node:fs';
+      appendFileSync(process.env.TRACE, 'wasm ' + (process.argv[4] ?? 'run') + '\\n');
+      console.log('0 0x1234 0x5678');
+    `);
+    git(engine, 'add', 'game/scripts');
+    git(engine, 'commit', '-q', '-m', 'stand in for the optimizer and Wasm drive');
+    edit(join(game, 'Cargo.toml'), readGame(game).line, git(engine, 'rev-parse', 'HEAD').trim());
     stub('arch', 'exit 1\n');
     writeFileSync(module, 'module');
     const env = { PATH: `${stubs}:${process.env.PATH}`, CARGO_HOME: unconfigured, RUSTUP_TOOLCHAIN: 'nightly', TRACE: trace, GAME: game, RUSTFLAGS: '-C target-cpu=native', CARGO_TARGET_DIR: '/elsewhere', CARGO_ENCODED_RUSTFLAGS: '--cfg\x1fother' };
@@ -305,12 +312,12 @@ esac
     assert.deepEqual(proof, [...['write', 'run', 'loaded', 'restarted'].map(mode => `cargo run ${mode}|${own}`), `cargo build |${target}|--cfg+exact_architecture|unset|unset`, ...['run', 'loaded', 'restarted', 'run', 'loaded', 'restarted'].map(history => `wasm ${history}`)]);
     // By the script alone, given the game's directory, the environment is the same.
     const alone = await traced(async () => {
-      const child = Bun.spawn(['sh', join(ENGINE, 'game/scripts/architectures'), '--game', game, 'skiff', 'drive'], { stdout: 'pipe', stderr: 'pipe', env });
+      const child = Bun.spawn([process.execPath, join(engine, 'game/scripts/architectures'), '--game', game, 'skiff', 'drive'], { stdout: 'pipe', stderr: 'pipe', env });
       assert.equal(await child.exited, 0, await new Response(child.stderr).text());
     });
     assert.deepEqual(alone, [`cargo run write|${own}`, `cargo run run|${own}`, `cargo build |${target}|--cfg+exact_architecture|unset|unset`, 'wasm run', 'wasm run']);
     git(join(game, 'engine'), 'commit', '-q', '--allow-empty', '-m', 'another');
-    const refused = Bun.spawnSync(['sh', join(ENGINE, 'game/scripts/architectures'), '--game', game, 'skiff', 'drive'], { env });
+    const refused = Bun.spawnSync([process.execPath, join(engine, 'game/scripts/architectures'), '--game', game, 'skiff', 'drive'], { env });
     assert.notEqual(refused.exitCode, 0);
     assert.match(refused.stderr.toString(), /the engine checkout is at .* and Cargo.toml names/);
     assert.deepEqual(read(trace).trim().split('\n'), alone, 'direct proof refused before building into the recorded pin');
@@ -364,7 +371,9 @@ describe('the launcher and the engine command', () => {
   test('the launcher runs the engine\'s tool through the link, and a refusal is one line with its fix and exit 2', () => {
     const { engine, game } = fresh();
     const guide = launch(game, 'guide');
-    assert.deepEqual([guide.code, guide.err, guide.out], [0, '', read(engine, 'game/GUIDE.md')]);
+    const expectedGuide = stripPublishedBanner(read(engine, 'game/GUIDE.md'));
+    assert.deepEqual([guide.code, guide.err, guide.out], [0, '', expectedGuide]);
+    assert.equal(guide.out.includes('Published on exact.expo.dev'), false);
     assert.deepEqual(launch(game, 'play'), { code: 2, out: '', err: 'refused: game has no command "play"; fix: usage: game new <dir> [--starter <kind>] [--member] | game [--dir <game>] test [filter] | prove | inspect | ship [--webgpu hardware|software] | dev | guide | engine --at <path> | engine <commit>\n' });
     for (const flags of [['--webgpu'], ['--webgpu', 'typo'], ['--gpu', 'hardware'], ['--webgpu', 'hardware', '--record']]) {
       const run = launch(game, 'ship', ...flags);

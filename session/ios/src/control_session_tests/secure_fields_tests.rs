@@ -1,5 +1,39 @@
 use super::{fs, json, launch_isolated, root, Value};
+use crate::Ios;
+use exact_session_host::{Answered, Host, JournalDisposition, Record, Verdict};
 use std::path::{Path, PathBuf};
+
+fn write_app(out: &Path, source: &str) -> PathBuf {
+    let app = out.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::copy(root().join("apps/hello/app.json"), app.join("app.json")).unwrap();
+    fs::write(app.join("app.contract"), source).unwrap();
+    app
+}
+
+fn open(host: &mut Ios) {
+    let opened = host.send(Record::Open("/".into())).result.unwrap();
+    assert!(matches!(opened, Answered::Opened(Ok(_))));
+}
+
+fn type_text(host: &mut Ios, id: &str, text: &str) -> JournalDisposition {
+    let receipt = host.send_journaled(Record::Type {
+        test_id: id.into(),
+        text: text.into(),
+    });
+    let Ok(Answered::Input { verdict, .. }) = receipt.answer.result else {
+        panic!("UIKit did not answer the edit for {id}");
+    };
+    assert_eq!(verdict, Verdict::Accepted);
+    receipt.disposition
+}
+
+fn read(host: &mut Ios, id: &str) -> Vec<String> {
+    let Answered::Texts(texts) = host.send(Record::Texts(id.into())).result.unwrap() else {
+        panic!("the listener did not read {id}");
+    };
+    texts
+}
 
 #[test]
 #[ignore = "keeps UIKit marked text private through Reveal on an owned simulator"]
@@ -10,9 +44,6 @@ fn secure_marked_draft_settles_through_the_listener() {
 }
 
 fn marked_draft_through_listener(reader: &str) {
-    use crate::Ios;
-    use exact_session_host::{Answered, Host, Record, Verdict};
-
     const SAMPLE: &str = "Marked-7c9f";
     const FINAL: &str = "Committed-Marked-7c9f";
     let out = root().join(format!(
@@ -24,33 +55,11 @@ fn marked_draft_through_listener(reader: &str) {
     let mut host = launch_isolated(&name, &app, &out).unwrap();
     host.seed = "field-holds-composition".into();
     host.send(Record::Relaunch).result.unwrap();
-    assert!(matches!(
-        host.send(Record::Open("/".into())).result.unwrap(),
-        Answered::Opened(Ok(_))
-    ));
-    let type_marked = |host: &mut Ios, id: &str, text: &str| {
-        let answer = host.send(Record::Type {
-            test_id: id.into(),
-            text: text.into(),
-        });
-        assert!(
-            matches!(
-                answer.result,
-                Ok(Answered::Input {
-                    verdict: Verdict::Accepted,
-                    ..
-                })
-            ),
-            "UIKit did not capture marked text for {id}: {answer:?}"
-        );
-    };
-    let read = |host: &mut Ios, id: &str| {
-        let Answered::Texts(texts) = host.send(Record::Texts(id.into())).result.unwrap() else {
-            panic!("the listener did not read {id}");
-        };
-        texts
-    };
-    type_marked(&mut host, "editor", SAMPLE);
+    open(&mut host);
+    // Mount the keyboard before starting a marked draft in the secure field.
+    type_text(&mut host, "other", "Marked-setup");
+    assert_eq!(read(&mut host, "model"), [":0"]);
+    type_text(&mut host, "editor", SAMPLE);
     let pending = if reader == "input" {
         format!("{SAMPLE}:1")
     } else {
@@ -61,49 +70,46 @@ fn marked_draft_through_listener(reader: &str) {
     assert_eq!(read(&mut host, "mode"), ["Revealed"]);
     assert_eq!(read(&mut host, "model"), [pending]);
     let expected_turns = if reader == "input" {
-        type_marked(&mut host, "editor", FINAL);
+        type_text(&mut host, "editor", FINAL);
         assert_eq!(read(&mut host, "model"), [format!("{FINAL}:2")]);
         2
     } else {
-        type_marked(&mut host, "other", "Marked-blur");
+        type_text(&mut host, "other", "Marked-blur");
         assert_eq!(read(&mut host, "model"), [format!("{SAMPLE}:1")]);
         1
     };
 
     let line = crate::exchange_line(&mut host.stream, &json!({"texts": "model"})).unwrap();
     let reply: Value = serde_json::from_slice(&line).unwrap();
-    let turns: Vec<_> = reply["captureTurns"]
+    let turns = reply["captureTurns"]
         .as_array()
-        .unwrap_or_else(|| panic!("the listener needs a turn record: {}", reply["error"]))
-        .iter()
-        .filter(|row| row["cause"]["Event"].get("Text").is_some())
-        .collect();
-    assert_eq!(turns.len(), expected_turns, "{reader} text turns");
-    let octets = SAMPLE
-        .as_bytes()
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    for (index, turn) in turns.iter().enumerate() {
-        assert_eq!(turn["verdict"], "Accepted");
+        .unwrap_or_else(|| panic!("the listener needs a turn record: {}", reply["error"]));
+    let bytes = json!(SAMPLE.as_bytes()).to_string();
+    let mut count = 0;
+    for turn in turns {
+        let event = &turn["cause"]["Event"];
+        if let Some(edit) = event
+            .get("Text")
+            .or_else(|| event["Shown"]["input"].get("Text"))
+        {
+            count += 1;
+            assert_eq!(turn["verdict"], "Accepted");
+            assert!(edit["text"] == "", "the {reader} edit retained text");
+        }
         for part in ["cause", "writes"] {
             let value = turn[part].to_string();
             assert!(
-                !value.contains(SAMPLE) && !value.contains(&octets),
-                "the {reader} marked draft leaked into accepted turn {}'s {part}",
-                index + 1
+                !value.contains(SAMPLE) && !value.contains(bytes.trim_matches(['[', ']'])),
+                "the {reader} marked draft leaked into {part}",
             );
         }
     }
+    assert_eq!(count, expected_turns, "{reader} text turns");
     eprintln!("resident {reader}: {expected_turns} accepted private text turns");
     host.send(Record::Close).result.unwrap();
 }
 
 fn secure_editor_fixture(out: &Path, reader: &str) -> PathBuf {
-    let app = out.join("app");
-    fs::create_dir_all(&app).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), app.join("app.json")).unwrap();
     let source = r#"component App
   state saved = ""
   state changes = 0
@@ -122,19 +128,12 @@ fn secure_editor_fixture(out: &Path, reader: &str) -> PathBuf {
       text (revealed ? "Revealed" : "Secure") testId="mode"
 "#;
     assert_eq!(source.matches("READER").count(), 1);
-    fs::write(
-        app.join("app.contract"),
-        source.replacen("READER", reader, 1),
-    )
-    .unwrap();
-    app
+    write_app(out, &source.replacen("READER", reader, 1))
 }
 
 #[test]
 #[ignore = "awaited privacy check for a held draft and a live composition after Reveal"]
 fn revealed_held_capture_masks_listener_replies() {
-    use exact_session_host::{Answered, Host, Record, Verdict};
-
     let mut findings = Vec::new();
     for (reader, sample) in [
         ("change", "Held-reply-431f"),
@@ -148,35 +147,20 @@ fn revealed_held_capture_masks_listener_replies() {
             host.seed = "field-holds-composition".into();
             host.send(Record::Relaunch).result.unwrap();
         }
-        assert!(matches!(
-            host.send(Record::Open("/".into())).result.unwrap(),
-            Answered::Opened(Ok(_))
-        ));
-        let edit = |host: &mut crate::Ios, text: String| {
-            assert!(matches!(
-                host.send(Record::Type {
-                    test_id: "editor".into(),
-                    text
-                })
-                .result
-                .unwrap(),
-                Answered::Input {
-                    verdict: Verdict::Accepted,
-                    ..
-                }
-            ));
-        };
-        edit(&mut host, sample.into());
+        open(&mut host);
+        type_text(&mut host, "editor", sample);
         host.send(Record::Press("reveal".into())).result.unwrap();
-        assert!(matches!(
-            host.send(Record::Texts("mode".into())).result.unwrap(),
-            Answered::Texts(texts) if texts == ["Revealed"]
-        ));
-        edit(&mut host, format!("{sample}x"));
-        let Answered::Texts(texts) = host.send(Record::Texts("editor".into())).result.unwrap()
-        else {
-            panic!("the listener needs a Texts reply");
-        };
+        assert_eq!(read(&mut host, "mode"), ["Revealed"]);
+        let start = host.journal.len();
+        let disposition = type_text(&mut host, "editor", &format!("{sample}x"));
+        if disposition != JournalDisposition::SecureType
+            || !matches!(&host.journal[start..], [crate::replay::Entry::SecureType])
+        {
+            findings.push(format!(
+                "{reader}: the edit after Reveal needs a secure marker"
+            ));
+        }
+        let texts = read(&mut host, "editor");
         if texts != ["•••"] {
             findings.push(format!("{reader}: Texts must mask the held editor"));
         }
@@ -203,9 +187,6 @@ fn revealed_held_capture_masks_listener_replies() {
 #[test]
 #[ignore = "reads secure field replies through an owned UIKit simulator"]
 fn secure_platform_reply_cells() {
-    use crate::Ios;
-    use exact_session_host::{Answered, Host, Record};
-
     fn field_reply(answer: &Answered) -> Option<String> {
         match answer {
             Answered::Texts(_) | Answered::ReplayDrafts(_) => {
@@ -241,11 +222,8 @@ fn secure_platform_reply_cells() {
 
     const SECRET: &str = "sample-private-value";
     let out = root().join(format!("target/resident-privacy-{}", std::process::id()));
-    let app = out.join("app");
-    fs::create_dir_all(&app).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), app.join("app.json")).unwrap();
-    fs::write(
-        app.join("app.contract"),
+    let app = write_app(
+        &out,
         r#"component App
   state saved = ""
   state revealed = false
@@ -258,9 +236,9 @@ fn secure_platform_reply_cells() {
       input type=(revealed ? "text" : "password") value=saved input=store testId="editor" aria-label="Editor"
       button "Reveal" press=reveal testId="reveal"
       text (revealed ? "Revealed" : "Secure") testId="mode"
+      textarea value=(revealed ? "C🌊b" : "B🌊c") testId="note" aria-label="Note"
 "#,
-    )
-    .unwrap();
+    );
     let mut host = launch_isolated("secure-platform-replies", &app, &out).unwrap();
     let mut checked = 0;
     for seed in ["", "queues-reveal-before-capture", "unmasks-captured-field"] {
@@ -270,29 +248,21 @@ fn secure_platform_reply_cells() {
             host.seed = seed.into();
             host.send(Record::Relaunch).result.unwrap();
         }
-        assert!(matches!(
-            host.send(Record::Open("/".into())).result,
-            Ok(Answered::Opened(Ok(_)))
-        ));
-        let mode = |host: &mut Ios, expected: &str| {
-            assert!(matches!(
-                host.send(Record::Texts("mode".into())).result,
-                Ok(Answered::Texts(texts)) if texts == [expected]
-            ));
+        open(&mut host);
+        let check = |host: &mut Ios, secret| {
+            let (mode, note) = if secret {
+                ("Secure", "B🌊c")
+            } else {
+                ("Revealed", "C🌊b")
+            };
+            assert_eq!(read(host, "mode"), [mode]);
+            assert_eq!(read(host, "note"), [note]);
+            assert_eq!(read(host, "").iter().filter(|v| *v == note).count(), 1);
+            note
         };
-        mode(&mut host, "Secure");
+        check(&mut host, true);
         let journal_start = host.journal.len();
-        assert!(matches!(
-            host.send(Record::Type {
-                test_id: "editor".into(),
-                text: SECRET.into(),
-            })
-            .result,
-            Ok(Answered::Input {
-                verdict: exact_engine_api::Verdict::Accepted,
-                ..
-            })
-        ));
+        type_text(&mut host, "editor", SECRET);
         assert!(matches!(
             &host.journal[journal_start..],
             [crate::replay::Entry::SecureType]
@@ -311,14 +281,7 @@ fn secure_platform_reply_cells() {
             if stage == "revealed" {
                 host.send(Record::Press("reveal".into())).result.unwrap();
             }
-            mode(
-                &mut host,
-                if stage == "secure" {
-                    "Secure"
-                } else {
-                    "Revealed"
-                },
-            );
+            let note = check(&mut host, stage == "secure");
             let mut record = |name, value: String| {
                 let cell = format!("{stage}/{name}");
                 let leaked = value.contains(SECRET);
@@ -346,8 +309,9 @@ fn secure_platform_reply_cells() {
             let Answered::ReplayDrafts(drafts) = drafts else {
                 panic!("no drafts reply")
             };
-            assert_eq!(drafts.fields.len(), 1);
-            let witness = drafts.fields.into_values().next().unwrap();
+            assert_eq!(drafts.fields.len(), 2);
+            assert_eq!(drafts.fields.values().filter(|v| *v == note).count(), 1);
+            let witness = drafts.fields.into_values().find(|v| v != note).unwrap();
             if !exposes {
                 assert!(witness.starts_with('\0'));
             }
@@ -388,73 +352,85 @@ fn secure_platform_reply_cells() {
 }
 
 #[test]
-#[ignore = "awaited: a refused open after secure typing keeps the accepted iOS session usable"]
-fn refused_open_after_secure_typing_keeps_the_live_session() {
-    use crate::Ios;
-    use exact_session_host::{Answered, Host, Record, Verdict};
+#[ignore = "checks router and frame refusals on an owned UIKit simulator"]
+fn refused_open_after_secure_typing_respects_the_checkpoint() {
+    use exact_session_host::{HostedCalls, ReplayCheck};
 
     let out = root().join(format!(
         "target/resident-secure-open-{}",
         std::process::id()
     ));
-    let app = out.join("app");
-    fs::create_dir_all(&app).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), app.join("app.json")).unwrap();
-    fs::write(
-        app.join("app.contract"),
+    let app = write_app(
+        &out,
         r#"routes nav
   home "/"
   invalid "/invalid"
 component App
   state saved = ""
+  state returns = 0
   action store(value: string)
     saved = value
+  action navigate(url: string)
+    returns = url == "/" && saved != "" ? returns + 1 : returns
+    saved = url == "/" && saved == "erase-on-return" ? "" : saved
+    nav = go(nav, url)
   view
-    main navigationBack="back" width="100%" height="100%"
+    main navigationKey=`${top(nav).id}` navigate=navigate navigationBack="back" width="100%" height="100%"
       for e in stack(nav) key=e.id
         column navigationKey=`${e.id}` navigationScroll="content" navigationBar="none" width="100%" height="100%"
           if e.name == "home"
             scroll id="content" flex=1
-              input type="password" value=saved input=store testId="editor" aria-label="Editor"
+              input type="password" width="100%" value=saved input=store testId="editor" aria-label="Editor"
+              text saved == "" ? "Empty" : "Saved" testId="status"
+              text `Returns ${returns}` testId="returns"
           else
             scroll id="content" height=100
             scroll id="content" height=100
 "#,
-    )
-    .unwrap();
+    );
     let mut host = Ios::launch("secure-open", &app, &out).unwrap();
-    assert!(matches!(
-        host.send(Record::Open("/".into())).result,
-        Ok(Answered::Opened(Ok(_)))
-    ));
-    assert!(matches!(
-        host.send(Record::Type {
-            test_id: "editor".into(),
-            text: "sample-private-value".into(),
-        })
-        .result,
-        Ok(Answered::Input {
-            verdict: Verdict::Accepted,
-            ..
-        })
-    ));
-    assert!(matches!(
-        host.journal.last(),
-        Some(crate::replay::Entry::SecureType)
-    ));
-    let refusal = host
-        .send(Record::Open("/invalid".into()))
-        .result
-        .unwrap_err();
-    assert!(
-        refusal
+    open(&mut host);
+    let home = host.replay_point();
+    for sample in ["keep-on-return", "erase-on-return"] {
+        type_text(&mut host, "editor", sample);
+        assert_eq!(host.journal.last(), Some(&crate::replay::Entry::SecureType));
+        let before = (host.pid, host.replay_point(), host.at);
+
+        // A router refusal hasn't run the handler. The accepted draft is still live.
+        let malformed = host.send(Record::Open("/%zz".into()));
+        assert!(matches!(malformed.result, Ok(Answered::Opened(Err(_)))));
+        assert!(matches!(host.send(Record::Url).result, Ok(Answered::Url(url)) if url == "/"));
+        assert_eq!(read(&mut host, "status"), ["Saved"]);
+        assert_eq!(read(&mut host, "returns"), ["Returns 0"]);
+        assert_eq!(before, (host.pid, host.replay_point(), host.at));
+
+        // A frame refusal follows the handler. Even a handler that keeps the field
+        // can change other state on return to the accepted URL.
+        let receipt = host.send_journaled(Record::Open("/invalid".into()));
+        assert_eq!(receipt.disposition, JournalDisposition::Omit);
+        let error = receipt.answer.result.unwrap_err();
+        assert_eq!(error.id, "session.refused");
+        assert!(!error.message.contains(sample));
+        assert!(error
             .message
-            .contains("navigationScroll `content` names 2 nodes"),
-        "{refusal:?}"
-    );
-    let current = host.send(Record::Url);
-    assert!(
-        matches!(&current.result, Ok(Answered::Url(url)) if url == "/"),
-        "the accepted session is unusable after the refused open: {current:?}; {refusal:?}"
-    );
+            .contains("navigationScroll `content` names multiple nodes in its route"));
+        assert!(error
+            .message
+            .contains("reopen a checkpoint before the first secure edit"));
+        assert_eq!(before, (host.pid, host.replay_point(), host.at));
+        assert!(host.stream.is_none());
+
+        let restored = host
+            .reopen(
+                home,
+                ReplayCheck {
+                    reached: &|_, _| Ok(()),
+                    texts: &[],
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.url, "/");
+        assert_eq!(read(&mut host, "status"), ["Empty"]);
+        assert_eq!(host.replay_point(), home);
+    }
 }

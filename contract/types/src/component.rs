@@ -9,6 +9,7 @@ use super::{
 mod derives;
 
 use crate::calls::{Handlers, CAPTURE};
+pub(super) use contract_syntax::first_free;
 use contract_syntax::inline::calls::shown;
 use contract_syntax::{Binding, Component, Expanded, Expr, Node, Owner, Param, Span, Stmt};
 use std::{collections::BTreeMap, sync::Arc};
@@ -202,6 +203,16 @@ pub(crate) fn check_component_with(
     check_component_expanded(c, types, &expansion, inferred, sink)
 }
 
+pub(super) fn declaration_count(c: &Component) -> usize {
+    c.props.len()
+        + c.injects.len()
+        + c.states.len()
+        + c.derives.len()
+        + c.resources.len()
+        + c.mutations.len()
+        + c.actions.len()
+}
+
 pub(crate) fn check_component_expanded(
     c: &Component,
     types: &Types,
@@ -216,19 +227,19 @@ pub(crate) fn check_component_expanded(
         ..ComponentTypes::default()
     };
     // Duplicate names across all declarations.
-    let mut seen = BTreeMap::new();
+    let mut seen = std::collections::HashMap::with_capacity(declaration_count(c));
     for (name, span) in c
         .props
         .iter()
-        .map(|p| (&p.name, p.span))
-        .chain(c.injects.iter().map(|p| (&p.name, p.span)))
-        .chain(c.states.iter().map(|s| (&s.name, s.span)))
-        .chain(c.derives.iter().map(|d| (&d.name, d.span)))
-        .chain(c.resources.iter().map(|r| (&r.name, r.span)))
-        .chain(c.mutations.iter().map(|m| (&m.name, m.span)))
-        .chain(c.actions.iter().map(|a| (&a.name, a.span)))
+        .map(|p| (p.name.as_str(), p.span))
+        .chain(c.injects.iter().map(|p| (p.name.as_str(), p.span)))
+        .chain(c.states.iter().map(|s| (s.name.as_str(), s.span)))
+        .chain(c.derives.iter().map(|d| (d.name.as_str(), d.span)))
+        .chain(c.resources.iter().map(|r| (r.name.as_str(), r.span)))
+        .chain(c.mutations.iter().map(|m| (m.name.as_str(), m.span)))
+        .chain(c.actions.iter().map(|a| (a.name.as_str(), a.span)))
     {
-        if let Some(first) = seen.insert(name.clone(), span) {
+        if let Some(first) = seen.insert(name, span) {
             // `mutation exported` and `action exported`: say that the
             // kinds share one set of names.
             sink.push(TypeError::new("type-duplicate-name", format!(
@@ -237,6 +248,7 @@ pub(crate) fn check_component_expanded(
                 ), span));
         }
     }
+    ct.props.reserve(c.props.len() + c.injects.len());
     for p in &c.props {
         let ty = match &p.ty {
             Some(t) => sink.keep(shapes.resolve(t)),
@@ -265,16 +277,18 @@ pub(crate) fn check_component_expanded(
         }
         ct.props.push(ty);
     }
+    ct.resources.reserve(c.resources.len());
     for r in &c.resources {
-        let t = sink.keep(shapes.resolve_value(&r.shape, &format!("resource `{}`", r.name)));
+        let t = sink.keep(shapes.resolve_value_with(&r.shape, || format!("resource `{}`", r.name)));
         let visible = crate::each::visible(r, t);
         if let Some(pages) = &r.pages {
             sink.keep_unit(shapes.bounded(&visible, pages.span));
         }
         ct.resources.push(visible);
     }
+    ct.mutations.reserve(c.mutations.len());
     for m in &c.mutations {
-        let t = sink.keep(shapes.resolve_value(&m.shape, &format!("mutation `{}`", m.name)));
+        let t = sink.keep(shapes.resolve_value_with(&m.shape, || format!("mutation `{}`", m.name)));
         // A mutation holds `option<T>` of its answer (LLP 1090 D2).
         sink.keep_unit(shapes.bounded(&Ty::Option(Box::new(t.clone())), m.shape.span()));
         ct.mutations.push(t);
@@ -307,16 +321,14 @@ pub(crate) fn check_component_expanded(
         }
     }
     // Actions: parameters (declared or `?`), then refine slots from writes.
+    ct.actions.reserve(c.actions.len());
     for (ai, a) in c.actions.iter().enumerate() {
-        let mut params = Vec::new();
+        let mut params = Vec::with_capacity(a.params.len());
         for p in &a.params {
             params.push(match &p.ty {
-                Some(t) => {
-                    sink.keep(shapes.resolve_value(
-                        t,
-                        &format!("parameter `{}` of action `{}`", p.name, a.name),
-                    ))
-                }
+                Some(t) => sink.keep(shapes.resolve_value_with(t, || {
+                    format!("parameter `{}` of action `{}`", p.name, a.name)
+                })),
                 None => (inferred.get(ai))
                     .and_then(|action| action.get(params.len()))
                     .cloned()
@@ -353,17 +365,24 @@ pub(crate) fn check_component_expanded(
         let args: Vec<Ty> = r
             .args
             .iter()
-            .map(|arg| sink.keep(crate::source_argument(arg, &r.source, scope, shapes)))
+            .enumerate()
+            .map(|(i, arg)| sink.keep(crate::source_argument(arg, i, &r.source, scope, shapes)))
             .collect();
         resource_args.push(args);
     }
+    let has_owned_states = owners.is_some_and(|o| o.iter().any(|x| *x != Owner::Root));
     sink.keep_unit(infer_owned_state_initializers(c, &mut ct, types, owners));
     // Handler call sites give untyped parameters their types.
     // Row initializers have just resolved the lifted child slots. Curried
     // action-prop arguments must see those types too, not the earlier scope.
-    let scope = types.component_scope(c, &ct);
+    let mut scope = if has_owned_states {
+        types.component_scope(c, &ct)
+    } else {
+        scope
+    };
     let mut miscounted = Vec::new();
     let handlers = Handlers::new(c, expansion.expanded);
+    // A handler supplied by a prop still needs its event checked.
     sink.keep_unit(refine_params_from_view(
         &c.view,
         &scope,
@@ -373,91 +392,99 @@ pub(crate) fn check_component_expanded(
         shapes,
         &mut miscounted,
     ));
-    // A mutation runs its completion in the root scope, even when the
-    // action takes no captures and needs no wrapper (LLP 1191).
-    for (target, _) in c.mutations.iter().filter_map(|m| m.then.as_ref()) {
-        if let Some(&ai) = handlers.actions.get(target.as_str()) {
-            handlers.refine_siblings(ai, &c.actions[ai].body, &scope, shapes, &mut ct);
+    if !c.actions.is_empty() || has_owned_states {
+        // A mutation runs its completion in the root scope, even when the
+        // action takes no captures and needs no wrapper (LLP 1191).
+        for (target, _) in c.mutations.iter().flat_map(|m| m.continuations()) {
+            if let Some(&ai) = handlers.actions.get(target.as_str()) {
+                handlers.refine_siblings(ai, &c.actions[ai].body, &scope, shapes, &mut ct);
+            }
         }
-    }
-    // Then the calls in action bodies (LLP 1089 D8), before any body is checked.
-    crate::calls::refine(c, &mut ct, types, &handlers);
-    share_captures(c, &mut ct);
-    // A handler whose payload does not fit its action, which it left with
-    // a parameter untyped: its arity refusal, at the handler, before any
-    // body reads that parameter. Analysis gives it when every parameter is
-    // typed, and never runs after this stage refuses.
-    for (ai, e) in &miscounted {
-        if !ct.actions[*ai].iter().all(Ty::is_complete) {
-            sink.push(e.clone());
+        // Then the calls in action bodies (LLP 1089 D8), before any body is checked.
+        crate::calls::refine(c, &mut ct, types, &handlers);
+        share_captures(c, &mut ct);
+        // A handler whose payload does not fit its action, which it left with
+        // a parameter untyped: its arity refusal, at the handler, before any
+        // body reads that parameter. Analysis gives it when every parameter is
+        // typed, and never runs after this stage refuses.
+        for (ai, e) in &miscounted {
+            if !ct.actions[*ai].iter().all(Ty::is_complete) {
+                sink.push(e.clone());
+            }
         }
-    }
-    // Handler parameters can type more writes. Settle those slots and their
-    // derives before checking assignments or recording source signatures.
-    for _round in 0..(c.states.len() + 2) {
-        derives.settle(c, &mut ct, types);
-        if ct.slots.iter().all(Ty::is_complete) || !probe_writes(c, &mut ct, types) {
-            break;
+        // Handler parameters can type more writes. Settle those slots and their
+        // derives before checking assignments or recording source signatures.
+        for _round in 0..(c.states.len() + 2) {
+            derives.settle(c, &mut ct, types);
+            if ct.slots.iter().all(Ty::is_complete) || !probe_writes(c, &mut ct, types) {
+                break;
+            }
+            revisit_initializers(c, &mut ct, types, owners, sink);
         }
-        revisit_initializers(c, &mut ct, types, owners, sink);
-    }
-    let mut scope = types.component_scope(c, &ct);
-    let curried = expansion
-        .expanded
-        .map(|e| &e.curried_args)
-        .filter(|args| !args.is_empty());
-    let binding_scope = curried.map(|_| scope.clone());
-    let binding_owners: Vec<_> = curried
-        .into_iter()
-        .flat_map(|args| args.values().map(|(_, owner)| *owner))
-        .collect();
-    let binding_arms = checks::owned_scopes(c, &ct, types, &binding_owners);
-    let calls = crate::calls::Bindings {
-        curried: curried
+        scope = types.component_scope(c, &ct);
+        let curried = expansion
+            .expanded
+            .map(|e| &e.curried_args)
+            .filter(|args| !args.is_empty());
+        let binding_scope = curried.map(|_| scope.clone());
+        let binding_owners: Vec<_> = curried
             .into_iter()
-            .flatten()
-            .filter_map(|(name, (arg, owner))| {
-                let scope = match *owner {
-                    Owner::Root | Owner::Instance => binding_scope.as_ref(),
-                    Owner::Arm { tag, arm } => binding_arms.get(&(tag, arm)),
-                }?;
-                Some((name.as_str(), (arg, scope)))
-            })
-            .collect(),
-        component_params: &expansion.component_params,
-    };
-    let names = crate::actions::Names::new(c);
-    for (ai, a) in c.actions.iter().enumerate() {
-        scope.push(
-            a.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        p.name.clone(),
-                        Ref::Param(i as u32),
-                        ct.actions[ai][i].clone(),
-                    )
+            .flat_map(|args| args.values().map(|(_, owner)| *owner))
+            .collect();
+        let binding_arms = checks::owned_scopes(c, &ct, types, &binding_owners);
+        let calls = crate::calls::Bindings {
+            curried: curried
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, (arg, owner))| {
+                    let scope = match *owner {
+                        Owner::Root | Owner::Instance => binding_scope.as_ref(),
+                        Owner::Arm { tag, arm } => binding_arms.get(&(tag, arm)),
+                    }?;
+                    Some((name.as_str(), (arg, scope)))
                 })
                 .collect(),
-        );
-        scope.enter_action();
-        crate::properties::check_requires_list(&a.requires, &scope, shapes, sink);
-        let written = crate::actions::check_body(a, &scope, &names, &mut ct, shapes, &calls, sink);
-        scope.pop();
-        scope.retype_written(c, &ct, &written);
+            component_params: &expansion.component_params,
+        };
+        let names = crate::actions::Names::new(c);
+        for (ai, a) in c.actions.iter().enumerate() {
+            let has_params = !a.params.is_empty();
+            if has_params {
+                scope.push(
+                    a.params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            (
+                                p.name.clone(),
+                                Ref::Param(i as u32),
+                                ct.actions[ai][i].clone(),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            scope.enter_action();
+            crate::properties::check_requires_list(&a.requires, &scope, shapes, sink);
+            let written =
+                crate::actions::check_body(a, &scope, &names, &mut ct, shapes, &calls, sink);
+            if has_params {
+                scope.pop();
+            }
+            scope.retype_written(c, &ct, &written);
+        }
+        scope.leave_action();
     }
     // Keep derive causes before errors from resources and actions that read them.
     let later_errors = sink.errors.split_off(after_derives);
-    derives.check(c, &mut ct, types, sink);
+    derives.check(c, &mut ct, &mut scope, types, sink);
     for e in later_errors {
         sink.push(e);
     }
     // The seam's signatures (LLP 1027 D2): every resource's arguments against
     // the final scope, unified with the sends' (recorded as their bodies were
     // checked). One source, one signature.
-    {
-        let scope = types.component_scope(c, &ct);
+    if !c.resources.is_empty() {
         for (i, r) in c.resources.iter().enumerate() {
             let result = crate::each::answer(r, &ct.resources[i]);
             let args = crate::each::args_scope(r, &scope, shapes).0;
@@ -474,10 +501,15 @@ pub(crate) fn check_component_expanded(
                 .args
                 .iter()
                 .zip(&resource_args[i])
-                .map(|(arg, before)| match before {
+                .enumerate()
+                .map(|(j, (arg, before))| match before {
                     Ty::Unknown => Ty::Unknown,
                     _ => {
-                        let t = infer(arg, arguments, shapes).unwrap_or(Ty::Unknown);
+                        // A write since may have given its branches two types.
+                        let t = sink.keep(infer(arg, arguments, shapes));
+                        let t =
+                            crate::declared::argument(arg, j, &r.source, &t, arguments, shapes)
+                                .unwrap_or(t);
                         // Every write has now typed the slots; what is still
                         // `?` here has no plan type (a source's parameter
                         // is not filled in by another site).
@@ -537,7 +569,10 @@ pub(crate) fn check_component_expanded(
             let params = p
                 .args
                 .iter()
-                .map(|arg| sink.keep(crate::source_argument(arg, &p.source, &values, shapes)))
+                .enumerate()
+                .map(|(i, arg)| {
+                    sink.keep(crate::source_argument(arg, i, &p.source, &values, shapes))
+                })
                 .collect();
             let result = crate::each::answer(r, &ct.resources[i]);
             sink.keep_unit(
@@ -584,7 +619,6 @@ pub(crate) fn check_component_expanded(
     // A child's `provide` section and the view type. The expanded root's
     // section is checked with its uses (`check_root`), after expansion,
     // to preserve action invocation diagnostics (LLP 1006 §3).
-    let scope = types.component_scope(c, &ct);
     if owners.is_none() {
         for b in &c.provides {
             sink.keep(infer(&b.expr, &scope, shapes));
@@ -703,19 +737,22 @@ fn probe_writes(c: &Component, ct: &mut ComponentTypes, types: &Types) -> bool {
     let mut scope = types.component_scope(c, &probe);
     let names = crate::actions::Names::new(c);
     for (ai, a) in c.actions.iter().enumerate() {
-        scope.push(
-            a.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        p.name.clone(),
-                        Ref::Param(i as u32),
-                        probe.actions[ai][i].clone(),
-                    )
-                })
-                .collect(),
-        );
+        let has_params = !a.params.is_empty();
+        if has_params {
+            scope.push(
+                a.params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        (
+                            p.name.clone(),
+                            Ref::Param(i as u32),
+                            probe.actions[ai][i].clone(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         scope.enter_action();
         let written = crate::actions::check_body(
             a,
@@ -726,7 +763,9 @@ fn probe_writes(c: &Component, ct: &mut ComponentTypes, types: &Types) -> bool {
             &Default::default(),
             &mut scratch,
         );
-        scope.pop();
+        if has_params {
+            scope.pop();
+        }
         scope.retype_written(c, &probe, &written);
     }
     let changed = probe.slots != ct.slots;
@@ -1122,6 +1161,9 @@ fn share_captures(c: &Component, ct: &mut ComponentTypes) {
             }
         }
     }
+    if typed.is_empty() {
+        return;
+    }
     for (a, params) in c.actions.iter().zip(&mut ct.actions) {
         for (p, t) in a.params.iter().zip(params) {
             if let Some(u) = typed.get(p.name.as_str()).and_then(|known| t.unify(known)) {
@@ -1201,7 +1243,7 @@ fn state_scope(c: &Component, ct: &ComponentTypes) -> Scope {
 }
 
 /// An empty list or option can get its type from a write. Replay later
-/// initializers in declaration order so copies and calls see the new type.
+/// initializers in dependency order so copies and calls see the new type.
 fn revisit_initializers(
     c: &Component,
     ct: &mut ComponentTypes,
@@ -1246,7 +1288,7 @@ pub(crate) fn state_type(s: &Binding, scope: &Scope, shapes: &Shapes) -> Result<
         // An initializer proves its own length, without constraining future writes.
         return infer(&s.expr, scope, shapes).map(without_inferred_maxima);
     };
-    let declared = shapes.resolve_value(declared, &format!("state `{}`", s.name))?;
+    let declared = shapes.resolve_value_with(declared, || format!("state `{}`", s.name))?;
     let t = infer(value, scope, shapes)?;
     super::fits(&declared, &t, value, scope, shapes).ok_or_else(|| {
         TypeError::new(
@@ -1267,11 +1309,9 @@ fn without_inferred_maxima(ty: Ty) -> Ty {
     }
 }
 
-/// @ref LLP 1088 D4 — a state's initializer runs before any resource
-/// answers and before any derive, so it reads only props, injects and the
-/// states declared above it. A name it reads that the component declares
-/// otherwise is refused as what it is; an unknown name keeps its
-/// near-name suggestion.
+/// Normalization puts dependencies before their readers. A state still
+/// following its reader belongs to the same cycle (LLP 1172.013 E2).
+/// Leave unknown names to inference for its near-name suggestion.
 pub(crate) fn initializer_scope(
     c: &Component,
     i: usize,
@@ -1301,24 +1341,26 @@ pub(crate) fn initializer_scope(
         scope.lookup(name).is_none() && declared(name)
     })?;
     let shown = name.split('#').next().unwrap_or_default();
-    let reads = "a state's initializer runs before any resource answers, and reads only props, injects and earlier states";
+    let reads = "State initializers run before resources answer and can read props, injects, static data and other states";
     let message = if c.resources.iter().any(|r| r.name == name) {
         let path = member_path(&c.states[i].expr, &name).unwrap_or_else(|| shown.to_string());
         format!(
-            "`{shown}` is a resource; {reads}. Derive it from `{shown}`, or keep per-row state in a component used inside `for … in {path}`"
+            "`{shown}` is a resource. {reads}. Derive it from `{shown}`, or keep per-row state in a component used inside `for … in {path}`"
         )
     } else if c.derives.iter().any(|d| d.name == name) {
         format!(
-            "`{shown}` is a derive; {reads}. Make `{state}` a derive too, or start it from a value and write it in an action"
+            "`{shown}` is a derive. {reads}. Make `{state}` a derive too, or start it from a value and write it in an action"
         )
     } else if c.mutations.iter().any(|m| m.name == name) {
-        format!("`{shown}` is a mutation; {reads}. Write its answer into `{state}` from the mutation's `then` action")
+        format!("`{shown}` is a mutation. {reads}. Write its answer into `{state}` from the mutation's `then` action")
     } else if c.actions.iter().any(|a| a.name == name) {
-        format!("`{shown}` is an action; {reads}")
+        format!("`{shown}` is an action. {reads}")
     } else if c.states[i].name == name {
-        format!("`{shown}` is the state this initializer starts; {reads}")
+        format!(
+            "`{shown}` cannot initialize itself. Start it from a value and write it in an action"
+        )
     } else {
-        format!("`{shown}` is declared after `{state}`; {reads}: declare `{shown}` above `{state}`")
+        format!("The initializers for `{state}` and `{shown}` depend on each other, directly or through other states. Start one from a value and write it in an action")
     };
     Some(TypeError::new("type-initializer-scope", message, span))
 }
@@ -1349,40 +1391,6 @@ fn member_path(e: &Expr, name: &str) -> Option<String> {
         }
     }
     best
-}
-
-/// The first free name in `e` (not bound by a `let`, a `match` or an arrow
-/// inside it) that `hit` accepts, or the first name a call is made by that
-/// `calls` accepts, with where.
-pub(super) fn first_free(
-    e: &Expr,
-    calls: &dyn Fn(&str) -> bool,
-    hit: &mut dyn FnMut(&str) -> bool,
-) -> Option<(String, Span)> {
-    fn walk(
-        e: &Expr,
-        calls: &dyn Fn(&str) -> bool,
-        hit: &mut dyn FnMut(&str) -> bool,
-        bound: &mut Vec<String>,
-    ) -> Option<(String, Span)> {
-        match e {
-            Expr::Ident(name, span) => {
-                return (!bound.contains(name) && hit(name)).then(|| (name.clone(), *span));
-            }
-            Expr::Call(name, _, span) if !bound.contains(name) && calls(name) => {
-                return Some((name.clone(), *span));
-            }
-            _ => {}
-        }
-        e.scoped_operands().find_map(|(x, binds)| {
-            let depth = bound.len();
-            bound.extend(binds.iter().map(String::from));
-            let found = walk(x, calls, hit, bound);
-            bound.truncate(depth);
-            found
-        })
-    }
-    walk(e, calls, hit, &mut Vec::new())
 }
 
 /// A curried action reference, `action(args)`: the leading parameters

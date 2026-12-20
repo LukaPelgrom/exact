@@ -131,16 +131,32 @@ impl Anonymous {
         let open = t.find('(')?;
         let args = t[open + 1..].strip_suffix(')')?;
         let function = t[..open].trim_end();
-        let words: Vec<&str> = args.split_ascii_whitespace().collect();
-        let axis_of = |w: &str| TimelineAxis::from_name(&w.to_ascii_lowercase());
+        let mut words = [""; 3];
+        let mut wlen = 0usize;
+        for w in args.split_ascii_whitespace() {
+            if wlen == words.len() {
+                return None;
+            }
+            words[wlen] = w;
+            wlen += 1;
+        }
+        let words = &words[..wlen];
+        let axis_of = |w: &str| {
+            TimelineAxis::ALL
+                .into_iter()
+                .find(|axis| axis.name().eq_ignore_ascii_case(w))
+        };
         if function.eq_ignore_ascii_case("scroll") {
             let (mut scroller, mut axis) = (None, None);
-            for w in &words {
-                let named = match w.to_ascii_lowercase().as_str() {
-                    "nearest" => Some(Scroller::Nearest),
-                    "root" => Some(Scroller::Root),
-                    "self" => Some(Scroller::Itself),
-                    _ => None,
+            for &w in words {
+                let named = if w.eq_ignore_ascii_case("nearest") {
+                    Some(Scroller::Nearest)
+                } else if w.eq_ignore_ascii_case("root") {
+                    Some(Scroller::Root)
+                } else if w.eq_ignore_ascii_case("self") {
+                    Some(Scroller::Itself)
+                } else {
+                    None
                 };
                 match (named, axis_of(w)) {
                     (Some(s), _) if scroller.is_none() => scroller = Some(s),
@@ -157,18 +173,26 @@ impl Anonymous {
             return None;
         }
         // `<axis> || <inset>`: the axis on either side of one or two insets.
-        let (mut axis, mut sides) = (None, Vec::new());
-        for (i, w) in words.iter().enumerate() {
+        let mut axis = None;
+        let mut sides = [None; 2];
+        let mut slen = 0usize;
+        for (i, &w) in words.iter().enumerate() {
             match axis_of(w) {
                 Some(a) if axis.is_none() && (i == 0 || i == words.len() - 1) => axis = Some(a),
                 Some(_) => return None,
-                None => sides.push(inset_side(w)?),
+                None => {
+                    if slen == sides.len() {
+                        return None;
+                    }
+                    sides[slen] = inset_side(w)?;
+                    slen += 1;
+                }
             }
         }
-        let inset = match sides[..] {
+        let inset = match &sides[..slen] {
             [] => ViewTimelineInset::default(),
-            [both] => ViewTimelineInset([both, both]),
-            [start, end] => ViewTimelineInset([start, end]),
+            [both] => ViewTimelineInset([*both, *both]),
+            [start, end] => ViewTimelineInset([*start, *end]),
             _ => return None,
         };
         Some(Self::View {
@@ -180,29 +204,47 @@ impl Anonymous {
     /// The function as CSS serializes it: its arguments in order, the
     /// defaults left out.
     pub(super) fn css(&self) -> String {
-        let mut words: Vec<String> = Vec::new();
+        let mut out = String::with_capacity(24);
         match self {
             Self::Scroll { scroller, axis } => {
+                out.push_str("scroll(");
+                let mut need_space = false;
                 match scroller {
                     Scroller::Nearest => {}
-                    Scroller::Root => words.push("root".into()),
-                    Scroller::Itself => words.push("self".into()),
+                    Scroller::Root => {
+                        out.push_str("root");
+                        need_space = true;
+                    }
+                    Scroller::Itself => {
+                        out.push_str("self");
+                        need_space = true;
+                    }
                 }
                 if *axis != TimelineAxis::Block {
-                    words.push(axis.name().into());
+                    if need_space {
+                        out.push(' ');
+                    }
+                    out.push_str(axis.name());
                 }
-                format!("scroll({})", words.join(" "))
+                out.push(')');
             }
             Self::View { axis, inset } => {
+                out.push_str("view(");
+                let mut need_space = false;
                 if *axis != TimelineAxis::Block {
-                    words.push(axis.name().into());
+                    out.push_str(axis.name());
+                    need_space = true;
                 }
                 if *inset != ViewTimelineInset::default() {
-                    words.push(inset.css());
+                    if need_space {
+                        out.push(' ');
+                    }
+                    out.push_str(&inset.css());
                 }
-                format!("view({})", words.join(" "))
+                out.push(')');
             }
         }
+        out
     }
 }
 

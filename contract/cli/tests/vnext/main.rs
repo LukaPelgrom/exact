@@ -523,6 +523,43 @@ component App
     assert!(report_a.wrap_diff_lines > 0);
 }
 
+/// A named slot's fill shows only while its `when` condition holds.
+#[test]
+fn a_slot_fill_follows_its_condition() {
+    let src = r#"
+component App:
+  state titled = false
+  action toggle:
+    titled = !titled
+  view:
+    column:
+      button("Toggle", press=toggle, testId="toggle")
+      Card():
+        @header when titled:
+          text("Title", testId="title")
+        text("Body", testId="body")
+
+component Card:
+  slot header
+  slot
+  view:
+    column:
+      @header
+      children
+"#;
+    let (_plan, mut r) = boot(src, EmptySource);
+    assert_eq!(text_of(&r, "body"), "Body");
+    assert!(
+        r.kernel().find_by_test_id("title").is_empty(),
+        "the fill shows while its condition is false"
+    );
+    let toggle = view_id(&r, "toggle");
+    r.dispatch(toggle, Event::Press).unwrap();
+    assert_eq!(text_of(&r, "title"), "Title");
+    r.dispatch(toggle, Event::Press).unwrap();
+    assert!(r.kernel().find_by_test_id("title").is_empty());
+}
+
 /// Property `1218.000/style-chrome-a11y-api-query` (D4):
 /// `style Child = Base with`, parameterized `style`, `style=[...]`, `&:hover` / `@media`,
 /// lexical `with style(...)`, upward `chrome`, `a11y-merge=true`, shared `api` transport group,
@@ -670,6 +707,38 @@ component App
 "#;
     let err = contract::compile(bad_style).unwrap_err();
     assert_eq!(err.id, "contract-style-literal", "{err}");
+}
+
+#[test]
+fn style_arguments_read_the_callers_names() {
+    let src = r#"
+style tile(w: number, h: number):
+  width=(w * 2)
+  height=(h * 2)
+
+component App:
+  state w = 100
+  state h = 40
+  view:
+    column:
+      view(style=[tile(w, h)], testId="same")
+      view(style=[tile(h, w)], testId="swapped")
+"#;
+    let (plan, r) = boot(src, EmptySource);
+    let size = |test_id: &str| {
+        let key = r.kernel().find_by_test_id(test_id)[0];
+        let node = r.kernel().node_by_key(key).unwrap();
+        (node.style.width.clone(), node.style.height.clone())
+    };
+    let points = exact_kernel_style::Dimension::Points;
+    assert_eq!(size("same"), (points(200.0), points(80.0)));
+    assert_eq!(size("swapped"), (points(80.0), points(200.0)));
+
+    // A name collision must add no runtime bindings.
+    let renamed = src
+        .replace("w: number", "x: number")
+        .replace("w * 2", "x * 2");
+    assert_eq!(plan.encode(), contract::compile(&renamed).unwrap().encode());
 }
 
 /// Property `1218.000/compile-assert-holes-previews-capabilities` (D5):

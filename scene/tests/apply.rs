@@ -218,7 +218,8 @@ fn refresh_is_append_only_preserving_base_table_ids_across_all_catalogues() {
     assert_eq!(pos("PressCue"), 53);
     assert_eq!(pos("ForegroundBlur"), 54);
     assert_eq!(pos("ScrollEdge"), 55);
-    assert_eq!(pos("Refresh"), 56);
+    let refresh = pos("Refresh");
+    assert_eq!(refresh, 56);
     assert_eq!(pos("PressFeedback"), 57);
     assert_eq!(pos("KeyframeAnim"), 58);
     assert_eq!(pos("LinearGradient"), 59);
@@ -230,13 +231,18 @@ fn refresh_is_append_only_preserving_base_table_ids_across_all_catalogues() {
     assert_eq!(pos("ScrollPolicy"), 65);
     assert_eq!(pos("ViewMargins"), 66);
     assert_eq!(pos("ControllerMargins"), 67);
-    assert_eq!(pos("ColourRoles"), 68);
+    assert_eq!(pos("ScrollPosition"), 68);
+    assert_eq!(pos("MarkdownRuns"), 69);
+    assert_eq!(pos("AudioPlayback"), 70);
+    assert_eq!(pos("Hatch"), 71);
+    assert_eq!(pos("ParagraphLinks"), 72);
+    assert_eq!(pos("ColourRoles"), 73);
 
     let first_sparse = tables
         .iter()
         .position(|row| row["sparse_extension"] == true)
         .expect("sparse extension table");
-    assert!(pos("Refresh") < first_sparse, "Refresh must precede sparse_extension tables");
+    assert!(refresh < first_sparse, "Refresh must precede sparse_extension tables");
 
     // Every generated catalogue subset keeps exact base discriminants for tables prior to Refresh.
     for images in [false, true] {
@@ -263,19 +269,8 @@ fn refresh_is_append_only_preserving_base_table_ids_across_all_catalogues() {
                             .filter(|row| keep(row) && row["name"] != "Refresh")
                             .map(|row| row["name"].as_str().unwrap())
                             .collect();
-                        for name in [
-                            "DocumentTitle",
-                            "ColourScope",
-                            "VectorPaint",
-                            "GlyphLines",
-                            "ScrollExtent",
-                            "PointerTarget",
-                            "DragOffer",
-                            "DropTarget",
-                            "PressCue",
-                            "ForegroundBlur",
-                            "ScrollEdge",
-                        ] {
+                        for row in &tables[..refresh] {
+                            let name = row["name"].as_str().unwrap();
                             assert_eq!(
                                 with_refresh.iter().position(|&n| n == name),
                                 without_refresh.iter().position(|&n| n == name),

@@ -30,6 +30,10 @@ pub(crate) enum Event {
     },
     Back,
     Paint(Viewport),
+    #[cfg(feature = "documents")]
+    Save,
+    #[cfg(feature = "documents")]
+    SaveAs(std::path::PathBuf),
     Close,
 }
 
@@ -37,6 +41,8 @@ impl Event {
     fn bytes(&self) -> usize {
         match self {
             Self::Edit(edit) => edit.inserted.capacity(),
+            #[cfg(feature = "documents")]
+            Self::SaveAs(path) => path.capacity(),
             _ => 0,
         }
     }

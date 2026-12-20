@@ -342,16 +342,20 @@ pub const PAINT_PARTS: &[(&str, &str, &str)] = &[
         "border-radius",
     ),
     (
-        "::backdrop background-color",
-        "exact-backdrop-color",
-        "background-color",
-    ),
-    (
         "::backdrop backdrop-filter",
         "exact-backdrop-filter",
         "backdrop-filter",
     ),
 ];
+
+pub(crate) fn part_key(name: &str) -> Option<&'static str> {
+    crate::part_colors::key(name).or_else(|| {
+        PAINT_PARTS
+            .iter()
+            .find(|row| row.0 == name)
+            .map(|row| row.1)
+    })
+}
 
 /// Check the literal before using it in both a CSS attribute selector and a declaration.
 pub fn part_value(property: &str, value: &str) -> bool {
@@ -430,8 +434,21 @@ impl Lowerer<'_> {
         }
         let mut words: Vec<&Attr> = attrs.iter().filter(|a| word(&a.name).is_some()).collect();
         for a in attrs.iter().filter(|a| paint_part(&a.name)) {
-            if let Some((_, property)) = crate::part_colors::declaration(&a.name) {
-                match self.check_part_colors(property, a, scope) {
+            if a.name.starts_with("::backdrop ") {
+                if tag != "dialog" {
+                    self.errors.push(LowerError {
+                        id: "lower-attr-tag",
+                        message: "Use `::backdrop` only on a dialog.".into(),
+                        span: a.span,
+                    });
+                    continue;
+                }
+                if let Some(sites) = &mut self.sites {
+                    sites.backdrop.get_or_insert(a.span);
+                }
+            }
+            if crate::part_colors::key(&a.name).is_some() {
+                match self.check_part_colors(a, scope) {
                     Ok(()) => words.push(a),
                     Err(error) => self.errors.push(error),
                 }
@@ -446,7 +463,7 @@ impl Lowerer<'_> {
                         a.name == "type" && matches!(&a.value, Expr::Str(s, _) if s == input_type)
                     })
             } else {
-                tag == "dialog"
+                true
             };
             let literal = match &a.value {
                 Expr::Str(text, _) => Some(text.clone()),
@@ -469,7 +486,7 @@ impl Lowerer<'_> {
                     } else if swatch {
                         "Use literal border-width or border-radius in whole pixels on an input type=\"color\" ::color-swatch.".into()
                     } else {
-                        "A dialog's `::backdrop` accepts literal `background-color` (#RRGGBB or #RRGGBBAA) and `backdrop-filter` (blur from 0px to 64px).".into()
+                        "Use `background-color` or a single `backdrop-filter` blur from 0px to 64px in `::backdrop`.".into()
                     },
                     span: a.span,
                 });
@@ -521,11 +538,7 @@ impl Lowerer<'_> {
                 keyed.insert("exact-gesture", a);
                 continue;
             }
-            if let Some(&(_, key, _)) = PAINT_PARTS.iter().find(|&&(name, ..)| a.name == name) {
-                keyed.insert(key, a);
-                continue;
-            }
-            if let Some((key, _)) = crate::part_colors::declaration(&a.name) {
+            if let Some(key) = part_key(&a.name) {
                 keyed.insert(key, a);
                 continue;
             }

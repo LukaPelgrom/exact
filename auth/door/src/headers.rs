@@ -15,7 +15,6 @@ pub fn fill(
     granted: impl Fn(&str) -> bool,
     mut read: impl FnMut(&str) -> Result<Option<String>, AuthError>,
 ) -> Result<Vec<(String, String)>, String> {
-    let open = format!("\u{1}{seal}");
     for (header, value) in &mut headers {
         if !value.contains('\u{1}') {
             continue;
@@ -26,7 +25,7 @@ pub fn fill(
             filled.push_str(&rest[..at]);
             let sealed = &rest[at..];
             let named = (!seal.is_empty())
-                .then(|| sealed.strip_prefix(open.as_str()))
+                .then(|| sealed[1..].strip_prefix(seal))
                 .flatten()
                 .and_then(|tail| tail.split_once('\u{1}'));
             let Some((name, after)) = named.filter(|(name, _)| !name.is_empty()) else {

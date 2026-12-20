@@ -79,7 +79,7 @@ fn late_row_heights_preserve_the_reading_row_in_the_native_placement() {
     );
     let id = s.target("list").unwrap();
     settle(&mut s, id, 405.);
-    let initial = s.list_placement(id).unwrap().shift;
+    let initial = s.list_shift(id).unwrap();
     for extra in [18., 7., 0.] {
         s.action(exact_plan::ActionsId(0), &[Value::Number(extra)])
             .unwrap();
@@ -92,9 +92,9 @@ fn late_row_heights_preserve_the_reading_row_in_the_native_placement() {
             s.first_visible_row(id, offset, 100.),
             Some((Value::some(Value::str("20")), 5.))
         );
-        assert_eq!(s.list_placement(id).unwrap().shift - initial, extra);
+        assert_eq!(s.list_shift(id).unwrap() - initial, extra);
         settle(&mut s, id, 405. + extra);
-        assert_eq!(s.list_placement(id).unwrap().shift - initial, extra);
+        assert_eq!(s.list_shift(id).unwrap() - initial, extra);
     }
 }
 
@@ -157,9 +157,9 @@ fn mac_reading_row_tracks_keyed_edits_between_scroll_reports() {
         drain(s);
     };
     let placement = |s: &Session| {
-        let p = s.list_placement(id).unwrap();
-        assert_eq!(p.end_slack, 0.);
-        (p.count, p.shift)
+        let rows = s.list_rows(id).unwrap();
+        assert_eq!(rows.end_slack, 0.);
+        (rows.count, s.list_shift(id).unwrap())
     };
     settle(&mut s, id, 0.);
     replace(&mut s, -2..80);
@@ -1254,6 +1254,14 @@ fn reveal_seeks_only_the_addressed_outer_row_and_preserves_loaded_neighbors() {
     settle(&mut s, second, 0.);
     let before = s.window_position(first);
     let folder = Value::str("in/box:1");
+    let prior = s.window_position(second);
+    assert_eq!(
+        s.window_row("feed", &Value::Number(77.), Some(&folder)),
+        Some((second, 77. * 24., 24.))
+    );
+    assert_eq!(s.window_position(second), prior);
+    assert!(s.target("item-1-77").is_none());
+    assert!(s.window_row("feed", &Value::Number(100.), None).is_none());
     let row = s
         .reveal_row("feed", &Value::Number(77.), "end", Some(&folder))
         .unwrap()
@@ -1407,4 +1415,68 @@ fn scrolling_a_time_into_view_formats_it_and_retires_the_old_deadline() {
     s.advance(60000.).unwrap();
     s.run_due().unwrap();
     assert_eq!(s.reader().get(age).unwrap().text, "6 min. ago");
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn mac_nearest_reveals_reuse_the_opening_rows_in_both_directions() {
+    let mut s = boot(
+        r#"component App
+  view
+    list id="threads" listStyle="none" virtualized=true estimated-item-height=36 height=758 width=120 testId="window"
+      for i in range(200) key=i
+        view height=36
+"#,
+    );
+    let id = s.target("window").unwrap();
+    settle(&mut s, id, 0.);
+    // Finish the jump with a one-point movement to leave the opening
+    // reserve. Home then has only the ordinary edge slots to reuse.
+    let end = s.window_position(id).unwrap().1;
+    settle(&mut s, id, end - 1.);
+    settle(&mut s, id, end);
+    settle(&mut s, id, 0.);
+    let slots = mounted_rows(&s, id).len();
+    assert_eq!(slots, 43);
+    let mut offset: f64 = 0.;
+    let mut reports = 0;
+    for row in (1..=160).chain((0..160).rev()) {
+        let key = Value::Number(f64::from(row));
+        assert!(s
+            .reveal_row("threads", &key, "nearest", None)
+            .unwrap()
+            .is_some());
+        let next = offset.clamp(
+            (f64::from(row + 3) * 36. - 758.).max(0.),
+            (f64::from(row - 2) * 36.).max(0.),
+        );
+        if offset == next {
+            continue;
+        }
+        offset = next;
+        let live = mounted_rows(&s, id);
+        let lo = (offset / 36.).floor() as usize;
+        let hi = ((offset + 758.) / 36.).ceil() as usize;
+        assert!((lo..hi).all(|i| live.contains(&i)), "gap at {offset}");
+        if s.window_quiet_interval(id)
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&offset))
+        {
+            continue;
+        }
+        // The native scroll report reaches placement before the window measures.
+        let observed = s.report_list(id, offset, end, false, 0.5);
+        settle(&mut s, id, observed);
+        assert_eq!(mounted_rows(&s, id).len(), slots, "row {row}");
+        reports += 1;
+    }
+    assert!((1..140).contains(&reports), "{reports} reports");
+    // A nearest reveal of an already visible row sends no report. A gesture
+    // that follows it still gets the ordinary acceleration buffer.
+    settle(&mut s, id, 0.);
+    s.reveal_row("threads", &Value::Number(0.), "nearest", None)
+        .unwrap()
+        .unwrap();
+    let observed = s.report_list(id, 600., end, true, 0.5);
+    settle(&mut s, id, observed);
+    assert!(mounted_rows(&s, id).len() > slots);
 }

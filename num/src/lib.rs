@@ -26,11 +26,7 @@
 #![deny(missing_docs)]
 extern crate alloc;
 
-use alloc::{
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{string::String, vec::Vec};
 use core::cmp::Ordering;
 use core::fmt;
 
@@ -76,6 +72,60 @@ impl core::error::Error for ParseFloatError {}
 /// `s` as an `f64`: exactly `s.parse::<f64>()`.
 pub fn parse_f64(s: &str) -> Result<f64, ParseFloatError> {
     parse(s.as_bytes(), &F64).map(f64::from_bits)
+}
+
+/// Read a signed decimal prefix and its byte count. A trailing point is valid.
+/// An incomplete exponent stays in the input for the caller to interpret.
+pub fn scan_decimal(s: &[u8]) -> Option<(f64, usize)> {
+    const POW10: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let mut i = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let mut mantissa = 0u64;
+    let mut digits = |i: &mut usize| {
+        let start = *i;
+        while let Some(b'0'..=b'9') = s.get(*i) {
+            mantissa = mantissa
+                .wrapping_mul(10)
+                .wrapping_add(u64::from(s[*i] - b'0'));
+            *i += 1;
+        }
+        *i - start
+    };
+    let int = digits(&mut i);
+    let frac = if s.get(i) == Some(&b'.') {
+        i += 1;
+        digits(&mut i)
+    } else {
+        0
+    };
+    if int + frac == 0 {
+        return None;
+    }
+    let end = i;
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        j += usize::from(matches!(s.get(j), Some(b'+' | b'-')));
+        if s.get(j).is_some_and(u8::is_ascii_digit) {
+            i = j + 1;
+            while s.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+    }
+    // At 15 digits both operands are exact, so division rounds just once.
+    // Longer inputs may have wrapped the accumulator and use the full reader.
+    let value = if i == end && int + frac <= 15 {
+        let v = mantissa as f64 / POW10[frac];
+        if s[0] == b'-' {
+            -v
+        } else {
+            v
+        }
+    } else {
+        f64::from_bits(parse(&s[..i], &F64).ok()?)
+    };
+    Some((value, i))
 }
 
 /// `s` as an `f32`: exactly `s.parse::<f32>()`.
@@ -294,7 +344,7 @@ fn value(int: &[u8], frac: &[u8], exp: i64, f: &Format) -> u64 {
         }
     }
     let kept = n.min(MAX_DIGITS);
-    let mut num = Big(vec![0]);
+    let mut num = Big::from_u64(0);
     for i in lead..lead + kept {
         num.mul_add(10, u32::from(at(i) - b'0'));
     }
@@ -302,18 +352,20 @@ fn value(int: &[u8], frac: &[u8], exp: i64, f: &Format) -> u64 {
 }
 
 fn fast(d: u64, e10: i64, f: &Format) -> u64 {
-    if f.p == F32.p {
-        let mut p = 1f32;
-        for _ in 0..e10.abs() {
-            p *= 10.0;
+    // The fast-path bound makes each power exact, including the cast for f32.
+    let mut exp = e10.unsigned_abs();
+    let (mut p, mut base) = (1f64, 10.0f64);
+    while exp > 0 {
+        if exp & 1 != 0 {
+            p *= base;
         }
-        let x = d as f32;
+        exp >>= 1;
+        base *= base;
+    }
+    if f.p == F32.p {
+        let (x, p) = (d as f32, p as f32);
         u64::from(if e10 < 0 { x / p } else { x * p }.to_bits())
     } else {
-        let mut p = 1f64;
-        for _ in 0..e10.abs() {
-            p *= 10.0;
-        }
         let x = d as f64;
         if e10 < 0 { x / p } else { x * p }.to_bits()
     }
@@ -351,7 +403,7 @@ fn medium(d: u64, e10: i64, f: &Format) -> u64 {
 /// even into the format: `num / den` as an integer quotient of `p + 1` bits
 /// and its remainder, found by long division.
 fn exact(mut num: Big, e10: i64, truncated: bool, f: &Format) -> u64 {
-    let mut den = Big(vec![1]);
+    let mut den = Big::from_u64(1);
     if e10 >= 0 {
         num.mul_pow10(e10 as u32);
     } else {
@@ -361,22 +413,25 @@ fn exact(mut num: Big, e10: i64, truncated: bool, f: &Format) -> u64 {
     // num / den lies in (2^(nb-mb-1), 2^(nb-mb+1)), so this e2 puts the
     // quotient in [2^p, 2^(p+2)); one step up if it came out a bit long.
     let mut e2 = num.bits() as i32 - den.bits() as i32 - p - 1;
+    let mut r = Big::from_u64(0);
+    let mut d = Big::from_u64(0);
+    let mut scratch = Big::from_u64(0);
     loop {
         let e = e2.max(f.min_e2);
-        let (mut r, mut d) = (num.clone(), den.clone());
+        r.copy_from(&num);
+        d.copy_from(&den);
         if e >= 0 {
             d.shl(e as u32);
         } else {
             r.shl(-e as u32);
         }
-        let mut q = r.div_rem(&d, f.p + 1);
+        let mut q = r.div_rem(&d, f.p + 1, &mut scratch);
         if e == e2 && q >> (f.p + 1) != 0 {
             e2 += 1;
             continue;
         }
         let mut e = e;
-        r.shl(1);
-        let half = match r.cmp(&d) {
+        let half = match r.cmp_twice(&d) {
             Ordering::Equal if truncated => Ordering::Greater,
             c => c,
         };
@@ -394,43 +449,160 @@ fn exact(mut num: Big, e10: i64, truncated: bool, f: &Format) -> u64 {
     }
 }
 
+/// Dragon and short decimal inputs fit inline. Long mantissas and high
+/// `Fixed` precisions can spill to a vector.
+const INLINE_LIMBS: usize = 40;
+
+#[derive(Clone)]
+enum BigStorage {
+    Inline {
+        limbs: [u32; INLINE_LIMBS],
+        len: usize,
+    },
+    Heap(Vec<u32>),
+}
+
 /// A natural number, little-endian in base 2^32, with no high zero limbs
 /// (zero is one zero limb).
 #[derive(Clone)]
-struct Big(Vec<u32>);
+struct Big(BigStorage);
 
 impl Big {
     fn from_u64(n: u64) -> Big {
-        let mut big = Big(vec![n as u32, (n >> 32) as u32]);
-        big.trim();
-        big
+        let mut limbs = [0u32; INLINE_LIMBS];
+        limbs[0] = n as u32;
+        let hi = (n >> 32) as u32;
+        let len = if hi != 0 {
+            limbs[1] = hi;
+            2
+        } else {
+            1
+        };
+        Big(BigStorage::Inline { limbs, len })
     }
 
-    fn add(&mut self, other: &Big) {
-        let mut carry = 0u64;
-        for i in 0..self.0.len().max(other.0.len()) {
-            if i == self.0.len() {
-                self.0.push(0);
+    fn as_slice(&self) -> &[u32] {
+        match &self.0 {
+            BigStorage::Inline { limbs, len } => &limbs[..*len],
+            BigStorage::Heap(v) => v,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        match &mut self.0 {
+            BigStorage::Inline { limbs, len } => &mut limbs[..*len],
+            BigStorage::Heap(v) => v,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn low_limb(&self) -> u32 {
+        self.as_slice()[0]
+    }
+
+    fn ensure_cap(&mut self, needed: usize) {
+        if needed <= INLINE_LIMBS {
+            return;
+        }
+        if let BigStorage::Inline { limbs, len } = &self.0 {
+            let mut v = Vec::with_capacity(needed);
+            v.extend_from_slice(&limbs[..*len]);
+            self.0 = BigStorage::Heap(v);
+        }
+    }
+
+    fn push(&mut self, limb: u32) {
+        let cur = self.len();
+        self.ensure_cap(cur + 1);
+        match &mut self.0 {
+            BigStorage::Inline { limbs, len } => {
+                limbs[*len] = limb;
+                *len += 1;
             }
-            let t = u64::from(self.0[i]) + u64::from(other.0.get(i).copied().unwrap_or(0)) + carry;
-            self.0[i] = t as u32;
-            carry = t >> 32;
+            BigStorage::Heap(v) => v.push(limb),
+        }
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        match &mut self.0 {
+            BigStorage::Inline { len, .. } => *len = new_len,
+            BigStorage::Heap(v) => v.truncate(new_len),
+        }
+    }
+
+    /// The caller overwrites every new limb before reading it.
+    fn resize_for_write(&mut self, size: usize) -> &mut [u32] {
+        self.ensure_cap(size);
+        match &mut self.0 {
+            BigStorage::Inline { limbs, len } => {
+                *len = size;
+                &mut limbs[..size]
+            }
+            BigStorage::Heap(v) => {
+                v.resize(size, 0);
+                v
+            }
+        }
+    }
+
+    fn copy_from(&mut self, other: &Big) {
+        self.resize_for_write(other.len())
+            .copy_from_slice(other.as_slice());
+    }
+
+    /// Dragon's upper boundary is the mantissa plus one or two lower gaps.
+    fn set_sum(&mut self, a: &Big, b: &Big, double_b: bool) {
+        let (a, b) = (a.as_slice(), b.as_slice());
+        let mut carry = 0u64;
+        for (i, out) in self
+            .resize_for_write(a.len().max(b.len()))
+            .iter_mut()
+            .enumerate()
+        {
+            let x = u64::from(a.get(i).copied().unwrap_or(0));
+            let y = u64::from(b.get(i).copied().unwrap_or(0));
+            let sum = x + (y << u32::from(double_b)) + carry;
+            *out = sum as u32;
+            carry = sum >> 32;
         }
         if carry != 0 {
-            self.0.push(carry as u32);
+            self.push(carry as u32);
+        }
+    }
+
+    fn add_u32(&mut self, addend: u32) {
+        let mut carry = u64::from(addend);
+        for x in self.as_mut_slice() {
+            let t = u64::from(*x) + carry;
+            *x = t as u32;
+            carry = t >> 32;
+            if carry == 0 {
+                return;
+            }
+        }
+        if carry != 0 {
+            self.push(carry as u32);
         }
     }
 
     fn shr(&mut self, n: u32) {
         let (limbs, bits) = ((n / 32) as usize, n % 32);
-        if limbs >= self.0.len() {
-            *self = Big(vec![0]);
+        let cur = self.len();
+        if limbs >= cur {
+            self.truncate(1);
+            self.as_mut_slice()[0] = 0;
             return;
         }
-        self.0.drain(..limbs);
+        if limbs != 0 {
+            self.as_mut_slice().copy_within(limbs.., 0);
+            self.truncate(cur - limbs);
+        }
         if bits != 0 {
             let mut carry = 0;
-            for x in self.0.iter_mut().rev() {
+            for x in self.as_mut_slice().iter_mut().rev() {
                 let next = *x << (32 - bits);
                 *x = (*x >> bits) | carry;
                 carry = next;
@@ -441,43 +613,42 @@ impl Big {
 
     /// Decimal digits, most significant first.
     fn to_decimal(&self) -> String {
-        let mut limbs = self.0.clone();
-        let mut chunks = Vec::new();
-        while limbs.len() > 1 || limbs[0] != 0 {
+        let mut work = self.clone();
+        let mut chunks = Vec::with_capacity(self.len() * 10 / 9 + 1);
+        while work.len() > 1 || work.low_limb() != 0 {
             let mut rem = 0u64;
-            for x in limbs.iter_mut().rev() {
+            for x in work.as_mut_slice().iter_mut().rev() {
                 let t = (rem << 32) | u64::from(*x);
                 *x = (t / 1_000_000_000) as u32;
                 rem = t % 1_000_000_000;
             }
             chunks.push(rem as u32);
-            while limbs.len() > 1 && limbs[limbs.len() - 1] == 0 {
-                limbs.pop();
-            }
+            work.trim();
         }
-        let mut out = String::new();
-        for (i, chunk) in chunks.iter().rev().enumerate() {
-            let text = chunk.to_string();
+        if chunks.is_empty() {
+            return String::from("0");
+        }
+        let mut out = String::with_capacity(chunks.len() * 9);
+        let mut buf = [0u8; 20];
+        for (i, &chunk) in chunks.iter().rev().enumerate() {
+            let text = crate::text::ascii(u64::from(chunk), &mut buf);
             if i > 0 {
-                out.extend(core::iter::repeat_n('0', 9 - text.len()));
+                out.push_str(&"000000000"[..9 - text.len()]);
             }
-            out.push_str(&text);
-        }
-        if out.is_empty() {
-            out.push('0');
+            out.push_str(text);
         }
         out
     }
 
     fn mul_add(&mut self, m: u32, a: u32) {
         let mut carry = u64::from(a);
-        for x in &mut self.0 {
+        for x in self.as_mut_slice() {
             let t = u64::from(*x) * u64::from(m) + carry;
             *x = t as u32;
             carry = t >> 32;
         }
         if carry != 0 {
-            self.0.push(carry as u32);
+            self.push(carry as u32);
         }
     }
 
@@ -490,31 +661,35 @@ impl Big {
     }
 
     fn bits(&self) -> u32 {
-        let top = self.0[self.0.len() - 1];
-        (self.0.len() as u32 - 1) * 32 + (32 - top.leading_zeros())
+        let s = self.as_slice();
+        let top = s[s.len() - 1];
+        (s.len() as u32 - 1) * 32 + (32 - top.leading_zeros())
     }
 
     fn shl(&mut self, n: u32) {
-        let (limbs, bits) = ((n / 32) as usize, n % 32);
+        let (shift_limbs, bits) = ((n / 32) as usize, n % 32);
         if bits != 0 {
             let mut carry = 0;
-            for x in &mut self.0 {
+            for x in self.as_mut_slice() {
                 let next = *x >> (32 - bits);
                 *x = (*x << bits) | carry;
                 carry = next;
             }
             if carry != 0 {
-                self.0.push(carry);
+                self.push(carry);
             }
         }
-        if limbs != 0 && self.0 != [0] {
-            self.0.splice(0..0, core::iter::repeat_n(0, limbs));
+        if shift_limbs != 0 && self.as_slice() != [0] {
+            let old_len = self.len();
+            let limbs = self.resize_for_write(old_len + shift_limbs);
+            limbs.copy_within(0..old_len, shift_limbs);
+            limbs[..shift_limbs].fill(0);
         }
     }
 
     fn shr1(&mut self) {
         let mut carry = 0;
-        for x in self.0.iter_mut().rev() {
+        for x in self.as_mut_slice().iter_mut().rev() {
             let next = *x << 31;
             *x = (*x >> 1) | carry;
             carry = next;
@@ -523,23 +698,52 @@ impl Big {
     }
 
     fn trim(&mut self) {
-        while self.0.len() > 1 && self.0[self.0.len() - 1] == 0 {
-            self.0.pop();
+        let s = self.as_slice();
+        let mut n = s.len();
+        while n > 1 && s[n - 1] == 0 {
+            n -= 1;
         }
+        self.truncate(n);
     }
 
     fn cmp(&self, other: &Big) -> Ordering {
-        self.0
-            .len()
-            .cmp(&other.0.len())
-            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+        let (a, b) = (self.as_slice(), other.as_slice());
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+    }
+
+    /// Compare `2 * self` against `other` without cloning or mutating `self`.
+    fn cmp_twice(&self, other: &Big) -> Ordering {
+        let (a, b) = (self.as_slice(), other.as_slice());
+        let top_carry = a[a.len() - 1] >> 31;
+        let a_len = a.len() + usize::from(top_carry != 0);
+        let ord = a_len.cmp(&b.len());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        if top_carry != 0 {
+            let ord = top_carry.cmp(&b[b.len() - 1]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        for i in (0..a.len()).rev() {
+            let shifted = (a[i] << 1) | if i > 0 { a[i - 1] >> 31 } else { 0 };
+            let ord = shifted.cmp(&b[i]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
     }
 
     /// `self -= other`, for `self >= other`.
     fn sub(&mut self, other: &Big) {
+        let b = other.as_slice();
         let mut borrow = 0i64;
-        for (i, x) in self.0.iter_mut().enumerate() {
-            let t = i64::from(*x) - i64::from(other.0.get(i).copied().unwrap_or(0)) - borrow;
+        for (i, x) in self.as_mut_slice().iter_mut().enumerate() {
+            let t = i64::from(*x) - i64::from(b.get(i).copied().unwrap_or(0)) - borrow;
             *x = t as u32;
             borrow = i64::from(t < 0);
         }
@@ -548,14 +752,14 @@ impl Big {
 
     /// The quotient `self / den`, known to be below `2^(qbits + 1)`, leaving
     /// the remainder in `self`.
-    fn div_rem(&mut self, den: &Big, qbits: u32) -> u64 {
-        let mut d = den.clone();
+    fn div_rem(&mut self, den: &Big, qbits: u32, d: &mut Big) -> u64 {
+        d.copy_from(den);
         d.shl(qbits);
         let mut q = 0u64;
         for _ in 0..=qbits {
             q <<= 1;
-            if self.cmp(&d) != Ordering::Less {
-                self.sub(&d);
+            if self.cmp(d) != Ordering::Less {
+                self.sub(d);
                 q |= 1;
             }
             d.shr1();

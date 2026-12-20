@@ -24,6 +24,10 @@ fn what_is_refused_is_named() {
     for (text, says) in [
         ("", "one to four"),
         ("round round round round round", "one to four"),
+        (
+            "round round round round round superellipse(bad)",
+            "a number",
+        ),
         ("circle", "squircle"),
         ("superellipse(nan)", "a number"),
         ("superellipse(2", "its )"),

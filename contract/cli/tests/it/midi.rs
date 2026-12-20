@@ -47,6 +47,30 @@ fn midi_commands_events_and_inputs_compile() {
 }
 
 #[test]
+fn an_enum_list_of_midi_inputs_is_joined() {
+    use crate::style_snapshot::{node, project};
+    use exact_kernel_style::PropId;
+    for ty in [
+        "string[]",
+        r#"enum<"in-1", "in-2">[]"#,
+        r#"enum<"in-1", "in-2">[2]"#,
+    ] {
+        let snapshot = project(&format!(
+            r#"component A
+  state out = ""
+  state ins: {ty} = ["in-1", "in-2"]
+  action heard(e: MIDIMessageEvent)
+    out = e.input
+  view
+    column testId="listener" midimessage=heard midiinputs=ins
+"#
+        ));
+        let inputs = node(&snapshot, "listener").props.str(PropId::MidiInputs);
+        assert_eq!(inputs, Some("in-1\nin-2"), "{ty}");
+    }
+}
+
+#[test]
 fn clock_out_and_clock_in_compile_with_and_without_bpm() {
     let seq = |opts: &str| {
         format!("component A\n  state on = false\n  sequence s when on\n    play([], {opts})\n  view\n    text \"a\"\n")

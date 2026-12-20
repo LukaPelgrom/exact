@@ -1,7 +1,6 @@
 import UIKit
 
-// Only a route or arranged pane owns its controller. A descendant's
-// declaration must never change the nearest controller up the responder chain.
+// Only the root hosted by this controller can set its minimum margins.
 @MainActor
 func applyControllerMinimum(_ host: SessionView, _ node: UInt32, _ controller: UIViewController)
   -> Bool
@@ -19,6 +18,7 @@ func syncControllerMargins(_ host: SessionView, _ revision: Revision, _ moved: B
     moved || !revision.controller_margins.isEmpty
       || revision.removals.contains(where: { $0.table == SceneTable.controllermargins.rawValue })
   else { return }
+  syncSearchMinimums(host)
   for (node, entry) in host.entryByNode {
     guard let controller = host.controllers[entry.visit],
       applyControllerMinimum(host, node, controller),
@@ -29,4 +29,5 @@ func syncControllerMargins(_ host: SessionView, _ revision: Revision, _ moved: B
   }
 }
 
+@inline(__always) private func syncSearchMinimums(_: some UIView) {}
 @inline(__always) private func sceneContentDidLayoutHook<T: UIView>(_: T, _: UIView) {}

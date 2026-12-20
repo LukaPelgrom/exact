@@ -15,9 +15,15 @@ const INPUTS: &[(&str, &[&str])] = &[
         &[
             "Back",
             "Clock",
+            "ContextMenu",
             "DismissModal",
+            "Enter",
+            "Field",
+            "KeyboardHeight",
             "Native",
             "Observed",
+            "Paste",
+            "Pick",
             "Press",
             "Scroll",
             "Shown",
@@ -25,7 +31,12 @@ const INPUTS: &[(&str, &[&str])] = &[
             "Text",
         ],
     ),
-    ("Question", &["Find", "SetToken", "Site", "Sources", "Text"]),
+    (
+        "Question",
+        &[
+            "Disabled", "Find", "SetToken", "Site", "Sources", "Text", "Wakelock",
+        ],
+    ),
     ("SessionActivity", &["Running", "Suspended"]),
     // No engine issues durable work, so no capability the explorer holds admits
     // Reply::Durable: both engines refuse it on the work they issue, which the
@@ -276,6 +287,14 @@ const MAPPING: &[(&str, Coverage)] = &[
         "InsetViewport::resize_with_insets",
         Awaited("no fixture reports safe area insets"),
     ),
+    (
+        "InsetViewport::resize_with_window_insets",
+        Awaited("the fixture viewport has no window insets"),
+    ),
+    (
+        "EnvViewport::resize_with_sample",
+        Awaited("the fixtures use a fixed viewport without environment updates"),
+    ),
     ("Draws::take_draws", Awaited("no drawing request carrier")),
     (
         "Draws::take_draw_retirements",
@@ -488,7 +507,7 @@ fn a_synchronous_press_receiver_requires_revisiting_the_gap() {
     let [barrier] = barriers.as_mut_slice() else {
         panic!("{PRESS_GAP}: expected one adapter barrier");
     };
-    barrier.block = syn::parse_quote!({ Ok(self.present()) });
+    barrier.block = syn::parse_quote!({ Ok(self.present(true)) });
     let changes = press_boundary_changes(&inventory(None), &host);
     println!("Missing query barrier seed requires review: {changes:?}");
     assert_eq!(
@@ -548,7 +567,7 @@ fn a_durable_input_recorded_as_a_gap_is_refused() {
     let contract = "[[contract]]\nname = \"durable-checkpoint-import\"";
     assert_eq!(catalog.matches(contract).count(), 1);
     let gap = contract.replace("contract", "gap");
-    let seeded = catalog.replace(contract, &gap).parse().unwrap();
+    let seeded = toml::from_str(&catalog.replace(contract, &gap)).unwrap();
     let refused = durable_records(&seeded).unwrap_err();
     assert_eq!(refused, "1 [[gap]] rows name no test");
     println!("gap seed refused: {refused}");

@@ -712,17 +712,11 @@ fn owners(file: &File) -> Vec<(String, Vec<usize>)> {
                     attrs, children, ..
                 } => {
                     if let Some(a) = attrs.iter().find(|a| a.name == "class") {
-                        fn names(e: &Expr, out: &mut Vec<String>) {
-                            match e {
-                                Expr::Ident(n, _) => out.push(n.clone()),
-                                Expr::Ternary(_, a, b, _) => {
-                                    names(a, out);
-                                    names(b, out);
-                                }
-                                _ => {}
-                            }
-                        }
-                        names(&a.value, out);
+                        out.extend(
+                            contract_syntax::class::style_names(&a.value)
+                                .into_iter()
+                                .map(|(name, _)| name.to_owned()),
+                        );
                     }
                     classes(children, out);
                 }

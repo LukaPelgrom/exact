@@ -1,11 +1,9 @@
 //! Pointer and size presentation use CSS. Executable reads use the viewport carrier.
 use crate::{plan::Plan, projection::styles};
-use exact_core_eval::{lower as lower_eval, run, Scope, Step, Trap};
+use exact_core_eval::{lower as lower_eval, run};
 use exact_kernel_style::{NodeType, PropId, StyleId};
 use exact_plan::asm::Asm;
-use exact_plan::{
-    ArmsId, BindingKind, Code, NodesId, Opcode as Op, RegionKind, SlotsId, TypeKind, Value,
-};
+use exact_plan::{ArmsId, BindingKind, Code, NodesId, Opcode as Op, RegionKind, TypeKind, Value};
 use exact_plan_analysis::{viewport::Pointer, viewport_reads::Reads};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +25,7 @@ fn field(plan: &exact_plan::Plan, row: &exact_plan::ResourcesRow) -> Option<usiz
         .position(|id| plan.str(plan.field(id).name) == "pointer")
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sheet {
     nodes: BTreeMap<u32, &'static str>,
     bindings: BTreeSet<u32>,
@@ -292,42 +290,6 @@ impl<'a> Inputs<'a> {
     // Only expressions whose external inputs are pointer reads can be run in
     // this build-time environment. The evaluator owns equality and branches.
     fn read(&self, code: Code) -> Option<Choices> {
-        struct PointerScope<'a> {
-            resources: &'a [Option<Value>],
-            derives: &'a [Option<Value>],
-        }
-        impl Scope for PointerScope<'_> {
-            fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
-                Err(Trap::Malformed { pc })
-            }
-            fn derive(&mut self, index: u32, pc: usize) -> Result<Value, Trap> {
-                self.derives
-                    .get(index as usize)
-                    .and_then(|v| v.clone())
-                    .ok_or(Trap::Malformed { pc })
-            }
-            fn resource(
-                &mut self,
-                index: u32,
-                part: exact_core_eval::ResourcePart,
-                pc: usize,
-            ) -> Result<Value, Trap> {
-                match part {
-                    exact_core_eval::ResourcePart::Value => self
-                        .resources
-                        .get(index as usize)
-                        .and_then(|v| v.clone())
-                        .ok_or(Trap::Malformed { pc }),
-                    _ => Err(Trap::Malformed { pc }),
-                }
-            }
-            fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
-                None
-            }
-            fn cut(&self, _: Option<u32>) -> Option<u16> {
-                Some(0)
-            }
-        }
         let mut instructions = exact_plan::bytecode::instructions(self.plan.code(code));
         let mut pointer = false;
         while let Some(instruction) = instructions.next() {
@@ -361,9 +323,10 @@ impl<'a> Inputs<'a> {
         }
         let steps = lower_eval(self.plan.code(code)).ok()?;
         let evaluate = |index: usize| {
-            let mut scope = PointerScope {
+            let mut scope = crate::bindings::ConstantScope {
                 resources: &self.resources[index],
                 derives: &self.derives[index],
+                ..Default::default()
             };
             run(&steps, self.plan, &mut scope).ok()
         };
@@ -390,7 +353,7 @@ fn literal(plan: &mut exact_plan::Plan, value: &Value) -> Code {
         }
     };
     asm.op(Op::Return, &[]);
-    let code = plan.code.to_mut();
+    let code = plan.code_mut();
     let offset = code.len() as u32;
     code.extend(asm.finish());
     Code {

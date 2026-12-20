@@ -60,6 +60,8 @@ mod cluster_rank;
 mod cluster_reference;
 #[path = "cluster_revision.rs"]
 mod cluster_revision;
+#[path = "cluster_side.rs"]
+mod cluster_side;
 #[path = "cluster_slack.rs"]
 mod cluster_slack;
 #[path = "cluster_slices.rs"]
@@ -72,6 +74,8 @@ mod compressed_models;
 mod cover;
 #[path = "culling.rs"]
 mod culling;
+#[path = "dither_depth.rs"]
+mod dither_depth;
 #[path = "effects_and_particles.rs"]
 mod effects_and_particles;
 #[path = "example.rs"]

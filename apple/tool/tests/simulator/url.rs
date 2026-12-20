@@ -404,7 +404,8 @@ void probe_publish(void);
 bool probe_install_inputs(void *);
 void *probe_create_session(const uint8_t *, size_t, uint64_t, float, float, float);
 "#;
-    let stubs_c = r#"#include <stdlib.h>
+    let stubs_c = concat!(
+        r#"#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -484,12 +485,6 @@ void exact_snapshot_scroll_extent(const void *s, uint32_t id, float *w, float *h
 }
 bool exact_snapshot_apply(void *s, const void *r) { (void)s; (void)r; return true; }
 bool exact_snapshot_seed_base(void *s, const void *r) { (void)s; (void)r; return true; }
-const uint32_t *exact_snapshot_grid_update(void *s, const void *r, double scale, const uint32_t *dirty, size_t len, size_t *n) {
-    (void)s; (void)r; (void)scale; (void)dirty; (void)len; *n = 0; return NULL;
-}
-ExactPixelRect exact_snapshot_pixel_rect(const void *s, int64_t parent, ExactPixelRect rect) {
-    (void)s; (void)parent; return rect;
-}
 const ExactSceneHeader *exact_snapshot_header(const void *s) { (void)s; return &g_header; }
 const ExactSceneNode *exact_snapshot_node(const void *s, uint32_t id) { (void)s; (void)id; return NULL; }
 int64_t exact_snapshot_parent(const void *s, uint32_t id) { (void)s; (void)id; return -1; }
@@ -529,12 +524,17 @@ void exact_carrier_debug_free(uint8_t *b, size_t n) { (void)n; free(b); }
 bool exact_carrier_open_kept(void *s, const uint8_t *u, size_t ul, const uint8_t *k, size_t kl) { (void)k; (void)kl; return exact_session_open(s, u, ul); }
 const uint8_t *exact_carrier_take_kept(void *s, size_t *n) { (void)s; *n = 0; return NULL; }
 void exact_carrier_free_bytes(uint8_t *b, size_t n) { (void)n; free(b); }
-"#;
+"#,
+        include_str!("../support/snapshot_grid.c")
+    );
 
     let harness_swift = r#"import UIKit
 import ExactTransport
 
 func argument(_ name: String) -> String? { nil }
+struct RadioGroups {
+    func dispose() {}
+}
 final class LaunchObservation { var opened: Double? }
 func sinceProcessStart() -> Double { 0 }
 func observeLaunchTransport(_ owner: TransportOwner) {}
@@ -585,8 +585,6 @@ extension SessionView {
         if worldPending { delivered += 1; worldPending = false }
     }
     func apply(_ revision: Revision) throws -> [UInt32] { [] }
-    func platformFont(_ id: UInt32) -> UIFont { .preferredFont(forTextStyle: .body) }
-    func accessibleContent(_ root: UInt32?, forAutomation: Bool = false) -> [Any] { [] }
 }
 final class OpenPresentation {
     enum End { case presented, refused(String) }
@@ -788,6 +786,10 @@ print("SESSION VIEW PROBE OK")
             "-I".into(),
             root().join("apple/transport").display().to_string(),
             dir.join("SceneReader.swift").display().to_string(),
+            root()
+                .join("apple/scene/SceneReads.swift")
+                .display()
+                .to_string(),
             root()
                 .join("apple/swift/Snapshot.swift")
                 .display()

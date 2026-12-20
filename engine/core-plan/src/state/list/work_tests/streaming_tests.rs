@@ -183,6 +183,64 @@ fn mac_bottom_padding_does_not_evict_a_loaded_return_row() {
 }
 
 #[test]
+fn equal_row_measurements_share_reads_but_retire_independently() {
+    let mut held = MeasuredReads::default();
+    let first = BTreeSet::from([1, 2]);
+    held.record(0, &first);
+    held.record(1, &first);
+    held.record(2, &BTreeSet::from([2, 3]));
+    let row = |i| held.rows.get(i).unwrap();
+    assert!(Rc::ptr_eq(row(0), row(1)));
+    assert_ne!(row(1), row(2));
+    held.forget(0);
+    assert_eq!(held.cells.get(1), Some(&1));
+    held.forget(1);
+    assert_eq!(held.cells.get(1), None);
+    assert_eq!(held.cells.get(2), Some(&1));
+    assert_eq!(held.cells.get(3), Some(&1));
+}
+
+#[test]
+fn a_row_read_only_by_its_style_holds_one_set_of_readers() {
+    let src = r#"component App:
+  state selected = -1
+  action select(i: number):
+    selected = i
+  view:
+    list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=120 testId="window":
+      for i in range(200) key=i:
+        view height=24 background-color=(i == selected ? "red" : "blue")
+"#;
+    let p = contract::compile(src).unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(120 * 64, 96 * 64)).unwrap();
+    let id = s.target("window").unwrap();
+    settle(&mut s, id, 0.);
+    let list = s.list(id).unwrap();
+    let mut count = 0;
+    for m in list.mounted.iter() {
+        if let Child::Row(i) = m.child {
+            let (cell, style) = m.facts.style.as_ref().unwrap();
+            assert!(m.facts.reads.is_empty());
+            assert!(list.body_reads.contains(cell));
+            assert_eq!(
+                **list.measured_reads.rows.get(i as u64).unwrap(),
+                style.reads
+            );
+            count += 1;
+        }
+    }
+    assert!(count > 1);
+    let before = s.core().table_work().read().rows_rendered;
+    for i in [1, 2] {
+        s.action(ActionsId(0), &[Value::Number(i as f64)]).unwrap();
+        settle(&mut s, id, 0.);
+    }
+    if cfg!(debug_assertions) {
+        assert_eq!(s.core().table_work().read().rows_rendered - before, 3);
+    }
+}
+
+#[test]
 fn changing_the_active_row_only_renders_the_two_changed_backgrounds() {
     let src = r#"component App:
   state items: number[] = []
@@ -611,5 +669,170 @@ component App:
                 .is_empty());
             assert!(s.next_image_sources(id, id, down).is_none());
         }
+    }
+}
+
+#[cfg(exact_host_appkit)]
+fn fast_list(pitch: f64) -> String {
+    let source = r#"component App
+  state offset = 0
+  action moved(x: number, y: number)
+    offset = y
+  view
+    list listStyle="none" scroll=moved virtualized=true estimated-item-height=36 height=728 width=120 box-sizing="border-box" padding-top=4 padding-bottom=8 testId="window"
+      for i in range(2000) key=i
+        view height=36
+"#;
+    source.replace("height=36", &format!("height={pitch}"))
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn mac_fast_step_can_return_to_the_previous_clip() {
+    let plan = contract::compile(&fast_list(36.)).unwrap();
+    for distance in [1500., 1456., 1528., 1512.5] {
+        for sign in [1., -1.] {
+            let mut s = crate::boot(&plan, 1, Constraints::new(120 * 64, 728 * 64)).unwrap();
+            let id = s.target("window").unwrap();
+            settle(&mut s, id, 0.);
+            let mut at = 25204.;
+            settle(&mut s, id, at);
+            for dir in [1., -1., 1., -1., 1., 1., 1., -1.] {
+                let step = sign * dir * distance;
+                let prev = at;
+                at += step;
+                settle(&mut s, id, at);
+                let mounted: Vec<_> = s
+                    .list(id)
+                    .unwrap()
+                    .mounted
+                    .iter()
+                    .filter_map(|m| match m.child {
+                        Child::Row(i) => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(mounted.len() <= 107);
+                for origin in [prev, at, at + step] {
+                    let first = ((origin - 4.) / 36.).floor() as usize;
+                    let end = ((origin + 728. - 4.) / 36.).ceil() as usize;
+                    assert!(
+                        (first..end).all(|i| mounted.contains(&i)),
+                        "from {prev} to {at}, missing clip at {origin}, rows {:?}..{:?}",
+                        mounted.first(),
+                        mounted.last()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn mac_fast_return_preserves_two_forward_steps_when_available() {
+    for pitch in [30., 36., 44.] {
+        let text = fast_list(pitch);
+        let plan = contract::compile(&text).unwrap();
+        for step in [1000., -1000., 1100., -1100.] {
+            let mut s = crate::boot(&plan, 1, Constraints::new(120 * 64, 728 * 64)).unwrap();
+            let id = s.target("window").unwrap();
+            settle(&mut s, id, 0.);
+            let mut at = 24004.;
+            settle(&mut s, id, at);
+            for _ in 0..6 {
+                at += step;
+                settle(&mut s, id, at);
+            }
+            let mounted: Vec<_> = s
+                .list(id)
+                .unwrap()
+                .mounted
+                .iter()
+                .filter_map(|m| match m.child {
+                    Child::Row(i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            for origin in [at, at + step, at + step * 2.] {
+                let first = ((origin - 4.) / pitch).floor() as usize;
+                let end = ((origin + 728. - 4.) / pitch).ceil() as usize;
+                assert!(
+                    (first..end).all(|i| mounted.contains(&i)),
+                    "lost forward coverage at {origin} on a {step} movement"
+                );
+            }
+            assert!(mounted.len() <= (728. * 5.2 / pitch).ceil() as usize + 1);
+        }
+    }
+}
+
+#[test]
+fn a_refill_mounts_wrappers_in_their_final_style() {
+    let p = contract::compile(r#"component App:
+  state tall = false
+  action resize:
+    tall = !tall
+  view:
+    list listStyle="none" virtualized=true estimated-item-height=24 height=96 width=120 testId="list":
+      for i in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40] key=i:
+        view height=(tall ? 32 : 24)
+"#).unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(120 * 64, 96 * 64)).unwrap();
+    let id = s.target("list").unwrap();
+    let first = s.list(id).unwrap().mounted[0].slot.unwrap();
+    let reference = s.core().computed_style(first).unwrap().clone();
+    s.report_window(id, 192.).unwrap();
+    s.report_window(id, 576.).unwrap();
+    let mut wrappers = 0;
+    for row in s.list(id).unwrap().mounted.iter() {
+        let slot = row.slot.unwrap();
+        let same = *s.core().computed_style(slot).unwrap() == reference;
+        assert_eq!(same, matches!(row.child, Child::Row(_)));
+        wrappers += u64::from(same);
+    }
+    assert!(wrappers >= 4);
+    if cfg!(debug_assertions) {
+        let visits = s.core().layout_counters().restyle_visits;
+        assert!(
+            visits <= wrappers * 3 + 3,
+            "{visits} cascades for {wrappers} incoming rows"
+        );
+    }
+    s.action(exact_plan::ActionsId(0), &[]).unwrap();
+    for row in s
+        .list(id)
+        .unwrap()
+        .mounted
+        .iter()
+        .filter(|m| matches!(m.child, Child::Row(_)))
+    {
+        let slot = row.slot.unwrap();
+        assert_eq!(*s.core().computed_style(slot).unwrap(), reference);
+        assert_eq!(s.core().layout_output(slot).unwrap().rect.height, 32 * 64);
+    }
+}
+
+#[test]
+fn burst_trim_releases_both_window_buffers() {
+    let plan = contract::compile(DOC).unwrap();
+    let mut s = crate::boot(&plan, 1, Constraints::new(120 * 64, 96 * 64)).unwrap();
+    let id = s.target("list").unwrap();
+    for range in [0..16, -320..16, -320..336, -8..336, -8..24, -4..24, -4..20] {
+        s.action(ActionsId(0), &[numbers(range)]).unwrap();
+        let list = s.list(id).unwrap();
+        let index = list.index.borrow();
+        assert_eq!(index.len(), list.len());
+        for i in 0..list.len() {
+            assert_eq!(index.position(&list.row(i).identity), Some(i));
+        }
+    }
+    let list = s.list(id).unwrap();
+    assert_eq!(list.len(), 24);
+    assert_eq!(list.row(0).item, Value::Number(-4.));
+    assert_eq!(list.row(23).item, Value::Number(19.));
+    for end in [&list.prefix, &list.suffix] {
+        assert_eq!(end.len(), 4);
+        assert!(end.capacity() <= 8, "capacity {}", end.capacity());
     }
 }

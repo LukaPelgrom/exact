@@ -4,8 +4,9 @@
 // Standard input holds every file the browser may load, framed as the
 // manifest digest reads them: a UTF-8 path, a zero byte, the length as an
 // unsigned 64-bit big-endian integer, then the bytes. Nothing else is served.
-// Each argument names a document; its reading is served at
-// `<document>.exact-reading.html`. One line per document reports `pass`,
+// Each document argument is followed by its font policy. With check-ahem
+// the sole face must be loaded at every check in both documents.
+// The reading is served at `<document>.exact-reading.html`. Each pair reports `pass`,
 // `reading-differs` (the browser sees different boxes or size expectations
 // or drops a declaration of the reading) or `fails` (the original
 // does not pass its own checker at 800 by 600 without scrollbars).
@@ -125,6 +126,7 @@ try {
   await send("Page.addScriptToEvaluateOnNewDocument", { source: `
     (() => {
       let checker;
+      let ahemLoaded = true;
       const viewports = [];
       const calls = [];
       const observe = (node) => {
@@ -143,6 +145,11 @@ try {
         get() { return checker; },
         set(checkLayout) {
           checker = function (...args) {
+            // A load handler can run before the font set's ready promise.
+            // Observe the face before the first layout read, without waiting.
+            const [face] = document.fonts;
+            ahemLoaded &&= document.fonts.size === 1 &&
+              face.family === "Ahem" && face.status === "loaded";
             const root = document.documentElement;
             viewports.push([root.clientWidth, root.clientHeight, root.scrollWidth, root.scrollHeight,
               window.innerWidth, window.innerHeight]);
@@ -163,6 +170,7 @@ try {
               tests: tests.length,
               failures: tests.filter(test => test.status !== 0).map(test => test.message.split("\\n").at(-1)),
               status: harness.status,
+              ahemLoaded,
               viewports,
               calls,
             };
@@ -200,7 +208,12 @@ try {
   };
 
   console.log("file\tbrowser\tharness-tests\tcalls");
-  for (const relative of pages) {
+  for (let i = 0; i < pages.length; i += 2) {
+    const relative = pages[i];
+    const font = pages[i + 1];
+    if (font !== "standard" && font !== "check-ahem") {
+      throw new Error("missing font policy for " + relative);
+    }
     if (!files.has(relative) || !files.has(relative + READING)) {
       throw new Error(relative + " or its reading was not supplied");
     }
@@ -209,6 +222,7 @@ try {
     const calls = result?.calls.length ?? 0;
     let status = "pass";
     if (!result || result.status !== 0 || result.tests === 0 || result.failures.length !== 0 ||
+        (font === "check-ahem" && !result.ahemLoaded) ||
         result.viewports.length === 0 ||
         result.viewports.some(([w, h, sw, sh, iw, ih]) =>
           w !== 800 || h !== 600 || sw !== 800 || sh !== 600 || iw !== 800 || ih !== 600)) {
@@ -218,9 +232,11 @@ try {
       const reading = await run(relative + READING, DROPPED);
       const original = JSON.stringify([result.viewports, result.calls]);
       if (!reading || reading.dropped?.length !== 0 ||
+          (font === "check-ahem" && !reading.ahemLoaded) ||
           JSON.stringify([reading.viewports, reading.calls]) !== original) {
         status = "reading-differs";
         console.error(relative, "reading", JSON.stringify(reading ? {
+          ahemLoaded: reading.ahemLoaded,
           dropped: reading.dropped,
           first: firstDifference(result.calls, reading.calls),
           viewports: [result.viewports, reading.viewports],

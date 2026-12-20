@@ -2,7 +2,6 @@ use super::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
-use exact_layout::no_std_collections::HashMap;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::lines) struct Extent {
@@ -83,8 +82,9 @@ impl Group {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum Phase {
+    #[default]
     Cells,
     Parents(Option<usize>),
     Open,
@@ -92,95 +92,13 @@ enum Phase {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "alignment_tests.rs"]
+mod tests;
 
-    #[test]
-    fn alignment_walk_refuses_repeated_resolution() {
-        for boxes in [8u32, 64] {
-            let mut items = Items::default();
-            for index in 0..boxes {
-                let at = index as usize * 2;
-                let node = NodeKey {
-                    index,
-                    generation: 0,
-                };
-                items.push(
-                    ItemKind::InlineBoxStart {
-                        node,
-                        direction: Direction::Ltr,
-                        continuation: false,
-                        padding_start: LayoutUnit::ZERO,
-                        border_start: LayoutUnit::ZERO,
-                        margin_start: LayoutUnit::ZERO,
-                        vertical_align: VerticalAlign::Sub,
-                        paint_only: false,
-                    },
-                    at..at,
-                    0,
-                );
-                items.push_text("xx", at, 0);
-                items.push(
-                    ItemKind::InlineBoxEnd {
-                        node,
-                        padding_end: LayoutUnit::ZERO,
-                        border_end: LayoutUnit::ZERO,
-                        margin_end: LayoutUnit::ZERO,
-                    },
-                    at + 2..at + 2,
-                    0,
-                );
-            }
-            let p = Prepared::new(
-                &items,
-                &[TextStyle::default()],
-                Settings::default(),
-                &mut DeterministicShaper { em: 1. },
-            )
-            .unwrap();
-            let cells = p.flow.cells.len();
-            let limit = cells + 7 * boxes as usize + 2;
-            let run = |repeat_resolution| {
-                let start = std::time::Instant::now();
-                let mut a = Alignment::new(p.as_ref(), 0..cells);
-                let mut slots = vec![
-                    Slot {
-                        measured: true,
-                        ..Slot::default()
-                    };
-                    cells
-                ];
-                let mut steps = 0;
-                loop {
-                    if repeat_resolution {
-                        if let Phase::Resolve(i) = a.phase {
-                            if i <= boxes as usize {
-                                assert!(!a.step(p.as_ref(), 0, &mut slots));
-                                steps += 1;
-                                a.phase = Phase::Resolve(i);
-                            }
-                        }
-                    }
-                    steps += 1;
-                    if a.step(p.as_ref(), 0, &mut slots) {
-                        println!(
-                            "{cells} cells and {boxes} boxes: {steps} alignment steps, {:?}",
-                            start.elapsed()
-                        );
-                        return (steps, steps <= limit);
-                    }
-                }
-            };
-            assert_eq!(run(false), (limit, true));
-            assert_eq!(run(true), (limit + boxes as usize, false));
-        }
-    }
-}
-
+#[derive(Default)]
 pub(super) struct Alignment {
     groups: Vec<Group>,
     active: Vec<usize>,
-    by_inline: HashMap<usize, usize>,
     opening: Vec<usize>,
     cell: usize,
     end: usize,
@@ -190,32 +108,37 @@ pub(super) struct Alignment {
 
 impl Alignment {
     pub fn new(p: PreparedRef<'_>, cells: Range<usize>) -> Self {
-        Self {
-            groups: vec![Group {
-                inline: None,
-                style: 0,
-                font: p.strut,
-                extent: extents(p.strut, &p.styles[0]),
-                parent: 0,
-                anchor: 0,
-                required: None,
-                attachment: Attachment::default(),
-                down: 0.,
-            }],
-            active: vec![0],
-            by_inline: HashMap::new(),
-            opening: Vec::new(),
-            cell: cells.start,
-            end: cells.end,
-            phase: Phase::Cells,
-            shifted: false,
-        }
+        let mut a = Self::default();
+        a.reset(p, cells);
+        a
+    }
+
+    pub fn reset(&mut self, p: PreparedRef<'_>, cells: Range<usize>) {
+        self.groups.clear();
+        self.groups.push(Group {
+            inline: None,
+            style: 0,
+            font: p.strut,
+            extent: extents(p.strut, &p.styles[0]),
+            parent: 0,
+            anchor: 0,
+            required: None,
+            attachment: Attachment::default(),
+            down: 0.,
+        });
+        self.active.clear();
+        self.active.push(0);
+        self.opening.clear();
+        self.cell = cells.start;
+        self.end = cells.end;
+        self.phase = Phase::Cells;
+        self.shifted = false;
     }
 
     /// The cell order gives a stack walk over the clipped inline tree.
     /// Each step visits one cell or one box.
     pub fn step(&mut self, p: PreparedRef<'_>, start: usize, slots: &mut [Slot]) -> bool {
-        let group = *self.active.last().unwrap_or(&0);
+        let group = self.active.last().copied().unwrap_or(0);
         let current = self.groups[group].inline;
         match self.phase {
             Phase::Cells
@@ -253,7 +176,6 @@ impl Alignment {
                     let bx = &p.itemization.boxes[i];
                     let font = p.box_fonts()[i];
                     let next = self.groups.len();
-                    self.by_inline.insert(i, next);
                     self.groups.push(Group {
                         inline: Some(i),
                         style: bx.style,
@@ -376,6 +298,9 @@ impl Alignment {
     }
 
     pub fn box_offset(&self, inline: usize) -> f64 {
-        self.groups[self.by_inline[&inline]].down
+        let i = self.groups[1..]
+            .binary_search_by_key(&Some(inline), |g| g.inline)
+            .expect("missing inline group");
+        self.groups[i + 1].down
     }
 }

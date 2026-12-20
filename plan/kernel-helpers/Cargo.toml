@@ -10,6 +10,7 @@ description = "Bounded static plan helpers over exact-kernel-style (LLP 1230 D2)
 exact-plan = { path = ".." }
 exact-plan-analysis = { path = "../analysis" }
 exact-core-eval = { path = "../../engine/core-eval" }
+exact-core-plan = { path = "../../engine/core-plan" }
 exact-data-seam = { path = "../../data/seam" }
 exact-grants = { path = "../../grants" }
 exact-kernel-style = { path = "../../kernel/style" }

@@ -11,15 +11,15 @@ use crate::{
     table_id, FieldsId, PlanError, RegionKind, SlotsId, TypeKind, FORMAT_DIGEST, FORMAT_VERSION,
     HEADER_COMPILER_IDENTITY, HEADER_EXT_FEATURES, MAX_TABLE_ROWS,
 };
-use alloc::collections::BTreeMap as HashMap;
+use alloc::collections::BTreeMap;
 
 /// Inspect only the Format-7 sparse rows needed to resolve declaration references
 /// and locate `REGIONS` for guard rewriting (`LLP 1248` D4). The ordinary decoder
-/// still reads and validates the entire normalized body under `BASE_MASK`.
+/// still reads and validates the entire normalized body under `BODY_TABLES`.
 pub(super) struct Body<'a> {
     tables: [&'a [u8]; ROW_WIDTHS.len()],
     header_slots: [u32; HEADER_SLOT_BITS.len()],
-    code_len: usize,
+    pub(super) code: &'a [u8],
     regions_at: usize,
 }
 
@@ -69,7 +69,7 @@ impl<'a> Body<'a> {
             let lo = reader.u64()? as u128;
             let hi = reader.u64()? as u128;
             let req_tables = lo | (hi << 64);
-            let forbidden = req_tables & !table_id::BASE_MASK;
+            let forbidden = req_tables & !super::BODY_TABLES;
             if forbidden != 0 {
                 let id = forbidden.trailing_zeros() as u8;
                 return Err(PlanError::UnadmittedTable {
@@ -91,7 +91,7 @@ impl<'a> Body<'a> {
                     });
                 }
                 let bit = 1u128 << tid;
-                if (table_id::BASE_MASK & bit) == 0 {
+                if (super::BODY_TABLES & bit) == 0 {
                     return Err(PlanError::UnadmittedTable {
                         id: tid,
                         table: table_id::name(tid),
@@ -124,12 +124,11 @@ impl<'a> Body<'a> {
                 reader.bytes(len)?;
             }
         }
-        let code_len = if (pool_mask & 2) != 0 {
+        let code = if (pool_mask & 2) != 0 {
             let n = reader.count()?;
-            reader.bytes(n)?;
-            n
+            reader.bytes(n)?
         } else {
-            0
+            &[]
         };
         if (pool_mask & 4) != 0 {
             let data_len = reader.count()?;
@@ -165,7 +164,7 @@ impl<'a> Body<'a> {
                 }
             }
             prev_id = Some(id);
-            if (table_id::BASE_MASK & (1u128 << id)) == 0 {
+            if (super::BODY_TABLES & (1u128 << id)) == 0 {
                 return Err(PlanError::UnadmittedTable {
                     id,
                     table: table_id::name(id),
@@ -192,7 +191,7 @@ impl<'a> Body<'a> {
         Ok(Self {
             tables,
             header_slots,
-            code_len,
+            code,
             regions_at,
         })
     }
@@ -281,12 +280,15 @@ impl<'a> Body<'a> {
             self.row(SLOTS, id.0)
                 .is_some_and(|row| word(row, SLOTS_OWNER) == u32::MAX)
         };
-        let mut statuses = HashMap::new();
-        for id in [decl.pending, decl.current, decl.failure] {
-            if !root_slot(id) || statuses.insert(id, None).is_some() {
+        let status_ids = [decl.pending, decl.current, decl.failure];
+        for (i, id) in status_ids.into_iter().enumerate() {
+            if !root_slot(id) || status_ids[..i].contains(&id) {
                 return Err(bad(Refusal::StatusSlot));
             }
         }
+        // A slot stays in the first free position or, once full, in the overflow map.
+        let mut inline = [None; 8];
+        let mut overflow = BTreeMap::new();
         for site in &decl.sites {
             let action = self
                 .row(ACTIONS, site.action.0)
@@ -296,18 +298,26 @@ impl<'a> Body<'a> {
             }
             if site.argument.len == 0
                 || u64::from(site.argument.offset) + u64::from(site.argument.len)
-                    > self.code_len as u64
+                    > self.code.len() as u64
             {
                 return Err(bad(Refusal::Argument));
             }
             match (site.result, site.pending) {
                 (None, None) => {}
                 (Some(result), Some(pending)) if result != pending => {
-                    let pair = Some((result, pending, site.operation));
+                    let pair = (result, pending, site.operation);
                     for id in [result, pending] {
-                        if !root_slot(id)
-                            || statuses.insert(id, pair).is_some_and(|old| old != pair)
+                        if !root_slot(id) || status_ids.contains(&id) {
+                            return Err(bad(Refusal::ResultSlot));
+                        }
+                        let previous = match inline
+                            .iter_mut()
+                            .find(|slot| slot.is_none_or(|(key, _)| key == id))
                         {
+                            Some(slot) => slot.replace((id, pair)).map(|(_, old)| old),
+                            None => overflow.insert(id, pair),
+                        };
+                        if previous.is_some_and(|old| old != pair) {
                             return Err(bad(Refusal::ResultSlot));
                         }
                     }
@@ -315,7 +325,7 @@ impl<'a> Body<'a> {
                 _ => return Err(bad(Refusal::ResultSlot)),
             }
         }
-        if statuses.len() > 3 {
+        if inline[0].is_some() {
             let slot_rows = [(MUTATIONS, MUTATIONS_SLOT), (WRITES, WRITES_SLOT)]
                 .into_iter()
                 .flat_map(|(table, field)| {
@@ -323,11 +333,15 @@ impl<'a> Body<'a> {
                         .chunks_exact(ROW_WIDTHS[table])
                         .map(move |row| word(row, field))
                 });
+            let is_result_slot = |id: u32| {
+                let slot = SlotsId(id);
+                inline.iter().flatten().any(|(k, _)| *k == slot) || overflow.contains_key(&slot)
+            };
             if self
                 .header_slots
                 .into_iter()
                 .chain(slot_rows)
-                .any(|id| statuses.get(&SlotsId(id)).is_some_and(Option::is_some))
+                .any(is_result_slot)
             {
                 return Err(bad(Refusal::ResultSlot));
             }

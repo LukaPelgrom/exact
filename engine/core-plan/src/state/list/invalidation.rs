@@ -51,7 +51,7 @@ impl List {
         let old = &self.site.context;
         let new = &site.context;
         let props_changed = !p.component_defs.is_empty() && !old.same_component_props(new, same);
-        for &id in &self.subject_props {
+        for &id in self.subject_props.iter() {
             match (old.component_prop(id), new.component_prop(id)) {
                 (Some(a), Some(b)) if same(a, b) => {}
                 // A lazy argument records its own cells. Its other inputs are
@@ -84,7 +84,7 @@ impl List {
         for m in old.mounted.iter() {
             if let Child::Row(i) = m.child {
                 mounted_rows += 1;
-                if !m.facts.reads.is_disjoint(changed) {
+                if !m.facts.reads().is_disjoint(changed) {
                     dirty_indices.push(i);
                 }
             }

@@ -61,6 +61,41 @@ fn single_line_labels_select_android_typography_without_a_font_or_line_height() 
 
 #[cfg(exact_typography)]
 #[test]
+fn spacing_reaches_the_canvas_and_clears_on_a_style_only_update() {
+    let plan = compile_plan(
+        r#"component App:
+  state spaced = true
+  action clear:
+    spaced = false
+  view:
+    column:
+      text("SPACED OUT", font-size=18, letter-spacing=(spaced ? 6 : 0), line-clamp=2)
+      button("Clear", press=clear, letter-spacing=-0.5)
+"#,
+    );
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let mut mirror = wire::Mirror::default();
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    let text = find_text_node(&session, "SPACED OUT").unwrap();
+    let caption = find_text_node(&session, "Clear").unwrap();
+    let button = mirror.nodes[&caption].parent;
+    assert_eq!(mirror.nodes[&text].letter_spacing, 6.);
+    assert_eq!(mirror.nodes[&text].max_lines, 2);
+    assert_eq!(mirror.nodes[&caption].letter_spacing, -0.5);
+    let rev = session.snapshot().header.revision;
+    assert!(session.press(rev, button, mirror.nodes[&button].generation, 1));
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert_eq!(mirror.nodes[&text].letter_spacing, 0.);
+}
+
+#[cfg(exact_typography)]
+#[test]
 fn line_limits_set_the_frame_and_keep_the_full_label() {
     let source = r#"component App:
   view:
@@ -126,6 +161,55 @@ fn single_line_labels_shrink_next_to_an_icon() {
     let title = &mirror.nodes[&mirror.by_test_id("title").unwrap()];
     assert_eq!(title.frame, [40.0, 0.0, 160.0, 24.0]);
     assert_eq!(title.text_flags & 0xc0, 0xc0);
+}
+
+#[test]
+fn mounted_text_publishes_its_changed_test_id() {
+    let plan = compile_plan(
+        r#"component App:
+  state step = 0
+  action change:
+    step = step + 1
+  view:
+    column padding=80 gap=40:
+      text (step > 0 ? "New" : "Old") testId=(step == 0 ? "before" : step == 2 ? "" : "after")
+      button "Change" press=change testId="change" height=64
+"#,
+    );
+    let mut session = Session::boot(
+        &plan,
+        1,
+        exact_engine_api::DEFAULT_VIEWPORT,
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut scene = wire::Mirror::default();
+    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    let text = scene.by_test_id("before").unwrap();
+    let generation = scene.nodes[&text].generation;
+    assert_eq!(scene.nodes[&text].text, "Old");
+    let button = scene.by_test_id("change").unwrap();
+    let button_generation = scene.nodes[&button].generation;
+    for (time, expected) in [(1, "after"), (2, ""), (3, "after")] {
+        assert!(session.press(scene.revision, button, button_generation, time));
+        let bytes = session.take_delta().expect("identifier update");
+        let delta = scene.apply(bytes);
+        assert!(session.acknowledge_in_flight());
+        assert!(!delta.whole);
+        if time > 1 {
+            assert_eq!(delta.encoded, 1, "only the identifier changed");
+        }
+        let node = &scene.nodes[&text];
+        assert_eq!(node.generation, generation);
+        assert_eq!(node.text, "New");
+        assert_eq!(node.test_id, expected);
+    }
+    assert!(session.press(scene.revision, button, button_generation, 4));
+    assert!(
+        session.take_delta().is_none(),
+        "unchanged text and identifier"
+    );
 }
 
 #[test]
@@ -544,6 +628,8 @@ fn hybrid_link_keeps_the_version_script_path_in_one_argument() {
     let script = include_str!("../build.sh");
     let helper = &script[script.find("run_locked_cdylib_build() {").unwrap()..];
     let helper = &helper[..helper.find("\n}").unwrap() + 2];
+    let play = &script[..script.find("\nrun_locked_cdylib_build()").unwrap()];
+    let play = &play[play.rfind("\nif [ -n \"$play_input\" ]").unwrap()..];
     let flags = &script[script
         .find("rustflags=\"--cfg exact_android_canvas")
         .unwrap()..script.find("\nlink_extra_flags=").unwrap()];
@@ -579,6 +665,10 @@ import json, os, sys
 from pathlib import Path
 encoded = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
 flags = encoded.split("\x1f") if encoded is not None else os.environ["RUSTFLAGS"].split()
+play = bool(os.environ["play_input"])
+if ("link-arg=-Wl,--build-id=sha1" in flags) != play or (
+        os.environ.get("CARGO_PROFILE_RELEASE_DEBUG") == "line-tables-only") != play:
+    sys.exit("Play needs build IDs and debug lines in both native libraries")
 maps = [f for f in flags if "--version-script" in f]
 if "--profile" in sys.argv:
     path = Path.cwd() / "Project SDK, copy/target/android/jni.map"
@@ -594,10 +684,17 @@ elif maps or "exact_baked_shaders" not in flags or "link-arg=-Wl,-z,max-page-siz
 Path("library.so").touch()
 print(json.dumps(dict(reason="compiler-artifact", target=dict(crate_types=["cdylib"]), filenames=["library.so"])))
 PY
+export play_input=""
 profile=web
 ({})
 export CARGO_ENCODED_RUSTFLAGS="--cfg=inherited"
 profile=release
+play_input="$stage/play"
+use_core=1
+allow_cleartext=0
+origin_set=0
+world_game=plant-life
+{play}
 ({})
 ({})
 "#,
@@ -988,5 +1085,36 @@ fn closing_press_checks_the_live_button_and_publishes_the_edits() {
             .expect("publish the edits even after a refused press");
         assert!(find_text_node(&session, expected).is_some(), "{expected}");
         assert!(session.take_and_acknowledge_delta().is_none());
+    }
+}
+
+#[cfg(exact_typography)]
+#[test]
+fn pre_text_remeasures_when_android_wraps_at_a_narrower_width() {
+    let plan = compile_plan(
+        r#"component App:
+  view:
+    column width="100%":
+      text "Several words" font-size=16 line-height="24px" white-space="pre" testId="pre"
+"#,
+    );
+    let viewport = |width| Viewport {
+        width,
+        height: 844.0,
+        font: 16.0,
+    };
+    let insets = SafeAreaInsets::default();
+    let mut session = Session::boot(&plan, 1, viewport(160.0), insets, FixedMeasure).unwrap();
+    let mut mirror = wire::Mirror::default();
+    for (step, (width, height)) in [(160.0, 24.0), (48.0, 72.0), (160.0, 24.0)]
+        .into_iter()
+        .enumerate()
+    {
+        if step != 0 {
+            assert!(session.resize(viewport(width), insets, step as u64));
+        }
+        mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        let node = &mirror.nodes[&mirror.by_test_id("pre").unwrap()];
+        assert_eq!(&node.frame[2..], &[width, height]);
     }
 }

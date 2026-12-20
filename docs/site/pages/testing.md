@@ -28,7 +28,9 @@ Its tests press the buttons and read the result.
 test "Add one raises the count":
   expect text "count" == "1"
   expect disabled "reset"
+  expect name "increment" == "Add one"
   tap "increment"
+  expect no requests
   expect text "count" == "2"
   expect enabled "reset"
 
@@ -43,35 +45,108 @@ A step finds a node by its `testId`. Give each control and each value you check 
 
 ## Steps
 
+Put `prefer` lines first to set preferences before the app opens, or between steps to change them while it runs. A reload keeps the latest preferences and viewport.
+
 | Step | What it does |
 | --- | --- |
+| `at "/notes/1"`, `before data` | Sets the launch URL or skips the wait for initial data. Put these lines at the start of the test. |
+| `prefer prefers-reduced-motion reduce` | Requests reduced motion. Use `no-preference` to clear the setting. |
+| `prefer prefers-color-scheme dark` | Sets the color scheme to `dark` or `light`. |
+| `prefer root-font-size "24px"` | Sets the size of `1rem`. Quote a positive number with or without `px`. |
+| `prefer visibility-state hidden` | Hides the page and clears its focus. Use `visible` to show it and restore focus. |
+| `prefer safe-area "47 0 34 0"` | Sets the top, right, bottom and left insets in logical points. Use four nonnegative numbers. |
+| `prefer hinge "390 24"` | Sets the hinge start and gap along the long axis, measured from the left or top in points. Leave room for both panes. Rotation turns the hinge with the safe edges. |
+| `fold 130` | Splits the long axis into adjacent halves by default. Use `fold 0` or `fold 180` for one pane. Set the display size separately with `size` or `resize`. Run `contract vocab exactViewport` for a complete layout test. |
+| `rotate landscapeLeft` | Turns the viewport and its safe area to `landscapeLeft`, `landscapeRight`, `portrait` or `portraitUpsideDown`. |
 | `tap "id"` | Presses the node. A disabled control fails the step. |
 | `type "id" "text"` | Sets a field's text. |
+| `pick "photo" "photo.jpg"` | Selects a nonempty JPEG or PNG for a file input. Give a path under the test file's directory. |
+| `pick "album" "cover.png" "photo.jpg"` | Selects files in the order given. The input must have `multiple=true`. |
+| `pick "photo" cancel` | Cancels the picker and keeps the previous selection. |
 | `back` | Goes Back, as the platform's Back does. |
 | `reload` | Reloads the app on the same storage. |
 | `clock data`, `clock settle`, `clock +5000` | Lands replies, ends transitions, or moves virtual time forward in milliseconds. |
-| `at "/notes/1"`, `before data` | Launch lines, first in a test: open at a URL, and stop before the first data lands. |
 | `expect text "id" == "…"` | Checks the text the node shows. |
+| `expect name "increment" == "Add one"` | Checks a control's full accessible name by test ID. Both strings must be nonblank. |
+| `expect focused "search"` | Checks that the node with this test ID has keyboard focus. |
 | `expect tree has "id"`, `expect tree missing "id"` | Checks that the node is or is not on screen. |
-| `expect state name == value` | Checks a state, derive or resource. `>=` and `<=` also work. |
+| `expect state count == 2` | Checks a state, derive or resource. `>=` and `<=` also work. |
 | `expect disabled "id"`, `expect enabled "id"` | Checks a control's `disabled`. |
-| `expect request PATCH "url" {…}`, `expect no requests` | Checks the request the last input sent, or that it sent none. |
+| `expect fetch "https://api.example.com/" times == 1` | Counts requests with this URL prefix since the test began, including across reloads. Add `method GET` before `times` to count only GETs. |
+| `expect fetch "https://notes.example/" method PATCH has header "Content-Type"` | Checks the last matching request for that header name, ignoring case. Omit `method PATCH` to include every method. |
+| `expect request GET "https://api.example.com/meal"` | Requires a batch of exactly one request. Match its method and full URL, then its JSON body if present. |
+| `expect no requests` | Checks that the latest batch is empty. |
 | `fail fetch "url" times 1` | Fails the next matching request, as a lost connection does. |
+
+For each photo, `pick` supplies a file handle, name, media type and byte count. Opening or decoding the photo requires a host.
 
 The [Contract lookup card](../../@main/contract/reference/CARD.md) lists more steps. `exact test` names the step when it cannot run one without a host.
 
+## Answer a source or module
+
+In `exact test`, use the source or operation's exported name, even when
+the app imports it under an alias. Put the answer before the first
+action that needs it. It stays in effect until the test replaces it.
+
+```contract-test
+test "Look up a label":
+  answer source "load" with "Ready"
+  answer call "normalize" with "BAR"
+  expect text "label" == "Ready"
+  tap "run"
+  expect text "result" == "BAR"
+  expect no failures
+```
+
+These steps answer one-shot calls in ordinary apps. The reply must fit
+the declared type. Use `null` for a command with no result. To fail a
+call once, use `fail call "normalize" as unavailable times 1`.
+
+For local notifications, set `prefer permission.notifications granted`
+or `prefer permission.notifications denied`. The permission belongs to
+one test. The denied case reports `PermissionDenied` and the test never
+shows a system prompt.
+
+## Set up a test server
+
+Run a disposable test server on loopback. Set `EXACT_TEST_SERVER` to its
+origin, such as `http://127.0.0.1:9090`, in the environment of `exact test`.
+The `request` step sends JSON directly to that server. It accepts 2xx
+responses unless you give an exact status.
+
+```contract-test
+test "The server refuses a duplicate":
+  request POST "/items" {"title":"Bread"} expect 201
+  request POST "/items" {"title":"Bread"} expect 409
+  expect no requests
+```
+
+To send a request as a fixture user, add `as shopper` before `expect`
+and supply a JSON object mapping `shopper` to a test bearer token in
+`EXACT_TEST_PERSONAS`. Use disposable credentials. The driver follows
+no redirects and leaves the server's data in place. Setup requests
+stay outside the app's request count and fetch fixtures.
+
 ## Answer requests
 
-A test answers no request unless you say so. An `answer fetch` line above the first test answers every matching request as soon as the app sends it. The URL is a prefix.
+The app’s hostless HTTP requests stay local. Put `answer fetch` above the first test to share a reply across tests. The URL is a prefix.
 
 ```contract-test
 answer fetch "https://api.example.com/meal" method GET with 200 {"title":"Breakfast"}
 
 test "The meal loads":
   expect text "title" == "Breakfast"
+  expect request GET "https://api.example.com/meal"
+  expect fetch "https://api.example.com/" times == 1
 ```
 
-Because that answer arrives at once, a `fail fetch` in the same file finds no request left to fail. Put failure tests in their own file:
+Each launch, reload or user input starts a new batch of HTTP requests. `expect request` and `expect no requests` read and clear that batch, including requests a fixture answered.
+
+While any `answer fetch` rule is active, every request needs a matching `answer fetch` or `fail fetch`. A missing reply fails the test and names the method and URL. To inspect requests without answering them, leave out the replies. Use `pass fetch "prefix"` to clear all rules at that prefix.
+
+Both forms of `expect fetch` match requests from the first launch through reloads. A request matches as soon as the app sends it, even if it gets no answer, fails or is cancelled. Neither check clears the batch. Clearing the batch leaves both checks unchanged.
+
+At the same URL prefix, the rule with `method GET` takes precedence over a `fail fetch` that matches any method. Put this failure test in its own file.
 
 ```contract-test
 test "A lost connection shows the error":
@@ -81,7 +156,80 @@ test "A lost connection shows the error":
   expect tree missing "title"
 ```
 
-The [Notes tests](../../@main/apps/notes/app.test.contract) check the body of each save request with `expect request` and retry after a failed read.
+To check that opening a note sends no PATCH requests, filter by method. The two GETs for the list and the note can still run.
+
+```contract-test
+test "Opening a note sends no edits":
+  at "/notes/1"
+  expect fetch "https://notes.example/notes/1" method PATCH times == 0
+```
+
+To check that Save sent one PATCH with a `Content-Type` header, use both forms together.
+
+```contract-test
+test "Save sends a content type":
+  at "/notes/1"
+  before data
+  type "title" "Revised"
+  tap "save"
+  expect fetch "https://notes.example/notes/1" method PATCH times == 1
+  expect fetch "https://notes.example/notes/1" method PATCH has header "Content-Type"
+```
+
+If several requests match, `has header` checks the last one the app sent, regardless of reply order. It fails if none matched or if that request lacked the header. You can check for `Authorization` without reading or printing its value.
+
+The [Notes tests](../../@main/apps/notes/app.test.contract) also check the body of each save request with `expect request` and retry after a failed read.
+
+### Pass a reply to TypeScript
+
+Declare the HTTP source in `app.contract` and pass the decoded value to a function in `app.ts`. A [stateless TypeScript function](typescript.md#what-a-function-can-use) has no `fetch` global in the app or in a test.
+
+```contract
+type Item = { title: string }
+
+source loadItem() -> Item:
+  url "https://fixture.invalid/item"
+
+component App:
+  resource item = loadItem() as shape Item else empty(title="")
+  resource label = formatTitle(item.title) as shape string else empty()
+  view:
+    column:
+      text label testId="title"
+      if failed(item):
+        text "Could not load the item" testId="load-error"
+      if failed(label):
+        text "Could not format the title" testId="format-error"
+```
+
+In `app.ts`, format the title.
+
+```ts
+export function formatTitle(title: string): string {
+  return title.toUpperCase();
+}
+```
+
+In `app.test.contract`, check both the request and the text the function returned.
+
+```contract-test
+answer fetch "https://fixture.invalid/item" with 200 {"title":"ok"}
+
+test "Show the title":
+  expect request GET "https://fixture.invalid/item"
+  expect text "title" == "OK"
+
+test "Keep the reply selected when the request arrived":
+  before data
+  expect request GET "https://fixture.invalid/item"
+  expect text "title" == ""
+  answer fetch "https://fixture.invalid/item" with 200 {"title":"later"}
+  clock data
+  expect no requests
+  expect text "title" == "OK"
+```
+
+`before data` lets you inspect the loading screen. `clock data` delivers the held reply and waits for TypeScript to finish. Changing the fixture affects only future requests.
 
 ## Run the tests
 
@@ -119,7 +267,7 @@ Add `--json` for each test's inputs, failures, injected replies and checkpoint. 
 
 Each claim is `held`, `false` or `unknown`. The verdict is `verified (hostless)` only when no claim is false and none is unknown. An unknown claim names what would decide it, and a false one carries a counterexample: the inputs from launch and a failing test you can add to `app.test.contract`. Either one makes the command exit with status 1.
 
-`exact verify` also picks up every test in `app.test.contract` that contains `expect request` or `expect no requests`, and lists each one as a claim. For `exact verify` to confirm such a test, it must start with `before data`, use only `at`, `tap` and `type` steps, and end with a `tap` immediately before the request assertion. Keep multi-step `answer fetch` tests that also assert `expect request` in a separate `*.test.contract` file so they do not leave `unknown` claims in `exact verify`.
+`exact verify` also reports a claim for each test in `app.test.contract`. Each test starts in a fresh session with request counts at zero. It runs the same steps and fixtures as `exact test`, even when the walk has a lower depth limit. A test that needs a host is `unknown`.
 
 The walk stops at 6 inputs after an open and 400 states. Change those bounds with `--depth` and `--states`. A long walk can return a handle at once (`--handle`); take its receipt with `exact wait`.
 

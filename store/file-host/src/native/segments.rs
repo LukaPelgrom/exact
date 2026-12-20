@@ -39,35 +39,13 @@ impl Volume {
         }
         logs
     }
-    /// Runs `f` on log file `n`, its descriptor and the names, armed first where `arm`
-    /// and the file is named: a write to a file a root may name is visible.
-    fn with_log<R>(
-        &mut self,
-        n: u32,
-        arm: bool,
-        f: impl FnOnce(&mut Log, &File, &mut Names) -> io::Result<R>,
-    ) -> io::Result<R> {
-        let e = self.files.get_mut(&n).ok_or(io::ErrorKind::NotFound)?;
-        let file = opened(&e.file, &e.path)?;
-        let Contents::Log(l) = &mut e.contents else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        if arm && e.named {
-            self.names.arm();
-        }
-        f(l, file, &mut self.names)
-    }
     /// A barrier on log file `n` after its open group's copy.
     pub(super) fn cover_file(&mut self, n: u32) -> io::Result<()> {
-        self.with_log(n, true, |l, file, names| {
-            l.cover(file, names)?;
-            names.barrier(file)?;
-            l.settled();
-            Ok(())
-        })?;
-        if let Some(e) = self.files.get_mut(&n) {
-            e.synced = true;
-        }
+        let (log, file, synced) = open_log(&mut self.files, &mut self.names, n)?;
+        log.cover(file, &mut self.names)?;
+        self.names.barrier(file)?;
+        log.settled();
+        *synced = true;
         Ok(())
     }
     /// `root` naming the segments of the engine's `logs`: each one's file, its identity,
@@ -268,7 +246,8 @@ impl Volume {
         if self.log(live).is_some_and(|l| l.stream.open()) {
             self.cover_file(live)?;
         }
-        seg.frame = self.with_log(live, true, |l, file, names| l.segment(file, names, data))?;
+        let (log, file, _) = open_log(&mut self.files, &mut self.names, live)?;
+        seg.frame = log.segment(file, &mut self.names, data)?;
         self.segs.insert(n, seg);
         Ok(())
     }
@@ -290,9 +269,10 @@ impl Volume {
 
     /// Where a live file owes its replacement: 8 MiB, or for a seed 16 MiB.
     fn replace_at(&self) -> u64 {
-        match self.seeded("ReplaceAtSixteen") {
-            true => 2 * REPLACE,
-            false => REPLACE,
+        if self.seeded("ReplaceAtSixteen") {
+            2 * REPLACE
+        } else {
+            REPLACE
         }
     }
     /// A replacement (LLP 1172.026.004.002.003 §4), in order: the new file made, allocated
@@ -326,12 +306,12 @@ impl Volume {
         let empty = self.segs.get(&logs[0]).filter(|s| s.logical == UNIT as u64);
         let retired = empty.map(|_| std::mem::take(&mut logs[0]));
         let root = self.next_root(n.saturating_add(1), logs, self.root.commit)?;
-        let layout = self.layout.clone();
-        self.write_root(root, &layout)?;
+        self.write_root(root, None)?;
         if let Some(retired) = retired {
             self.drop_segment(retired)?;
         }
-        let frame = self.with_log(n, true, |l, file, names| l.segment(file, names, data))?;
+        let (log, file, _) = open_log(&mut self.files, &mut self.names, n)?;
+        let frame = log.segment(file, &mut self.names, data)?;
         debug_assert_eq!(frame, UNIT as u64);
         Ok(())
     }
@@ -413,8 +393,7 @@ impl Volume {
         seg.repair = None;
         self.segs.insert(number, seg);
         let root = self.next_root(self.next, self.engine_logs(), self.root.commit)?;
-        let layout = self.layout.clone();
-        self.write_root(root, &layout)?;
+        self.write_root(root, None)?;
         let path = self.files[&old].path.clone();
         self.retire(old, &path)?;
         self.files.remove(&old);
@@ -476,9 +455,10 @@ impl Volume {
         let l = self.log(file).ok_or(io::ErrorKind::NotFound)?;
         // The engine's open certifies its live log; the open decides what that writes.
         if l.chain().is_some() {
-            return match self.opening {
-                true => Ok(()),
-                false => Err(io::ErrorKind::InvalidData.into()),
+            return if self.opening {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
             };
         }
         let freezing = self.slicing && !self.seeded("FreezeSyncs");
@@ -495,26 +475,18 @@ impl Volume {
                 "a write to a frozen segment",
             ));
         }
-        let mut seg = self.segs.remove(&n).ok_or(io::ErrorKind::NotFound)?;
-        let data = (!seg.framed).then(|| seg.frame_data(n)).transpose();
-        let result = data.and_then(|data| {
-            self.with_log(seg.file, true, |l, f, names| {
-                if let Some(data) = data {
-                    let frame = l.segment(f, names, data)?;
-                    if frame != seg.frame {
-                        let why = "a segment's frame is not where its root names it";
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-                    }
-                    seg.framed = true;
-                }
-                l.append(&mut seg, f, names, at, b)
-            })
-        });
-        if let Some(e) = self.files.get_mut(&seg.file) {
-            e.synced = false;
+        let seg = self.segs.get_mut(&n).ok_or(io::ErrorKind::NotFound)?;
+        let data = (!seg.framed).then(|| seg.frame_data(n)).transpose()?;
+        let (log, file, synced) = open_log(&mut self.files, &mut self.names, seg.file)?;
+        *synced = false;
+        if let Some(data) = data {
+            if log.segment(file, &mut self.names, data)? != seg.frame {
+                let why = "a segment's frame is not where its root names it";
+                return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+            }
+            seg.framed = true;
         }
-        self.segs.insert(n, seg);
-        result
+        log.append(seg, file, &mut self.names, at, b)
     }
     /// The engine retires log `n` once a root no longer names it: its segment's bytes are
     /// dead, and its file is retired once no segment it holds is the engine's.
@@ -533,4 +505,21 @@ impl Volume {
         }
         Ok(())
     }
+}
+
+/// Arm the write if a published root can already name the file.
+fn open_log<'a>(
+    files: &'a mut BTreeMap<u32, Entry>,
+    names: &mut Names,
+    n: u32,
+) -> io::Result<(&'a mut Log, &'a File, &'a mut bool)> {
+    let e = files.get_mut(&n).ok_or(io::ErrorKind::NotFound)?;
+    let file = opened(&e.file, &e.path)?;
+    let Contents::Log(l) = &mut e.contents else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if e.named {
+        names.arm();
+    }
+    Ok((l, file, &mut e.synced))
 }

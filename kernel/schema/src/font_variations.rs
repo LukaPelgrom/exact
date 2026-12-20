@@ -1,8 +1,7 @@
 //! CSS `font-variation-settings` (CSS Fonts 4 §7.2). @ref LLP 1019 D9.
 
-use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// `normal`, or up to [`Self::MAX`] axes by four-letter tag, each set to a
 /// number in the axis's own units. A tag named twice keeps its last value,
@@ -55,22 +54,13 @@ impl FontVariations {
         if css.eq_ignore_ascii_case("normal") {
             return Some(out);
         }
-        for item in css.split(',') {
-            let item = item.trim();
-            let quote = item.chars().next()?;
-            if quote != '"' && quote != '\'' {
-                return None;
-            }
-            let rest = &item[1..];
-            let close = rest.find(quote)?;
-            let (tag, number) = (&rest[..close], rest[close + 1..].trim());
-            if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-                return None;
-            }
-            let value = exact_num::parse_f32(number)
+        let mut remaining = css;
+        loop {
+            let (tag, rest) = crate::font_features::split_tag(remaining.trim_start())?;
+            let mut parts = rest.splitn(2, ',');
+            let value = exact_num::parse_f32(parts.next()?.trim())
                 .ok()
                 .filter(|v| v.is_finite())?;
-            let tag = u32::from_be_bytes(tag.as_bytes().try_into().ok()?);
             if let Some(axis) = out.axes[..out.len as usize]
                 .iter_mut()
                 .find(|(t, _)| *t == tag)
@@ -83,23 +73,27 @@ impl FontVariations {
                 out.axes[out.len as usize] = (tag, value);
                 out.len += 1;
             }
+            let Some(next) = parts.next() else {
+                return Some(out);
+            };
+            remaining = next;
         }
-        Some(out)
     }
 
     /// As CSS writes it, what [`Self::parse`] reads back.
     pub fn css(&self) -> String {
         if self.is_empty() {
-            return "normal".into();
+            return String::from("normal");
         }
-        self.axes()
-            .iter()
-            .map(|(tag, value)| {
-                let tag = tag.to_be_bytes().map(char::from).iter().collect::<String>();
-                format!("\"{tag}\" {}", exact_num::Shortest(f64::from(*value)))
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut out = String::with_capacity(self.len as usize * 14);
+        for (idx, &(tag, value)) in self.axes().iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            crate::font_features::write_css_tag(tag, &mut out);
+            let _ = write!(out, " {}", exact_num::Shortest(f64::from(value)));
+        }
+        out
     }
 
     /// The value set for `tag`, if any.
@@ -112,6 +106,7 @@ impl FontVariations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec::Vec};
 
     #[test]
     fn parses_css_and_writes_it_back() {
@@ -123,6 +118,16 @@ mod tests {
         assert_eq!(FontVariations::parse(&v.css()), Some(v));
         assert!(FontVariations::parse("normal").unwrap().is_empty());
         assert_eq!(FontVariations::parse("normal").unwrap().css(), "normal");
+    }
+
+    #[test]
+    fn axis_tags_round_trip_as_css_strings() {
+        let v = FontVariations::parse(r#"'a"bc' 25, 'a\\bc' 50, 'a,bc' 75"#).unwrap();
+        assert_eq!(v.get(b"a\"bc"), Some(25.));
+        assert_eq!(v.get(b"a\\bc"), Some(50.));
+        assert_eq!(v.get(b"a,bc"), Some(75.));
+        assert_eq!(v.css(), r#""a\"bc" 25, "a\\bc" 50, "a,bc" 75"#);
+        assert_eq!(FontVariations::parse(&v.css()), Some(v));
     }
 
     #[test]

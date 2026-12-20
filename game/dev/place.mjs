@@ -3,7 +3,15 @@
 import { standaloneCargo } from './line.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import path, { isAbsolute, join, resolve } from 'node:path';
+
+// The root itself has the empty name. Only paths outside it return null.
+export function localName(root, file, paths = path) {
+  const name = paths.relative(root, file);
+  return paths.isAbsolute(name) || name === '..' || name.startsWith('..' + paths.sep) ? null : name;
+}
+
+export const pageHeaders = file => ({ 'Content-Type': file.type.split(';', 1)[0] });
 
 /** The page reads its checker outputs after the checker has released the bake lock.
  * Keep them and the generated constants together until the build has consumed them. */
@@ -20,9 +28,7 @@ export async function withPageContent(game, place, build) {
   finally { rmdirSync(lock); }
 }
 
-/** A record file's text with a first record appended as the file writes a row: its total, its
- * empty list of growth, and its allowance on one line. Every row before it keeps its bytes, so
- * a first record changes the file by its own row and no other. */
+/** Append a page's first reading without changing the bytes of earlier rows. */
 export function appended(text, kind, row, file = 'the record file') {
   const rows = text.trim() ? JSON.parse(text) : {};
   assert(rows !== null && typeof rows === 'object' && !Array.isArray(rows), `${file} is not rows by name; fix: write it as { "<page>-<toolchain>": { "total": <bytes>, "grow": [] } }`);
@@ -34,9 +40,7 @@ export function appended(text, kind, row, file = 'the record file') {
   return grown;
 }
 
-/** The place of `game`, a page's description as `readPage` gives it; `engineRecord` is the file of the engine's own records.
- * `appended(kind, row)` is its record file's text with a first record in it.
- * `target(engine, nightly)` is where a page's module is compiled: for a member the directory the build names, `engine`. */
+/** A standalone page builds its checker and mixer through the linked engine's manifest. */
 export function placeOf(game, engineRecord, cargo = standaloneCargo) {
   const rows = file => () => JSON.parse(readFileSync(file, 'utf8')), grown = file => (kind, row) => appended(existsSync(file) ? readFileSync(file, 'utf8') : '', kind, row, file);
   const engine = 'game/Cargo.toml';

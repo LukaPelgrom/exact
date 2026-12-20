@@ -11,6 +11,7 @@ scene_headers!(TYPOGRAPHY_C_HEADER, TYPOGRAPHY_SWIFT, "-images-typography");
 scene_headers!(C_HEADER, SWIFT, "-images");
 pub const ACCESSIBILITY_SWIFT: &str =
     include_str!(concat!(env!("OUT_DIR"), "/SceneAccessibility-images.swift"));
+#[cfg(any(exact_scene_admission, test))]
 use std::collections::BTreeMap;
 #[cfg(test)]
 #[path = "apply_work_tests.rs"]
@@ -26,6 +27,9 @@ pub mod row_pairs;
 #[cfg(test)]
 #[path = "row_pairs_tests.rs"]
 mod row_pairs_tests;
+#[cfg(any(test, exact_chunked_rows))]
+#[path = "rows.rs"]
+mod rows;
 #[path = "sides.rs"]
 mod sides;
 #[path = "snapshot.rs"]
@@ -45,20 +49,9 @@ scene_headers!(VECTORS_NATIVE_C_HEADER, VECTORS_NATIVE_SWIFT, "-images-vectors-n
 pub const VECTORS_ADMISSION_HEADERS: (&str, &str) = scene_header_pair!("-images-vectors-admission");
 
 #[cfg(feature = "native_headers")]
-pub const TIER2_IMAGES_HEADERS: [(&str, &str); 4] = [
-    scene_header_pair!("-images-tier2"),
-    scene_header_pair!("-images-typography-tier2"),
-    scene_header_pair!("-images-native-tier2"),
-    scene_header_pair!("-images-admission-tier2"),
-];
-
+scene_catalogues!("-images");
 #[cfg(feature = "native_headers")]
-pub const TIER2_VECTORS_HEADERS: [(&str, &str); 4] = [
-    scene_header_pair!("-images-vectors-tier2"),
-    scene_header_pair!("-images-vectors-typography-tier2"),
-    scene_header_pair!("-images-vectors-native-tier2"),
-    scene_header_pair!("-images-vectors-admission-tier2"),
-];
+pub use TIER2_HEADERS as TIER2_IMAGES_HEADERS;
 
 #[cfg(exact_native)]
 #[path = "presented_stack.rs"]

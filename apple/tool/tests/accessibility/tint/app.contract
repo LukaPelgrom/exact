@@ -1,0 +1,18 @@
+component App:
+  state tab = "one"
+  state taps = 0
+  action pick(t: string):
+    tab = t
+  action tap:
+    taps = taps + 1
+  view:
+    column(padding=20, gap=12, color-scheme=(tab == "one" ? "light" : "dark")):
+      row(role="radiogroup", aria-label="Items"):
+        button(role="radio", aria-checked=(tab == "one"), press=pick("one"), flex=1):
+          text("One")
+        button(role="radio", aria-checked=(tab == "two"), press=pick("two"), flex=1):
+          text("Two")
+      button("Filled", press=tap, buttonStyle="bordered-prominent")
+      button("Plain", press=tap)
+      progress(value=30, max=100, aria-label="Progress")
+      button("Local", press=tap, accent-color="light-dark(#147640, #33cc77)")

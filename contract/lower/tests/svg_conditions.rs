@@ -7,23 +7,25 @@ fn source(body: &str) -> String {
     )
 }
 
-fn cases() -> [(&'static str, usize, usize); 8] {
+/// Each body, its plan's regions, the child states the checker owns, and
+/// those the plan keeps: an arm the use's `name` decides is not lowered.
+fn cases() -> [(&'static str, usize, usize, usize); 8] {
     [
-        ("      if true\n        Dot()\n      else\n        Dot()\n", 1, 2),
-        ("      if true\n        Dot()\n", 1, 1),
-        ("      if name == \"cart\"\n        Dot()\n", 1, 1),
-        ("      if name == \"search\"\n        Dot()\n", 1, 1),
-        ("      if name == \"cart\"\n        Dot()\n      if name == \"search\"\n        Dot()\n", 2, 2),
-        ("      if true\n        if true\n          Dot()\n", 2, 1),
-        ("      if false\n        circle r=1\n      else\n        Dot()\n", 1, 1),
-        ("      if true\n        circle r=1\n      else\n        g\n          if false\n            Dot()\n", 2, 1),
+        ("      if true\n        Dot()\n      else\n        Dot()\n", 1, 2, 2),
+        ("      if true\n        Dot()\n", 1, 1, 1),
+        ("      if name == \"cart\"\n        Dot()\n", 1, 1, 1),
+        ("      if name == \"search\"\n        Dot()\n", 0, 1, 0),
+        ("      if name == \"cart\"\n        Dot()\n      if name == \"search\"\n        Dot()\n", 1, 2, 1),
+        ("      if true\n        if true\n          Dot()\n", 2, 1, 1),
+        ("      if false\n        circle r=1\n      else\n        Dot()\n", 1, 1, 1),
+        ("      if true\n        circle r=1\n      else\n        g\n          if false\n            Dot()\n", 2, 1, 1),
     ]
 }
 
 #[test]
 fn constant_svg_conditions_keep_state_owners_in_every_arm() {
     let mut failures = Vec::new();
-    for (body, regions, slots) in cases() {
+    for (body, regions, owned, slots) in cases() {
         let file = contract_syntax::parse(&source(body)).unwrap();
         for mapped in [false, true] {
             let checked =
@@ -52,7 +54,7 @@ fn constant_svg_conditions_keep_state_owners_in_every_arm() {
                             .iter()
                             .filter(|o| matches!(o, Owner::Arm { .. }))
                             .count(),
-                        slots
+                        owned
                     );
                 }
                 Err(errors) => failures.push(format!("{body}{errors:?}")),

@@ -1,0 +1,14 @@
+prepare = "bun install --frozen-lockfile"
+check = "bun test web/tests/fonts-browser.test.mjs"
+
+builds = "The script can compile generated app or oracle products through Cargo."
+
+exclusive = ["build-directory", "browser", "bun-install"]
+
+gate = false
+
+package = "exact-static-web"
+
+paths = ["web", "tools/browser/launch.mjs"]
+
+reason = "Chrome decodes the WOFF2 file a build encodes from a TTF face, reports it loaded, and draws text in it pixel for pixel as it draws the TTF, at two weights."

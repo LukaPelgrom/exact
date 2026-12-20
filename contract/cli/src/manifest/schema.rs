@@ -160,7 +160,9 @@ fn validate(value: &Value, node: &Value, at: &str, issues: &mut Issues<'_>) {
             issues.add(
                 "manifest-value",
                 at,
-                "Use a value allowed by the manifest schema.",
+                node["x-hint"]
+                    .as_str()
+                    .unwrap_or("Use a value allowed by the manifest schema."),
             );
         } else {
             issues
@@ -512,6 +514,32 @@ fn the_callback_pattern_and_the_manifest_rules_each_answer_the_corpus() {
     }
     assert!(hosts > 0, "the corpus admits no callback with a host");
     assert!(queries > 0, "the corpus refuses no callback for its query");
+}
+
+#[cfg(test)]
+#[test]
+fn native_identifiers_reject_misspellings_and_invalid_labels_at_their_keys() {
+    for (platform, key, bad) in [
+        ("ios", "bundleId", "org.bad_id"),
+        ("android", "applicationId", "org.bad-id"),
+    ] {
+        for (field, value) in [("id", "org.wrong"), (key, bad), (key, "org..app")] {
+            let manifest = serde_json::json!({
+                "app": {"id": "org.sample", "name": "Sample"},
+                "host": { (platform): { (field): value } }
+            });
+            let mut errors = Vec::new();
+            check(
+                &manifest,
+                &mut Issues::new(std::path::Path::new("app.json"), &mut errors),
+            );
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].pointer, format!("/host/{platform}/{field}"));
+            if field == "id" {
+                assert!(errors[0].remedy.contains(&format!("host.{platform}.{key}")));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

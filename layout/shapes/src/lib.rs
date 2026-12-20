@@ -7,6 +7,47 @@ mod polygon;
 use exact_layout_unit::{LayoutPoint, LayoutRect, LayoutSize, LayoutUnit, SCALE};
 use geometry::{ellipse_chord, inset, raw, rectangle, Band, Span};
 
+pub(crate) struct SmallBuf<T, const N: usize> {
+    buf: [T; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [T::default(); N],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+    pub(crate) fn push(&mut self, value: T) {
+        if self.heap.capacity() == 0 {
+            if self.len < N {
+                self.buf[self.len] = value;
+                self.len += 1;
+                return;
+            }
+            self.heap.reserve(N * 2);
+            self.heap.extend_from_slice(&self.buf[..self.len]);
+        }
+        self.heap.push(value);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.heap.clear();
+    }
+
+    pub(crate) fn slice(&mut self) -> &mut [T] {
+        if self.heap.capacity() == 0 {
+            &mut self.buf[..self.len]
+        } else {
+            &mut self.heap
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeOutside {
     Inset {
@@ -217,7 +258,7 @@ pub fn free_inline_segments(
         top: raw(band_top),
         bottom: raw(band_bottom),
     };
-    let mut excluded = Vec::new();
+    let mut excluded = SmallBuf::<(i32, i32), 8>::new();
     for shape in shapes {
         let origin = raw(shape.origin.x);
         shape.project(band, |(left, right)| {
@@ -235,15 +276,17 @@ pub fn free_inline_segments(
             excluded.push((left.floor() as i32, right.ceil() as i32));
         });
     }
+    let excluded = excluded.slice();
     excluded.sort_unstable();
-    let mut free = Vec::new();
+    // Slabs of a complex polygon can overlap in one band.
+    let mut free = Vec::with_capacity((excluded.len() + 1).min(8));
     let mut cursor = 0;
     let mut add = |left, right| {
         if left < right {
             free.push((LayoutUnit::from_raw(left), LayoutUnit::from_raw(right)));
         }
     };
-    for (left, right) in excluded {
+    for &(left, right) in excluded.iter() {
         add(cursor, left);
         cursor = cursor.max(right);
     }

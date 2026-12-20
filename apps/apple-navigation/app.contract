@@ -1,10 +1,13 @@
 routes nav:
   home "/":
-    sheet "/sheet" modal
+    sheet "/sheet" modal detents="medium large"
+    fit "/fit" modal detents="fit-content large"
   detail "/detail"
 component App:
   state mode = 0
   state loading = false
+  action closeFit:
+    nav = back(nav)
   action reload:
     loading = !loading
   state sheetClear = false
@@ -50,6 +53,8 @@ component App:
                   text "Pad safe area"
                 link href="/sheet" testId="sheet":
                   text "Open sheet"
+                link href="/fit" testId="fit":
+                  text "Open fitted sheet"
                 column height=1200:
                   text "Scroll content"
         if e.name == "detail":
@@ -75,3 +80,16 @@ component App:
                     text "Sheet bar"
                   button press=reload testId="sheet-reload":
                     text "Hide list"
+        if e.name == "fit":
+          column navigationKey=`${e.id}` position="absolute" left=0 top=0 width="100%" navigationBar=(sheetClear ? "none" : "auto"):
+            header:
+              h1 "Fitted sheet"
+            column height=(padded ? 288 : 240):
+              button press=pad:
+                text "Resize sheet"
+              button press=sheetBar:
+                text "Toggle sheet bar"
+              button press=cover:
+                text "Cover window"
+              button press=closeFit position="absolute" bottom=0:
+                text "Close sheet"

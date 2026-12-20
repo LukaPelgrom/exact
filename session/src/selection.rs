@@ -6,6 +6,7 @@ use exact_session_host::selection::{
     Absence, Identity, Place, PresentedNode, Query, Selected, Selection, SourceIdentity,
     StaleSelection, Target,
 };
+use std::{collections::HashSet, hash::Hash};
 
 struct Edit {
     after: (usize, usize),
@@ -41,7 +42,7 @@ impl History {
         plan_digest: Option<[u8; 32]>,
     ) {
         let prior = self.0.last().map_or(0, |edit| edit.digest);
-        let digest = crate::digest(prior, format!("{after:?} {mount:?}").as_bytes());
+        let digest = crate::digest_fmt(prior, format_args!("{after:?} {mount:?}"));
         let digest = outer.iter().fold(digest, |digest, id| {
             crate::digest(digest, &id.to_le_bytes())
         });
@@ -68,11 +69,14 @@ impl History {
     }
 
     pub(super) fn checkpoint(&self, (turns, digest): (u64, u64), count: usize) -> String {
-        let digest = match count.checked_sub(1) {
+        crate::api::checkpoint(turns + count as u64, self.digest(digest, count))
+    }
+
+    pub(super) fn digest(&self, digest: u64, count: usize) -> u64 {
+        match count.checked_sub(1) {
             Some(index) => crate::digest(digest, &self.0[index].digest.to_le_bytes()),
             None => digest,
-        };
-        crate::api::checkpoint(turns + count as u64, digest)
+        }
     }
 }
 
@@ -311,10 +315,9 @@ impl<E: Carries + Resolved + Provenance> State<E> {
     ) -> Result<Selection, String> {
         while self.engine.run() != exact_engine_api::Verdict::Idle {}
         self.absorb(None);
+        let absent = |reason| Ok(Selection::Absent { reason });
         let Some(locations) = self.engine.development_locations() else {
-            return Ok(Selection::Absent {
-                reason: Absence::NotMounted,
-            });
+            return absent(Absence::NotMounted);
         };
         let (table, _) = locations;
         let use_id = match held {
@@ -334,16 +337,8 @@ impl<E: Carries + Resolved + Provenance> State<E> {
         let (keys, place, use_id, path) = if let Some(target) = target {
             let mut candidates = scene.iter().filter(|(node, _, _)| target.matches(node));
             let (picked, _, outer) = match (candidates.next(), candidates.next()) {
-                (None, _) => {
-                    return Ok(Selection::Absent {
-                        reason: Absence::NotMounted,
-                    })
-                }
-                (Some(_), Some(_)) => {
-                    return Ok(Selection::Absent {
-                        reason: Absence::Ambiguous,
-                    })
-                }
+                (None, _) => return absent(Absence::NotMounted),
+                (Some(_), Some(_)) => return absent(Absence::Ambiguous),
                 (Some(picked), None) => picked,
             };
             let at = table
@@ -372,16 +367,16 @@ impl<E: Carries + Resolved + Provenance> State<E> {
                 .map(|edit| edit.outer.clone());
             (held.keys.clone(), held.place.clone(), use_id, outer)
         };
-        let sites: std::collections::HashSet<_> = table
-            .node_locations()
-            .filter_map(|(id, at)| {
-                #[cfg(test)]
-                self.count_selection_work(0);
-                (at.path == place.file && at.range == [place.start, place.end]).then_some(id)
-            })
-            .collect();
+        let (mut first_site, mut extra_sites) = (None, HashSet::new());
+        for (id, at) in table.node_locations() {
+            #[cfg(test)]
+            self.count_selection_work(0);
+            if at.path == place.file && at.range == [place.start, place.end] {
+                push_unique(&mut first_site, &mut extra_sites, id);
+            }
+        }
         let mut picked = None;
-        let mut matching_ancestry = std::collections::HashSet::new();
+        let (mut first_anc, mut extra_anc) = (None, HashSet::new());
         // Preorder lets a generated descendant inherit the match of its authored ancestor.
         for (node, parent, outer) in scene {
             #[cfg(test)]
@@ -389,21 +384,19 @@ impl<E: Carries + Resolved + Provenance> State<E> {
             let matches = node.use_id == use_id
                 && path.as_ref().is_none_or(|wanted| *wanted == outer)
                 && node.keys.as_ref() == Some(&keys)
-                && sites.contains(&node.site);
-            let nested = parent.is_some_and(|id| matching_ancestry.contains(&id));
+                && has_id(first_site, &extra_sites, node.site);
+            let nested = parent.is_some_and(|id| has_id(first_anc, &extra_anc, id));
             if nested || matches {
-                matching_ancestry.extend(node.node);
+                if let Some(id) = node.node {
+                    push_unique(&mut first_anc, &mut extra_anc, id);
+                }
             }
             if matches && !nested && picked.replace((node, outer)).is_some() {
-                return Ok(Selection::Absent {
-                    reason: Absence::Ambiguous,
-                });
+                return absent(Absence::Ambiguous);
             }
         }
         let Some((node, outer)) = picked else {
-            return Ok(Selection::Absent {
-                reason: Absence::NotMounted,
-            });
+            return absent(Absence::NotMounted);
         };
         if node.node.is_none() {
             return Err("the node has no mounted identity; rebuild with development sites".into());
@@ -576,6 +569,16 @@ impl<E: Carries + Resolved + Provenance> State<E> {
             })
             .transpose()?;
         Ok((file, site, call))
+    }
+}
+
+fn has_id<T: Eq + Hash>(first: Option<T>, extra: &HashSet<T>, value: T) -> bool {
+    first.as_ref() == Some(&value) || extra.contains(&value)
+}
+
+fn push_unique<T: Copy + Eq + Hash>(first: &mut Option<T>, extra: &mut HashSet<T>, value: T) {
+    if *first.get_or_insert(value) != value {
+        extra.insert(value);
     }
 }
 

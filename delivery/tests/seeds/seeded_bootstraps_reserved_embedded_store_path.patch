@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -127,7 +127,6 @@
+@@ -134,7 +134,6 @@
              #[cfg(test)]
              hooks: tests::Hooks::default(),
          };

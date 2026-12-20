@@ -1,0 +1,11 @@
+--- a/delivery/src/host.rs
++++ b/delivery/src/host.rs
+@@ -496,7 +496,7 @@
+         };
+         let id = self
+             .store
+-            .stage_published_update(update, self.schema_version)?;
++            .stage_update(update, self.schema_version)?;
+         Ok((id, self.store.missing_blobs_importing_embedded(id)?))
+     }
+ 

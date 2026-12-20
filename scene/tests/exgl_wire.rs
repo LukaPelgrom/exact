@@ -2,9 +2,9 @@
 //! `EXGL` v1-v3 codecs in Rust (`exact_scene::exgl`), compiled Swift (`ExglWire.swift`),
 //! and generated Kotlin (`ExglWire.kt`) (`LLP 1236.000` D2, W1, P15).
 use exact_scene::exgl::{
-    decode_base64, decode_raw, encode_base64, encode_v1, encode_v2, encode_v3, ExglDocument,
-    ExglGlyph, ExglLine, ExglRun, DECO_LINE_THROUGH, DECO_UNDERLINE, EXGL_MAGIC, FLAG_RTL,
-    GLYPH_TAIL_MAGIC, MAX_VERSION, MIN_VERSION,
+    decode_base64, decode_raw, encode_base64, encode_v1, encode_v2, encode_v3,
+    visit_run_fonts_base64, ExglDocument, ExglGlyph, ExglLine, ExglRun, DECO_LINE_THROUGH,
+    DECO_UNDERLINE, EXGL_MAGIC, FLAG_RTL, GLYPH_TAIL_MAGIC, MAX_VERSION, MIN_VERSION,
 };
 use std::path::Path;
 
@@ -165,6 +165,13 @@ fn malformed_seeds(valid_v3: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     inverted_source_range[s0_offset..s0_offset + 4].copy_from_slice(&5u32.to_le_bytes());
     inverted_source_range[s1_offset..s1_offset + 4].copy_from_slice(&2u32.to_le_bytes());
 
+    let bad_glyph_float = |field: usize| {
+        let mut raw = valid_v3.to_vec();
+        let at = 16 + 18 + 24 + 17 + field;
+        raw[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        raw
+    };
+
     let mut trailing_byte = valid_v3.to_vec();
     trailing_byte.push(0x00);
 
@@ -179,6 +186,9 @@ fn malformed_seeds(valid_v3: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         ("bad_utf8", bad_utf8),
         ("nan_float", nan_float),
         ("inf_size", inf_size),
+        ("nan_glyph_x", bad_glyph_float(2)),
+        ("nan_glyph_y", bad_glyph_float(6)),
+        ("nan_advance", bad_glyph_float(10)),
         ("bad_source_range", bad_source_range),
         ("inverted_source_range", inverted_source_range),
         ("trailing_byte", trailing_byte),
@@ -366,6 +376,9 @@ check(d1!.lines.count == 1 && d1!.lines[0].runs.count == 1, "v1 structure")
 check(d1!.lines[0].runs[0].glyphs == [7, 8] && d1!.lines[0].runs[0].advances.isEmpty, "v1 glyphs")
 
 let emptyRaw: [UInt8] = {empty_raw}
+let emptyWire = Data(emptyRaw).base64EncodedString()
+check(ExglWire.decodeWire(emptyWire) != nil, "padded base64")
+check(ExglWire.decodeWire(String(emptyWire.dropLast(3)) + "B==") == nil, "nonzero pad bits")
 let dEmpty = decodeBytes(emptyRaw)
 check(dEmpty != nil && dEmpty!.version == 3 && dEmpty!.sourceText.isEmpty && dEmpty!.lines.isEmpty, "empty v3")
 
@@ -420,4 +433,72 @@ print("SWIFT_EXGL_OK")
         String::from_utf8_lossy(&run.stdout).contains("SWIFT_EXGL_OK"),
         "expected SWIFT_EXGL_OK marker"
     );
+}
+
+#[test]
+fn exgl_visit_run_fonts_matches_decode_and_rejects_malformed() {
+    let mut v1_raw = Vec::new();
+    encode_v1(&sample_v1_lines(), &mut v1_raw);
+    let v2_raw = encode_v2(&sample_v2_doc());
+    let v3_raw = encode_v3(&sample_v3_doc());
+    // Cover all three base64 padding lengths (0, 1, 2 `=` bytes) across versions.
+    let mut v3_pad1 = sample_v3_doc();
+    v3_pad1.source_text.push('!');
+    let mut v3_pad2 = sample_v3_doc();
+    v3_pad2.source_text.push_str("!!");
+    // Split a scalar across text chunks and exceed the inline font buffer.
+    let mut long = sample_v3_doc();
+    long.source_text = "a".repeat(511) + "🌍" + &"b".repeat(1024);
+    long.lines = vec![long.lines[0].clone(); 17];
+    let long_raw = encode_v3(&long);
+    let mut long_v1 = Vec::new();
+    encode_v1(&long.lines, &mut long_v1);
+    for raw in [
+        v1_raw,
+        v2_raw,
+        v3_raw.clone(),
+        encode_v3(&v3_pad1),
+        encode_v3(&v3_pad2),
+        encode_v3(&sample_empty_v3_doc()),
+        long_v1,
+        encode_v2(&long),
+        long_raw.clone(),
+    ] {
+        let wire = encode_base64(&raw);
+        let decoded = decode_base64(&wire).unwrap();
+        let expected: Vec<(u32, u32)> = decoded
+            .lines
+            .iter()
+            .flat_map(|l| l.runs.iter())
+            .map(|r| (r.face_index, r.size_bits))
+            .collect();
+        let mut visited = Vec::new();
+        visit_run_fonts_base64(&wire, |face, size| visited.push((face, size))).unwrap();
+        assert_eq!(visited, expected);
+    }
+
+    let reject = |wire: &str| {
+        assert!(decode_base64(wire).is_err());
+        assert!(
+            visit_run_fonts_base64(wire, |_, _| panic!("published an unverified font")).is_err()
+        );
+    };
+    for (_, raw) in malformed_seeds(&v3_raw) {
+        reject(&encode_base64(&raw));
+    }
+    let wire = encode_base64(&v3_raw);
+    reject("");
+    reject(&wire[..wire.len() - 1]);
+    reject(&encode_base64(&v3_raw[..v3_raw.len() - 4]));
+    for (at, bad) in [(24, b'!'), (wire.len() - 8, b'='), (wire.len() - 1, b'!')] {
+        let mut corrupted = wire.clone().into_bytes();
+        corrupted[at] = bad;
+        reject(core::str::from_utf8(&corrupted).unwrap());
+    }
+    let mut trailing = long_raw.clone();
+    trailing.push(0);
+    reject(&encode_base64(&trailing));
+    let mut split_scalar = long_raw;
+    split_scalar[16 + 512] = b'!';
+    reject(&encode_base64(&split_scalar));
 }

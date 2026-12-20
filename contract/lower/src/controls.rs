@@ -20,22 +20,36 @@ pub(crate) fn canonical_type_attrs(
         return None;
     }
     let type_attr = attrs.iter().find(|a| a.name == "type")?;
+    if !needs_type_lowercase(&type_attr.value) {
+        return None;
+    }
     let value = canonical_type_expr(&type_attr.value)?;
-    (value != type_attr.value).then(|| {
+    Some(
         attrs
             .iter()
             .map(|a| {
                 if a.name == "type" {
                     contract_syntax::Attr {
+                        name: a.name.clone(),
                         value: value.clone(),
-                        ..a.clone()
+                        span: a.span,
+                        written: a.written,
                     }
                 } else {
                     a.clone()
                 }
             })
-            .collect()
-    })
+            .collect(),
+    )
+}
+
+fn needs_type_lowercase(value: &Expr) -> bool {
+    match value {
+        Expr::Str(kind, _) => kind.bytes().any(|b| b.is_ascii_uppercase()),
+        Expr::Ternary(_, yes, no, _) => needs_type_lowercase(yes) || needs_type_lowercase(no),
+        Expr::Let { body, .. } => needs_type_lowercase(body),
+        _ => false,
+    }
 }
 
 fn canonical_type_expr(value: &Expr) -> Option<Expr> {
@@ -127,17 +141,25 @@ pub(crate) fn check_link_interactions(
     kind: NodeType,
     attrs: &[contract_syntax::Attr],
 ) -> Result<(), LowerError> {
-    if let Some(a) = attrs.iter().find(|a| {
-        matches!(
-            a.name.as_str(),
+    let (mut drag_first, mut drop_first, mut springload) = (None, None, None);
+    for a in attrs {
+        match a.name.as_str() {
             "draggable"
-                | "dataTransfer"
-                | "dragstart"
-                | "dragend"
-                | "-exact-lift-shape"
-                | "-exact-lift-background"
-        )
-    }) {
+            | "dataTransfer"
+            | "dragstart"
+            | "dragend"
+            | "-exact-lift-shape"
+            | "-exact-lift-background"
+                if drag_first.is_none() =>
+            {
+                drag_first = Some(a);
+            }
+            "dropAccept" | "dropReject" if drop_first.is_none() => drop_first = Some(a),
+            "springload" if springload.is_none() => springload = Some(a),
+            _ => {}
+        }
+    }
+    if let Some(a) = drag_first {
         if tag != "link"
             || !["href", "draggable", "dataTransfer"]
                 .iter()
@@ -150,10 +172,7 @@ pub(crate) fn check_link_interactions(
             );
         }
     }
-    if let Some(first) = attrs
-        .iter()
-        .find(|a| matches!(a.name.as_str(), "dropAccept" | "dropReject"))
-    {
+    if let Some(first) = drop_first {
         if !matches!(
             kind,
             NodeType::View | NodeType::Pressable | NodeType::ScrollView | NodeType::List
@@ -183,15 +202,14 @@ pub(crate) fn check_link_interactions(
             );
         }
     }
-    let Some(request) = attrs.iter().find(|a| a.name == "springload") else {
-        return Ok(());
-    };
-    if tag != "link" || !attrs.iter().any(|a| a.name == "href") {
-        return err(
-            "lower-attr-tag",
-            "use springload on a link with an href",
-            request.span,
-        );
+    if let Some(request) = springload {
+        if tag != "link" || !attrs.iter().any(|a| a.name == "href") {
+            return err(
+                "lower-attr-tag",
+                "use springload on a link with an href",
+                request.span,
+            );
+        }
     }
     Ok(())
 }
@@ -233,11 +251,13 @@ pub(crate) fn check_search_results(
     Ok(())
 }
 
-/// @ref LLP 1141.002 D1 — `rel` has HTML's meaning on a `link` or `form`,
-/// and on a tab, where `search` names the app's search tab; anywhere else it
-/// is refused. `role="search"` on a tab (a control that names a panel) is
-/// refused with the reason, so the tab keeps its role.
-fn search_tab_words(tag: &str, attrs: &[contract_syntax::Attr]) -> Result<(), LowerError> {
+/// @ref LLP 1141.002 D1 — a search tab keeps its tab role. Links and forms
+/// use `rel` for HTML link types.
+pub(crate) fn check_rel_and_tab_role(
+    tag: &str,
+    in_text: bool,
+    attrs: &[contract_syntax::Attr],
+) -> Result<(), LowerError> {
     let role = attrs
         .iter()
         .find(|a| a.name == "role")
@@ -257,10 +277,11 @@ fn search_tab_words(tag: &str, attrs: &[contract_syntax::Attr]) -> Result<(), Lo
         );
     }
     if let Some(a) = attrs.iter().find(|a| a.name == "rel") {
-        if !matches!(tag, "link" | "form") && role != Some("tab") {
+        let inline_link = in_text && tag == "text" && attrs.iter().any(|a| a.name == "href");
+        if !matches!(tag, "link" | "form") && !inline_link && role != Some("tab") {
             return err(
                 "lower-attr-tag",
-                "`rel` belongs to `link` and `form` (HTML's link types), or to a `role=\"tab\"` of the root tablist, where `rel=\"search\"` makes it the app's search tab",
+                "`rel` belongs to `link` and `form`, to inline `text` with `href`, or to a root tab with `role=\"tab\"`. Use `rel=\"search\"` for the app's search tab.",
                 a.span,
             );
         }
@@ -277,7 +298,6 @@ pub(crate) fn control(
     attrs: &[contract_syntax::Attr],
     native_button: bool,
 ) -> Result<Option<&'static str>, LowerError> {
-    search_tab_words(tag, attrs)?;
     if tag != "textarea" {
         if let Some(a) = attrs.iter().find(|a| a.name == "rows") {
             return err("lower-attr-tag", "HTML rows belongs to textarea", a.span);
@@ -1415,6 +1435,8 @@ pub(crate) fn check_zero_size(
         "padding-right",
         "padding-bottom",
         "padding-left",
+        "padding-inline",
+        "padding-block",
         "min-width",
         "min-height",
     ];

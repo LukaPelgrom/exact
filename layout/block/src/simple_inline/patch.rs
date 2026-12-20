@@ -56,13 +56,17 @@ fn try_patch_prev_block_inner(
     let calc = tree.calc_table();
     let metrics = Metrics::new(s, sp, calc).ok()?;
     let separate = tree.parent(node).is_none() || sp.new_formatting_context || crate::separate(s);
-    if !crate::resume::container(&metrics, s, sp, separate) {
+    // A patch can skip the entire prefix, but baseline collection reads
+    // it. A leading legend belongs to the border, outside that scan.
+    if !crate::resume::container(&metrics, s, sp, separate)
+        || !crate::resume::child_style_ok(tree.style(*kids.first()?))
+    {
         return None;
     }
     let inner_w = metrics.inner(0)?;
     let target_w = metrics.used(0, Z);
     let norm = sp.normalize_for(info.deps, info.hints);
-    let (prev_ok, mut list) = ctx.arena.with(pf, |f| {
+    let prev_space_id = ctx.arena.with(pf, |f| {
         let ok = f.node == node
             && info.style_epoch <= f.key.1
             && f.children.len() == kids.len()
@@ -78,27 +82,19 @@ fn try_patch_prev_block_inner(
                     height: f.size.height,
                     ..Default::default()
                 };
-        (
-            ok.then_some(f.key.0),
-            if ok {
-                f.children.clone()
-            } else {
-                ChildList::default()
-            },
-        )
-    });
-    let prev_space_id = prev_ok?;
+        ok.then_some(f.key.0)
+    })?;
     if ctx.arena.space(prev_space_id) != norm {
         return None;
     }
     let mut first_dirty: Option<usize> = None;
     let mut last_dirty = 0usize;
     for (i, &ch) in kids.iter().enumerate() {
-        let p = list.get(i)?;
         let clean = !cold.has_patched(ch)
             && ctx
                 .arena
-                .with(p.fragment, |f| f.node == ch && f.key.1 == tree.epoch(ch));
+                .prev_child_at(pf, i, ch)
+                .is_some_and(|(_, epoch)| epoch == tree.epoch(ch));
         if !clean {
             if first_dirty.is_none() {
                 first_dirty = Some(i);
@@ -117,7 +113,7 @@ fn try_patch_prev_block_inner(
         return None;
     }
     let (mut cursor, mut pending) = if let Some(prev_i) = first.checked_sub(1) {
-        let p = list.get(prev_i)?;
+        let p = ctx.arena.with(pf, |f| f.children.get(prev_i).copied())?;
         let prev_key = kids[prev_i];
         let prev_style = tree.style(prev_key);
         if !crate::resume::child_style_ok(prev_style) {
@@ -149,6 +145,7 @@ fn try_patch_prev_block_inner(
     } else {
         None
     };
+    let mut list = ctx.arena.with(pf, |f| f.children.clone());
     let basis = [Some(inner_w), None];
     let mut touched = 0u32;
     for i in first..=last_dirty {

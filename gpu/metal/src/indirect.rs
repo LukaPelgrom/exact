@@ -63,8 +63,8 @@ impl IndirectClamp {
         Ok(buf)
     }
 
-    pub fn recycle(&mut self, buffers: Vec<Obj<dyn MTLBuffer>>) {
-        for buf in buffers {
+    pub fn recycle(&mut self, buffers: &mut Vec<Obj<dyn MTLBuffer>>) {
+        for buf in buffers.drain(..) {
             if self.free.len() < POOL_SLOTS {
                 self.free.push(buf);
             } else if let Some((pos, smallest)) =

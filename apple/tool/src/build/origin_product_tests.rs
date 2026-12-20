@@ -2,6 +2,25 @@ use super::*;
 use crate::selection::OriginCollection;
 
 #[test]
+fn origin_archives_have_distinct_directories_under_a_shared_target() {
+    use OriginCollection::{Flat, Projected};
+    let target = Path::new("shared");
+    let out = Path::new("product");
+    for (probe, timer, collection, name) in [
+        (false, false, Flat, "rust-origin"),
+        (false, false, Projected, "rust-origin-projected"),
+        (true, false, Flat, "rust-origin-probes"),
+        (true, false, Projected, "rust-origin-projected-probes"),
+        (false, true, Flat, "rust-origin-timer"),
+        (false, true, Projected, "rust-origin-projected-timer"),
+    ] {
+        let actual =
+            origin_product::archive_directory(out, Some(target), probe, (collection, timer));
+        assert_eq!(actual, target.join(name));
+    }
+}
+
+#[test]
 fn scroll_reports_use_the_origin_session_for_every_callback() {
     let (mut header, mut swift) = (String::new(), String::new());
     origin_product::startup(
@@ -51,7 +70,10 @@ const REQUEST_DRIVERS: &[&[u8]] = &[
 pub(super) type LinkEdit<'a> = dyn Fn(&mut Vec<String>) -> Result<()> + 'a;
 
 fn check_map(app: &str, map: &[u8], envelope: Option<&[u8]>) -> Result<()> {
-    let collection = envelope.map(OriginCollection::for_envelope).transpose()?;
+    let collection = envelope
+        .map(crate::selection::OriginArchive::for_envelope)
+        .transpose()?
+        .map(|archive| archive.collection);
     let projected = matches!(
         collection,
         Some(OriginCollection::Projected | OriginCollection::Notebook)
@@ -660,12 +682,13 @@ fn origin_product_links_once_and_ordinary_products_keep_their_bytes() -> Result<
     // Cargo names the archive it already built.
     let envelope =
         fs::read(origin.bundle.join(origin_product::RESOURCE)).map_err(|e| e.to_string())?;
+    let selected = crate::selection::OriginArchive::for_envelope(&envelope)?;
     let archive = origin_product::archive(
         out,
         catalogue::target(RELEASE.simulator),
         "rust",
         "shown",
-        (false, OriginCollection::for_envelope(&envelope)?, false),
+        (false, selected, false),
     )?;
     assert!(archive.is_file());
     let seed = SeedDirectory::new("wrong-archive")?;

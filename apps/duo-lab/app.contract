@@ -1,4 +1,5 @@
-use ScrollPolicies from "./scroll-policies.contract"
+use FullScreen, FullScreenCover, NestedSheets, OuterSheet, InnerSheet, PageScreen, PageSheet, FormScreen, FormSheet, DetentScreen, DetentSheet from "./safe-areas.contract"
+use ScrollPolicies, MovingEdge from "./scroll-policies.contract"
 use ArrangementScreen from "./arrangement.contract"
 use ArrangementView, ArrangementSettings from "./arrangement-view.contract"
 
@@ -12,6 +13,19 @@ routes nav:
   tab combos "/combos":
     note "/combos/note"
     scroll-policies "/safe-areas/scroll-policies"
+    moving-edge "/safe-areas/moving-edge"
+    sheet-page "/safe-areas/sheet-page":
+      page-cover "/safe-areas/sheet-page/sheet" modal sizing="page" detents="large"
+    sheet-detents "/safe-areas/sheet-detents":
+      custom-cover "/safe-areas/sheet-detents/sheet" modal detents="300 large" undimmed="300" edgeAttached=true scrollExpands=false widthFollowsPreferredContentSize=true
+      medium-cover "/safe-areas/sheet-detents/medium" modal detents="medium large" edgeAttached=true
+    sheet-form "/safe-areas/sheet-form":
+      form-cover "/safe-areas/sheet-form/sheet" modal sizing="form"
+    sheet-nested "/safe-areas/sheet-nested":
+      outer "/safe-areas/sheet-nested/outer" modal:
+        inner "/safe-areas/sheet-nested/outer/inner" modal
+    fullscreen "/safe-areas/fullscreen":
+      fullscreen-cover "/safe-areas/fullscreen/cover" fullscreen
   tab keyboard "/keyboard":
     keyboard-editor "/keyboard/editor"
     keyboard-form "/keyboard/form"
@@ -53,6 +67,50 @@ type FeedRow = {
 type KeyboardRow = {
   id: number,
 }
+
+type KeyboardFrame = { x: number, y: number, width: number, height: number }
+type KeyboardEdges = { top: bool, right: bool, bottom: bool, left: bool }
+type KeyboardFacts = { guide: KeyboardFrame?, occupancy: KeyboardFrame?, near: KeyboardEdges?, away: KeyboardEdges? }
+type SideWidths = { left: number, right: number }
+type FoldObservations = { bar: SideWidths? }
+type FoldBox = { observations: FoldObservations? }
+fn barWidth(box: FoldBox) -> string =
+  match box.observations {
+  case some(o) => match o.bar { case some(v) => `${v.left} left · ${v.right} right`, case none => "Unavailable" },
+  case none => "Waiting"
+  }
+
+type EditorBox = { keyboard: KeyboardFacts? }
+
+fn keyboardGuide(box: EditorBox) -> string =
+  match box.keyboard {
+    case some(keys) => match keys.guide {
+      case some(r) => `Guide at (${round(r.x)}, ${round(r.y)}), ${round(r.width)} × ${round(r.height)}`,
+      case none => "Guide unavailable"
+    },
+    case none => "Waiting for keyboard guide"
+  }
+
+fn keyboardDepth(box: EditorBox) -> string =
+  match box.keyboard {
+    case some(keys) => match keys.occupancy {
+      case some(r) => `Docked height ${round(r.height)} pt`,
+      case none => "Docked height unavailable"
+    },
+    case none => "Waiting for keyboard height"
+  }
+
+fn edgeNames(flags: KeyboardEdges?) -> string =
+  match flags {
+    case some(e) => (e.top || e.right || e.bottom || e.left) ? `${e.top ? " top" : ""}${e.right ? " right" : ""}${e.bottom ? " bottom" : ""}${e.left ? " left" : ""}` : " none",
+    case none => " unavailable"
+  }
+
+fn keyboardEdges(box: EditorBox) -> string =
+  match box.keyboard {
+    case some(keys) => `Near${edgeNames(keys.near)} · Away${edgeNames(keys.away)}`,
+    case none => "Waiting for keyboard edges"
+  }
 
 style Screen:
   position="absolute"
@@ -113,6 +171,8 @@ component DuoLab:
   resource rows = imageRows() as shape ImageRow[]
   resource doc = document() as shape Document
   resource feed = feed() as shape FeedRow[]
+  resource foldBox = exactGeometry("fold-title") as shape FoldBox
+  resource editorBox = exactGeometry("keyboard-editor") as shape EditorBox
   resource keyboardRows = keyboardRows() as shape KeyboardRow[]
   state arrangementSeed = ArrangementSettings(layout="split", titleDisplay="automatic", barMinimization="automatic", safeAreaAdjustment="automatic", contentScroll="automatic")
   state selected = 1
@@ -143,6 +203,32 @@ component DuoLab:
     selected = id
   action selectTab(name: string):
     nav = select(nav, name)
+  action openPageScreen:
+    nav = push(nav, path("sheet-page"))
+  action presentPage:
+    nav = push(nav, path("page-cover"))
+  action openDetentScreen:
+    nav = push(nav, path("sheet-detents"))
+  action presentCustom:
+    nav = push(nav, path("custom-cover"))
+  action presentMedium:
+    nav = push(nav, path("medium-cover"))
+  action openFormScreen:
+    nav = push(nav, path("sheet-form"))
+  action presentForm:
+    nav = push(nav, path("form-cover"))
+  action openNestedSheets:
+    nav = push(nav, path("sheet-nested"))
+  action openOuter:
+    nav = push(nav, path("outer"))
+  action openInner:
+    nav = push(nav, path("inner"))
+  action openFullScreen:
+    nav = push(nav, path("fullscreen"))
+  action presentFullScreen:
+    nav = push(nav, path("fullscreen-cover"))
+  action openMovingEdge:
+    nav = push(nav, path("moving-edge"))
   action openScrollPolicies:
     nav = push(nav, path("scroll-policies"))
   action openNote:
@@ -307,6 +393,10 @@ component DuoLab:
                           box-sizing="border-box"
                         button press=checkDismissBack testId="keyboard-dismiss-back":
                           text "Dismiss keyboard and go Back"
+                        column gap=4:
+                          text keyboardGuide(editorBox) testId="keyboard-editor-guide"
+                          text keyboardDepth(editorBox) testId="keyboard-editor-occupancy"
+                          text keyboardEdges(editorBox) testId="keyboard-editor-edges"
                         text "If a blank band appears, tap Share immediately. The file keeps the recent geometry from before the share sheet."
                   if entry.name == "keyboard-form":
                     list id=`keyboard-scroll-${entry.id}` flex=1 min-height=0 listStyle="inset-grouped" class=ReadableList testId="keyboard-long-form":
@@ -409,30 +499,54 @@ component DuoLab:
                 )
               if entry.name == "scroll-policies":
                 ScrollPolicies(routeKey=`${entry.id}`)
-              if entry.name != "scroll-policies" && entry.name != "images" && entry.name != "reflow" && t.name != "keyboard" && t.name != "panes" && t.name != "arrangement":
+              if entry.name == "moving-edge":
+                MovingEdge(routeKey=`${entry.id}`)
+              if entry.name == "sheet-page":
+                PageScreen(routeKey=`${entry.id}`, width=viewport.width, height=viewport.height, open=presentPage)
+              if entry.name == "page-cover":
+                PageSheet(routeKey=`${entry.id}`, width=viewport.width, height=viewport.height, close=back)
+              if entry.name == "sheet-detents":
+                DetentScreen(routeKey=`${entry.id}`, custom=presentCustom, medium=presentMedium)
+              if entry.name == "custom-cover" || entry.name == "medium-cover":
+                DetentSheet(routeKey=`${entry.id}`, custom=(entry.name == "custom-cover"), close=back)
+              if entry.name == "sheet-form":
+                FormScreen(routeKey=`${entry.id}`, open=presentForm)
+              if entry.name == "form-cover":
+                FormSheet(routeKey=`${entry.id}`, close=back)
+              if entry.name == "sheet-nested":
+                NestedSheets(routeKey=`${entry.id}`, open=openOuter)
+              if entry.name == "outer":
+                OuterSheet(routeKey=`${entry.id}`, open=openInner, close=back)
+              if entry.name == "inner":
+                InnerSheet(routeKey=`${entry.id}`, close=back)
+              if entry.name == "fullscreen":
+                FullScreen(routeKey=`${entry.id}`, open=presentFullScreen)
+              if entry.name == "fullscreen-cover":
+                FullScreenCover(routeKey=`${entry.id}`, close=back)
+              if entry.name == "fold" || entry.name == "combos" || entry.name == "note":
                 column navigationKey=`${entry.id}` navigationBar="none" class=Screen testId=`screen-${entry.name}`:
                   if entry.name == "fold":
                     if twoAcross || (!twoDown && viewport.width >= 700):
                       column testId="pane-list" width=(twoAcross ? "env(viewport-segment-width 0 0)" : "50%") height="100%" box-sizing="border-box" padding-top="env(-exact-safe-area-corners-inset-top)" padding-bottom="env(-exact-safe-area-corners-inset-bottom)" padding-left="env(-exact-safe-area-corners-inset-left)":
-                        Facts(viewport=viewport)
+                        Facts(viewport=viewport, bar=barWidth(foldBox))
                         ItemList(items=items, selected=selected, choose=choose)
                       column testId="pane-detail" position="absolute" top=0 left=(twoAcross ? "env(viewport-segment-left 1 0)" : "50%") width=(twoAcross ? "env(viewport-segment-width 1 0)" : "50%") height="100%" box-sizing="border-box" padding-top="env(-exact-safe-area-corners-inset-top)" padding-right="env(-exact-safe-area-corners-inset-right)" padding-bottom="env(-exact-safe-area-corners-inset-bottom)" background-color="-exact-secondary-background":
                         Detail(items=items, selected=selected)
                     else:
                       if twoDown:
                         column testId="pane-list" width="100%" height="env(viewport-segment-height 0 0)" box-sizing="border-box" padding-top="env(-exact-safe-area-corners-inset-top)" padding-right="env(-exact-safe-area-corners-inset-right)" padding-left="env(-exact-safe-area-corners-inset-left)":
-                          Facts(viewport=viewport)
+                          Facts(viewport=viewport, bar=barWidth(foldBox))
                           ItemList(items=items, selected=selected, choose=choose)
                         column testId="pane-detail" position="absolute" left=0 top="env(viewport-segment-top 0 1)" bottom=0 width="100%" box-sizing="border-box" padding-right="env(-exact-safe-area-corners-inset-right)" padding-bottom="env(-exact-safe-area-corners-inset-bottom)" padding-left="env(-exact-safe-area-corners-inset-left)" background-color="-exact-secondary-background":
                           Detail(items=items, selected=selected)
                       else:
                         column testId="pane-list" flex=1 min-height=0 width="100%" box-sizing="border-box" padding-top="env(-exact-safe-area-corners-inset-top)" padding-right="env(-exact-safe-area-corners-inset-right)" padding-left="env(-exact-safe-area-corners-inset-left)":
-                          Facts(viewport=viewport)
+                          Facts(viewport=viewport, bar=barWidth(foldBox))
                           ItemList(items=items, selected=selected, choose=choose)
                         column testId="pane-detail" flex=1 min-height=0 width="100%" box-sizing="border-box" padding-right="env(-exact-safe-area-corners-inset-right)" padding-bottom="env(-exact-safe-area-corners-inset-bottom)" padding-left="env(-exact-safe-area-corners-inset-left)" background-color="-exact-secondary-background":
                           Detail(items=items, selected=selected)
                   if entry.name == "combos":
-                    column flex=1 min-height=0 margin-left=paneLeft margin-right=paneRight class=Safe padding-left=panePadLeft padding-right=panePadRight:
+                    scroll flex=1 min-height=0 margin-left=paneLeft margin-right=paneRight class=Safe padding-left=panePadLeft padding-right=panePadRight:
                       text "Combinations" class=Title testId="combos-title"
                       text "Push a screen, open its sheet, raise the keyboard, then fold. The note screen hides the tab bar on purpose; going back shows it again." class=Note
                       column padding=16 gap=12:
@@ -441,6 +555,12 @@ component DuoLab:
                             font-weight=600
                             color="AccentColorText"
                         button "Scroll Policies" press=openScrollPolicies buttonStyle="bordered" testId="open-scroll-policies"
+                        button "Moving Edge" press=openMovingEdge buttonStyle="bordered" testId="open-moving-edge"
+                        button "Full Screen" press=openFullScreen buttonStyle="bordered" testId="open-fullscreen"
+                        button "Sheet detents" press=openDetentScreen buttonStyle="bordered" testId="open-sheet-detents"
+                        button "Nested sheets" press=openNestedSheets buttonStyle="bordered" testId="open-sheet-nested"
+                        button "Form sheet" press=openFormScreen buttonStyle="bordered" testId="open-sheet-form"
+                        button "Page sheet" press=openPageScreen buttonStyle="bordered" testId="open-sheet-page"
                         text `Draft so far: ${title == "" && draft == "" ? "(nothing)" : title + " / " + draft}` testId="draft-echo"
                           font-size=14
                           color="-exact-secondary-label"
@@ -524,10 +644,11 @@ component DuoLab:
 
 component Facts:
   props:
+    bar: string
     viewport: Viewport
   view:
     column padding-left=16 padding-right=16 padding-top=12 gap=2:
-      text "Fold" class=Title padding=0 testId="fold-title"
+      text "Fold" id="fold-title" class=Title padding=0 testId="fold-title"
       row gap=8 align-items="baseline":
         text "device-posture" class=Note padding=0
         text viewport.devicePosture class=Fact testId="fact-posture"
@@ -540,6 +661,13 @@ component Facts:
       row gap=8 align-items="baseline":
         text "viewport" class=Note padding=0
         text `${viewport.width}×${viewport.height}` class=Fact testId="fact-size"
+      row gap=8 align-items="baseline":
+        text "Side bar" class=Note padding=0
+        text bar class=Fact testId="fact-bar"
+      row height=3 width="100%" background-color="-exact-secondary-background":
+        column height=3 width="var(--exact-bar-inset-start, 0px)" background-color="AccentColor" testId="fact-bar-start"
+        column flex=1
+        column height=3 width="var(--exact-bar-inset-end, 0px)" background-color="AccentColor" testId="fact-bar-end"
 
 component ItemList:
   props:

@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -134,7 +134,7 @@
+@@ -141,7 +141,7 @@
                  let root_rises = boot.root_floor < store.bootstrap.root_version;
                  if root_rises || boot.bootstrap_time_floor < store.bootstrap.time_floor {
                      // A clock floor alone reaches stored trust at the next online read.

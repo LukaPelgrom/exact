@@ -27,7 +27,15 @@ extension ExactMacAppDelegate {
     if popup.acceptsFirstResponder && host.nextKeyView !== popup {
       fatalError("the pop-up must be in the key loop")
     }
+    var enabledWrites = 0
+    let observation = popup.observe(\.isEnabled) { _, _ in enabledWrites += 1 }
+    control.configure(host, control.nodeId, scene, false, "Pickup", "pickup")
+    guard enabledWrites == 0 else { fatalError("unchanged selection rewrote the enabled state") }
     precondition(host.performAccessiblePress(lock))
+    observation.invalidate()
+    guard enabledWrites == 1 && !popup.isEnabled else {
+      fatalError("locking the pop-up produced \(enabledWrites) enabled state changes")
+    }
     host.rebuildKeyViewLoopIfNeeded()
     guard host.nextKeyView !== popup, !control.selectValueFromScript("west") else {
       fatalError("disabled pop-up still accepts keyboard navigation or selection")

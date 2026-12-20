@@ -23,7 +23,10 @@ paths = [
   "contract/tests/fixtures/account/app.json",
   "engine/core-engine/tests/support/pages.rs",
   "kernel/tables/schema.json",
+  "modules/packages",
+  "modules/web",
   "plan/tables/format.json",
+  "semantics/corpus/timers/reconnect.contract",
 ]
 
 reason = "Verifies LLP 1234/1235 static-web prerendering, exact-path 0-JS Markdown output, mixed static/interactive sites, closed-domain JS route codec parity, and --previous URL continuity."

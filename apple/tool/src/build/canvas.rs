@@ -7,21 +7,27 @@ pub(super) struct CanvasProduct {
     pub rust_features: String,
     pub drawers: Vec<String>,
     pub fixture: bool,
-    pub images: bool,
-    pub clock: bool,
-    pub field_events: bool,
-    pub secure_field: bool,
-    pub field_change: bool,
-    pub field_submit: bool,
-    pub field_keys: bool,
-    pub hover: bool,
-    pub accessibility_hidden: bool,
-    pub status_announcements: bool,
-    pub authored_inert: bool,
-    pub prompt_fields: bool,
+    pub configuration: Configuration,
 }
 
-impl CanvasProduct {
+#[derive(Clone, Copy, Default)]
+pub(super) struct Configuration {
+    pub(super) images: bool,
+    pub(super) clock: bool,
+    pub(super) markdown: bool,
+    pub(super) field_events: bool,
+    pub(super) secure_field: bool,
+    pub(super) field_change: bool,
+    pub(super) field_submit: bool,
+    pub(super) field_keys: bool,
+    pub(super) hover: bool,
+    pub(super) accessibility_hidden: bool,
+    pub(super) status_announcements: bool,
+    pub(super) authored_inert: bool,
+    pub(super) prompt_fields: bool,
+}
+
+impl Configuration {
     pub(super) fn emit_clock(&self, header: &mut String, swift: &mut String) {
         if self.clock {
             *header += "bool exact_canvas_deadline(void *, double, double *, double *, ExactArmedDeadline **);\n";
@@ -32,61 +38,36 @@ impl CanvasProduct {
     }
 
     pub(super) fn swift_input_flags(&self) -> impl Iterator<Item = String> {
-        [
+        swift_defines([
             (self.field_events, "CANVAS_FIELD_EVENTS"),
             (self.clock, "CAPTURED_CLOCK"),
-        ]
-        .into_iter()
-        .filter(|(selected, _)| *selected)
-        .flat_map(|(_, flag)| strings(&["-D", flag]))
+        ])
     }
 
     pub(super) fn resident_swift_defines(&self, kind: ResidentKind) -> Vec<String> {
         let mut args: Vec<String> = prebuilt::Recipe::new(kind).swift_defines().collect();
-        args.extend(strings(&["-D", "FIELD_POLICY", "-D", "FIELD_INPUT"]));
-        for (needed, flag) in [
+        args.extend(swift_defines([
+            (true, "FIELD_POLICY"),
+            (true, "FIELD_INPUT"),
             (self.accessibility_hidden, "ACCESSIBILITY_HIDDEN"),
             (self.status_announcements, "STATUS_ANNOUNCEMENTS"),
             (self.authored_inert, "AUTHORED_INERT"),
             (self.prompt_fields, "PROMPT_FIELDS"),
             (self.field_keys, "FIELD_KEYS"),
             (self.hover, "HOVER"),
-        ] {
-            if needed {
-                args.extend(strings(&["-D", flag]));
-            }
-        }
-        if self.images {
-            args.extend(strings(&["-D", "IMAGES", "-D", "IMAGE_CONTROL_HIT"]));
-        }
+            (self.images, "IMAGES"),
+            (self.images, "IMAGE_CONTROL_HIT"),
+        ]));
         args
     }
-}
 
-#[derive(Clone, Copy)]
-struct Configuration {
-    images: bool,
-    field_events: bool,
-    secure_field: bool,
-    field_change: bool,
-    field_submit: bool,
-    field_keys: bool,
-    hover: bool,
-    accessibility_hidden: bool,
-    status_announcements: bool,
-    authored_inert: bool,
-    prompt_fields: bool,
-    seek_clock: bool,
-}
-
-impl Configuration {
     fn for_plan(plan: &exact_plan::Plan) -> Self {
         use exact_plan::EventKind::{Blur, Change, Focus, Hover};
         let field_handles = |event| crate::selection::field_handles(plan, event);
         let field_change = field_handles(Change);
         let field_submit = crate::selection::field_submit(plan);
         let field_keys = crate::selection::window_keys(plan);
-        let hover = plan.handlers.iter().any(|handler| handler.event == Hover);
+        let hover = crate::selection::listens(plan, Hover);
         let image_load = super::images::plan_uses_image_load(plan);
         let field_events = field_change
             || field_submit
@@ -94,6 +75,7 @@ impl Configuration {
             || crate::selection::separator_keys(plan)
             || hover
             || image_load
+            || crate::selection::textarea_selection(plan)
             || field_handles(Blur)
             || field_handles(Focus);
         Self {
@@ -108,18 +90,20 @@ impl Configuration {
             status_announcements: crate::selection::status_announcements(plan),
             authored_inert: prebuilt::authored_inert(plan),
             prompt_fields: crate::selection::prompt_fields(plan),
-            seek_clock: crate::selection::clock(plan),
+            clock: crate::selection::clock(plan),
+            markdown: crate::selection::markdown_labels(plan),
         }
     }
 
-    fn rust_flags(self, kind: ResidentKind, development: bool) -> String {
-        let mut flags = prebuilt::Recipe::new(kind).rust_flags(development);
+    fn rust_flags(self, host: Host, development: bool) -> String {
+        let markdown = self.markdown || matches!(host, Host::Resident(_));
+        let mut flags = prebuilt::Recipe::new(host.kind()).rust_flags(development, markdown);
         flags.pop();
         for (selected, flag) in [
             (self.images, "exact_canvas_images"),
             (self.field_events, "exact_canvas_field_events"),
             (self.field_keys, "exact_key_routes"),
-            (self.seek_clock, "exact_canvas_seek"),
+            (self.clock, "exact_canvas_seek"),
         ] {
             if selected {
                 flags.push_str(&format!(",'--cfg','{flag}'"));
@@ -162,7 +146,7 @@ pub(super) fn prepare(
     let configuration = Configuration::for_plan(plan);
     let (manifest, features) = write_shim(app, out, host, has_undrawn)?;
     let target = catalogue::target(simulator);
-    let flags = configuration.rust_flags(host.kind(), development);
+    let flags = configuration.rust_flags(host, development);
     // The hourly guard owns one compiler directory per row. Outside the tier,
     // keep the worktree's Cargo cache for repeated local Canvas builds.
     let target_dir = std::env::var_os("EXACT_HOURLY_PRIVATE_TARGET")
@@ -201,18 +185,7 @@ pub(super) fn prepare(
         rust_flags: flags,
         rust_features: features.join(" "),
         drawers,
-        images: configuration.images,
-        clock: configuration.seek_clock,
-        field_events: configuration.field_events,
-        secure_field: configuration.secure_field,
-        field_change: configuration.field_change,
-        field_submit: configuration.field_submit,
-        field_keys: configuration.field_keys,
-        hover: configuration.hover,
-        accessibility_hidden: configuration.accessibility_hidden,
-        status_announcements: configuration.status_announcements,
-        authored_inert: configuration.authored_inert,
-        prompt_fields: configuration.prompt_fields,
+        configuration,
         fixture: contract::Manifest::read(app)?.id == "org.exact.resident-canvas",
     })
 }
@@ -325,7 +298,8 @@ impl Options {
     ) -> Result<std::process::Command> {
         let kind = ResidentKind::for_plan(&plan.encode(), true)?;
         let (manifest, _) = write_shim(app, out, Host::Resident(kind), false)?;
-        let flags = Configuration::for_plan(plan).rust_flags(kind, self.development);
+        let flags =
+            Configuration::for_plan(plan).rust_flags(Host::Resident(kind), self.development);
         let workspace = root();
         let mut args = cargo_args(&["build"], target, target_dir, &manifest, &flags)?;
         let mut command = catalogue::device_cargo(&workspace, target_dir, &mut args)?;
@@ -342,12 +316,12 @@ pub fn typecheck_caltrain_canvas_inputs(compiler: &Path) -> Result<()> {
     let (canvas, _) = resident::admit(&plan, &map, &app, &app, Some(compiler))?;
     let kind = ResidentKind::for_plan(&plan.encode(), !canvas.drawers.is_empty())?;
     let configuration = Configuration::for_plan(&plan);
-    if !kind.draws() || !configuration.seek_clock {
+    if !kind.draws() || !configuration.clock {
         return Err("Caltrain type-check requires its Canvas field and deadline selection".into());
     }
     let (manifest, _) = write_shim(&app, compiler, Host::Resident(kind), canvas.has_undrawn)?;
     let clockless = Configuration {
-        seek_clock: false,
+        clock: false,
         ..configuration
     };
     let mut failures = Vec::new();
@@ -357,7 +331,7 @@ pub fn typecheck_caltrain_canvas_inputs(compiler: &Path) -> Result<()> {
             catalogue::target(true),
             compiler,
             &manifest,
-            &case.rust_flags(kind, true),
+            &case.rust_flags(Host::Resident(kind), true),
         )?;
         let workspace = root();
         let cargo = catalogue::device_cargo(&workspace, compiler, &mut args)?;
@@ -374,25 +348,14 @@ pub fn typecheck_caltrain_canvas_inputs(compiler: &Path) -> Result<()> {
 }
 
 fn product_archive(output: &str, manifest: &Path) -> Result<PathBuf> {
-    let mut archives = output
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    let mut archives = core_product::artifacts(output, "staticlib")
         .filter(|row| {
-            row["reason"] == "compiler-artifact"
-                && row["manifest_path"].as_str().map(Path::new) == Some(manifest)
+            row["manifest_path"].as_str().map(Path::new) == Some(manifest)
                 && row["target"]["crate_types"]
                     .as_array()
                     .is_some_and(|types| types.iter().any(|kind| kind == "staticlib"))
         })
-        .filter_map(|row| {
-            row["filenames"]
-                .as_array()?
-                .iter()
-                .filter_map(|path| path.as_str())
-                .map(Path::new)
-                .find(|path| path.extension().is_some_and(|ext| ext == "a"))
-                .map(Path::to_path_buf)
-        });
+        .filter_map(core_product::static_archive);
     let archive = archives.next().ok_or(
         "Cargo did not report the Canvas product archive; rebuild the app's Canvas data crate",
     )?;

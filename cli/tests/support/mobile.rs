@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CHECK: &str = "exact push --check --bootstrap delivery.json --recovery prior/update.json --candidate next/manifest.json";
 pub(super) const STAGE: &str = "exact push --stage --bootstrap delivery.json --recovery prior/update.json --candidate next/update.json --out stage";
 const STATE: &[u8] = br#"{"collections":{},"byte_store":{"min_reader_version":1,"written_version":1},"game_save":null}"#;
-const PLAN: &[u8] = b"updated plan";
+const PLAN: &[u8] = b"component Hello:\n  view:\n    text \"Hello world\"\n";
 
 #[derive(Clone)]
 pub struct Pair {
@@ -146,7 +146,20 @@ impl Pair {
 }
 
 #[test]
+fn ios_check_accepts_a_forma_length_alias_to_the_base_scale() {
+    let app = include_bytes!("../../../engine/core-products/fixtures/length-alias/app.contract");
+    let design = include_bytes!("../../../engine/core-products/fixtures/length-alias/app.forma");
+    let files = [
+        ("app.contract", app.as_slice()),
+        ("app.forma", design.as_slice()),
+    ];
+    let (out, _) = super::run("exact check ios", &files);
+    assert_eq!(out.verdict, Verdict::Pass, "{:?}", out.findings);
+}
+
+#[test]
 fn the_staged_generation_opens_in_the_delivery_client() {
+    assert!(exact_plan::Plan::decode(PLAN).is_err());
     for target in ["ios-arm64", "android-arm64"] {
         let pair = Pair::at(now(), target, 1, 2, false, STATE);
         let (check, _) = super::run(CHECK, &pair.inputs());
@@ -157,6 +170,10 @@ fn the_staged_generation_opens_in_the_delivery_client() {
         );
         let (env, dir) = super::run(&command, &pair.inputs());
         assert_eq!(env.verdict, Verdict::Pass, "{:?}", env.findings);
+        for receipt in [&check, &env] {
+            assert_eq!(receipt.result["plan_decoding"], "pending");
+            assert!(receipt.text.contains("Plan decoding pending"));
+        }
         assert_eq!(env.result["state"], "staged");
         assert_eq!(env.result["release"]["sequence"], 2);
         assert_eq!(env.result["recovery"]["sequence"], 1);
@@ -307,6 +324,45 @@ fn unsigned_preflight_names_the_exact_manifest_for_the_signer() {
 }
 
 #[test]
+fn named_checks_report_the_missing_account_door_before_a_missing_grant() {
+    let source = br#"source read(id: string) -> string:
+  url "https://example.test/{id}"
+  header "X-Session" "{secret:app.session}"
+component App:
+  resource result = read("self") as shape string
+  view:
+    text result
+"#;
+    let manifest = include_bytes!("../../../web/tests/auth-cookie/app.json");
+    let files = [("app.contract", source.as_slice()), ("app.json", manifest)];
+    let (neutral, _) = super::run("exact check", &files);
+    assert_eq!(neutral.verdict, Verdict::Findings);
+    assert!(neutral.findings[0]
+        .message
+        .contains("secret.keep app.session"));
+    for host in ["macos", "ios", "android", "linux", "web"] {
+        let (out, _) = super::run(&format!("exact check {host}"), &files);
+        assert_eq!(out.verdict, Verdict::Findings);
+        let [finding] = out.findings.as_slice() else {
+            panic!("{host}: {:?}", out.findings);
+        };
+        let remedy = if host == "web" {
+            "auth.web"
+        } else {
+            "partition account"
+        };
+        assert!(
+            finding.message.contains(host)
+                && finding.message.contains("cannot fill")
+                && finding.message.contains(remedy),
+            "{finding:?}"
+        );
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(&source[range.start..range.end], b"header");
+    }
+}
+
+#[test]
 fn apple_collection_preflight_selects_the_standalone_product() {
     let source = include_bytes!("../../../apps/notes/release/app.contract").as_slice();
     let manifest = include_bytes!("../../../apps/notes/release/app.json").as_slice();
@@ -320,7 +376,7 @@ fn apple_collection_preflight_selects_the_standalone_product() {
             local_app.as_slice(),
             "Ordinary Apple builds do not yet carry origin collections",
         ),
-        (bundled.as_slice(), "bundled `app.ibc`"),
+        (bundled.as_slice(), "loose `app.ibc`"),
     ] {
         let (out, _) = super::run("exact check ios", files);
         let finding = out
@@ -336,6 +392,24 @@ fn apple_collection_preflight_selects_the_standalone_product() {
     let (supported, _) = super::run("exact check ios", &account);
     assert_eq!(supported.verdict, Verdict::Pass, "{supported:?}");
 
+    let notes = std::str::from_utf8(source).unwrap();
+    let ungranted = notes.replace("secret:auth.access_token", "secret:other.token");
+    let files = [("app.contract", ungranted.as_bytes()), account[1]];
+    let (out, _) = super::run("exact check ios", &files);
+    assert_eq!(out.verdict, Verdict::Findings);
+    assert!(out.findings[0].message.contains("secret.keep other.token"));
+
+    let installation = notes.replace("  partition account keep-sealed\n", "");
+    for host in ["ios", "macos"] {
+        let files = [("app.contract", installation.as_bytes()), account[1]];
+        let (out, _) = super::run(&format!("exact check {host}"), &files);
+        assert_eq!(out.verdict, Verdict::Findings, "{out:?}");
+        let finding = &out.findings[0];
+        assert!(finding.message.contains("cannot fill"), "{finding:?}");
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(&installation[range.start..range.end], "header");
+    }
+
     let (supported, local_scratch) = super::run("exact check macos", &local_app);
     assert_eq!(supported.verdict, Verdict::Pass, "{supported:?}");
     let (_, _, envelope) = exact_macos::build::compile_app_or_origin(&local_scratch.0).unwrap();
@@ -343,20 +417,256 @@ fn apple_collection_preflight_selects_the_standalone_product() {
         contract::compile_path_collection_mapped(&local_scratch.0.join("app.contract")).unwrap();
     assert_eq!(envelope.as_ref(), Some(&compiled.envelope));
 
-    let (refused, account_scratch) = super::run("exact check macos", &account);
-    assert_eq!(refused.verdict, Verdict::Findings, "{refused:?}");
-    let finding = refused
-        .findings
-        .iter()
-        .find(|f| f.message.contains("requires an account-capable directory"))
-        .unwrap();
+    let (supported, scratch) = super::run("exact check macos", &account);
+    assert_eq!(supported.verdict, Verdict::Pass, "{supported:?}");
+    let (_, _, envelope) = exact_macos::build::compile_app_or_origin(&scratch.0).unwrap();
+    assert!(envelope.is_some());
+
+    // The parser rejects a served account before either host selects an archive.
+    let served = br#"type Note = { id: string }
+source rows() -> Note[]:
+  url "https://example.org/notes"
+collection notes: Note key id from rows():
+  order (id)
+  partition account keep-sealed
+component Notes:
+  view:
+    text "Notes"
+"#;
+    let (out, _) = super::run("exact check macos", &[("app.contract", served), account[1]]);
+    let error = &out.findings[0];
+    assert!(
+        error.message.contains("only an `origin` collection"),
+        "{error:?}"
+    );
+    let start = error.range.as_ref().unwrap().start;
+    assert!(served[start..].starts_with(b"partition account"));
+
+    let refuse = |files: super::Files<'_>, reason: &str| {
+        let (refused, scratch) = super::run("exact check macos", files);
+        assert_eq!(refused.verdict, Verdict::Findings, "{reason}: {refused:?}");
+        let finding = &refused.findings[0];
+        assert!(finding.message.contains(reason), "{reason}: {finding:?}");
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(range.file, "app.contract");
+        assert!(files[0].1[range.start..].starts_with(b"collection notes"));
+        let build = exact_macos::build::compile_app_or_origin(&scratch.0).unwrap_err();
+        assert_eq!(build, finding.message);
+    };
+    refuse(&bundled, "bundled `app.ibc`");
+    let window = "one window";
+    let inputs = "Remove delivery.json";
+    let native = "supports plain text";
+    for file in ["delivery.json", "app.ts"] {
+        refuse(&[account[0], account[1], (file, b"")], inputs);
+    }
+    use serde_json::json;
+    for (path, value, reason) in [
+        ("/host/macos/window/keepRunning", json!(true), window),
+        ("/host/macos/activationPolicy", json!("accessory"), window),
+        (
+            "/host/macos/workspace",
+            json!({
+                "panes":["a","b"], "dividers":["c"], "rows":"d",
+                "documentField":"e", "documentTitle":"f"
+            }),
+            window,
+        ),
+        (
+            "/launch_handler",
+            json!({"client_mode":"navigate-new"}),
+            window,
+        ),
+        ("/worlds", json!({"game":"game"}), inputs),
+        ("/host/macos/store", json!(true), inputs),
+    ] {
+        let mut config: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        config.pointer_mut(parent).unwrap()[key] = value;
+        refuse(
+            &[
+                account[0],
+                ("app.json", &serde_json::to_vec(&config).unwrap()),
+            ],
+            reason,
+        );
+    }
+    let viewport = r#"type Viewport = { prefersColorScheme: string }
+component Notes:
+  resource vp = exactViewport() as shape Viewport
+  derive scheme = vp.prefersColorScheme"#;
+    let change = |from: &str, to: &str, reason| {
+        let changed = notes.replace(from, to);
+        refuse(&[("app.contract", changed.as_bytes()), account[1]], reason);
+    };
+    change(
+        "input=typeDraft",
+        "input=typeDraft submit=add",
+        "a field's `submit` handler",
+    );
+    let column = "column gap=8:";
+    change(
+        column,
+        "column:\n      link href=\"/\" target=\"_blank\":\n        text \"Open\"",
+        window,
+    );
+    for (from, to) in [
+        (
+            column,
+            "column:\n      link href=\"/\":\n        text \"Open\"",
+        ),
+        (
+            "action signIn:",
+            "action signIn:\n    openURL(\"https://example.org/\")",
+        ),
+        ("font-weight=500", "font-family=\"Menlo\""),
+        ("whoAmI() when", "readProfile() when"),
+        (
+            column,
+            "main navigationKey=`${top(nav).id}` navigate=typeDraft:",
+        ),
+        (
+            column,
+            "column:\n      iframe \"data:text/html,Hello\" sandbox=\"\"",
+        ),
+        (
+            column,
+            "column:\n      video src=\"https://example.org/a.mp4\"",
+        ),
+        ("press=signIn", "press=signIn aria-keyshortcuts=\"Meta+S\""),
+        ("component Notes:", viewport),
+    ] {
+        change(from, to, native);
+    }
+}
+
+#[test]
+fn seeded_account_typescript_call_selects_the_host_product() {
+    let notes = include_str!("../../../apps/notes/release/app.contract");
+    let source = notes.replace(
+        "  resource wall",
+        "  resource label = heading() as shape string else empty()\n  resource wall",
+    );
+    let files: super::Files = &[
+        ("app.contract", source.as_bytes()),
+        (
+            "app.json",
+            include_bytes!("../../../apps/notes/release/app.json"),
+        ),
+        ("app.ts", b"export function heading() { return 'Notes' }"),
+    ];
+    let (mac, _) = super::run("exact check macos", files);
+    assert_eq!(mac.verdict, Verdict::Findings, "{:?}", mac.findings);
+    let why = &mac.findings[0].message;
+    assert!(why.contains("Remove delivery.json, app.ts"), "{why}");
+    if cfg!(target_os = "macos") {
+        let (build, dir) = super::run("exact build macos --unsigned", files);
+        assert_eq!(build.verdict, Verdict::Findings, "{build:?}");
+        assert_eq!(&build.findings[0].message, why);
+        assert_eq!(build.findings[0].range, mac.findings[0].range);
+        assert!(!dir.0.join(".exact/build/macos").exists());
+    }
+    let range = mac.findings[0].range.as_ref().unwrap();
+    assert_eq!(range.file, "app.contract");
+    assert!(source[range.start..].starts_with("collection notes"));
+    if exact_js_ts_build::Tools::resolve().is_ok() {
+        let (linux, _) = super::run("exact check linux", files);
+        assert_eq!(linux.verdict, Verdict::Pass, "{:?}", linux.findings);
+    }
+    let (ios, _) = super::run("exact check ios", files);
+    assert_eq!(ios.verdict, Verdict::Pass, "{:?}", ios.findings);
+    for command in ["exact check", "exact verify"] {
+        let (all, _) = super::run(command, files);
+        assert_eq!(
+            all.verdict,
+            Verdict::Findings,
+            "{command}: {:?}",
+            all.findings
+        );
+        assert!(all
+            .findings
+            .iter()
+            .any(|d| d.message == format!("[macos] {why}")));
+        assert!(!all.findings.iter().any(|d| d.message.starts_with("[ios]")));
+    }
+
+    let missing = &files[..2];
+    let (ios, _) = super::run("exact check ios", missing);
+    assert_eq!(ios.verdict, Verdict::Findings, "{:?}", ios.findings);
+    let (mac, _) = super::run("exact check macos", missing);
+    assert_eq!(mac.verdict, Verdict::Findings, "{:?}", mac.findings);
+    let finding = &ios.findings[0];
     let range = finding.range.as_ref().unwrap();
     assert_eq!(range.file, "app.contract");
-    assert!(source[range.start..].starts_with(b"collection notes"));
-    let build = exact_macos::build::compile_app_or_origin(&account_scratch.0).unwrap_err();
-    assert_eq!(build, finding.message);
+    assert_eq!(&source[range.start..range.end], "heading");
+    assert!(finding.message.contains("app.ibc"));
+    assert!(finding.message.contains("export `heading` from `app.ts`"));
+    for command in ["exact check", "exact verify"] {
+        let (all, _) = super::run(command, missing);
+        assert_eq!(
+            all.verdict,
+            Verdict::Findings,
+            "{command}: {:?}",
+            all.findings
+        );
+        for (host, expected) in [("ios", finding), ("macos", &mac.findings[0])] {
+            assert!(
+                all.findings.iter().any(|d| d.message.contains(host)
+                    && d.message.ends_with(&expected.message)
+                    && d.range == expected.range),
+                "{command}: {:?}",
+                all.findings
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
 #[path = "sets.rs"]
 mod sets;
+
+#[test]
+fn ios_delivery_check_requires_signed_delivery_and_takes_no_origin() {
+    let source = b"component App:\n  action check:\n    deliveryCheck()\n  view:\n    button \"Check\" press=check\n";
+    let pair = Pair::at(now(), "ios-arm64", 1, 2, false, STATE);
+    let signed = pair
+        .inputs()
+        .into_iter()
+        .find(|f| f.0 == "delivery.json")
+        .unwrap()
+        .1;
+    use super::run;
+    let check = |app: &[u8], bootstrap: Option<&[u8]>| {
+        let mut files = vec![("app.contract", app)];
+        if let Some(bytes) = bootstrap {
+            files.push(("delivery.json", bytes));
+        }
+        run("exact check ios", &files).0
+    };
+    let valid = check(source, Some(signed));
+    assert_eq!(valid.exit_code, 0, "{:?}", valid.findings);
+    for bootstrap in [None, Some(&b"{}"[..])] {
+        let refused = check(source, bootstrap);
+        assert_eq!(refused.exit_code, 1);
+        let error = super::finding(&refused, "command.deliveryCheck").unwrap();
+        assert!(error.message.contains("delivery.json"), "{error:?}");
+        assert_eq!(
+            super::finding_sites(&refused, "command.deliveryCheck"),
+            [("app.contract", 3)]
+        );
+    }
+    let status = b"type Update = { checkStatus: string }\ncomponent App:\n  resource update = exactDelivery() as shape Update\n  view:\n    text update.checkStatus\n";
+    assert_eq!(check(status, Some(signed)).exit_code, 0);
+    let refused = check(status, None);
+    let error = super::finding(&refused, "resource.exactDelivery").unwrap();
+    assert!(error.message.contains("delivery.json"), "{error:?}");
+    let argument = String::from_utf8_lossy(source)
+        .replace("deliveryCheck()", "deliveryCheck(\"https://example.com/\")");
+    assert_eq!(check(argument.as_bytes(), Some(signed)).exit_code, 1);
+    assert_eq!(
+        run("exact check macos", &[("app.contract", source)])
+            .0
+            .exit_code,
+        1
+    );
+}

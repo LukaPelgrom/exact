@@ -3,13 +3,23 @@
 //! @ref LLP 1038 §3 — Location and the searchParam read; D1, D3, D8; LLP 1153 D5.
 
 use crate::Entry;
+use alloc::borrow::Cow;
 use alloc::string::String;
 
-pub use exact_location::url::canonical;
+pub use exact_location::url::{canonical, is_canonical};
 pub use exact_location::{
     decode_url as decode, encode_uri_component, fragment_id, fragment_of, location_of,
     protocol_location_of,
 };
+
+#[inline]
+pub(crate) fn canonical_cow(location: &str) -> Cow<'_, str> {
+    if is_canonical(location) {
+        Cow::Borrowed(location)
+    } else {
+        Cow::Owned(canonical(location))
+    }
+}
 
 /// URLSearchParams.get: first occurrence, form decoding (`+` is a space),
 /// replacement characters for invalid UTF-8, and `""` when absent.

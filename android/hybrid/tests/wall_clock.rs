@@ -79,6 +79,7 @@ fn sample(
         time_zone: time_zone.into(),
         locale: locale.into(),
         format_locale: format_locale.into(),
+        installed_version: None,
     }
 }
 
@@ -565,9 +566,64 @@ fn android_wall_clock_kotlin_and_build_script_contracts_hold() {
     assert!(build_sh.contains("--cfg exact_wall_clock"));
     assert!(build_sh.contains("ExactWallClockStub.kt"));
     assert!(build_sh.contains("clock/ExactWallClock.kt"));
+    assert!(build_sh.contains("--has-bundle-version"));
+    assert!(build_sh.contains("clock/InstalledVersion.kt"));
+    assert!(build_sh.contains("clock/InstalledVersionStub.kt"));
     assert!(build_sh.contains("Java_exact_android_WallClockNative_*;"));
     assert!(build_sh.contains("ExactWallClockStubKt.class"));
     assert!(proguard.contains("exact.android.WallClockNative"));
     assert!(jni_rs.contains("Java_exact_android_WallClockNative_create"));
     assert!(jni_rs.contains("Java_exact_android_WallClockNative_refresh"));
+}
+
+#[test]
+fn translations_use_the_device_place_without_exact_time() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../semantics/corpus/localized/texts.contract");
+    let plan = contract::compile_path_source(
+        &file,
+        "component App:\n  view:\n    text t(\"plain\") testId=\"plain\"\n",
+    )
+    .unwrap();
+    let mut session = Session::boot_with_inputs(
+        &plan.encode(),
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+        launch(sample(0., 0., "UTC", "fr-CA", "en-US")),
+    )
+    .unwrap();
+    let mut mirror = Mirror::default();
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert_eq!(read_text(&mirror, "plain"), "Sans paramètres");
+    assert!(session.refresh_wall_clock(sample(0., 0., "UTC", "en", "en-US"), 0));
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert_eq!(read_text(&mirror, "plain"), "No placeholders");
+}
+
+#[test]
+fn delivery_reads_the_installed_package_before_the_first_frame() {
+    let plan = compile_plan(
+        r#"type Version = { version: string, buildNumber: string }
+component App:
+  resource release = exactDelivery() as shape Version
+  view:
+    text `${release.version} (${release.buildNumber})` testId="release"
+"#,
+    );
+    let mut clock = sample(0., 0., "UTC", "en", "en");
+    clock.installed_version = Some(("2.4.1".into(), "4820034194".into()));
+    let mut session = Session::boot_with_inputs(
+        &plan,
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+        launch(clock),
+    )
+    .unwrap();
+    let mut mirror = Mirror::default();
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert_eq!(read_text(&mirror, "release"), "2.4.1 (4820034194)");
 }

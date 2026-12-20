@@ -442,10 +442,11 @@ impl<'c> Held<'c> {
         })
     }
 
-    /// `class=Name` or `class=(cond ? A : B)` naming a style that holds.
+    /// `class=Name`, `class=none`, or a nested ternary naming a style that holds.
     fn class_holds(&self, value: &Expr) -> bool {
         match value {
             Expr::Ident(name, _) => self.styles.contains(name.as_str()),
+            Expr::None(_) => false,
             Expr::Ternary(_, a, b, _) => self.class_holds(a) || self.class_holds(b),
             _ => !self.styles.is_empty(),
         }

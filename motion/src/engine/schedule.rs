@@ -1,5 +1,6 @@
 //! The sampled executor's next wake, in the engine's seconds.
 use super::{base, Curve, Engine};
+use crate::animation::properties_in_mask;
 use crate::Easing;
 
 impl Engine {
@@ -15,49 +16,64 @@ impl Engine {
         if self.clock_pending() {
             return Some(now);
         }
-        let transitions = self.running.iter().filter_map(|key| {
-            let run = self.slots.get(key)?.running()?;
-            if run.pending.is_some() {
+        let mut best: Option<f64> = None;
+        for key in &self.running {
+            let Some(run) = self.slots.get(key).and_then(super::Slot::running) else {
+                continue;
+            };
+            let next = if run.pending.is_some() {
+                now
+            } else if now < run.start {
+                run.start
+            } else {
+                match &run.curve {
+                    Curve::Easing {
+                        easing: Easing::Steps { count, .. },
+                        duration,
+                    } if *duration > 0.0 => {
+                        let step = ((now - run.start) / duration * *count as f64).floor() + 1.0;
+                        (run.start + step / *count as f64 * duration).min(run.end_at(now))
+                    }
+                    _ => now,
+                }
+            };
+            if next <= now {
                 return Some(now);
             }
-            if now < run.start {
-                return Some(run.start);
-            }
-            match &run.curve {
-                Curve::Easing {
-                    easing: Easing::Steps { count, .. },
-                    duration,
-                } if *duration > 0.0 => {
-                    let step = ((now - run.start) / duration * *count as f64).floor() + 1.0;
-                    Some((run.start + step / *count as f64 * duration).min(run.end_at(now)))
+            best = Some(best.map_or(next, |b| b.min(next)));
+        }
+        for &node in &self.animating {
+            let culled = self.culled.contains(&node);
+            let forced = self.forced.contains(&node);
+            for play in &self.animations[&node] {
+                if play.hold.is_some() || (culled && !play.animation.end_time().is_finite()) {
+                    continue;
                 }
-                _ => Some(now),
-            }
-        });
-        let animations = self.animating.iter().flat_map(|node| {
-            let culled = self.culled.contains(node);
-            self.animations[node].iter().flat_map(move |play| {
-                play.animation
-                    .keyframes
-                    .properties()
-                    .into_iter()
-                    .filter_map(move |property| {
-                        if culled && !play.animation.end_time().is_finite() {
-                            return None;
-                        }
-                        if self.lowered_for(*node, property) || play.hold.is_some() {
-                            return None;
-                        }
-                        if play.pending.is_some() {
-                            return Some(now);
-                        }
-                        let underlying = self.target(*node, property).or_else(|| base(property))?;
+                let mask = play.animation.keyframes.property_mask();
+                for property in properties_in_mask(mask) {
+                    if !forced && self.lowered[property as usize] {
+                        continue;
+                    }
+                    if play.pending.is_some() {
+                        return Some(now);
+                    }
+                    let Some(underlying) = self.target(node, property).or_else(|| base(property))
+                    else {
+                        continue;
+                    };
+                    if let Some(local) =
                         play.animation
                             .next_change(play.local(now), property, underlying, play.dark)
-                            .map(|local| (play.start + local).max(now))
-                    })
-            })
-        });
-        transitions.chain(animations).reduce(f64::min)
+                    {
+                        let next = (play.start + local).max(now);
+                        if next <= now {
+                            return Some(now);
+                        }
+                        best = Some(best.map_or(next, |b| b.min(next)));
+                    }
+                }
+            }
+        }
+        best
     }
 }

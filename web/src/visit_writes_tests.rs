@@ -43,7 +43,7 @@ type Reply = {
   value: string,
 }
 source write(value: string) -> Reply:
-  url "https://routes.example/write"
+  url "https://routes.example/write/{value}"
   method "POST"
   body json
 component App:
@@ -61,44 +61,56 @@ component App:
     if value.length > 0 && value != "":
       viaBranch = "filled"
     ordinary = "ordinary"
+  action argument:
+    openURL(viaArgument)
+  action inspect:
+    openURL(viaBranch)
   action request:
     send reply = write(draft)
   action finish:
     viaReply = match reply { case some(answer) => answer.value, case none => "" }
+  action response:
+    openURL(viaReply)
   action pasted:
     viaPaste = true
+  action clipboard:
+    openURL(`${viaPaste}`)
   view:
     column:
       input type="password" input=edit paste=pasted aria-label="Password"
       button press=record(draft):
         text "Record"
+      button press=inspect:
+        text "Inspect"
       button press=request:
         text "Request"
 "#;
-    let read = |source| {
-        let compiled = contract::compile(source).unwrap();
-        let plan = Plan::new(&compiled);
-        plan.slots
-            .iter()
-            .zip(excluded(&plan).unwrap())
-            .filter(|(_, private)| *private)
-            .map(|(slot, _)| plan.str(slot.name).to_owned())
-            .collect::<Vec<_>>()
+    let read = |source: &str| {
+        let plan = contract::compile(source).unwrap();
+        let mut actions: Vec<_> = addresses(&plan)
+            .unwrap()
+            .into_iter()
+            .map(|(_, sink)| match sink {
+                Sink::Command { action, .. } | Sink::Mutation { action, .. } => {
+                    plan.str(plan.actions[action].name).to_owned()
+                }
+                _ => panic!("unexpected address sink"),
+            })
+            .collect();
+        actions.sort();
+        actions
     };
-    let expected = [
-        "draft",
-        "viaArgument",
-        "viaBranch",
-        "viaReply",
-        "viaPaste",
-        "reply",
-    ];
-    assert_eq!(read(source), expected);
-    let seed = source.replace("send reply = write(draft)", "send reply = write(ordinary)");
-    assert_ne!(seed, source);
+    // The branch condition, the paste event and the response carry no field value.
+    assert_eq!(read(source), ["argument", "request"]);
+    let ordinary = source.replace("send reply = write(draft)", "send reply = write(ordinary)");
+    assert_eq!(read(&ordinary), ["argument"]);
+    let carried = source
+        .replace("viaBranch = \"filled\"", "viaBranch = value")
+        .replace("openURL(viaReply)", "openURL(viaReply + draft)")
+        .replace("openURL(`${viaPaste}`)", "openURL(draft)");
     assert_eq!(
-        read(&seed),
-        ["draft", "viaArgument", "viaBranch", "viaPaste"]
+        read(&carried),
+        ["argument", "clipboard", "inspect", "request", "response"]
     );
 }
 
@@ -156,4 +168,31 @@ component App
     let known = source.replace("type=\"text\"", "type=\"password\"");
     let compiled = contract::compile(&known).unwrap();
     assert_eq!(addresses(&Plan::new(&compiled)).unwrap().len(), 1);
+}
+
+#[test]
+fn action_props_carry_field_values_to_the_bound_parameter() {
+    let plan = contract::compile_at_tier(
+        r#"component App:
+  state draft = ""
+  action edit(value: string):
+    draft = value
+  action visit(prefix: string, value: string):
+    openURL(prefix + value)
+  view:
+    column:
+      input type="password" input=edit aria-label="Password"
+      Link(value=draft, follow=visit("https://a.example/"))
+      Link(value=draft, follow=visit("https://b.example/"))
+component Link(value: string, follow: action(string)):
+  action submit:
+    follow(value)
+  view:
+    button "Visit" press=submit
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    assert_eq!(plan.component_defs.len(), 1);
+    assert_eq!(addresses(&plan).unwrap().len(), 1);
 }

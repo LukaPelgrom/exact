@@ -12,7 +12,6 @@ pub use select::paged::{
 };
 pub use select::Counts;
 use serde_json::Value as Json;
-use std::fmt::Write;
 
 pub const FETCHES: FetchLink = FetchLink {
     request,
@@ -21,7 +20,17 @@ pub const FETCHES: FetchLink = FetchLink {
     failure: None,
 };
 pub const FAILURE_RECORDS: FetchLink = FetchLink {
-    failure: Some(failure),
+    failure: Some(&exact_core_data::FetchFailures {
+        decode: failure,
+        http_reason: |_, _, body| exact_js_value::declared::http_reason(body),
+    }),
+    ..FETCHES
+};
+pub const REFUSAL_FIELDS: FetchLink = FetchLink {
+    failure: Some(&exact_core_data::FetchFailures {
+        decode: failure,
+        http_reason: exact_js_value::declared::http_refusal,
+    }),
     ..FETCHES
 };
 
@@ -50,28 +59,44 @@ fn request(
             "",
         ));
     }
-    let fields: Vec<_> = plan.fetch_parts(row.params).map(|(n, _)| n).collect();
-    let argument = |name: &str| {
-        let value = args.get(fields.iter().position(|&field| field == name)?)?;
-        match value {
-            Value::Number(n) => Some(exact_num::js(*n)),
-            Value::Bool(b) => Some(b.to_string()),
-            _ => value.as_str().map(str::to_owned),
+    let push_arg = |name: &str, url_encode: bool, out: &mut String| -> Option<()> {
+        let pos = plan
+            .fetch_parts(row.params)
+            .position(|(field, _)| field == name)?;
+        match args.get(pos)? {
+            Value::Number(n) => {
+                let start = out.len();
+                exact_num::push_js(*n, out);
+                if url_encode && out.as_bytes()[start..].contains(&b'+') {
+                    let s = out.split_off(start);
+                    encode_into(&s, out);
+                }
+            }
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            value if url_encode => encode_into(value.as_str()?, out),
+            value => out.push_str(value.as_str()?),
         }
+        Some(())
     };
     let url =
-        expand(plan.str(row.url), |name| argument(name).map(|s| encode(&s))).ok_or_else(|| {
+        expand(plan.str(row.url), |name, out| push_arg(name, true, out)).ok_or_else(|| {
             Failure::new(
                 "error",
                 &format!("{source}: an argument its URL names is not text"),
                 "",
             )
         })?;
-    let mut headers = Vec::new();
+    let mut headers = Vec::with_capacity(plan.fetch_parts(row.headers).size_hint().0 + 2);
     for (name, expression) in plan.fetch_parts(row.headers) {
-        let value = expand(expression, |part| match part.strip_prefix("secret:") {
-            Some(secret_name) => seal.map(|seal| format!("\u{1}{seal}{secret_name}\u{1}")),
-            None => argument(part),
+        let value = expand(expression, |part, out| match part.strip_prefix("secret:") {
+            Some(secret_name) => {
+                out.push('\u{1}');
+                out.push_str(seal?);
+                out.push_str(secret_name);
+                out.push('\u{1}');
+                Some(())
+            }
+            None => push_arg(part, false, out),
         })
         .ok_or_else(|| Failure::new("refused", &format!("{source}: the kept secret `` its header `{name}` names is absent or not granted, so nothing was sent"), ""))?;
         if value.contains(['\r', '\n', '\0']) {
@@ -92,90 +117,121 @@ fn request(
         }
     }
     default_header(&mut headers, "Accept");
-    let mut body = String::new();
+    let mut body = Vec::new();
     let encoding = plan.str(row.body);
     if !encoding.is_empty() {
         let signature = &plan.sources[row.source.0 as usize];
         let mut shapes = PlanShapes::new(plan);
-        let mut variables = serde_json::Map::new();
-        for ((name, arg), ty) in fields.into_iter().zip(args).zip(signature.params.iter()) {
+        let mut vars = Vec::with_capacity(args.len().min(row.params.len as usize));
+        for ((name, _), (arg, ty)) in plan
+            .fetch_parts(row.params)
+            .zip(args.iter().zip(signature.params.iter()))
+        {
             let shape = shapes
                 .shape(plan.source_param(ty).ty)
                 .map_err(|why| Failure::new("error", &why, ""))?;
-            variables.insert(
-                name.into(),
-                exact_js_value::to_json(arg, &shape).map_err(|why| {
-                    Failure::new("error", &format!("{source}: `{name}`: {why}"), "")
-                })?,
-            );
+            let val = exact_js_value::to_json(arg, &shape)
+                .map_err(|why| Failure::new("error", &format!("{source}: `{name}`: {why}"), ""))?;
+            vars.push((name, val));
         }
-        let json = if encoding == "graphql" {
-            serde_json::json!({ "query": plan.str(row.document), "variables": variables })
-        } else {
-            Json::Object(variables)
-        };
-        encode_json(&json, &mut body);
+        if vars.windows(2).any(|w| w[0].0 >= w[1].0) {
+            vars.sort_by_key(|(k, _)| *k);
+            vars.dedup_by(|later, kept| {
+                if later.0 != kept.0 {
+                    return false;
+                }
+                std::mem::swap(&mut later.1, &mut kept.1);
+                true
+            });
+        }
+        let mut num = String::new();
+        let graphql = encoding == "graphql";
+        let doc = if graphql { plan.str(row.document) } else { "" };
+        body.reserve(doc.len() + 32 + vars.len() * 24);
+        if graphql {
+            body.extend_from_slice(b"{\"query\":");
+            serde_json::to_writer(&mut body, doc).expect("encode query");
+            body.extend_from_slice(b",\"variables\":");
+        }
+        encode_entries(vars.iter().map(|(k, v)| (*k, v)), &mut body, &mut num);
+        if graphql {
+            body.push(b'}');
+        }
         default_header(&mut headers, "Content-Type");
     }
     Ok(HttpRequest {
         method: plan.str(row.method).to_owned(),
         url,
         headers,
-        body: body.into_bytes(),
+        body,
     })
 }
 
-fn expand(template: &str, fill: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn expand(template: &str, fill: impl Fn(&str, &mut String) -> Option<()>) -> Option<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some((text, argument)) = rest.split_once('{') {
         out.push_str(text);
         let (name, tail) = argument.split_once('}')?;
-        out.push_str(&fill(name)?);
+        fill(name, &mut out)?;
         rest = tail;
     }
     out.push_str(rest);
     Some(out)
 }
 
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+pub(crate) fn encode_into(text: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            write!(out, "%{b:02X}").expect("write into a string");
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
-    out
 }
 
-fn encode_json(json: &Json, out: &mut String) {
+fn encode_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Json)>,
+    out: &mut Vec<u8>,
+    num: &mut String,
+) {
+    out.push(b'{');
+    for (i, (key, value)) in entries.enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key).expect("encode an object key");
+        out.push(b':');
+        encode_json(value, out, num);
+    }
+    out.push(b'}');
+}
+
+fn encode_json(json: &Json, out: &mut Vec<u8>, num: &mut String) {
     match json {
-        Json::Number(n) => exact_num::push_js(n.as_f64().expect("JSON number"), out),
+        Json::Number(n) => {
+            num.clear();
+            exact_num::push_js(n.as_f64().expect("JSON number"), num);
+            out.extend_from_slice(num.as_bytes());
+        }
         Json::Array(values) => {
-            out.push('[');
+            out.push(b'[');
             for (i, value) in values.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                encode_json(value, out);
+                encode_json(value, out, num);
             }
-            out.push(']');
+            out.push(b']');
         }
         Json::Object(fields) => {
-            out.push('{');
-            for (i, (key, value)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key).expect("encode an object key"));
-                out.push(':');
-                encode_json(value, out);
-            }
-            out.push('}');
+            encode_entries(fields.iter().map(|(k, v)| (k.as_str(), v)), out, num)
         }
-        value => out.push_str(&value.to_string()),
+        scalar => serde_json::to_writer(out, scalar).expect("write JSON to memory"),
     }
 }
 
@@ -268,7 +324,10 @@ pub fn decode(
     held: Option<&Value>,
 ) -> (Option<Value>, select::Counts) {
     let (value, counts) = selected::<select::Converted>(plan, row, ty, body, held);
-    (value.filter(|v| conforms(plan, ty, v, held)), counts)
+    (
+        value.filter(|v| listed::conforming(plan, ty, v, held, None).is_some()),
+        counts,
+    )
 }
 
 /// The reply projected against the destination type for a reply bound to a collection,
@@ -301,7 +360,7 @@ pub fn decode_bound_flat(
 ) -> (Option<Value>, Option<MappedFieldFailure>, select::Counts) {
     let mut failure = None;
     let (value, counts) = with_selection(plan, row, ty, None, |sel| {
-        select::select_spelled(body, sel, &mut failure)
+        select::select_spelled_by(body, sel, &mut failure, select::Whole)
     });
     let value = value.filter(|v| select::conforms_spelled(plan, ty, v));
     (value, failure, counts)
@@ -344,31 +403,14 @@ fn selected<P: select::Numbers + Default>(
 }
 
 #[inline(always)]
-fn selected_listed<P: select::Numbers + Default>(
-    plan: &Plan,
-    row: &FetchesRow,
-    ty: TypesId,
-    body: &[u8],
-    held: Option<&Value>,
-) -> (Option<Value>, bool) {
-    let mut shifted = false;
-    let (value, _) = with_selection(plan, row, ty, held, |sel| {
-        let (v, s) = select::select_listed::<P>(body, sel);
-        shifted = s;
-        (v, select::Counts::default())
-    });
-    (value, shifted)
-}
-
-#[inline(always)]
-fn with_selection<T>(
+fn with_selection<T, U: Default>(
     plan: &Plan,
     row: &FetchesRow,
     ty: TypesId,
     held: Option<&Value>,
-    f: impl FnOnce(&select::Selection<'_>) -> (Option<T>, select::Counts),
-) -> (Option<T>, select::Counts) {
-    let refused = (None, select::Counts::default());
+    f: impl FnOnce(&select::Selection<'_>) -> (Option<T>, U),
+) -> (Option<T>, U) {
+    let refused = (None, U::default());
     let Ok(shape) = Shape::from_plan(plan, ty) else {
         return refused;
     };
@@ -381,7 +423,7 @@ fn with_selection<T>(
         };
         tokens
             .split('/')
-            .map(|token| token.replace("~1", "/").replace("~0", "~"))
+            .map(|t| exact_js_value::declared::pointer_token(t).into_owned())
             .collect()
     };
     let selection = select::Selection {
@@ -393,22 +435,6 @@ fn with_selection<T>(
         repeat: false,
     };
     f(&selection)
-}
-
-/// Whether `v` conforms to `ty`; what it shares with `held`, which conforms, is not read.
-fn conforms(plan: &Plan, ty: TypesId, v: &Value, held: Option<&Value>) -> bool {
-    if held.is_some_and(|h| select::identical(v, h)) {
-        return true;
-    }
-    let row = plan.type_(ty);
-    match (row.kind, v, held) {
-        (exact_plan::TypeKind::List, Value::List(items), Some(Value::List(kept))) => {
-            let Some(elem) = row.elem else { return false };
-            plan.list_length_violation(ty, items.len()).is_none()
-                && (items.iter().enumerate()).all(|(i, x)| conforms(plan, elem, x, kept.get(i)))
-        }
-        _ => v.conforms(plan, ty),
-    }
 }
 
 mod listed;

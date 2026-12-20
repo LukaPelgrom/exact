@@ -2,10 +2,9 @@
 //! released and cancelled request and URL as a line, and every applied frame from the
 //! first, so that the core's run is compared with the current engine's line for line and
 //! frame by frame in the ledgers' classes.
-use crate::classes::{Class, Frames};
+use crate::classes::Class;
 use exact_engine_api::*;
 use exact_scene::{Snapshot, Tables};
-use serde_json::json;
 
 /// What one schedule observed on one engine.
 #[derive(Default)]
@@ -176,13 +175,7 @@ impl<E: Engine> Driver<E> {
 
 /// A list of `n` notes, the first renamed when `changed`.
 pub fn list(n: usize, changed: bool) -> Vec<u8> {
-    let rows: Vec<_> = (1..=n)
-        .map(|id| {
-            let x = if changed && id == 1 { "x" } else { "" };
-            json!({"id": id, "title": format!("Note {id}{x}")})
-        })
-        .collect();
-    serde_json::to_vec(&rows).unwrap()
+    exact_engine_cost::bodies(n, changed)
 }
 const ONE: &[u8] = br#"{"id":1,"title":"Note 1"}"#;
 const ONE_X: &[u8] = br#"{"id":1,"title":"Note 1x"}"#;
@@ -321,20 +314,5 @@ pub fn compare(reference: &Run, core: &Run) -> Result<Class, String> {
         let (a, b) = (reference.lines.len(), core.lines.len());
         return Err(format!("{a} and {b} lines"));
     }
-    if reference.frames.len() != core.frames.len() {
-        let (a, b) = (reference.frames.len(), core.frames.len());
-        return Err(format!("{a} and {b} frames"));
-    }
-    let mut frames = Frames::default();
-    let mut worst = Class::Equal;
-    for (i, (x, y)) in reference.frames.iter().zip(&core.frames).enumerate() {
-        if x.1 != y.1 {
-            return Err(format!("frame {i}: URL {} and {}", x.1, y.1));
-        }
-        match frames.compare(&x.0, &y.0) {
-            (Class::Differs, why) => return Err(format!("frame {i}: {why}")),
-            (class, _) => worst = worst.max(class),
-        }
-    }
-    Ok(worst)
+    crate::drive::compare_frames(&reference.frames, &core.frames)
 }

@@ -1,5 +1,6 @@
 // @ref LLP 1030.002 D1 — every name is opened relative to an owned directory.
 use crate::Kind;
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,8 +20,18 @@ pub fn lock_exclusive(file: &File) -> io::Result<()> {
     checked(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
     Ok(())
 }
-fn name(value: &str) -> io::Result<CString> {
-    CString::new(value).map_err(|_| refuse("NUL in path"))
+fn with_cstr<T>(value: &str, f: impl FnOnce(&CStr) -> io::Result<T>) -> io::Result<T> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        let cstr =
+            CStr::from_bytes_with_nul(&buf[..=bytes.len()]).map_err(|_| refuse("NUL in path"))?;
+        f(cstr)
+    } else {
+        let owned = CString::new(value).map_err(|_| refuse("NUL in path"))?;
+        f(&owned)
+    }
 }
 fn checked(value: i32) -> io::Result<i32> {
     if value < 0 {
@@ -29,8 +40,7 @@ fn checked(value: i32) -> io::Result<i32> {
         Ok(value)
     }
 }
-fn open(parent: &File, value: &str, flags: i32) -> io::Result<File> {
-    let value = name(value)?;
+fn open_cstr(parent: &File, value: &CStr, flags: i32) -> io::Result<File> {
     // SAFETY: value is NUL terminated; parent remains owned for this call.
     let fd = unsafe {
         libc::openat(
@@ -48,22 +58,25 @@ fn open(parent: &File, value: &str, flags: i32) -> io::Result<File> {
     // SAFETY: openat returned a new owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-
 pub struct Directory(pub File);
 impl Directory {
     pub fn root(path: &str, create: bool) -> io::Result<Self> {
-        let mut path = path.to_owned();
         // macOS's fixed system aliases are normalized without consulting a
         // mutable symlink. No user-controlled path component is resolved.
-        if cfg!(target_os = "macos") {
-            for alias in ["var", "tmp", "etc"] {
-                if path == format!("/{alias}") || path.starts_with(&format!("/{alias}/")) {
-                    path = format!("/private{path}");
-                    break;
-                }
-            }
-        }
-        let mut parts = Path::new(&path).components().peekable();
+        let path: Cow<'_, str> = if cfg!(target_os = "macos")
+            && (matches!(path, "/var" | "/tmp" | "/etc")
+                || path.starts_with("/var/")
+                || path.starts_with("/tmp/")
+                || path.starts_with("/etc/"))
+        {
+            let mut full = String::with_capacity(8 + path.len());
+            full.push_str("/private");
+            full.push_str(path);
+            Cow::Owned(full)
+        } else {
+            Cow::Borrowed(path)
+        };
+        let mut parts = Path::new(path.as_ref()).components().peekable();
         if parts.next() != Some(Component::RootDir) {
             return Err(refuse("root must be absolute"));
         }
@@ -96,50 +109,68 @@ impl Directory {
     }
     fn open_child(&self, leaf: &str, create: bool, access: i32) -> io::Result<Self> {
         let flags = access | libc::O_DIRECTORY;
-        let result = open(&self.0, leaf, flags);
-        if !create || result.as_ref().err().and_then(io::Error::raw_os_error) != Some(libc::ENOENT)
-        {
-            return result.map(Self);
-        }
-        let cname = name(leaf)?;
-        // SAFETY: owned parent and NUL-terminated single child name.
-        let made = unsafe { libc::mkdirat(self.0.as_raw_fd(), cname.as_ptr(), 0o755) };
-        if made < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-            checked(made)?;
-        }
-        open(&self.0, leaf, flags).map(Self)
+        with_cstr(leaf, |cname| {
+            let result = open_cstr(&self.0, cname, flags);
+            if !create
+                || result.as_ref().err().and_then(io::Error::raw_os_error) != Some(libc::ENOENT)
+            {
+                return result.map(Self);
+            }
+            // SAFETY: owned parent and NUL-terminated single child name.
+            let made = unsafe { libc::mkdirat(self.0.as_raw_fd(), cname.as_ptr(), 0o755) };
+            if made < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                checked(made)?;
+            }
+            open_cstr(&self.0, cname, flags).map(Self)
+        })
     }
     pub fn parent(&self, relative: &str, create: bool) -> io::Result<(Self, String)> {
-        let parts: Vec<_> = relative.split('/').collect();
-        if parts.iter().any(|part| {
-            part.is_empty() || *part == "." || *part == ".." || part.contains(['\\', '\0'])
+        if relative.split('/').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.contains(['\\', '\0'])
         }) {
             return Err(refuse("not a relative filesystem path"));
         }
         let mut dir = Self(self.0.try_clone()?);
-        for part in &parts[..parts.len() - 1] {
-            dir = dir.child(part, create)?;
+        let (parents, leaf) = match relative.rsplit_once('/') {
+            Some((parents, leaf)) => (Some(parents), leaf),
+            None => (None, relative),
+        };
+        if let Some(parents) = parents {
+            for part in parents.split('/') {
+                dir = dir.child(part, create)?;
+            }
         }
-        Ok((dir, parts.last().unwrap().to_string()))
+        Ok((dir, leaf.to_owned()))
     }
-    pub fn file(&self, leaf: &str, flags: i32) -> io::Result<File> {
-        let file = open(&self.0, leaf, flags)?;
-        if !file.metadata()?.is_file() {
+    fn file_cstr_with_len(&self, leaf: &CStr, flags: i32) -> io::Result<(File, u64)> {
+        let file = open_cstr(&self.0, leaf, flags)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             return Err(refuse("static app files must be regular files"));
         }
-        Ok(file)
+        Ok((file, meta.len()))
+    }
+    pub fn file(&self, leaf: &str, flags: i32) -> io::Result<File> {
+        with_cstr(leaf, |c| self.file_cstr_with_len(c, flags).map(|(f, _)| f))
     }
     pub fn read(&self, leaf: &str) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.file(leaf, libc::O_RDONLY)?.read_to_end(&mut bytes)?;
+        let (mut file, len) = with_cstr(leaf, |c| self.file_cstr_with_len(c, libc::O_RDONLY))?;
+        let cap = usize::try_from(len).unwrap_or(0).min(16 * 1024 * 1024);
+        let mut bytes = Vec::with_capacity(cap.saturating_add(1));
+        file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
     /// Reads a regular file via this directory handle, failing closed if it exceeds `max_bytes`
     /// without allocating more than `max_bytes + 1` bytes (`LLP 1234` D2, `LLP 1238.001` D3).
     pub fn read_bounded(&self, leaf: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
-        let file = self.file(leaf, libc::O_RDONLY)?;
+        let (file, len) = with_cstr(leaf, |c| self.file_cstr_with_len(c, libc::O_RDONLY))?;
         let limit = (max_bytes as u64).saturating_add(1);
-        let mut bytes = Vec::new();
+        let cap = usize::try_from(len)
+            .unwrap_or(max_bytes)
+            .min(max_bytes)
+            .min(16 * 1024 * 1024)
+            + 1;
+        let mut bytes = Vec::with_capacity(cap);
         file.take(limit).read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
             return Err(refuse(format!(
@@ -157,7 +188,7 @@ impl Directory {
     /// stopping `readdir` immediately once `limit` entries are collected (`LLP 1238.001` D3).
     /// Returns `(sorted_names, truncated)`.
     pub fn names_bounded(&self, limit: usize) -> io::Result<(Vec<String>, bool)> {
-        let fd = open(&self.0, ".", libc::O_RDONLY | libc::O_DIRECTORY)?.into_raw_fd();
+        let fd = open_cstr(&self.0, c".", libc::O_RDONLY | libc::O_DIRECTORY)?.into_raw_fd();
         // SAFETY: dup creates a new fd; fdopendir assumes its ownership.
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
@@ -190,22 +221,31 @@ impl Directory {
                 }
                 break;
             }
-            let leaf = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
-                .to_str()
-                .map_err(|_| refuse("non-UTF8 filename"))?;
+            // SAFETY: readdir lends the name until the next call. On Apple platforms
+            // d_namlen is its byte length excluding the trailing NUL.
+            #[cfg(target_vendor = "apple")]
+            let name_bytes = unsafe {
+                let len = usize::from((*entry).d_namlen);
+                std::slice::from_raw_parts((*entry).d_name.as_ptr().cast::<u8>(), len)
+            };
+            #[cfg(not(target_vendor = "apple"))]
+            let name_bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+            let leaf = std::str::from_utf8(name_bytes).map_err(|_| refuse("non-UTF8 filename"))?;
             if leaf != "." && leaf != ".." {
                 if names.len() >= limit {
                     truncated = true;
                     break;
                 }
+                if names.is_empty() {
+                    names.reserve(limit.min(64));
+                }
                 names.push(leaf.to_owned());
             }
         }
-        names.sort();
+        names.sort_unstable();
         Ok((names, truncated))
     }
-    pub fn kind(&self, leaf: &str) -> io::Result<Kind> {
-        let leaf = name(leaf)?;
+    fn kind_cstr(&self, leaf: &CStr) -> io::Result<Kind> {
         let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: fstatat initializes info on success, without following links.
         checked(unsafe {
@@ -232,35 +272,47 @@ impl Directory {
             identity,
         })
     }
+    pub fn kind(&self, leaf: &str) -> io::Result<Kind> {
+        with_cstr(leaf, |c| self.kind_cstr(c))
+    }
     pub fn unlink(&self, leaf: &str) -> io::Result<()> {
-        checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), name(leaf)?.as_ptr(), 0) })?;
-        Ok(())
+        with_cstr(leaf, |c| {
+            checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) })?;
+            Ok(())
+        })
     }
     pub fn remove_dir(&self, leaf: &str) -> io::Result<()> {
-        let leaf = name(leaf)?;
-        // SAFETY: the parent is owned and leaf is NUL terminated.
-        checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) })?;
-        Ok(())
+        with_cstr(leaf, |c| {
+            // SAFETY: the parent is owned and leaf is NUL terminated.
+            checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })?;
+            Ok(())
+        })
     }
     pub fn link(&self, from: &str, to: &str) -> io::Result<()> {
-        let (from, to) = (name(from)?, name(to)?);
         let parent = self.0.as_raw_fd();
-        // SAFETY: this directory and both names remain live throughout the call.
-        checked(unsafe { libc::linkat(parent, from.as_ptr(), parent, to.as_ptr(), 0) })?;
-        Ok(())
+        with_cstr(from, |from| {
+            with_cstr(to, |to| {
+                // SAFETY: this directory and both names remain live throughout the call.
+                checked(unsafe { libc::linkat(parent, from.as_ptr(), parent, to.as_ptr(), 0) })?;
+                Ok(())
+            })
+        })
     }
     pub fn rename(&self, from: &str, target: &Self, to: &str) -> io::Result<()> {
-        let (from, to) = (name(from)?, name(to)?);
-        // SAFETY: both directories and both names remain live throughout the call.
-        checked(unsafe {
-            libc::renameat(
-                self.0.as_raw_fd(),
-                from.as_ptr(),
-                target.0.as_raw_fd(),
-                to.as_ptr(),
-            )
-        })?;
-        Ok(())
+        with_cstr(from, |from| {
+            with_cstr(to, |to| {
+                // SAFETY: both directories and both names remain live throughout the call.
+                checked(unsafe {
+                    libc::renameat(
+                        self.0.as_raw_fd(),
+                        from.as_ptr(),
+                        target.0.as_raw_fd(),
+                        to.as_ptr(),
+                    )
+                })?;
+                Ok(())
+            })
+        })
     }
     pub fn write(
         &self,
@@ -301,64 +353,68 @@ impl Directory {
         before_commit: impl FnOnce() -> io::Result<()>,
         synchronize: bool,
     ) -> io::Result<&'static str> {
-        match self.kind(leaf) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        if token.len() != 48 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(refuse("invalid temporary-file token"));
-        }
-        let temp = format!(".tmp-{}-{token}", std::process::id());
-        let mut file = self.file(&temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-        let result = (|| {
-            file.write_all(bytes)?;
-            if synchronize {
-                file.sync_all()?;
-            }
-            before_commit()?;
-            match self.kind(leaf) {
+        with_cstr(leaf, |to| {
+            match self.kind_cstr(to) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            let from = name(&temp)?;
-            let to = name(leaf)?;
-            if immutable {
-                let linked = unsafe {
-                    libc::linkat(
-                        self.0.as_raw_fd(),
-                        from.as_ptr(),
-                        self.0.as_raw_fd(),
-                        to.as_ptr(),
-                        0,
-                    )
-                };
-                if linked < 0 {
-                    if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
-                        && self.read(leaf)? == bytes
-                    {
-                        return Ok("present");
-                    }
-                    return Err(refuse("immutable file exists with other bytes"));
+            if token.len() != 48 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(refuse("invalid temporary-file token"));
+            }
+            let mut temp_buf = [0u8; 80];
+            write!(&mut temp_buf[..], ".tmp-{}-{token}\0", std::process::id())?;
+            let from = CStr::from_bytes_until_nul(&temp_buf).expect("terminated temporary name");
+            let (mut file, _) =
+                self.file_cstr_with_len(from, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+            let result = (|| {
+                file.write_all(bytes)?;
+                if synchronize {
+                    file.sync_all()?;
                 }
-            } else {
-                checked(unsafe {
-                    libc::renameat(
-                        self.0.as_raw_fd(),
-                        from.as_ptr(),
-                        self.0.as_raw_fd(),
-                        to.as_ptr(),
-                    )
-                })?;
-            }
-            if synchronize {
-                self.0.sync_all()?;
-            }
-            Ok("written")
-        })();
-        let _ = self.unlink(&temp);
-        result
+                before_commit()?;
+                match self.kind_cstr(to) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                if immutable {
+                    let linked = unsafe {
+                        libc::linkat(
+                            self.0.as_raw_fd(),
+                            from.as_ptr(),
+                            self.0.as_raw_fd(),
+                            to.as_ptr(),
+                            0,
+                        )
+                    };
+                    if linked < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
+                            && self.read(leaf)? == bytes
+                        {
+                            return Ok("present");
+                        }
+                        return Err(refuse("immutable file exists with other bytes"));
+                    }
+                } else {
+                    checked(unsafe {
+                        libc::renameat(
+                            self.0.as_raw_fd(),
+                            from.as_ptr(),
+                            self.0.as_raw_fd(),
+                            to.as_ptr(),
+                        )
+                    })?;
+                }
+                if synchronize {
+                    self.0.sync_all()?;
+                }
+                Ok("written")
+            })();
+            // SAFETY: the directory and terminated temporary name are still live.
+            let _ = unsafe { libc::unlinkat(self.0.as_raw_fd(), from.as_ptr(), 0) };
+            result
+        })
     }
 }
 
@@ -390,6 +446,46 @@ mod bounded_tests {
             !truncated_all,
             "limit 10 on 5 files must not flag truncated"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn with_cstr_stack_heap_fallback_and_fs_fast_paths_hold() {
+        assert_eq!(
+            with_cstr("short.txt", |c| Ok(c.to_bytes().len())).unwrap(),
+            9
+        );
+        let long = "a".repeat(300);
+        assert_eq!(with_cstr(&long, |c| Ok(c.to_bytes().len())).unwrap(), 300);
+        assert!(with_cstr("bad\0name", |_| Ok(())).is_err());
+
+        let base = std::env::temp_dir().join(format!("exact-fs-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = Directory::root(base.to_str().unwrap(), false).unwrap();
+
+        let tok1 = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tok2 = "fedcba9876543210fedcba9876543210fedcba9876543210";
+        assert_eq!(
+            dir.write_cached("item.bin", b"hello world", tok1, || Ok(()))
+                .unwrap(),
+            "written"
+        );
+        let kind = dir.kind("item.bin").unwrap();
+        assert!(kind.regular && kind.len == 11);
+        assert_eq!(dir.read_bounded("item.bin", 11).unwrap(), b"hello world");
+        assert!(dir.read_bounded("item.bin", 10).is_err());
+
+        let (parent, name) = dir.parent("sub/item.bin", true).unwrap();
+        assert_eq!(name, "item.bin");
+        assert_eq!(
+            parent
+                .write_cached(&name, b"nested", tok2, || Ok(()))
+                .unwrap(),
+            "written"
+        );
+        assert_eq!(parent.read(&name).unwrap(), b"nested");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

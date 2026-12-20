@@ -1,0 +1,31 @@
+prepare = "bun install --frozen-lockfile"
+tool_build = "cargo build --locked -p exact-cli --bin exact"
+check = "EXACT_DEFECTS_PLATFORM=android EXACT_DIVERGENCE_PEER=firefox CARGO_INCREMENTAL=0 CHROME_NO_SANDBOX=1 bun test web/tests/multi-browser-divergence-browser.test.mjs --timeout 120000"
+hourly_seconds = 30.0
+unavailable_exit = 77
+
+builds = "Build the exact CLI publisher before running the cross-browser differential comparison."
+
+exclusive = ["build-directory", "browser", "bun-install"]
+
+gate = false
+# defects-android runs this unit each hour.
+daily = true
+platform = "macos"
+
+package = "exact-static-web"
+
+paths = [
+    "apps/hello/app.json",
+    "cli",
+    "web/src",
+    "web/tests/multi-browser-divergence-browser.test.mjs",
+    "web/tests/multi-browser-divergence-helpers.mjs",
+    "tools/browser",
+    "package.json",
+    "bun.lock",
+]
+
+requires = ["command -v bun", "command -v adb"]
+
+reason = "Compare Chrome on an Android emulator with Firefox at the same viewport. Refuse lost focus after Back and tab return in both publication modes."

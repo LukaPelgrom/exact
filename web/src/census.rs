@@ -6,95 +6,9 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(all(test, debug_assertions))]
-#[derive(Default)]
-pub(crate) struct RouterWork {
-    pub(crate) metadata: std::sync::atomic::AtomicUsize,
-    pub(crate) table_checks: std::sync::atomic::AtomicUsize,
-    pub(crate) launch_visits: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(all(test, debug_assertions))]
-impl RouterWork {
-    pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        use std::sync::atomic::Ordering::Relaxed;
-        (
-            self.metadata.load(Relaxed),
-            self.table_checks.load(Relaxed),
-            self.launch_visits.load(Relaxed),
-        )
-    }
-}
-
+pub(crate) use crate::census_tests::RouterWork;
 #[cfg(test)]
-#[derive(Default)]
-pub(crate) struct PublicationWork {
-    pub(crate) location_checks: std::cell::Cell<usize>,
-    pub(crate) rebuild_location_table: bool,
-    pub(crate) location_validation_visits: std::cell::Cell<usize>,
-    pub(crate) location_lookup_visits: std::cell::Cell<usize>,
-    pub(crate) scan_name_guards: bool,
-    pub(crate) scan_route_siblings: bool,
-    pub(crate) share_by_shells: bool,
-    pub(crate) restrict_kept_documents: bool,
-    pub(crate) count_publication_handlers: bool,
-    pub(crate) route_candidates: std::cell::Cell<usize>,
-    pub(crate) inline_timer_tables: bool,
-    pub(crate) name_guard_evaluations: std::cell::Cell<usize>,
-    pub(crate) name_guard_selections: std::cell::Cell<usize>,
-    pub(crate) rebuild_router: bool,
-    pub(crate) rebuild_evaluation_router: bool,
-    #[cfg(debug_assertions)]
-    pub(crate) routing: Option<std::sync::Arc<RouterWork>>,
-    pub(crate) copied_route_rows: std::cell::Cell<usize>,
-    pub(crate) timer_guard_reads: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
-    pub(crate) activation_bytes: std::cell::Cell<usize>,
-    pub(crate) url_bytes: std::cell::Cell<usize>,
-    pub(crate) url_writes: std::cell::Cell<usize>,
-    pub(crate) max_single_write_bytes: std::cell::Cell<usize>,
-    /// Seed: the data split excludes apps with resources or mutations again.
-    pub(crate) exclude_data_regions: bool,
-    /// Seed: a data split import map omits a module's integrity.
-    pub(crate) omit_data_integrity: bool,
-    /// Seed: a data split route module evaluates text.
-    pub(crate) evaluate_in_data_module: bool,
-    /// Seed: each data split route module carries the shared library again.
-    pub(crate) duplicate_data_runtime: bool,
-    /// Seed: the data split leaves every route's view in the shared library.
-    pub(crate) keep_data_views: bool,
-    /// Seed: the data split counts documents, not authored routes, as what it shares.
-    pub(crate) count_data_documents: bool,
-    /// Seed: disable ActivationCache to verify byte-identical cached vs uncached parity.
-    pub(crate) disable_activation_cache: bool,
-    /// Seed: the data split admits a read whose request reads only local state.
-    pub(crate) admit_local_reads: bool,
-    /// Seed: a view's comparison of any value with a route's name selects that route.
-    pub(crate) any_route_test: bool,
-    /// Seed: the data split moves only the first arm a route selects.
-    pub(crate) one_data_arm: bool,
-    /// Seed: the `notfound` route the compiler wrote counts as an authored route.
-    pub(crate) count_written_notfound: bool,
-    /// Seed: a stack view's route test reads its entry only from the `each` it stands in.
-    pub(crate) item_frame_zero: bool,
-}
-
-#[cfg(test)]
-impl PublicationWork {
-    pub(crate) fn record_timer_guard(&self, entry: &str) {
-        *self
-            .timer_guard_reads
-            .borrow_mut()
-            .entry(entry.into())
-            .or_default() += 1;
-    }
-
-    pub(crate) fn record_url_write(&self, source: &str) {
-        let bytes = source.len();
-        self.url_bytes.set(self.url_bytes.get() + bytes);
-        self.url_writes.set(self.url_writes.get() + 1);
-        self.max_single_write_bytes
-            .set(self.max_single_write_bytes.get().max(bytes));
-    }
-}
+pub(crate) use crate::census_tests::{record_visit, PublicationWork};
 
 type CommandSite = (exact_plan::ActionsId, usize);
 
@@ -132,14 +46,18 @@ pub(crate) struct Census {
     pub regions: Option<serde_json::Value>,
     pub split_regions: bool,
     pub(crate) tx_split: bool,
+    pub(crate) sdui_document: bool,
     /// Every document's activation runs as a route module its inline boot opens
     /// (LLP 1191 D2.3, the data split).
     pub(crate) data_regions: bool,
-    /// Each conditional the view emitted that selects a route by name, as its test's text and
-    /// the arm it calls, with the route: what alone the data split moves a view by.
-    pub(crate) route_selectors: BTreeMap<(String, String), String>,
+    /// A route module hands the loader a continuation after preparing its first view.
+    pub(crate) cooperative_boot: bool,
+    pub(crate) route_targets: crate::regions::RouteTargets,
+    /// The region that emitted each (test, arm function) pair.
+    pub(crate) route_selectors: BTreeMap<(String, String), usize>,
     pub(crate) shared_region_url: bool,
     pub(crate) region_template: bool,
+    pub(crate) defer_art: bool,
     #[cfg(test)]
     pub(crate) publication_work: std::rc::Rc<PublicationWork>,
     #[cfg(test)]
@@ -147,11 +65,11 @@ pub(crate) struct Census {
     pub(crate) defer_route_links: bool,
     pub(crate) deferred_route_hrefs: BTreeSet<exact_plan::NodesId>,
     pub route_launch: bool,
+    pub boots: BTreeMap<String, crate::tx_lazy::Boot>,
     pub defer_cover: bool,
     pub pattern_cover: bool,
     pub development: bool,
     pub(crate) session_selection: bool,
-    pub(crate) visit_excluded: crate::visit_writes::Excluded,
     pub emitted_live: bool,
     pub live_style: bool,
     pub refusals: BTreeMap<(String, String, Option<CommandSite>), exact_diag::Diagnostic>,
@@ -166,7 +84,9 @@ pub(crate) struct Census {
     pub webpage_origin: Option<String>,
     pub scheme_cookie: Option<crate::commands::SchemeCookie>,
     pub sites: Vec<serde_json::Value>,
-    pub selections: crate::provenance::Selections,
+    pub selections: Option<crate::provenance::Selections>,
+    pub inspector: Option<crate::mutation::Inspector>,
+    pub inspector_documents: usize,
     pub styles: BTreeMap<usize, String>,
     pub root_height: bool,
     pub local_insets: u32,
@@ -193,6 +113,7 @@ pub(crate) struct Census {
     pub paint: Option<crate::paint_edit::Preparation>,
     pub edit_scripts: Option<crate::tokens::EditScripts>,
     pub asset_cache: Option<std::sync::Arc<crate::assets::Cache>>,
+    pub app_bundle: Option<exact_js_ts_build::AppBundleCache>,
     #[cfg(test)]
     pub asset_work: (usize, usize),
     /// Some documents of this publication are static and others live, so an item may be markup in one and script in another.
@@ -213,6 +134,35 @@ pub(crate) struct Census {
     #[cfg(test)]
     pub route_cases: Vec<(String, String)>,
 }
+
+/// `Send` accumulated output of one parallel worker's `Census`.
+pub(crate) struct WorkerCensusDelta {
+    boots: BTreeMap<String, crate::tx_lazy::Boot>,
+    css_sheet: crate::css_sheet::Sheet,
+    mixed: bool,
+    emitted_live: bool,
+    live_style: bool,
+    input: bool,
+    events_multiple: bool,
+    mode_children: bool,
+    editable_button_layout: bool,
+    emitted_handlers: usize,
+    route_selectors: BTreeMap<(String, String), usize>,
+    refusals: BTreeMap<(String, String, Option<CommandSite>), exact_diag::Diagnostic>,
+    emitted: BTreeMap<String, BTreeSet<&'static str>>,
+    row_tables: BTreeSet<u32>,
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
+    #[cfg(test)]
+    row_label_scans: usize,
+    #[cfg(test)]
+    native_route_invariants: usize,
+    #[cfg(test)]
+    activation_cache_hits: usize,
+    #[cfg(test)]
+    activation_cache_misses: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct ShadowEdit {
     pub used: bool,
@@ -253,6 +203,120 @@ impl Census {
 
     pub(crate) fn uses_omitted_style_reader(&self) -> bool {
         self.keep_omitted_style_reader || self.has_omitted_styles()
+    }
+
+    pub(crate) fn worker(&self) -> impl Fn(usize) -> Self + Copy + Send + '_ {
+        let inputs = crate::route_documents::worker_inputs!(
+            self,
+            agent_manifest,
+            worlds,
+            tooltips,
+            shortcuts,
+            modules,
+            motion,
+            media,
+            length_stops,
+            control_paint,
+            literal_regions,
+            split_regions,
+            tx_split,
+            sdui_document,
+            data_regions,
+            shared_region_url,
+            deferred_route_hrefs,
+            route_launch,
+            development,
+            session_selection,
+            title,
+            app_id,
+            mounted_refs,
+            settings,
+            web_auth,
+            webpage_origin,
+            scheme_cookie,
+            pointer,
+            edit_scheme,
+            mixed,
+        );
+        let sheet = &self.css_sheet;
+        let cache = self.activation_cache.is_some();
+        move |thread| {
+            let mut local = inputs();
+            local.css_sheet = sheet.for_thread(thread);
+            local.activation_cache = cache.then(Default::default);
+            local
+        }
+    }
+
+    /// Extract the `Send` accumulated delta produced by a worker `Census`.
+    pub(crate) fn into_worker_delta(self) -> WorkerCensusDelta {
+        #[cfg(test)]
+        let (activation_cache_hits, activation_cache_misses) =
+            self.activation_cache.as_ref().map_or((0, 0), |c| {
+                let c = c.borrow();
+                (c.hits, c.misses)
+            });
+        WorkerCensusDelta {
+            boots: self.boots,
+            css_sheet: self.css_sheet,
+            mixed: self.mixed,
+            emitted_live: self.emitted_live,
+            live_style: self.live_style,
+            input: self.input,
+            events_multiple: self.events_multiple,
+            mode_children: self.mode_children,
+            editable_button_layout: self.editable_button_layout,
+            emitted_handlers: self.emitted_handlers,
+            route_selectors: self.route_selectors,
+            refusals: self.refusals,
+            emitted: self.emitted,
+            row_tables: self.row_tables,
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+            #[cfg(test)]
+            row_label_scans: self.publication_work.row_label_scans.get(),
+            #[cfg(test)]
+            native_route_invariants: self.publication_work.native_route_invariants.get(),
+            #[cfg(test)]
+            activation_cache_hits,
+            #[cfg(test)]
+            activation_cache_misses,
+        }
+    }
+
+    /// Merge a completed worker delta back into the publication `Census` in route order.
+    pub(crate) fn merge_worker(&mut self, other: WorkerCensusDelta, offset: usize) {
+        self.boots.extend(other.boots);
+        self.css_sheet.merge(other.css_sheet, offset);
+        self.mixed |= other.mixed;
+        self.emitted_live |= other.emitted_live;
+        self.live_style |= other.live_style;
+        self.input |= other.input;
+        self.events_multiple |= other.events_multiple;
+        self.mode_children |= other.mode_children;
+        self.editable_button_layout |= other.editable_button_layout;
+        self.emitted_handlers += other.emitted_handlers;
+        self.route_selectors.extend(other.route_selectors);
+        for (k, d) in other.refusals {
+            self.refusals.entry(k).or_insert(d);
+        }
+        for (k, classes) in other.emitted {
+            self.emitted.entry(k).or_default().extend(classes);
+        }
+        self.row_tables.extend(other.row_tables);
+        #[cfg(test)]
+        {
+            let work = &self.publication_work;
+            work.projection_threads.borrow_mut().insert(other.thread);
+            work.native_route_invariants
+                .update(|n| n + other.native_route_invariants);
+            work.row_label_scans.update(|n| n + other.row_label_scans);
+            if let Some(cache) = &self.activation_cache {
+                let mut cache = cache.borrow_mut();
+                cache.hits += other.activation_cache_hits;
+                cache.misses += other.activation_cache_misses;
+            }
+        }
     }
 
     pub fn design() -> Self {
@@ -521,7 +585,6 @@ impl Census {
         false
     }
     pub fn plan(&mut self, plan: &Plan) {
-        self.visit_excluded.take();
         for node in plan.nodes.iter() {
             let dead = !plan.baked_site(&node) || crate::bindings::dead_length_site(plan, &node);
             for key in node

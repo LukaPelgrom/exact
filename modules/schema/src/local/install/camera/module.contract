@@ -1,0 +1,5 @@
+module:
+  requires media.camera
+  present requestCamera() -> boolean
+  view camera-preview:
+    event unavailable(reason: string)

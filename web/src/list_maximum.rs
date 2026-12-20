@@ -1,4 +1,5 @@
 //! Length admission for the browser's list and positional record values.
+use crate::control_emission::pick;
 use crate::plan::Plan;
 use exact_plan::{TypeKind, TypesId};
 
@@ -18,16 +19,11 @@ pub(crate) fn runtime(plan: &Plan, development: bool, carrier: Carrier) -> Strin
         Carrier::Transaction | Carrier::Route | Carrier::ScalarRegion => false,
     };
     // Reply decoders already admit arrays. Visit state arrives without that check.
-    let array = if plan.slots.iter().any(|slot| contains(plan, slot.ty)) {
-        "if(!Array.isArray(v))throw Error('expected list');"
-    } else {
-        ""
-    };
-    let count = if development {
-        "$work.maxima=($work.maxima||0)+1;"
-    } else {
-        ""
-    };
+    let array = pick(
+        plan.slots.iter().any(|slot| contains(plan, slot.ty)),
+        "if(!Array.isArray(v))throw Error('expected list');",
+    );
+    let count = pick(development, "$work.maxima=($work.maxima||0)+1;");
     let (parameter, refusal) = if narrow {
         ("", "0")
     } else {

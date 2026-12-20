@@ -15,11 +15,14 @@
 #   handler       the Rust path of a `fn(&exact_op::Request) -> exact_op::Outcome`;
 #                 a handler in another crate is named by that crate's path
 #   hosts         the hosts it runs on; empty means it takes no host, and a
-#                 verb with hosts needs one, unless `engine`
+#                 verb with hosts needs one, unless `engine` or `without_host`
 #   engine        optional, false by default: true for a session verb, whose
 #                 host is optional; with none it acts on the session's own
 #                 engine (LLP 1172.025 A2a). A host it does not list is
 #                 refused by name: the session holds no other host yet
+#   without_host  optional, for a verb that is not `engine`: makes its host
+#                 optional and says what it does with none, as `exact help`
+#                 prints it ("builds for the web")
 #   target        optional: name, required, help
 #   flags         its own flags (each a boolean switch): name, help
 #   args          its named arguments, each taking a value as `--name <value>`
@@ -34,6 +37,7 @@
 #                 it writes is wholly old or wholly new; nothing across files)
 #   refusals      the diagnostic ids its handler emits, beyond the parser's
 #   output        the JSON schema of the envelope's `result` when it passes
+#   output_defs   optional: a key in [output_defs] supplying the output schema's $defs
 #   refused       optional: the JSON schema of `result` when it is refused
 #                 after it began, such as the state it left; else `null`
 
@@ -559,10 +563,9 @@ output = '''
 verb = "open"
 summary = "Open a URL in the app's session, starting the session if none runs."
 description = """
-The app is the directory's app.contract. Its session holds one engine and the
-work it released, under .exact/, until it is closed; every later verb reaches
-it there. The first open boots at the URL; a later one navigates, as a link
-does."""
+Opens this directory's app.contract at the URL. Later opens navigate.
+Web starts from the development publication. The session starts its
+hostless engine when an operation first needs it."""
 handler = "exact_session::cli::open"
 flags = [{ name = "handle", help = "Return a session handle immediately; wait for its verdict with exact wait." }]
 hosts = ["web", "ios"]
@@ -934,7 +937,9 @@ output = '''
 [[operation]]
 verb = "wait"
 summary = "Wait for a condition or handle."
-description = """Check after turns; a miss names the last value. A handle miss names its stage and elapsed time and leaves it running. Completed handles return the open answer."""
+description = """
+Check after each turn. A miss gives the last value or the running stage
+and elapsed time. Handles return open results or verify receipts."""
 handler = "crate::ops::verify::wait"
 hosts = ["web", "ios"]
 engine = true
@@ -949,9 +954,36 @@ args = [
 side_effects = []
 progress = "none"
 cancellation = "instant"
-refusals = ["session.no-app", "session.not-running", "session.conflicting-arguments", "session.wait-missed", "session.refused"]
+refusals = ["session.no-app", "session.not-running", "session.conflicting-arguments", "session.wait-missed", "session.refused", "verify.false", "verify.incomplete"]
 refused = '{ "type": "object", "description": "Refused once the session answered: the checkpoint it stands at.", "additionalProperties": false, "required": ["checkpoint"], "properties": { "checkpoint": { "type": "string" } } }'
-output = '{"type":"object","description":"The condition answer, or the completed open answer unchanged.","additionalProperties":false,"properties":{"checkpoint":{"type":"string"},"held":{"type":"string"},"url":{"type":"string"},"released":{"type":"array"},"cancelled":{"type":"array"}},"anyOf":[{"required":["checkpoint","held"]},{"required":["checkpoint","url","released","cancelled"]}]}'
+output_defs = "verification"
+output = '''
+{
+  "anyOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "held"],
+      "properties": {
+        "checkpoint": { "type": "string" },
+        "held": { "type": "string", "description": "What satisfied the condition." }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "url", "released", "cancelled"],
+      "properties": {
+        "checkpoint": { "type": "string" },
+        "url": { "type": "string" },
+        "released": { "type": "array" },
+        "cancelled": { "type": "array" }
+      }
+    },
+    { "$ref": "#/$defs/verification_receipt" }
+  ]
+}
+'''
 
 [[operation]]
 verb = "provenance"
@@ -1500,7 +1532,7 @@ output = '''
   "additionalProperties": false,
   "required": ["closed", "session", "unsaved"],
   "properties": {
-    "closed": { "type": "array", "items": { "type": "string" }, "description": "The hosts it closed, each having released what it held; `engine` when the session ended." },
+    "closed": { "type": "array", "items": { "type": "string" }, "description": "The hosts that released their resources. Includes `engine` only when the session closes a running engine." },
     "session": { "enum": ["closed", "running"], "description": "`closed`: its socket and directory are gone, and a session verb is refused until `exact open`." },
     "unsaved": { "type": "integer", "minimum": 0, "description": "Edits the app took that its origin collection did not save as the session ended: refused, unconfirmed or unanswered; 0 for an app without one and for a host's close. Over 0 is a finding." }
   }
@@ -1876,19 +1908,20 @@ refused = '{"type":"object","required":["checkpoint"],"additionalProperties":fal
 [[operation]]
 verb = "test"
 summary = "Run authored Contract tests in fresh hostless sessions."
-description = "Run the selected test file, or app.test.contract, one fresh session per test. Reports failures, injected replies and the journal checkpoint."
+description = "Uses app.test.contract by default. Reports failures, injected replies, checkpoints and why a test could not run."
 handler = "crate::ops::verify::test"
 target = { name = "file", required = false, help = "Test file or standalone component file." }
 hosts = []
 side_effects = ["writes-files", "spawns"]
 progress = "none"
 cancellation = "instant"
-refusals = ["session.no-app", "session.refused", "verify.false"]
+refusals = ["session.no-app", "session.refused", "verify.false", "verify.incomplete"]
 output = """
 {"type":"object","required":["tests"],"additionalProperties":false,"properties":{
   "tests":{"type":"array","items":{"type":"object","additionalProperties":false,
     "required":["name","failures","injected","carrier_asks","inputs","checkpoint"],
     "properties":{"name":{"type":"string"},"failures":{"type":"array","items":{"type":"string"}},
+      "unknown":{"type":"string","description":"Why the test could not run."},
       "injected":{"type":"array","items":{"type":"object"}},"carrier_asks":{"type":"integer"},
       "inputs":{"type":"array","items":{"type":"string"}},"checkpoint":{"type":["string","null"]}}
   }}
@@ -1898,10 +1931,11 @@ output = """
 verb = "verify"
 summary = "Check hostless app facts and print a receipt."
 description = """
-Bounded walk checks errors, controls, reachability, URLs, and reply order.
-Exhaustive walks merge and cut no paths. Authored tests in app.test.contract
-use `at`, `before data`, inputs, `expect no requests`, and `expect request`.
-Fresh sessions replay counterexamples. Long walks return a wait handle."""
+Walks check errors, controls, reachability, URLs and reply order.
+Exhaustive walks keep every path. In app.test.contract use
+`expect request`, `expect no requests` or `expect fetch "prefix" [method M]`
+with `times == N` or `has header "name"`. Failures replay in fresh sessions.
+Long walks return a handle."""
 handler = "crate::ops::verify::verify"
 flags = [
     { name = "handle", help = "Return the walk's handle immediately; take its receipt with exact wait." },
@@ -1917,25 +1951,43 @@ progress = "none"
 cancellation = "instant"
 refusals = ["session.no-app", "session.refused", "verify.false", "verify.incomplete"]
 refused = '{ "type": "object", "description": "Refused once the session answered: the checkpoint it stands at.", "additionalProperties": false, "required": ["checkpoint"], "properties": { "checkpoint": { "type": "string" } } }'
+output_defs = "verification"
 output = '''
 {
-  "type": "object",
-  "description": "One claim per fact, each with its verdict and the evidence it rests on; or the walk's handle.",
-  "additionalProperties": false,
-  "anyOf": [{"required":["app","scope","execution","coverage","verdict","world","claims"]},{"required":["checkpoint","handle"]}],
-  "properties": {
-    "handle": { "type": "object" },
-    "checkpoint": { "type": "string", "description": "Where the session stands; the walk does not move it." },
-    "app": { "type": "string" },
-    "scope": { "enum": ["hostless"] },
-    "execution": { "enum": ["zero-defects", "failed"], "description": "Whether any claim was falsified." },
-    "coverage": { "enum": ["complete", "incomplete"], "description": "Whether every in-scope claim has evidence." },
-    "verdict": { "type": "string", "description": "`verified (hostless)` only when execution is zero-defects and coverage is complete; otherwise `incomplete` or `not verified`, with the counts." },
-    "world": { "type": "array", "items": { "type": "string" } },
-    "claims": { "type": "array", "items": { "$ref": "#/$defs/claim" } },
-    "properties": { "type": "array", "items": { "$ref": "#/$defs/property" } }
-  },
-  "$defs": {
+  "anyOf": [
+    { "$ref": "#/$defs/verification_receipt" },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "handle"],
+      "properties": {
+        "handle": { "type": "object" },
+        "checkpoint": { "type": "string", "description": "The walk leaves the session at this checkpoint." }
+      }
+    }
+  ]
+}
+'''
+
+[output_defs]
+verification = '''
+{
+    "verification_receipt": {
+      "type": "object",
+      "description": "One claim per fact, with its verdict and evidence.",
+      "additionalProperties": false,
+      "required": ["app", "scope", "execution", "coverage", "verdict", "world", "claims"],
+      "properties": {
+        "app": { "type": "string" },
+        "scope": { "enum": ["hostless"] },
+        "execution": { "enum": ["zero-defects", "failed"], "description": "Whether any claim was falsified." },
+        "coverage": { "enum": ["complete", "incomplete"], "description": "Whether every in-scope claim has evidence." },
+        "verdict": { "type": "string", "description": "The verdict is `verified (hostless)` only when execution is zero-defects and coverage is complete. Otherwise it is `incomplete` or `not verified`, with the counts." },
+        "world": { "type": "array", "items": { "type": "string" } },
+        "claims": { "type": "array", "items": { "$ref": "#/$defs/claim" } },
+        "properties": { "type": "array", "items": { "$ref": "#/$defs/property" } }
+      }
+    },
     "evidence": {
       "type": "object",
       "additionalProperties": false,
@@ -1981,7 +2033,6 @@ output = '''
         "assumes": { "type": "array", "items": { "type": "string" } }
       }
     }
-  }
 }
 '''
 
@@ -2077,25 +2128,25 @@ output = '''
 
 [[operation]]
 verb = "dev"
-summary = "Serve the app locally with live reload and interactive platform launch keys."
+summary = "Preview the app with live reload and platform shortcuts."
 description = """
-Watches the app in the current directory and rebuilds with live reload. For
-web or iOS, serves its development web build on loopback HTTP and offers
-single-key TTY shortcuts (w web, i iOS Simulator, Shift+I pick simulator,
-m macOS, r rebuild, l logs, q quit). For `macos`, stamps and launches the
-native macOS dev host without starting the web server unless `w` is pressed.
-Linux opens a native window and restarts it after a valid edit. Saved
-data uses a separate dev directory. Pass `--once` to build and return."""
+Watches the app in the current directory and reloads it on edits. The web
+preview uses loopback HTTP by default. In a terminal, press w for web, i
+for iOS Simulator, Shift+I to pick a simulator, m for macOS, r to rebuild,
+l for logs or q to quit. The macOS host starts the web server only when
+you press w. Linux restarts the native window on valid edits and keeps
+development data separate."""
 handler = "crate::ops::dev::run"
 hosts = ["web", "ios", "macos", "linux"]
-host_optional = true
+without_host = "serves the app interactively"
 flags = [
   { name = "pick", help = "Open an interactive iOS Simulator picker before launching iOS." },
   { name = "no-interactive", help = "Disable TTY single-key controls and interactive pickers." },
-  { name = "once", help = "Build once (and resolve the target simulator if `ios`), return the envelope, and exit." },
+  { name = "once", help = "Build, resolve the simulator for iOS, and exit." },
+  { name = "lan", help = "Share the web preview on a trusted private IPv4 network." },
 ]
 args = [
-  { name = "port", type = "integer", required = false, min = 0, max = 65535, help = "Loopback HTTP port (0 selects an ephemeral port; omitted scans 8765..=8864)." },
+  { name = "port", type = "integer", required = false, min = 0, max = 65535, help = "HTTP port. Use 0 for an ephemeral port or omit the flag to scan 8765..=8864." },
   { name = "sim", type = "string", required = false, help = "iOS Simulator UDID, exact name, or unambiguous iOS substring." },
 ]
 side_effects = ["writes-files", "network", "spawns", "device"]
@@ -2170,23 +2221,25 @@ output = '''
 verb = "check"
 summary = "Check Contract files and host admission or emit editor grammars."
 description = """
-Checks a Contract entry (default `app.contract`) and its imports. Reports parse,
-type, analysis, assertion and lowering diagnostics with `exact fix` edits.
-A named host checks target admission. Without a host, `--strict` checks preview
-session admission. Both run without Cargo or a platform SDK (LLP 1258.003 D4.2).
-For one editor buffer, use `--stdin` with optional `--stdin-as <path>`."""
+Checks the entry and imports. Omit the host to check configured hosts and
+add --strict for preview. Use --stdin with --stdin-as for editor buffers."""
 handler = "crate::ops::check::run"
 hosts = ["web", "ios", "macos", "android", "linux"]
-host_optional = true
+without_host = "checks Contract and configured hosts"
 target = { name = "path", required = false, help = "Contract file to check (default app.contract)." }
 flags = [
-  { name = "stdin", help = "Read the root Contract file from stdin." },
-  { name = "overlays-stdin", help = "For web, read unsaved Contract buffers as JSON from stdin." },
-  { name = "grammar-textmate", help = "Emit the P15 table-generated TextMate grammar JSON." },
-  { name = "grammar-treesitter", help = "Emit the P15 table-generated Tree-sitter grammar.js." },
+  { name = "release", help = "Check dataActor release eligibility." },
+  { name = "unsigned", help = "Check an unsigned device build." },
+  { name = "stdin", help = "Read Contract from stdin." },
+  { name = "overlays-stdin", help = "Read web editor buffers as JSON from stdin." },
+  { name = "grammar-textmate", help = "Emit TextMate grammar JSON." },
+  { name = "grammar-treesitter", help = "Emit Tree-sitter grammar.js." },
 ]
 args = [
-  { name = "stdin-as", type = "string", required = false, help = "Virtual path for resolving relative `use` imports with `--stdin`." },
+  { name = "sdk", type = "string", required = false, help = "iOS SDK for dataActor." },
+  { name = "profile", type = "string", required = false, help = "Distribution profile for dataActor." },
+  { name = "host-pack", type = "string", required = false, help = "Host pack for dataActor." },
+  { name = "stdin-as", type = "string", required = false, help = "Virtual path for relative imports." },
 ]
 side_effects = []
 progress = "none"
@@ -2283,43 +2336,47 @@ summary = "Build Web, Mac or Linux, stamp iOS, or export mobile packages."
 description = """
 Use --release with play or app-store, --store-input, --expect and a fresh
 --out. --plan checks inputs offline without signing. A blocked plan exits zero.
-Linux stamps a movable GTK 4 application. With --release it also builds
-an unsigned Debian package for x86-64. Set its version with --version.
+Linux stamps a portable GTK 4 app. --release adds an unsigned x86-64
+Debian package. Set its version with --version.
 Xcode links Swift modules. Use --profile app-drop for an IPA or APK."""
 handler = "crate::ops::release::build"
 hosts = ["web", "ios", "android", "macos", "windows", "linux"]
-host_optional = true
+without_host = "builds for the web"
 flags = [
   { name = "release", help = "Request release packaging." },
-  { name = "plan", help = "Show the host and blockers without building or downloading." },
-  { name = "unsigned", help = "Emit an unsigned .app and entitlements.plist." },
-  { name = "allow-unpinned-host-pack", help = "Allow an iOS --host-pack whose commit differs from core.commit (ABI and digest checks still apply)." },
+  { name = "plan", help = "List host and blockers offline." },
+  { name = "unsigned", help = "Emit an unsigned .app." },
+  { name = "allow-unpinned-host-pack", help = "Allow another iOS host commit. ABI and digest checks still apply." },
   { name = "export-host-pack", help = "Save this macOS Core archive and manifest in MacHostPack." },
-  { name = "dmg", help = "Package a macOS --release .app bundle into a UDZO .dmg image." },
+  { name = "dmg", help = "Package a macOS release as a UDZO image." },
 ]
 args = [
   { name = "store-input", type = "string", required = false, help = "Prepared Play module or App Store archive directory." },
   { name = "expect", type = "string", required = false, help = "Independently approved input.json SHA-256." },
-  { name = "profile", type = "string", required = false, help = "E7 distribution profile: app-store, play, enterprise, app-drop, or direct." },
-  { name = "sdk", type = "string", required = false, help = "iOS SDK family: device (default) or simulator." },
-  { name = "out", type = "string", required = false, help = "Output directory for built or stamped artifacts." },
-  { name = "host-pack", type = "string", required = false, help = "Trusted unpacked iOS host pack or matching macOS MacHostPack directory." },
-  { name = "bundle-id", type = "string", required = false, help = "Override CFBundleIdentifier without mutating app.json." },
-  { name = "version", type = "string", required = false, help = "Set the Debian version or override CFBundleShortVersionString." },
-  { name = "build-number", type = "string", required = false, help = "Set a Linux build number or override CFBundleVersion." },
-  { name = "notary-profile", type = "string", required = false, help = "Submit a direct macOS release to Apple with this Keychain profile, then staple and verify tickets." },
-  { name = "sign-identity", type = "string", required = false, help = "Codesign identity for macOS --release hardened-runtime signing." },
+  { name = "profile", type = "string", required = false, help = "app-store, play, enterprise, app-drop or direct." },
+  { name = "sdk", type = "string", required = false, help = "iOS device or simulator (default for dataActor)." },
+  { name = "out", type = "string", required = false, help = "Output directory." },
+  { name = "host-pack", type = "string", required = false, help = "Trusted iOS pack or macOS MacHostPack directory." },
+  { name = "bundle-id", type = "string", required = false, help = "Override CFBundleIdentifier." },
+  { name = "version", type = "string", required = false, help = "Debian version or CFBundleShortVersionString." },
+  { name = "build-number", type = "string", required = false, help = "Linux build number or CFBundleVersion." },
+  { name = "notary-profile", type = "string", required = false, help = "Notarize a direct macOS release with this Keychain profile and verify the stapled ticket." },
+  { name = "sign-identity", type = "string", required = false, help = "macOS release identity or iOS development certificate fingerprint." },
+  { name = "provisioning-profile", type = "string", required = false, help = "iOS development profile path for --sign-identity." },
+  { name = "device", type = "string", required = false, help = "Check the iPhone UDID against the profile." },
 ]
 side_effects = ["writes-files", "network", "spawns"]
 progress = "events"
 cancellation = "per-file"
 refusals = [
   "build.release-requires-catalogue-link",
+  "build.android-refused",
   "build.producer-unavailable",
   "build.signing-unavailable",
   "build.host-unavailable",
   "build.stamp-refused",
   "check.finding",
+  "check.warning",
 ]
 output = '''
 {
@@ -2373,16 +2430,16 @@ output = '''
 verb = "push"
 summary = "Check, stage or publish local updates."
 description = """
-Check before signing, then stage. Use --set with --check or --publish for a local origin."""
+Check before signing. Verify plan decoding separately for mobile pairs and release sets."""
 handler = "crate::ops::release::push"
 hosts = []
 flags = [
-  { name = "check", help = "Compare a pair or signed release set." },
-  { name = "publish", help = "Switch a checked local release set." },
-  { name = "stage", help = "Verify and stage a signed candidate locally." },
+  { name = "check", help = "Compare a pair or signed set." },
+  { name = "publish", help = "Switch to a checked set." },
+  { name = "stage", help = "Verify and stage a signed candidate." },
 ]
 args = [
-  { name = "set", type = "path", required = false, help = "Release set JSON." },
+  { name = "set", type = "path", required = false, help = "Release set JSON for --check or --publish." },
   { name = "fleet-sha256", type = "string", required = false, help = "Require this inventory digest and no exclusions." },
   { name = "profile", type = "string", required = false, help = "Policy-only distribution profile." },
   { name = "bootstrap", type = "path", required = false, help = "Binary delivery.json." },
@@ -2399,7 +2456,11 @@ output = '''
 {
   "type": "object",
   "additionalProperties": false,
-  "anyOf": [{"required":["state","target","bootstrap_sha256","bootstrap_provenance","recovery","release","manifest_sha256","manifest_bytes","comparison"]},{"required":["profile","admitted","published","verdict"]},{"required":["state","changed","excluded","fleet_sha256","comparison","bootstrap_provenance"]}],
+  "anyOf": [
+    {"required":["state","target","bootstrap_sha256","bootstrap_provenance","plan_decoding","recovery","release","manifest_sha256","manifest_bytes","comparison"]},
+    {"required":["profile","admitted","published","verdict"]},
+    {"required":["state","changed","excluded","fleet_sha256","comparison","bootstrap_provenance","plan_decoding"]}
+  ],
   "properties": {
     "profile": {"type":"string"}, "admitted": {"type":"boolean"}, "published": {"enum":[false]}, "verdict": {"type":"string"},
     "state": { "enum": ["checked", "staged", "published", "unchanged"] },
@@ -2407,6 +2468,7 @@ output = '''
     "target": { "type": "string" },
     "bootstrap_sha256": { "type": "string" },
     "bootstrap_provenance": { "enum": ["unverified"] },
+    "plan_decoding": { "enum": ["pending", "passed"] },
     "recovery": { "type": "object" },
     "release": { "type": ["object", "null"] },
     "manifest_sha256": { "type": "string" },
@@ -2447,22 +2509,22 @@ output = '''
 
 [[operation]]
 verb = "migrate"
-summary = "Emit the exact2-to-exact3 migration checklist or 1.0 stability inventory."
+summary = "Inspect an Exact 2 project or migrate one Contract file."
 description = """
-Prints the per-store-class exact2 migration checklist (LLP 1209.008 D4), or
-with `--stability-inventory` prints the generated P15 1.0 GA stability inventory
-and OS/SDK support policy (LLP 1209.008 D1, D3)."""
+Use --from-exact2 to inspect a directory, --write to rewrite one file,
+or --stability-inventory for the 1.0 inventory and OS policy."""
 handler = "crate::ops::release::migrate"
 hosts = []
-target = { name = "path", required = false, help = "Optional project directory." }
+target = { name = "path", required = false, help = "Project directory or .contract file." }
 flags = [
-  { name = "from-exact2", help = "Produce the exact2-to-exact3 migration checklist." },
-  { name = "stability-inventory", help = "Emit the P15 1.0 GA stability inventory and OS support policy." },
+  { name = "from-exact2", help = "Inspect the project recursively." },
+  { name = "write", help = "Rewrite one .contract file in place." },
+  { name = "stability-inventory", help = "Print the 1.0 inventory." },
 ]
-side_effects = []
+side_effects = ["writes-files"]
 progress = "none"
 cancellation = "instant"
-refusals = []
+refusals = ["check.finding"]
 output = '''
 {
   "type": "object",
@@ -2481,7 +2543,7 @@ output = '''
 verb = "feedback"
 summary = "Capture, audit, stage, and submit Authoring Diaries v2 feedback."
 description = """
-Local-first Authoring Diaries v2 capture for exact3 (snapback6 LLP 5000.033).
+Record feedback locally and preview it before sending (LLP 1172.025 A10).
 Actions: status, begin, note, need, checkpoint, ack, audit, preview, stage,
 send, delete, ask, local, always, never, allow-source-disclosure,
 disallow-source-disclosure, cohort, reset-id, clear.
@@ -2540,17 +2602,20 @@ output = '''
 
 [[operation]]
 verb = "module"
-summary = "Create or inspect app-owned native modules."
+summary = "Create, install or inspect app-owned native modules."
 description = """
 `exact module new barcode` adds local/barcode to app.json and writes
 module.contract and web, iOS, Android and macOS providers in modules/barcode.
+`exact module install NAME` adds an editable Apple camera, contacts,
+reminders, speech or storage provider. Camera also supports the web.
+Storage also supports Android.
 `exact module inspect ios` lists public members and grants.
 Add --receipt candidate.json to export a candidate for push."""
 handler = "crate::ops::module::run"
 hosts = []
-target = { name = "action", required = true, help = "Use new or inspect." }
+target = { name = "action", required = true, help = "Use new, install or inspect." }
 args = [
-  { name = "name", type = "string", required = true, help = "Slug for new or ios, android, macos or web for inspect.", positional = true },
+  { name = "name", type = "string", required = true, help = "Module name for new or install, or ios, android, macos or web for inspect.", positional = true },
   { name = "receipt", type = "string", required = false, help = "Write the candidate to a new file." },
   { name = "app", type = "string", required = false, help = "The app directory." },
 ]

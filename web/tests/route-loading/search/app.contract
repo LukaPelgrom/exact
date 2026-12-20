@@ -1,0 +1,32 @@
+routes nav:
+  home "/" render=build
+  saved "/saved" render=build
+
+type Window = { width: number }
+source read(id: string) -> string:
+  url "https://routes.example/items/{id}"
+
+component App:
+  resource viewport = exactViewport() as shape Window
+  resource result = read(top(nav).name) when top(nav).name == "saved" as shape string else empty()
+  state draft = ""
+  state log = "" persist
+  action edit(value: string):
+    draft = value
+  action pick:
+    log = log + draft + "/"
+  view:
+    column:
+      if top(nav).name == "home":
+        head title="Search rows" description="Find a result"
+        input value=draft input=edit aria-label="Search" testId="search"
+        button press=pick aria-controls="log" testId="pick":
+          text "Pick"
+        text log id="log" testId="log"
+        text draft testId="accepted"
+        text `${viewport.width}` testId="width"
+        for i in range(64) key=i:
+          column testId="result":
+            text `Row ${i}`
+      else:
+        text result

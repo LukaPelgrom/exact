@@ -188,27 +188,30 @@ impl AppGrantPolicy {
         // 3. Inductive privileged-package closure (Ibex design record 0013.000 §3.2):
         //    Seed = every package with non-empty `grants`.
         //    Step = every non-"app" package listed in `allowImporters` of a privileged package.
-        let mut privileged_packages: BTreeSet<String> = self
+        let mut queue: VecDeque<&str> = self
             .packages
             .iter()
             .filter(|(_, cfg)| !cfg.grants.is_empty())
-            .map(|(pkg_id, _)| pkg_id.clone())
+            .map(|(pkg_id, _)| pkg_id.as_str())
             .collect();
-        let mut queue: VecDeque<String> = privileged_packages.iter().cloned().collect();
+        let mut privileged_packages: BTreeSet<String> =
+            queue.iter().map(|&pkg| pkg.to_owned()).collect();
         while let Some(priv_pkg) = queue.pop_front() {
-            let importers = effective_allow_importers(&self.packages, &priv_pkg);
-            for importer in importers {
+            let Some(cfg) = self.packages.get(priv_pkg) else {
+                continue;
+            };
+            for importer in &cfg.allow_importers {
                 if importer == APP_PRINCIPAL {
                     continue;
                 }
-                if !graph.packages.contains_key(&importer) {
+                if !graph.packages.contains_key(importer) {
                     errors.push(format!(
                         "allowImporters on `{priv_pkg}` names unknown package `{importer}`"
                     ));
                     continue;
                 }
                 if privileged_packages.insert(importer.clone()) {
-                    queue.push_back(importer);
+                    queue.push_back(importer.as_str());
                 }
             }
         }
@@ -222,6 +225,7 @@ impl AppGrantPolicy {
                     "module graph edge importer `{importer}` is missing from graph.packages"
                 ));
             }
+            let mut importer_allowed = BTreeSet::new();
             for target in targets {
                 if target != APP_PRINCIPAL && !graph.packages.contains_key(target) {
                     errors.push(format!(
@@ -230,25 +234,21 @@ impl AppGrantPolicy {
                     continue;
                 }
                 if privileged_packages.contains(target) {
-                    let allow_set = effective_allow_importers(&self.packages, target);
-                    if !allow_set.contains(importer) {
+                    if !allow_importers_contains(&self.packages, target, importer) {
                         errors.push(format!(
                             "unauthorized import edge `{importer}` -> privileged package `{target}` (not listed in allowImporters)"
                         ));
                     } else {
                         privileged_edges.insert((importer.clone(), target.clone()));
-                        allowed_imports
-                            .entry(importer.clone())
-                            .or_default()
-                            .insert(target.clone());
+                        importer_allowed.insert(target.clone());
                     }
                 } else {
                     // Unprivileged `{}` target: auto-derived from lockfile graph.
-                    allowed_imports
-                        .entry(importer.clone())
-                        .or_default()
-                        .insert(target.clone());
+                    importer_allowed.insert(target.clone());
                 }
+            }
+            if !importer_allowed.is_empty() {
+                allowed_imports.insert(importer.clone(), importer_allowed);
             }
         }
 
@@ -256,25 +256,27 @@ impl AppGrantPolicy {
         //    - every privileged package
         //    - every non-"app" allowed importer appearing in privileged_edges
         //    - transitive dependency closure of every granted package
-        let mut covered_pkgs: BTreeSet<String> = privileged_packages.clone();
+        let mut covered_pkgs: BTreeSet<&str> =
+            privileged_packages.iter().map(String::as_str).collect();
         for (importer, _) in &privileged_edges {
             if importer != APP_PRINCIPAL {
-                covered_pkgs.insert(importer.clone());
+                covered_pkgs.insert(importer.as_str());
             }
         }
-        let mut dep_queue: VecDeque<String> = self
+        let mut dep_queue: VecDeque<&str> = self
             .packages
             .iter()
             .filter(|(_, cfg)| !cfg.grants.is_empty())
-            .map(|(pkg_id, _)| pkg_id.clone())
+            .map(|(pkg_id, _)| pkg_id.as_str())
             .collect();
-        let mut visited_deps: BTreeSet<String> = dep_queue.iter().cloned().collect();
+        let mut visited_deps: BTreeSet<&str> = dep_queue.iter().copied().collect();
         while let Some(pkg) = dep_queue.pop_front() {
-            if let Some(deps) = graph.edges.get(&pkg) {
+            if let Some(deps) = graph.edges.get(pkg) {
                 for dep in deps {
-                    if dep != APP_PRINCIPAL && visited_deps.insert(dep.clone()) {
-                        covered_pkgs.insert(dep.clone());
-                        dep_queue.push_back(dep.clone());
+                    let dep_str = dep.as_str();
+                    if dep_str != APP_PRINCIPAL && visited_deps.insert(dep_str) {
+                        covered_pkgs.insert(dep_str);
+                        dep_queue.push_back(dep_str);
                     }
                 }
             }
@@ -282,9 +284,9 @@ impl AppGrantPolicy {
 
         let mut covered_package_hashes = BTreeMap::new();
         for pkg in &covered_pkgs {
-            match graph.packages.get(pkg) {
+            match graph.packages.get(*pkg) {
                 Some(hash) if !hash.is_empty() => {
-                    covered_package_hashes.insert(pkg.clone(), hash.clone());
+                    covered_package_hashes.insert((*pkg).to_owned(), hash.clone());
                 }
                 _ => {
                     errors.push(format!(
@@ -907,14 +909,14 @@ fn diff_opt_limit(
     }
 }
 
-fn effective_allow_importers(
+fn allow_importers_contains(
     packages: &BTreeMap<String, PackageGrantConfig>,
     pkg_id: &str,
-) -> BTreeSet<String> {
-    if let Some(cfg) = packages.get(pkg_id) {
-        cfg.allow_importers.clone()
-    } else {
-        [APP_PRINCIPAL.to_string()].into_iter().collect()
+    importer: &str,
+) -> bool {
+    match packages.get(pkg_id) {
+        Some(cfg) => cfg.allow_importers.contains(importer),
+        None => importer == APP_PRINCIPAL,
     }
 }
 
@@ -1022,10 +1024,15 @@ fn compute_resolved_policy_digest(
 }
 
 fn hash_grant_set(h: &mut Sha256, set: &GrantSet) {
-    let labels: Vec<String> = set.iter().map(canonical_grant_label).collect();
-    h.update_u64(labels.len() as u64);
-    for label in &labels {
-        h.update_str(label);
+    h.update_u64(set.grants.len() as u64);
+    if set.is_empty() {
+        return;
+    }
+    let mut scratch = String::with_capacity(64);
+    for grant in set.iter() {
+        scratch.clear();
+        write_canonical_grant_label(&mut scratch, grant);
+        h.update_str(&scratch);
     }
 }
 
@@ -1037,57 +1044,109 @@ fn hash_limits_map(h: &mut Sha256, limits: &BTreeMap<String, CarrierBudgetSpec>)
     }
 }
 
-/// Deterministic canonical string representation of a [`Grant`] for digests and diffs.
-pub fn canonical_grant_label(grant: &Grant) -> String {
+fn write_canonical_grant_label(out: &mut String, grant: &Grant) {
+    use std::fmt::Write as _;
     match grant {
-        Grant::Fetch(o) => format!("net.fetch origin={}://{}:{}", o.scheme, o.host, o.port),
+        Grant::Fetch(o) => {
+            let _ = write!(out, "net.fetch origin={}://{}:{}", o.scheme, o.host, o.port);
+        }
         Grant::FetchSubdomains(o) => {
-            format!(
+            let _ = write!(
+                out,
                 "net.fetch subdomains={}://*.{}:{}",
                 o.scheme, o.host, o.port
-            )
+            );
         }
-        Grant::FetchScheme(s) => format!("net.fetch scheme={s}:"),
+        Grant::FetchScheme(s) => {
+            let _ = write!(out, "net.fetch scheme={s}:");
+        }
         Grant::FetchLocalNetwork { loopback } => {
-            format!("net.fetch local-network loopback={loopback}")
+            let _ = write!(out, "net.fetch local-network loopback={loopback}");
         }
         Grant::FetchMethods { target, methods } => {
-            let t = match target {
-                FetchTarget::Origin(o) => format!("origin={}://{}:{}", o.scheme, o.host, o.port),
+            out.push_str("net.fetch ");
+            match target {
+                FetchTarget::Origin(o) => {
+                    let _ = write!(out, "origin={}://{}:{}", o.scheme, o.host, o.port);
+                }
                 FetchTarget::Subdomains(o) => {
-                    format!("subdomains={}://*.{}:{}", o.scheme, o.host, o.port)
+                    let _ = write!(out, "subdomains={}://*.{}:{}", o.scheme, o.host, o.port);
                 }
-                FetchTarget::Scheme(s) => format!("scheme={s}:"),
+                FetchTarget::Scheme(s) => {
+                    let _ = write!(out, "scheme={s}:");
+                }
                 FetchTarget::LocalNetwork { loopback } => {
-                    format!("local-network loopback={loopback}")
+                    let _ = write!(out, "local-network loopback={loopback}");
                 }
-            };
-            let ms: Vec<&str> = methods.iter().map(|m| m.as_str()).collect();
-            format!("net.fetch {t} methods=[{}]", ms.join(","))
+            }
+            out.push_str(" methods=[");
+            for (i, m) in methods.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(m.as_str());
+            }
+            out.push(']');
         }
         Grant::WebSocket(o) => {
-            format!("net.websocket origin={}://{}:{}", o.scheme, o.host, o.port)
+            let _ = write!(
+                out,
+                "net.websocket origin={}://{}:{}",
+                o.scheme, o.host, o.port
+            );
         }
-        Grant::WebSocketSubdomains(o) => format!(
-            "net.websocket subdomains={}://*.{}:{}",
-            o.scheme, o.host, o.port
-        ),
-        Grant::WebSocketScheme(s) => format!("net.websocket scheme={s}:"),
+        Grant::WebSocketSubdomains(o) => {
+            let _ = write!(
+                out,
+                "net.websocket subdomains={}://*.{}:{}",
+                o.scheme, o.host, o.port
+            );
+        }
+        Grant::WebSocketScheme(s) => {
+            let _ = write!(out, "net.websocket scheme={s}:");
+        }
         Grant::WebSocketLocalNetwork { loopback } => {
-            format!("net.websocket local-network loopback={loopback}")
+            let _ = write!(out, "net.websocket local-network loopback={loopback}");
         }
-        Grant::FsRead(p) => format!("fs.read {p}"),
-        Grant::FsWrite(p) => format!("fs.write {p}"),
-        Grant::SqliteOpen(p) => format!("sqlite.open {p}"),
-        Grant::EnvRead(n) => format!("env.read {n}"),
-        Grant::SecretKeep(n) => format!("secret.keep {n}"),
-        Grant::StorageKv(s) => format!("storage.kv {s}"),
+        Grant::FsRead(p) => {
+            let _ = write!(out, "fs.read {p}");
+        }
+        Grant::FsWrite(p) => {
+            let _ = write!(out, "fs.write {p}");
+        }
+        Grant::SqliteOpen(p) => {
+            let _ = write!(out, "sqlite.open {p}");
+        }
+        Grant::EnvRead(n) => {
+            let _ = write!(out, "env.read {n}");
+        }
+        Grant::SecretKeep(n) => {
+            let _ = write!(out, "secret.keep {n}");
+        }
+        Grant::StorageKv(s) => {
+            let _ = write!(out, "storage.kv {s}");
+        }
         Grant::NativeModule { module, ops } => match ops {
-            None => format!("native.module {module} ops=*"),
+            None => {
+                let _ = write!(out, "native.module {module} ops=*");
+            }
             Some(set) => {
-                let list: Vec<&str> = set.iter().map(String::as_str).collect();
-                format!("native.module {module} ops=[{}]", list.join(","))
+                let _ = write!(out, "native.module {module} ops=[");
+                for (i, op) in set.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(op);
+                }
+                out.push(']');
             }
         },
     }
+}
+
+/// Deterministic canonical string representation of a [`Grant`] for digests and diffs.
+pub fn canonical_grant_label(grant: &Grant) -> String {
+    let mut out = String::with_capacity(48);
+    write_canonical_grant_label(&mut out, grant);
+    out
 }

@@ -511,9 +511,8 @@ structure WellTyped (p : Program) : Prop where
   /-- A task names an action, which takes no parameters (the analyzer's
   `analyze-unknown-action`, `analyze-handler-arity`): a timer passes none. -/
   taskActions : ∀ t ∈ p.tasks, ∃ a, p.actions.find? (·.name == t.action) = .some a ∧ a.params = []
-  /-- A task's interval is a number literal (the compiler's
-  `lower-timer-literal`). -/
-  taskLiterals : ∀ t ∈ p.tasks, ∃ b, t.ms = .num b
+  /-- Only intervals evaluated before settlement must be literals. -/
+  taskLiterals : ∀ t ∈ p.tasks, t.armDelay ≠ true → ∃ b, t.ms = .num b
   /-- A gated task's gate and key are well typed (the compiler's
   `type-task-gate`, `type-task-key`; LLP 1092 D9). -/
   taskGates : ∀ t ∈ p.tasks, ∀ e ∈ t.gate.toList ++ t.key.toList, ∃ u, HasTy p (compScope p) [] e u

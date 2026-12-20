@@ -295,10 +295,8 @@ pub(super) fn embed(
 /// The app's entitlements apply only to its executable. Each nested image
 /// gets the same signing identity before the outer signature seals it.
 pub fn sign_frameworks(base: &Path, identity: &str, hardened: bool) -> Result<(), String> {
-    for path in super::sdk::entries(&base.join("Frameworks"))? {
-        if !path.extension().is_some_and(|e| e == "framework") {
-            return Err(format!("unexpected embedded code {}", path.display()));
-        }
+    for relative in exact_apple_stamp::stamp::nested_code(base).map_err(|e| e.message)? {
+        let path = base.join(relative);
         let mut args = strings(&["--force", "--sign", identity]);
         if hardened {
             args.extend(strings(&["--options", "runtime", "--timestamp"]));

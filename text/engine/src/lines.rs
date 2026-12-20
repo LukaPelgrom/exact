@@ -67,16 +67,11 @@ impl Settings {
     /// Whether the paragraph applies a part of the place rule: always, but
     /// in a development paragraph that leaves it out.
     #[inline(always)]
-    pub(crate) fn applies(&self, rule: PlaceRule) -> bool {
+    pub(crate) fn applies(&self, _rule: PlaceRule) -> bool {
         #[cfg(debug_assertions)]
-        {
-            self.omitted != Some(rule)
-        }
+        return self.omitted != Some(_rule);
         #[cfg(not(debug_assertions))]
-        {
-            let _ = rule;
-            true
-        }
+        true
     }
 }
 impl Default for Settings {
@@ -494,10 +489,7 @@ impl PreparedRef<'_> {
                     advance += f64::from(g.advance);
                 }
                 if has_spacing && cell.is_text() {
-                    advance += style.letter_spacing.to_f64();
-                    if cell.ch() == ' ' {
-                        advance += style.word_spacing.to_f64();
-                    }
+                    cell.add_spacing(&mut advance, style);
                 }
                 x += advance;
             }
@@ -988,6 +980,7 @@ pub struct LineJob {
     filtering_band: bool,
     regular_buf: Vec<usize>,
     emergency_buf: Vec<usize>,
+    paint_scratch: paint::PaintScratch,
     scan: Option<Scan>,
     synchronous: bool,
     render: Option<Render>,
@@ -1095,6 +1088,16 @@ impl Scan {
     }
 }
 impl LineJob {
+    pub(super) fn reset_for_walk(&mut self, start: usize) {
+        self.start = start;
+        self.block = LayoutUnit::ZERO;
+        self.continuation = start > 0;
+        self.filtering_band = false;
+        self.scan = None;
+        self.render = None;
+        self.probe_height = LayoutUnit::ZERO;
+    }
+
     pub fn next(
         &mut self,
         p: &Prepared,
@@ -1223,13 +1226,15 @@ impl LineJob {
                         {
                             b = BreakPoint::new(p.flow.byte(self.start + prefix), BreakKind::Soft);
                         }
+                        let tab_offset = tab_origin(left, right) - origin;
                         let mut paint =
-                            paint::PaintJob::new(p, self.start, b, self.block, origin, width);
+                            paint::PaintJob::new(p, self.start, b, self.block, origin, width)
+                                .with_scratch(core::mem::take(&mut self.paint_scratch));
                         paint.synchronous = self.synchronous;
-                        paint.tab_offset = tab_origin(left, right) - origin;
+                        paint.tab_offset = tab_offset;
                         self.render = Some(Render {
                             wrap_newline: false,
-                            tab_offset: paint.tab_offset,
+                            tab_offset,
                             origin,
                             width,
                             choices: vec![next],
@@ -1336,7 +1341,8 @@ impl LineJob {
                     b = BreakPoint::new(p.flow.byte(p.flow.index(b.byte()) - 1), BreakKind::Soft);
                 }
                 let mut paint =
-                    paint::PaintJob::new(p, self.start, b, self.block, render.origin, render.width);
+                    paint::PaintJob::new(p, self.start, b, self.block, render.origin, render.width)
+                        .with_scratch(core::mem::take(&mut self.paint_scratch));
                 paint.tab_offset = render.tab_offset;
                 paint.synchronous = self.synchronous;
                 paint
@@ -1351,6 +1357,7 @@ impl LineJob {
             let Poll::Ready((line, used)) = result else {
                 return Poll::Pending;
             };
+            self.paint_scratch = paint.take_scratch();
             render.paint = None;
             let fits = fits(used, render.width);
             match render.attempt {

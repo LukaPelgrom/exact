@@ -6,7 +6,7 @@ use exact_diag::Diagnostic;
 use exact_engine_api::{
     Engine, Measurement, Metrics, Platform, Reply, StyledPlatform, Verdict, DEFAULT_VIEWPORT,
 };
-use exact_plan::{asm::Asm, BindingKind, NodesId, Stdlib};
+use exact_plan::{asm::Asm, NodesId, Stdlib};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -142,9 +142,8 @@ pub(crate) fn navigation(plan: &Plan, site: NodesId, anchor: bool) -> bool {
     let handler = plan.handler(node.handlers.iter().next().unwrap());
     match handler.event {
         exact_plan::EventKind::Press if handler.args.len == 1 && anchor => {
-            let Some(href) = node.bindings.iter().map(|id| plan.binding(id)).find(|b| {
-                b.kind == BindingKind::Prop && b.id == exact_kernel_style::PropId::Href as u16
-            }) else {
+            let Some(href) = crate::plan::first_prop(plan, &node, exact_kernel_style::PropId::Href)
+            else {
                 return false;
             };
             let arg = plan.arg(handler.args.iter().next().unwrap());

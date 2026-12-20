@@ -1,7 +1,7 @@
 //! A solver may resume the placements it proved independent in its last layout.
 //! The bookmark owns no fragment. The accepted observation must still own that
 //! exact answer. Independent scroll rows can follow a change of port
-//! height or vertical padding without answering new layout questions.
+//! height or padding that preserves the width available to each row.
 use super::ObservedNode;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
@@ -121,7 +121,7 @@ impl Bookmarks {
             table.overlay(node, child)
         }
     }
-    // Only a vertical padding edit may carry the scroll proof into a
+    // Only a fixed padding edit may carry the scroll proof into a
     // new style epoch. Child edits still invalidate the saved run.
     pub fn restyle(
         &mut self,
@@ -134,7 +134,7 @@ impl Bookmarks {
             return;
         };
         if let Some(rows) = &mut mark.scroll {
-            if rows.epoch == tree.epoch(key) && only_vertical_padding(tree.style(key), next) {
+            if rows.epoch == tree.epoch(key) && only_fixed_padding(tree.style(key), next) {
                 rows.epoch = tree.turn();
                 return;
             }
@@ -143,7 +143,10 @@ impl Bookmarks {
     }
     pub fn remove(&mut self, arena: &FragmentArena, node: &NodeKey) {
         if let Some(mark) = self.0.as_mut().and_then(|table| table.remove(node)) {
-            arena.retire_values(mark.overlays)
+            arena.retire_values(mark.overlays);
+            if self.is_empty() {
+                self.0 = None;
+            }
         }
     }
     pub fn clear(&mut self, arena: &FragmentArena) {
@@ -156,17 +159,16 @@ impl Bookmarks {
     }
 }
 
-fn only_vertical_padding(old: &BoxStyle, next: &BoxStyle) -> bool {
-    let mut prior = old.clone();
-    for edge in [0, 2] {
-        for length in [old.padding[edge], next.padding[edge]] {
-            if !matches!(length, LengthValue::Px(px) if px.is_finite() && px >= 0.) {
-                return false;
-            }
+fn only_fixed_padding(old: &BoxStyle, next: &BoxStyle) -> bool {
+    for edge in 0..4 {
+        if (edge == 1 || edge == 3) && old.padding[edge] == next.padding[edge] {
+            continue;
         }
-        prior.padding[edge] = next.padding[edge];
+        if !old.padding[edge].is_nonneg_finite_px() || !next.padding[edge].is_nonneg_finite_px() {
+            return false;
+        }
     }
-    prior == *next
+    old.eq_ignoring(next, false, true)
 }
 
 impl Bookmark {
@@ -283,8 +285,8 @@ pub struct SavedChildren<'a> {
 }
 
 impl SavedChildren<'_> {
-    /// Only the height and vertical padding can change. A patch can have the same
-    /// size as the original and still need a different fragment.
+    /// Only the fixed height, its percentage basis and padding can change.
+    /// The solver proved that no child depends on that basis when it saved the rows.
     pub fn resized_scroll(&self) -> Option<(ChildList, Baselines, ScrollContent)> {
         let mark = self.mark;
         let &ScrollRows {
@@ -293,10 +295,13 @@ impl SavedChildren<'_> {
             epoch,
         } = mark.scroll.as_deref()?;
         let obs = self.state.caches.observation(&self.node)?;
+        // A parent may keep its placement while this port publishes new rows.
+        // The replacement can supply the next move only if it owns this bookmark.
+        let replacement = self.state.patched_live.get(&self.node);
         if obs.accepted() != Some(mark.fragment)
             || obs.run_serial != mark.serial
             || obs.has_patched_descendant
-            || self.state.patched_live.contains_key(&self.node)
+            || replacement.is_some_and(|(live, _)| *live != mark.fragment)
             || mark.first != usize::MAX
             || !mark.overlays.is_empty()
         {
@@ -316,6 +321,7 @@ impl SavedChildren<'_> {
             }
             let mut prior = arena.space(f.key.0);
             prior.fixed[1] = next.fixed[1];
+            prior.percent_basis[1] = next.percent_basis[1];
             if matches!(
                 (prior.available[1], next.available[1]),
                 (Available::Definite(_), Available::Definite(_))
@@ -326,15 +332,22 @@ impl SavedChildren<'_> {
         })?;
         if changed {
             let style = self.tree.style(self.node);
-            let [top, _, bottom, _] = resolve_signed_edges(
+            let [top, right, bottom, left] = resolve_nonneg_edges(
                 &style.padding,
                 next.percent_basis[0],
                 self.tree.calc_table(),
             )
             .ok()?;
+            // Compare resolved deltas, since adding the two sides can saturate.
+            // Each row stays inside the content width. Its trailing flow edge
+            // includes the opposite padding, so its horizontal range is unchanged.
+            let dx = left - padding.left;
+            if dx != padding.right - right {
+                return None;
+            }
             let dy = top - padding.top;
             content.adjust_vertical_padding(dy, bottom - padding.bottom)?;
-            children.shift_y_from(arena, 0, dy);
+            children.shift_from(arena, 0, LayoutPoint { x: dx, y: dy });
             baselines.first = baselines.first.map(|y| y + dy);
             baselines.last = baselines.last.map(|y| y + dy);
         }
@@ -398,6 +411,9 @@ impl SavedChildren<'_> {
     /// Reads a part of the retained overlays. Whether none is left; none where one is no
     /// child the layout placed there.
     fn read_part(&self, saved: &mut Saved) -> Option<bool> {
+        if self.mark.overlays.is_empty() {
+            return Some(true);
+        }
         let state = self.state;
         let old_children = state.arena.with(self.mark.fragment, |f| f.children.clone());
         let children = self.tree.children(self.node);
@@ -612,3 +628,7 @@ impl crate::job::JobState {
         Some(work)
     }
 }
+
+#[cfg(test)]
+#[path = "children_tests.rs"]
+mod tests;

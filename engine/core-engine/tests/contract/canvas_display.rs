@@ -16,11 +16,15 @@ fn seeded_canvas_display_tracks_the_published_revision() {
     let plan = contract::compile(
         r#"component App:
   state target = "before"
+  state label = "Find"
   action rename:
+    if target == "after":
+      label = "Found"
     target = "after"
   view:
     canvas surface=chart(1) width=120 height=80:
-      button "Find" id=target testId="find" press=rename
+      button id=target testId="find" press=rename:
+        text label
 "#,
     )
     .unwrap();
@@ -28,7 +32,13 @@ fn seeded_canvas_display_tracks_the_published_revision() {
     let mut engine = CoreDrawing::new(core, DrawSession::new(1).advance(), &["chart"], 1.).unwrap();
     let mut display = TerminalCompanion::default();
     engine.open("/").unwrap();
-    let initial = take(&mut engine, &mut display);
+    let mut bindings = Vec::new();
+    let initial = engine
+        .take_canvas_with_bindings(&mut display, &Default::default(), &mut bindings)
+        .unwrap()
+        .expect("canvas revision without host providers");
+    assert!(bindings.is_empty());
+    assert_eq!(display.revision, initial.scene.header.revision);
     let (&node, _) = display
         .nodes
         .iter()
@@ -57,6 +67,17 @@ fn seeded_canvas_display_tracks_the_published_revision() {
         engine.acknowledge_canvas(&painted.acknowledgement),
         Verdict::Accepted
     );
+    #[cfg(exact_native)]
+    {
+        // Native scenes carry companion metadata on the next visible change.
+        assert!(engine
+            .take_canvas_with_display(&mut display)
+            .unwrap()
+            .is_none());
+        assert_eq!(display.nodes[&node].id.as_deref(), Some("before"));
+        assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+        assert_eq!(engine.run(), Verdict::Accepted);
+    }
     let renamed = take(&mut engine, &mut display);
     assert_eq!(display.nodes[&node].id.as_deref(), Some("after"));
     assert_eq!(

@@ -140,13 +140,15 @@
   root.addEventListener('focusout', event => leave(event, true));
   for (const type of ['pointerdown', 'pointercancel', 'scroll', 'close'])
     root.addEventListener(type, dismiss, true);
+  root.addEventListener('beforetoggle', event => {
+    if (current && event.newState === 'open' && event.target !== current.tip && event.target.popover === 'auto') dismiss();
+  }, true);
   root.addEventListener('keydown', event => {
     /*keydown{*/if (current) dismiss();/*}else{*/if (event.key !== 'Escape' || !current) return;
     if (current.tip.matches(':popover-open')) event.preventDefault();
     dismiss();/*}keydown*/
   }, true);
-  for (const type of ['blur', 'pagehide']) window.addEventListener(type, dismiss);
+  for (const type of ['blur', 'pagehide', 'scroll']) window.addEventListener(type, dismiss);
   window.addEventListener('resize', /*follow{*/follow/*}else{*/dismiss/*}follow*/);
   /*follow{*/window.visualViewport?.addEventListener('resize', follow);/*}else{*//*}follow*/
-  window.addEventListener('scroll', dismiss);
 }

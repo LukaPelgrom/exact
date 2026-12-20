@@ -1,4 +1,5 @@
 use crate::lex::{Tok, TokKind};
+use std::borrow::Cow;
 
 pub(crate) fn is_foreign_global(name: &str) -> bool {
     matches!(
@@ -108,7 +109,7 @@ pub(crate) fn is_forbidden_builtin_specifier(spec: &str) -> bool {
         )
 }
 
-pub(crate) fn is_continuation(kind: &TokKind) -> bool {
+pub(crate) fn is_continuation(kind: &TokKind<'_>) -> bool {
     matches!(
         kind,
         TokKind::Dot
@@ -121,8 +122,8 @@ pub(crate) fn is_continuation(kind: &TokKind) -> bool {
 
 const MAX_CONST_EXPR_DEPTH: usize = 64;
 
-pub(crate) enum ConstStrEval {
-    Value(String),
+pub(crate) enum ConstStrEval<'a> {
+    Value(Cow<'a, str>),
     Dynamic,
     TooDeep,
 }
@@ -130,16 +131,27 @@ pub(crate) enum ConstStrEval {
 /// Evaluates a constant string atom (`"x"`, `` `x` ``, `` `${"a"}b` ``, or `(<const-str-expr>)`)
 /// starting at `tokens[*idx]`, advancing `*idx` past it on success. Bounded by
 /// `MAX_CONST_EXPR_DEPTH` so pathological parenthesized nesting cannot exhaust the stack.
-fn eval_const_string_atom(tokens: &[Tok], idx: &mut usize, depth: usize) -> ConstStrEval {
+fn eval_const_string_atom<'a>(
+    tokens: &'a [Tok<'a>],
+    idx: &mut usize,
+    depth: usize,
+) -> ConstStrEval<'a> {
     if depth > MAX_CONST_EXPR_DEPTH {
         return ConstStrEval::TooDeep;
     }
     match tokens.get(*idx).map(|t| &t.kind) {
         Some(TokKind::Str(s)) => {
             *idx += 1;
-            ConstStrEval::Value(s.clone())
+            ConstStrEval::Value(Cow::Borrowed(s.as_ref()))
         }
         Some(TokKind::TemplateStart) => {
+            if let (Some(TokKind::Str(chunk)), Some(TokKind::TemplateEnd)) = (
+                tokens.get(*idx + 1).map(|t| &t.kind),
+                tokens.get(*idx + 2).map(|t| &t.kind),
+            ) {
+                *idx += 3;
+                return ConstStrEval::Value(Cow::Borrowed(chunk.as_ref()));
+            }
             let mut at = *idx + 1;
             let mut out = String::new();
             loop {
@@ -165,7 +177,7 @@ fn eval_const_string_atom(tokens: &[Tok], idx: &mut usize, depth: usize) -> Cons
                     }
                     Some(TokKind::TemplateEnd) => {
                         *idx = at + 1;
-                        return ConstStrEval::Value(out);
+                        return ConstStrEval::Value(Cow::Owned(out));
                     }
                     _ => return ConstStrEval::Dynamic,
                 }
@@ -189,11 +201,11 @@ fn eval_const_string_atom(tokens: &[Tok], idx: &mut usize, depth: usize) -> Cons
 }
 
 /// Evaluates constant `+` concatenations of string/template/parenthesized atoms.
-pub(crate) fn eval_const_string_expr(
-    tokens: &[Tok],
+pub(crate) fn eval_const_string_expr<'a>(
+    tokens: &'a [Tok<'a>],
     idx: &mut usize,
     depth: usize,
-) -> ConstStrEval {
+) -> ConstStrEval<'a> {
     if depth > MAX_CONST_EXPR_DEPTH {
         return ConstStrEval::TooDeep;
     }
@@ -208,17 +220,17 @@ pub(crate) fn eval_const_string_expr(
             ConstStrEval::Value(v) => v,
             other => return other,
         };
-        out.push_str(&rhs);
+        out.to_mut().push_str(&rhs);
     }
     *idx = at;
     ConstStrEval::Value(out)
 }
 
 /// Finds the matching `RBracket` for `LBracket` at `open_idx`, returning `(eval, close_idx)`.
-pub(crate) fn inspect_bracket_key(
-    tokens: &[Tok],
+pub(crate) fn inspect_bracket_key<'a>(
+    tokens: &'a [Tok<'a>],
     open_idx: usize,
-) -> Option<(ConstStrEval, usize)> {
+) -> Option<(ConstStrEval<'a>, usize)> {
     if !matches!(
         tokens.get(open_idx).map(|t| &t.kind),
         Some(TokKind::LBracket)
@@ -251,7 +263,7 @@ pub(crate) fn inspect_bracket_key(
 }
 
 /// Finds the matching `RParen` for `LParen` at `open_idx`.
-pub(crate) fn find_matching_rparen(tokens: &[Tok], open_idx: usize) -> Option<usize> {
+pub(crate) fn find_matching_rparen(tokens: &[Tok<'_>], open_idx: usize) -> Option<usize> {
     if !matches!(tokens.get(open_idx).map(|t| &t.kind), Some(TokKind::LParen)) {
         return None;
     }
@@ -276,7 +288,7 @@ pub(crate) fn find_matching_rparen(tokens: &[Tok], open_idx: usize) -> Option<us
 /// Includes `RBrace` and `Regex` receivers (`function(){}[k]`, `/a/[k]`) while distinguishing
 /// `for (... of [arr])`, `yield [arr]`, and async-context `await [arr]` from receiver variables.
 pub(crate) fn is_computed_member_bracket(
-    tokens: &[Tok],
+    tokens: &[Tok<'_>],
     open_idx: usize,
     in_for_of_lhs: bool,
     in_async_context: bool,
@@ -308,7 +320,7 @@ pub(crate) fn is_computed_member_bracket(
                             .checked_sub(1)
                             .is_some_and(|j| matches!(tokens[j].kind, TokKind::Dot | TokKind::OptDot));
                         matches!(&tokens[b].kind, TokKind::RBracket | TokKind::RBrace | TokKind::RParen)
-                            || matches!(&tokens[b].kind, TokKind::Ident(lhs) if b_dot || !matches!(lhs.as_str(),
+                            || matches!(&tokens[b].kind, TokKind::Ident(lhs) if b_dot || !matches!(lhs.as_ref(),
                                 "typeof" | "void" | "delete" | "new" | "in" | "instanceof"
                                 | "return" | "throw" | "yield" | "await" | "const" | "let" | "var" | "of"))
                     });
@@ -321,7 +333,7 @@ pub(crate) fn is_computed_member_bracket(
                 return !in_async_context;
             }
             !matches!(
-                id.as_str(),
+                id.as_ref(),
                 "const"
                     | "let"
                     | "var"
@@ -349,12 +361,12 @@ pub(crate) fn is_computed_member_bracket(
 /// `[Num]`, `[+x]`/`[-x]`/`[~x]` (`x` is `Num` or `Ident`), `[x | Num]`, `[x & Num]`, or
 /// `[x >>> Num]`. Rejects all conditionals, logical/nullish operators, commas, and strings.
 pub(crate) fn is_provably_numeric_bracket(
-    tokens: &[Tok],
+    tokens: &[Tok<'_>],
     open_idx: usize,
     close_idx: usize,
 ) -> bool {
     let slice = &tokens[(open_idx + 1)..close_idx];
-    let is_atom = |t: &Tok| matches!(t.kind, TokKind::Num | TokKind::Ident(_));
+    let is_atom = |t: &Tok<'_>| matches!(t.kind, TokKind::Num | TokKind::Ident(_));
     match slice {
         [a] => matches!(a.kind, TokKind::Num),
         [op, a] => matches!(op.kind, TokKind::Other('+' | '-' | '~')) && is_atom(a),
@@ -376,14 +388,17 @@ pub(crate) fn is_provably_numeric_bracket(
 
 /// Extracts static property name after `tokens[i]` from `.prop`, `?.prop`, `[<const-str>]`,
 /// or `?.[<const-str>]`, returning `(prop_name, next_token_index, end_byte)`.
-pub(crate) fn static_member_after(tokens: &[Tok], i: usize) -> Option<(String, usize, usize)> {
+pub(crate) fn static_member_after<'a>(
+    tokens: &'a [Tok<'a>],
+    i: usize,
+) -> Option<(Cow<'a, str>, usize, usize)> {
     match tokens.get(i + 1).map(|t| &t.kind) {
         Some(TokKind::Dot) => match tokens.get(i + 2) {
             Some(Tok {
                 kind: TokKind::Ident(m),
                 end,
                 ..
-            }) => Some((m.clone(), i + 3, *end)),
+            }) => Some((Cow::Borrowed(m.as_ref()), i + 3, *end)),
             _ => None,
         },
         Some(TokKind::OptDot) => match tokens.get(i + 2) {
@@ -391,7 +406,7 @@ pub(crate) fn static_member_after(tokens: &[Tok], i: usize) -> Option<(String, u
                 kind: TokKind::Ident(m),
                 end,
                 ..
-            }) => Some((m.clone(), i + 3, *end)),
+            }) => Some((Cow::Borrowed(m.as_ref()), i + 3, *end)),
             Some(Tok {
                 kind: TokKind::LBracket,
                 ..
@@ -416,21 +431,25 @@ pub(crate) fn static_member_after(tokens: &[Tok], i: usize) -> Option<(String, u
 }
 
 /// Whether `LBrace` at `tokens[i]` starts an object literal rather than a statement/function/class block.
-pub(crate) fn brace_opens_object_literal(tokens: &[Tok], i: usize, pending_fn_brace: bool) -> bool {
+pub(crate) fn brace_opens_object_literal(
+    tokens: &[Tok<'_>],
+    i: usize,
+    pending_fn_brace: bool,
+) -> bool {
     if pending_fn_brace || i == 0 {
         return false;
     }
     match &tokens[i - 1].kind {
         TokKind::LParen | TokKind::LBracket => true,
         TokKind::Other('=' | ',' | ':' | '?' | '&' | '|' | '!') => true,
-        TokKind::Ident(id) if matches!(id.as_str(), "return" | "throw" | "yield" | "await") => true,
+        TokKind::Ident(id) if matches!(id.as_ref(), "return" | "throw" | "yield" | "await") => true,
         _ => false,
     }
 }
 
 /// Whether the token sequence starting at `pos` is a JavaScript assignment or update operator
 /// (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `**=`, `<<=`, `>>=`, `&&=`, `||=`, `??=`, `>>>=`, `++`, `--`).
-fn is_assignment_op_at(tokens: &[Tok], pos: usize) -> bool {
+fn is_assignment_op_at(tokens: &[Tok<'_>], pos: usize) -> bool {
     let k0 = tokens.get(pos).map(|t| &t.kind);
     let k1 = tokens.get(pos + 1).map(|t| &t.kind);
     let k2 = tokens.get(pos + 2).map(|t| &t.kind);
@@ -476,7 +495,7 @@ fn is_assignment_op_at(tokens: &[Tok], pos: usize) -> bool {
 /// Whether `tokens[start_idx]` is enclosed at any nesting depth inside an object or array
 /// destructuring assignment target (`({ window } = x)`, `({ a: { window } } = x)`,
 /// `({ a: { window }, b = function(){;} } = x)`, `[window] = x`, `for ({ window } of xs)`).
-fn is_inside_destructuring_target(tokens: &[Tok], start_idx: usize) -> bool {
+fn is_inside_destructuring_target(tokens: &[Tok<'_>], start_idx: usize) -> bool {
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut paren_depth = 0usize;
@@ -552,7 +571,7 @@ fn is_inside_destructuring_target(tokens: &[Tok], start_idx: usize) -> bool {
 
 /// Whether replacing `tokens[start_idx..end_idx]` with a call-expression trap would land
 /// on a JavaScript assignment, update, or destructuring target (emitting invalid syntax).
-pub(crate) fn is_assignment_target(tokens: &[Tok], start_idx: usize, end_idx: usize) -> bool {
+pub(crate) fn is_assignment_target(tokens: &[Tok<'_>], start_idx: usize, end_idx: usize) -> bool {
     if start_idx > 0 && matches!(tokens[start_idx - 1].kind, TokKind::PrefixUpdate) {
         return true;
     }

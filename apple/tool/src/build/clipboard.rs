@@ -33,6 +33,76 @@ pub fn register(prefix: &str, header: &mut String, registry: &mut String) {
     *registry += &format!("let takeClipboardWrites = {prefix}take_clipboard\n");
 }
 
+/// Compile and link a Swift 6 adapter static archive (plus `ExactModules` when not already
+/// built by another attached package) into `out`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::build) fn attach_swift_adapter(
+    out: &Path,
+    sdk: &str,
+    triple: &str,
+    swift_cache_root: &Path,
+    has_exact_modules: bool,
+    adapter_module: &str,
+    extra_include: Option<&Path>,
+    adapter_sources: Vec<PathBuf>,
+    args: &mut Vec<String>,
+    link: Option<&mut Vec<String>>,
+) -> Result<()> {
+    let flags = if link.is_some() {
+        native_views::reuse::cache_flags(swift_cache_root)?
+    } else {
+        vec![]
+    };
+    let mut modules: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    if !has_exact_modules {
+        modules.push((
+            "ExactModules",
+            vec![root().join("modules/apple-runtime/ExactModules.swift")],
+        ));
+    }
+    modules.push((adapter_module, adapter_sources));
+    for (module, sources) in modules {
+        let archive = out.join(format!("lib{module}.a"));
+        let module_dir = if link.is_some() && module == adapter_module {
+            native_views::reuse::sdk_directory(out, module, args)?
+        } else {
+            out.to_path_buf()
+        };
+        let mut command = swift_link::optimized_module(module, "6", sdk, triple);
+        if let Some(include) = extra_include {
+            command.extend(strings(&["-I", &include.display().to_string()]));
+        }
+        command.extend(strings(&[
+            "-I",
+            &out.display().to_string(),
+            "-emit-library",
+            "-static",
+        ]));
+        swift_link::emit_module(&mut command, &module_dir, module);
+        command.extend_from_slice(&flags);
+        if link.is_some() && module == "ExactModules" {
+            command.push("-enable-library-evolution".into());
+            swift_link::emit_interface(&mut command, out, module);
+        }
+        command.extend(sources.iter().map(|s| s.display().to_string()));
+        command.extend(["-o".into(), archive.display().to_string()]);
+        run_swift(&command, swift_cache_root)?;
+    }
+    if let Some(include) = extra_include {
+        args.extend(strings(&["-I", &include.display().to_string()]));
+    }
+    let linker = link.unwrap_or(args);
+    linker.extend(strings(&[
+        "-L",
+        &out.display().to_string(),
+        &format!("-l{adapter_module}"),
+    ]));
+    if !has_exact_modules {
+        linker.push("-lExactModules".into());
+    }
+    Ok(())
+}
+
 pub fn attach(
     out: &Path,
     sdk: &str,
@@ -51,71 +121,16 @@ pub fn attach(
     )
     .map_err(|e| e.to_string())?;
     fs::write(&generated, schema.content).map_err(|e| format!("{}: {e}", generated.display()))?;
-    let flags = if link.is_some() {
-        native_views::reuse::cache_flags(swift_cache_root)?
-    } else {
-        vec![]
-    };
-    for (module, sources) in [
-        (
-            "ExactModules",
-            vec![root().join("modules/apple-runtime/ExactModules.swift")],
-        ),
-        (
-            "ExactClipboardAdapter",
-            vec![generated, package.join("ExactClipboard.swift")],
-        ),
-    ] {
-        let archive = out.join(format!("lib{module}.a"));
-        let module_dir = if link.is_some() && module == "ExactClipboardAdapter" {
-            native_views::reuse::sdk_directory(out, module, args)?
-        } else {
-            out.to_path_buf()
-        };
-        let module_path = module_dir.join(format!("{module}.swiftmodule"));
-        let mut command = strings(&[
-            "swiftc",
-            "-parse-as-library",
-            "-Osize",
-            "-whole-module-optimization",
-            "-swift-version",
-            "6",
-            "-module-name",
-            module,
-            "-sdk",
-            sdk,
-            "-target",
-            triple,
-            "-I",
-            &include.display().to_string(),
-            "-I",
-            &out.display().to_string(),
-            "-emit-library",
-            "-static",
-            "-emit-module",
-            "-emit-module-path",
-            &module_path.display().to_string(),
-        ]);
-        command.extend_from_slice(&flags);
-        if link.is_some() && module == "ExactModules" {
-            command.extend([
-                "-enable-library-evolution".into(),
-                "-emit-module-interface-path".into(),
-                out.join("ExactModules.swiftinterface")
-                    .display()
-                    .to_string(),
-            ]);
-        }
-        command.extend(sources.iter().map(|s| s.display().to_string()));
-        command.extend(["-o".into(), archive.display().to_string()]);
-        run_swift(&command, swift_cache_root)?;
-    }
-    args.extend(strings(&["-I", &include.display().to_string()]));
-    link.unwrap_or(args).extend(strings(&[
-        "-L",
-        &out.display().to_string(),
-        "-lExactClipboardAdapter",
-        "-lExactModules",
-    ]));
-    Ok(())
+    attach_swift_adapter(
+        out,
+        sdk,
+        triple,
+        swift_cache_root,
+        false,
+        "ExactClipboardAdapter",
+        Some(&include),
+        vec![generated, package.join("ExactClipboard.swift")],
+        args,
+        link,
+    )
 }

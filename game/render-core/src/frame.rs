@@ -353,9 +353,6 @@ impl Renderer {
                 geometry.scopes.insert(ScopeKey(batch.scope));
             }
         }
-        if self.fault(RenderFault::GeometryUserSet) && !self.tracks_view_geometry() {
-            self.track_view_geometry();
-        }
         let faults = [
             self.fault(RenderFault::GeometryUsersRebuilt),
             self.fault(RenderFault::GeometryUserSetKept),
@@ -392,6 +389,7 @@ impl Renderer {
         } else if self.gpu.zero_base.has_groups() {
             self.gpu.zero_base.release_groups(&mut w);
         }
+        let mut scene_pixels = facts.pixels;
         // Each texture a pass of this frame drew, and the matrix it drew through.
         let mut drawn: Vec<(&'static str, [f32; 16])> = Vec::new();
         for (n, pass) in passes.iter().enumerate() {
@@ -507,8 +505,17 @@ impl Renderer {
             for float in matrix {
                 put_u32(float.to_bits());
             }
+            // Fractional effects read the scene's viewport. A final presentation
+            // pass uses the display's pixel centres.
+            if !FIXED && pass.name == "post.scene" {
+                scene_pixels = size;
+            }
             let globals_size = if pass.post.is_some() {
-                facts.pixels
+                if matches!(pass.target, PassTarget::View) {
+                    facts.pixels
+                } else {
+                    scene_pixels
+                }
             } else if matches!(pass.camera, PassCamera::Screen) {
                 size
             } else if let Some(pixel) = self.pixel.as_ref().filter(|_| facts.pixel.is_some()) {
@@ -519,9 +526,7 @@ impl Renderer {
                 } else {
                     size
                 }
-            } else if matches!(pass.target, PassTarget::View)
-                || matches!(pass.name, "post.scene" | "post.depth")
-            {
+            } else if matches!(pass.target, PassTarget::View) {
                 math.virtual_size()
             } else {
                 size

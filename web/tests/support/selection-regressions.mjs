@@ -2,6 +2,58 @@ import {fixtureReady} from './browser.mjs';
 import {expect, test} from 'bun:test';
 
 export function registerSelectionRegressions({mode, app, column, page, key, activeTestId, read, readLog, press, patch}) {
+  const editor = binding => app + `  state shown = true
+  state events = ""
+  state draft = ""
+  action edit(value: string):
+    draft = value
+  action hide:
+    shown = false
+  action leave:
+    events = events + "blur"
+  action exit:
+    events = events + " out"
+${column}      head title=(shown ? "Edit  draft" : "Saved") description=(shown ? "Editing" : "Done")
+      button "Hide" press=hide
+      if shown:
+        input aria-label="Draft" blur=leave focusout=exit${binding}
+      text draft testId="draft"
+` + readLog;
+  const bound = ' value=draft input=edit';
+  for (const binding of ['', bound]) {
+    test(`${mode} removing a focused ${binding ? 'bound' : 'plain'} input delivers blur once after the patch`, async () => {
+      await page(mode, editor(binding), async p => {
+        const result = await p.evaluate(`(async () => {
+          const field = document.querySelector('input');
+          const log = document.querySelector('[data-testid=events]');
+          field.focus();
+          const work = document.body.turnWork, start = work?.turns;
+          document.querySelector('button').click();
+          const sync = [field.isConnected, log.textContent];
+          await Promise.resolve();
+          return [sync, log.textContent, document.title, document.querySelector('meta[name=description]').content,
+            work ? work.turns - start : null];
+        })()`);
+        expect(result).toEqual([[false, ''], 'blur out', 'Saved', 'Done', mode === 'development' ? 3 : null]);
+      });
+    });
+  }
+
+  test(`${mode} typing leaves unchanged document metadata alone`, async () => {
+    await page(mode, editor(bound), async p => {
+      await p.evaluate(`{
+        document.querySelector('input').focus();
+        window.writes = [];
+        new MutationObserver(records => writes.push(...records.map(r => r.target.nodeName)))
+          .observe(document.head, {subtree:true, childList:true, attributes:true, characterData:true});
+      }`);
+      await p.send('Input.insertText', {text:'a'});
+      await p.send('Input.insertText', {text:'b'});
+      expect(await p.evaluate("document.querySelector('[data-testid=draft]').textContent")).toBe('ab');
+      expect(await p.evaluate('writes')).toEqual([]);
+    });
+  });
+
   test(`${mode} calendar edits update a live heading and keep the field's bounds`, async () => {
     const source = `component App:
   state day = "2026-01-01"

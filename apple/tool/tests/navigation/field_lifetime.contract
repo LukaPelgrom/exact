@@ -37,5 +37,5 @@ component App:
               text "Assign"
             button press=earlier aria-label="Earlier" width=96 height=44:
               text "Earlier"
-            input type="password" value=secret input=remember aria-label="Secret"
+            input type="password" value=secret input=remember aria-label="Secret" position="absolute" bottom=0 left=0 width=224 height=44
             text `Private length: ${secret.length}` width=240 height=32

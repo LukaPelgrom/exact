@@ -85,20 +85,7 @@ impl Fixture {
     }
 
     pub fn sign(&self, payload: &str) -> Vec<u8> {
-        let public_key = self.key.public_key().as_ref().try_into().unwrap();
-        encode_envelope(
-            payload,
-            &[SignatureEntry {
-                key_id: key_id(&public_key),
-                signature: self
-                    .key
-                    .sign(payload.as_bytes())
-                    .as_ref()
-                    .try_into()
-                    .unwrap(),
-            }],
-        )
-        .into_bytes()
+        sign_with(&self.key, payload)
     }
 
     pub fn open(&self) -> Delivery {
@@ -247,6 +234,16 @@ impl Fixture {
     pub fn blob_path(&self, data: &[u8]) -> PathBuf {
         self.dir.path().join("blobs").join(sha256_hex(data))
     }
+}
+
+/// `payload` in an envelope that carries the signature of `key` alone.
+pub fn sign_with(key: &Ed25519KeyPair, payload: &str) -> Vec<u8> {
+    let public_key = key.public_key().as_ref().try_into().unwrap();
+    let signature = SignatureEntry {
+        key_id: key_id(&public_key),
+        signature: key.sign(payload.as_bytes()).as_ref().try_into().unwrap(),
+    };
+    encode_envelope(payload, &[signature]).into_bytes()
 }
 
 pub fn schema() -> Schema {

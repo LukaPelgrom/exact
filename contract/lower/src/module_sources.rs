@@ -111,6 +111,9 @@ impl Lowerer<'_> {
                 let headers: Vec<(&str, &str)> = (f.headers.iter())
                     .map(|(n, v)| (n.as_str(), v.as_str()))
                     .collect();
+                if let Some(field) = &f.refusal {
+                    self.b.refusal(id, field);
+                }
                 self.b.fetch(
                     id,
                     &f.method,

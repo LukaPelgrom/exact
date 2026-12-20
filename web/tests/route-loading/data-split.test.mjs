@@ -6,7 +6,7 @@
 // press held while the modules load sends what its fields held when it was pressed and keeps
 // what it wrote into them, and a press held for a fetch that fails is refused while the next
 // press fetches again and lands once (LLP 1177.022 I1, I2). A navigation waiting for its
-// route's module is dropped when a Back or a later replace supersedes it. A cold entry reads
+// route's module is dropped when Back or a new visit supersedes it. A cold entry reads
 // its query as the monolithic publication does, and an app that only reads data splits and
 // navigates the same way, drawing both branches of its item route and a home branch on a query
 // that names a route. A stack view whose `notfound` screen the compiler wrote draws both
@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import {afterAll, beforeAll, test} from 'bun:test';
 import {createHash} from 'node:crypto';
 import {mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
-import {join, resolve} from 'node:path';
+import {join, relative, resolve} from 'node:path';
 import {policyOf, withPublicationHost} from './publication-host.mjs';
 import {suiteBrowser} from '../../../tools/browser/launch.mjs';
 
@@ -54,11 +54,54 @@ beforeAll(async () => {
   publisher = messages.find(m => m.target?.name === 'cold-entries' && m.executable)?.executable;
   work = realpathSync(mkdtempSync(join(root, 'target/data-split-')));
   for (const [name, app] of [['notes', 'apps/notes'], ['routes', 'apps/web-fixture/routes'],
-    ['read', 'web/tests/route-loading/read-routes'], ['stack', 'web/tests/route-loading/stack-routes']]) {
+    ['search', 'web/tests/route-loading/search'], ['read', 'web/tests/route-loading/read-routes'], ['stack', 'web/tests/route-loading/stack-routes']]) {
     sites[name] = publish(name, app);
     sites[name + 'Whole'] = publish(name + '-whole', app, false);
     assert.equal(sites[name].regions.data, true, name);
     assert.equal(sites[name + 'Whole'].regions, undefined, name);
+  }
+  const app = mkdtempSync(join(work, 'tools-'));
+  writeFileSync(join(app, 'app.json'), JSON.stringify({app: {id: 'test.route.tools', name: 'Tools'}}));
+  const tools = `routes nav:
+  home "/" render=build
+  research "/research" render=build
+  appraisal "/appraisal" render=build
+  solo "/solo" render=build
+  catalog "/catalog" render=build
+  extra "/extra" render=build
+  list "/list" render=build
+  help "/help" render=build
+component App:
+  state count = 0
+  derive page = top(nav).name
+  derive valuation = page == "research" || page == "appraisal"
+  action visit(url: string):
+    count = count + 1
+    nav = push(nav, url)
+  action edit:
+    nav = replace(nav, "/?q=edit")
+  view:
+    column:
+      text count.toString() testId="count"
+      text searchParam(top(nav), "q") testId="query"
+      button "Edit" press=edit testId="edit"
+      button "Next" press=visit("/solo") testId="next"
+      link href="/solo" testId="plain":
+        text "Plain"
+      link href="/solo" press=visit("/solo") testId="link":
+        text "Visit"
+      button "Research" press=visit("/research") testId="research"
+      if top(nav).name == "solo":
+        text "Solo" testId="solo"
+${Array.from({length: 20}, (_, i) => '        text "Solo row ' + i + '"').join('\n')}
+      if valuation:
+        text page testId="value"
+${Array.from({length: 330}, (_, i) => '        text "Valuation workspace entry number ' + i + '"').join('\n')}
+`;
+  for (const name of ['tools', 'form']) {
+    const field = name === 'form' ? '      input blur=edit aria-label="Query"\n' : '';
+    writeFileSync(join(app, 'app.contract'), tools.replace('      text count', field + '      text count'));
+    sites[name] = publish(name, relative(root, app));
   }
 }, 300000);
 afterAll(() => { if (work) rmSync(work, {force: true, recursive: true}); });
@@ -202,13 +245,35 @@ async function savedBetween(browser, seed) {
   return reading;
 }
 
+async function clickCounts(browser, seed) {
+  await withPublicationHost(sites.read.out, async origin => {
+    const {page, errors} = await openPage(browser);
+    await seed?.(page);
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/regions/**', async route => { await held; await route.fallback(); });
+    await page.goto(origin, {waitUntil: 'domcontentloaded'});
+    const button = page.getByTestId('clear');
+    await button.dblclick();
+    await button.press('Space');
+    release();
+    await page.waitForFunction(() => document.querySelector('[data-testid=clicks]').textContent.length === 3);
+    await button.click();
+    await button.press('Space');
+    assert.deepEqual(errors, []);
+    const counts = await page.getByTestId('clicks').textContent();
+    assert.equal(counts, seed ? '00010' : '12010');
+    await page.close();
+  });
+}
+
 // On a held home, types `A` into the draft, presses Clear, then, when `next`, presses the
 // destination field with no edit between, and releases the modules: what the draft holds after
 // activation.
 async function clearedEarly(browser, seed, next = false) {
   let reading;
   await withPublicationHost(sites.read.out, async origin => {
-    const {page, errors, modules} = await openPage(browser);
+    const {page, errors} = await openPage(browser);
     await serveItems(page);
     await seed?.(page);
     let release;
@@ -219,9 +284,10 @@ async function clearedEarly(browser, seed, next = false) {
     await page.keyboard.type('A');
     await page.getByTestId('clear').click();
     if (next) await page.getByTestId('destination').click();
+    await page.getByTestId('clear').evaluate(button =>
+      button.addEventListener('click', () => { window.clearReplayed = true; }, {once: true}));
     release();
-    for (let wait = 0; wait < 200 && modules.length < 2; wait++) await page.waitForTimeout(50);
-    await page.waitForTimeout(800);
+    await page.waitForFunction(() => window.clearReplayed);
     reading = {value: await page.getByTestId('draft').inputValue(), errors};
     await page.close();
   });
@@ -229,7 +295,7 @@ async function clearedEarly(browser, seed, next = false) {
 }
 
 // From `/about`, pushes `/items/a` while the item module is held, replaces the URL with
-// `/about?q=1` and then `/about`, and releases the module: where the page is, what it draws,
+// `/people/b` and then `/about`, and releases the module: where the page is, what it draws,
 // and where Back goes. A retried push reads the destination when it runs, so the field holds
 // `/items/a` again by then, without a press.
 async function replacedWhileOpening(browser, seed) {
@@ -252,8 +318,8 @@ async function replacedWhileOpening(browser, seed) {
     await page.waitForURL(`${origin}about`);
     await to('/items/a', 'push');
     await fetching;
-    await to('/about?q=1', 'replaceTo');
-    await page.waitForURL(`${origin}about?q=1`);
+    await to('/people/b', 'replaceTo');
+    await page.waitForURL(`${origin}people/b`);
     await to('/about', 'replaceTo');
     await page.waitForURL(`${origin}about`);
     await page.getByTestId('destination').fill('/items/a');
@@ -348,6 +414,187 @@ const stayedBack = reading => assert.deepEqual(reading, {url: '', heading: 'Home
 const landedOnce = reading => assert.deepEqual(reading, {refused: '0', landed: '1', fetches: 2, errors: []});
 
 for (const engine of Object.keys(engines)) {
+  for (const action of ['next', 'link', 'plain', 'form']) {
+    test(`${engine} deferred route turn from ${action}`, async () => {
+      const site = action === 'form' ? sites.form : sites.tools;
+      const {out, regions} = site;
+      const browser = await suiteBrowser(engine, engines[engine]);
+      await withPublicationHost(out, async origin => {
+        const {page, errors} = await openPage(browser);
+        const held = Promise.withResolvers(), asked = Promise.withResolvers();
+        await seedRuntime(page, site, source => source.replace(/function routeRestore\([^)]*\(\)\)\{/, '$&window.restored=true;'));
+        await page.route('**' + regions.templates.solo, async route => {
+          asked.resolve();
+          await held.promise;
+          await route.fallback();
+        });
+        await page.goto(origin);
+        await page.waitForFunction(() => !!document.querySelector('[data-testid=link]').onclick);
+        const edit = action === 'next' || action === 'form';
+        const button = page.getByTestId(edit ? 'next' : action);
+        if (action === 'link') {
+          const modified = await button.evaluate(n => {
+            let prevented;
+            n.addEventListener('click', e => {
+              prevented = e.defaultPrevented;
+              e.preventDefault();
+            }, {once: true});
+            n.dispatchEvent(new MouseEvent('click', {ctrlKey: true, bubbles: true, cancelable: true}));
+            return prevented;
+          });
+          assert.equal(modified, false);
+        }
+        await button.evaluate(n => n.addEventListener('click', e => { window.prevented = e.defaultPrevented; }));
+        await button.click();
+        await asked.promise;
+        if (edit) {
+          await page.getByTestId('edit').click();
+          await texted(page, 'query', 'edit');
+        }
+        held.resolve();
+        await page.waitForFunction(() => window.__exactLoaded.has('solo'));
+        const state = await page.evaluate(() => [location.pathname, window.prevented, !!window.restored,
+          document.querySelector('[data-testid=count]').textContent, !!document.querySelector('[data-testid=solo]')]);
+        assert.deepEqual(state, ['/solo', action === 'link', false, action === 'plain' ? '0' : '1', true]);
+        await page.goBack();
+        await page.waitForURL(origin + (edit ? '?q=edit' : ''));
+        assert.equal(await page.evaluate(() => window.restored), true);
+        assert.deepEqual(errors, []);
+        await page.close();
+      });
+    }, 30000);
+  }
+
+  test(`${engine} a restored stack loads the shared view beneath the opening route`, async () => {
+    const {out, regions} = sites.tools;
+    const group = regions.templates['$group:appraisal+research'];
+    assert.ok(group);
+    await withPublicationHost(out, async origin => {
+      const {page, errors, modules} = await openPage(await suiteBrowser(engine, engines[engine]));
+      await page.goto(origin);
+      await page.waitForFunction(() => !!document.querySelector('[data-testid=research]').onclick);
+      assert.ok(!modules.includes(group));
+      await page.getByTestId('research').click();
+      await texted(page, 'value', 'research');
+      await page.getByTestId('next').click();
+      await texted(page, 'solo', 'Solo');
+      assert.equal(modules.filter(path => path === group).length, 1);
+      modules.length = 0;
+      await page.reload();
+      await page.waitForFunction(() => !!document.querySelector('[data-testid=research]').onclick);
+      assert.equal(modules.filter(path => path === group).length, 1);
+      await page.goBack();
+      await texted(page, 'value', 'research');
+      await noViolations(page, 'shared view');
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  }, 30000);
+
+  test(`${engine} unchanged viewport results skip a second walk at activation`, async () => {
+    const browser = await suiteBrowser(engine, engines[engine]);
+    await withPublicationHost(sites.searchWhole.out, async origin => {
+      const {page, errors} = await openPage(browser);
+      await page.addInitScript(() => {
+        const children = Object.getOwnPropertyDescriptor(Element.prototype, 'children').get;
+        window.walks = 0;
+        Object.defineProperty(Element.prototype, 'children', {get() {
+          if (this.dataset.testid === 'result') walks++;
+          return children.call(this);
+        }});
+      });
+      await page.goto(origin);
+      await texted(page, 'width', String(page.viewportSize().width));
+      assert.equal(await page.title(), 'Search rows');
+      assert.equal(await page.locator('template[data-head]').count(), 1);
+      const target = await page.getByTestId('pick').getAttribute('aria-controls');
+      assert.ok(target);
+      assert.equal(await page.getByTestId('log').getAttribute('id'), target);
+      assert.equal(await page.getByTestId('result').count(), 64);
+      assert.equal(await page.evaluate(() => walks), 0);
+      await page.getByTestId('search').fill('row');
+      await page.getByTestId('pick').click();
+      await texted(page, 'log', 'row/');
+      await page.goto(origin);
+      await texted(page, 'log', 'row/');
+      assert.ok(await page.evaluate(() => walks > 0));
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  });
+  test(`${engine} split viewport boot keeps edits and clicks in order across tasks`, async () => {
+    const browser = await suiteBrowser(engine, engines[engine]);
+    await withPublicationHost(sites.search.out, async origin => {
+      const context = await browser.newContext();
+      const {page, errors} = await openPage(context);
+      await page.setViewportSize({width: 390, height: 844});
+      await page.addInitScript(() => {
+        window.priorities = [];
+        window.saved = new Promise(resolve => addEventListener('storage', () => resolve(), {once: true}));
+        Object.defineProperty(window, 'scheduler', {value:{postTask(run, {priority}) {
+          priorities.push(priority);
+          return new Promise(resolve => { window.resume = () => { delete window.resume; resolve(run()); }; });
+        }}});
+      });
+      await page.goto(origin, {waitUntil:'domcontentloaded'});
+      for (const draft of ['a', 'ab']) {
+        await page.waitForFunction(() => window.resume || document.querySelector('input')?._control);
+        assert.equal(await page.evaluate(() => typeof window.resume), 'function');
+        await page.getByTestId('search').fill(draft);
+        await page.getByTestId('pick').click();
+        if (draft === 'ab') {
+          await page.getByTestId('search').fill('abc');
+          const peer = await context.newPage();
+          await peer.goto(origin);
+          await peer.waitForFunction(() => document.querySelector('input')?._control);
+          await peer.getByTestId('search').fill('peer');
+          await peer.getByTestId('pick').click();
+          await peer.close();
+          await page.evaluate(() => window.saved);
+          assert.equal(await page.getByTestId('log').textContent(), '');
+          await page.setViewportSize({width: 640, height: 844});
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.equal(await page.getByTestId('width').textContent(), '390');
+        }
+        await page.evaluate(() => window.resume());
+      }
+      await texted(page, 'log', 'peer/a/ab/');
+      assert.equal(await page.getByTestId('accepted').textContent(), 'abc');
+      assert.equal(await page.getByTestId('search').inputValue(), 'abc');
+      assert.equal(await page.getByTestId('width').textContent(), '640');
+      assert.equal(await page.title(), 'Search rows');
+      assert.deepEqual(await page.evaluate(() => priorities), ['background', 'background']);
+      assert.deepEqual(errors, []);
+      await noViolations(page, 'viewport boot');
+      await context.close();
+    });
+  });
+  test(`${engine} split viewport boot uses message tasks without a scheduler`, async () => {
+    const browser = await suiteBrowser(engine, engines[engine]);
+    await withPublicationHost(sites.search.out, async origin => {
+      const {page, errors} = await openPage(browser);
+      await page.setViewportSize({width: 390, height: 844});
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'scheduler', {value: undefined});
+        window.channels = 0;
+        window.MessageChannel = class extends MessageChannel {
+          constructor() { super(); channels++; }
+        };
+      });
+      await page.goto(origin);
+      await page.waitForFunction(() => document.querySelector('input')?._control);
+      assert.equal(await page.evaluate(() => channels), 2);
+      await page.getByTestId('search').fill('find');
+      await page.getByTestId('pick').click();
+      await texted(page, 'log', 'find/');
+      await page.setViewportSize({width: 640, height: 844});
+      await page.goto(origin);
+      await texted(page, 'width', '640');
+      assert.equal(await page.evaluate(() => channels), 0);
+      assert.deepEqual(errors, []);
+      await page.close();
+    });
+  });
   test(`${engine} split notes fetches a route's module when it first shows the route`, async () => {
     const {out, regions} = sites.notes;
     const {continuation: runtime, templates} = regions;
@@ -382,7 +629,9 @@ for (const engine of Object.keys(engines)) {
       await page.getByTestId('row-2').click();
       await titled(page, 'Ideas');
       await page.getByTestId('title').fill('Ideas, kept');
+      const saved = page.waitForResponse(r => r.request().method() === 'PATCH' && r.url().endsWith('/notes/2'));
       await page.getByTestId('save').click();
+      assert.ok((await saved).ok());
       await titled(page, 'Ideas, kept');
       assert.deepEqual(saves.map(s => s.title), ['Ideas, kept']);
       assert.equal(modules.length, opened, 'later visits fetch nothing: ' + modules.join(' '));
@@ -394,6 +643,10 @@ for (const engine of Object.keys(engines)) {
       assert.deepEqual(errors, []);
       await page.close();
     });
+  }, 120000);
+
+  test(`${engine} held and live presses preserve click counts`, async () => {
+    await clickCounts(await suiteBrowser(engine, engines[engine]));
   }, 120000);
 
   test(`${engine} text typed while the modules load is kept`, async () => {
@@ -412,7 +665,7 @@ for (const engine of Object.keys(engines)) {
     stayedCleared(await clearedEarly(await suiteBrowser(engine, engines[engine]), undefined, true));
   }, 120000);
 
-  test(`${engine} a replace supersedes a navigation waiting for its route's module`, async () => {
+  test(`${engine} a replace that starts a visit supersedes a pending navigation`, async () => {
     stayedReplaced(await replacedWhileOpening(await suiteBrowser(engine, engines[engine])));
   }, 120000);
 
@@ -645,7 +898,12 @@ test('the typing check refuses a boot that refuses typed text', async () => {
 }, 120000);
 test('the typing check refuses an activation that cannot adopt the typed field', async () => {
   lostTyped(await typedEarly(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.notes, text =>
-    replaceOnce(text, 'r.exactLaunchScript?.remove();', 'self.regionSeeded=1;'))));
+    replaceOnce(text, 'r.exactLaunchScript?.remove();',
+      "r.exactLaunchScript?.remove();self.regionSeeded=1;r.querySelector('[data-testid=title]').remove();"))));
+}, 120000);
+test('click counts expose a replay that synthesizes a plain click', async () => {
+  await clickCounts(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.read, text =>
+    replaceOnce(text, "n.dispatchEvent(new MouseEvent('click',e))", "n.click()")));
 }, 120000);
 test('the order check refuses a runtime that delivers held presses after every edit', async () => {
   const reading = await savedBetween(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.notes, text =>
@@ -668,13 +926,13 @@ test('the clearing check refuses a runtime that gives a later press every field 
 }, 120000);
 test('the replace check refuses a runtime that counts no visit for a loaded navigation', async () => {
   const reading = await replacedWhileOpening(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.read, text =>
-    replaceOnce(text, 'if(routeTop()!==o)regionVisit++;', '')));
+    replaceOnce(text, 'if(routeTop()[0]!==o[0])regionVisit++;', '')));
   assert.deepEqual(reading.errors, []);
   assert.throws(() => stayedReplaced(reading));
 }, 120000);
 test('the Back check refuses a runtime that runs a superseded navigation', async () => {
   const reading = await backWhileOpening(await suiteBrowser('chromium', engines.chromium), page => seedRuntime(page, sites.read, text =>
-    replaceOnce(text, 't===regionVisit&&u===location.href&&', '')));
+    replaceOnce(text, 'if(t!==regionVisit||tr===true&&u!==location.href)return;', '')));
   assert.throws(() => stayedBack(reading));
 }, 120000);
 test('the held-press check refuses a boot that keeps the presses of a failed fetch', async () => {

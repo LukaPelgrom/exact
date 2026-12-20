@@ -109,7 +109,9 @@ impl History {
         self.0
             .iter()
             .filter(|change| {
-                let read = |entry| inputs.reading(units, unit, &change.cause.path, entry, prose);
+                let read = |entry: &[String; 2]| {
+                    inputs.reading(units, unit, &change.cause.path, [&entry[0], &entry[1]], prose)
+                };
                 read(&change.old) != read(&change.new)
             })
             .map(|change| change.cause.clone())

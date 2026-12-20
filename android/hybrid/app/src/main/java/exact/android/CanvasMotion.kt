@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 
 // NativeEvent tags from scene/tables/scene.json, carried by the Rust projection.
 internal const val HEIGHT_HANDLE = 12
+internal const val TRANSFORM_RELEASE = 13
 internal const val PHOTO_HANDLE = 24
 
 internal data class CanvasMotion(
@@ -72,7 +73,34 @@ internal fun SceneState.readMotion(buf: ByteBuffer) {
 internal data class MotionBinding(
     val generation: Int, val spec: String, val kind: Int, val target: Int,
     val path: List<Pair<Int, Int>>, val clip: Int,
-)
+) {
+    // A new touch supersedes an outstanding release without changing the registration.
+    var contactSequence = 0L
+}
+
+internal inline fun SceneNode.observeTransform(observe: (Int, Float, Float) -> Boolean): Boolean {
+    val translated = gestureStyleMask and 1 != 0 && observe(0, gestureAuthoredTx, gestureAuthoredTy)
+    val scaled = gestureStyleMask and 2 != 0 && observe(1, gestureAuthoredScale, 0f)
+    val rotated = gestureStyleMask and 4 != 0 && observe(2, gestureAuthoredRot, 0f)
+    return translated || scaled || rotated
+}
+
+internal inline fun SceneState.photoSettlement(
+    id: Int,
+    registrations: Map<Int, MotionBinding>,
+    crossinline sync: (SceneNode) -> Unit,
+): (() -> Unit)? {
+    val binding = registrations[id] ?: return null
+    val mask = nodes[id]?.gestureStyleMask ?: return null
+    if (binding.kind != 0 || mask and 7 == 0) return null
+    val contact = binding.contactSequence
+    return {
+        val node = nodes[id]
+        if (registrations[id] === binding && binding.contactSequence == contact && node?.generation == binding.generation) {
+            sync(node)
+        }
+    }
+}
 
 internal fun SceneState.motionBinding(handle: SceneNode, root: Int): MotionBinding? {
     val spec = handle.gestureSpec

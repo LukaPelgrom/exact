@@ -104,7 +104,7 @@ ${scrollers.replace(/^./gm, '          $&')}            else
     side "/side" render=build
   ${tab ? 'tab other "/other" render=build\n  ' : ''}notfound render=build
 component FragmentEntry
-  state count = 0
+${variant === 'pane-reader' ? '  derive frag = fragment(top(nav))\n' : ''}  state count = 0
   action increment
     count = count + 1
   action follow(url: string)
@@ -114,7 +114,7 @@ component FragmentEntry
   view
     main navigationKey=\`\${top(nav).id}\` navigate=follow
       text top(nav).name testId="screen"
-      button press=increment testId="increment"
+${variant === 'pane-reader' ? '      text frag testId="fragment"\n' : ''}      button press=increment testId="increment"
         text count.toString()
       if top(nav).name == "home"
         link href="/detail" testId="first"
@@ -306,6 +306,25 @@ const journeys = {
     assert.deepEqual([after.offset, after.target], [before.offset, before.target], 'the session preserves the browser fragment placement');
   },
 };
+
+async function fragmentLink({page, open}) {
+  const detail = await open('/detail#intro');
+  const fragment = page.getByTestId('fragment');
+  assert.equal(await fragment.textContent(), 'intro', 'the opening visit reads the fragment');
+  await page.getByTestId('second').click();
+  const side = await snapshot(page);
+  at(side, 'side', '/side#x', side.key);
+  assert.equal(await fragment.textContent(), 'x', 'the link supplies its fragment to the visit');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'x', 'the link focuses its target');
+  assert.equal(side.target, 0, 'the link scrolls to the target');
+  await page.evaluate(() => scrollTo(0, 412));
+  await page.goBack();
+  at(await snapshot(page), 'detail', '/detail#intro', detail.key);
+  await page.goForward();
+  const forward = await snapshot(page);
+  at(forward, 'side', '/side#x', side.key);
+  assert.equal(forward.offset, 412, 'Forward restores the reading position without repeating the jump');
+}
 
 async function reloadStack({page, context, origin, open}) {
   const home = await open('/#x');
@@ -629,6 +648,7 @@ export function fragmentOpenTests({test, afterAll}) {
   catch (error) { console.info('FRAGMENT_CACHE_UNAVAILABLE', error.message); }
   for (const profile of ['release', 'development']) {
     if (cache) test(`fragment open returns from the cache/${profile}`, () => run('whole', profile, cacheReturn, undefined, true), 60000);
+    test(`fragment open cross-page link/${profile}`, () => run('pane-reader', profile, fragmentLink), 60000);
     test(`fragment open reload adopts stack and scroll/${profile}`, () => run('pane', profile, reloadStack), 60000);
     for (const point of ['body', 'stamp', 'rewrite']) {
       for (const [name, move] of Object.entries(refusedMoves)) {
@@ -713,10 +733,21 @@ export function fragmentOpenTests({test, afterAll}) {
           'an unrecorded open queues no scroll placement');
       };
       await run(fixture, 'development', journey);
-      await assert.rejects(() => run(fixture, 'development', journey, resetUnrecordedPane),
-        error => error.code === 'ERR_ASSERTION' &&
-          error.message.startsWith('an unrecorded open queues no scroll placement') &&
-          error.actual[0] === 2 * panes && error.actual[1] === 0 && error.actual[2] === 1);
+      // Without the opening guard, placement queues a frame. At the origin the
+      // offset comparison still prevents a write, so exercise each write path too.
+      const scroll = html => once(resetUnrecordedPane(html), 'move=(a,b,n)=>a!==b&&', 'move=(a,b,n)=>');
+      const assign = html => once(scroll(html), "node.scrollTo({left,top,behavior:'instant'})",
+        '(p.scrollLeft=left,p.scrollTop=top)');
+      for (const [seed, writes, methods] of [
+        [resetUnrecordedPane, 0, 0],
+        [scroll, 0, panes],
+        [assign, 2 * panes, 0],
+      ]) {
+        await assert.rejects(() => run(fixture, 'development', journey, seed),
+          error => error.code === 'ERR_ASSERTION' &&
+            error.message.startsWith('an unrecorded open queues no scroll placement') &&
+            error.actual[0] === writes && error.actual[1] === methods && error.actual[2] === 1);
+      }
       if (variant === 'pane') {
         const seed = html => once(html, 'const state=historyEntry().getState();',
           'historyEntry().getState();const state=historyEntry().getState();');

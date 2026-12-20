@@ -17,7 +17,7 @@ await copyFile('gpu/web/shared/replies.mjs',`${dist}/shared/replies.mjs`);
 const ring=await cargoArtifact(['build','--release','--manifest-path','gpu/Cargo.toml','-p','exact-gpu-ring-fixture','--target','wasm32-unknown-unknown'],{name:'exact_gpu_ring_fixture',kind:'cdylib',extension:'wasm'},{env:{CARGO_TARGET_DIR:resolve('gpu/target/lit-ring'),CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS:'true'}});
 await copyFile(ring,`${dist}/fixture.wasm`);
 const cases=(await readdir(dist)).filter(p=>p.endsWith('.json')).sort();
-assert.equal(cases.length,9);
+assert.equal(cases.length,10);
 await writeFile(`${dist}/index.html`,'<!doctype html><canvas width="33" height="33"></canvas>');
 await writeFile(`${dist}/check.mjs`, `import {make,decodeReplies} from './page.mjs';
 const hex=s=>Uint8Array.from(s.match(/../g),x=>parseInt(x,16));

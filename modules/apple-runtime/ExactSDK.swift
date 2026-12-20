@@ -75,6 +75,7 @@ public final class ExactSDKHost {
   private var slots: [String: Slot] = [:]
   private var closed = false
 
+  public init() { self.anchor = nil }
   public init(anchor: ExactNativeView) { self.anchor = anchor }
 
   public func begin(_ call: CallContext, live: @escaping () -> Bool) {

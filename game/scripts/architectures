@@ -1,165 +1,125 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bun
+import '../web/bun-pin.mjs';
+import assert from 'node:assert/strict';
+import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { machine, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { standaloneCargo } from '../dev/line.mjs';
 
-status_line() {
-  if [ "$2" = yes ]; then
-    printf 'architecture-status ran-and-agreed=%s,x86_64-apple-darwin,wasm32,wasm32-optimized did-not-run=none' "$1"
-  else
-    printf 'architecture-status ran-and-agreed=%s,wasm32,wasm32-optimized did-not-run=x86_64-apple-darwin' "$1"
-  fi
-}
-status_valid() {
-  case "$1" in
-    'architecture-status ran-and-agreed='*,wasm32,wasm32-optimized' did-not-run='*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-x86_ran() {
-  case "$1" in
-    'architecture-status ran-and-agreed='*,x86_64-apple-darwin,wasm32,wasm32-optimized' did-not-run=none') return 0 ;;
-    *) return 1 ;;
-  esac
-}
-x86_agrees() {
-  [ -n "$2" ] && [ "$1" = "$2" ]
+const root = resolve(import.meta.dir, '..'), x86 = 'x86_64-apple-darwin';
+const artifact = [process.execPath, join(import.meta.dir, 'artifact.mjs')];
+const wasmDrive = [process.execPath, join(import.meta.dir, 'architectures.mjs')];
+const statusValid = line => /^architecture-status ran-and-agreed=.+,wasm32,wasm32-optimized did-not-run=.+$/.test(line);
+const x86Ran = line => line.endsWith(`,${x86},wasm32,wasm32-optimized did-not-run=none`);
+const x86Agrees = (native, other) => other !== '' && native === other;
+
+function status(arch, ran) {
+  const legs = [arch, ...(ran ? [x86] : []), 'wasm32', 'wasm32-optimized'].join(',');
+  return { legs, line: `architecture-status ran-and-agreed=${legs} did-not-run=${ran ? 'none' : x86}` };
 }
 
-if [ "${1:-}" = --status-test ]; then
-  omitted=$(status_line arm64 no)
-  complete=$(status_line arm64 yes)
-  [ "$omitted" = 'architecture-status ran-and-agreed=arm64,wasm32,wasm32-optimized did-not-run=x86_64-apple-darwin' ]
-  [ "$complete" = 'architecture-status ran-and-agreed=arm64,x86_64-apple-darwin,wasm32,wasm32-optimized did-not-run=none' ]
-  status_valid "$omitted" || exit 1
-  status_valid "$complete" || exit 1
-  if x86_ran "$omitted"; then exit 1; fi
-  if x86_ran "$(status_line x86_64 no)"; then exit 1; fi
-  x86_ran "$complete" || exit 1
-  x86_agrees '1 abc' '1 abc' || exit 1
-  if x86_agrees '1 abc' '1 def'; then exit 1; fi
-  if x86_agrees '1 abc' ''; then exit 1; fi
-  if status_valid 'architecture-status ran-and-agreed=arm64 did-not-run=x86_64'; then exit 1; fi
-  if status_valid 'architecture-status ran-and-agreed=arm64,wasm32 did-not-run=x86_64'; then exit 1; fi
-  echo 'architecture-status-test passed; seeded missing x86-64 and wasm32 legs, empty x86-64 output and differing x86-64 hash were refused'
-  exit 0
-fi
-
-usage='usage: game/scripts/architectures [--require x86_64] [--game <directory>] [--histories] [--check-static <dir>] <package> <drive-example>'
-require=
-game=
-histories=
-static_dir=
-while [ "$#" -gt 2 ]; do
-  case "$1" in
-    --require)
-      [ "$2" = x86_64 ] || { echo "$usage" >&2; exit 2; }
-      require=x86_64
-      shift 2 ;;
-    # A game that is a workspace of its own: its manifest, its lock and its target directory.
-    --game)
-      game=$(CDPATH= cd -- "$2" && pwd -P) || { echo "$usage" >&2; exit 2; }
-      shift 2 ;;
-    # Each leg also runs the drive saved and loaded back at its start and at every pin, and started
-    # again in a process that already ran it (LLP 1183.001 A3): each must give the uninterrupted pins.
-    --histories)
-      histories='loaded restarted'
-      shift ;;
-    --check-static)
-      static_dir=$2
-      shift 2 ;;
-    *) echo "$usage" >&2; exit 2 ;;
-  esac
-done
-# Refuses a history whose pins on a leg are not the uninterrupted ones this machine gave.
-same_history() {
-  if [ "$3" != "$native" ]; then
-    printf 'the %s history differs from the uninterrupted one on %s\nuninterrupted:\n%s\n%s:\n%s\n' "$2" "$1" "$native" "$2" "$3" >&2
-    exit 1
-  fi
+function checkStatus() {
+  const omitted = status('arm64', false).line, complete = status('arm64', true).line;
+  assert.equal(omitted, 'architecture-status ran-and-agreed=arm64,wasm32,wasm32-optimized did-not-run=x86_64-apple-darwin');
+  assert.equal(complete, 'architecture-status ran-and-agreed=arm64,x86_64-apple-darwin,wasm32,wasm32-optimized did-not-run=none');
+  assert(statusValid(omitted) && statusValid(complete));
+  assert(!statusValid('architecture-status ran-and-agreed=arm64 did-not-run=x86_64'));
+  assert(!statusValid('architecture-status ran-and-agreed=arm64,wasm32 did-not-run=x86_64'));
+  assert(!x86Ran(omitted) && !x86Ran(status('x86_64', false).line) && x86Ran(complete));
+  assert(x86Agrees('1 abc', '1 abc') && !x86Agrees('1 abc', '1 def') && !x86Agrees('1 abc', ''));
+  console.log('architecture-status-test passed; seeded missing x86-64 and wasm32 legs, empty x86-64 output and differing x86-64 hash were refused');
 }
-if [ "$#" -ne 2 ]; then
-  echo "$usage" >&2
-  exit 2
-fi
-package=$1
-drive=$2
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-if [ -n "$static_dir" ]; then
-  bun "$root/scripts/determinism.mjs" "$static_dir"
-fi
-manifest=$root/Cargo.toml
-locked=
-proof_flags="RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--cfg exact_architecture"
-if [ -n "$game" ]; then
-  cd "$game"
-  manifest=$game/Cargo.toml
-  locked=--locked
-  # Its own target directory, and the flags stated here and no others: Cargo reads the encoded
-  # form before RUSTFLAGS and before any rustflags a configuration file states.
-  unset RUSTFLAGS RUSTUP_TOOLCHAIN
-  CARGO_TARGET_DIR=$(bun "$root/dev/line.mjs" "$game")
-  export CARGO_TARGET_DIR CARGO_ENCODED_RUSTFLAGS=
-fi
-crate=$(printf '%s' "$package" | tr - _)
-temporary=$(mktemp -d "${TMPDIR:-/tmp}/exact-architectures.XXXXXX")
-trap 'rm -rf "$temporary"' EXIT HUP INT TERM
-encoded="$temporary/drive.bin"
-CARGO_BUILD_JOBS=4 cargo run --quiet --release $locked --manifest-path "$manifest" -p "$package" --example "$drive" -- write "$encoded"
-native=$(CARGO_BUILD_JOBS=4 cargo run --quiet --release $locked --manifest-path "$manifest" -p "$package" --example "$drive" -- run "$encoded")
-native_arch=$(uname -m)
-for history in $histories; do
-  other=$(CARGO_BUILD_JOBS=4 cargo run --quiet --release $locked --manifest-path "$manifest" -p "$package" --example "$drive" -- "$history" "$encoded")
-  same_history "$native_arch" "$history" "$other"
-done
-if [ -n "$game" ]; then
-  # Read the page from the linked checkout. Cargo still runs in the game.
-  (cd "$root/.." && CARGO_BUILD_JOBS=4 bun "$root/scripts/artifact.mjs" --proof "$game" "$package" "$temporary/compiler.wasm")
-else
-  wasm_path=$(env "$proof_flags" CARGO_BUILD_JOBS=4 bun "$root/scripts/artifact.mjs" --name "$crate" --kind cdylib --extension wasm -- build --quiet --release --manifest-path "$manifest" -p "$package" --lib --target wasm32-unknown-unknown)
-  cp "$wasm_path" "$temporary/compiler.wasm"
-fi
-bun "$root/scripts/optimizer.mjs" "$temporary/compiler.wasm" "$temporary/optimized.wasm"
 
-ran_x86=no
-if arch -x86_64 /usr/bin/true 2>/dev/null; then
-  x86=$(CARGO_BUILD_JOBS=4 cargo run --quiet --release $locked --manifest-path "$manifest" -p "$package" --example "$drive" --target x86_64-apple-darwin -- run "$encoded")
-  if ! x86_agrees "$native" "$x86"; then
-    printf 'x86-64 architecture hashes differ or did not run\nnative:\n%s\nx86-64:\n%s\n' "$native" "$x86" >&2
-    exit 1
-  fi
-  for history in $histories; do
-    other=$(CARGO_BUILD_JOBS=4 cargo run --quiet --release $locked --manifest-path "$manifest" -p "$package" --example "$drive" --target x86_64-apple-darwin -- "$history" "$encoded")
-    same_history x86_64-apple-darwin "$history" "$other"
-  done
-  ran_x86=yes
-else
-  echo "x86_64-apple-darwin: unavailable on this machine; not a pass" >&2
-fi
-for leg in compiler optimized; do
-  if [ "$leg" = compiler ]; then path="$temporary/compiler.wasm"; else path="$temporary/optimized.wasm"; fi
-  wasm=$(bun "$root/scripts/architectures.mjs" "$path" "$encoded")
-  if [ "$native" != "$wasm" ]; then
-    first=$(printf '%s\n' "$native" | awk -v wasm="$wasm" '
-      BEGIN { count = split(wasm, other, "\n") }
-      $0 != other[FNR] { print $1; exit }
-      END { if (FNR != count) print "after-last-pin" }
-    ' | head -1)
-    echo "$leg architecture hashes first differ at tick $first" >&2
-    echo "native:\n$native" >&2
-    echo "wasm32:\n$wasm" >&2
-    exit 1
-  fi
-  for history in $histories; do
-    other=$(bun "$root/scripts/architectures.mjs" "$path" "$encoded" "$history")
-    if [ "$leg" = compiler ]; then same_history wasm32 "$history" "$other"; else same_history wasm32-optimized "$history" "$other"; fi
-  done
-done
-printf '%s\n' "$native"
-summary=$(status_line "$native_arch" "$ran_x86")
-printf '%s\n' "$summary"
-if [ -n "$histories" ]; then
-  legs=${summary#architecture-status ran-and-agreed=}
-  printf 'history-status ran-and-agreed=uninterrupted,loaded,restarted on-each-of=%s\n' "${legs% did-not-run=*}"
-fi
-if [ "$require" = x86_64 ] && ! x86_ran "$summary"; then
-  exit 1
-fi
+function usage() {
+  console.error('usage: game/scripts/architectures [--require x86_64] [--game <directory>] [--histories] [--check-static <dir>] <package> <drive-example>');
+  process.exit(2);
+}
+
+async function run(command, { cwd, env, capture = false } = {}) {
+  const child = Bun.spawn(command, { cwd, env, stdout: capture ? 'pipe' : 'inherit', stderr: 'inherit' });
+  const [code, output] = await Promise.all([child.exited, capture && new Response(child.stdout).text()]);
+  if (code !== 0) {
+    process.exitCode = code;
+    throw new Error(`${command.slice(0, 2).join(' ')} failed (exit ${code})`);
+  }
+  if (capture) return output.replaceAll('\r\n', '\n').replace(/\n+$/, '');
+}
+
+async function proof(args) {
+  let game, staticDir, requireX86 = false, histories = [];
+  while (args.length > 2) {
+    switch (args.shift()) {
+      case '--game': game = realpathSync(args.shift()); break;
+      case '--require':
+        if (args.shift() !== 'x86_64') usage();
+        requireX86 = true;
+        break;
+      case '--histories': histories = ['loaded', 'restarted']; break;
+      case '--check-static': staticDir = args.shift(); break;
+      default: usage();
+    }
+  }
+  if (args.length !== 2) usage();
+  if (staticDir) await run([process.execPath, join(import.meta.dir, 'determinism.mjs'), staticDir]);
+  const [pkg, drive] = args, cwd = game ?? process.cwd();
+  const env = { ...(game ? standaloneCargo(game) : process.env), CARGO_BUILD_JOBS: '4' };
+  const manifest = ['--manifest-path', join(game ?? root, 'Cargo.toml'), '-p', pkg];
+  const temp = mkdtempSync(join(tmpdir(), 'exact-architectures-'));
+  process.once('exit', () => rmSync(temp, { recursive: true, force: true }));
+  const encoded = join(temp, 'drive.bin'), compiler = join(temp, 'compiler.wasm'), optimized = join(temp, 'optimized.wasm');
+  const cargo = ['cargo', 'run', '--quiet', '--release', ...(game ? ['--locked'] : []), ...manifest, '--example', drive];
+  const nativeDrive = (mode, ...target) => run([...cargo, ...target, '--', mode, encoded], { cwd, env, capture: mode !== 'write' });
+
+  await nativeDrive('write');
+  const native = await nativeDrive('run'), arch = machine();
+
+  // Every continuation and restart must match the same uninterrupted native pins (LLP 1183.001 A3).
+  async function compareHistories(leg, replay) {
+    for (const history of histories) {
+      const other = await replay(history);
+      if (other !== native) throw new Error(`the ${history} history differs from the uninterrupted one on ${leg}\nuninterrupted:\n${native}\n${history}:\n${other}`);
+    }
+  }
+  await compareHistories(arch, nativeDrive);
+
+  if (game) {
+    // Read the page from the linked checkout. Cargo still runs in the game.
+    await run([...artifact, '--proof', game, pkg, compiler], { cwd: resolve(root, '..'), env });
+  } else {
+    const flags = [env.RUSTFLAGS, '--cfg exact_architecture'].filter(Boolean).join(' ');
+    const command = [...artifact, '--name', pkg.replaceAll('-', '_'), '--kind', 'cdylib', '--extension', 'wasm',
+      '--', 'build', '--quiet', '--release', ...manifest, '--lib', '--target', 'wasm32-unknown-unknown'];
+    copyFileSync(await run(command, { cwd, env: { ...env, RUSTFLAGS: flags }, capture: true }), compiler);
+  }
+  await run([process.execPath, join(import.meta.dir, 'optimizer.mjs'), compiler, optimized], { cwd, env });
+
+  const ran = process.platform !== 'win32' && Bun.which('arch')
+    && Bun.spawnSync(['arch', '-x86_64', '/usr/bin/true']).success;
+  if (ran) {
+    const replay = mode => nativeDrive(mode, '--target', x86), other = await replay('run');
+    if (!x86Agrees(native, other)) throw new Error(`x86-64 architecture hashes differ or did not run\nnative:\n${native}\nx86-64:\n${other}`);
+    await compareHistories(x86, replay);
+  } else console.error(`${x86}: unavailable on this machine; not a pass`);
+  for (const [leg, path, target] of [['compiler', compiler, 'wasm32'], ['optimized', optimized, 'wasm32-optimized']]) {
+    const replay = (...mode) => run([...wasmDrive, path, encoded, ...mode], { cwd, env, capture: true });
+    const wasm = await replay();
+    if (native !== wasm) {
+      const pins = wasm.split('\n'), first = native.split('\n').find((line, i) => line !== pins[i]);
+      throw new Error(`${leg} architecture hashes first differ at tick ${first?.split(' ')[0] ?? 'after-last-pin'}\nnative:\n${native}\nwasm32:\n${wasm}`);
+    }
+    await compareHistories(target, replay);
+  }
+  const { line, legs } = status(arch, ran);
+  console.log(native);
+  console.log(line);
+  if (histories.length) console.log(`history-status ran-and-agreed=uninterrupted,loaded,restarted on-each-of=${legs}`);
+  if (requireX86 && !x86Ran(line)) process.exitCode = 1;
+}
+
+try {
+  if (process.argv[2] === '--status-test') checkStatus();
+  else await proof(process.argv.slice(2));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode ||= 1;
+}

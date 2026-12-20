@@ -114,8 +114,8 @@ pub(crate) struct FaceCert {
 }
 
 impl FaceCert {
-    pub(crate) fn analyze(font: &CtFont) -> Self {
-        let safety = analyze_face_tables(font);
+    pub(crate) fn analyze_with_cmap(font: &CtFont, cmap: Option<&[u8]>) -> Self {
+        let safety = analyze_face_tables_with_cmap(font, cmap);
         Self {
             safety,
             left_overhang: Vec::new(),
@@ -246,14 +246,13 @@ impl FaceCert {
 
 /// Inspects a font's tables and returns `FaceSafety::OpenType` only when every
 /// shaping/positioning table on the face is fully parsed without opaque rules.
-pub(crate) fn analyze_face_tables(font: &CtFont) -> FaceSafety {
+pub(crate) fn analyze_face_tables_with_cmap(font: &CtFont, cmap: Option<&[u8]>) -> FaceSafety {
     // Reject any face carrying Apple Advanced Typography shaping tables.
     if font.has_table(*b"morx") || font.has_table(*b"mort") || font.has_table(*b"kerx") {
         return FaceSafety::Unsafe;
     }
-    let cmap_data = font.table(*b"cmap");
-    let space_gid = cmap_data.as_ref().and_then(|d| cmap_gid(d.bytes(), 0x20));
-    let hyphen_gid = cmap_data.as_ref().and_then(|d| cmap_gid(d.bytes(), 0x2D));
+    let space_gid = cmap.and_then(|bytes| cmap_gid(bytes, 0x20));
+    let hyphen_gid = cmap.and_then(|bytes| cmap_gid(bytes, 0x2D));
     let kern_data = font.table(*b"kern");
     let gpos_data = font.table(*b"GPOS");
     let gsub_data = font.table(*b"GSUB");
@@ -392,41 +391,55 @@ pub(crate) fn cmap_gid(data: &[u8], cp: u32) -> Option<CGGlyph> {
             let start_codes = end_codes + seg_count * 2 + 2;
             let id_deltas = start_codes + seg_count * 2;
             let id_range_offsets = id_deltas + seg_count * 2;
-            for s in 0..seg_count {
-                let end = u16_be(data, end_codes + s * 2)?;
-                if end < target {
-                    continue;
-                }
-                let start = u16_be(data, start_codes + s * 2)?;
-                if start > target {
-                    break;
-                }
-                let range_off = u16_be(data, id_range_offsets + s * 2)? as usize;
-                let gid = if range_off == 0 {
-                    let delta = u16_be(data, id_deltas + s * 2)?;
-                    target.wrapping_add(delta)
+            let (mut lo, mut hi) = (0usize, seg_count);
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if u16_be(data, end_codes + mid * 2)? < target {
+                    lo = mid + 1;
                 } else {
-                    let addr = id_range_offsets + s * 2 + range_off + (target - start) as usize * 2;
-                    let g = u16_be(data, addr)?;
-                    if g == 0 {
-                        0
+                    hi = mid;
+                }
+            }
+            if lo < seg_count {
+                let start = u16_be(data, start_codes + lo * 2)?;
+                if start <= target {
+                    let range_off = u16_be(data, id_range_offsets + lo * 2)? as usize;
+                    let gid = if range_off == 0 {
+                        target.wrapping_add(u16_be(data, id_deltas + lo * 2)?)
                     } else {
-                        g.wrapping_add(u16_be(data, id_deltas + s * 2)?)
+                        let addr =
+                            id_range_offsets + lo * 2 + range_off + (target - start) as usize * 2;
+                        let g = u16_be(data, addr)?;
+                        if g == 0 {
+                            0
+                        } else {
+                            g.wrapping_add(u16_be(data, id_deltas + lo * 2)?)
+                        }
+                    };
+                    if gid != 0 {
+                        return Some(gid);
                     }
-                };
-                if gid != 0 {
-                    return Some(gid);
                 }
             }
         } else if fmt == 12 {
             let num_groups = u32_be(data, off + 12)? as usize;
-            for g in 0..num_groups {
-                let base = off + 16 + g * 12;
+            let groups_base = off.checked_add(16)?;
+            let (mut lo, mut hi) = (0usize, num_groups);
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                let base = groups_base.checked_add(mid.checked_mul(12)?)?;
+                if u32_be(data, base + 4)? < cp {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < num_groups {
+                let base = groups_base.checked_add(lo.checked_mul(12)?)?;
                 let start = u32_be(data, base)?;
                 let end = u32_be(data, base + 4)?;
                 if cp >= start && cp <= end {
-                    let start_gid = u32_be(data, base + 8)?;
-                    let gid = start_gid + (cp - start);
+                    let gid = u32_be(data, base + 8)?.checked_add(cp - start)?;
                     return CGGlyph::try_from(gid).ok().filter(|&v| v != 0);
                 }
             }

@@ -26,12 +26,7 @@ pub fn summary(file: &File) -> FileRefSummary {
         out.bound
             .extend(style.params.iter().map(|p| p.name.clone()));
         collect_attrs(&style.attrs, false, &mut out.bound, &mut out.called);
-        collect_attrs(
-            &style.reduced_motion,
-            false,
-            &mut out.bound,
-            &mut out.called,
-        );
+        collect_attrs(&style.media, false, &mut out.bound, &mut out.called);
     }
     for decoration in &file.decorations {
         collect_attrs(&decoration.attrs, false, &mut out.bound, &mut out.called);
@@ -499,6 +494,26 @@ fn collect_expr(e: &Expr, bound: &mut HashSet<String>, called: &mut HashSet<Stri
             }
         }
     }
+}
+
+/// Every source named by a resource, send, command, placeholder or route.
+pub fn sources(file: &mut File) -> HashSet<String> {
+    super::source_sites(file).into_keys().collect()
+}
+
+/// Collect module calls inside one component using the same scope walk as a file.
+pub fn component_sources(component: &mut Component) -> HashSet<String> {
+    component_sources_with_commands(component, |_| {})
+}
+
+/// Visit command statements while collecting the component's source names.
+pub fn component_sources_with_commands(
+    component: &mut Component,
+    command: impl FnMut(&str),
+) -> HashSet<String> {
+    super::component_source_sites(component, command)
+        .into_keys()
+        .collect()
 }
 
 #[cfg(test)]

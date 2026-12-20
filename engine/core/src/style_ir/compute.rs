@@ -63,7 +63,7 @@ impl StyleSite {
         let metadata = kind == crate::layout_seam::LayoutKind::Metadata;
         let mut implied = 0u64;
         if rules.is_empty() && inline.is_empty() {
-            if let Some(p) = parent.filter(|p| !p.tokens.is_empty()) {
+            if let Some(p) = parent.filter(|p| p.has_custom_tokens()) {
                 style.tokens = tokens::resolve_tokens(Vec::new(), Some(p), work)?;
             }
             if safe_area.is_some() {
@@ -96,7 +96,7 @@ impl StyleSite {
                     ));
                 }
             }
-            if !custom.is_empty() || parent.is_some_and(|p| !p.tokens.is_empty()) {
+            if !custom.is_empty() || parent.is_some_and(ComputedStyle::has_custom_tokens) {
                 style.tokens = tokens::resolve_tokens(custom, parent, work)?;
             }
             let resolve = |style: &ComputedStyle, op| match op {
@@ -114,7 +114,7 @@ impl StyleSite {
             }
             let mut named = None;
             let mut shorthand = false;
-            let mut relative = Vec::new();
+            let mut relative = 0u128;
             let mut insets_read = 0u16;
             let parent_font = parent.map_or(body.points(), |s| s.text.size(s.font_size));
             let mut mask = written_mask;
@@ -132,9 +132,10 @@ impl StyleSite {
                             style.written |= 1 << i;
                         }
                     }
-                    if let StyleValue::Em(bits) = v {
-                        relative.try_reserve(1)?;
-                        relative.push((prop, bits));
+                    if let StyleValue::Em(_) = v {
+                        // Keep resolved variables in the winner table until the font is final.
+                        winners[i] = Some(StyleOperand::Value(v));
+                        relative |= 1 << i;
                         continue;
                     }
                     let v = if let StyleValue::LengthRamp(id) = v {
@@ -175,10 +176,12 @@ impl StyleSite {
                         (StylePropId::FONT_SIZE, _) if let Some(font) = v.named_font() => {
                             named = Some(font)
                         }
-                        (_, StyleValue::Math(id)) if prop.font_math() => {
+                        _ if prop.font_math()
+                            && let Some(input) = v.math_input() =>
+                        {
                             use crate::layout_seam::insets::{FONT_ROOT, FONT_VIEWPORT};
                             let font = environment
-                                .and_then(|e| e.font(id, body.points(), parent_font))
+                                .and_then(|e| e.font(input, body.points(), parent_font))
                                 .ok_or(MalformedStyle)?;
                             if prop == StylePropId::LINE_HEIGHT {
                                 style.apply(
@@ -228,15 +231,24 @@ impl StyleSite {
                 column.start(&mut style, font, shorthand, own_leading, body)?;
                 style.named = true;
             }
-            for (p, multiple) in relative {
+            while relative != 0 {
+                let i = relative.trailing_zeros() as usize;
+                relative &= relative - 1;
+                let Some(StyleOperand::Value(StyleValue::Em(bits))) = winners[i] else {
+                    unreachable!()
+                };
                 let size = style.text.size(style.font_size);
-                let resolved = range::em_length(size, f32::from_bits(multiple))?;
-                style.apply(p, StyleValue::Points(resolved.to_bits()), 0.)?;
+                let resolved = range::em_length(size, f32::from_bits(bits))?;
+                style.apply(
+                    StylePropId(i as u16 + 1),
+                    StyleValue::Points(resolved.to_bits()),
+                    0.,
+                )?;
             }
             if insets_read != 0 {
                 style.set_extension(INSETS_READ, StyleValue::Keyword(insets_read))?;
             }
-            if !style.tokens.is_empty() && style.grid_columns().is_some() {
+            if style.grid_columns().is_some() {
                 style.named |= column.tracks_body();
                 style.set_extension(GRID_REM, StyleValue::Points(body.points().to_bits()))?;
             }
@@ -245,9 +257,8 @@ impl StyleSite {
             style.display = Display::None;
         }
         style.finish_typography(parent)?;
-        if parent.is_some_and(|p| !p.tokens.is_empty())
+        if parent.and_then(ComputedStyle::interactive) == Some(false)
             && style.interactive().is_none()
-            && parent.and_then(ComputedStyle::interactive) == Some(false)
         {
             style.set_extension(StylePropId::POINTER_EVENTS, StyleValue::Keyword(0))?;
         }
@@ -267,225 +278,19 @@ impl StyleSite {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::*;
-    use crate::{layout_seam::Constraints, CoreSession};
-
-    fn rule(p: StylePropId, v: StyleValue) -> StyleRule {
-        StyleRule {
-            selector: Selector::default(),
-            specificity: 0,
-            order: 0,
-            property: p,
-            operand: StyleOperand::Value(v),
-        }
-    }
-
-    include!("border_tests.rs");
-
-    #[test]
-    fn bitmask_cascade_and_mount_memo_match_fresh_styles_and_invalidate() {
-        let card = StyleSite::new(
-            StyleIr::compile(&[
-                rule(StylePropId::DISPLAY, StyleValue::Display(Display::Flex)),
-                rule(
-                    StylePropId::FLEX_DIRECTION,
-                    StyleValue::FlexDirection(FlexDirection::Column),
-                ),
-                rule(StylePropId::PAD_TOP, StyleValue::Length(8 * 64)),
-                rule(StylePropId::COLOR, StyleValue::Color(0x1122_33ff)),
-                StyleRule {
-                    selector: Selector {
-                        last_child: true,
-                        ..Selector::default()
-                    },
-                    specificity: 1,
-                    order: 1,
-                    property: StylePropId::PAD_BOTTOM,
-                    operand: StyleOperand::Value(StyleValue::Length(16 * 64)),
-                },
-            ])
-            .unwrap(),
-        );
-        let empty = StyleSite::default();
-        let space = Constraints::new(400 * 64, 800 * 64);
-        let mut s = CoreSession::new(1);
-        s.set_layout_driver(Some(alloc::boxed::Box::new(
-            crate::layout_seam::tests::MockDriver::default(),
-        )));
-        let (root, c0, c1, leaf0, leaf1) = s
-            .turn(|t| {
-                let root = t.layout_node(
-                    "",
-                    None,
-                    crate::layout_seam::LayoutKind::Container,
-                    space,
-                    empty.clone(),
-                )?;
-                let c0 = t.layout_node(
-                    "",
-                    Some(root),
-                    crate::layout_seam::LayoutKind::Container,
-                    Constraints::default(),
-                    card.clone(),
-                )?;
-                let l0 = t.layout_node(
-                    "a",
-                    Some(c0),
-                    crate::layout_seam::LayoutKind::Text,
-                    Constraints::default(),
-                    empty.clone(),
-                )?;
-                let c1 = t.layout_node(
-                    "",
-                    Some(root),
-                    crate::layout_seam::LayoutKind::Container,
-                    Constraints::default(),
-                    card.clone(),
-                )?;
-                let l1 = t.layout_node(
-                    "b",
-                    Some(c1),
-                    crate::layout_seam::LayoutKind::Text,
-                    Constraints::default(),
-                    empty.clone(),
-                )?;
-                Ok((root, c0, c1, l0, l1))
-            })
-            .unwrap();
-        // c0 lost :last-child when c1 mounted; c1 kept :last-child; leaf0 & leaf1 inherit color.
-        assert_eq!(
-            s.computed_style(c0).unwrap().padding[2],
-            StyleValue::Length(0)
-        );
-        assert_eq!(
-            s.computed_style(c1).unwrap().padding[2],
-            StyleValue::Length(16 * 64)
-        );
-        assert_eq!(s.computed_style(leaf0).unwrap().color, 0x1122_33ff);
-        assert_eq!(
-            *s.computed_style(leaf0).unwrap(),
-            *s.computed_style(leaf1).unwrap()
-        );
-        // Changing body font invalidates the mount memo and propagates cleanly.
-        let body20 = BodyFont::at(20.).unwrap().unwrap();
-        s.turn(|t| t.set_body_font(&[root], body20)).unwrap();
-        let c2 = s
-            .turn(|t| {
-                t.layout_node(
-                    "",
-                    Some(root),
-                    crate::layout_seam::LayoutKind::Container,
-                    Constraints::default(),
-                    card.clone(),
-                )
-            })
-            .unwrap();
-        assert_eq!(s.computed_style(c2).unwrap().font_size, 20 * 64);
-    }
-
-    #[test]
-    fn length_ramp_wire_checks_the_row_and_property() {
-        let value = StyleValue::LengthRamp(0);
-        let ir = StyleIr::compile(&[rule(StylePropId::WIDTH, value)]).unwrap();
-        let encoded = ir.encode().unwrap();
-        assert_eq!(ir.rules, StyleIr::decode(&encoded).unwrap().rules);
-        assert!(StyleIr::compile(&[rule(StylePropId::FONT_SIZE, value)]).is_err());
-        assert!(
-            StyleIr::compile(&[rule(StylePropId::WIDTH, StyleValue::LengthRamp(u8::MAX))]).is_err()
-        );
-    }
-
-    #[test]
-    fn rem_line_height_preserves_the_multiple_and_rejects_invalid_operands() {
-        let prop = StylePropId::LINE_HEIGHT;
-        let value = literal::value(prop, literal::Literal::Str("1.5rem")).unwrap();
-        assert_eq!(value, StyleValue::Rem(1.5f32.to_bits()));
-        for operand in [value, StyleValue::Math(1)] {
-            let ir = StyleIr::compile(&[rule(prop, operand)]).unwrap();
-            assert_eq!(
-                StyleIr::decode(&ir.encode().unwrap()).unwrap().rules,
-                ir.rules
-            );
-        }
-        assert!(StyleIr::compile(&[rule(prop, StyleValue::Math(0))]).is_err());
-        for n in [-1., f32::NAN, f32::INFINITY] {
-            assert!(StyleIr::compile(&[rule(prop, StyleValue::Rem(n.to_bits()))]).is_err());
-        }
-    }
-
-    #[test]
-    fn rem_length_resolves_against_root_body_font_and_roundtrips_wire() {
-        let parsed = literal::value(StylePropId::MAX_WIDTH, literal::Literal::Str("42rem"))
-            .expect("42rem should parse");
-        assert_eq!(parsed, StyleValue::Rem(42.0f32.to_bits()));
-        let ir = StyleIr::compile(&[rule(StylePropId::MAX_WIDTH, parsed)]).unwrap();
-        let encoded = ir.encode().unwrap();
-        let decoded = StyleIr::decode(&encoded).unwrap();
-        assert_eq!(ir.rules, decoded.rules);
-        let site = StyleSite::new(decoded);
-        let mut s = CoreSession::new(1);
-        s.set_layout_driver(Some(alloc::boxed::Box::new(
-            crate::layout_seam::tests::MockDriver::default(),
-        )));
-        let _node = s
-            .turn(|t| {
-                t.layout_node(
-                    "",
-                    None,
-                    crate::layout_seam::LayoutKind::Container,
-                    Constraints::new(1000 * 64, 1000 * 64),
-                    site,
-                )
-            })
-            .unwrap();
-        let parsed_w = literal::value(StylePropId::WIDTH, literal::Literal::Str("10rem"))
-            .expect("10rem should parse");
-        let ir_w = StyleIr::compile(&[rule(StylePropId::WIDTH, parsed_w)]).unwrap();
-        let node_w = s
-            .turn(|t| {
-                t.layout_node(
-                    "",
-                    None,
-                    crate::layout_seam::LayoutKind::Container,
-                    Constraints::new(1000 * 64, 1000 * 64),
-                    StyleSite::new(ir_w),
-                )
-            })
-            .unwrap();
-        assert_eq!(
-            s.computed_style(node_w).unwrap().width,
-            StyleValue::Points((10.0f32 * BodyFont::default().points()).to_bits())
-        );
-        // `font-size` in `rem` resolves against root body font rather than hitting the `em` suffix arm.
-        let parsed_fs = literal::value(StylePropId::FONT_SIZE, literal::Literal::Str("0.66rem"))
-            .expect("0.66rem font-size should parse");
-        assert_eq!(parsed_fs, StyleValue::Rem(0.66f32.to_bits()));
-        let ir_fs = StyleIr::compile(&[rule(StylePropId::FONT_SIZE, parsed_fs)]).unwrap();
-        let node_fs = s
-            .turn(|t| {
-                t.layout_node(
-                    "",
-                    None,
-                    crate::layout_seam::LayoutKind::Text,
-                    Constraints::new(1000 * 64, 1000 * 64),
-                    StyleSite::new(ir_fs),
-                )
-            })
-            .unwrap();
-        let expected_pts = 0.66f32 * BodyFont::default().points();
-        let expected_units = (f64::from(expected_pts) * 64.0).round() as i32;
-        assert_eq!(s.computed_style(node_fs).unwrap().font_size, expected_units);
-    }
-}
+#[path = "compute_tests.rs"]
+mod tests;
 
 impl ComputedStyle {
     /// A single scrolling axis takes precedence over the layout of the children.
     pub fn horizontal_scroll(&self) -> bool {
-        // Overflow codes 2 and 3 mean scroll and auto, 1 and 4 mean hidden and clip.
-        let row = self.display == Display::Flex && self.flex_direction == super::FlexDirection::Row;
-        matches!(self.overflow, [2 | 3, 0 | 1 | 4])
-            || (row && !matches!(self.overflow, [1 | 4, 2 | 3]))
+        // Layout computes visible (0) opposite hidden (1) as auto (3).
+        // Clip (4) leaves it visible. Scroll (2) is always explicit.
+        match self.overflow {
+            [2 | 3, 0 | 1 | 4] | [0, 1] => true,
+            [1 | 4, 2 | 3] | [1, 0] => false,
+            _ => self.display == Display::Flex && self.flex_direction == super::FlexDirection::Row,
+        }
     }
 
     pub fn justify_items(&self) -> Option<u16> {

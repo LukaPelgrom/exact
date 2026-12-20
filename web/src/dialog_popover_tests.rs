@@ -118,3 +118,16 @@ fn seeded_popover_stack_refuses_a_forced_fact() {
     // Seed: the stack dropped from a page with a popover.
     assert_eq!(misplaced(&script(&menu, false), true), GATED.1);
 }
+
+/// A component that receives its dialog's id as a prop closes the dialog with the folded constant,
+/// as it opens it.
+#[test]
+fn a_prop_dialog_id_folds_for_close_as_for_show_modal() {
+    let page = published(
+        "component App\n  view\n    Confirm(id=\"confirm\")\ncomponent Confirm\n  props\n    id: string\n  action open\n    showModal(id)\n  action dismiss\n    close(id)\n  view\n    column\n      button press=open\n        text \"Open\"\n      dialog id=id\n        button press=dismiss\n          text \"Close\"\n",
+        false,
+        None,
+    );
+    assert!(page.contains("[openBrowserDialog,\"confirm\"]"));
+    assert!(page.contains("[closeBrowserDialog,\"confirm\"]"));
+}

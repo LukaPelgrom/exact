@@ -264,20 +264,28 @@ impl Tree {
 
 #[cfg(unix)]
 impl BlockBuilder {
-    /// As `finish`, for a part: the leaf entry holds the block's checksum after its filter.
-    pub(crate) fn finish_part(
-        mut self,
+    /// As `finish_into`, for a part: appends the block into `out` and reuses `self.bytes`.
+    pub(crate) fn finish_part_into(
+        &mut self,
         at: u64,
         tree: &mut Tree,
         wide: Option<&Wide>,
-    ) -> Result<Vec<u8>, Refusal> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), Refusal> {
         let sum = append_checksum(&mut self.bytes, wide);
         let (first, _) = any_entry(&mut self.bytes.as_slice())
             .ok_or_else(|| damage("missing first run block entry"))?;
-        let mut named = self.filter.to_vec();
-        named.extend(sum.to_le_bytes());
+        let mut named = [0; FILTER + CHECKSUM];
+        named[..FILTER].copy_from_slice(&self.filter);
+        named[FILTER..].copy_from_slice(&sum.to_le_bytes());
         tree.push(first, at, self.bytes.len(), &named);
-        Ok(self.bytes)
+        out.extend_from_slice(&self.bytes);
+        self.filter = [0; FILTER];
+        self.bytes.clear();
+        if self.bytes.capacity() > BLOCK_BYTES {
+            self.bytes = Vec::new();
+        }
+        Ok(())
     }
 }
 

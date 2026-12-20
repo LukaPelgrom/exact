@@ -24,7 +24,7 @@ The matrix checks current combinations, not arbitrary future emitter changes.
 | mutation.rs deferred development | `defer=false,`; `defer?'Accepted':`; `hidden||defer||pumping` | Full template only; region intentionally lacks them. Sources later replace schedule sequence. Unchecked; no current selected writer interferes. |
 | mutation.rs numeric request | `args.forEach(finite);` | Removed before source request helpers are attached. Sources supply their own finite argument checks. Unchecked, ordered. |
 | mutation.rs routed snapshot | `return {slots:read(),`; `restore(saved.slots);`; `function commitView(){patch(r,prepared);}` | The routed turn checks all three points before bindings add versions. |
-| mutation.rs route gate | `sync();gates();` | Visit-state rewrites `sync();routeGates();` later. Keyed sources replace the gates definition, not call. Checked; ordered. |
+| mutation_host.rs route gate | `gates();` | Scalar routes select `routeGates();`. Keyed sources replace the gates definition. Only mutations need `sync();` before the call. Checked, ordered. |
 | mutation.rs equality | complete `derive::equality()` declaration | Derives and transaction runtime share equality; removal precedes helper insertion. Checked. No other writer touches declaration. |
 | mutation.rs derive definitions | `const r=document.currentScript.parentElement;` | Definitions prepend before bindings; later region extraction removes this declaration. Checked; ordered. |
 | mutation.rs each extraction | `function each(` to `function patch(` in resource.js | Reads immutable template, not composed output. No selected writer can alter it. Unchecked split/panic on template change. |
@@ -45,7 +45,6 @@ The matrix checks current combinations, not arbitrary future emitter changes.
 | sources.rs decoder range | `function scalar(` through `function snapshot(` | Removes legacy decoders after finite marker insertion. Both boundaries checked; no other selected writer inserts in this range. Fragile to template expansion. |
 | sources.rs transport | full fetch `.then(async response=>complete(...)).catch(error=>complete(...));` chain | Applied after release stripping. Timers and commands do not edit it. Checked. |
 | sources.rs pointer reply | `row.decode(parsed)` | Pointer helper selects declared wire projection. No competing writer. Checked. |
-| nodes.rs selection API | `if(fresh&&row.tag==='input')node.setSelectionRange` | Event and binding hooks preserve it. Nontext inputs append the API guard. Checked. |
 | nodes.rs image helper | `<script>(()=>{` | Expr helpers and head helpers preserve this opening. Checked; ordered. |
 | nodes.rs scoped IDs | entire `function each(` line from resource.js; `return emit(v,id+':'+ordinal);` within it | Source/route views do not edit shared each; scope wrapper adds `$ids` push/pop. Both checked. Fragile if another feature modifies each first. |
 | nodes.rs symbols | `else patch(node,row.children);` | Head appends work at patch end, bindings change its opening/row text, SVG changes creation. Checked; no current writer changes this branch. |

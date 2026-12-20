@@ -1,8 +1,12 @@
 extension ExactMacAppDelegate {
   @MainActor func exerciseWindow() {
-    precondition(
-      FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-        .first!.path.hasPrefix(ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!))
+    // Rust canonicalizes /tmp to /private/tmp. Compare the same directory on both sides.
+    let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"]!)
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[
+      0]
+    let expected = home.resolvingSymlinksInPath().appendingPathComponent(
+      "Library/Application Support")
+    precondition(support.resolvingSymlinksInPath().path == expected.path)
     let background = ProcessInfo.processInfo.arguments.contains("--exact-background")
     precondition((Bundle.main.infoDictionary?["LSBackgroundOnly"] as? Bool ?? false) == background)
     if background {
@@ -79,12 +83,13 @@ extension ExactMacAppDelegate {
       target.mouseDown(with: mouse(.leftMouseDown))
       target.mouseUp(with: mouse(.leftMouseUp))
     }
-    func capture(_ name: String, from view: NSView) {
+    @discardableResult func capture(_ name: String, from view: NSView) -> NSBitmapImageRep {
       view.window?.layoutIfNeeded()
       let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
       view.cacheDisplay(in: view.bounds, to: bitmap)
       try! bitmap.representation(using: .png, properties: [:])!.write(
         to: URL(fileURLWithPath: name + ".png"))
+      return bitmap
     }
     func capture(_ name: String) { capture(name, from: host) }
     func focusField(_ name: String, spelling: Bool, quotes: Bool, dashes: Bool, replacements: Bool)
@@ -293,10 +298,11 @@ extension ExactMacAppDelegate {
     editor.keyDown(with: apostrophe)
     editor.insertText(" guide.", replacementRange: editor.selectedRange())
     precondition(editor.string.hasPrefix(phrase), "smart quotes changed the Markdown text")
-    func key(_ value: String, _ code: UInt16, shift: Bool = false) -> NSEvent {
+    func key(_ value: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = .command)
+      -> NSEvent
+    {
       NSEvent.keyEvent(
-        with: .keyDown, location: .zero,
-        modifierFlags: shift ? [.command, .shift] : .command,
+        with: .keyDown, location: .zero, modifierFlags: modifiers,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
         context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false,
         keyCode: code)!
@@ -403,7 +409,8 @@ extension ExactMacAppDelegate {
     precondition(
       editor.string == String(saved.dropFirst(phrase.count)),
       "undo data")
-    precondition(editor.performKeyEquivalent(with: key("Z", 6, shift: true)), "redo unavailable")
+    precondition(
+      editor.performKeyEquivalent(with: key("Z", 6, [.command, .shift])), "redo unavailable")
     precondition(editor.string == saved, "redo data")
     precondition(editor.formatting != nil, "missing Markdown field hint")
     editor.setSelectedRange(NSRange(location: 0, length: 5))
@@ -419,9 +426,127 @@ extension ExactMacAppDelegate {
         && NSFontManager.shared.traits(of: font(at: 2)).contains(.boldFontMask)
     }
     precondition(editor.textLayoutManager != nil, "left TextKit 2")
+    let enter = key("\r", 36, [])
+    // Change the Return policy on a live editor without changing its focus or style.
+    func mode(_ paragraphs: Bool) {
+      MacMarkdownEditor.configure(
+        editor, font(at: 0), .labelColor, enabled: true, paragraphs: paragraphs)
+    }
+    mode(false)
+    editor.setSelectedRange(NSRange(location: 2, length: 5))
+    editor.keyDown(with: enter)
+    let replaced = "\n" + saved.dropFirst(5)
+    precondition(editor.string == replaced, "Return left bold markers")
+    precondition(editor.selectedRange() == NSRange(location: 1, length: 0), "replacement caret")
+    until { host.snapshot?.text(id) == replaced }
+    precondition(editor.performKeyEquivalent(with: key("z", 6)), "replacement undo")
+    precondition(editor.string == bold, "replacement undo lost formatting")
+    until { host.snapshot?.text(id) == bold }
     precondition(editor.performKeyEquivalent(with: key("z", 6)), "format undo")
     precondition(editor.string == saved, "format undo lost source")
     until { host.snapshot?.text(id) == saved }
+    for (event, lineBreak) in [(enter, "\n\n"), (key("\r", 36, .shift), "\n")] {
+      editor.setSelectedRange(NSRange(location: 5, length: 0))
+      mode(true)
+      editor.keyDown(with: event)
+      let expected = "Bring" + lineBreak + saved.dropFirst(5)
+      guard editor.string == expected else {
+        fatalError("Return with \(event.modifierFlags) produced \(editor.string.debugDescription)")
+      }
+      precondition(
+        editor.selectedRange() == NSRange(location: 5 + lineBreak.utf16.count, length: 0))
+      until { host.snapshot?.text(id) == expected }
+      precondition(editor.performKeyEquivalent(with: key("z", 6)), "break undo")
+      precondition(editor.string == saved, "break undo lost source")
+      until { host.snapshot?.text(id) == saved }
+    }
+    mode(false)
+    func checkDivider() {
+      // Insert literal Markdown even when the field substitutes smart dashes.
+      let suffix = "\n\n---\n\nAfter"
+      let divided = saved + suffix
+      let rule = (divided as NSString).range(of: "---", options: .backwards)
+      let dashes = editor.isAutomaticDashSubstitutionEnabled
+      editor.isAutomaticDashSubstitutionEnabled = false
+      editor.setSelectedRange(NSRange(location: saved.utf16.count, length: 0))
+      editor.insertText(suffix, replacementRange: editor.selectedRange())
+      editor.isAutomaticDashSubstitutionEnabled = dashes
+      func ink() -> NSColor? {
+        editor.textStorage!.attribute(.foregroundColor, at: rule.location, effectiveRange: nil)
+          as? NSColor
+      }
+      until { host.snapshot?.text(id) == divided && ink() == .clear }
+      let bitmap = capture("divider", from: host)
+      let layout = editor.textLayoutManager!
+      let content = layout.textContentManager!
+      let start = content.location(content.documentRange.location, offsetBy: rule.location)!
+      var frame = layout.textLayoutFragment(for: start)!.layoutFragmentFrame
+      let inset = editor.textContainer!.lineFragmentPadding + 1
+      frame.origin.x = editor.textContainerOrigin.x + inset
+      frame.origin.y += editor.textContainerOrigin.y
+      frame.size.width = editor.textContainer!.size.width - 2 * inset
+      let scale = window.backingScaleFactor
+      let rect = host.convert(frame, from: editor).applying(
+        CGAffineTransform(scaleX: scale, y: scale))
+      // Compare premultiplied colors so the same check works on a transparent background.
+      func rgba(_ color: NSColor) -> [CGFloat] {
+        let c = color.usingColorSpace(.sRGB)!
+        return [c.redComponent, c.greenComponent, c.blueComponent, 1].map { $0 * c.alphaComponent }
+      }
+      func near(_ a: [CGFloat], _ b: [CGFloat]) -> Bool {
+        zip(a, b).allSatisfy { abs($0 - $1) <= 0.02 }
+      }
+      let left = Int(ceil(rect.minX))
+      let paper = rgba(bitmap.colorAt(x: left, y: Int(ceil(rect.minY)))!)
+      var separator: [CGFloat] = []
+      editor.effectiveAppearance.performAsCurrentDrawingAppearance {
+        separator = rgba(.separatorColor)
+      }
+      let line = zip(separator, paper).map { $0 + $1 * (1 - separator[3]) }
+      precondition(!near(line, paper))
+      var rows: [Int] = []
+      for y in Int(ceil(rect.minY))..<Int(rect.maxY) {
+        let row = (left..<Int(rect.maxX)).map { rgba(bitmap.colorAt(x: $0, y: y)!) }
+        if row.allSatisfy({ near($0, paper) }) { continue }
+        guard row.allSatisfy({ near($0, line) }) else {
+          fatalError("expected a full divider of color \(line) on \(paper) at row \(y)")
+        }
+        rows.append(y)
+      }
+      guard let top = rows.first, let bottom = rows.last, bottom - top + 1 == rows.count,
+        rows.count == Int(scale), abs(CGFloat(top) - rect.midY) <= scale
+      else { fatalError("divider rows \(rows) in \(rect)") }
+
+      editor.setSelectedRange(NSRange(location: rule.location + 1, length: 0))
+      until { ink() == .secondaryLabelColor }
+      precondition(
+        editor.textStorage!.attribute(.markdownRule, at: rule.location, effectiveRange: nil) == nil)
+      editor.setSelectedRange(NSRange(location: divided.utf16.count, length: 0))
+      until { ink() == .clear }
+      let selected = String(saved.suffix(2)) + "\n\n---\n\nA"
+      editor.setSelectedRange((divided as NSString).range(of: selected))
+      until { ink() == .secondaryLabelColor }
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      if board.clearContents() > 0 {
+        precondition(editor.writeSelection(to: board, types: editor.writablePasteboardTypes))
+        precondition(board.string(forType: .string) == selected)
+        precondition(board.string(forType: MacMarkdownPaste.markdown) == selected)
+        let html = board.string(forType: .html) ?? ""
+        guard html.contains("<br><br><hr><br>A") else { fatalError(html) }
+      }
+
+      editor.deleteBackward(nil)
+      precondition(editor.string == saved.dropLast(2) + "fter", "delete across divider")
+      until { host.snapshot?.text(id) == editor.string }
+      editor.undo(nil)
+      precondition(editor.string == divided, "divider undo lost source")
+      until { host.snapshot?.text(id) == divided }
+      editor.setSelectedRange(NSRange(saved.utf16.count..<divided.utf16.count))
+      editor.deleteBackward(nil)
+      until { host.snapshot?.text(id) == saved }
+    }
+    checkDivider()
     let sample =
       "\n# Shore\n🌊 [Guide](https://example.org) **tide** at https://example.org/bay"
       + "\n[Call](tel:+15550100) or [archive](file:///private/example)\n1. First"
@@ -446,18 +571,21 @@ extension ExactMacAppDelegate {
         == URL(string: "tel:+15550100"), "telephone link missing")
     precondition(editor.textStorage!.attribute(.link, at: archive, effectiveRange: nil) == nil)
     capture("markdown")
-    let enter = NSEvent.keyEvent(
-      with: .keyDown, location: .zero, modifierFlags: [],
-      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-      context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
-      keyCode: 36)!
     editor.keyDown(with: enter)
     precondition(editor.string == marked + "\n2. ", "ordered list continuation")
     until { host.snapshot?.text(id) == editor.string }
     editor.keyDown(with: enter)
     precondition(editor.string == marked + "\n", "empty item did not end the list")
     until { host.snapshot?.text(id) == editor.string }
-    editor.setSelectedRange(NSRange(location: saved.utf16.count, length: sample.utf16.count + 1))
+    let heading = "# [Bay](tide)"
+    editor.insertText(heading + " **today**", replacementRange: editor.selectedRange())
+    editor.setSelectedRange((editor.string as NSString).range(of: ") *", options: .backwards))
+    editor.keyDown(with: enter)
+    let prefix = marked + "\n" + heading + "\n"
+    precondition(editor.string == prefix + "**today**", "Return split the link or bold marker")
+    precondition(editor.selectedRange() == NSRange(location: prefix.utf16.count, length: 0))
+    until { host.snapshot?.text(id) == editor.string }
+    editor.setSelectedRange(NSRange(saved.utf16.count..<editor.string.utf16.count))
     editor.deleteBackward(nil)
     until { host.snapshot?.text(id) == saved }
     editor.setSelectedRange(NSRange(location: 0, length: 5))
@@ -518,13 +646,30 @@ extension ExactMacAppDelegate {
       "<ol reversed><li>Sky</li><li>Sea<ul>\n<li>Foam</li>\n</ul></li></ol>",
       "2. Sky\n1. Sea\n  - Foam")
     let scratch = MacMarkdownArea(nodeId: id, frame: editor.frame)
-    MacMarkdownEditor.configure(scratch, NSFont.systemFont(ofSize: 14), .labelColor, enabled: true)
+    let face = NSFont.systemFont(ofSize: 14)
+    MacMarkdownEditor.configure(scratch, face, .labelColor, enabled: true)
     scratch.applyControlledValue("**Report**\n\n" + table)
     func pastedFont(_ offset: Int) -> NSFont {
       scratch.textStorage!.attribute(.font, at: offset, effectiveRange: nil) as! NSFont
     }
     until { NSFontManager.shared.traits(of: pastedFont(2)).contains(.boldFontMask) }
     precondition(pastedFont(15).isFixedPitch, "pipe table lost fixed pitch")
+    let runs = NSAttributedString(attributedString: scratch.textStorage!)
+    MacMarkdownEditor.configure(scratch, face, .labelColor, enabled: true)
+    precondition(runs.isEqual(to: scratch.textStorage!), "unchanged style replaced editor runs")
+    scratch.typingAttributes[.kern] = 2
+    let renderer = scratch.formatting as! MacMarkdownEditor
+    let copy = renderer.renderedSelection(NSRange(location: 0, length: runs.length))!
+    precondition(scratch.typingAttributes[.kern] as? Int == 2, "copy changed typing attributes")
+    let plain = MacMarkdownArea(nodeId: id, frame: editor.frame)
+    MacMarkdownEditor.configure(plain, face, .labelColor, enabled: false)
+    plain.insertText(copy, replacementRange: plain.selectedRange())
+    let inserted = NSAttributedString(attributedString: plain.textStorage!)
+    MacMarkdownEditor.configure(plain, face, .labelColor, enabled: false)
+    precondition(inserted.isEqual(to: plain.textStorage!), "plain style replaced inserted runs")
+    scratch.applyPlaceholder("Title", colour: nil)
+    scratch.applyControlledValue("")
+    precondition(scratch.placeholderField?.font == face, "prompt inherited a hidden marker's font")
     for literal in [
       "`" + picture + "`", "![bad](data:image/png;base64,AA==)",
       "![local](file:///example.png)", "![remote](https://example.org/picture.png)",
@@ -539,10 +684,15 @@ extension ExactMacAppDelegate {
     let pair = picture + "🌊" + picture
     scratch.applyControlledValue(pair)
     precondition(scratch.string == "\u{FFFC}🌊\u{FFFC}" && scratch.editSource == pair)
+    let visible = NSRange(location: 1, length: 2)
+    var raw = visible
+    precondition(scratch.sourceForSelection(&raw) == pair && raw.location == picture.utf16.count)
+    precondition(scratch.editorRange(forSourceRange: raw) == visible)
+    precondition(scratch.editorRange(forSourceRange: NSRange(location: 3, length: 1)) == nil)
     scratch.setSelectedRange(NSRange(location: 3, length: 1))
-    MacMarkdownEditor.configure(scratch, NSFont.systemFont(ofSize: 14), .labelColor, enabled: false)
+    MacMarkdownEditor.configure(scratch, face, .labelColor, enabled: false)
     precondition(scratch.string == pair && scratch.selectedRange().length == picture.utf16.count)
-    MacMarkdownEditor.configure(scratch, NSFont.systemFont(ofSize: 14), .labelColor, enabled: true)
+    MacMarkdownEditor.configure(scratch, face, .labelColor, enabled: true)
     precondition(scratch.selectedRange() == NSRange(location: 3, length: 1))
     let start = bold + "\n🌊 "
     let annotated = start + picture + " Cove"

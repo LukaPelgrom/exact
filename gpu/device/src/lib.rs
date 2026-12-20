@@ -141,15 +141,19 @@ impl Device for Recorder {
         self.table.generation
     }
     fn submit(&mut self, submission: SubmissionId, frame: &Frame) {
+        let generation = self.generation();
+        let mut reply = |body| {
+            self.replies.push(Reply {
+                submission,
+                generation,
+                body,
+            });
+        };
         match validate(frame, &self.table) {
             Ok(table) => {
                 self.table.commit(table);
                 self.frames.push(frame.clone());
-                self.replies.push(Reply {
-                    submission,
-                    generation: self.generation(),
-                    body: ReplyBody::Committed,
-                });
+                reply(ReplyBody::Committed);
                 if let Some(target) = frame.picture() {
                     let outcome = match target {
                         PresentTarget::Surface { .. } if !self.shown => {
@@ -157,35 +161,23 @@ impl Device for Recorder {
                         }
                         _ => Presentation::NotReported,
                     };
-                    self.replies.push(Reply {
-                        submission,
-                        generation: self.generation(),
-                        body: ReplyBody::Presentation(outcome),
-                    });
+                    reply(ReplyBody::Presentation(outcome));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if !self.shown {
-                    let mut skipped = std::collections::BTreeSet::new();
+                    let mut skipped = validate::SmallHandleSet::default();
                     for command in &frame.commands {
                         if let Command::Present {
                             target: PresentTarget::Surface { surface, .. },
                         } = command
                             && skipped.insert(*surface)
                         {
-                            self.replies.push(Reply {
-                                submission,
-                                generation: self.generation(),
-                                body: ReplyBody::PresentSkipped { surface: *surface },
-                            });
+                            reply(ReplyBody::PresentSkipped { surface: *surface });
                         }
                     }
                 }
             }
-            Err(e) => self.replies.push(Reply {
-                submission,
-                generation: self.generation(),
-                body: ReplyBody::Refused(e),
-            }),
+            Err(e) => reply(ReplyBody::Refused(e)),
         }
     }
     fn poll(&mut self) -> Vec<Reply> {

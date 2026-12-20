@@ -139,10 +139,17 @@ impl SpringConfig {
     /// The state at `elapsed` seconds after being released at `displacement`
     /// from the target with `velocity`. Closed form in all three regimes.
     pub fn sample(&self, displacement: f64, velocity: f64, elapsed: f64) -> SpringSample {
-        let original = self.sample_original(displacement, velocity, elapsed);
-        if original.displacement.is_finite() && original.velocity.is_finite() {
-            return original;
-        }
+        let regime = Regime::new(self);
+        Lane::new(regime, displacement, velocity).sample_at(
+            regime.at(elapsed),
+            self,
+            displacement,
+            velocity,
+            elapsed,
+        )
+    }
+
+    fn sample_extreme(&self, displacement: f64, velocity: f64, elapsed: f64) -> SpringSample {
         if elapsed == 0.0 {
             return SpringSample {
                 displacement,
@@ -170,53 +177,13 @@ impl SpringConfig {
         self.sample_unscaled(displacement, velocity, elapsed)
     }
 
-    fn sample_original(&self, displacement: f64, velocity: f64, elapsed: f64) -> SpringSample {
-        let alpha = self.damping / (2.0 * self.mass);
-        let omega_squared = self.stiffness / self.mass;
-        let discriminant = alpha * alpha - omega_squared;
-        let epsilon = omega_squared * 1.0e-12;
-        let decay = math::exp(-alpha * elapsed);
-        let (x, v) = if discriminant < -epsilon {
-            let omega_d = math::sqrt(-discriminant);
-            let a = displacement;
-            let b = (velocity + alpha * displacement) / omega_d;
-            let phase = omega_d * elapsed;
-            let cosine = math::cos(phase);
-            let sine = math::sin(phase);
-            (
-                decay * (a * cosine + b * sine),
-                decay * ((-alpha * a + b * omega_d) * cosine + (-alpha * b - a * omega_d) * sine),
-            )
-        } else if discriminant.abs() <= epsilon {
-            let a = displacement;
-            let b = velocity + alpha * displacement;
-            (
-                decay * (a + b * elapsed),
-                decay * (b - alpha * (a + b * elapsed)),
-            )
-        } else {
-            let root = math::sqrt(discriminant);
-            let r1 = -alpha + root;
-            let r2 = -alpha - root;
-            let c1 = (velocity - r2 * displacement) / (r1 - r2);
-            let c2 = displacement - c1;
-            let e1 = math::exp(r1 * elapsed);
-            let e2 = math::exp(r2 * elapsed);
-            (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
-        };
-        SpringSample {
-            displacement: x,
-            velocity: v,
-        }
-    }
-
     fn sample_unscaled(&self, displacement: f64, velocity: f64, elapsed: f64) -> SpringSample {
         let alpha = self.damping / (2.0 * self.mass);
         let omega_squared = self.stiffness / self.mass;
         let discriminant = alpha * alpha - omega_squared;
         let epsilon = omega_squared * 1.0e-12;
-        let decay = math::exp(-alpha * elapsed);
         let (x, v) = if discriminant < -epsilon {
+            let decay = math::exp(-alpha * elapsed);
             let omega_d = math::sqrt(-discriminant);
             let a = displacement;
             let b = (velocity + alpha * displacement) / omega_d;
@@ -242,6 +209,7 @@ impl SpringConfig {
                 )
             }
         } else if discriminant.abs() <= epsilon {
+            let decay = math::exp(-alpha * elapsed);
             let a = displacement;
             let b = velocity + alpha * displacement;
             (
@@ -267,21 +235,190 @@ impl SpringConfig {
         }
     }
 
+    /// Evaluate active components of a 4-lane value sharing this config at
+    /// `elapsed` seconds, computing time-dependent transcendentals once.
+    pub(crate) fn sample_components(
+        &self,
+        d: [f64; 4],
+        v: [f64; 4],
+        elapsed: f64,
+    ) -> ([f64; 4], [f64; 4]) {
+        let regime = Regime::new(self);
+        let time = regime.at(elapsed);
+        let (mut moved, mut speed) = ([0.0; 4], [0.0; 4]);
+        for i in 0..4 {
+            if d[i] != 0.0 || v[i] != 0.0 {
+                let s = Lane::new(regime, d[i], v[i]).sample_at(time, self, d[i], v[i], elapsed);
+                (moved[i], speed[i]) = (s.displacement, s.velocity);
+            }
+        }
+        (moved, speed)
+    }
+
+    /// Lower a 4-lane spring displacement onto the `SAMPLE_RATE` grid for
+    /// `0..count`, computing regime and per-lane coefficients once.
+    pub(crate) fn push_component_frames(
+        &self,
+        d: [f64; 4],
+        v: [f64; 4],
+        count: usize,
+        mut push: impl FnMut([f64; 4]),
+    ) {
+        let regime = Regime::new(self);
+        let lanes: [Option<Lane>; 4] = std::array::from_fn(|i| {
+            (d[i] != 0.0 || v[i] != 0.0).then(|| Lane::new(regime, d[i], v[i]))
+        });
+        for n in 0..count {
+            let t = n as f64 / SAMPLE_RATE;
+            let time = regime.at(t);
+            let mut moved = [0.0; 4];
+            for i in 0..4 {
+                if let Some(lane) = lanes[i] {
+                    moved[i] = lane.sample_at(time, self, d[i], v[i], t).displacement;
+                }
+            }
+            push(moved);
+        }
+    }
+
     /// Seconds until the spring released at `displacement` with `velocity`
     /// first samples at rest on the [`SAMPLE_RATE`] grid, capped at
     /// [`MAX_DURATION`]. Zero when it is already at rest.
     pub fn settle_time(&self, displacement: f64, velocity: f64) -> f64 {
-        let mut n = 0u32;
-        loop {
-            let t = n as f64 / SAMPLE_RATE;
-            if t >= MAX_DURATION {
-                return MAX_DURATION;
+        let regime = Regime::new(self);
+        Lane::new(regime, displacement, velocity).settle_time(regime, self, displacement, velocity)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Regime {
+    Under { alpha: f64, omega_d: f64 },
+    Crit(f64),
+    Over { r1: f64, r2: f64 },
+}
+
+#[derive(Clone, Copy)]
+enum TimeEval {
+    Under(f64, f64, f64),
+    Crit(f64, f64),
+    Over(f64, f64),
+}
+
+impl Regime {
+    #[inline]
+    fn new(config: &SpringConfig) -> Self {
+        let alpha = config.damping / (2.0 * config.mass);
+        let omega_squared = config.stiffness / config.mass;
+        let disc = alpha * alpha - omega_squared;
+        let eps = omega_squared * 1.0e-12;
+        if disc < -eps {
+            Self::Under {
+                alpha,
+                omega_d: math::sqrt(-disc),
             }
-            if self.sample(displacement, velocity, t).at_rest() {
+        } else if disc.abs() <= eps {
+            Self::Crit(alpha)
+        } else {
+            let root = math::sqrt(disc);
+            Self::Over {
+                r1: -alpha + root,
+                r2: -alpha - root,
+            }
+        }
+    }
+
+    #[inline]
+    fn at(self, t: f64) -> TimeEval {
+        match self {
+            Self::Under { alpha, omega_d } => {
+                let phase = omega_d * t;
+                TimeEval::Under(math::exp(-alpha * t), math::cos(phase), math::sin(phase))
+            }
+            Self::Crit(alpha) => TimeEval::Crit(math::exp(-alpha * t), t),
+            Self::Over { r1, r2 } => TimeEval::Over(math::exp(r1 * t), math::exp(r2 * t)),
+        }
+    }
+}
+
+/// Time-invariant per-lane coefficients for repeated evaluation of one spring release.
+#[derive(Clone, Copy)]
+struct Lane {
+    a: f64,
+    b: f64,
+    vc: f64,
+    vs: f64,
+}
+
+impl Lane {
+    #[inline]
+    fn new(regime: Regime, d: f64, v: f64) -> Self {
+        match regime {
+            Regime::Under { alpha, omega_d } => {
+                let b = (v + alpha * d) / omega_d;
+                Self {
+                    a: d,
+                    b,
+                    vc: -alpha * d + b * omega_d,
+                    vs: -alpha * b - d * omega_d,
+                }
+            }
+            Regime::Crit(alpha) => Self {
+                a: d,
+                b: v + alpha * d,
+                vc: alpha,
+                vs: 0.0,
+            },
+            Regime::Over { r1, r2 } => {
+                let c1 = (v - r2 * d) / (r1 - r2);
+                let c2 = d - c1;
+                Self {
+                    a: c1,
+                    b: c2,
+                    vc: c1 * r1,
+                    vs: c2 * r2,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn sample_at(
+        self,
+        time: TimeEval,
+        config: &SpringConfig,
+        d: f64,
+        v: f64,
+        t: f64,
+    ) -> SpringSample {
+        let (x, vel) = match time {
+            TimeEval::Under(decay, cos, sin) => (
+                decay * (self.a * cos + self.b * sin),
+                decay * (self.vc * cos + self.vs * sin),
+            ),
+            TimeEval::Crit(decay, elapsed) => {
+                let pos = self.a + self.b * elapsed;
+                (decay * pos, decay * (self.b - self.vc * pos))
+            }
+            TimeEval::Over(e1, e2) => (self.a * e1 + self.b * e2, self.vc * e1 + self.vs * e2),
+        };
+        if x.is_finite() && vel.is_finite() {
+            SpringSample {
+                displacement: x,
+                velocity: vel,
+            }
+        } else {
+            config.sample_extreme(d, v, t)
+        }
+    }
+
+    fn settle_time(self, regime: Regime, config: &SpringConfig, d: f64, v: f64) -> f64 {
+        for n in 0..(MAX_DURATION * SAMPLE_RATE) as u32 {
+            let t = n as f64 / SAMPLE_RATE;
+            if self.sample_at(regime.at(t), config, d, v, t).at_rest() {
                 return t;
             }
-            n += 1;
         }
+        MAX_DURATION
     }
 }
 
@@ -294,18 +431,26 @@ impl SpringConfig {
     /// how the web writes a `-exact-layout-transition` spring (LLP 1063).
     pub fn easing(&self) -> (f64, crate::easing::Easing) {
         use crate::easing::{Easing, LinearStop};
-        let (duration, frames) = keyframes(self, 1.0, 0.0, 0.0);
-        let step = (frames.len() / (duration * 60.0).ceil().max(1.0) as usize).max(1);
+        let regime = Regime::new(self);
+        let lane = Lane::new(regime, 1.0, 0.0);
+        let duration = lane.settle_time(regime, self, 1.0, 0.0);
         let f32 = |v: f64| v as f32 as f64;
-        let stops = frames
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % step == 0 || i + 1 == frames.len())
-            .map(|(_, f)| LinearStop {
-                input: f32(f.offset),
-                output: f32(1.0 - f.value),
-            })
-            .collect();
+        let count = (duration * SAMPLE_RATE).round() as usize;
+        let frames_len = count + 1;
+        let step = (frames_len / (duration * 60.0).ceil().max(1.0) as usize).max(1);
+        let mut stops = Vec::with_capacity(count / step + 2);
+        for i in (0..count).step_by(step) {
+            let t = i as f64 / SAMPLE_RATE;
+            let value = lane.sample_at(regime.at(t), self, 1.0, 0.0, t).displacement;
+            stops.push(LinearStop {
+                input: f32(t / duration),
+                output: f32(1.0 - value),
+            });
+        }
+        stops.push(LinearStop {
+            input: 1.0,
+            output: 1.0,
+        });
         (duration, Easing::PiecewiseLinear(stops))
     }
 }
@@ -329,8 +474,10 @@ pub struct Keyframe {
 /// interpolates the same curve the native evaluator would sample.
 pub fn keyframes(config: &SpringConfig, from: f64, velocity: f64, to: f64) -> (f64, Vec<Keyframe>) {
     let displacement = from - to;
-    let duration = config.settle_time(displacement, velocity);
-    if duration <= 0.0 {
+    let regime = Regime::new(config);
+    let lane = Lane::new(regime, displacement, velocity);
+    let first = lane.sample_at(regime.at(0.0), config, displacement, velocity, 0.0);
+    if first.at_rest() {
         return (
             0.0,
             vec![
@@ -345,14 +492,43 @@ pub fn keyframes(config: &SpringConfig, from: f64, velocity: f64, to: f64) -> (f
             ],
         );
     }
-    let count = (duration * SAMPLE_RATE).round() as usize;
-    let mut frames = Vec::with_capacity(count + 1);
-    for n in 0..count {
+    // Reserve from the decay envelope. Only the sampled curve decides when to stop.
+    let (rate, margin) = match regime {
+        Regime::Under { alpha, .. } => (alpha, 1.15),
+        Regime::Crit(alpha) => (alpha, 1.40),
+        Regime::Over { r1, .. } => (-r1, 1.15),
+    };
+    let est_secs = if rate > 0.0 {
+        let scale = displacement.abs().max(velocity.abs() / rate).max(1.0);
+        (math::ln(scale / REST_THRESHOLD) * margin / rate).clamp(0.25, MAX_DURATION)
+    } else {
+        MAX_DURATION
+    };
+    let est_cap = ((est_secs * SAMPLE_RATE).ceil() as usize + 16)
+        .min((MAX_DURATION * SAMPLE_RATE) as usize + 1);
+    let mut frames = Vec::with_capacity(est_cap);
+    frames.push(Keyframe {
+        offset: 0.0,
+        value: to + first.displacement,
+    });
+    let mut n = 1u32;
+    let duration = loop {
         let t = n as f64 / SAMPLE_RATE;
+        if t >= MAX_DURATION {
+            break MAX_DURATION;
+        }
+        let sample = lane.sample_at(regime.at(t), config, displacement, velocity, t);
+        if sample.at_rest() {
+            break t;
+        }
         frames.push(Keyframe {
-            offset: t / duration,
-            value: to + config.sample(displacement, velocity, t).displacement,
+            offset: t,
+            value: to + sample.displacement,
         });
+        n += 1;
+    };
+    for frame in &mut frames[1..] {
+        frame.offset /= duration;
     }
     frames.push(Keyframe {
         offset: 1.0,

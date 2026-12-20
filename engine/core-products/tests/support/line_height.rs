@@ -67,7 +67,7 @@ fn pixel_line_height_mounts_without_other_style_tables() {
         "/mounted-leading.plan"
     )))
     .unwrap();
-    let sizes = [(40., 20.), (40.5, 20.25)];
+    let sizes = [(30.015625, 15.0096), (40., 20.), (40.5, 20.25)];
     check(CoreEngine::new(&plan, 7, host()).unwrap(), None, sizes);
     check(product!(plan, LINKS), None, sizes);
     assert_ne!(LINKS.selection() & MOUNTED_STYLE, 0);

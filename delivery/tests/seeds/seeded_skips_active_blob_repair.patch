@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -330,10 +330,7 @@
+@@ -377,10 +377,7 @@
          let (lock, before, _) = self.lock_boot(Some(schema_version))?;
          drop(lock);
          let _fallback = if before.selection() == ActiveRelease::Staged(id) {

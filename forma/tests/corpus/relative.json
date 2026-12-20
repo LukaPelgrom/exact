@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "digest": "4413ca990be8be98",
+  "digest": "f24f7463a12e8f48",
   "name": "relative",
   "tuples": 1,
   "axes": [],
@@ -30,7 +30,7 @@
     {"name": "absolute.dial", "kind": "color", "role": null, "values": ["oklch(0.6 0.1 200)"], "entries": null, "dials": ["lift"], "fallback": ["#0d9298ff", "#0d9298ff"]},
     {"name": "upper", "kind": "color", "role": null, "values": ["color(srgb 0.06274509803921569 0.5137254901960784 0.996078431372549)"], "entries": null, "dials": [], "fallback": ["#1083feff", "#1083feff"]},
     {"name": "hsl.darker", "kind": "color", "role": null, "values": ["color(srgb 0.002745098039215743 0.31843137254901954 0.6560784313725487)"], "entries": null, "dials": [], "fallback": ["#0151a7ff", "#0151a7ff"]},
-    {"name": "p3", "kind": "color", "role": null, "values": ["color(display-p3 0.23360207424671375 0.5059650824924816 0.9634861806538951)"], "entries": null, "dials": [], "fallback": ["#1083feff", "#1083feff"]},
+    {"name": "p3", "kind": "color", "role": null, "values": ["color(display-p3 0.2336020742467137 0.5059650824924816 0.9634861806538954)"], "entries": null, "dials": [], "fallback": ["#1083feff", "#1083feff"]},
     {"name": "pair", "kind": "color", "role": null, "values": ["light-dark(oklch(0.9999999934735462 0.1 250), oklch(0 0.1 250))"], "entries": null, "dials": [], "fallback": ["#ccffffff", "#01000bff"]},
     {"name": "on.brand", "kind": "color", "role": null, "values": ["#000000ff"], "entries": null, "dials": [], "fallback": ["#000000ff", "#000000ff"]},
     {"name": "on.pale", "kind": "color", "role": null, "values": ["#000000ff"], "entries": null, "dials": [], "fallback": ["#000000ff", "#000000ff"]},

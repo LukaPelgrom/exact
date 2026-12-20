@@ -83,10 +83,15 @@ impl PartialEq for LineGlyph {
 }
 impl Eq for LineGlyph {}
 impl Hash for LineGlyph {
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
-        self.words().hash(hasher);
-        self.source.hash(hasher);
-        self.position.hash(hasher);
+        let [a, b, c, d, e, f] = self.words();
+        let (x, y) = (self.position.x.raw() as u32, self.position.y.raw() as u32);
+        for [hi, lo] in [[a, b], [c, d], [e, f], [x, y]] {
+            hasher.write_u64((u64::from(hi) << 32) | u64::from(lo));
+        }
+        hasher.write_usize(self.source.start);
+        hasher.write_usize(self.source.end);
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -274,61 +279,57 @@ impl LineIntern {
             return Some(false);
         }
         while self.line < records.len() && *left > 0 {
-            let a = &records[self.line];
-            let b = &other[self.line];
-            let LineRecord {
-                bytes,
-                source,
-                origin,
-                height,
-                baseline,
-                used,
-                forced,
-                glyphs,
-                text_ranges,
-                selection_extension,
-                inline_extent,
-                atomics,
-            } = a;
-            let glyph_end = glyphs.len();
-            let range_end = glyph_end + text_ranges.len();
-            let last = range_end + atomics.len();
+            let (a, b) = (&records[self.line], &other[self.line]);
+            let glyph_end = a.glyphs.len();
+            let range_end = glyph_end + a.text_ranges.len();
+            let last = range_end + a.atomics.len();
             let i = self.field;
-            let same = if i == 0 {
-                bytes == &b.bytes
-                    && source == &b.source
-                    && origin == &b.origin
-                    && height == &b.height
-                    && baseline == &b.baseline
-                    && used == &b.used
-                    && forced == &b.forced
-                    && selection_extension == &b.selection_extension
-                    && inline_extent == &b.inline_extent
-                    && glyphs.len() == b.glyphs.len()
-                    && text_ranges.len() == b.text_ranges.len()
-                    && atomics.len() == b.atomics.len()
-            } else if i <= glyph_end {
-                glyphs[i - 1] == b.glyphs[i - 1]
-            } else if i <= range_end {
-                let idx = i - glyph_end - 1;
-                text_ranges[idx] == b.text_ranges[idx]
-            } else {
-                let idx = i - range_end - 1;
-                atomics[idx] == b.atomics[idx]
+            let step = match i {
+                0 => {
+                    *left -= 1;
+                    (a.bytes == b.bytes
+                        && a.source == b.source
+                        && a.origin == b.origin
+                        && a.height == b.height
+                        && a.baseline == b.baseline
+                        && a.used == b.used
+                        && a.forced == b.forced
+                        && a.selection_extension == b.selection_extension
+                        && a.inline_extent == b.inline_extent
+                        && glyph_end == b.glyphs.len()
+                        && a.text_ranges.len() == b.text_ranges.len()
+                        && a.atomics.len() == b.atomics.len())
+                    .then_some(1)
+                }
+                i if i <= glyph_end => cmp_slice(&a.glyphs, &b.glyphs, i - 1, left),
+                i if i <= range_end => {
+                    cmp_slice(&a.text_ranges, &b.text_ranges, i - glyph_end - 1, left)
+                }
+                i => cmp_slice(&a.atomics, &b.atomics, i - range_end - 1, left),
             };
-            *left -= 1;
-            if !same {
+            let Some(count) = step else {
                 return Some(false);
-            }
-            if i == last {
-                self.line += 1;
-                self.field = 0;
+            };
+            (self.line, self.field) = if i + count > last {
+                (self.line + 1, 0)
             } else {
-                self.field += 1;
-            }
+                (self.line, i + count)
+            };
         }
         (self.line == records.len()).then_some(true)
     }
+}
+
+#[inline]
+fn cmp_slice<T: PartialEq>(a: &[T], b: &[T], start: usize, left: &mut usize) -> Option<usize> {
+    let n = (a.len() - start).min(*left);
+    let end = start + n;
+    let miss = a[start..end]
+        .iter()
+        .zip(&b[start..end])
+        .position(|(x, y)| x != y);
+    *left -= miss.map_or(n, |k| k + 1);
+    miss.is_none().then_some(n)
 }
 
 /// A lookup dropped before it ends leaves its lines to the arena it began in, which
@@ -450,6 +451,7 @@ impl LineTable for InternedLines {
 /// `FragmentArena` (`LLP 1186.004` D3).
 pub trait InlineCacheTable: core::any::Any {
     fn as_any_mut(&mut self) -> &mut dyn core::any::Any;
+    fn evict_node(&mut self, node: NodeKey, arena: &FragmentArena);
     fn close(self: alloc::boxed::Box<Self>, arena: &FragmentArena);
 }
 
@@ -478,6 +480,12 @@ impl InlineCacheSlot {
             .downcast_mut::<T>()
             .expect("mismatched inline cache table type");
         f(table)
+    }
+
+    pub(crate) fn evict_node(&mut self, node: NodeKey, arena: &FragmentArena) {
+        if let Some(table) = self.0.get_mut().as_mut() {
+            table.evict_node(node, arena);
+        }
     }
 
     pub(crate) fn close(&mut self, arena: &FragmentArena) {
@@ -557,6 +565,16 @@ mod tests {
         records[0].glyphs = vec![glyph; 1_000];
         records[1].text_ranges = vec![interval; 300];
         records[1].atomics = vec![atomic; 300];
+        // Resume partway into a slice and stop charging at the first difference.
+        let mut other = records.clone();
+        other[1].text_ranges[40].source = 1..2;
+        let mut lookup = LineIntern::of(records.clone());
+        let mut first = 1 + 1_000 + 1 + 30;
+        assert_eq!(lookup.compare(&other, &mut first), None);
+        let mut next = 20;
+        assert_eq!(lookup.compare(&other, &mut next), Some(false));
+        assert_eq!(next, 9);
+
         let polls = |table: &mut InternedLines, mut lookup: LineIntern| {
             let mut polls = 0;
             loop {

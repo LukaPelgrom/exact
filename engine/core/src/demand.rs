@@ -2,7 +2,7 @@
 mod edges;
 mod phases;
 
-use crate::journal::{DedupStamp, Revision, TouchStamp, TxnJournal};
+use crate::journal::{clear_idle, DedupStamp, Revision, TouchStamp, TxnJournal};
 use crate::{CoreFault, SlotId};
 use alloc::vec::Vec;
 pub use phases::ViewQuery;
@@ -298,12 +298,23 @@ pub(crate) struct DemandTurn {
 }
 
 impl DemandTurn {
-    pub(crate) fn new(revision: Revision, stamp: DedupStamp) -> Self {
-        Self {
-            revision,
-            stamp,
-            ..Default::default()
-        }
+    pub(crate) fn begin(&mut self, revision: Revision, stamp: DedupStamp) {
+        self.phase = TurnPhase::ActionSnapshot;
+        self.revision = revision;
+        self.traversal = 0;
+        self.stamp = stamp;
+        debug_assert!(self.overlay.0.is_empty() && self.candidates.is_empty());
+    }
+
+    pub(crate) fn clear(&mut self) {
+        clear_idle(&mut self.overlay.0);
+        clear_idle(&mut self.candidates);
+        clear_idle(&mut self.scoped);
+        clear_idle(&mut self.new_roots);
+        clear_idle(&mut self.released);
+        clear_idle(&mut self.sources);
+        clear_idle(&mut self.frontier);
+        clear_idle(&mut self.changes);
     }
     fn index(&mut self, graph: &mut DemandGraph, id: CellId) -> Result<usize, CoreFault> {
         let cell = graph.cells.get_mut(id.0).ok_or(CoreFault::OutOfBounds)?;
@@ -453,7 +464,8 @@ mod tests {
     fn failed_pull_is_retryable_with_the_original_cause() {
         let mut s = crate::CoreSession::new(1);
         let id = s.derive(Expr::Read(CellId(300))).unwrap();
-        let mut turn = DemandTurn::new(Revision(1), DedupStamp(1));
+        let mut turn = DemandTurn::default();
+        turn.begin(Revision(1), DedupStamp(1));
         for _ in 0..2 {
             assert_eq!(
                 turn.pull(

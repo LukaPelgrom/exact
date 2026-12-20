@@ -17,7 +17,8 @@ pub enum ExecutionMode {
 /// Access policy for one global identifier in a given [`ExecutionMode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GlobalAccess {
-    /// Always available in this mode.
+    /// The mode allows access without a grant. Builds must still check that
+    /// the target supplies the built-in (LLP 1172.005 E14).
     Allowed,
     /// Available through a marked host door; any read taints `BuildBake` (`render=build` refuses).
     MarkedTaintsBuild,
@@ -67,294 +68,85 @@ impl GlobalRule {
 
 use GlobalAccess::{Allowed, Forbidden, GrantChecked, MarkedTaintsBuild, OptInManifest};
 
-/// Authoritative E14 globals matrix (`LLP 1209.001` D1).
-pub const EXECUTION_MODE_GLOBALS: &[GlobalRule] = &[
-    // Core WinterTC stateless utilities
-    GlobalRule {
-        name: "URL",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "URLSearchParams",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "TextEncoder",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "TextDecoder",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "structuredClone",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "queueMicrotask",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "AbortSignal",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "EventTarget",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "console",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "Intl",
-        stateless: Allowed,
-        actor: Allowed,
-        build_bake: Allowed,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    // Marked clock & entropy doors (deterministic under DrivenVerify, taint BuildBake)
-    GlobalRule {
-        name: "Date",
-        stateless: MarkedTaintsBuild,
-        actor: MarkedTaintsBuild,
-        build_bake: MarkedTaintsBuild,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "performance",
-        stateless: MarkedTaintsBuild,
-        actor: MarkedTaintsBuild,
-        build_bake: MarkedTaintsBuild,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "crypto",
-        stateless: MarkedTaintsBuild,
-        actor: MarkedTaintsBuild,
-        build_bake: MarkedTaintsBuild,
-        driven_verify_stateless: Allowed,
-        driven_verify_actor: Allowed,
-    },
-    // Opt-in manifest utilities (P9)
-    GlobalRule {
-        name: "Buffer",
-        stateless: OptInManifest,
-        actor: OptInManifest,
-        build_bake: OptInManifest,
-        driven_verify_stateless: OptInManifest,
-        driven_verify_actor: OptInManifest,
-    },
-    // Mode 2 actor-only I/O & timers
-    GlobalRule {
-        name: "fetch",
-        stateless: Forbidden,
-        actor: GrantChecked,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: GrantChecked,
-    },
-    GlobalRule {
-        name: "Headers",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "Request",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "Response",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "ReadableStream",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "Blob",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "File",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "FormData",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "WebSocket",
-        stateless: Forbidden,
-        actor: GrantChecked,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: GrantChecked,
-    },
-    GlobalRule {
-        name: "EventSource",
-        stateless: Forbidden,
-        actor: GrantChecked,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: GrantChecked,
-    },
-    GlobalRule {
-        name: "setTimeout",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "clearTimeout",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "setInterval",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    GlobalRule {
-        name: "clearInterval",
-        stateless: Forbidden,
-        actor: Allowed,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Allowed,
-    },
-    // Permanently forbidden across all modes (no global process shim, no eval/Function, no raw ambient web APIs)
-    GlobalRule {
-        name: "process",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "eval",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "Function",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "XMLHttpRequest",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "indexedDB",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "caches",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
-    GlobalRule {
-        name: "importScripts",
-        stateless: Forbidden,
-        actor: Forbidden,
-        build_bake: Forbidden,
-        driven_verify_stateless: Forbidden,
-        driven_verify_actor: Forbidden,
-    },
+const COMMON: [GlobalAccess; 5] = [Allowed; 5];
+const MARKED: [GlobalAccess; 5] = [
+    MarkedTaintsBuild,
+    MarkedTaintsBuild,
+    MarkedTaintsBuild,
+    Allowed,
+    Allowed,
 ];
+const OPT_IN: [GlobalAccess; 5] = [OptInManifest; 5];
+const ACTOR: [GlobalAccess; 5] = [Forbidden, Allowed, Forbidden, Forbidden, Allowed];
+const NETWORK: [GlobalAccess; 5] = [Forbidden, GrantChecked, Forbidden, Forbidden, GrantChecked];
+const NEVER: [GlobalAccess; 5] = [Forbidden; 5];
+
+const fn rule(
+    name: &'static str,
+    [stateless, actor, build_bake, driven_verify_stateless, driven_verify_actor]: [GlobalAccess; 5],
+) -> GlobalRule {
+    GlobalRule {
+        name,
+        stateless,
+        actor,
+        build_bake,
+        driven_verify_stateless,
+        driven_verify_actor,
+    }
+}
+
+macro_rules! globals {
+    ($($name:literal => $policy:ident,)+) => {
+        /// Authoritative E14 globals matrix (`LLP 1209.001` D1).
+        pub const EXECUTION_MODE_GLOBALS: &[GlobalRule] = &[$(rule($name, $policy)),+];
+
+        /// Looks up the E14 access policy for `global_name`.
+        pub fn global_access(global_name: &str, mode: ExecutionMode, actor_context: bool) -> GlobalAccess {
+            match global_name {
+                $($name => rule($name, $policy),)+
+                _ => return Forbidden,
+            }.access(mode, actor_context)
+        }
+    };
+}
+
+globals! {
+    "URL" => COMMON,
+    "URLSearchParams" => COMMON,
+    "TextEncoder" => COMMON,
+    "TextDecoder" => COMMON,
+    "structuredClone" => COMMON,
+    "queueMicrotask" => COMMON,
+    "AbortSignal" => COMMON,
+    "EventTarget" => COMMON,
+    "console" => COMMON,
+    "Intl" => COMMON,
+    "Date" => MARKED,
+    "performance" => MARKED,
+    "crypto" => MARKED,
+    "Buffer" => OPT_IN,
+    "fetch" => NETWORK,
+    "Headers" => ACTOR,
+    "Request" => ACTOR,
+    "Response" => ACTOR,
+    "ReadableStream" => ACTOR,
+    "Blob" => ACTOR,
+    "File" => ACTOR,
+    "FormData" => ACTOR,
+    "WebSocket" => NETWORK,
+    "EventSource" => NETWORK,
+    "setTimeout" => ACTOR,
+    "clearTimeout" => ACTOR,
+    "setInterval" => ACTOR,
+    "clearInterval" => ACTOR,
+    "process" => NEVER,
+    "eval" => NEVER,
+    "Function" => NEVER,
+    "XMLHttpRequest" => NEVER,
+    "indexedDB" => NEVER,
+    "caches" => NEVER,
+    "importScripts" => NEVER,
+}
 
 /// Ambient browser Worker globals that MUST be scrubbed before executing app JS
 /// (`LLP 1209.001` D2).
@@ -368,16 +160,6 @@ pub const SCRUBBED_WEB_WORKER_GLOBALS: &[&str] = &[
     "importScripts",
     "process",
 ];
-
-/// Looks up the authoritative E14 access policy for `global_name`.
-pub fn global_access(global_name: &str, mode: ExecutionMode, actor_context: bool) -> GlobalAccess {
-    EXECUTION_MODE_GLOBALS
-        .iter()
-        .find(|row| row.name == global_name)
-        .map_or(GlobalAccess::Forbidden, |row| {
-            row.access(mode, actor_context)
-        })
-}
 
 #[cfg(test)]
 #[path = "execution_mode_tests.rs"]

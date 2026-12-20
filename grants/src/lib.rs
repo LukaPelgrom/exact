@@ -70,6 +70,29 @@ impl Origin {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathPrefix(Vec<String>);
 
+// A document path belongs to the host. Keep its spelling checks separate
+// from the separator normalization shared by the other namespaces.
+fn portable_components(path: &str) -> Option<impl Iterator<Item = &str>> {
+    let (namespace, rest) = if path.starts_with('/') {
+        ("", path)
+    } else {
+        let (ns, rest) = path.split_once('/')?;
+        if !matches!(ns, "app:" | "doc:" | "home:" | "bundle:") {
+            return None;
+        }
+        if ns == "doc:" && (rest.contains(['\\', '\0']) || rest.contains("//")) {
+            return None;
+        }
+        (ns, rest)
+    };
+    // Even a suffix beyond the granted prefix must be fully resolved.
+    let parts = rest.split('/').filter(|part| !part.is_empty());
+    if rest.contains('.') && parts.clone().any(|part| matches!(part, "." | "..")) {
+        return None;
+    }
+    Some(std::iter::once(namespace).chain(parts))
+}
+
 impl PathPrefix {
     /// Build a prefix from an absolute, already-resolved path.
     ///
@@ -77,39 +100,12 @@ impl PathPrefix {
     /// because admitting either would mean deciding traversal semantics here,
     /// where the answer cannot be checked against the real filesystem.
     pub fn new(path: &str) -> Option<Self> {
-        if let Ok(native) = WindowsPath::parse(path, false) {
-            return Some(Self(native.grant_components()));
+        if let Some(parts) = portable_components(path) {
+            return Some(Self(parts.map(str::to_owned).collect()));
         }
-        // `doc:/` names the documents a person chose (Exact patch: LLP
-        // 1069.010 D1), a namespace beside `app:/` resolved by the host.
-        // `home:/` and `bundle:/` name the person's home directory and the
-        // app's installed bundle (LLP 1133.007 D6), resolved by the host.
-        let namespace = ["app:", "doc:", "home:", "bundle:"]
-            .into_iter()
-            .find_map(|ns| Some((ns, path.strip_prefix(ns)?.strip_prefix('/')?)));
-        // A chosen document's path is the host's own, never normalized: an
-        // empty segment, a backslash or a NUL refuses it (LLP 1069.010 D1).
-        if namespace.is_some_and(|(ns, rest)| {
-            ns == "doc:" && (rest.contains(['\\', '\0']) || rest.contains("//"))
-        }) {
-            return None;
-        }
-        let (namespace, path) = if let Some(found) = namespace {
-            found
-        } else if path.starts_with('/') {
-            ("", path)
-        } else {
-            return None;
-        };
-        let mut components = vec![namespace.to_string()];
-        for component in path.split('/') {
-            match component {
-                "" => continue,
-                "." | ".." => return None,
-                other => components.push(other.to_string()),
-            }
-        }
-        Some(Self(components))
+        Some(Self(
+            WindowsPath::parse(path, false).ok()?.grant_components(),
+        ))
     }
 
     /// Does this prefix cover `path`?
@@ -118,10 +114,15 @@ impl PathPrefix {
     /// is covered by nothing — refusing is the only safe reading of a path
     /// this layer cannot interpret.
     pub fn covers(&self, path: &str) -> bool {
-        match Self::new(path) {
-            Some(target) => target.0.starts_with(&self.0),
-            None => false,
+        if self.0[0].starts_with("win:") {
+            return WindowsPath::parse(path, false)
+                .is_ok_and(|native| native.grant_components().starts_with(&self.0));
         }
+        portable_components(path).is_some_and(|mut parts| {
+            self.0
+                .iter()
+                .all(|part| parts.next() == Some(part.as_str()))
+        })
     }
 
     /// The canonical namespace and whole path components. Browser hosts use
@@ -178,16 +179,9 @@ impl HttpMethod {
 
     /// Parse an HTTP method token (exact uppercase or ASCII case-insensitive).
     pub fn parse(token: &str) -> Option<Self> {
-        match token.to_ascii_uppercase().as_str() {
-            "GET" => Some(Self::Get),
-            "HEAD" => Some(Self::Head),
-            "POST" => Some(Self::Post),
-            "PUT" => Some(Self::Put),
-            "PATCH" => Some(Self::Patch),
-            "DELETE" => Some(Self::Delete),
-            "OPTIONS" => Some(Self::Options),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|method| token.eq_ignore_ascii_case(method.as_str()))
     }
 
     /// Canonical uppercase token.

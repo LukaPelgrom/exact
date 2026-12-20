@@ -1,5 +1,6 @@
 //! Local documents (LLP 1253.002). The resource key is the same
 //! one-based declaration number returned by Core for a live frame.
+use exact_apple_tool::swift_sources;
 use exact_pkg_webview::artifact_jail::{ARTIFACT_SANDBOX_CSP, IOS_WK_BLOCK_ALL_RULE_LIST_JSON};
 use exact_plan::{EventKind, Plan};
 use std::{fs, path::Path};
@@ -41,28 +42,23 @@ pub(crate) fn bundle(docs: &[(usize, String)], resources: &Path) -> Result<(), S
 }
 
 pub(crate) fn emit(selected: &crate::build::SelectedPlan, header: &mut String, swift: &mut String) {
-    if selected.prewarm_reader {
-        swift.push_str(include_str!("../swift/ReaderPreparation.swift"));
-        swift.push_str(&format!(
-            r#"
+    let scripted = !selected.reader_messages.is_empty();
+    let loads = !selected.reader_loads.is_empty();
+    swift_sources!(swift; selected.prewarm_reader => [
+        include_str!("../swift/ReaderPreparation.swift"),
+        &format!(r#"
 @MainActor struct AppReaderPreparation {{
-  let next = ExactWebViewPreparation(scripts: {}, rules: {IOS_WK_BLOCK_ALL_RULE_LIST_JSON:?})
+  let next = ExactWebViewPreparation(scripts: {scripted}, rules: {IOS_WK_BLOCK_ALL_RULE_LIST_JSON:?})
   func start() {{ next.start() }}
   func close() {{ next.close() }}
 }}
-"#,
-            !selected.reader_messages.is_empty()
-        ));
-    } else {
-        swift.push_str(
-            r#"
+"#)
+    ] else r#"
 struct AppReaderPreparation {
   @inline(__always) func start() {}
   @inline(__always) func close() {}
 }
-"#,
-        );
-    }
+"#);
     if !selected.webview {
         swift.push_str(
             r#"
@@ -114,12 +110,9 @@ struct AppReaderPreparation {
   reader.setAccessibilityIdentifier(testId ?? "")
   reader.setAccessibilityLabel(snapshot.name(id))
   guard doc != 0 else { reader.detach(); return true }
-  let source = stringBytes {
-    exact_snapshot_side_text(snapshot.raw, SceneTable.webviewsource.rawValue, UInt64(id), $0)
-  }
+  let source = snapshot.sideText(id, .webviewsource)
 "#);
-    if !selected.reader_loads.is_empty() || !selected.reader_messages.is_empty() {
-        swift.push_str(r#"  let send: @MainActor (SceneNativeEvent, [UInt32]?, String) -> Bool = { [weak host, weak reader] kind, listeners, value in
+    swift_sources!(swift; loads || scripted => [r#"  let send: @MainActor (SceneNativeEvent, [UInt32]?, String) -> Bool = { [weak host, weak reader] kind, listeners, value in
     guard let host, let reader, listeners?.contains(doc) != false,
       let current = host.session, !host.retired, host.views[id] === reader,
       let shown = host.snapshot, shown.header.session == sessionID,
@@ -132,9 +125,7 @@ struct AppReaderPreparation {
     host.take()
     return true
   }
-"#);
-    }
-    let scripted = !selected.reader_messages.is_empty();
+"#]);
     if scripted {
         swift.push_str(&format!(
             r#"  let scripted = [UInt32]({:?}).contains(doc)
@@ -161,7 +152,7 @@ struct AppReaderPreparation {
 "#,
         );
     }
-    swift.push_str(
+    swift.extend([
         r#"  reader.present(
     session: sessionID, node: id, generation: node.generation, document: doc,
     source: source, width: node.width,
@@ -174,29 +165,16 @@ struct AppReaderPreparation {
       guard let host, !host.retired, let reader, host.views[id] === reader,
         let current = host.session else { return true }
       "#,
-    );
-    swift.push_str(post);
-    swift.push_str(
+        post,
         r#"
     },
 "#,
-    );
-    if !selected.reader_loads.is_empty() || scripted {
-        swift.push_str(r#"    loaded: "#);
-        if selected.reader_loads.is_empty() {
-            swift.push_str("nil,\n");
-        } else {
-            swift.push_str(&format!(
-                "{{ send(SceneNativeEvent.load, {:?}, \"\") }},\n",
-                selected.reader_loads
-            ));
-        }
-        if scripted {
-            swift.push_str("    receive: receive,\n");
-        }
-    }
-    if selected.prewarm_reader {
-        swift.push_str("    prepared: host.readerPreparation.next.take,\n");
+    ]);
+    swift_sources! { swift;
+        loads => [&format!("    loaded: {{ send(SceneNativeEvent.load, {:?}, \"\") }},\n", selected.reader_loads)];
+        scripted && !loads => ["    loaded: nil,\n"];
+        scripted => ["    receive: receive,\n"];
+        selected.prewarm_reader => ["    prepared: host.readerPreparation.next.take,\n"];
     }
     let csp = ARTIFACT_SANDBOX_CSP.replace("script-src 'unsafe-inline'", "script-src 'none'");
     let policy = if scripted {

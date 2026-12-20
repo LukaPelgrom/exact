@@ -37,7 +37,7 @@ fn reads(plan: &Plan, body: exact_plan::Code) -> bool {
 
 pub(crate) fn action_clock(plan: &Plan) -> bool {
     *plan.facts.action_clock.get_or_init(|| {
-        if !exact_plan::bytecode::instructions(&plan.code)
+        if !exact_plan::bytecode::instructions(&plan.code_bytes())
             .flatten()
             .any(|op| op.op == Opcode::Call && op.args[0] == Stdlib::PerformanceNow as u64)
         {
@@ -71,8 +71,9 @@ pub(crate) fn handoff(indices: &[usize]) -> String {
 pub(crate) fn wire(
     plan: &Plan,
     runtime: String,
-    delivery: bool,
+    writes: bool,
     handoff: bool,
+    after_history: bool,
 ) -> Result<String, String> {
     let runtime = elapsed_runtime(plan, runtime)?;
     if !enabled(plan) {
@@ -82,7 +83,7 @@ pub(crate) fn wire(
             .replace(HOOKS[2], "")
             .replace(HOOKS[3], ""));
     }
-    for &anchor in &HOOKS[usize::from(!delivery)..] {
+    for &anchor in &HOOKS[usize::from(!writes)..] {
         let count = runtime.matches(anchor).count();
         if count != 1 {
             return Err(format!(
@@ -94,7 +95,7 @@ pub(crate) fn wire(
     let mut keys = Vec::new();
     let mut reads_clock = false;
     let frames = plan.timers.iter().any(|t| t.frame);
-    for t in &plan.timers {
+    for t in plan.timers.iter() {
         let body = plan.action(t.action).body;
         let timer_clock = reads(plan, body);
         reads_clock |= timer_clock;
@@ -131,29 +132,60 @@ pub(crate) fn wire(
             format!("({gate})||null")
         });
     }
-    let runtime = if delivery {
+    let runtime = if writes {
         runtime.replace(HOOKS[0], "c.now")
     } else {
         runtime
     };
     let keys = format!("[{}]", keys.join(","));
     let timing = if handoff { "clockKeys()" } else { &keys };
+    // Prepare from candidate state. Do not change a live timer until the turn accepts.
+    let mut prepare = format!("const timing={timing};");
+    let mut release = String::new();
+    for i in plan.timers.indices() {
+        let Some(code) = plan.delay_code(i) else {
+            continue;
+        };
+        let previous = if reads_clock {
+            format!("(prerenderTiming?prerenderTiming[{i}]:T[{i}].k)")
+        } else {
+            format!("T[{i}].k")
+        };
+        let delay = resource::expr(plan, code)?;
+        // A departing field can replace the enclosing turn's timing array before release.
+        let (declaration, slot) = if plan.facts.route_blur.get() {
+            ("", format!("timing.d{i}"))
+        } else {
+            ("const ", format!("delay{i}"))
+        };
+        prepare.push_str(&format!(
+            "{declaration}{slot}=timing[{i}]!==null&&timing[{i}]!=={previous}?clockDelay({delay}):null;"
+        ));
+        release.push_str(&format!("if({slot}!==null)T[{i}].d={slot};"));
+    }
+    let computed = !release.is_empty();
+    release.push_str(if reads_clock {
+        "armClock(timing);"
+    } else {
+        "tick(timing);"
+    });
+    // A field can put back the same router after the browser has already moved.
+    if after_history {
+        prepare.insert_str(0, "const beforeRoute=routeRevision;");
+        release = format!("try{{{release}}}catch(error){{if(beforeRoute===routeRevision)throw error;console.error(error);}}");
+    }
     let runtime = runtime
-        .replace(
-            HOOKS[2],
-            if reads_clock {
-                "armClock(timing);"
-            } else {
-                "tick(timing);"
-            },
-        )
+        .replace(HOOKS[2], &release)
         .replace(HOOKS[3], retire(frames))
-        .replace(HOOKS[1], &format!("const timing={timing};"));
+        .replace(HOOKS[1], &prepare);
     let mut helper = if plan.timers.iter().any(|t| !t.once && !t.change && !t.frame) {
         interval(include_str!("clock.js"))?
     } else {
         include_str!("clock.js").into()
     };
+    if computed {
+        helper.push_str(include_str!("clock-delay.js"));
+    }
     if frames {
         let replace = crate::active::events::replace_once;
         helper = replace(&helper, "t.k=k;", "if(t.frame)t.epoch++;t.k=k;")?;
@@ -250,7 +282,7 @@ mod tests {
         .unwrap();
         let plan = crate::plan::Plan::new(&plan);
         let runtime = include_str!("mutation.js");
-        assert!(wire(&plan, runtime.into(), true, false).is_ok());
+        assert!(wire(&plan, runtime.into(), true, false, false).is_ok());
         for &anchor in if plan.facts.cold_region.is_some() {
             &HOOKS[1..]
         } else {
@@ -260,7 +292,7 @@ mod tests {
                 runtime.replace(anchor, ""),
                 runtime.replace(anchor, &anchor.repeat(2)),
             ] {
-                let error = wire(&plan, changed, true, false).unwrap_err();
+                let error = wire(&plan, changed, true, false, false).unwrap_err();
                 assert!(error.contains(anchor), "{error}");
                 assert!(error.contains("exactly one"), "{error}");
             }

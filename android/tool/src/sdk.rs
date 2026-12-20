@@ -1,6 +1,6 @@
 use crate::{Result, MIN_SDK};
 pub(super) use exact_toolchain_api::android_sdk::resolve_platform_jar;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::Command};
 
@@ -74,10 +74,10 @@ impl Sdk {
         let tools = sdk.join("build-tools").join(BUILD_TOOLS);
         let build_tools = format!("run sdkmanager 'build-tools;{BUILD_TOOLS}'");
         let ndk = format!("run sdkmanager 'ndk;{NDK}'");
-        let host = if cfg!(target_os = "macos") {
-            "darwin-x86_64"
-        } else {
-            "linux-x86_64"
+        let host = match env::consts::OS {
+            "windows" => "windows-x86_64",
+            "macos" => "darwin-x86_64",
+            _ => "linux-x86_64",
         };
         let ndk_bin = sdk.join(format!("ndk/{NDK}/toolchains/llvm/prebuilt/{host}/bin"));
         let java_home = java_home()?;
@@ -117,29 +117,41 @@ impl Sdk {
     }
 }
 
+#[cfg(windows)]
 fn can_execute(path: &Path) -> bool {
     path.is_file()
-        && CString::new(path.as_os_str().as_encoded_bytes()).is_ok_and(|path| {
+}
+
+#[cfg(unix)]
+fn can_execute(path: &Path) -> bool {
+    path.is_file()
+        && std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).is_ok_and(|path| {
             // The terminated path stays live for the permission query.
             unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
         })
 }
 
 fn executable(path: PathBuf, fix: &str) -> Result<PathBuf> {
-    if can_execute(&path) {
-        Ok(path)
-    } else {
-        Err(format!(
+    #[cfg(windows)]
+    let path = path.with_extension(match path.file_name().and_then(|s| s.to_str()) {
+        Some("apksigner" | "d8") => "bat",
+        Some(name) if name.ends_with("-clang") => "cmd",
+        _ => "exe",
+    });
+    if !can_execute(&path) {
+        return Err(format!(
             "{} is missing or not executable; {fix}",
             path.display()
-        ))
+        ));
     }
+    Ok(path)
 }
 
 fn on_path(paths: &[PathBuf], name: &str) -> Result<PathBuf> {
+    let file = format!("{name}{}", env::consts::EXE_SUFFIX);
     paths
         .iter()
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&file))
         .find(|path| can_execute(path))
         .ok_or_else(|| {
             format!("{name} is missing or not executable; install {name} and add it to PATH")
@@ -160,10 +172,10 @@ fn rust_channel(workspace: &Path, needs_rust_src: bool) -> Result<String> {
         .map(PathBuf::from)
         .or_else(|| env::home_dir().map(|home| home.join(".rustup")))
         .ok_or("Rust toolchains are missing; set RUSTUP_HOME to the rustup directory")?;
-    let host = if cfg!(target_os = "macos") {
-        "apple-darwin"
-    } else {
-        "unknown-linux-gnu"
+    let host = match env::consts::OS {
+        "windows" => "pc-windows-msvc",
+        "macos" => "apple-darwin",
+        _ => "unknown-linux-gnu",
     };
     let toolchain = workspace
         .join(rustup)
@@ -230,7 +242,7 @@ fn java_home() -> Result<PathBuf> {
         for directory in directories {
             candidates.extend(installations(&directory).map(|root| root.join("Contents/Home")));
         }
-    } else {
+    } else if !cfg!(windows) {
         candidates.extend(installations(Path::new("/usr/lib/jvm")));
     }
     candidates

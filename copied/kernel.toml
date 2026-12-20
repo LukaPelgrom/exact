@@ -35,6 +35,7 @@ budget_ms = 700
 measured_ms = 334
 # Processor readings_ms = [309, 235, 334, 246, 283]
 package = "exact-motion"
+paths = ["layout/api/tests/support/allocations.rs"]
 warm_seconds = 0.192
 
 [[copy]]

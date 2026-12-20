@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -482,9 +482,7 @@
+@@ -509,9 +509,7 @@
              ActiveRelease::Embedded => self.embedded,
              ActiveRelease::Staged(_) => boot.active.ok_or(Error::StaleRelease)?.schema,
          };

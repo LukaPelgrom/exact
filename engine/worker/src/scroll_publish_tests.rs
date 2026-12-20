@@ -12,7 +12,12 @@ fn appkit_scroll_publishes_past_queued_observers_and_deliveries() {
     h.worker.deliver(1, reply()).unwrap();
     h.worker.update_scroll_geometry(10, owner, None).unwrap();
     #[cfg(exact_native)]
-    h.worker.post_pointer_coalesced(moved(7, 10)).unwrap();
+    {
+        let target = exact_scene::Target::new(4, 7, 1);
+        let (record, value) = placement_observation(1, 1, target, [1, 1, 1], 0., 120., false);
+        h.worker.post(Event::Observed { record, value }).unwrap();
+        h.worker.post_pointer_coalesced(moved(7, 10)).unwrap();
+    }
     let second = h.worker.post_scroll_or_wake(motion(1, 4, 240.)).unwrap();
     for value in [1u8, 2] {
         h.sibling
@@ -68,15 +73,17 @@ fn appkit_scroll_completion_publishes_past_queued_observers_and_deliveries() {
 
 #[test]
 fn appkit_acknowledge_mid_scroll_publishes_deferred_refill_without_starvation() {
-    deferred_refill(false);
+    deferred_refill(false, false);
+    #[cfg(exact_native)]
+    deferred_refill(false, true);
 }
 
 #[test]
 fn appkit_acknowledgement_after_scroll_completion_releases_the_last_refill() {
-    deferred_refill(true);
+    deferred_refill(true, false);
 }
 
-fn deferred_refill(completed: bool) {
+fn deferred_refill(completed: bool, wheels: bool) {
     struct RefillEngine {
         dirty: u8,
         published: u8,
@@ -90,8 +97,10 @@ fn deferred_refill(completed: bool) {
         fn info(_: &u64) -> CapabilityInfo {
             panic!("no work")
         }
-        fn post(&mut self, _: Event) -> Verdict {
-            self.dirty += 1;
+        fn post(&mut self, event: Event) -> Verdict {
+            if matches!(event, Event::Observed { .. }) {
+                self.dirty += 1;
+            }
             Verdict::Queued
         }
         fn run(&mut self) -> Verdict {
@@ -180,10 +189,28 @@ fn deferred_refill(completed: bool) {
 
     // When rev 1 is acknowledged while more scroll motion and deliveries are queued,
     // publish() must emit seq 2's refill immediately instead of starving until idle.
+    #[cfg(exact_native)]
+    let tick = || {
+        worker
+            .post_pointer_coalesced(native(
+                target,
+                NativeEvent::Wheel,
+                3,
+                "1,2,0,-3,0,0,changed,0",
+            ))
+            .unwrap()
+    };
+    #[cfg(exact_native)]
+    if wheels {
+        assert_eq!(tick(), (3, false));
+    }
     let ack_seq = worker.acknowledge(ack(1)).unwrap();
     ack_entered.recv_timeout(Duration::from_secs(2)).unwrap();
     let _ = wakes.try_iter().count();
-    if !completed {
+    if wheels {
+        #[cfg(exact_native)]
+        assert_eq!(tick(), (5, false));
+    } else if !completed {
         worker.post_scroll_or_wake(motion(1, 4, 300.)).unwrap();
     }
     let delivery = worker.deliver(3, reply()).unwrap();

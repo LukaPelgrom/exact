@@ -1,3 +1,7 @@
+extension MacWakeHost {
+  var activeTimer: DispatchSourceTimer? { timer }
+}
+
 // Hold callbacks across invalidation so a stale delivery is deterministic.
 final class CADisplayLink: NSObject {
   let target: NSObject
@@ -101,8 +105,13 @@ MainActor.assumeIsolated {
   host.next = macHostNowMs() + 30_000
   host.take()
   precondition(current.invalidated && host.arms == 1)
+  let timer = host.clock.activeTimer!
+  host.next = macHostNowMs() + 60_000
+  host.take()
+  precondition(host.clock.activeTimer === timer && host.arms == 1, "Rebuilt an armed timer")
   host.next = 0
   host.take()
+  precondition(timer.isCancelled && host.clock.activeTimer == nil)
   precondition(host.links.count == 3)
   let previous = host.links[2]
   host.window = FrameWindow(
@@ -124,4 +133,18 @@ MainActor.assumeIsolated {
   host.take()
   last.deliver()
   precondition(last.invalidated && host.arms == 0 && host.wakes == 5)
+
+  host.window = nil
+  host.next = macHostNowMs() + 30_000
+  host.take()
+  let pending = host.clock.activeTimer!
+  host.next = 0
+  host.take()
+  host.draining = false
+  let deadline = Date().addingTimeInterval(5)
+  while host.wakes == 5 && Date() < deadline {
+    _ = RunLoop.main.run(mode: .default, before: deadline)
+  }
+  precondition(host.wakes == 6 && host.arms == 0)
+  precondition(pending.isCancelled && host.clock.activeTimer == nil)
 }

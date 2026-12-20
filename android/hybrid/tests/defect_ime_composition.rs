@@ -23,10 +23,16 @@ const SEED_NAME: &str = "android-ime-composition";
 
 const IME_PROBE_APP: &str = r##"
 component App:
+  state shown = false
+  state query = ""
   state draft = ""
   state edits = 0
   state submitted = ""
   state submits = 0
+  action toggle:
+    shown = !shown
+  action edit(value: string):
+    query = value
   action onEdit(v: string):
     draft = v
     edits = edits + 1
@@ -38,6 +44,9 @@ component App:
   view:
     column width="100%" height="100%" background-color="#f8fafc" padding=24 gap=16:
       text "IME Probe" role="heading" aria-level=1 font-size=22 testId="ime-hdr"
+      button "Toggle field" press=toggle testId="toggle"
+      if shown:
+        input value=query input=edit autofocus=true placeholder="Search" aria-label="Search" testId="search" height=48
       input value=draft input=onEdit submit=onSubmit autocapitalize="none" placeholder="Compose" aria-label="Compose field" width=(draft == "server-reset" ? 168 : 224) height=56 background-color="#ffffff" testId="ime-field"
       button press=preset width=240 height=56 background-color="#e2e8f0" testId="btn-preset":
         text "Server Reset"
@@ -295,8 +304,7 @@ enum CompositionSeed {
     DelayedEchoOverwrite,
 }
 
-#[test]
-fn field_width_follows_the_published_reset() -> Result<(), String> {
+fn ime_probe() -> Result<(Session, wire::Mirror), String> {
     let plan = contract::compile(IME_PROBE_APP)
         .map_err(|e| format!("compile IME probe: {e:?}"))?
         .encode();
@@ -314,6 +322,35 @@ fn field_width_follows_the_published_reset() -> Result<(), String> {
     .map_err(|e| format!("boot session: {e}"))?;
     let mut scene = wire::Mirror::default();
     scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    Ok((session, scene))
+}
+
+#[test]
+fn autofocus_reaches_android_on_both_mounts_without_setting_checked() -> Result<(), String> {
+    let (mut session, mut scene) = ime_probe()?;
+    let mut mounts = Vec::new();
+    for now in 1..=3 {
+        let toggle = scene.by_test_id("toggle").unwrap();
+        assert!(session.press(scene.revision, toggle, scene.nodes[&toggle].generation, now));
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert!(!scene.nodes[&scene.by_test_id("ime-field").unwrap()].autofocus);
+        if now == 2 {
+            assert!(scene.by_test_id("search").is_none());
+            continue;
+        }
+        let id = scene.by_test_id("search").unwrap();
+        let flags = session.snapshot().item(id).unwrap().node.flags;
+        assert_ne!(flags & exact_scene::flag::AUTOFOCUS, 0);
+        assert_eq!(scene.nodes[&id].flags & exact_android::FLAG_AX_CHECKED, 0);
+        mounts.push(scene.nodes[&id].autofocus);
+    }
+    assert_eq!(mounts, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn field_width_follows_the_published_reset() -> Result<(), String> {
+    let (mut session, mut scene) = ime_probe()?;
     let field = scene.by_test_id("ime-field").unwrap();
     let generation = scene.nodes[&field].generation;
     let preset = scene.by_test_id("btn-preset").unwrap();
@@ -469,7 +506,33 @@ fn android_real_ime_composition_and_seeded_regressions() {
         ),
     )
     .expect("write app.json");
-    fs::write(app_dir.join("app.contract"), IME_PROBE_APP).expect("write app.contract");
+    // Only the APK selects the field command reader. The wire probes also run without it.
+    let app = IME_PROBE_APP
+        .replace(
+            "  action toggle:",
+            r#"  action mountBlur:
+    shown = true
+    blur()
+  action openEditor:
+    showModal("editor")
+    focus("query")
+  action dismissKeyboard:
+    blur()
+  action done:
+    close("editor")
+    focus("compose")
+  action toggle:"#,
+        )
+        .replace("input value=draft", "input id=\"compose\" value=draft")
+        + r#"      button "Mount and blur" press=mountBlur testId="mount-blur"
+      button "Open editor" press=openEditor testId="open-editor"
+      dialog id="editor" closedby="any" width=320 height=200:
+        column:
+          input id="query" aria-label="Query" testId="query" height=48
+          button "Hide keyboard" press=dismissKeyboard testId="hide-keyboard"
+          button "Done" press=done testId="done"
+"#;
+    fs::write(app_dir.join("app.contract"), app).expect("write app.contract");
 
     let apk = stage.path().join("ime-probe-app.apk");
     let build_out = Command::new(root.join("android/hybrid/build.sh"))
@@ -518,7 +581,70 @@ fn android_real_ime_composition_and_seeded_regressions() {
         panic!("timed out waiting for initial IME probe tree on {serial}: {last:#?}")
     });
 
-    let field = find_by_id(&initial, "ime-field").expect("ime-field EditText");
+    let (x, y) = find_by_id(&initial, "mount-blur").unwrap().center();
+    tap(&serial, x, y);
+    let blurred = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+        find_by_id(nodes, "search").is_some()
+    })
+    .expect("Search should mount in the turn that blurs the surface");
+    assert!(
+        !find_by_id(&blurred, "search").unwrap().focused,
+        "queued autofocus overrode blur on the new editor"
+    );
+    let (x, y) = find_by_id(&blurred, "toggle").unwrap().center();
+    tap(&serial, x, y);
+    let mut tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+        find_by_id(nodes, "search").is_none() && find_by_id(nodes, "ime-field").is_some()
+    })
+    .expect("the blurred Search should unmount");
+    for expected in ["7", "77"] {
+        let (x, y) = find_by_id(&tree, "toggle").unwrap().center();
+        tap(&serial, x, y);
+        wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+            find_by_id(nodes, "search").is_some_and(|n| n.focused)
+                && adb(&serial, &["shell", "dumpsys", "input_method"])
+                    .1
+                    .contains("mInputShown=true")
+        })
+        .expect("Search should gain focus and show the keyboard without a tap");
+        let (ok, out, err) = adb(&serial, &["shell", "input", "text", "7"]);
+        assert!(ok, "adb input text failed: {out} {err}");
+        let shown = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+            find_by_id(nodes, "search").is_some_and(|n| n.text == expected && n.focused)
+        })
+        .expect("the newly mounted Search field should receive typing");
+        let (x, y) = find_by_id(&shown, "toggle").unwrap().center();
+        tap(&serial, x, y);
+        tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+            find_by_id(nodes, "search").is_none() && find_by_id(nodes, "ime-field").is_some()
+        })
+        .expect("Search should unmount");
+    }
+
+    // A command may arrive before the opening or uncovered window has input focus.
+    for (button, editor, focused) in [
+        ("open-editor", "query", true),
+        ("hide-keyboard", "query", false),
+        ("done", "ime-field", true),
+    ] {
+        let (x, y) = find_by_id(&tree, button)
+            .expect("missing dialog action")
+            .center();
+        tap(&serial, x, y);
+        tree = wait_for_tree(&serial, Duration::from_secs(10), |nodes| {
+            find_by_id(nodes, editor).is_some_and(|n| n.focused == focused)
+                && adb(&serial, &["shell", "dumpsys", "input_method"])
+                    .1
+                    .contains(if focused {
+                        "mInputShown=true"
+                    } else {
+                        "mInputShown=false"
+                    })
+        })
+        .unwrap_or_else(|last| panic!("focus and keyboard after {button}: {last:#?}"));
+    }
+
+    let field = find_by_id(&tree, "ime-field").expect("ime-field EditText");
     assert_eq!(
         field.class, "android.widget.EditText",
         "native editable input must mount a real android.widget.EditText"
@@ -607,6 +733,7 @@ fn android_real_ime_composition_and_seeded_regressions() {
         overwrite_err.contains("marked text overwritten during active IME composition"),
         "unexpected overwrite error: {overwrite_err}"
     );
+    eprintln!();
     eprintln!("seed refused: android-ime-composition :: {overwrite_err}");
 
     let repeat_err = run_e9_composition_journey(CompositionSeed::RepeatCompositionCommit)

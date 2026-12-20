@@ -117,7 +117,7 @@ func takeDialogCommands(
   _ session: UnsafeMutableRawPointer,
   _ ack: UnsafeMutablePointer<ExactSceneAcknowledgement>,
   _ ctx: UnsafeMutableRawPointer?,
-  _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, Bool) -> Void
+  _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32) -> Void
 ) -> Bool { true }
 func publishDialogStack(
   _ session: UnsafeMutableRawPointer, _ ptr: UnsafePointer<UInt32>?, _ count: Int
@@ -183,6 +183,7 @@ final class SessionView: UIView {
   var pendingModalBarHidden: [UInt32: Bool] = [:]
   var interactiveReconcileOutlets: [UInt32: ObjectIdentifier] = [:]
   var interactiveReconcileModals: [UInt32: ObjectIdentifier] = [:]
+  var postedPops: [ObjectIdentifier: ObjectIdentifier] = [:]
   var interactiveDivergedNavs: [ObjectIdentifier: ObjectIdentifier] = [:]
   var interactiveChromeCoords: [ObjectIdentifier: ObjectIdentifier] = [:]
 
@@ -201,7 +202,7 @@ final class SessionView: UIView {
   func publishWindowActivity() {}
   func drainWindowIntents() {}
   func syncSplitColumns(
-    _ outlet: UInt32, _ entries: [ExactSceneEntry],
+    _ outlet: UInt32, _ entries: [ExactSceneEntry], animatePush _: Bool,
     _ build: (ExactSceneEntry) -> UIViewController,
     _ makeNav: (UInt32) -> UINavigationController
   ) -> Bool { false }

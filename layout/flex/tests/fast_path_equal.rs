@@ -1468,3 +1468,23 @@ fn scroll_column_keeps_the_fitted_width_of_a_non_stretched_item() {
         );
     }
 }
+
+#[test]
+fn nested_flex_keeps_a_baseline_at_the_lower_layout_limit() {
+    let solve = |factory| {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, container());
+        let inner = tree.insert(Some(root), container());
+        let mut child = item(10.);
+        child.margin[0] = LengthValue::Px(-33_554_432.);
+        child.size[1] = LengthValue::Px(0.);
+        tree.insert(Some(inner), child);
+        run(tree, root, ConstraintSpace::default(), factory, u32::MAX).0
+    };
+    let expected = solve(general_flex_factory as SolverFactory);
+    assert_eq!(
+        expected.fragments[expected.root.0 as usize].baselines.first,
+        Some(LayoutUnit::MIN)
+    );
+    assert_eq!(solve(flex_factory), expected);
+}

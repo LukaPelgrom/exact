@@ -306,7 +306,7 @@ fn four_rows(name: &str) {
     let result = walk::interfaces::run_walk(&app, Some("web"), spec);
     eprintln!("{name} Chrome four rows: {result:?}");
     assert_eq!(result, Ok(if name == "feed" { 116 } else { 16 }));
-    walk::close(&app, &dir, &["web"]).unwrap();
+    walk::close_only(&app, &dir, &["web"]).unwrap();
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn platform_input_refusals_distinguish_absence_from_ineligible_controls() {
     .unwrap();
     std::fs::write(
         app.join("app.json"),
-        r#"{"name":"Inputs","app":{"id":"web-inputs","name":"Inputs"}}"#,
+        r#"{"name":"Inputs","app":{"id":"example.web-inputs","name":"Inputs"}}"#,
     )
     .unwrap();
     let _cleanup = Cleanup(vec![exact_session::default_dir(app).unwrap()]);

@@ -25,14 +25,10 @@ pub use button_scope::check_button_contents;
 // CSS Box Alignment 3 §9.1: flex and grid containers contribute their first
 // baseline to the surrounding flow when one is available.
 fn alignment_baseline(display: Display, baselines: Baselines) -> Option<LayoutUnit> {
-    match display {
-        Display::Flex
-        | Display::InlineFlex
-        | Display::Grid
-        | Display::InlineGrid
-        | Display::GridLanes
-        | Display::InlineGridLanes => baselines.first.or(baselines.last),
-        _ => baselines.last,
+    if display.is_flex_or_grid() {
+        baselines.first.or(baselines.last)
+    } else {
+        baselines.last
     }
 }
 
@@ -64,7 +60,7 @@ pub use flow::requests_alignment;
 use flow::Child;
 pub use geometry::Metrics as BlockMetrics;
 use geometry::*;
-pub use geometry::{is_inline, positioned, sides, solver};
+pub use geometry::{is_inline, positioned, separate as isolates_floats, sides, solver};
 /// The published line records, read and cut by the columns crate.
 pub mod lines {
     pub use super::line_output::{
@@ -225,13 +221,17 @@ type InlineEntry = fn(&mut MeasuredBlockFrame, &StepContext<'_>, Option<NodeKey>
 type Follows = fn(&mut MeasuredBlockFrame, &StepContext<'_>) -> Option<bool>;
 type ScanText<'a> = dyn FnMut(&dyn LayoutTree, NodeKey) -> Option<bool> + 'a;
 
+#[derive(Default)]
 pub(crate) enum QuestionTag {
+    #[default]
     Layout,
     Measure,
     Intrinsic,
 }
 
+#[derive(Default)]
 pub(crate) enum Phase {
+    #[default]
     Init,
     Resume,
     ResumeAnswer,
@@ -295,6 +295,7 @@ pub(crate) struct BlockExtras {
     pub(crate) resume: Option<Box<dyn resume::Resuming>>,
 }
 
+#[derive(Default)]
 pub(crate) struct MeasuredBlockFrame {
     shape_bands: Option<BandResolver>,
     /// What the inline phase keeps for the frame between its runs, held
@@ -318,6 +319,7 @@ pub(crate) struct MeasuredBlockFrame {
     paragraph: Option<Box<dyn InlinePhase>>,
     /// Inline alignment of block-level and positioned children, when built in.
     justify: Option<&'static flow::Alignment>,
+    quirks_percentage_heights: bool,
     arena: Option<FragmentArena>,
     /// Exclusion probes of independent boxes: one per index query, one per
     /// rectangle a linear scan would read.
@@ -426,6 +428,12 @@ impl BlockFrame {
         self.flow.justify = Some(&flow::ALIGNMENT);
         self
     }
+    /// Quirks Mode §3.5 for static horizontal blocks. Enable only where
+    /// height is the sole property that can read the inherited block basis.
+    pub fn with_quirks_percentage_heights(mut self, enabled: bool) -> Self {
+        self.flow.quirks_percentage_heights = enabled;
+        self
+    }
     pub fn with_inline_policies(
         mut self,
         bands: Option<BandResolver>,
@@ -444,66 +452,14 @@ impl BlockFrame {
 
 impl MeasuredBlockFrame {
     fn new(kind: &QuestionKind) -> Self {
-        let (tag, space) = match kind {
+        let mut frame = Self::default();
+        (frame.kind, frame.space) = match kind {
             QuestionKind::Intrinsic(i) => (QuestionTag::Intrinsic, i.constraint_space()),
-            QuestionKind::Layout(s) => (QuestionTag::Layout, s.clone()),
-            QuestionKind::Measure(s) => (QuestionTag::Measure, s.clone()),
+            QuestionKind::Layout(s) => (QuestionTag::Layout, *s),
+            QuestionKind::Measure(s) => (QuestionTag::Measure, *s),
         };
-        Self {
-            justify: None,
-            shape_bands: None,
-            held: None,
-            inline: None,
-            follows: None,
-            font_services: None,
-            kind: tag,
-            space,
-            metrics: Metrics::default(),
-            phase: Phase::Init,
-            index: 0,
-            inline_run_index: 0,
-            after_block: false,
-            child: None,
-            paragraph: None,
-            arena: None,
-            #[cfg(debug_assertions)]
-            exclusion_visits: 0,
-            #[cfg(debug_assertions)]
-            exclusion_reported: 0,
-            children: ChildList::default(),
-            extras: None,
-            cursor: LayoutSum::ZERO,
-            leading: MarginStrut::default(),
-            resolved_leading: Z,
-            pending: MarginStrut::default(),
-            cleared_end_margin: false,
-            adjoins: false,
-            separate: false,
-            has_content: false,
-            preceding_block: false,
-            own_text: false,
-            width: Z,
-            height: Z,
-            baselines: Baselines::default(),
-            intrinsics: MinMaxSizes::default(),
-            float_run: [Z; 2],
-            float_run_peak: Z,
-            lines: None,
-            overflow: LayoutRect::default(),
-            #[cfg(debug_assertions)]
-            unused_overflow_folds: 0,
-            measured: true,
-            independent: false,
-            export_all_oof: false,
-            #[cfg(debug_assertions)]
-            aligned_records: 0,
-            #[cfg(debug_assertions)]
-            omitted: None,
-            #[cfg(debug_assertions)]
-            place_reads: 0,
-            #[cfg(all(test, debug_assertions))]
-            place_excess: None,
-        }
+        frame.measured = true;
+        frame
     }
     /// The part of the place rule this development frame's paragraphs leave
     /// out.
@@ -588,25 +544,53 @@ impl MeasuredBlockFrame {
     }
     #[inline(never)]
     fn child_space(&self, ctx: &StepContext<'_>, n: NodeKey) -> ConstraintSpace {
-        let writing = ctx.tree.style(n).writing;
-        let orthogonal = logical::is_orthogonal(ctx.tree.style(ctx.node).writing, writing);
-        let basis = self.child_percent_basis();
-        let mut fallback = self.space.available;
-        if !orthogonal {
-            fallback[1] = Available::MaxContent;
+        let child = ctx.tree.style(n);
+        let writing = child.writing;
+        let parent = ctx.tree.style(ctx.node);
+        let orthogonal = logical::is_orthogonal(parent.writing, writing);
+        let mut basis = self.child_percent_basis();
+        let mut available = [
+            basis[0].map_or(self.space.available[0], Available::Definite),
+            basis[1].map_or(Available::MaxContent, Available::Definite),
+        ];
+        if orthogonal {
+            // CSS Writing Modes §7.3.1. Only calculations needing a definite
+            // inline basis use the fallback. Auto sizing still fits content.
+            if let (None, Available::Definite(limit)) = (basis[1], self.space.available[1]) {
+                let cap = self.metrics.clamp(1, U::MAX) - self.metrics.edges[1];
+                basis[1] = Some(limit.min(cap));
+            }
+            basis.swap(0, 1);
+            available.swap(0, 1);
+        } else if solver(child) == Solver::Block
+            && self.space.needs_orthogonal_fallback(ctx.tree.deps(n))
+        {
+            // Parallel blocks pass the root offer through independently of
+            // the local percentage basis, even through fixed-height ancestors.
+            available[1] = self.space.available[1];
         }
-        // Swap the sizes together. Percentage edges still read the parent's
-        // inline basis in an orthogonal flow (CSS Writing Modes 3 §7.3.1).
-        let axes = if orthogonal { [1, 0] } else { [0, 1] };
-        ConstraintSpace {
-            available: axes.map(|a| basis[a].map_or(fallback[a], Available::Definite)),
-            percent_basis: axes.map(|a| basis[a]),
+        let mut space = ConstraintSpace {
+            available,
+            percent_basis: basis,
             orthogonal_flow: orthogonal,
             new_formatting_context: orthogonal,
             writing,
             env: self.space.env,
             ..Default::default()
+        };
+        // An automatic wrapper passes on the percentage basis without
+        // offering that height as available space. Stretch ends the walk.
+        if self.quirks_percentage_heights
+            && !orthogonal
+            && parent.writing.mode == WritingMode::HorizontalTb
+            && parent.display == Display::Block
+            && parent.position == Position::Static
+            && parent.size[1] == LengthValue::Auto
+            && basis[1].is_none()
+        {
+            space.percent_basis[1] = self.space.percent_basis[1];
         }
+        space
     }
     fn ask_box(&self, ctx: &StepContext<'_>, node: NodeKey, space: ConstraintSpace) -> FrameStep {
         let kind = if matches!(self.kind, QuestionTag::Measure) {
@@ -621,15 +605,12 @@ impl MeasuredBlockFrame {
         })
     }
     fn ask_intrinsic(&self, ctx: &StepContext<'_>, node: NodeKey) -> FrameStep {
-        let parent_writing = ctx.tree.style(ctx.node).writing;
-        let child_style = ctx.tree.style(node);
         let space = self.child_space(ctx, node);
-        if logical::is_orthogonal(parent_writing, child_style.writing) {
-            // CSS Writing Modes 3 §7.3.1: an orthogonal child's inline contribution to its parent
-            // is its OWN block size when laid out in its own writing mode!
+        if space.orthogonal_flow {
+            // An orthogonal child contributes its measured block size (CSS Writing Modes §7.3).
             return FrameStep::Ask(Question {
                 node,
-                solver: solver(child_style),
+                solver: solver(ctx.tree.style(node)),
                 kind: QuestionKind::Measure(space),
             });
         }
@@ -686,7 +667,7 @@ impl MeasuredBlockFrame {
             fragment: id,
             offset,
         };
-        self.children.extend([(ctx.arena, placed)]);
+        self.children.push(ctx.arena, placed);
         if owner_vertical {
             // Vertical block containers finalize physical child coordinates, OOF forwarding,
             // overflow, and scroll geometry once the container's physical size is resolved.
@@ -779,6 +760,11 @@ impl MeasuredBlockFrame {
             Ok(metrics) => self.metrics = metrics,
             Err(error) => return error.into(),
         }
+        if let (true, Some(size)) = (self.intrinsic(), s.size_containment()) {
+            self.intrinsics = MinMaxSizes::fixed(size.inline.unwrap_or(Z));
+            self.phase = Phase::Publish;
+            return FrameStep::Continue;
+        }
         self.separate = ctx.tree.parent(ctx.node).is_none()
             || self.space.new_formatting_context
             || column_content
@@ -839,16 +825,16 @@ impl MeasuredBlockFrame {
         self.independent = can_independent;
         self.children = ChildList::with_hint(children_len);
         self.phase = Phase::Children;
-        if !self.intrinsic() && leaf && !self.own_text && self.metrics.size[0].is_none() {
-            let empty = MinMaxSizes::fixed(self.metrics.edges[0]);
-            if let Err(error) = self.set_natural_width(ctx, empty) {
-                return error.into();
+        let simple_leaf = leaf && s.size_containment().is_none();
+        if simple_leaf && !self.own_text {
+            if !self.intrinsic() && self.metrics.size[0].is_none() {
+                let empty = MinMaxSizes::fixed(self.metrics.edges[0]);
+                if let Err(error) = self.set_natural_width(ctx, empty) {
+                    return error.into();
+                }
             }
-        }
-        if leaf && !self.own_text {
             self.complete_flow(ctx);
-        } else if leaf
-            && self.own_text
+        } else if simple_leaf
             && matches!(self.kind, QuestionTag::Measure)
             && matches!(self.space.available[0], Available::Definite(_))
             && self.space.exclusions.is_none()
@@ -870,14 +856,6 @@ impl MeasuredBlockFrame {
                 node: ctx.node,
                 solver: Solver::Block,
                 kind: QuestionKind::Intrinsic(IntrinsicInput {
-                    // The probe shares one basis for padding and the inline
-                    // limits. Keep a cyclic column indefinite for padding
-                    // and apply row-dependent bounds in the caller.
-                    percent_basis: if has_kw || deferred_edges {
-                        [self.space.padding_basis(), self.space.percent_basis[1]]
-                    } else {
-                        self.space.percent_basis
-                    },
                     // A ratio must see the same fitted height when measuring
                     // its content minimum as when laying out the box.
                     definite_block: if self.metrics.grows[0] && self.space.stretch_fit[1].is_some()
@@ -1144,9 +1122,9 @@ impl MeasuredBlockFrame {
             return self.ask_intrinsic(ctx, n);
         } else {
             if self.independent {
-                self.independent = resume::child_style_ok(s)
-                    && (self.scroll_content().is_none()
-                        || ctx.tree.hints(n).unproven_natural_height == 0);
+                let scroll = self.scroll_content().is_some();
+                self.independent = resume::reusable_row(s, scroll)
+                    && (!scroll || ctx.tree.hints(n).unproven_natural_height == 0);
             }
             self.after_block |= s.float == FloatSide::None;
             match Child::new(self, ctx, n) {
@@ -1328,6 +1306,7 @@ impl SolverFrame for MeasuredBlockFrame {
     fn recycle(&mut self, _node: NodeKey, kind: &QuestionKind) -> bool {
         let mut fresh = Self::new(kind);
         fresh.justify = self.justify;
+        fresh.quirks_percentage_heights = self.quirks_percentage_heights;
         fresh.export_all_oof = self.export_all_oof;
         fresh.shape_bands = self.shape_bands;
         fresh.inline = self.inline;
@@ -1358,7 +1337,8 @@ impl SolverFrame for MeasuredBlockFrame {
         if self.omitted.is_some() {
             return false;
         }
-        true
+        // Simple block layout only forwards the immediate parent's basis.
+        !self.quirks_percentage_heights
     }
     fn finished_children(&self, run: CompletedChildren<'_>) {
         if self.independent {

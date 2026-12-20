@@ -3,7 +3,6 @@
 use super::first_free;
 use crate::{infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types};
 use contract_syntax::{Component, Expr, Span, TemplatePart};
-use std::collections::BTreeMap;
 
 pub(super) struct Dependencies {
     reads: Vec<Vec<usize>>,
@@ -13,54 +12,11 @@ pub(super) struct Dependencies {
 
 impl Dependencies {
     pub(super) fn new(c: &Component) -> Self {
-        let index: BTreeMap<_, _> = c
-            .derives
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (d.name.as_str(), i))
-            .collect();
-        let reads: Vec<Vec<usize>> = c
-            .derives
-            .iter()
-            .map(|d| {
-                let mut out = Vec::new();
-                first_free(&d.expr, &|_| false, &mut |name| {
-                    if let Some(&i) = index.get(name) {
-                        out.push(i);
-                    }
-                    false
-                });
-                out
-            })
-            .collect();
-        let n = reads.len();
-        let (mut seen, mut order) = (vec![false; n], Vec::new());
-        for i in 0..n {
-            visit(i, &reads, &mut seen, &mut order);
-        }
-        // Reverse traversal groups strongly connected components. Only their
-        // members depend on themselves; a reader of a cycle does not.
-        let mut reverse = vec![Vec::new(); n];
-        for (i, deps) in reads.iter().enumerate() {
-            for &d in deps {
-                reverse[d].push(i);
-            }
-        }
-        seen.fill(false);
-        let mut cyclic = vec![false; n];
-        for &i in order.iter().rev() {
-            let mut group = Vec::new();
-            visit(i, &reverse, &mut seen, &mut group);
-            if group.len() > 1 || reads[i].contains(&i) {
-                for d in group {
-                    cyclic[d] = true;
-                }
-            }
-        }
+        let graph = contract_syntax::BindingDependencies::new(&c.derives);
         Self {
-            reads,
-            order,
-            cyclic,
+            cyclic: graph.cyclic(),
+            reads: graph.reads,
+            order: graph.order,
         }
     }
 
@@ -69,6 +25,9 @@ impl Dependencies {
     /// once, so a set without a cycle settles in one round (and one to confirm)
     /// rather than one round per link of a chain.
     pub(super) fn settle(&self, c: &Component, ct: &mut ComponentTypes, types: &Types) {
+        if c.derives.is_empty() {
+            return;
+        }
         let first_derive = c.props.len() + c.injects.len() + c.states.len();
         let mut scope = types.component_scope(c, ct);
         for _round in 0..(c.derives.len() + 2) {
@@ -95,14 +54,18 @@ impl Dependencies {
         &self,
         c: &Component,
         ct: &mut ComponentTypes,
+        scope: &mut Scope,
         types: &Types,
         sink: &mut Sink,
     ) {
-        let scope = types.component_scope(c, ct);
+        if c.derives.is_empty() {
+            return;
+        }
+        let first_derive = c.props.len() + c.injects.len() + c.states.len();
         let mut results: Vec<_> = c
             .derives
             .iter()
-            .map(|d| infer(&d.expr, &scope, &types.shapes))
+            .map(|d| infer(&d.expr, scope, &types.shapes))
             .collect();
         let mut refused: Vec<_> = results
             .iter()
@@ -121,7 +84,7 @@ impl Dependencies {
                 continue;
             }
             let d = &c.derives[i];
-            let (message, span) = match untyped_literal_in(&d.expr, &scope, &types.shapes) {
+            let (message, span) = match untyped_literal_in(&d.expr, scope, &types.shapes) {
                 Some((literal, context, span)) => (format!(
                     "cannot infer what `{literal}` holds in `{}`: pair it with a typed arm (`match`/`?:`) or write it where {context} is declared",
                     d.name
@@ -145,27 +108,13 @@ impl Dependencies {
                     d.span,
                 )),
                 Ok(t) if !t.is_complete() && refused[i] => {}
-                Ok(t) => ct.derives[i] = t.clone(),
+                Ok(t) => {
+                    if ct.derives[i] != *t {
+                        scope.retype(first_derive + i, t.clone());
+                        ct.derives[i] = t.clone();
+                    }
+                }
             }
-        }
-    }
-}
-
-fn visit(start: usize, reads: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
-    if std::mem::replace(&mut seen[start], true) {
-        return;
-    }
-    let mut stack = vec![(start, 0usize)];
-    while let Some((node, next)) = stack.last_mut() {
-        if let Some(&dep) = reads[*node].get(*next) {
-            *next += 1;
-            if !std::mem::replace(&mut seen[dep], true) {
-                stack.push((dep, 0));
-            }
-        } else {
-            let node = *node;
-            stack.pop();
-            order.push(node);
         }
     }
 }

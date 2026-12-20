@@ -107,7 +107,8 @@ pub const RECOVERY: &str = "collection-recovery";
 #[derive(Clone, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct PortRefusal {
-    pub code: &'static str,
+    /// A domain refusal uses its reason as the code.
+    pub code: Option<&'static str>,
     pub message: String,
     pub reason: String,
 }
@@ -341,7 +342,6 @@ impl Default for Staged {
 impl Staged {
     #[inline]
     fn join(&mut self, later: Staged) {
-        // A public turn stands only if every commit it kept was admitted.
         self.admit &= later.admit;
         self.points.extend(later.points);
         for named in later.named {
@@ -350,14 +350,12 @@ impl Staged {
             }
         }
         match (&mut self.journal, later.journal) {
-            (_, AdmissionJournal::None) => {}
             (AdmissionJournal::None, other) => self.journal = other,
             (AdmissionJournal::Unnamed(kept), AdmissionJournal::Unnamed(more)) => {
                 kept.sites.extend(more.sites);
                 kept.refusal = kept.refusal.or(more.refusal);
             }
-            (AdmissionJournal::Line(_), _)
-            | (AdmissionJournal::Unnamed(_), AdmissionJournal::Line(_)) => {}
+            _ => {}
         }
         self.steps.extend(later.steps);
         self.run = later.run.or(self.run.take());
@@ -430,10 +428,10 @@ pub(crate) enum RowKey<'v> {
 impl<'v> RowKey<'v> {
     #[inline]
     fn read(row: &'v Value, index: usize) -> Option<Self> {
-        let Value::Record(fields) = row else {
-            return None;
-        };
-        Self::from_value(fields.get(index)?)
+        match row {
+            Value::Record(fields) => Self::from_value(fields.get(index)?),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -451,7 +449,13 @@ pub struct WindowLinks {
     base: fn(&OriginState, &[Value]) -> Run,
 }
 
-type ProjectedBase = fn(&OriginState, Head, Vec<Value>, usize, BTreeMap<String, Value>) -> Run;
+type ProjectedBase = for<'a> fn(
+    &'a OriginState,
+    Head,
+    Vec<Value>,
+    usize,
+    std::collections::HashMap<answers::DiffKey<'a>, Value>,
+) -> Run;
 
 /// Entries for a window ordered by a projected field.
 pub struct ProjectedOrderLinks {
@@ -586,6 +590,11 @@ impl OriginState {
             entry.0.push(site.statement_offset);
             entry.1.push(index);
         }
+        let ask = if declaration.authority == SERVED {
+            Ask::Out
+        } else {
+            Ask::None
+        };
         let mut state = Self {
             declaration,
             window,
@@ -624,7 +633,7 @@ impl OriginState {
             projection_reads: None,
             reply_status: None,
             rollbacks_owed: 0,
-            ask: Ask::None,
+            ask,
             fence: 0,
             settled: false,
             retake: Retake::None,
@@ -641,9 +650,6 @@ impl OriginState {
             #[cfg(debug_assertions)]
             page_seed: PageSeed::None,
         };
-        if state.declaration.authority == SERVED {
-            state.ask = Ask::Out;
-        }
         state.set_viewport(viewport);
         state
     }
@@ -682,8 +688,7 @@ impl OriginState {
         self.limit = limit;
         self.take_owed_read();
         if changed {
-            let window = (self.window, self.presented_value());
-            self.owe(vec![window]);
+            self.owe_slot(self.window, self.presented_value());
         }
         changed
     }
@@ -693,15 +698,15 @@ impl OriginState {
     #[inline]
     pub fn take_owed_read(&mut self) -> bool {
         let owed = self.retake == Retake::Owed;
-        #[cfg(debug_assertions)]
-        let taken = owed && !self.retake_kept;
-        #[cfg(not(debug_assertions))]
-        let taken = owed;
         if owed {
             self.demand_read();
-        }
-        if taken {
-            self.retake = Retake::Taken(self.reads);
+            #[cfg(debug_assertions)]
+            let keep = self.retake_kept;
+            #[cfg(not(debug_assertions))]
+            let keep = false;
+            if !keep {
+                self.retake = Retake::Taken(self.reads);
+            }
         }
         owed
     }
@@ -740,16 +745,15 @@ impl OriginState {
     /// A replay that ends with recorded draws left over refuses by name.
     #[inline]
     pub fn finish_replay(&self) -> Result<(), DrawRefusal> {
-        match &self.capture.borrow().draws {
-            Draws::Replay(left) => match left.front() {
-                Some(draw) => Err(DrawRefusal::Extra {
-                    turn: draw.turn,
-                    site: draw.site,
-                }),
-                None => Ok(()),
-            },
-            Draws::Live(_) => Ok(()),
+        if let Draws::Replay(left) = &self.capture.borrow().draws {
+            if let Some(d) = left.front() {
+                return Err(DrawRefusal::Extra {
+                    turn: d.turn,
+                    site: d.site,
+                });
+            }
         }
+        Ok(())
     }
 
     /// The settled head.
@@ -807,14 +811,19 @@ impl OriginState {
     /// reply and window.
     #[inline]
     fn fold_holds(&self) -> bool {
-        let edits = (self.admitted.iter())
+        let edits = self
+            .admitted
+            .iter()
             .filter(|e| !e.covered)
             .map(|e| e.steps.as_slice());
         let (run, _) = self.shape().fold(&self.base, edits);
         run.end() == self.presented.end()
             && run.shown(self.limit).len() == self.presented.shown(self.limit).len()
             && run.rows.len() == self.presented.rows.len()
-            && (run.rows.iter().zip(&self.presented.rows))
+            && run
+                .rows
+                .iter()
+                .zip(&self.presented.rows)
                 .all(|(a, b)| exact_core_eval::equivalent(a, b))
     }
 
@@ -879,11 +888,14 @@ impl OriginState {
     /// window), and the window write that presents it.
     #[inline]
     fn refold(&mut self) -> (SlotsId, Value) {
-        let edits = (self.admitted.iter())
+        let edits = self
+            .admitted
+            .iter()
             .filter(|e| !e.covered)
             .map(|e| e.steps.as_slice());
-        let (run, moved) = self.shape().fold(&self.base, edits);
-        self.presented = run;
+        let moved = self
+            .shape()
+            .fold_into(&self.base, &mut self.presented, edits);
         self.count(|c| {
             c.updates += 1;
             c.probes += moved.probes;
@@ -960,22 +972,18 @@ impl OriginState {
         let kept = std::mem::take(&mut capture.kept);
         if !accepted {
             let mut newly = false;
-            for Named {
-                pending,
-                result,
-                before,
-            } in kept.named
-            {
-                for (slot, value) in [(pending, before.0), (result, before.1)] {
-                    if !self.owed.iter().any(|(owed, _)| *owed == slot) {
-                        self.owed.push((slot, value));
-                        newly = true;
-                    }
+            let iter = kept
+                .named
+                .into_iter()
+                .flat_map(|n| [(n.pending, n.before.0), (n.result, n.before.1)]);
+            for (slot, value) in iter {
+                if !self.owed.iter().any(|(owed, _)| *owed == slot) {
+                    self.owed.push((slot, value));
+                    newly = true;
                 }
             }
-            let window = self.window;
-            if kept.run.is_some() && !self.owed.iter().any(|(owed, _)| *owed == window) {
-                self.owed.push((window, self.presented_value()));
+            if kept.run.is_some() && !self.owed.iter().any(|(slot, _)| *slot == self.window) {
+                self.owed.push((self.window, self.presented_value()));
                 newly = true;
             }
             self.refused_publication &= !newly;
@@ -983,33 +991,25 @@ impl OriginState {
         }
         self.refused_publication &= !wrote;
         self.unshown_refusal = false;
-        let mut attempts = Vec::new();
-        for &Named {
-            pending, result, ..
-        } in &kept.named
-        {
-            let attempt = self.attempts.entry(result.0).or_default();
+        let mut attempts = Vec::with_capacity(kept.named.len());
+        for n in &kept.named {
+            let attempt = self.attempts.entry(n.result.0).or_default();
             *attempt += 1;
-            attempts.push((pending, result, *attempt));
-            let admit = kept.admit;
+            attempts.push((n.pending, n.result, *attempt));
             self.owed
-                .retain(|(slot, _)| *slot != result && !(admit && *slot == pending));
+                .retain(|(s, _)| *s != n.result && !(kept.admit && *s == n.pending));
         }
-        let mut line = None;
-        let mut unnamed_refusal = None;
         if kept.points.is_empty() {
             // Nothing was reached.
         } else if kept.admit {
             self.counter += 1;
-            let op = Op {
-                epoch: self.epoch,
-                counter: self.counter,
-            };
             self.presented = kept.run.expect("an admitting commit presents its run");
-            let window = self.window;
-            self.owed.retain(|(slot, _)| *slot != window);
+            self.owed.retain(|(slot, _)| *slot != self.window);
             self.admitted.push(Admitted {
-                op,
+                op: Op {
+                    epoch: self.epoch,
+                    counter: self.counter,
+                },
                 points: kept.points,
                 steps: kept.steps,
                 named: attempts,
@@ -1022,62 +1022,43 @@ impl OriginState {
         } else {
             match kept.journal {
                 AdmissionJournal::None => {}
-                AdmissionJournal::Line(text) => line = Some(text),
+                AdmissionJournal::Line(text) => logs.push(text.into_string()),
                 AdmissionJournal::Unnamed(unnamed) => {
-                    let Unnamed { sites, refusal } = *unnamed;
-                    let why = refusal.expect("a refused stamped turn records its refusal");
-                    unnamed_refusal = Some((self.declaration.name.clone(), why, sites));
+                    let (code, fix) = unnamed
+                        .refusal
+                        .expect("a refused stamped turn records its refusal");
+                    let name = &self.declaration.name;
+                    for (action, offset) in unnamed.sites {
+                        let action = plan.str(plan.action(action).name);
+                        logs.push(format!(
+                            "write to {name} at {action} byte {offset} refused at admission ({code}): {fix}"
+                        ));
+                    }
                 }
             }
         }
         if self.owed.is_empty() {
             self.rollbacks_owed = 0;
-        }
-        let due = !self.owed.is_empty() && !self.refused_publication;
-        if self.owed.is_empty() {
             self.reply_status = None;
         }
-        if let Some(line) = line {
-            logs.push(line.into_string());
-        }
-        if let Some((name, (code, fix), sites)) = unnamed_refusal {
-            for (action, offset) in sites {
-                let action = plan.str(plan.action(action).name);
-                logs.push(format!(
-                    "write to {name} at {action} byte {offset} refused at admission ({code}): {fix}"
-                ));
-            }
-        }
-        due
+        !self.owed.is_empty() && !self.refused_publication
     }
 
     /// Owe `writes`, each replacing what is owed for its slot.
     #[doc(hidden)]
     #[inline]
     pub fn owe(&mut self, writes: Vec<(SlotsId, Value)>) {
-        self.refused_publication &= writes.is_empty();
         for (slot, value) in writes {
-            self.owed.retain(|(owed, _)| *owed != slot);
-            self.owed.push((slot, value));
+            self.owe_slot(slot, value);
         }
     }
-}
 
-#[inline]
-fn failure_value(code: &str, message: &str, reason: &str) -> Value {
-    Value::some(Value::record(vec![
-        Value::str(code),
-        Value::str(message),
-        Value::str(reason),
-    ]))
-}
+    fn owe_slot(&mut self, slot: SlotsId, value: Value) {
+        self.refused_publication = false;
+        self.owed.retain(|(owed, _)| *owed != slot);
+        self.owed.push((slot, value));
+    }
 
-#[inline]
-fn refusal_value(why: &PortRefusal) -> Value {
-    failure_value(why.code, &why.message, &why.reason)
-}
-
-impl OriginState {
     /// Marker site indices for `action` (used by runner action-unit scans).
     #[doc(hidden)]
     #[inline]
@@ -1175,46 +1156,55 @@ impl OriginState {
     }
 }
 
+#[inline]
+fn failure_value(code: &str, message: &str, reason: &str) -> Value {
+    Value::some(Value::record(vec![
+        Value::str(code),
+        Value::str(message),
+        Value::str(reason),
+    ]))
+}
+
+#[inline]
+fn refusal_value(why: &PortRefusal) -> Value {
+    failure_value(why.code.unwrap_or(&why.reason), &why.message, &why.reason)
+}
+
 #[cfg(test)]
 mod seeded_tests {
     use super::*;
 
     #[test]
     fn seeded_invalid_wall_time_and_place_are_refused() {
-        assert!(time::WallTime {
-            epoch_at_zero: f64::NAN,
-            utc_offset: 0.0
+        for (epoch_at_zero, utc_offset) in [(f64::NAN, 0.0), (0.0, 24.0 * 60.0)] {
+            assert!(time::WallTime {
+                epoch_at_zero,
+                utc_offset
+            }
+            .validate()
+            .is_err());
         }
-        .validate()
-        .is_err());
-        assert!(time::WallTime {
-            epoch_at_zero: 0.0,
-            utc_offset: 24.0 * 60.0
+        for place in [
+            time::Place {
+                locale: String::new(),
+                ..Default::default()
+            },
+            time::Place {
+                seed: time::SEED_LIMIT,
+                ..Default::default()
+            },
+        ] {
+            assert!(place.validate().is_err());
         }
-        .validate()
-        .is_err());
-        assert!(time::Place {
-            locale: String::new(),
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(time::Place {
-            seed: time::SEED_LIMIT,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
     }
 
     #[test]
     fn seeded_replay_extra_draw_is_refused() {
-        let mut draws = VecDeque::new();
-        draws.push_back(RecordedDraw {
+        let draws = VecDeque::from([RecordedDraw {
             turn: 1,
             site: 0,
             bytes: vec![1; 16],
-        });
+        }]);
         let declaration = Declaration {
             name: "notes".into(),
             authority: 0,

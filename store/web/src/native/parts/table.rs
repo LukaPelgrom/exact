@@ -14,6 +14,7 @@ use super::Part;
 use super::Seed;
 use crate::format::{checksum, damage};
 use exact_store_api::{Bound, Refusal};
+use std::io::Write;
 use std::rc::Rc;
 
 pub const PAGE: usize = 4096;
@@ -361,7 +362,7 @@ impl<P: Pages> Table<P> {
         insert: &[Part],
     ) -> Result<Option<Ref>, Refusal> {
         let (mut level, mut pages) = match root {
-            None => (0, self.leaves(insert.to_vec())?),
+            None => (0, self.leaves(insert)?),
             Some(root) => self.edit(root, None, remove, insert)?,
         };
         while pages.len() > 1 {
@@ -382,11 +383,12 @@ impl<P: Pages> Table<P> {
         let children = match &page.node {
             Node::Leaf(parts) => {
                 let before = parts.len();
-                let kept = parts
+                let mut kept =
+                    Vec::with_capacity(before.saturating_sub(remove.len()) + insert.len());
+                let retained = parts
                     .iter()
-                    .filter(|p| remove.binary_search(&p.first).is_err())
-                    .cloned();
-                let mut kept: Vec<Part> = kept.collect();
+                    .filter(|p| remove.binary_search(&p.first).is_err());
+                kept.extend(retained.cloned());
                 if kept.len() + remove.len() != before {
                     return Err(damage(
                         "a part table edit removes a part the table does not list",
@@ -394,7 +396,7 @@ impl<P: Pages> Table<P> {
                 }
                 kept.extend_from_slice(insert);
                 kept.sort_by(|a, b| a.first.cmp(&b.first));
-                return Ok((0, self.leaves(kept)?));
+                return Ok((0, self.leaves(&kept)?));
             }
             Node::Inner(children) => children,
         };
@@ -437,89 +439,110 @@ impl<P: Pages> Table<P> {
         Ok(false)
     }
 
-    fn leaves(&mut self, parts: Vec<Part>) -> Result<Vec<Child>, Refusal> {
-        let entries = parts.iter().map(|part| {
-            let mut entry = Vec::with_capacity(LEAF_ENTRY + part.first.len() + part.last.len());
-            for key in [&part.first, &part.last] {
-                entry.extend((key.len() as u16).to_le_bytes());
-                entry.extend(key.as_slice());
-            }
-            entry.extend(part.file.to_le_bytes());
-            entry.extend(part.offset.to_le_bytes());
-            entry.extend(part.length.to_le_bytes());
-            entry.extend(part.checksum.to_le_bytes());
-            let sums = Sums::of(part);
-            for n in &sums.words()[1..] {
-                entry.extend(n.to_le_bytes());
-            }
-            entry.extend(part.named.to_le_bytes());
-            (entry, sums, part.first.clone())
-        });
-        self.pack(0, entries.collect())
+    fn leaves(&mut self, parts: &[Part]) -> Result<Vec<Child>, Refusal> {
+        let size = |p: &Part| LEAF_ENTRY + p.first.len() + p.last.len();
+        let total = parts.iter().map(size).sum();
+        let entries = parts.iter().map(|p| (size(p), p));
+        let key = |p: &Part| p.first.clone();
+        self.pack_items(0, total, entries, key, |p, mut out| {
+            let sums = Sums::of(p);
+            write_key(&mut out, &p.first);
+            write_key(&mut out, &p.last);
+            out.write_all(&p.file.to_le_bytes()).unwrap();
+            out.write_all(&p.offset.to_le_bytes()).unwrap();
+            out.write_all(&p.length.to_le_bytes()).unwrap();
+            out.write_all(&p.checksum.to_le_bytes()).unwrap();
+            write_words(&mut out, &sums.words()[1..]);
+            out.write_all(&p.named.to_le_bytes()).unwrap();
+            sums
+        })
     }
 
     fn inner(&mut self, level: u8, children: Vec<Child>) -> Result<Vec<Child>, Refusal> {
-        let entries = children.into_iter().map(|child| {
-            let mut entry = Vec::with_capacity(INNER_ENTRY + child.key.len());
-            entry.extend((child.key.len() as u16).to_le_bytes());
-            entry.extend(child.key.as_slice());
-            entry.extend(child.at.file.to_le_bytes());
-            entry.extend(child.at.offset.to_le_bytes());
-            entry.extend(child.at.checksum.to_le_bytes());
-            for n in child.sums.words() {
-                entry.extend(n.to_le_bytes());
-            }
-            (entry, child.sums, child.key)
-        });
-        self.pack(level, entries.collect())
+        let size = |c: &Child| INNER_ENTRY + c.key.len();
+        let total = children.iter().map(size).sum();
+        let entries = children.into_iter().map(|c| (size(&c), c));
+        let key = |c: Child| c.key;
+        self.pack_items(level, total, entries, key, |c, mut out| {
+            write_key(&mut out, &c.key);
+            c.at.write_into(&mut out);
+            write_words(&mut out, &c.sums.words());
+            c.sums
+        })
     }
 
-    /// Entries into as few pages as hold them, filled evenly, each written.
-    fn pack(
+    /// Streams entries into evenly filled pages, reusing one stack buffer.
+    fn pack_items<T>(
         &mut self,
         level: u8,
-        entries: Vec<(Vec<u8>, Sums, Vec<u8>)>,
+        total: usize,
+        entries: impl Iterator<Item = (usize, T)>,
+        key_of: impl Fn(T) -> Vec<u8>,
+        write_entry: impl Fn(&T, &mut [u8]) -> Sums,
     ) -> Result<Vec<Child>, Refusal> {
-        let total: usize = entries.iter().map(|(entry, ..)| entry.len()).sum();
-        let target = total.div_ceil(total.div_ceil(ROOM).max(1));
-        let mut pages: Vec<(Vec<u8>, Sums, Vec<u8>, u16)> = Vec::new();
-        for (entry, sums, key) in entries {
-            assert!(entry.len() <= ROOM, "a key is at most 1,024 bytes");
-            let used = pages.last().map(|(page, ..)| page.len() - HEAD);
-            if used.is_none_or(|used| used + entry.len() > ROOM || used >= target) {
-                pages.push((vec![0; HEAD], Sums::default(), key, 0));
+        let estimate = total.div_ceil(ROOM);
+        let target = total.div_ceil(estimate.max(1));
+        let mut children = Vec::with_capacity(estimate);
+        let mut page = [0u8; PAGE];
+        let mut entries = entries.peekable();
+        while entries.peek().is_some() {
+            let (mut used, mut count, mut sums, mut first) = (0, 0u16, Sums::default(), None);
+            while let Some((len, item)) = entries.next_if(|&(len, _)| {
+                assert!(len <= ROOM, "a key is at most 1,024 bytes");
+                used < target && used + len <= ROOM
+            }) {
+                let part = write_entry(&item, &mut page[HEAD + used..HEAD + used + len]);
+                #[cfg(any(test, feature = "observe"))]
+                let within = sums.stretch.max(part.stretch);
+                sums.add(part);
+                #[cfg(any(test, feature = "observe"))]
+                if self.seed == Seed::PartStretchOnly {
+                    sums.stretch = within;
+                }
+                first.get_or_insert_with(|| key_of(item));
+                (used, count) = (used + len, count + 1);
             }
-            let (page, page_sums, _, count) = pages.last_mut().expect("a page");
-            page.extend(entry);
-            #[cfg(any(test, feature = "observe"))]
-            let within = page_sums.stretch.max(sums.stretch);
-            page_sums.add(sums);
-            #[cfg(any(test, feature = "observe"))]
-            if self.seed == Seed::PartStretchOnly {
-                page_sums.stretch = within;
-            }
-            *count += 1;
-        }
-        let mut children = Vec::with_capacity(pages.len());
-        for (mut page, sums, key, count) in pages {
-            page[0] = level;
-            page[2..4].copy_from_slice(&count.to_le_bytes());
-            for (at, n) in sums.words().into_iter().enumerate() {
-                page[4 + 8 * at..12 + 8 * at].copy_from_slice(&n.to_le_bytes());
-            }
-            page.resize(PAGE - 4, 0);
-            let sum = checksum(&[&page]);
-            page.extend(sum.to_le_bytes());
+            let key = first.expect("a page key");
+            write_words(&mut &mut page[4..HEAD], &sums.words());
+            let checksum = seal_page(&mut page, level, count, HEAD + used);
             let (file, offset) = self.pages.write(&page)?;
             let at = Ref {
                 file,
                 offset,
-                checksum: sum,
+                checksum,
             };
             children.push(Child { key, at, sums });
         }
         Ok(children)
     }
+}
+
+fn write_words(out: &mut &mut [u8], words: &[u64]) {
+    for n in words {
+        out.write_all(&n.to_le_bytes()).unwrap();
+    }
+}
+
+fn write_key(out: &mut &mut [u8], key: &[u8]) {
+    out.write_all(&(key.len() as u16).to_le_bytes()).unwrap();
+    out.write_all(key).unwrap();
+}
+
+impl Ref {
+    pub(crate) fn write_into(self, out: &mut &mut [u8]) {
+        out.write_all(&self.file.to_le_bytes()).unwrap();
+        out.write_all(&self.offset.to_le_bytes()).unwrap();
+        out.write_all(&self.checksum.to_le_bytes()).unwrap();
+    }
+}
+
+pub(crate) fn seal_page(page: &mut [u8; PAGE], level: u8, count: u16, used: usize) -> u32 {
+    page[..2].copy_from_slice(&[level, 0]);
+    page[2..4].copy_from_slice(&count.to_le_bytes());
+    page[used..PAGE - 4].fill(0);
+    let sum = checksum(&[&page[..PAGE - 4]]);
+    page[PAGE - 4..].copy_from_slice(&sum.to_le_bytes());
+    sum
 }
 
 /// A range keeps one path into the table and asks for another part only when needed.

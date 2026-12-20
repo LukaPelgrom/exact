@@ -149,21 +149,6 @@ impl Worlds {
         let surface = &plan.surfaces[node.surface?.0 as usize];
         Some(plan.str(surface.name))
     }
-
-    pub(crate) fn on_route(
-        &self,
-        plan: &Plan,
-        runner: &exact_core_engine::DevStyleSnapshot,
-    ) -> bool {
-        if !self.enabled() {
-            return false;
-        }
-        let mut route = Plan::new(plan);
-        route.facts.route_arms = Some(crate::regions::selection(plan, runner));
-        route.nodes.iter().any(|node| {
-            self.admits(plan, &node) && crate::regions::included(&route, node.parent, node.arm)
-        })
-    }
 }
 
 /// Emit a combined runtime check for skipping quiet cold-action opening when worlds, modules, motion, or app.ts ESM are active.
@@ -489,22 +474,7 @@ mod tests {
 
     #[test]
     fn plant_life_builds_on_static_web_with_world_surface() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/plant-life");
-        let out = temp.path().join("dist");
-        let result = crate::build(&crate::Build {
-            app,
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(
-            result.verdict,
-            exact_op::Verdict::Pass,
-            "{:?}",
-            result.findings
-        );
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::app_index("plant-life");
         assert!(html.contains("data-exact-world=\"world\""), "{html}");
         assert!(
             html.contains("worldExact.surfaceRecord=worldApplyRecord"),
@@ -521,22 +491,7 @@ mod tests {
 
     #[test]
     fn hello_pays_zero_world_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/hello");
-        let out = temp.path().join("hello");
-        let result = crate::build(&crate::Build {
-            app,
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(
-            result.verdict,
-            exact_op::Verdict::Pass,
-            "{:?}",
-            result.findings
-        );
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::app_index("hello");
         assert!(!html.contains("worldExact"));
         assert!(!html.contains("data-exact-world"));
         assert!(!html.contains("<script"));

@@ -14,6 +14,14 @@ use std::path::{Path, PathBuf};
 pub const HOST_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const HOST_MANIFEST_REL_PATH: &str = "apple/manifest.json";
 
+macro_rules! check {
+    ($condition:expr, $code:literal, $($message:tt)+) => {
+        if !($condition) {
+            return Err(StampError::new($code, format!($($message)+)));
+        }
+    };
+}
+
 /// Format-7 plan ABI contract declared by a prebuilt host pack (`LLP 1242` D2, `LLP 1248` D4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanFormatContract {
@@ -50,18 +58,14 @@ impl PlanFormatContract {
     /// Check that this host contract admits every table required by `plan`.
     pub fn admits_plan(&self, plan: &exact_plan::Plan) -> Result<(), StampError> {
         let expected_core = format!("{:016x}", exact_plan::FORMAT_DIGEST);
-        check(
+        check!(
             self.format_version == exact_plan::FORMAT_VERSION && self.core_digest == expected_core,
             "stamp.abi-mismatch",
-            || {
-                format!(
-                    "plan_format_contract v{} core {} != v{} core {expected_core}",
-                    self.format_version,
-                    self.core_digest,
-                    exact_plan::FORMAT_VERSION
-                )
-            },
-        )?;
+            "plan_format_contract v{} core {} != v{} core {expected_core}",
+            self.format_version,
+            self.core_digest,
+            exact_plan::FORMAT_VERSION
+        );
         let admitted = u128::from_str_radix(&self.admitted_tables_mask, 16).map_err(|_| {
             StampError::new(
                 "stamp.abi-mismatch",
@@ -84,11 +88,11 @@ impl PlanFormatContract {
         }
         for (name, digest) in plan.optional_table_digests() {
             let want = format!("{digest:016x}");
-            check(
+            check!(
                 self.optional_table_digests.get(name).map(String::as_str) == Some(want.as_str()),
                 "stamp.abi-mismatch",
-                || format!("host optional table `{name}` digest disagrees with plan ({want})"),
-            )?;
+                "host optional table `{name}` digest disagrees with plan ({want})"
+            );
         }
         Ok(())
     }
@@ -231,14 +235,6 @@ pub struct VerifiedHost {
     pub unpinned_host_pack: bool,
 }
 
-fn check(cond: bool, code: &'static str, msg: impl FnOnce() -> String) -> Result<(), StampError> {
-    if cond {
-        Ok(())
-    } else {
-        Err(StampError::new(code, msg()))
-    }
-}
-
 impl HostPackManifest {
     pub fn load_metadata_only(path: &Path) -> Result<Self, StampError> {
         let bytes = read_no_follow(path)?;
@@ -253,75 +249,54 @@ impl HostPackManifest {
     }
 
     pub fn validate_schema_and_abi(&self) -> Result<(), StampError> {
-        check(
+        check!(
             self.schema_version == HOST_MANIFEST_SCHEMA_VERSION,
             "stamp.manifest-version",
-            || {
-                format!(
-                    "unsupported schema_version {} (expected {HOST_MANIFEST_SCHEMA_VERSION})",
-                    self.schema_version
-                )
-            },
-        )?;
-        check(
+            "unsupported schema_version {} (expected {HOST_MANIFEST_SCHEMA_VERSION})",
+            self.schema_version
+        );
+        check!(
             self.plan_format_version == exact_plan::FORMAT_VERSION,
             "stamp.abi-mismatch",
-            || {
-                format!(
-                    "plan_format_version {} != {}",
-                    self.plan_format_version,
-                    exact_plan::FORMAT_VERSION
-                )
-            },
-        )?;
+            "plan_format_version {} != {}",
+            self.plan_format_version,
+            exact_plan::FORMAT_VERSION
+        );
         let expected_contract = PlanFormatContract::current();
-        check(
+        check!(
             self.plan_format_contract == expected_contract,
             "stamp.abi-mismatch",
-            || {
-                format!(
-                    "plan_format_contract {:?} != {:?}",
-                    self.plan_format_contract, expected_contract
-                )
-            },
-        )?;
+            "plan_format_contract {:?} != {expected_contract:?}",
+            self.plan_format_contract
+        );
         let expected_kernel = current_kernel_schema_digest();
-        check(
+        check!(
             self.kernel_schema_digest == expected_kernel,
             "stamp.abi-mismatch",
-            || {
-                format!(
-                    "kernel_schema_digest {} != {expected_kernel}",
-                    self.kernel_schema_digest
-                )
-            },
-        )?;
-        check(!self.hosts.is_empty(), "stamp.manifest-invalid", || {
-            "host manifest declares no templates".into()
-        })?;
+            "kernel_schema_digest {} != {expected_kernel}",
+            self.kernel_schema_digest
+        );
+        check!(
+            !self.hosts.is_empty(),
+            "stamp.manifest-invalid",
+            "host manifest declares no templates"
+        );
         for host in &self.hosts {
-            check(
+            check!(
                 host.flavor == "development",
                 "stamp.invalid-host-flavor",
-                || {
-                    format!(
-                        "host `{}` flavor {:?} is not development",
-                        host.id, host.flavor
-                    )
-                },
-            )?;
+                "host `{}` flavor {:?} is not development",
+                host.id,
+                host.flavor
+            );
             host.parse_style_column()?;
             if host.engine == "core" {
-                check(
+                check!(
                     host.core_admission_digest.as_deref() == Some(CORE_ADMISSION_DIGEST),
                     "stamp.abi-mismatch",
-                    || {
-                        format!(
-                            "host `{}` requires core admission digest {CORE_ADMISSION_DIGEST}",
-                            host.id
-                        )
-                    },
-                )?;
+                    "host `{}` requires core admission digest {CORE_ADMISSION_DIGEST}",
+                    host.id
+                );
             }
         }
         Ok(())
@@ -329,9 +304,12 @@ impl HostPackManifest {
 
     pub fn select_template(&self, sdk: SdkTarget) -> Result<&HostTemplate, StampError> {
         let want = sdk.artifact_target();
-        check(self.target == want, "stamp.target-mismatch", || {
-            format!("host pack target `{}` != requested `{want}`", self.target)
-        })?;
+        check!(
+            self.target == want,
+            "stamp.target-mismatch",
+            "host pack target `{}` != requested `{want}`",
+            self.target
+        );
         let preferred = match sdk {
             SdkTarget::Device => "dev-device",
             SdkTarget::Simulator => "dev-sim",
@@ -354,9 +332,12 @@ impl HostPackManifest {
         let mut unpinned_host_pack = false;
         if let Some(core_commit) = expected_commit {
             if manifest.commit != core_commit {
-                check(allow_unpinned_host_pack, "stamp.commit-mismatch", || {
-                    format!("host pack commit `{}` != core `{core_commit}`; pass --allow-unpinned-host-pack to override", manifest.commit)
-                })?;
+                check!(
+                    allow_unpinned_host_pack,
+                    "stamp.commit-mismatch",
+                    "host pack commit `{}` != core `{core_commit}`; pass --allow-unpinned-host-pack to override",
+                    manifest.commit
+                );
                 unpinned_host_pack = true;
             }
         }
@@ -365,16 +346,12 @@ impl HostPackManifest {
         let executable_path =
             join_confined(&bundle_dir, &clean_relative(&template.executable_name)?)?;
         let actual_sha = sha256_hex(&read_no_follow(&executable_path)?);
-        check(
+        check!(
             actual_sha == template.executable_sha256,
             "stamp.executable-digest-mismatch",
-            || {
-                format!(
-                    "host executable sha256 {actual_sha} != manifest {}",
-                    template.executable_sha256
-                )
-            },
-        )?;
+            "host executable sha256 {actual_sha} != manifest {}",
+            template.executable_sha256
+        );
         let ledger = match &template.ledger_path {
             Some(rel) => {
                 let p = join_confined(host_pack_dir, &clean_relative(rel)?)?;
@@ -421,12 +398,7 @@ impl HostPackManifest {
                 executable_sha256: "0".repeat(64),
                 host_bytes: 0,
                 core_admission_digest: admission,
-                surface_set: ArtifactSurfaceSet {
-                    artifact_kind: ArtifactKind::MainExecutable,
-                    artifact_id: id.into(),
-                    entries: BTreeSet::new(),
-                    surface_digest: sha256_hex(b"[]"),
-                },
+                surface_set: empty_surface_set(id),
                 required_privacy_apis: Vec::new(),
                 ledger_path: None,
                 symbols_id: None,

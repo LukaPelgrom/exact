@@ -48,7 +48,7 @@ mod containment;
 mod control_roles;
 pub mod controls;
 pub mod cx;
-pub use cx::{LowerCapture, LowerOptions, StopMode};
+pub use cx::{LowerCapture, LowerOptions, LowerReads, StopMode};
 pub mod dataset;
 mod decorations;
 mod disabled_look;
@@ -128,6 +128,7 @@ pub mod tags;
 pub mod termination;
 mod theme;
 mod timers;
+pub use timers::timer_interval;
 mod tips;
 mod tools;
 mod type_tokens;
@@ -324,7 +325,7 @@ pub(crate) struct Lowerer<'a> {
     /// decided it: `Some(None)` when no table formats otherwise than `en`
     /// (LLP 1054.000.003 D6).
     format: Option<Option<exact_plan::SlotsId>>,
-    /// Every key a `t` call names, the only ones baked.
+    /// Only keys read by runtime `t` calls enter the locale tables.
     texts_used: std::collections::BTreeSet<String>,
     /// The surface the plan is for: a terminal entry's block link is not tinted.
     profile: Profile,
@@ -742,6 +743,10 @@ fn lower_body<'a>(
             let action = l.actions[l.action_names[name.as_str()]];
             l.b.set_mutation_then(l.mutations[i], action);
         }
+        if let Some((name, _)) = &m.failed {
+            let action = l.actions[l.action_names[name.as_str()]];
+            l.b.set_mutation_failure(l.mutations[i], action);
+        }
     }
     // Each module event the root hears, and the action it runs (LLP 1133.004 D6).
     for m in &file.modules {
@@ -759,7 +764,7 @@ fn lower_body<'a>(
         );
     }
     l.tools(file)?;
-    l.timers(&root.tasks, &scope)?;
+    l.timers(file, &scope)?;
     l.sequences(&root.sequences, &scope)?;
     // The view, inlined (by `expand`, above).
     let view = &root.view;

@@ -1,3 +1,6 @@
+#[path = "../../api/tests/support/allocations.rs"]
+mod allocations;
+
 use exact_layout::*;
 use std::num::NonZeroU16;
 
@@ -115,4 +118,42 @@ fn an_authored_percentage_gap_equals_its_calc_spelling() {
         assert_eq!(offsets(60., 5, "9", calc), [0, 837, 1674, 2512, 3349]);
         assert_eq!(offsets(58., 25, "3.5", calc)[24], 3688);
     }
+}
+
+#[test]
+fn paint_order_sorts_multi_fragment_column_boxes_by_index() {
+    let mut tree = SimpleTree::default();
+    let mut root_style = BoxStyle {
+        display: Display::Block,
+        size: [LengthValue::Px(300.0), LengthValue::Px(60.0)],
+        ..Default::default()
+    };
+    root_style.column_style_mut().count = NonZeroU16::new(3);
+    root_style.column_style_mut().fill = ColumnFill::Auto;
+    let root = tree.insert(None, root_style);
+    let tall = tree.insert(
+        Some(root),
+        BoxStyle {
+            display: Display::Block,
+            size: [LengthValue::Auto, LengthValue::Px(150.0)],
+            ..Default::default()
+        },
+    );
+
+    let mut registry = SolverRegistry::new(exact_layout_block::block_factory);
+    exact_layout_columns::register_columns(&mut registry);
+    let mut job = LayoutReleases::default().into_job(1, 1, tree, registry);
+    let (layout, calls, bytes, _) = allocations::measure(|| run(&mut job, root).unwrap());
+    println!("split into columns {calls} allocations, {bytes} bytes");
+    assert!(calls < 76, "{calls} allocations for a three-column split");
+    let borrowed = job.arena().borrow(layout.root);
+    assert_eq!(*borrowed, *job.arena().get(layout.root));
+
+    let ordered = job.paint_order(|_| PaintStyle::default()).unwrap();
+    let tall_frags: Vec<u32> = ordered
+        .iter()
+        .filter(|f| f.node == tall)
+        .map(|f| f.index)
+        .collect();
+    assert_eq!(tall_frags, [0, 1, 2]);
 }

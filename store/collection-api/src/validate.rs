@@ -31,8 +31,8 @@ port!(1 Batch, |batch, schema| {
 port!(2 Delta, |delta, schema| {
     let collection = schema.collection(delta.collection)?;
     match &delta.edit {
-        DeltaEdit::Put(row) => collection.position_key(&collection.position(row)?).map(drop),
-        DeltaEdit::Remove(key) => collection.key(key).map(drop),
+        DeltaEdit::Put(row) => collection.validate_row(row),
+        DeltaEdit::Remove(key) => collection.validate_key(key),
         DeltaEdit::Mark(mark) => collection.span(&mark.span),
         DeltaEdit::Replace(page) => validate_page(schema, collection, page),
     }
@@ -67,7 +67,7 @@ port!(4 Anchor, |anchor, schema| match anchor {
 });
 port!(5 Demand, |demand, schema| {
     let collection = schema.collection(demand.collection)?;
-    collection.prefix_key(&demand.prefix)?;
+    collection.prefix_key_len(&demand.prefix)?;
     match &demand.anchor {
         Anchor::Start | Anchor::End => Ok(()),
         Anchor::At(at) => located(at, collection, &demand.prefix),
@@ -78,12 +78,12 @@ port!(7 Refusal, |_, _| Ok(()));
 port!(8 Receipt, |receipt, schema| {
     let collection = schema.collection(receipt.collection)?;
     let prefix = &receipt.prefix;
-    collection.cut_key(prefix, &receipt.low.cut)?;
-    collection.cut_key(prefix, &receipt.high.cut)?;
+    collection.validate_cut(prefix, &receipt.low.cut)?;
+    collection.validate_cut(prefix, &receipt.high.cut)?;
     if let Some(at) = &receipt.anchor { located(at, collection, prefix)?; }
     let presented = |row: &Presented| {
         located(&row.at, collection, prefix)?;
-        if collection.position(&row.row)? != row.at.position { return Err(Invalid::Projection); }
+        if !collection.row_matches_position(&row.row, &row.at.position)? { return Err(Invalid::Projection); }
         Ok(())
     };
     match &receipt.changes {
@@ -100,7 +100,7 @@ port!(10 ApplyReply, |_, _| Ok(()));
 
 fn identity(id: &Identity, collection: &Collection<'_>) -> Result<(), Invalid> {
     require(id.collection == collection.id, Invalid::Collection)?;
-    collection.key(&id.key).map(drop)
+    collection.validate_key(&id.key)
 }
 
 fn located(at: &Located, collection: &Collection<'_>, prefix: &[Value]) -> Result<(), Invalid> {
@@ -109,5 +109,5 @@ fn located(at: &Located, collection: &Collection<'_>, prefix: &[Value]) -> Resul
         at.position.order.starts_with(prefix) && at.identity.key == at.position.key,
         Invalid::Projection,
     )?;
-    collection.position_key(&at.position).map(drop)
+    collection.validate_position(&at.position)
 }

@@ -7,13 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
+exact-op = { path = "../../cli/op" }
 contract = { path = "../../contract/cli" }
 exact-core-link = { path = "../../engine/core-link" }
 exact-core-plan = { path = "../../engine/core-plan" }
 exact-schema = { path = "../../kernel/schema" }
 exact-module-schema = { path = "../../modules/schema" }
 exact-plan = { path = "../../plan" }
-exact-plan-kernel-helpers = { path = "../../plan/kernel-helpers" }
 exact-scene = { path = "../../scene" }
 exact-scene-images = { path = "../../scene/images", features = ["native_headers"] }
 exact-session-host = { path = "../../session/host" }
@@ -26,6 +26,7 @@ tempfile = "3"
 icu_casemap = { version = "2.3", default-features = false, features = ["compiled_data"] }
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 unicode-ident = "1"
+resvg = { version = "0.51.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

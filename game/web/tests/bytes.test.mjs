@@ -26,6 +26,10 @@ import {
   deliveryRefusalMarkers,
   storeRefusalMarkers,
   functionKind,
+  pageReader,
+  withoutEmbed,
+  withoutTimestamps,
+  withoutCompute,
   verifyByteTable,
   selectToolchain,
   assertToolchainsAgree,
@@ -63,6 +67,15 @@ import {
 } from '../build.mjs';
 import { pictureCheck } from './inject.mjs';
 
+test('the shared walk preserves the separate embed and tagged feature rules', () => {
+  const embed = "if (EMBED) drop(); else keep(); const label = 'EMBED', x = !EMBED, y = EMBED ? a : b;";
+  assert.equal(withoutEmbed(embed), "keep(); const label = 'EMBED', x = true, y = false ? a : b;");
+  for (const [strip, flag, tag] of [[withoutTimestamps, 'gpuTimestamps', 'TIMESTAMPS'], [withoutCompute, 'computeCommands', 'COMPUTE']]) {
+    const source = `/* ${tag} */ sideEffect(); /* ${tag}_END */ export const ${flag} = true; if (!${flag}) keep(); const x = ${flag} ? a : b, y = ${flag} || c;`;
+    assert.equal(strip(source), `export const ${flag} = false; keep(); const x = b, y = c;`);
+  }
+});
+
 test('a no-look delivery does not link the look reader refusal adapter', async () => {
   const ledger = JSON.parse(await readFile('game/web/dist/ledger.json', 'utf8'));
   const check = functions => assert(!functions.some(f => f.name === 'exact_game_core::content::raise'), 'unused look reader refusal adapter');
@@ -80,6 +93,8 @@ test('build help spellings print usage without building', async () => {
     ]);
     assert.equal(code, 0, err);
     assert.match(out, /^usage: bun game\/web\/build\.mjs /);
+    assert(out.includes(`--toolchain ${NIGHTLY}`));
+    assert.match(out, /--toolchain nightly .*rolling/);
     assert.doesNotMatch(out, /"build":"plain exports"/);
   }
 });
@@ -168,6 +183,21 @@ describe('delivery byte table', () => {
     assert.throws(() => check('Cast Pose', ['Pose', 'Cast']), /against the list.*sorted/);
   });
 
+  test('a qualified path suggests checking look registration and reports every changed name', () => {
+    const names = { 0: 'Scene', 1: 'Layer', 2: 'Scene', 3: 'Pose' };
+    const wasm = Buffer.from('game::Layergame::map::Scenea simulation\0Pose');
+    const check = held => assertNoNames(wasm, names, held, NIGHTLY);
+    assert.throws(() => check(['Value', 'Pose', 'Moved']), error => {
+      assert(error.message.includes(NIGHTLY));
+      assert.match(error.message, /Added \["Layer","Scene"\], removed \["Moved","Value"\]/);
+      assert.match(error.message, /"Layer" at byte 6.*game::Layergame::map::Scene.*Rust path.*Registrar::named_look.*data::shown/);
+      assert.doesNotMatch(error.message, /reword|"Scene" at byte/);
+      return true;
+    });
+    check(['Layer', 'Pose', 'Scene']);
+    assert.throws(() => check(['Layer', 'Pose', 'Pose', 'Scene']), /duplicate/);
+  });
+
   test('refuses post capability, shared post code and shader seeds in an effect-free page', () => {
     const bytes = Buffer.alloc(0);
     assertNoPost(['exact_game_render_core::renderer::Renderer::frame', '<alloc::raw_vec::RawVec<exact_game_render_core::frame::ParameterReport> as core::ops::drop::Drop>::drop'], bytes);
@@ -179,6 +209,7 @@ describe('delivery byte table', () => {
   test('refuses zero, duplicate, or indexed browser session call drivers', () => {
     const driver = '_RNvMs_CskIaAloGgHFN_18exact_game_sessionNtB4_7Session11call_driver';
     const single = '<exact_game_session::Session<()>>::call_driver';
+    assertOneCallDriver(demangle([driver, 'other']));
     assert.throws(() => assertOneCallDriver(demangle([driver]), true), /single-view Session call driver/);
     assert.throws(() => assertOneCallDriver(['<exact_game_session::Session<exact_game_session::views::IndexedViews>>::call_driver'], true), /single-view Session call driver/);
     assertOneCallDriver([single], true);
@@ -191,7 +222,7 @@ describe('delivery byte table', () => {
     assert.doesNotThrow(() => assertKindCeilings({ 'ordered map': { bytes: 12_000 } }));
     assert.throws(
       () => assertKindCeilings({ 'ordered map': { bytes: 12_001 } }),
-      /ordered map function bodies are 12001 bytes; the ceiling is 12000/,
+      /ordered map function bodies are 12001 bytes; the ceiling is 12000.*exact_game_core::data::OrderedMap\b/,
     );
   });
 
@@ -199,7 +230,13 @@ describe('delivery byte table', () => {
     assert.doesNotThrow(() => assertKindCeilings({ 'slice sort': { bytes: 9_000 } }));
     assert.throws(
       () => assertKindCeilings({ 'slice sort': { bytes: 9_001 } }),
-      /slice sort function bodies are 9001 bytes; the ceiling is 9000/,
+      error => {
+        assert.match(error.message, /slice sort function bodies are 9001 bytes; the ceiling is 9000/);
+        assert.match(error.message, /exact_game_core::data::shared_sort_by\b.*comparator/);
+        assert.match(error.message, /\bshared_sort_by_key\b.*\bu64\b/);
+        assert.match(error.message, /Both preserve tie order/);
+        return true;
+      },
     );
   });
 
@@ -308,6 +345,41 @@ describe('delivery byte table', () => {
     assert.equal(functionKind('<exact_game_2d::Sprites as exact_game_render_core::Producer>::sync'), 'exact-game-2d');
     assert.equal(functionKind('exact_game_web_fixture::make'), 'exact-game-web-fixture');
     assert.equal(functionKind('<exact_gpu_device::Command>::encode'), 'exact-gpu-device');
+  });
+
+  test('a page compresses once and checks the bytes again even for equal-size edits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'exact-game-page-'));
+    const file = 'fixture.wasm', sidecar = 'refusals.json';
+    let calls = 0;
+    const measure = body => {
+      calls++;
+      return { raw: body.length, gzip: gzipSync(body).length, brotli: brotliCompressSync(body).length };
+    };
+    try {
+      await writeFile(join(root, file), 'a');
+      await writeFile(join(root, sidecar), '{}');
+      const read = pageReader(root, measure);
+      const row = await read(file), onRefusal = await read(sidecar);
+      const total = { raw: 1, gzip: gzipSync('a').length, brotli: brotliCompressSync('a').length };
+      const table = { files: [row], total, onRefusal };
+      await verifyByteTable(root, table, read);
+      assert.equal(calls, 2);
+      await writeFile(join(root, sidecar), '[]');
+      await assert.rejects(verifyByteTable(root, table, read), /refusals.json changed/);
+      await writeFile(join(root, sidecar), '{}');
+      row.gzip++;
+      await assert.rejects(verifyByteTable(root, table, read), /byte table files differ/);
+      row.gzip--;
+      await writeFile(join(root, file), 'b');
+      await assert.rejects(verifyByteTable(root, table, read), /fixture.wasm changed/);
+      await verifyByteTable(root, table);
+      await writeFile(join(root, file), 'bb');
+      await assert.rejects(verifyByteTable(root, table), /byte table files differ/);
+      await rm(join(root, file));
+      await assert.rejects(verifyByteTable(root, table, read), /ENOENT/);
+    } finally {
+      await rm(root, { recursive: true });
+    }
   });
 
   test('refuses a seeded total that differs from the files on disk', async () => {
@@ -504,11 +576,11 @@ test("each piece of each of the store's fallback refusals, in a buffer of its ow
 });
 
 describe('the delivery toolchain', () => {
-  test('the flag wins over the environment, stable is the pin, anything else is refused with both forms', () => {
+  test('the flag overrides the environment and the default is the pinned nightly', () => {
     assert.deepEqual(selectToolchain([], {}), { name: NIGHTLY, nightly: true, kind: 'nightly' });
     assert.deepEqual(selectToolchain([], { EXACT_GAME_WEB_TOOLCHAIN: 'stable' }), { name: 'stable', nightly: false, kind: 'stable' });
     assert.deepEqual(selectToolchain(['--toolchain', 'nightly-2027-01-02'], { EXACT_GAME_WEB_TOOLCHAIN: 'stable' }), { name: 'nightly-2027-01-02', nightly: true, kind: 'nightly' });
-    assert.equal(selectToolchain(['--toolchain', 'nightly'], {}).kind, 'nightly', 'every nightly is held to the nightly row');
+    assert.deepEqual(selectToolchain(['--toolchain', 'nightly'], {}), { name: 'nightly', nightly: true, kind: 'nightly' });
     assert.deepEqual(selectToolchain(['--toolchain', 'stable'], { EXACT_GAME_WEB_TOOLCHAIN: NIGHTLY }).name, 'stable');
     for (const name of ['beta', '1.97.0', 'nightly-26-08-21']) {
       assert.throws(() => selectToolchain(['--toolchain', name], {}), /--toolchain stable or --toolchain nightly-YYYY-MM-DD, or set EXACT_GAME_WEB_TOOLCHAIN/);
@@ -722,6 +794,14 @@ describe('game selection and allowances', () => {
   });
 });
 
+test('the delivery attributes a bundled page check using LF source bytes', async () => {
+  const { dir, dist, check } = await selectGame(['--game', 'lantern-field']);
+  const source = await readFile(join(dir, check.module), 'utf8');
+  const { sourceModules } = JSON.parse(await readFile(join(dist, 'bytes.json'), 'utf8'));
+  const row = sourceModules['host.mjs'].find(row => row.file === 'browser-check.mjs');
+  assert.equal(row.raw, Buffer.byteLength(source.replaceAll('\r\n', '\n')));
+});
+
 test('both delivery wasms hold no name the sidecar owns but those listed, and a seeded name is refused', async () => {
   const fixture = await readFile('game/web/dist/fixture.wasm');
   const names = JSON.parse(await readFile('game/web/dist/names.json', 'utf8'));
@@ -797,6 +877,11 @@ describe('stable delivery name checking through the build path', () => {
       const wasm = await readFile(join(dir, 'fixture.wasm'));
       await checkColumns('stable', join(dir, 'check/probes.wasm'));
       assert(Object.values(names).includes('Glow'), 'Glow is owned by the drift sidecar');
+      assert(Object.values(names).includes('Receipt'), 'the resource stays in the sidecar');
+      assert.throws(
+        () => assertNoNames(Buffer.concat([wasm, Buffer.from('\0Receipt\0')]), names, driftHeldStable),
+        /holds names the sidecar owns: .*Receipt/,
+      );
       assert.throws(
         () => assertNoNames(wasm, names, [...driftHeldStable, 'Glow']),
         /against the list/,
@@ -806,6 +891,7 @@ describe('stable delivery name checking through the build path', () => {
     assert.equal(clean.code, 0, `clean stable drift build failed:\n${clean.err}`);
     const seeded = await runBuild(['--game', 'drift', '--toolchain', 'stable', '--check', '--seed-name', 'Glow']);
     assert.notEqual(seeded.code, 0, 'stable drift build must refuse a seeded sidecar name');
+    assert.match(seeded.err, /Checked stable Wasm .*Added \["Glow"\]/);
     assert.match(seeded.err, /delivery wasm holds names the sidecar owns:.*Glow/);
   }, 120_000);
 });
@@ -922,23 +1008,50 @@ describe('delivery JavaScript bundling and minification', () => {
       const sound = split.chunks.find(c => c.file === 'sound.mjs');
       assert(!sound.code.includes('.js'), `${label}: emitted reference must not point to .js: ${sound.code}`);
     }
-    // Seeds: import outside emitted chunk graph, escaping root, external bare specifier, and hand-renamed .js entry.
-    assert.throws(
-      () => assertMinifiedJs('sound.mjs', 'import{a}from"./missing.mjs";export{a};', ['entry.mjs', 'sound.mjs']),
-      /missing\.mjs/,
-    );
-    assert.throws(
-      () => assertMinifiedJs('sound.mjs', 'import{a}from"../outside.mjs";export{a};', ['entry.mjs', 'sound.mjs']),
-      /outside\.mjs/,
-    );
-    assert.throws(
-      () => assertMinifiedJs('sound.mjs', 'import{a}from"external-pkg";export{a};', ['entry.mjs', 'sound.mjs']),
-      /external-pkg/,
-    );
-    assert.throws(
-      () => assertMinifiedJs('sound.mjs', 'import{clicks as e}from"./entry.js";export{e};', ['entry.mjs', 'sound.mjs']),
-      /entry\.js/,
-    );
+  });
+
+  test('delivery checks literal imports and re-exports without reading game fields as paths', () => {
+    assertMinifiedJs('entry.mjs', 'export const a=["from",{record:[["x",1]]}];');
+    assertMinifiedJs('entry.mjs', 'export const a=()=>import(`./sound.mjs`);', ['entry.mjs', 'sound.mjs']);
+    assertMinifiedJs('fx/sound.mjs', 'export*from"../entry.mjs";', ['entry.mjs', 'fx/sound.mjs']);
+    for (const [code, missing] of [
+      ['export const a=e=>import("external-pkg/"+e);', /computed import/],
+      ['export const a=e=>import(`./${e}.mjs`);', /computed import/],
+      ['require("external-pkg");', /external-pkg/],
+      ['export{a}from"./absent.mjs";', /absent\.mjs/],
+      ['import{a}from"./missing.mjs";export{a};', /missing\.mjs/],
+      ['import{a}from"../outside.mjs";export{a};', /outside\.mjs/],
+      ['import{a}from"external-pkg";export{a};', /external-pkg/],
+      ['import".pkg/../entry.mjs";', /\.pkg/],
+      ['import(".//entry.mjs");', /entry\.mjs/],
+      ['import("./entry.mjs/.");', /entry\.mjs/],
+      ['import{clicks as e}from"./entry.js";export{e};', /entry\.js/],
+      ['import"./side.mjs";', /side\.mjs/],
+      ['export*from"./other.mjs";', /other\.mjs/],
+      ['import(`./later.mjs`);', /later\.mjs/],
+    ]) {
+      assert.throws(() => assertMinifiedJs('sound.mjs', code, ['entry.mjs', 'sound.mjs']), missing, code);
+    }
+  });
+
+  test('delivery refuses browser require calls before and after bundling and keeps game methods', async () => {
+    for (const call of [
+      '(e(),self).require(e.path)', '(0,(e(),window).require).call(null,e)', '(e(),globalThis)?.["require"](e)',
+      '(0,self.require)(e)', '(0,window?.require)(e)', '(0,require)(e)', 'self.require.call(null,e)', 'window.require["apply"](null,[e])',
+      'window[(e(),"require")](e)', 'require.bind(null,e)()',
+      'require(e)', 'globalThis.require(e)', 'self["require"](e)', 'window.require(e)',
+      '(window?.require)(e)', '(self?.["require"])(e)', 'self.require.apply(null,[e])',
+      'window.require.call(null,e)', '(0,globalThis.require)(e)',
+    ]) {
+      const request = `export const a=e=>${call};`;
+      const bundled = await bundleJs('./entry.mjs', { './entry.mjs': request });
+      for (const code of [request, bundled.main.code]) {
+        assert.throws(() => assertMinifiedJs('entry.mjs', code), /calls require/, code);
+      }
+    }
+    assertMinifiedJs('entry.mjs', 'export const a=require=>require.draw();');
+    const local = await bundleJs('./entry.mjs', { './entry.mjs': 'export const a=(require,e)=>require(e)+e.require()+e.require.call(e);' });
+    assertMinifiedJs('entry.mjs', local.main.code);
   });
 
   test('folded worker bundles strip dead ring encode_fixture, point only at the page wasm, and refuse an unstripped ring seed', async () => {
@@ -1163,11 +1276,13 @@ describe('delivery JavaScript bundling and minification', () => {
     }
   }, 120_000);
 
-  test('development build ships unbundled source modules and refuses a seeded bundled list', async () => {
+  test('development build ships unbundled source modules and honors --no-timestamps', async () => {
     assert.throws(() => assertUnbundledDev(['fixture.wasm', 'index.html', 'host.mjs', 'worker.mjs'], ['host.mjs', 'ring/ring.mjs']), /must stay unbundled; missing: ring\/ring\.mjs/);
     const dev = await runBuild(['--game', 'drift', '--development']);
     try {
       assert.equal(dev.code, 0, `dev build failed:\n${dev.err}`);
+      const wasm = await readFile(join(dev.dir, 'fixture.wasm'));
+      assert(wasm.includes('exact_game_drift::interactive::Receipt'), 'development keeps the resource type in diagnostics');
       const table = JSON.parse(await readFile(join(dev.dir, 'bytes.json'), 'utf8'));
       assert(table.files.some(f => f.file === 'ring/ring.mjs'), 'development ships ring/ring.mjs');
       assert(table.files.some(f => f.file === 'wire.mjs'), 'development ships wire.mjs');
@@ -1179,6 +1294,10 @@ describe('delivery JavaScript bundling and minification', () => {
         .replaceAll('EXACT_GPU_TIMESTAMPS', 'true')
         .replace(/\/\* WARMUP \*\/.*?\/\* WARMUP_END \*\/\s*/gs, '');
       assert.equal(await readFile(join(dev.dir, 'ring/ring.mjs'), 'utf8'), ring);
+      const off = await runBuild(['--game', 'drift', '--development', '--no-timestamps'], false, dev.dir);
+      assert.equal(off.code, 0, off.err);
+      const { gpuTimestamps } = await import(join(dev.dir, 'ring/ring.mjs'));
+      assert.equal(gpuTimestamps, false);
     } finally {
       await rm(dev.dir, { recursive: true, force: true });
     }

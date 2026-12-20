@@ -38,10 +38,14 @@ pub struct Request {
     pub flags: BTreeMap<&'static str, bool>,
     /// Every named argument the verb takes, and its value when given.
     pub args: BTreeMap<&'static str, Option<Arg>>,
-    /// The command line as given, from `exact` on.
+    /// The command line for receipts, with private argument values redacted.
     pub argv: Vec<String>,
     /// The directory relative paths in the request are read from.
     pub cwd: PathBuf,
+}
+
+pub fn private_argument(name: &str) -> bool {
+    matches!(name, "sign-identity" | "provisioning-profile" | "device")
 }
 
 impl Request {
@@ -92,14 +96,15 @@ impl Request {
 
     /// The request as its operation's input schema describes it.
     pub fn input(&self) -> Value {
-        let value = |a: &Option<Arg>| match a {
+        let value = |name: &str, a: &Option<Arg>| match a {
+            _ if private_argument(name) => Value::Null,
             None => Value::Null,
             Some(Arg::String(s)) => Value::from(s.as_str()),
             Some(Arg::Path(p)) => Value::from(p.to_string_lossy().into_owned()),
             Some(Arg::Integer(i)) => Value::from(*i),
         };
         let args: serde_json::Map<String, Value> = (self.args.iter())
-            .map(|(k, v)| (k.to_string(), value(v)))
+            .map(|(k, v)| (k.to_string(), value(k, v)))
             .collect();
         serde_json::json!({ "host": self.host, "target": self.target, "flags": self.flags, "args": args })
     }

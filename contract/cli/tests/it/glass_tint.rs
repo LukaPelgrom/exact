@@ -131,16 +131,20 @@ fn material_classes_check_each_literal_including_an_unselected_arm() {
 }
 
 #[test]
-fn conditional_material_props_must_be_present_in_both_styles() {
+fn conditional_material_props_must_be_present_in_every_style() {
     for attr in ["backgroundMaterial=\"glass\"", "glassGroup=8"] {
-        for class in ["(on ? Material : Empty)", "(on ? Empty : Material)"] {
+        for class in [
+            "(on ? Material : Empty)",
+            "(on ? Empty : Material)",
+            "(on ? Material : !on ? Material : none)",
+        ] {
             let source = format!(
                 "style Material\n  {attr}\nstyle Empty\n  opacity=1\ncomponent App\n  state on = true\n  view\n    box class={class}\n"
             );
             let error = contract::compile(&source).unwrap_err();
             assert_eq!(error.id, "lower-style-prop", "{source}: {error}");
             assert!(
-                error.message.contains("set it in both or neither"),
+                error.message.contains("Set it on the node, in every style"),
                 "{error}"
             );
         }

@@ -273,103 +273,8 @@ fn hoist_inline_styles(html: &str) -> String {
     }
 }
 
-/// Upgrade `mutation-dom.js` / `resource.js` `node.setAttribute(name,value)` calls on SDUI
-/// documents and externalized region scripts so `name==="style"` writes via CSP3-exempt CSSOM
-/// `node.style.setProperty(...)` instead of `setAttribute("style", ...)` (`LLP 1210.000` D5.2,
-/// `P9`: 0 B on non-SDUI apps).
-pub(crate) fn rewrite_dynamic_styles_to_cssom(source: &str) -> String {
-    const CSSOM_BODY: &str = "if(name==='style'){const sv=String(value);const bad=/[\\\\;{}<>]|[\\x00-\\x1f\\x7f]|url\\(|image-set\\(|@import|expression\\(|javascript:|data:|\\/\\*/i;if(node._x3st!==sv){node._x3st=sv;for(let p=node.style.length-1;p>=0;p--)node.style.removeProperty(node.style[p]);for(const d of sv.split(';')){const c=d.indexOf(':');if(c>0){const k=d.slice(0,c).trim(),val=d.slice(c+1).trim();if(k&&val.length<=256&&!bad.test(k)&&!bad.test(val))node.style.setProperty(k,val);}}}}else ";
-    const FRESH_NEEDLE: &str =
-        "if(fresh||node.getAttribute(name)!==String(value))node.setAttribute(name,value);";
-    const PLAIN_NEEDLE: &str =
-        "if(node.getAttribute(name)!==String(value))node.setAttribute(name,value);";
-    if source.contains(CSSOM_BODY) {
-        return source.to_owned();
-    }
-    source
-        .replace(FRESH_NEEDLE, &format!("{CSSOM_BODY}{FRESH_NEEDLE}"))
-        .replace(PLAIN_NEEDLE, &format!("{CSSOM_BODY}{PLAIN_NEEDLE}"))
-}
-
-fn rehash_region(
-    files: &mut BTreeMap<String, Vec<u8>>,
-    path: String,
-    old_src: &str,
-    new_src: String,
-) -> (String, String, String, String) {
-    let old_sri = format!("sha256-{}", sha256_b64(old_src.as_bytes()));
-    let new_path = format!(
-        "regions/{}.js",
-        crate::chunk_api::digest(new_src.as_bytes())
-    );
-    let new_sri = format!("sha256-{}", sha256_b64(new_src.as_bytes()));
-    files.remove(&path);
-    files.insert(new_path.clone(), new_src.into_bytes());
-    (path, new_path, old_sri, new_sri)
-}
-
-fn rewrite_region_scripts_to_cssom(
-    document_files: &BTreeSet<String>,
-    files: &mut BTreeMap<String, Vec<u8>>,
-) {
-    let region_keys = |fs: &BTreeMap<String, Vec<u8>>| -> Vec<String> {
-        fs.keys()
-            .filter(|k| k.starts_with("regions/") && k.ends_with(".js"))
-            .cloned()
-            .collect()
-    };
-    let mut renames: Vec<(String, String, String, String)> = Vec::new();
-    for path in region_keys(files) {
-        let Some(src) = files
-            .get(&path)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let rewritten = rewrite_dynamic_styles_to_cssom(&src);
-        if rewritten != src {
-            renames.push(rehash_region(files, path, &src, rewritten));
-        }
-    }
-    for _ in 0..4 {
-        if renames.is_empty() {
-            break;
-        }
-        let apply = |text: &str| {
-            renames
-                .iter()
-                .fold(text.to_owned(), |acc, (op, np, os, ns)| {
-                    acc.replace(op, np).replace(os, ns)
-                })
-        };
-        let mut next = Vec::new();
-        for path in region_keys(files) {
-            let Some(src) = files
-                .get(&path)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let updated = apply(&src);
-            if updated != src {
-                next.push(rehash_region(files, path, &src, updated));
-            }
-        }
-        for doc in document_files {
-            if let Some(raw) = files.get_mut(doc) {
-                if let Ok(text) = std::str::from_utf8(raw) {
-                    let updated = apply(text);
-                    if updated != text {
-                        *raw = updated.into_bytes();
-                    }
-                }
-            }
-        }
-        renames = next;
-    }
-}
+/// Precedes the ordinary attribute guard in both DOM writers (LLP 1210.000 D5).
+pub(crate) const STYLE_WRITE: &str = "if(name==='style'){const sv=String(value);const bad=/[\\\\;{}<>]|[\\x00-\\x1f\\x7f]|url\\(|image-set\\(|@import|expression\\(|javascript:|data:|\\/\\*/i;if(node._x3st!==sv){node._x3st=sv;for(let p=node.style.length-1;p>=0;p--)node.style.removeProperty(node.style[p]);for(const d of sv.split(';')){const c=d.indexOf(':');if(c>0){const k=d.slice(0,c).trim(),val=d.slice(c+1).trim();if(k&&val.length<=256&&!bad.test(k)&&!bad.test(val))node.style.setProperty(k,val);}}}}else ";
 
 /// Extract the text contents of every `<tag ...>...</tag>` occurrence in `html`
 /// whose opening tag passes `include_tag`.
@@ -469,8 +374,6 @@ pub(crate) fn attach(
     head_inject.push_str(&stream_sri);
     head_inject.push_str("\"></script>");
 
-    rewrite_region_scripts_to_cssom(document_files, files);
-
     let mut policies = serde_json::Map::new();
     for doc_file in document_files {
         let Some(raw) = files.get_mut(doc_file) else {
@@ -479,7 +382,7 @@ pub(crate) fn attach(
         let Ok(raw_html) = std::str::from_utf8(raw) else {
             continue;
         };
-        let html = rewrite_dynamic_styles_to_cssom(&hoist_inline_styles(raw_html));
+        let html = hoist_inline_styles(raw_html);
         let Some(head_close) = html.find("</head>") else {
             continue;
         };

@@ -947,3 +947,55 @@ fn a_negative_saturation_turns_the_hue_half_round() {
         "{back:?}"
     );
 }
+
+#[test]
+fn transfer_tables_match_the_locked_kernels_at_both_sides_of_every_step() {
+    assert_eq!(HLG_WHITE, hlg_linear(0.75));
+    for (i, linear) in SRGB8_TO_LINEAR.iter().enumerate() {
+        assert_eq!(
+            linear.to_bits(),
+            srgb_to_linear(i as f64 / 255.).to_bits(),
+            "byte {i}"
+        );
+    }
+    for (i, step) in SRGB8_ENCODE_STEPS.iter().copied().enumerate() {
+        for (v, byte) in [(step.next_down(), i as u8), (step, (i + 1) as u8)] {
+            assert_eq!(legacy::channel(linear_to_srgb(v) * 255.), byte, "step {i}");
+            assert_eq!(encode8_channel(v), byte, "step {i}");
+        }
+    }
+}
+
+#[test]
+fn color_components_use_css_number_syntax_and_rounding() {
+    for token in [
+        "",
+        "+",
+        "-",
+        ".",
+        "-.",
+        "+0",
+        "-0",
+        ".25",
+        "-.125",
+        "1.",
+        "1e3",
+        "3.e1",
+        "+.5e-2",
+        "1.2.3",
+        "9007199254740993",
+        "999999999999999",
+        "0.12345678901234",
+        "0.123456789012345",
+        ".000000000000001",
+        "0.0000000000000001",
+        "1e309",
+        "１２",
+    ] {
+        assert_eq!(
+            legacy::css_number(token).map(f64::to_bits),
+            number(token).map(f64::to_bits),
+            "{token}"
+        );
+    }
+}

@@ -1,4 +1,69 @@
 use crate::plan::Plan;
+use exact_plan::{Opcode, Stdlib};
+
+fn shortens(f: Stdlib) -> bool {
+    use Stdlib::{Back, Go, Open, Reset, Select};
+    matches!(f, Back | Go | Open | Select | Reset)
+}
+
+pub(crate) fn moves_router(f: Stdlib) -> bool {
+    matches!(f, Stdlib::Push | Stdlib::Replace) || shortens(f)
+}
+
+#[derive(Default)]
+pub(crate) struct Operations {
+    pub(super) back: bool,
+    pub(super) replace: bool,
+    pub(super) select: bool,
+    pub(crate) reset: bool,
+    pub(super) shorten: bool,
+    pub(super) saved: bool,
+    pub(super) store: bool,
+    pub(super) depth: bool,
+    pub(super) needs_stack: bool,
+}
+
+pub(crate) fn operations(plan: &Plan) -> Operations {
+    let calls = plan.facts.route_ops.get_or_init(|| {
+        let mut ops = Operations::default();
+        let router = plan.router.map(|id| u64::from(id.0));
+        plan.each_code(&mut |code| {
+            let instructions = exact_plan::bytecode::instructions(plan.code(code))
+                .flatten()
+                .collect::<Vec<_>>();
+            let calls = instructions.iter().filter(|op| op.op == Opcode::Call);
+            for f in calls.filter_map(|op| Stdlib::from_wire(op.args[0] as u8)) {
+                ops.depth |= f == Stdlib::Depth;
+                ops.needs_stack |= f == Stdlib::Stack || moves_router(f);
+                ops.back |= f == Stdlib::Back;
+                ops.replace |= f == Stdlib::Replace;
+                ops.select |= f == Stdlib::Select;
+                ops.reset |= f == Stdlib::Reset;
+                ops.shorten |= shortens(f);
+            }
+            if let Some(router) = router.filter(|router| {
+                instructions
+                    .iter()
+                    .any(|op| op.op == Opcode::StoreSlot && op.args[0] == *router)
+            }) {
+                ops.store = true;
+                ops.shorten |=
+                    !ops.shorten && stores_live(plan, &instructions, router, false).is_none();
+                ops.saved |= !ops.saved && stores_live(plan, &instructions, router, true).is_none();
+            }
+        });
+        ops
+    });
+    // Development can invoke route operations without an authored call.
+    let dev = plan.facts.development;
+    Operations {
+        back: dev || calls.back,
+        replace: dev || calls.replace,
+        select: dev || calls.select,
+        reset: dev || calls.reset,
+        ..*calls
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouterOperand {
@@ -28,7 +93,7 @@ pub(super) fn stores_live(
     allow_shrinking: bool,
 ) -> Option<()> {
     use RouterOperand::*;
-    use exact_plan::{Opcode as O, Stdlib};
+    use exact_plan::Opcode as O;
     let mut stack: Option<Vec<RouterOperand>> = Some(Vec::new());
     let mut destinations = std::collections::BTreeMap::<usize, Vec<RouterOperand>>::new();
     for inst in code {
@@ -41,47 +106,18 @@ pub(super) fn stores_live(
         }
         let Some(values) = &mut stack else { continue };
         let id = inst.args[0];
-        let (pop, push) = match inst.op {
-            O::Jump | O::JumpIfNone | O::DropLocal | O::Refresh
-            | O::MoreResource | O::RetryResource | O::Return => (0, None),
-            O::JumpIfFalse | O::Pop | O::BindLocal | O::StoreSlot => (1, None),
-            O::Command => (inst.args[1], None),
-            O::Send => (inst.args[2], None),
+        let (pop, produces) = plan.stack_effect(inst)?;
+        let first = values.len().checked_sub(pop)?;
+        let push = match inst.op {
             O::Call => {
                 let f = Stdlib::from_wire(id as u8)?;
-                let first = values.len().checked_sub(f.arity())?;
                 let direct = values.get(first) == Some(&Live)
-                    && (matches!(f, Stdlib::Push | Stdlib::Replace)
-                        || allow_shrinking
-                            && matches!(
-                                f,
-                                Stdlib::Back
-                                    | Stdlib::Go
-                                    | Stdlib::Open
-                                    | Stdlib::Select
-                                    | Stdlib::Reset
-                            ));
-                (
-                    f.arity() as u64,
-                    Some(if direct { LiveMove } else { Other }),
-                )
+                    && moves_router(f)
+                    && (allow_shrinking || !shortens(f));
+                Some(if direct { LiveMove } else { Other })
             }
-            O::LoadSlot => (0, Some(if id == router { Live } else { Other })),
-            O::Number | O::Bool | O::Str | O::None | O::Unit | O::LoadDerive | O::LoadResource
-            | O::LoadParam | O::LoadItem | O::LoadIndex | O::LoadBound | O::LoadLocal
-            | O::PendingResource | O::FailedResource | O::CurrentResource
-            | O::HasMoreResource | O::CappedResource | O::FailedMoreResource
-            | O::FailureMoreResource | O::PendingMoreResource | O::FailureResource
-            | O::PendingMutation | O::FailedMutation | O::FailureMutation => (0, Some(Other)),
-            O::Field | O::Neg | O::Not | O::Some | O::Unwrap | O::Map | O::Filter => (1, Some(Other)),
-            O::Add | O::Sub | O::Mul | O::Div | O::Rem | O::Eq | O::Ne | O::Lt | O::Le | O::Gt
-            | O::Ge | O::Concat => (2, Some(Other)),
-            O::List => (id, Some(Other)),
-            O::NativeProps => (id * 2, Some(Other)),
-            O::Record => (
-                u64::from(plan.type_(exact_plan::TypesId(id as u32)).fields.len),
-                Some(Other),
-            ),
+            O::LoadSlot if id == router => Some(Live),
+            _ => produces.then_some(Other),
         };
         if inst.op == O::StoreSlot
             && id == router
@@ -90,9 +126,9 @@ pub(super) fn stores_live(
         {
             return None;
         }
-        values.truncate(values.len().checked_sub(pop as usize)?);
+        values.truncate(first);
         values.extend(push);
-        if matches!(inst.op, O::StoreSlot | O::Command | O::Send | O::Refresh | O::MoreResource | O::RetryResource) {
+        if matches!(inst.op, O::StoreSlot | O::Command | O::CallActionProp | O::Send | O::Refresh | O::MoreResource | O::RetryResource) {
             values.fill(Other);
         }
         if matches!(

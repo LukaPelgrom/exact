@@ -1,0 +1,14 @@
+component App:
+  state taps = 0
+  action count:
+    taps = taps + 1
+  view:
+    column:
+      link role="button" press=count aria-label="Count" testId="press" width=88 height=52 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+      text "Details" href="https://example.org" testId="link" width=88 height=52 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+      scroll testId="scroll" width=88 height=52 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)":
+        text "Scroll"
+      button press=count testId="button" width=88 height=52 box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)":
+        text "Add"
+      text "Hello" testId="text" width=88 height=52 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+      image "symbol:star" testId="image" width=88 height=52 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"

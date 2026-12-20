@@ -12,26 +12,25 @@
 //! - Semantic `"style": { surface?, tone?, emphasis?, padding?, gap?, align? }` lowers into
 //!   a closed binary `SPT1` `StylePresetTable` (`<= 64` presets).
 //! - Copy-on-write post-`done` `"patch"` op mutates existing `cells`/`calcs`/`nodes`, re-validates
-//!   via `decode_x3wd` + `WidgetCellGraph::build()`, and emits a newly sealed `Skeleton` (`version += 1`).
+//!   via `decode_x3wd` + `WidgetCellGraph::validate_defs()`, and emits a newly sealed `Skeleton` (`version += 1`).
 
 use crate::diagnostics::{
     check_allowed_fields, check_forbidden_sinks, diag_to_wire_error, format_did_you_mean,
-    json_to_expr, json_to_scalar, parse_and_intern_style, parse_num_fmt, replace_or_push_text_sink,
-    require_str, suggest_closest, JsonlDiagnostic, CANONICAL_CELL_KINDS, CANONICAL_CHART_MARKS,
-    CANONICAL_NODE_KINDS, CANONICAL_OPS,
+    json_to_expr, json_to_scalar, parse_and_intern_style, parse_diagram_attrs, parse_num_fmt,
+    replace_or_push_text_sink, require_str, suggest_closest, BorrowedObj, BorrowedVal,
+    JsonlDiagnostic, CANONICAL_CELL_KINDS, CANONICAL_CHART_MARKS, CANONICAL_NODE_KINDS,
+    CANONICAL_OPS,
 };
-use crate::diagram::{layout_diagram, DiagramEdge, DiagramKind, DiagramNode, DiagramSpec};
 use crate::expr_parser::{parse_formula, parse_interp, ParseCtx};
 use crate::math::compile_tex_to_wire;
 use exact_engine_wire::DecodeBudget;
 use exact_sdui_wire::{
-    compute_skeleton_id, decode_x3wd, is_reserved_unrendered_kind_name,
+    codec::try_seal_widget_skeleton, decode_x3wd, is_reserved_unrendered_kind_name,
     node_kind_from_rendered_name, try_encode_frame, AssignOp, CalcDef, CellDef, FormulaExpr, Frame,
     NodeAction, NodeAttr, NodeKind, Profile, ScalarValue, SeriesDef, StaticTable, StylePresetTable,
     WidgetCellGraph, WireError, WireNode, MAX_CALCS, MAX_CELLS, MAX_SERIES, MAX_TABLES,
     MAX_TABLE_ROWS_TOTAL,
 };
-use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const MAX_SANDBOXED_NODES: usize = 512;
@@ -58,6 +57,7 @@ pub struct JsonlCompiler {
     nodes: Vec<WireNode>,
     node_index: BTreeMap<String, u16>,
     style_presets: StylePresetTable,
+    total_table_rows: usize,
     degraded_calcs: usize,
     line_no: usize,
     version: u32,
@@ -80,6 +80,7 @@ impl Default for JsonlCompiler {
             nodes: Vec::new(),
             node_index: BTreeMap::new(),
             style_presets: StylePresetTable::new(),
+            total_table_rows: 0,
             degraded_calcs: 0,
             line_no: 0,
             version: 1,
@@ -112,13 +113,23 @@ impl JsonlCompiler {
 
     /// Feed one JSONL line with full structured `JsonlDiagnostic` reporting (`LLP 1219.000` D4).
     pub fn feed_line_checked(&mut self, line: &str) -> Result<Vec<StreamFrame>, JsonlDiagnostic> {
+        let mut out = Vec::new();
+        self.feed_line_checked_into(line, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn feed_line_checked_into(
+        &mut self,
+        line: &str,
+        out: &mut Vec<StreamFrame>,
+    ) -> Result<(), JsonlDiagnostic> {
         self.line_no += 1;
         let line_no = self.line_no;
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
+        let v: BorrowedVal<'_> = serde_json::from_str(trimmed).map_err(|e| {
             JsonlDiagnostic::new(
                 line_no,
                 "",
@@ -138,7 +149,7 @@ impl JsonlCompiler {
                 Some("wrap fields in { ... }".into()),
             ));
         };
-        let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        let Some(op) = obj.get("op").and_then(BorrowedVal::as_str) else {
             return Err(JsonlDiagnostic::new(
                 line_no,
                 "",
@@ -151,7 +162,7 @@ impl JsonlCompiler {
 
         // Preserve backwards-compatible post-done no-op for non-patch ops, while allowing `"patch"` after `"done"`.
         if self.done && op != "patch" {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         if !CANONICAL_OPS.contains(&op) {
@@ -173,25 +184,23 @@ impl JsonlCompiler {
 
         match op {
             "init" => {
-                self.id = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("w")
-                    .to_owned();
-                self.title = obj
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let bytes = try_encode_frame(
-                    Profile::Sandboxed,
-                    &Frame::Init {
-                        id: self.id.clone(),
-                        title: self.title.clone(),
-                        envelope_digest: 0,
-                    },
-                )
-                .map_err(|e| {
+                let id_str = obj.get("id").and_then(BorrowedVal::as_str).unwrap_or("w");
+                let title_str = obj.get("title").and_then(BorrowedVal::as_str).unwrap_or("");
+                self.id.clear();
+                self.id.push_str(id_str);
+                self.title.clear();
+                self.title.push_str(title_str);
+                let frame = Frame::Init {
+                    id: std::mem::take(&mut self.id),
+                    title: std::mem::take(&mut self.title),
+                    envelope_digest: 0,
+                };
+                let res = try_encode_frame(Profile::Sandboxed, &frame);
+                if let Frame::Init { id, title, .. } = frame {
+                    self.id = id;
+                    self.title = title;
+                }
+                let bytes = res.map_err(|e| {
                     JsonlDiagnostic::new(
                         line_no,
                         op,
@@ -201,10 +210,11 @@ impl JsonlCompiler {
                         Some("keep id <= 64 B and title <= 256 B UTF-8".into()),
                     )
                 })?;
-                Ok(vec![StreamFrame {
+                out.push(StreamFrame {
                     bytes,
                     degraded_calcs: self.degraded_calcs,
-                }])
+                });
+                Ok(())
             }
             "cell" => {
                 if self.cells.len() >= MAX_CELLS {
@@ -218,17 +228,24 @@ impl JsonlCompiler {
                     ));
                 }
                 let name = require_str(line_no, op, obj, "id")?;
-                let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("number");
+                let kind = obj
+                    .get("kind")
+                    .and_then(BorrowedVal::as_str)
+                    .unwrap_or("number");
                 let init = match kind {
-                    "number" => {
-                        ScalarValue::Number(obj.get("value").and_then(Value::as_f64).unwrap_or(0.0))
-                    }
+                    "number" => ScalarValue::Number(
+                        obj.get("value")
+                            .and_then(BorrowedVal::as_f64)
+                            .unwrap_or(0.0),
+                    ),
                     "bool" | "boolean" => ScalarValue::Bool(
-                        obj.get("value").and_then(Value::as_bool).unwrap_or(false),
+                        obj.get("value")
+                            .and_then(BorrowedVal::as_bool)
+                            .unwrap_or(false),
                     ),
                     "string" => ScalarValue::Str(
                         obj.get("value")
-                            .and_then(Value::as_str)
+                            .and_then(BorrowedVal::as_str)
                             .unwrap_or("")
                             .to_owned(),
                     ),
@@ -252,7 +269,7 @@ impl JsonlCompiler {
                     init,
                 });
                 self.cell_index.insert(name.to_owned(), idx);
-                Ok(Vec::new())
+                Ok(())
             }
             "table" => {
                 if self.tables.len() >= MAX_TABLES {
@@ -266,16 +283,19 @@ impl JsonlCompiler {
                     ));
                 }
                 let name = require_str(line_no, op, obj, "id")?;
-                let cols_val = obj.get("cols").and_then(Value::as_array).ok_or_else(|| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "cols",
-                        "MISSING_FIELD",
-                        "table requires array field 'cols'",
-                        Some("add \"cols\": [\"col1\", \"col2\"]".into()),
-                    )
-                })?;
+                let cols_val =
+                    obj.get("cols")
+                        .and_then(BorrowedVal::as_array)
+                        .ok_or_else(|| {
+                            JsonlDiagnostic::new(
+                                line_no,
+                                op,
+                                "cols",
+                                "MISSING_FIELD",
+                                "table requires array field 'cols'",
+                                Some("add \"cols\": [\"col1\", \"col2\"]".into()),
+                            )
+                        })?;
                 if cols_val.is_empty() || cols_val.len() > MAX_TABLE_COLS {
                     return Err(JsonlDiagnostic::new(
                         line_no,
@@ -308,11 +328,10 @@ impl JsonlCompiler {
                     rows: Vec::new(),
                 });
                 self.table_index.insert(name.to_owned(), idx);
-                Ok(Vec::new())
+                Ok(())
             }
             "row" => {
-                let total_rows: usize = self.tables.iter().map(|t| t.rows.len()).sum();
-                if total_rows >= MAX_TABLE_ROWS_TOTAL {
+                if self.total_table_rows >= MAX_TABLE_ROWS_TOTAL {
                     return Err(JsonlDiagnostic::new(
                         line_no,
                         op,
@@ -340,25 +359,25 @@ impl JsonlCompiler {
                         )),
                     ));
                 };
-                let vals = obj.get("vals").and_then(Value::as_array).ok_or_else(|| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "vals",
-                        "MISSING_FIELD",
-                        "row requires array field 'vals'",
-                        None,
-                    )
-                })?;
+                let vals = obj
+                    .get("vals")
+                    .and_then(BorrowedVal::as_array)
+                    .ok_or_else(|| {
+                        JsonlDiagnostic::new(
+                            line_no,
+                            op,
+                            "vals",
+                            "MISSING_FIELD",
+                            "row requires array field 'vals'",
+                            None,
+                        )
+                    })?;
                 let row: Vec<ScalarValue> = vals.iter().map(json_to_scalar).collect();
-                let bytes = try_encode_frame(
-                    Profile::Sandboxed,
-                    &Frame::AppendRow {
-                        table_idx: tbl_idx,
-                        values: row.clone(),
-                    },
-                )
-                .map_err(|e| {
+                let frame = Frame::AppendRow {
+                    table_idx: tbl_idx,
+                    values: row,
+                };
+                let bytes = try_encode_frame(Profile::Sandboxed, &frame).map_err(|e| {
                     JsonlDiagnostic::new(
                         line_no,
                         op,
@@ -368,11 +387,15 @@ impl JsonlCompiler {
                         Some("keep <= 16 values and each string <= 1,024 B UTF-8".into()),
                     )
                 })?;
-                self.tables[usize::from(tbl_idx)].rows.push(row);
-                Ok(vec![StreamFrame {
+                if let Frame::AppendRow { values, .. } = frame {
+                    self.tables[usize::from(tbl_idx)].rows.push(values);
+                }
+                self.total_table_rows += 1;
+                out.push(StreamFrame {
                     bytes,
                     degraded_calcs: self.degraded_calcs,
-                }])
+                });
+                Ok(())
             }
             "calc" => {
                 if self.calcs.len() >= MAX_CALCS {
@@ -386,7 +409,7 @@ impl JsonlCompiler {
                     ));
                 }
                 let name = require_str(line_no, op, obj, "id")?;
-                let expr_str = obj.get("expr").and_then(Value::as_str).unwrap_or("");
+                let expr_str = obj.get("expr").and_then(BorrowedVal::as_str).unwrap_or("");
                 let ctx = ParseCtx {
                     cells: &self.cell_index,
                     calcs: &self.calc_index,
@@ -408,7 +431,7 @@ impl JsonlCompiler {
                     expr,
                 });
                 self.calc_index.insert(name.to_owned(), idx);
-                Ok(Vec::new())
+                Ok(())
             }
             "series" => {
                 if self.series.len() >= MAX_SERIES {
@@ -422,7 +445,7 @@ impl JsonlCompiler {
                     ));
                 }
                 let name = require_str(line_no, op, obj, "id")?;
-                let var = obj.get("var").and_then(Value::as_str).unwrap_or("i");
+                let var = obj.get("var").and_then(BorrowedVal::as_str).unwrap_or("i");
                 let ctx = ParseCtx {
                     cells: &self.cell_index,
                     calcs: &self.calc_index,
@@ -440,7 +463,10 @@ impl JsonlCompiler {
                             "max",
                             "TYPE_MISMATCH",
                             "series 'max' must be a positive integer",
-                            Some("set \"max\" to an integer between 1 and 256".into()),
+                            Some(format!(
+                                "set \"max\" to an integer between 1 and {}",
+                                exact_sdui_wire::MAX_SERIES_POINTS_PER
+                            )),
                         )
                     })?,
                 };
@@ -473,7 +499,7 @@ impl JsonlCompiler {
                     y_expr,
                 });
                 self.series_index.insert(name.to_owned(), idx);
-                Ok(Vec::new())
+                Ok(())
             }
             "node" => {
                 if self.nodes.len() >= MAX_SANDBOXED_NODES {
@@ -487,29 +513,32 @@ impl JsonlCompiler {
                     ));
                 }
                 let node = self.compile_node(line_no, obj)?;
-                let bytes = try_encode_frame(Profile::Sandboxed, &Frame::AppendNode(node.clone()))
-                    .map_err(|e| {
-                        JsonlDiagnostic::new(
-                            line_no,
-                            op,
-                            "",
-                            "BUDGET_EXCEEDED",
-                            format!("node exceeded wire limits: {e:?}"),
-                            None,
-                        )
-                    })?;
-                let node_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                let frame = Frame::AppendNode(node);
+                let bytes = try_encode_frame(Profile::Sandboxed, &frame).map_err(|e| {
+                    JsonlDiagnostic::new(
+                        line_no,
+                        op,
+                        "",
+                        "BUDGET_EXCEEDED",
+                        format!("node exceeded wire limits: {e:?}"),
+                        None,
+                    )
+                })?;
+                let node_id = obj.get("id").and_then(BorrowedVal::as_str).unwrap_or("");
                 let idx = self.nodes.len() as u16;
                 if !node_id.is_empty() {
                     self.node_index.insert(node_id.to_owned(), idx);
                 }
-                self.nodes.push(node);
-                Ok(vec![StreamFrame {
+                if let Frame::AppendNode(node) = frame {
+                    self.nodes.push(node);
+                }
+                out.push(StreamFrame {
                     bytes,
                     degraded_calcs: self.degraded_calcs,
-                }])
+                });
+                Ok(())
             }
-            "patch" => self.apply_patch(line_no, obj),
+            "patch" => self.apply_patch(line_no, obj, out),
             "done" => {
                 if self.id.is_empty() {
                     return Err(JsonlDiagnostic::new(
@@ -522,18 +551,17 @@ impl JsonlCompiler {
                     ));
                 }
                 let (skel_bytes, done_bytes) = self.seal_and_validate_skeleton(line_no, "done")?;
-                // Latch `self.done = true` ONLY after decode_x3wd + WidgetCellGraph::build succeed (`P13`).
+                // A failed seal leaves the document open for repair.
                 self.done = true;
-                Ok(vec![
-                    StreamFrame {
-                        bytes: skel_bytes,
-                        degraded_calcs: self.degraded_calcs,
-                    },
-                    StreamFrame {
-                        bytes: done_bytes,
-                        degraded_calcs: self.degraded_calcs,
-                    },
-                ])
+                out.push(StreamFrame {
+                    bytes: skel_bytes,
+                    degraded_calcs: self.degraded_calcs,
+                });
+                out.push(StreamFrame {
+                    bytes: done_bytes,
+                    degraded_calcs: self.degraded_calcs,
+                });
+                Ok(())
             }
             _ => unreachable!("op already validated against CANONICAL_OPS"),
         }
@@ -544,60 +572,85 @@ impl JsonlCompiler {
         let mut compiler = Self::new();
         let mut frames = Vec::new();
         for line in jsonl.lines() {
-            frames.extend(compiler.feed_line(line)?);
+            compiler
+                .feed_line_checked_into(line, &mut frames)
+                .map_err(diag_to_wire_error)?;
         }
         Ok((frames, compiler.degraded_calcs()))
     }
 
     fn seal_and_validate_skeleton(
-        &self,
+        &mut self,
         line_no: usize,
         op: &'static str,
     ) -> Result<(Vec<u8>, Vec<u8>), JsonlDiagnostic> {
-        WidgetCellGraph::build(
-            self.cells.clone(),
-            self.tables.clone(),
-            self.calcs.clone(),
-            self.series.clone(),
-        )
-        .map_err(|e| match e {
-            WireError::CyclicFormula => JsonlDiagnostic::new(
-                line_no,
-                op,
-                "calcs",
-                "CYCLE_DETECTED",
-                format!("{op} introduced a cyclic or forward calc dependency"),
-                Some("ensure each calc only references earlier calcs or cells".into()),
-            ),
-            WireError::BudgetExceeded | WireError::NestedTableScan => JsonlDiagnostic::new(
-                line_no,
-                op,
-                "",
-                "BUDGET_EXCEEDED",
-                format!("{op} exceeded widget cell graph budget: {e:?}"),
-                None,
-            ),
-            other => JsonlDiagnostic::new(
-                line_no,
-                op,
-                "",
-                "GRAPH_INVALID",
-                format!("{op} failed WidgetCellGraph validation: {other:?}"),
-                None,
-            ),
-        })?;
+        WidgetCellGraph::validate_defs(&self.cells, &self.tables, &self.calcs, &self.series)
+            .map_err(|e| match e {
+                WireError::CyclicFormula => JsonlDiagnostic::new(
+                    line_no,
+                    op,
+                    "calcs",
+                    "CYCLE_DETECTED",
+                    format!("{op} introduced a cyclic or forward calc dependency"),
+                    Some("ensure each calc only references earlier calcs or cells".into()),
+                ),
+                WireError::BudgetExceeded | WireError::NestedTableScan => JsonlDiagnostic::new(
+                    line_no,
+                    op,
+                    "",
+                    "BUDGET_EXCEEDED",
+                    format!("{op} exceeded widget cell graph budget: {e:?}"),
+                    None,
+                ),
+                other => JsonlDiagnostic::new(
+                    line_no,
+                    op,
+                    "",
+                    "GRAPH_INVALID",
+                    format!("{op} failed WidgetCellGraph validation: {other:?}"),
+                    None,
+                ),
+            })?;
 
         let style_ir = self.style_presets.encode();
+        StylePresetTable::decode(&style_ir).map_err(|e| {
+            JsonlDiagnostic::new(
+                line_no,
+                op,
+                "style",
+                "UNKNOWN_STYLE",
+                format!("sealed SPT1 style table invalid: {e:?}"),
+                None,
+            )
+        })?;
+        // Temporarily move owned vectors into `Frame::Skeleton` for zero-clone encoding,
+        // then unconditionally restore them before returning.
         let provisional = Frame::Skeleton {
             skeleton_id: 0,
             version: self.version,
-            cells: self.cells.clone(),
-            tables: self.tables.clone(),
-            calcs: self.calcs.clone(),
-            series: self.series.clone(),
-            nodes: self.nodes.clone(),
-            style_ir: style_ir.clone(),
+            cells: std::mem::take(&mut self.cells),
+            tables: std::mem::take(&mut self.tables),
+            calcs: std::mem::take(&mut self.calcs),
+            series: std::mem::take(&mut self.series),
+            nodes: std::mem::take(&mut self.nodes),
+            style_ir,
         };
+        let sealed = try_seal_widget_skeleton(&provisional);
+        if let Frame::Skeleton {
+            cells,
+            tables,
+            calcs,
+            series,
+            nodes,
+            ..
+        } = provisional
+        {
+            self.cells = cells;
+            self.tables = tables;
+            self.calcs = calcs;
+            self.series = series;
+            self.nodes = nodes;
+        }
         let map_enc = |e: WireError| {
             let code = match e {
                 WireError::BudgetExceeded => "BUDGET_EXCEEDED",
@@ -613,19 +666,7 @@ impl JsonlCompiler {
                 None,
             )
         };
-        let raw = try_encode_frame(Profile::Sandboxed, &provisional).map_err(map_enc)?;
-        let skeleton_id = compute_skeleton_id(&raw);
-        let sealed = Frame::Skeleton {
-            skeleton_id,
-            version: self.version,
-            cells: self.cells.clone(),
-            tables: self.tables.clone(),
-            calcs: self.calcs.clone(),
-            series: self.series.clone(),
-            nodes: self.nodes.clone(),
-            style_ir: style_ir.clone(),
-        };
-        let skel_bytes = try_encode_frame(Profile::Sandboxed, &sealed).map_err(map_enc)?;
+        let (skel_bytes, skeleton_id) = sealed.map_err(map_enc)?;
         let done_bytes =
             try_encode_frame(Profile::Sandboxed, &Frame::Done { skeleton_id }).map_err(map_enc)?;
         let mut budget = DecodeBudget::sandboxed_widget().track();
@@ -644,27 +685,21 @@ impl JsonlCompiler {
                 None,
             )
         })?;
-        StylePresetTable::decode(&style_ir).map_err(|e| {
-            JsonlDiagnostic::new(
-                line_no,
-                op,
-                "style",
-                "UNKNOWN_STYLE",
-                format!("sealed SPT1 style table invalid: {e:?}"),
-                None,
-            )
-        })?;
         Ok((skel_bytes, done_bytes))
     }
 
-    /// Copy-on-write compiler-only `"patch"` op (`LLP 1219.000` D4): stages all edits on a clone,
-    /// validates via `decode_x3wd` + `WidgetCellGraph::build()`, and swaps atomically on success.
+    /// Copy-on-write compiler-only `"patch"` op (`LLP 1219.000` D4): stages only touched fields,
+    /// validates via `decode_x3wd` + `WidgetCellGraph::validate_defs()`, and commits atomically.
     fn apply_patch(
         &mut self,
         line_no: usize,
-        obj: &Map<String, Value>,
-    ) -> Result<Vec<StreamFrame>, JsonlDiagnostic> {
-        let mut staged = self.clone();
+        obj: &BorrowedObj<'_>,
+        out: &mut Vec<StreamFrame>,
+    ) -> Result<(), JsonlDiagnostic> {
+        let mut staged_cells: Option<Vec<CellDef>> = None;
+        let mut staged_calcs: Option<Vec<CalcDef>> = None;
+        let mut staged_nodes: Option<Vec<WireNode>> = None;
+        let mut staged_styles: Option<StylePresetTable> = None;
 
         if let Some(cells_val) = obj.get("cells") {
             let Some(cells_map) = cells_val.as_object() else {
@@ -677,8 +712,9 @@ impl JsonlCompiler {
                     None,
                 ));
             };
-            for (cell_id, val) in cells_map {
-                let Some(&idx) = staged.cell_index.get(cell_id) else {
+            let cells = staged_cells.get_or_insert_with(|| self.cells.clone());
+            for (cell_id, val) in cells_map.iter() {
+                let Some(&idx) = self.cell_index.get(cell_id) else {
                     return Err(JsonlDiagnostic::new(
                         line_no,
                         "patch",
@@ -687,11 +723,11 @@ impl JsonlCompiler {
                         format!("unknown cell '{cell_id}' in patch"),
                         format_did_you_mean(suggest_closest(
                             cell_id,
-                            staged.cell_index.keys().map(String::as_str),
+                            self.cell_index.keys().map(String::as_str),
                         )),
                     ));
                 };
-                let existing = &staged.cells[usize::from(idx)].init;
+                let existing = &cells[usize::from(idx)].init;
                 let next_val = match existing {
                     ScalarValue::Number(_) => val.as_f64().map(ScalarValue::Number),
                     ScalarValue::Bool(_) => val.as_bool().map(ScalarValue::Bool),
@@ -707,7 +743,7 @@ impl JsonlCompiler {
                         Some("preserve the original number/bool/string cell kind".into()),
                     ));
                 };
-                staged.cells[usize::from(idx)].init = typed_val;
+                cells[usize::from(idx)].init = typed_val;
             }
         }
 
@@ -722,8 +758,15 @@ impl JsonlCompiler {
                     None,
                 ));
             };
-            for (calc_id, val) in calcs_map {
-                let Some(&idx) = staged.calc_index.get(calc_id) else {
+            let calcs = staged_calcs.get_or_insert_with(|| self.calcs.clone());
+            let ctx = ParseCtx {
+                cells: &self.cell_index,
+                calcs: &self.calc_index,
+                tables: &self.tables,
+                loop_var: None,
+            };
+            for (calc_id, val) in calcs_map.iter() {
+                let Some(&idx) = self.calc_index.get(calc_id) else {
                     return Err(JsonlDiagnostic::new(
                         line_no,
                         "patch",
@@ -732,7 +775,7 @@ impl JsonlCompiler {
                         format!("unknown calc '{calc_id}' in patch"),
                         format_did_you_mean(suggest_closest(
                             calc_id,
-                            staged.calc_index.keys().map(String::as_str),
+                            self.calc_index.keys().map(String::as_str),
                         )),
                     ));
                 };
@@ -746,12 +789,6 @@ impl JsonlCompiler {
                         None,
                     ));
                 };
-                let ctx = ParseCtx {
-                    cells: &staged.cell_index,
-                    calcs: &staged.calc_index,
-                    tables: &staged.tables,
-                    loop_var: None,
-                };
                 let expr = parse_formula(expr_str, &ctx).map_err(|e| {
                     JsonlDiagnostic::new(
                         line_no,
@@ -762,7 +799,7 @@ impl JsonlCompiler {
                         None,
                     )
                 })?;
-                staged.calcs[usize::from(idx)].expr = expr;
+                calcs[usize::from(idx)].expr = expr;
             }
         }
 
@@ -787,8 +824,15 @@ impl JsonlCompiler {
                 "step",
                 "style",
             ];
-            for (node_id, patch_val) in nodes_map {
-                let Some(&idx) = staged.node_index.get(node_id) else {
+            let nodes = staged_nodes.get_or_insert_with(|| self.nodes.clone());
+            let ctx = ParseCtx {
+                cells: &self.cell_index,
+                calcs: &self.calc_index,
+                tables: &self.tables,
+                loop_var: None,
+            };
+            for (node_id, patch_val) in nodes_map.iter() {
+                let Some(&idx) = self.node_index.get(node_id) else {
                     return Err(JsonlDiagnostic::new(
                         line_no,
                         "patch",
@@ -797,7 +841,7 @@ impl JsonlCompiler {
                         format!("unknown node '{node_id}' in patch"),
                         format_did_you_mean(suggest_closest(
                             node_id,
-                            staged.node_index.keys().map(String::as_str),
+                            self.node_index.keys().map(String::as_str),
                         )),
                     ));
                 };
@@ -813,7 +857,7 @@ impl JsonlCompiler {
                 };
                 check_forbidden_sinks(line_no, "patch", patch_obj)?;
                 for key in patch_obj.keys() {
-                    if !PATCH_NODE_FIELDS.contains(&key.as_str()) {
+                    if !PATCH_NODE_FIELDS.contains(&key) {
                         return Err(JsonlDiagnostic::new(
                             line_no,
                             "patch",
@@ -828,26 +872,16 @@ impl JsonlCompiler {
                     }
                 }
                 let style_rule_opt = if let Some(style_val) = patch_obj.get("style") {
-                    Some(parse_and_intern_style(
-                        line_no,
-                        "patch",
-                        style_val,
-                        &mut staged.style_presets,
-                    )?)
+                    let styles = staged_styles.get_or_insert_with(|| self.style_presets.clone());
+                    Some(parse_and_intern_style(line_no, "patch", style_val, styles)?)
                 } else {
                     None
                 };
-                let ctx = ParseCtx {
-                    cells: &staged.cell_index,
-                    calcs: &staged.calc_index,
-                    tables: &staged.tables,
-                    loop_var: None,
-                };
-                let node = &mut staged.nodes[usize::from(idx)];
+                let node = &mut nodes[usize::from(idx)];
                 if let Some(sr) = style_rule_opt {
                     node.style_rule = sr;
                 }
-                if let Some(text) = patch_obj.get("text").and_then(Value::as_str) {
+                if let Some(text) = patch_obj.get("text").and_then(BorrowedVal::as_str) {
                     let expr = parse_interp(text, &ctx).map_err(|_| {
                         JsonlDiagnostic::new(
                             line_no,
@@ -860,7 +894,7 @@ impl JsonlCompiler {
                     })?;
                     replace_or_push_text_sink(&mut node.attrs, 0, expr);
                 }
-                if let Some(label) = patch_obj.get("label").and_then(Value::as_str) {
+                if let Some(label) = patch_obj.get("label").and_then(BorrowedVal::as_str) {
                     let expr = parse_interp(label, &ctx).map_err(|_| {
                         JsonlDiagnostic::new(
                             line_no,
@@ -873,14 +907,14 @@ impl JsonlCompiler {
                     })?;
                     replace_or_push_text_sink(&mut node.attrs, 1, expr);
                 }
-                if let Some(ph) = patch_obj.get("placeholder").and_then(Value::as_str) {
+                if let Some(ph) = patch_obj.get("placeholder").and_then(BorrowedVal::as_str) {
                     replace_or_push_text_sink(
                         &mut node.attrs,
                         3,
                         FormulaExpr::Lit(ScalarValue::Str(ph.to_owned())),
                     );
                 }
-                if let Some(when_str) = patch_obj.get("when").and_then(Value::as_str) {
+                if let Some(when_str) = patch_obj.get("when").and_then(BorrowedVal::as_str) {
                     let expr = parse_formula(when_str, &ctx).map_err(|_| {
                         JsonlDiagnostic::new(
                             line_no,
@@ -895,7 +929,7 @@ impl JsonlCompiler {
                     node.attrs.push(NodeAttr::Visibility(expr));
                 }
                 for (key, prop_tag) in [("min", 0u8), ("max", 1u8), ("step", 2u8)] {
-                    if let Some(val) = patch_obj.get(key).and_then(Value::as_f64) {
+                    if let Some(val) = patch_obj.get(key).and_then(BorrowedVal::as_f64) {
                         node.attrs
                             .retain(|a| !matches!(a, NodeAttr::NumericProp { prop, .. } if *prop == prop_tag));
                         node.attrs.push(NodeAttr::NumericProp {
@@ -907,30 +941,66 @@ impl JsonlCompiler {
             }
         }
 
-        staged.version = staged.version.saturating_add(1);
-        staged.done = true;
-        let (skel_bytes, done_bytes) = staged.seal_and_validate_skeleton(line_no, "patch")?;
+        // Swap staged fields into `self` for validation/sealing; roll back cleanly on error.
+        let prev_version = self.version;
+        let prev_done = self.done;
+        if let Some(ref mut c) = staged_cells {
+            std::mem::swap(&mut self.cells, c);
+        }
+        if let Some(ref mut c) = staged_calcs {
+            std::mem::swap(&mut self.calcs, c);
+        }
+        if let Some(ref mut n) = staged_nodes {
+            std::mem::swap(&mut self.nodes, n);
+        }
+        if let Some(ref mut s) = staged_styles {
+            std::mem::swap(&mut self.style_presets, s);
+        }
+        self.version = prev_version.saturating_add(1);
+        self.done = true;
 
-        *self = staged;
-        Ok(vec![
-            StreamFrame {
-                bytes: skel_bytes,
-                degraded_calcs: self.degraded_calcs,
-            },
-            StreamFrame {
-                bytes: done_bytes,
-                degraded_calcs: self.degraded_calcs,
-            },
-        ])
+        match self.seal_and_validate_skeleton(line_no, "patch") {
+            Ok((skel_bytes, done_bytes)) => {
+                out.push(StreamFrame {
+                    bytes: skel_bytes,
+                    degraded_calcs: self.degraded_calcs,
+                });
+                out.push(StreamFrame {
+                    bytes: done_bytes,
+                    degraded_calcs: self.degraded_calcs,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                self.version = prev_version;
+                self.done = prev_done;
+                if let Some(c) = staged_cells {
+                    self.cells = c;
+                }
+                if let Some(c) = staged_calcs {
+                    self.calcs = c;
+                }
+                if let Some(n) = staged_nodes {
+                    self.nodes = n;
+                }
+                if let Some(s) = staged_styles {
+                    self.style_presets = s;
+                }
+                Err(err)
+            }
+        }
     }
 
     fn compile_node(
         &mut self,
         line_no: usize,
-        obj: &Map<String, Value>,
+        obj: &BorrowedObj<'_>,
     ) -> Result<WireNode, JsonlDiagnostic> {
         let op = "node";
-        let parent_str = obj.get("parent").and_then(Value::as_str).unwrap_or("root");
+        let parent_str = obj
+            .get("parent")
+            .and_then(BorrowedVal::as_str)
+            .unwrap_or("root");
         let parent = if parent_str.is_empty() {
             u16::MAX
         } else if parent_str == "root" {
@@ -950,16 +1020,19 @@ impl JsonlCompiler {
                 )
             })?
         };
-        let kind_str = obj.get("kind").and_then(Value::as_str).ok_or_else(|| {
-            JsonlDiagnostic::new(
-                line_no,
-                op,
-                "kind",
-                "MISSING_FIELD",
-                "node requires string field 'kind'",
-                Some("e.g. \"kind\": \"text\"".into()),
-            )
-        })?;
+        let kind_str = obj
+            .get("kind")
+            .and_then(BorrowedVal::as_str)
+            .ok_or_else(|| {
+                JsonlDiagnostic::new(
+                    line_no,
+                    op,
+                    "kind",
+                    "MISSING_FIELD",
+                    "node requires string field 'kind'",
+                    Some("e.g. \"kind\": \"text\"".into()),
+                )
+            })?;
         let kind = if let Some(k) = node_kind_from_rendered_name(kind_str) {
             k
         } else if is_reserved_unrendered_kind_name(kind_str) {
@@ -1001,7 +1074,7 @@ impl JsonlCompiler {
             loop_var: None,
         };
         let mut attrs = Vec::new();
-        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+        if let Some(text) = obj.get("text").and_then(BorrowedVal::as_str) {
             let expr = parse_interp(text, &ctx).map_err(|e| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1014,7 +1087,7 @@ impl JsonlCompiler {
             })?;
             attrs.push(NodeAttr::TextSink { sink: 0, expr });
         }
-        if let Some(label) = obj.get("label").and_then(Value::as_str) {
+        if let Some(label) = obj.get("label").and_then(BorrowedVal::as_str) {
             let expr = parse_interp(label, &ctx).map_err(|e| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1027,7 +1100,7 @@ impl JsonlCompiler {
             })?;
             attrs.push(NodeAttr::TextSink { sink: 1, expr });
         }
-        if let Some(ref_name) = obj.get("ref").and_then(Value::as_str) {
+        if let Some(ref_name) = obj.get("ref").and_then(BorrowedVal::as_str) {
             let expr = if let Some(&c) = self.calc_index.get(ref_name) {
                 FormulaExpr::Calc(c)
             } else if let Some(&c) = self.cell_index.get(ref_name) {
@@ -1049,7 +1122,7 @@ impl JsonlCompiler {
                     )
                 })?
             };
-            let expr = if let Some(fmt_name) = obj.get("fmt").and_then(Value::as_str) {
+            let expr = if let Some(fmt_name) = obj.get("fmt").and_then(BorrowedVal::as_str) {
                 let fmt = parse_num_fmt(line_no, op, fmt_name)?;
                 attrs.push(NodeAttr::FormatHint(fmt));
                 FormulaExpr::Format(Box::new(expr), fmt)
@@ -1057,17 +1130,17 @@ impl JsonlCompiler {
                 expr
             };
             attrs.push(NodeAttr::TextSink { sink: 2, expr });
-        } else if let Some(fmt_name) = obj.get("fmt").and_then(Value::as_str) {
+        } else if let Some(fmt_name) = obj.get("fmt").and_then(BorrowedVal::as_str) {
             let fmt = parse_num_fmt(line_no, op, fmt_name)?;
             attrs.push(NodeAttr::FormatHint(fmt));
         }
-        if let Some(ph) = obj.get("placeholder").and_then(Value::as_str) {
+        if let Some(ph) = obj.get("placeholder").and_then(BorrowedVal::as_str) {
             attrs.push(NodeAttr::TextSink {
                 sink: 3,
                 expr: FormulaExpr::Lit(ScalarValue::Str(ph.to_owned())),
             });
         }
-        if let Some(cell_name) = obj.get("cell").and_then(Value::as_str) {
+        if let Some(cell_name) = obj.get("cell").and_then(BorrowedVal::as_str) {
             let &idx = self.cell_index.get(cell_name).ok_or_else(|| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1090,13 +1163,13 @@ impl JsonlCompiler {
             ("columns", 3u8),
             ("gap", 4u8),
         ] {
-            if let Some(val) = obj.get(key).and_then(Value::as_f64) {
+            if let Some(val) = obj.get(key).and_then(BorrowedVal::as_f64) {
                 attrs.push(NodeAttr::NumericProp {
                     prop: prop_tag,
                     value: val,
                 });
             } else if key == "gap" {
-                if let Some(tok) = obj.get(key).and_then(Value::as_str) {
+                if let Some(tok) = obj.get(key).and_then(BorrowedVal::as_str) {
                     if let Some(ord) = exact_sdui_wire::StylePreset::spacing_from_name(tok) {
                         const GAP_PX: [f64; 6] = [0.0, 4.0, 8.0, 12.0, 16.0, 24.0];
                         if let Some(&px) = GAP_PX.get(usize::from(ord)) {
@@ -1109,7 +1182,7 @@ impl JsonlCompiler {
                 }
             }
         }
-        if let Some(series_name) = obj.get("series").and_then(Value::as_str) {
+        if let Some(series_name) = obj.get("series").and_then(BorrowedVal::as_str) {
             let &series_idx = self.series_index.get(series_name).ok_or_else(|| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1123,7 +1196,10 @@ impl JsonlCompiler {
                     )),
                 )
             })?;
-            let mark_str = obj.get("mark").and_then(Value::as_str).unwrap_or("line");
+            let mark_str = obj
+                .get("mark")
+                .and_then(BorrowedVal::as_str)
+                .unwrap_or("line");
             let mark = match mark_str {
                 "line" => 0,
                 "bar" => 1,
@@ -1148,7 +1224,7 @@ impl JsonlCompiler {
             attrs.push(NodeAttr::ChartSpec { mark, series_idx });
         }
         if kind == NodeKind::Math {
-            if let Some(tex) = obj.get("tex").and_then(Value::as_str) {
+            if let Some(tex) = obj.get("tex").and_then(BorrowedVal::as_str) {
                 let bytes = compile_tex_to_wire(tex).map_err(|_| {
                     JsonlDiagnostic::new(
                         line_no,
@@ -1163,167 +1239,9 @@ impl JsonlCompiler {
             }
         }
         if kind == NodeKind::Diagram {
-            if let Some(dk) = obj.get("diagramKind").and_then(Value::as_str) {
-                let dkind = DiagramKind::from_name(dk).ok_or_else(|| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "diagramKind",
-                        "UNKNOWN_KIND",
-                        format!("unknown diagramKind '{dk}'"),
-                        Some("use flowchart, sequence, or state".into()),
-                    )
-                })?;
-                let dnodes = obj
-                    .get("nodes")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        JsonlDiagnostic::new(
-                            line_no,
-                            op,
-                            "nodes",
-                            "MISSING_FIELD",
-                            "diagram requires 'nodes' array",
-                            None,
-                        )
-                    })?
-                    .iter()
-                    .map(|item| {
-                        if let Some(s) = item.as_str() {
-                            return Ok(DiagramNode {
-                                id: s.to_owned(),
-                                label: s.to_owned(),
-                            });
-                        }
-                        let id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                JsonlDiagnostic::new(
-                                    line_no,
-                                    op,
-                                    "nodes.id",
-                                    "MISSING_FIELD",
-                                    "diagram node must be string id or {\"id\",\"label\"?}",
-                                    None,
-                                )
-                            })?
-                            .to_owned();
-                        let label = item
-                            .get("label")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&id)
-                            .to_owned();
-                        Ok(DiagramNode { id, label })
-                    })
-                    .collect::<Result<Vec<_>, JsonlDiagnostic>>()?;
-                let dedges = obj
-                    .get("edges")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|item| {
-                                if let Some(pair) = item.as_array() {
-                                    let from = pair
-                                        .first()
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| {
-                                            JsonlDiagnostic::new(
-                                                line_no,
-                                                op,
-                                                "edges.from",
-                                                "MISSING_FIELD",
-                                                "diagram edge tuple requires [from, to, label?]",
-                                                None,
-                                            )
-                                        })?
-                                        .to_owned();
-                                    let to = pair
-                                        .get(1)
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| {
-                                            JsonlDiagnostic::new(
-                                                line_no,
-                                                op,
-                                                "edges.to",
-                                                "MISSING_FIELD",
-                                                "diagram edge tuple requires [from, to, label?]",
-                                                None,
-                                            )
-                                        })?
-                                        .to_owned();
-                                    let label =
-                                        pair.get(2).and_then(Value::as_str).map(ToOwned::to_owned);
-                                    return Ok(DiagramEdge { from, to, label });
-                                }
-                                let from = item
-                                    .get("from")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
-                                        JsonlDiagnostic::new(
-                                            line_no,
-                                            op,
-                                            "edges.from",
-                                            "MISSING_FIELD",
-                                            "diagram edge missing 'from'",
-                                            None,
-                                        )
-                                    })?
-                                    .to_owned();
-                                let to = item
-                                    .get("to")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
-                                        JsonlDiagnostic::new(
-                                            line_no,
-                                            op,
-                                            "edges.to",
-                                            "MISSING_FIELD",
-                                            "diagram edge missing 'to'",
-                                            None,
-                                        )
-                                    })?
-                                    .to_owned();
-                                let label = item
-                                    .get("label")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned);
-                                Ok(DiagramEdge { from, to, label })
-                            })
-                            .collect::<Result<Vec<_>, JsonlDiagnostic>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                let lowered = layout_diagram(&DiagramSpec {
-                    kind: dkind,
-                    nodes: dnodes,
-                    edges: dedges,
-                })
-                .map_err(|_| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "diagramKind",
-                        "BUDGET_EXCEEDED",
-                        "diagram exceeded node/edge layout bounds",
-                        None,
-                    )
-                })?;
-                let label_bytes = lowered.encode_labels_wire().map_err(|_| {
-                    JsonlDiagnostic::new(
-                        line_no,
-                        op,
-                        "diagramKind",
-                        "BUDGET_EXCEEDED",
-                        "diagram labels exceeded wire bounds",
-                        None,
-                    )
-                })?;
-                attrs.push(NodeAttr::VectorScene(lowered.wire));
-                attrs.push(NodeAttr::DiagramSpec(label_bytes));
-            }
+            parse_diagram_attrs(line_no, op, obj, &mut attrs)?;
         }
-        if let Some(tbl_name) = obj.get("table").and_then(Value::as_str) {
+        if let Some(tbl_name) = obj.get("table").and_then(BorrowedVal::as_str) {
             let &idx = self.table_index.get(tbl_name).ok_or_else(|| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1339,7 +1257,7 @@ impl JsonlCompiler {
             })?;
             attrs.push(NodeAttr::EachTable(idx));
         }
-        if let Some(when_str) = obj.get("when").and_then(Value::as_str) {
+        if let Some(when_str) = obj.get("when").and_then(BorrowedVal::as_str) {
             let expr = parse_formula(when_str, &ctx).map_err(|e| {
                 JsonlDiagnostic::new(
                     line_no,
@@ -1352,10 +1270,10 @@ impl JsonlCompiler {
             })?;
             attrs.push(NodeAttr::Visibility(expr));
         }
-        let action = if let Some(press) = obj.get("onPress").and_then(Value::as_object) {
+        let action = if let Some(press) = obj.get("onPress").and_then(BorrowedVal::as_object) {
             let mut assignments = Vec::new();
-            if let Some(set_obj) = press.get("set").and_then(Value::as_object) {
-                for (target, rhs_val) in set_obj {
+            if let Some(set_obj) = press.get("set").and_then(BorrowedVal::as_object) {
+                for (target, rhs_val) in set_obj.iter() {
                     let &target_cell = self.cell_index.get(target).ok_or_else(|| {
                         JsonlDiagnostic::new(
                             line_no,
@@ -1373,10 +1291,10 @@ impl JsonlCompiler {
                     assignments.push(AssignOp { target_cell, expr });
                 }
             }
-            let emit = if let Some(emit_obj) = press.get("emit").and_then(Value::as_object) {
+            let emit = if let Some(emit_obj) = press.get("emit").and_then(BorrowedVal::as_object) {
                 let action_name = emit_obj
                     .get("action")
-                    .and_then(Value::as_str)
+                    .and_then(BorrowedVal::as_str)
                     .ok_or_else(|| {
                         JsonlDiagnostic::new(
                             line_no,
@@ -1389,11 +1307,11 @@ impl JsonlCompiler {
                     })?
                     .to_owned();
                 let mut fields = Vec::new();
-                if let Some(payload) = emit_obj.get("payload").and_then(Value::as_object) {
-                    for (k, fv) in payload {
+                if let Some(payload) = emit_obj.get("payload").and_then(BorrowedVal::as_object) {
+                    for (k, fv) in payload.iter() {
                         let expr =
                             json_to_expr(line_no, op, "onPress.emit.payload", Some(fv), &ctx)?;
-                        fields.push((k.clone(), expr));
+                        fields.push((k.to_owned(), expr));
                     }
                 }
                 Some((action_name, fields))

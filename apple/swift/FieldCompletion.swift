@@ -14,20 +14,14 @@ private final class PendingFieldCompletion {
   var draft: FieldChangeDraft?
   var value: String?
   var returnGeneration: UInt32?
-  var submits: Int
-  var ended: Bool
+  var submits = 0
+  var ended = false
 
-  init(
-    _ field: any TextInputView, queue: FieldCompletionQueue, start: FieldCompletionStart,
-    draft: FieldChangeDraft?, returnGeneration: UInt32?, ended: Bool
-  ) {
+  init(_ field: any TextInputView, _ queue: FieldCompletionQueue, _ draft: FieldChangeDraft?) {
     self.field = field
     self.queue = queue
-    self.start = start
     self.draft = draft
-    self.returnGeneration = returnGeneration
-    self.submits = returnGeneration == nil ? 0 : 1
-    self.ended = ended
+    start = queue.start ?? FieldCompletionStart(draft?.original)
   }
 }
 
@@ -62,18 +56,20 @@ extension SessionView {
     objc_getAssociatedObject(self, FieldCompletions.key) as? FieldCompletions
   }
 
+  private func shownField(_ scene: Snapshot, _ id: UInt32, _ generation: UInt32) -> ShownTarget? {
+    scene.shown(ExactSceneTarget(revision: scene.header.revision, node: id, generation: generation))
+  }
+
   func cancelFieldCompletion(_ id: UInt32) -> Bool {
-    guard let field = views[id] as? any TextInputView else { return false }
-    return fieldCompletion(field, .cancel)
+    (views[id] as? any TextInputView).map { fieldCompletion($0, .cancel) } ?? false
   }
 
   @discardableResult
   func fieldCompletion(_ field: any TextInputView, _ boundary: FieldCompletionBoundary) -> Bool {
     let id = UInt32(clamping: field.tag)
-    if case .cancel = boundary {
-      if views[id] === field { fieldCompletions?.pending[id] = nil }
-    }
-    guard views[id] === field, let snapshot, let node = snapshot.node(id),
+    guard views[id] === field else { return false }
+    if case .cancel = boundary { fieldCompletions?.pending[id] = nil }
+    guard let snapshot, let node = snapshot.node(id),
       node.flags & bothFieldReaders == bothFieldReaders
     else { return false }
 
@@ -84,9 +80,7 @@ extension SessionView {
         draft.owner?.target.generation == node.generation
       {
         if capture.isSecure && !draft.capture.isSecure { changeDrafts[id]?.capture = capture }
-      } else if let owner = snapshot.shown(
-        ExactSceneTarget(revision: snapshot.header.revision, node: id, generation: node.generation))
-      {
+      } else if let owner = shownField(snapshot, id, node.generation) {
         let original: String
         let capture: FieldCapture
         if case .edit(let observed) = boundary {
@@ -94,9 +88,7 @@ extension SessionView {
           capture = observed
         } else {
           if let queue = fieldCompletions?.pending[id] {
-            if let pending = queue.editing, pending.value == nil {
-              pending.draft = changeDrafts[id]
-            }
+            if let live = queue.editing, live.value == nil { live.draft = changeDrafts[id] }
             queue.editing = nil
             queue.start = nil
           }
@@ -115,14 +107,12 @@ extension SessionView {
       return false
     case .end, .returnKey:
       guard !snapshot.fieldInert(id), node.flags & SceneFlag.disabled == 0 else { return true }
-      let ended: Bool
-      if case .end = boundary { ended = true } else { ended = false }
+      let ended = if case .end = boundary { true } else { false }
       if node.flags & SceneFlag.fieldReadonly != 0 || node.flags & SceneFlag.editable == 0 {
         return ended
       }
       let submit = !ended && field.markedTextRange == nil && node.flags & SceneFlag.fieldSubmit != 0
-      requestFieldCompletion(
-        field, id, returnGeneration: submit ? node.generation : nil, ended: ended)
+      requestFieldCompletion(field, id, submitAt: submit ? node.generation : nil, ended: ended)
     case .selection:
       if field.markedTextRange == nil,
         let state = fieldCompletions, let queue = state.pending[id], !queue.awaitingText.isEmpty,
@@ -145,39 +135,35 @@ extension SessionView {
   }
 
   private func requestFieldCompletion(
-    _ field: any TextInputView, _ id: UInt32, returnGeneration: UInt32?, ended: Bool
+    _ field: any TextInputView, _ id: UInt32, submitAt: UInt32?, ended: Bool
   ) {
-    guard changeDrafts[id]?.owner != nil || returnGeneration != nil else { return }
-    let state: FieldCompletions
-    if let current = fieldCompletions {
-      state = current
-    } else {
-      state = FieldCompletions()
+    guard changeDrafts[id]?.owner != nil || submitAt != nil else { return }
+    let existing = fieldCompletions
+    let state = existing ?? FieldCompletions()
+    if existing == nil {
       objc_setAssociatedObject(
         self, FieldCompletions.key, state, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
     let queue = state.pending[id] ?? FieldCompletionQueue()
     state.pending[id] = queue
-    if let pending = queue.editing,
-      returnGeneration == nil || pending.returnGeneration == nil
-        || pending.returnGeneration == returnGeneration,
-      pending.value?.utf8.elementsEqual(field.textInputText.utf8) != false
+    let pending: PendingFieldCompletion
+    if let live = queue.editing,
+      submitAt == nil || live.returnGeneration == nil || live.returnGeneration == submitAt,
+      live.value?.utf8.elementsEqual(field.textInputText.utf8) != false
     {
-      if let returnGeneration {
-        pending.returnGeneration = returnGeneration
-        pending.submits += 1
-      }
-      pending.ended = pending.ended || ended
+      pending = live
     } else {
-      let start = queue.start ?? FieldCompletionStart(changeDrafts[id]?.original)
-      queue.start = start
-      let pending = PendingFieldCompletion(
-        field, queue: queue, start: start, draft: changeDrafts[id],
-        returnGeneration: returnGeneration, ended: ended)
+      pending = PendingFieldCompletion(field, queue, changeDrafts[id])
+      queue.start = pending.start
       queue.editing = pending
       queue.awaitingText.append(pending)
       queue.outstanding += 1
     }
+    if let submitAt {
+      pending.returnGeneration = submitAt
+      pending.submits += 1
+    }
+    pending.ended = pending.ended || ended
     if field.markedTextRange == nil { readyFieldCompletions(field, id, queue, state) }
   }
 
@@ -202,9 +188,7 @@ extension SessionView {
       if pending.submits != 0 {
         guard let textField = field as? UITextField, let snapshot, let node = snapshot.node(id),
           node.generation == pending.returnGeneration,
-          let shown = snapshot.shown(
-            ExactSceneTarget(
-              revision: snapshot.header.revision, node: id, generation: node.generation)),
+          let shown = shownField(snapshot, id, node.generation),
           settleReturnFieldInput(
             textField, value, shown, flags: node.flags, capture: capture)
         else {
@@ -281,9 +265,7 @@ extension SessionView {
         !snapshot.fieldInert(id), node.flags & SceneFlag.disabled == 0,
         node.flags & bothFieldReaders == bothFieldReaders,
         pending.returnGeneration == nil || pending.returnGeneration == node.generation,
-        let shown = snapshot.shown(
-          ExactSceneTarget(
-            revision: snapshot.header.revision, node: id, generation: node.generation))
+        let shown = shownField(snapshot, id, node.generation)
       else {
         _ = queue.remove(pending)
         if queue.outstanding == 0 { state.pending[id] = nil }
@@ -314,8 +296,7 @@ extension SessionView {
         if let generation = pending.returnGeneration, let current = self.snapshot,
           let node = current.node(id), node.generation == generation, !current.fieldInert(id),
           node.flags & SceneFlag.disabled == 0,
-          let owner = current.shown(
-            ExactSceneTarget(revision: current.header.revision, node: id, generation: generation))
+          let owner = self.shownField(current, id, generation)
         {
           for _ in 0..<pending.submits { self.deliverFieldSubmit(owner) }
         }

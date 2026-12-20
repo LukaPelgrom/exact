@@ -32,8 +32,12 @@ pub unsafe extern "C" fn Java_exact_android_WallClockNative_create(
     time_zone: JString,
     locale: JString,
     format_locale: JString,
+    version: JString,
+    build: JString,
 ) -> JLong {
     let clock = Some(WallClockSample {
+        installed_version: (!version.is_null() && !build.is_null())
+            .then(|| (read_jstring(env, version), read_jstring(env, build))),
         epoch_ms,
         utc_offset_minutes,
         time_zone: read_jstring(env, time_zone),
@@ -92,6 +96,7 @@ pub unsafe extern "C" fn Java_exact_android_WallClockNative_refresh(
     }
     let session = &mut *(handle as *mut Session);
     let sample = WallClockSample {
+        installed_version: None,
         epoch_ms,
         utc_offset_minutes,
         time_zone: read_jstring(env, time_zone),

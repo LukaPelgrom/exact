@@ -25,8 +25,8 @@ pub(crate) const SYMBOL: &str = "data-exact-grouped-symbol";
 const LOOK_PAST: usize = 2;
 
 fn metric(text: &str) -> Option<MetricValue> {
-    let metric = metrics::named(text).filter(|m| m.name.starts_with("grouped-"))?;
-    Some(metrics::value(metric, Column::Neutral))
+    let metric = metrics::sheet(text).filter(|m| m.row.name.starts_with("grouped-"))?;
+    Some(metric.value(Column::Neutral))
 }
 
 /// Specialize only the compiler's style operands. Shared bytecode and
@@ -110,7 +110,7 @@ fn specialize(
     code: Code,
     strings: &mut BTreeMap<StrId, StrId>,
 ) -> Option<Code> {
-    let ops = exact_plan::bytecode::instructions(plan.code(code))
+    let ops = exact_plan::bytecode::instructions(&plan.code_at(code))
         .collect::<Result<Vec<_>, _>>()
         .expect("compiled style bytecode");
     let changes = result_operands(&ops)
@@ -130,8 +130,8 @@ fn specialize(
     {
         return None;
     }
-    let offset = plan.code.len() as u32;
-    let original = plan.code(code).to_vec();
+    let offset = plan.code_len() as u32;
+    let original = plan.code_at(code).to_vec();
     // Replacing a string operand with a number grows that instruction by
     // four bytes. Move the targets in the copied body by the same amount.
     let numbers = changes
@@ -177,7 +177,7 @@ fn specialize(
         }
     }
     let len = body.len() as u32;
-    plan.code.to_mut().extend(body);
+    plan.code_mut().extend(body);
     Some(Code { offset, len })
 }
 
@@ -233,7 +233,7 @@ fn length_metric(name: &str) -> String {
 fn symbol(plan: &Plan, site: usize, source: &str) -> Option<(NodesId, &'static str)> {
     let row = plan.node(NodesId(site as u32));
     let name = source.strip_prefix("symbol:")?.trim_start_matches("sf/");
-    let owner = parent(plan, row.parent, row.arm)?;
+    let owner = crate::mode::dom_parent(plan, row.parent, row.arm)?;
     if !marked(plan, &plan.node(owner)) {
         return None;
     }
@@ -278,7 +278,7 @@ fn fixed_length(plan: &Plan, node: &exact_plan::NodesRow, id: StyleId) -> Option
     let Some(binding) = crate::mode::style(plan, node, id) else {
         return Some(String::new());
     };
-    let scope = crate::projection::props::site_scope(plan, node.parent, node.arm);
+    let scope = crate::expr::Scope::at_arm(plan, node.arm);
     let value = crate::expr::constant(plan, binding.expr, &scope)?;
     if value.as_str() == Some("unset") {
         return Some("0px".into());
@@ -371,7 +371,7 @@ pub(crate) fn document_sheet(
         {
             continue;
         }
-        let scope = crate::projection::props::site_scope(&document, region.parent, region.arm);
+        let scope = crate::expr::Scope::at_arm(&document, region.arm);
         let selected = match (
             region.kind,
             crate::expr::constant(&document, region.subject, &scope),
@@ -434,7 +434,7 @@ fn stylesheet(plan: &Plan) -> String {
     let included = |n: &exact_plan::NodesRow| crate::regions::included(plan, n.parent, n.arm);
     if plan.nodes.iter().any(|n| {
         included(&n)
-            && parent(plan, n.parent, n.arm).is_some_and(|p| cards.contains(&p))
+            && crate::mode::dom_parent(plan, n.parent, n.arm).is_some_and(|p| cards.contains(&p))
             && top(plan, &n)
     }) {
         let skip = (0..=LOOK_PAST).map(|n| {
@@ -511,20 +511,11 @@ fn marked(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
         .any(|id| is_prop(&plan.binding(id), PropId::GroupedRowSeparator))
 }
 
-fn parent(plan: &Plan, mut node: Option<NodesId>, mut arm: Option<ArmsId>) -> Option<NodesId> {
-    while node.is_none() {
-        let region = plan.region(plan.arm(arm?).region);
-        node = region.parent;
-        arm = region.arm;
-    }
-    node
-}
-
 fn cards(plan: &Plan) -> BTreeSet<NodesId> {
     plan.nodes
         .iter()
         .filter(|n| crate::regions::included(plan, n.parent, n.arm) && marked(plan, n))
-        .filter_map(|n| parent(plan, n.parent, n.arm))
+        .filter_map(|n| crate::mode::dom_parent(plan, n.parent, n.arm))
         .collect()
 }
 
@@ -545,7 +536,7 @@ pub(crate) fn pointer_checks(plan: &exact_plan::Plan) -> PointerChecks {
     let mut guards = BTreeMap::<u32, Vec<_>>::new();
     let mut always_shown = BTreeSet::new();
     for (site, node) in plan.nodes.iter().enumerate() {
-        if !parent(&plan, node.parent, node.arm).is_some_and(|p| cards.contains(&p)) {
+        if !crate::mode::parent(&plan, &node).is_some_and(|p| cards.contains(&p)) {
             continue;
         }
         let site = site as u32;
@@ -576,7 +567,7 @@ fn visibility(plan: &Plan, node: &exact_plan::NodesRow) -> (bool, bool) {
         return (true, false);
     };
     let hidden = |text: &str| text.trim().eq_ignore_ascii_case("none");
-    let scope = crate::projection::props::site_scope(plan, node.parent, node.arm);
+    let scope = crate::expr::Scope::at_arm(plan, node.arm);
     if let Some(value) = crate::expr::constant(plan, display.expr, &scope) {
         let hides = value.as_str().is_some_and(hidden);
         return (!hides, hides);
@@ -639,7 +630,9 @@ pub(crate) fn admit(
     let cards = cards(plan);
     let mut media = BTreeMap::new();
     for (site, node) in plan.nodes.iter().enumerate() {
-        let Some(card) = parent(plan, node.parent, node.arm).filter(|p| cards.contains(p)) else {
+        let Some(card) =
+            crate::mode::dom_parent(plan, node.parent, node.arm).filter(|p| cards.contains(p))
+        else {
             continue;
         };
         let marker = site as u32;

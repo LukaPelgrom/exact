@@ -108,7 +108,7 @@ impl WorkerCore {
         };
         let engine = &mut self.loaded.engine;
         let pending = &mut self.modules.pending;
-        let verdict = match answer {
+        match answer {
             Answer::Sample(id) => match value {
                 Ok(bytes) => pending.publish(engine, id, &bytes),
                 Err(_) => Verdict::Dropped,
@@ -116,46 +116,40 @@ impl WorkerCore {
             Answer::Finish(id) => {
                 pending.complete(engine, id, value.is_ok(), &value.unwrap_or_default())
             }
-        };
-        self.loaded.settle(self.loaded.now());
-        self.loaded.forget_turns(self.loaded.next_turn_index());
-        self.refresh_meta();
-        verdict
+        }
     }
 }
 
-/// # Safety
-/// Main owns a live session. Callbacks copy borrowed bytes without reentering.
-/// The worker identifies gestures when the shown input actually commits.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_app_modules_take(
-    raw: *mut c_void,
-    owner: *mut c_void,
-    _activated: bool,
-    receive: Receive,
-    cancel: Cancel,
-) {
-    let session = &*raw.cast::<WorkerSession>();
-    let notices = std::mem::take(&mut session.meta.0.lock().unwrap().appkit.modules.notices);
-    for notice in notices {
-        notice.send(owner, receive, cancel);
+worker_ffi! {
+    /// # Safety
+    /// Main owns a live session. Callbacks copy borrowed bytes without reentering.
+    /// The worker identifies gestures when the shown input actually commits.
+    unsafe fn exact_worker_app_modules_take(
+        &session,
+        owner: *mut c_void,
+        _activated: bool,
+        receive: Receive,
+        cancel: Cancel,
+    ) {
+        let notices = std::mem::take(&mut session.meta.0.lock().unwrap().appkit.modules.notices);
+        for notice in notices {
+            notice.send(owner, receive, cancel);
+        }
     }
-}
 
-/// # Safety
-/// Main owns this live worker session.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_app_modules_live(raw: *mut c_void, id: u64) -> bool {
-    let session = &*raw.cast::<WorkerSession>();
-    session
-        .meta
-        .0
-        .lock()
-        .unwrap()
-        .appkit
-        .modules
-        .live
-        .contains_key(&id)
+    /// # Safety
+    /// Main owns this live worker session.
+    unsafe fn exact_worker_app_modules_live(&session, id: u64) -> bool {
+        session
+            .meta
+            .0
+            .lock()
+            .unwrap()
+            .appkit
+            .modules
+            .live
+            .contains_key(&id)
+    }
 }
 
 impl WorkerSession {
@@ -189,34 +183,32 @@ impl WorkerSession {
     }
 }
 
-/// # Safety
-/// Main owns this live session. The JSON value remains readable until return.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_app_modules_publish(
-    raw: *mut c_void,
-    id: u64,
-    bytes: *const u8,
-    length: usize,
-) -> bool {
-    let session = &mut *raw.cast::<WorkerSession>();
-    !bytes.is_null()
-        && session.answer_module(
-            Answer::Sample(id),
-            Some(slice::from_raw_parts(bytes, length)),
-        )
-}
+worker_ffi! {
+    /// # Safety
+    /// Main owns this live session. The JSON value remains readable until return.
+    unsafe fn exact_worker_app_modules_publish(
+        &mut session,
+        id: u64,
+        bytes: *const u8,
+        length: usize,
+    ) -> bool {
+        !bytes.is_null()
+            && session.answer_module(
+                Answer::Sample(id),
+                Some(slice::from_raw_parts(bytes, length)),
+            )
+    }
 
-/// # Safety
-/// Main owns this live session. On success the JSON result is readable until return.
-#[no_mangle]
-pub unsafe extern "C" fn exact_worker_app_modules_reply(
-    raw: *mut c_void,
-    id: u64,
-    success: bool,
-    bytes: *const u8,
-    length: usize,
-) -> bool {
-    let session = &mut *raw.cast::<WorkerSession>();
-    let body = (success && !bytes.is_null()).then(|| slice::from_raw_parts(bytes, length));
-    session.answer_module(Answer::Finish(id), body)
+    /// # Safety
+    /// Main owns this live session. On success the JSON result is readable until return.
+    unsafe fn exact_worker_app_modules_reply(
+        &mut session,
+        id: u64,
+        success: bool,
+        bytes: *const u8,
+        length: usize,
+    ) -> bool {
+        let body = (success && !bytes.is_null()).then(|| slice::from_raw_parts(bytes, length));
+        session.answer_module(Answer::Finish(id), body)
+    }
 }

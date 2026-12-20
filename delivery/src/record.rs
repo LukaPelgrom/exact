@@ -163,7 +163,7 @@ pub(crate) struct TrustRecord(#[serde(with = "Trust")] pub TrustState);
 
 // A fixed prefix holds the first element of a JSON pair; admission never reads the second.
 pub(crate) fn write_checkpoint(path: &Path, header: &impl Serialize, body: &[u8]) -> Result<()> {
-    let mut bytes = vec![b'['];
+    let mut bytes = checkpoint_buf(body.len());
     serde_json::to_writer(&mut bytes, header)?;
     if bytes.len() >= CHECKPOINT_BYTES {
         return Err(crate::directory::invalid(
@@ -384,4 +384,10 @@ fn take(file: &File, shared: bool) -> io::Result<bool> {
 #[cfg(not(all(unix, not(target_os = "solaris"))))]
 fn release(file: &File) {
     let _ = file.unlock();
+}
+
+fn checkpoint_buf(body_len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CHECKPOINT_BYTES + body_len + 1);
+    bytes.push(b'[');
+    bytes
 }

@@ -706,15 +706,17 @@ impl MetalDevice {
         &self,
         surface: SurfaceId,
         texture: Handle<Texture>,
-        created: &BTreeMap<u32, &TextureDesc>,
+        created: &[(u32, &TextureDesc)],
     ) -> Result<(), String> {
         let Some(layer) = self.layers.get(&surface) else {
             return Ok(());
         };
         layer.check_size()?;
         let desc = created
-            .get(&texture.index)
-            .copied()
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == texture.index)
+            .map(|(_, d)| *d)
             .or_else(
                 || match self.resources.get(&(Kind::Texture as u32, texture.index)) {
                     Some(Object::Texture(t)) => Some(&t.desc),

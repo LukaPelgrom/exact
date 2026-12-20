@@ -882,7 +882,11 @@ fn non_paint_token_compares_sixteen_routes_without_storing_candidate_scripts() {
             accepts(compared, stored),
             "compare each route once and retain no candidate script"
         );
-        let (count, _, stored_by_seed) = installed.shape.as_ref().unwrap().scripts.work();
+        let (count, read, stored_by_seed) = installed.shape.as_ref().unwrap().scripts.work();
+        assert!(
+            stored_by_seed < read,
+            "equal script parts share their storage"
+        );
         assert!(
             !accepts(count, stored_by_seed),
             "retaining route scripts exceeds the candidate bound"

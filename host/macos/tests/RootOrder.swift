@@ -12,12 +12,12 @@ final class Snapshot {
   var visited: [UInt32] = []
   var rows: [UInt32] = []
   var all: [UInt32] { preconditionFailure("root reorder walked the whole scene") }
-  func children(_ id: UInt32) -> [UInt32] {
+  func withChildren<R>(_ id: UInt32, _ body: (UnsafeBufferPointer<UInt32>) -> R) -> R {
     visited.append(id)
     switch id {
-    case 1: return [3, 4]
-    case 2: return rows
-    case 4: return [5, 6]
+    case 1: return [3, 4].withUnsafeBufferPointer(body)
+    case 2: return rows.withUnsafeBufferPointer(body)
+    case 4: return [5, 6].withUnsafeBufferPointer(body)
     default: preconditionFailure("walked below a mounted view")
     }
   }

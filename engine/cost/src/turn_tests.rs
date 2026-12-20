@@ -2,21 +2,21 @@ use super::*;
 use exact_core_engine::CoreEngine;
 use std::mem::size_of;
 
-const SMALL: &str = r#"component App
+const SMALL: &str = r#"component App:
   state n = 0
-  action add
+  action add:
     n = n + 1
-  view
-    button testId="add" press=add
+  view:
+    button testId="add" press=add:
       text `${n}`
 "#;
 
-const APPEND: &str = r#"component App
+const APPEND: &str = r#"component App:
   state items = range(ROWS)
-  action add
+  action add:
     items = items.concat([3])
-  view
-    button testId="add" press=add
+  view:
+    button testId="add" press=add:
       text `${items.length}`
 "#;
 
@@ -48,9 +48,7 @@ impl Drive {
     fn new(kind: Kind) -> Self {
         let plan = match kind {
             Kind::Character => notes(),
-            Kind::Window => contract::compile(&wide_tests::wide_source(true))
-                .unwrap()
-                .encode(),
+            Kind::Window => contract::compile(&wide_source(true)).unwrap().encode(),
             Kind::Press => contract::compile(SMALL).unwrap().encode(),
             Kind::Append(rows) => contract::compile(&APPEND.replace("ROWS", &rows.to_string()))
                 .unwrap()

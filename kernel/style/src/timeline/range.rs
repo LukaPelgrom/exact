@@ -164,14 +164,26 @@ impl AnimationRange {
     }
 
     pub(super) fn parse_text(css: &str) -> Option<Self> {
-        let tokens: Vec<&str> = css.split_ascii_whitespace().collect();
-        let mut edges: Vec<RangeEdge> = Vec::new();
+        let mut tokens = [""; 4];
+        let mut tlen = 0usize;
+        for token in css.split_ascii_whitespace() {
+            if tlen == tokens.len() {
+                return None;
+            }
+            tokens[tlen] = token;
+            tlen += 1;
+        }
+        let tokens = &tokens[..tlen];
+        let mut edges = [RangeEdge::START; 2];
+        let mut elen = 0usize;
         let mut i = 0;
         while i < tokens.len() {
+            if elen == 2 {
+                return None;
+            }
             let token = tokens[i];
             i += 1;
-            let at_start = edges.is_empty();
-            let whole = if at_start {
+            let whole = if elen == 0 {
                 RangeEdge::START
             } else {
                 RangeEdge::END
@@ -196,22 +208,23 @@ impl AnimationRange {
                     offset: Offset::parse(token)?,
                 }
             };
-            edges.push(edge);
+            edges[elen] = edge;
+            elen += 1;
         }
-        let ends = match edges[..] {
-            [start] if start == RangeEdge::START => return Some(Self(None)),
+        let ends = match &edges[..elen] {
+            [start] if *start == RangeEdge::START => return Some(Self(None)),
             // A lone start ends at its range's 100%, or at `normal`.
             [start] => [
-                start,
+                *start,
                 RangeEdge {
                     name: start.name,
                     offset: Offset::Percent(100.0),
                 },
             ],
-            [start, end] if start == RangeEdge::START && end == RangeEdge::END => {
+            [start, end] if *start == RangeEdge::START && *end == RangeEdge::END => {
                 return Some(Self(None))
             }
-            [start, end] => [start, end],
+            [start, end] => [*start, *end],
             _ => return None,
         };
         Some(Self(Some(ends)))

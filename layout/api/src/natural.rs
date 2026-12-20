@@ -97,7 +97,7 @@ fn natural_box(
         || s.writing.mode != WritingMode::HorizontalTb
         || !automatic_height(s, calc)
         || !non_scrolling_overflow(s)
-        || s.columns.is_some()
+        || s.block.is_some()
         || !tree.text(node).is_empty()
         || tree.text_style(node).properties.is_some()
     {
@@ -179,7 +179,7 @@ fn natural_box(
             row_basis_independent(cdeps)
                 && (!grid || cdeps.available_block == 0)
                 && non_scrolling_overflow(cs)
-                && cs.columns.is_none()
+                && cs.block.is_none()
                 && matches!(cs.display, Display::Block | Display::Flex | Display::Grid)
                 && (cs.aspect_ratio.is_none()
                     || (col_flex
@@ -192,7 +192,7 @@ fn natural_box(
             && !cs.min_size[1].reads_basis(calc)
             && !cs.max_size[1].reads_basis(calc)
             && non_scrolling_overflow(cs)
-            && cs.columns.is_none()
+            && cs.block.is_none()
             && matches!(cs.display, Display::Block | Display::Flex | Display::Grid)
         {
             true

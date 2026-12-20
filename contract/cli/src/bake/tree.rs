@@ -7,6 +7,7 @@ use exact_plan::{
 };
 use exact_plan_kernel_helpers::bridge;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 type ViewId = u32;
 
@@ -19,9 +20,10 @@ pub(super) struct TreeBuilder<'a> {
     pub(super) roots: Vec<ViewId>,
     pub(super) sites: HashMap<ViewId, NodesId>,
     pub(super) journal: Vec<String>,
-    children_by_parent: HashMap<(Option<NodesId>, Option<ArmsId>), Vec<ChildItem>>,
+    children_by_parent: HashMap<(Option<NodesId>, Option<ArmsId>), Rc<[ChildItem]>>,
     slots_by_owner: HashMap<ArmsId, Vec<SlotsId>>,
     each_by_parent: Vec<Option<RegionsId>>,
+    theme_tables: HashMap<u32, exact_kernel_style::style::theme::Table>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +75,10 @@ impl<'a> TreeBuilder<'a> {
         let mut children_by_parent = HashMap::with_capacity(items_by_parent.len());
         for (key, mut items) in items_by_parent {
             items.sort_by_key(|(order, _)| *order);
-            children_by_parent.insert(key, items.into_iter().map(|(_, item)| item).collect());
+            children_by_parent.insert(
+                key,
+                items.into_iter().map(|(_, item)| item).collect::<Rc<[_]>>(),
+            );
         }
         let mut slots_by_owner: HashMap<ArmsId, Vec<SlotsId>> = HashMap::new();
         for (i, s) in plan.slots.iter().enumerate() {
@@ -95,6 +100,7 @@ impl<'a> TreeBuilder<'a> {
             children_by_parent,
             slots_by_owner,
             each_by_parent,
+            theme_tables: HashMap::new(),
         }
     }
 
@@ -133,13 +139,11 @@ impl<'a> TreeBuilder<'a> {
         frames: &mut Vec<BakeFrame>,
         tuple: u32,
     ) -> Vec<ViewId> {
-        let items = self
-            .children_by_parent
-            .get(&(parent, arm))
-            .cloned()
-            .unwrap_or_default();
+        let Some(items) = self.children_by_parent.get(&(parent, arm)).map(Rc::clone) else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        for &item in items.iter() {
             match item {
                 ChildItem::Node(node_id) => out.push(self.emit_node(node_id, frames, tuple)),
                 ChildItem::Region(region_id) => {
@@ -302,11 +306,14 @@ impl<'a> TreeBuilder<'a> {
         }
 
         let prev_tuple = bridge::set_tuple(tuple);
-        let theme_table =
-            (!self.plan.theme.is_empty()).then(|| bridge::theme_table_at(self.plan, tuple));
-        let _theme_scope = theme_table
-            .as_ref()
-            .map(exact_kernel_style::style::theme::bind);
+        let _theme_scope = (!self.plan.theme.is_empty()).then(|| {
+            let plan = self.plan;
+            let table = self
+                .theme_tables
+                .entry(tuple)
+                .or_insert_with(|| bridge::theme_table_at(plan, tuple));
+            exact_kernel_style::style::theme::bind(table)
+        });
 
         let mut style_patch = StyleProps::default();
         let mut has_style = false;

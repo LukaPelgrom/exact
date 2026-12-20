@@ -16,7 +16,7 @@ pub(crate) fn surface_paint(
         id: StyleId::TextColor as u16,
         ..binding
     };
-    let mut colors = Vec::new();
+    let mut colors = Vec::with_capacity(parts.len());
     for part in parts {
         let (leaf, _) =
             crate::mode::leaf(plan, &color, &exact_plan::Value::str(part), &tuples, census)?;
@@ -36,16 +36,18 @@ pub(crate) fn surface_paint(
     let rule = census.control_paint.entry(site).or_default();
     use std::fmt::Write;
     let owner = format!(r#"[data-exact-control="{site}"]"#);
-    if property == "scrollbar-color" {
+    if let Some(property) = property.strip_prefix("::backdrop ") {
+        write!(rule, "dialog{owner}::backdrop{{{property}:{value}}}").unwrap();
+    } else if let Some(property) = property.strip_prefix("::selection ") {
+        // Each originating element inherits its nearest selection theme, including a field's editor.
+        let var = format!("--exact-selection-{property}");
+        write!(rule, "@media (forced-colors:none){{{owner}{{{var}:{value}}}:where({owner},{owner} *)::selection{{{property}:var({var})}}}}").unwrap();
+    } else {
         write!(
             rule,
             "@media (forced-colors:none){{{owner}{{scrollbar-color:{value}}}}}"
         )
         .unwrap();
-    } else {
-        // Each originating element inherits its nearest selection theme, including a field's editor.
-        let var = format!("--exact-selection-{property}");
-        write!(rule, "@media (forced-colors:none){{{owner}{{{var}:{value}}}:where({owner},{owner} *)::selection{{{property}:var({var})}}}}").unwrap();
     }
     Ok(())
 }

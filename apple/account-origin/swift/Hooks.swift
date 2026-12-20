@@ -1,17 +1,10 @@
-// The account-origin hooks `Links.swift` carries for an app whose plan declares an account
-// partition and whose manifest signs in. The build puts the manifest's sign-in record in place
-// of the example literal. The scene is the account origin's, and the session view and its
-// scroll reports reach the shown engine through the account view entries only, as its fields
-// do through the field entries the build binds with the account view's prefix; an app without
-// an account carries none of it.
-@inline(__always) func appSceneDelegate(_: SceneDelegate.Type) -> AnyClass {
-  AccountOriginStartup.self
-}
-@inline(__always) func defersAppSession(_: SessionView.Type) -> Bool { true }
 func createAppSession(
   _ b: UnsafePointer<UInt8>?, _ n: Int, _ id: UInt64, _ w: Float, _ h: Float, _ font: Float,
   _ openAtCreation: Bool = true
 ) -> UnsafeMutableRawPointer? { preconditionFailure("mount the account origin's view") }
+#if DEVELOPMENT
+  let exact_session_development_sites = exact_account_view_development_sites
+#endif
 let exact_session_open = exact_account_view_open
 let exact_session_resize = exact_account_view_resize
 let exact_session_run = exact_account_view_run
@@ -33,32 +26,52 @@ let exact_session_take_renewed = exact_account_view_take_renewed
 /// The manifest's sign-in record: issuer, endpoints, client, callback, secret, scopes, grants.
 func accountOriginRecord() -> String { "com.example.app:/record" }
 
-/// Opens the sign-in sheet for the door's step over `view` through the sign-in hooks' C entry.
 func accountOriginAuthorize(
   _ view: SessionView, _ url: String, _ callback: String,
   _ done: @escaping AccountOriginHost.SheetDone
 ) {
-  final class Heard {
-    let done: AccountOriginHost.SheetDone
-    init(_ done: @escaping AccountOriginHost.SheetDone) { self.done = done }
-  }
-  let heard = Unmanaged.passRetained(Heard(done)).toOpaque()
-  var (url, callback) = (url, callback)
-  let emptyByte: UInt8 = 0
-  withUnsafePointer(to: emptyByte) { emptyPtr in
-    url.withUTF8 { u in
-      callback.withUTF8 { c in
-        exactAppleAuthStart(
-          Unmanaged.passUnretained(view).toOpaque(), u.baseAddress ?? emptyPtr, u.count,
-          c.baseAddress ?? emptyPtr, c.count, heard
-        ) { context, end, bytes, count in
-          let heard = Unmanaged<Heard>.fromOpaque(context!).takeRetainedValue()
-          let text = bytes.map {
-            String(decoding: UnsafeBufferPointer(start: $0, count: count), as: UTF8.self)
-          }
-          heard.done(end, text)
-        }
-      }
+  guard let request = URL(string: url) else { return done(2, nil) }
+  startAuthSignIn(view, requestUrl: request, callbackUri: callback) {
+    switch $0 {
+    case .callback(let returned): done(0, returned)
+    case .cancelled: done(1, nil)
+    case .refused, .failed: done(2, nil)
     }
+  }
+}
+
+extension AccountOriginEntries {
+  /// The linked origin's entries, with the build's sign-in record.
+  static func linked(
+    record: String, support: String, appId: String, viewport: (Float, Float, Float),
+    measure: @escaping ExactMeasure
+  ) -> AccountOriginEntries {
+    AccountOriginEntries(
+      begin: { host, plan in
+        exact_account_origin_begin(
+          plan, record, support, appId, viewport.0, viewport.1, viewport.2, measure, host)!
+      },
+      pump: { exact_account_origin_pump($0) },
+      mount: { exact_account_origin_mount($0) },
+      view: { exact_account_origin_view($0) },
+      refused: { origin in
+        var length = 0
+        guard let why = exact_account_origin_refused(origin, &length) else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: why, count: length), as: UTF8.self)
+      },
+      protectedData: { exact_account_origin_protected_data($0) },
+      deadline: { exact_account_origin_deadline_ns($0) },
+      free: { exact_account_origin_free($0) },
+      authorized: { exact_account_origin_authorized($0, $1, $2, $3) },
+      answered: { done, status, headers, body in
+        headers.withUnsafeBytes { h in
+          body.withUnsafeBytes { b in
+            exact_account_origin_answered(
+              done, status, h.bindMemory(to: UInt8.self).baseAddress, h.count,
+              b.bindMemory(to: UInt8.self).baseAddress, b.count)
+          }
+        }
+      },
+      bodyCeiling: exact_account_origin_body_ceiling())
   }
 }

@@ -59,14 +59,11 @@ func prewrappedLayout(
     defer { (before, previous) = (previous, unit) }
     guard (0x21...0x7E).contains(unit) else { continue }
     let hint: String
-    switch previous {
-    case 0x2F:
-      // Keep ASCII path segments together until they need an emergency break.
+    switch (previous, unit) {
+    case (0x2F, _), (0x3A, 0x2B):
+      // Keep ASCII path segments and option pairs such as :+ together.
       hint = "\u{2060}"
-    case 0x3A where unit == 0x2B:
-      // A colon and plus sign in an option such as -X:+trace stay together.
-      hint = "\u{2060}"
-    case 0x2D:
+    case (0x2D, _):
       // Permit a break in release-123, but leave a negative number whole.
       func letter(_ value: UInt16) -> Bool { (0x61...0x7A).contains(value | 0x20) }
       func digit(_ value: UInt16) -> Bool { (0x30...0x39).contains(value) }
@@ -146,7 +143,7 @@ private struct TextInsets: Equatable {
 }
 
 class PlainTypographyLabel: UILabel {
-  fileprivate var applied: (ObjectIdentifier, String, TypographyAttrKey, UInt32)?
+  fileprivate var applied: ((ObjectIdentifier, TypographyAttrKey, UInt32), String)?
   var textContentBounds: CGRect { bounds }
   func selectionBounds(for display: UILabel) -> CGRect {
     var content = textContentBounds
@@ -284,15 +281,13 @@ extension SessionView {
       return true
     }
     if views[id] is TypographyLabel || !TextInsets(self, id).isEmpty { return true }
-    var at = snapshot?.parent(id) ?? -1
-    while at >= 0 {
-      if let k = snapshot?.node(at)?.kind,
-        k == SceneKind.button.rawValue || k == SceneKind.field.rawValue
-          || k == SceneKind.select.rawValue
-      {
-        return true
+    guard let snapshot else { return false }
+    var at = snapshot.parent(id)
+    while let node = snapshot.node(at) {
+      switch SceneKind(rawValue: node.kind) {
+      case .button, .field, .select: return true
+      default: at = snapshot.parent(at)
       }
-      at = snapshot?.parent(at) ?? -1
     }
     return false
   }
@@ -320,7 +315,10 @@ extension SessionView {
     )
     let hyphenate = row?.hyphens == SceneKernelHyphens.auto.rawValue
     let prewrap = white == SceneKernelWhiteSpace.prewrap.rawValue
-    if let paragraph = inlineParagraph(self, id, label, height, dir, hyphenate, white) {
+    if let paragraph = inlineParagraph(self, id, label, height, dir, hyphenate, white)
+      ?? markdownText(self, id, text, label, height, dir, hyphenate, spacing, [:])
+      .map({ paragraphText($0, white) })
+    {
       typo?.wrapHints = prewrap && needsPrewrapHints(paragraph.string)
       cached?.applied = nil
       if label.attributedText?.isEqual(to: paragraph) != true { label.attributedText = paragraph }
@@ -330,14 +328,13 @@ extension SessionView {
       UInt64(label.textAlignment.rawValue & 0xff) | (UInt64(mode.rawValue & 0xff) << 8)
       | (UInt64(dir.rawValue & 0xff) << 16) | (UInt64(dec) << 24)
       | (height != nil ? 1 << 56 : 0) | (hyphenate ? 1 << 57 : 0)
-    let (key, cache) = (
-      TypographyAttrKey(
-        font: label.font, height: Double(height ?? 0).bitPattern,
-        spacing: Double(spacing).bitPattern, packed: packed), typoCache
-    )
-    let next = (ObjectIdentifier(cache), text, key, white)
-    if let prev = cached?.applied, prev == next { return }
-    cached?.applied = next
+    let cache = typoCache
+    let key = TypographyAttrKey(
+      font: label.font, height: Double(height ?? 0).bitPattern,
+      spacing: Double(spacing).bitPattern, packed: packed)
+    let next = (ObjectIdentifier(cache), key, white)
+    if let (key, old) = cached?.applied, key == next, old.utf8.elementsEqual(text.utf8) { return }
+    cached?.applied = (next, text)
     typo?.wrapHints = prewrap && needsPrewrapHints(text)
     // Uniform runs already tell us whether they use tracking. Inline runs still need the scan.
     if spacing != 0 { typo?.hadTracking = true }
@@ -351,16 +348,14 @@ extension SessionView {
       label.text = text
       return
     }
-    let attributes =
-      cache.attrs[key]
-      ?? {
-        var built = lineAttributes(
-          label.font, height, label.textAlignment, mode, spacing, dir, hyphenate: hyphenate)
-        built.merge(textDecoration(dec)) { _, new in new }
-        if cache.attrs.count == 128 { cache.attrs.removeAll(keepingCapacity: true) }
-        cache.attrs[key] = built
-        return built
-      }()
+    var attributes = cache.attrs[key]
+    if attributes == nil {
+      attributes = lineAttributes(
+        label.font, height, label.textAlignment, mode, spacing, dir, hyphenate: hyphenate)
+      attributes?.merge(textDecoration(dec)) { _, new in new }
+      if cache.attrs.count == 128 { cache.attrs.removeAll(keepingCapacity: true) }
+      cache.attrs[key] = attributes
+    }
     let content = NSAttributedString(string: text, attributes: attributes)
     label.attributedText = paragraphText(content, white)
   }
@@ -373,13 +368,14 @@ extension SessionView {
     clearAttributedWithoutKernScan(label)
   }
 }
-@inline(__always) private func inlineParagraph<T: UIView>(
-  _: T, _: UInt32, _: UILabel?, _: CGFloat?, _: NSWritingDirection, _: Bool, _: UInt32
-)
-  -> NSAttributedString?
-{
-  nil
-}
+func markdownText(
+  _: some UIView, _: UInt32, _: String, _: UILabel, _: CGFloat?, _: NSWritingDirection, _: Bool,
+  _: CGFloat,
+  _: [NSAttributedString.Key: Any]
+) -> NSAttributedString? { nil }
+private func inlineParagraph(
+  _: some UIView, _: UInt32, _: UILabel?, _: CGFloat?, _: NSWritingDirection, _: Bool, _: UInt32
+) -> NSAttributedString? { nil }
 func paragraphSettings(_ clamp: UInt32, _ overflow: UInt32, _ whitespace: UInt32) -> (
   Int, NSLineBreakMode
 ) {

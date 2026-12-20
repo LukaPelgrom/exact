@@ -59,7 +59,7 @@ impl Scope {
 /// door; each runtime it starts runs on a thread of its own.
 pub struct AccountJsCarrier {
     app: PathBuf,
-    plan: Vec<u8>,
+    plan: Arc<[u8]>,
     options: Options,
     compiled: Shared,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -91,7 +91,7 @@ impl AccountJsCarrier {
         options.admit()?;
         Ok(Self {
             app: app.to_owned(),
-            plan: plan.encode(),
+            plan: plan.encode().into(),
             options,
             compiled: Shared::default(),
             wake,
@@ -204,7 +204,7 @@ impl AccountJsCarrier {
         // Once the runtime is retired its receiver is gone: nothing reaches the host.
         let carrier = Carrier::spawn(
             &self.app,
-            self.plan.clone(),
+            Arc::clone(&self.plan),
             self.options.clone(),
             self.compiled.clone(),
             Arc::new(move |heard| {
@@ -281,14 +281,16 @@ impl AccountJsCarrier {
 
     /// Join the retired threads that have ended, or with `wait` all of them.
     fn reap(&mut self, wait: bool) {
-        let (ended, running) = std::mem::take(&mut self.retired)
-            .into_iter()
-            .partition(|thread| wait || thread.is_finished());
-        self.retired = running;
-        for thread in ended {
+        for thread in self
+            .retired
+            .extract_if(.., |thread| wait || thread.is_finished())
+        {
             let _ = thread.join();
             #[cfg(debug_assertions)]
             self.options.counts.count(|work| work.joined += 1);
+        }
+        if self.retired.is_empty() && self.retired.capacity() > 8 {
+            self.retired = Vec::new();
         }
     }
 

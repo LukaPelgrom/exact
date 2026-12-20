@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -615,7 +615,7 @@
+@@ -648,7 +648,7 @@
          Ok(match attempt.stage {
              BootStage::PreFirstPixel { armed, crashed } => {
                  crashed

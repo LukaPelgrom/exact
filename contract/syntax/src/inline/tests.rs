@@ -644,7 +644,7 @@ component Label
         let (typed, errors) = super::expand_typed(&file);
         assert!(errors.is_empty(), "{errors:?}");
         let (app, bodies, errors) =
-            super::expand_selective(&file, &["Editor".into()].into(), false);
+            super::expand_selective_sites(&file, &["Editor".into()].into(), None, (false, true));
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(app.root.name, "App");
         assert_eq!(app.root.states[0].name, "nav");
@@ -659,6 +659,12 @@ component Label
         }
         assert_eq!(whens(&plain.root.view), 1);
         assert_eq!(whens(&typed.root.view), 1);
+        let implicit = source.replace(r#" navigationBack="back""#, "");
+        let implicit = crate::parse(&implicit).unwrap();
+        let (implicit, errors) = super::expand_typed(&implicit);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(whens(&implicit.root.view), 1);
+        assert_eq!(implicit.owners, plain.owners);
         assert_eq!(plain.owners, typed.owners);
         assert!(matches!(
             plain.owners.last(),
@@ -668,6 +674,76 @@ component Label
     let dynamic = src.replace(r#""tabpanel""#, "`tab${t.name}`");
     let expanded = super::expand(&crate::parse(&dynamic).unwrap()).unwrap();
     assert!(!Node::walk(&expanded.root.view).any(|n| matches!(n, Node::When { .. })));
+}
+
+#[test]
+fn only_a_visit_in_the_routers_tab_stack_declares_a_sheet() {
+    let source = r#"
+routes nav:
+  tab feed "/":
+    edit "/edit"
+  tab search "/search"
+component App:
+  view:
+    main navigationKey=`${top(nav).id}`:
+      for tab in nav.tabs key=tab.name:
+        column role="tabpanel" id=`panel-${tab.name}`:
+          for visit in tab.stack key=visit.id:
+            if visit.name == "edit":
+              column navigationKey=`${visit.id}` navigationPresentation="modal"
+"#;
+    let presentation = |src: &str| {
+        crate::parse(src).unwrap().routes.unwrap().rows[1]
+            .presentation
+            .clone()
+    };
+    assert_eq!(presentation(source).as_deref(), Some("modal"));
+    for src in [
+        source.replace("nav.tabs", "data.tabs"),
+        source.replace("tabpanel", "group"),
+        source.replace("tab.stack", "data.stack"),
+        source.replace("key=visit.id", "key=visit.name"),
+        source.replace("`${visit.id}`", "`${tab.name}`"),
+    ] {
+        assert_eq!(presentation(&src), None, "{src}");
+    }
+}
+
+#[test]
+fn only_the_outlet_panel_owns_a_lazy_arm() {
+    use crate::Node;
+    let file = crate::parse(
+        r#"routes nav:
+  tab home "/" Screen
+  tab saved "/saved" Screen
+component App:
+  view:
+    main:
+      outlet
+component Screen:
+  view:
+    column:
+      column role="tabpanel":
+        text "Local"
+"#,
+    )
+    .unwrap();
+    let app = super::expand(&file).unwrap();
+    let panels: Vec<_> = Node::walk(&app.root.view)
+        .filter_map(|node| match node {
+            Node::Element {
+                attrs, children, ..
+            } if attrs.iter().any(|a| a.name == "role") => Some(matches!(
+                children.as_slice(),
+                [Node::When {
+                    cond: Expr::Bool(true, _),
+                    ..
+                }]
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(panels, [true, false, false]);
 }
 
 #[test]
@@ -770,6 +846,34 @@ fn gated_device_fact_is_lifted_per_instance_and_hoisted_refreshes_rewrite() {
     assert!(expanded.root.resources.iter().any(|r| r.name == "vp@Child"));
     assert_eq!(expanded.root.mutations.len(), 1);
     assert_eq!(expanded.root.mutations[0].refreshes[0].0, "vp@Child");
+}
+
+#[test]
+fn an_oversized_dispatcher_is_explained_before_any_body_is_copied() {
+    let mut src = String::from("component App\n  state n = 0\n  action move(by: number)\n");
+    src += &"    n = by\n".repeat(61);
+    src += "  action run(k: string)\n";
+    for i in 1..=20 {
+        src += &format!("    if k == \"c{i}\"\n      move({i})\n");
+    }
+    src += "  view\n    column keydown=run\n      text `${n}`\n";
+    let overlapping = src.replace("\"c20\"", "\"c1\"");
+    for (source, dispatcher) in [(&src, true), (&overlapping, false)] {
+        let file = crate::parse(source).unwrap();
+        let (out, errors) = super::calls::expand_file(&file);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        let [error] = errors.as_slice() else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(error.id, "syntax-call-size");
+        assert_eq!(
+            source.lines().nth(error.span.line as usize - 1),
+            Some("      move(17)")
+        );
+        assert!(error.message.contains("1260 statements"), "{error:?}");
+        assert!(error.message.contains("20 calls to `move`"), "{error:?}");
+        assert_eq!(error.message.contains("`match`"), dispatcher, "{error:?}");
+    }
 }
 
 #[test]
@@ -942,4 +1046,161 @@ component Pair:
                 && clear == "clear#1" && none.is_empty()),
         "{presses:?}"
     );
+}
+
+#[test]
+fn nested_calls_explain_the_exhausted_action_budget() {
+    fn refusal(pad: usize, calls: &str, helper: &str) -> String {
+        let padding = "    n = 0\n".repeat(pad);
+        let source = format!(
+            r#"component App
+  state n = 0
+  action listen
+{padding}    route()
+  action route
+    dispatch()
+  action dispatch
+{calls}{helper}  view
+    button press=listen
+      text "go"
+"#
+        );
+        let file = crate::parse(&source).unwrap();
+        let (out, errors) = super::calls::expand_file(&file);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        let [error] = errors.as_slice() else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(error.id, "syntax-call-size");
+        assert_eq!(
+            source.lines().nth(error.span.line as usize - 1),
+            Some("    route()")
+        );
+        error.message.clone()
+    }
+    let helper = format!("  action writeValue\n{}", "    n = 1\n".repeat(10));
+    let sites = "    writeValue()\n".repeat(3);
+    let at = refusal(1009, &sites, &helper);
+    assert!(at.contains("1044 statements"), "{at}");
+    assert!(at.contains("`listen` → `route` → `dispatch`"), "{at}");
+    assert!(
+        at.contains("3 calls to `writeValue` add 10 statements each"),
+        "{at}"
+    );
+    let over = refusal(1010, &sites, &helper);
+    assert!(
+        over.contains("1045 statements") && !over.contains("writeValue"),
+        "{over}"
+    );
+    // Two paths reach one dispatcher. Its three sites still count only once.
+    let shared = format!(
+        "  action leftArm\n    common()\n  action rightArm\n    common()\n  action common\n{sites}{helper}"
+    );
+    let diamond = "    leftArm()\n    rightArm()\n";
+    let once = refusal(972, diamond, &shared);
+    assert!(
+        once.contains("1044 statements") && once.contains("3 calls to `writeValue`"),
+        "{once}"
+    );
+    let twice = refusal(973, diamond, &shared);
+    assert!(
+        twice.contains("1045 statements") && !twice.contains("writeValue"),
+        "{twice}"
+    );
+
+    let mut chain = String::from("  action step0\n    n = 1\n");
+    for i in 0..usize::BITS {
+        let next = i + 1;
+        chain += &format!("  action step{next}\n    step{i}()\n    step{i}()\n");
+    }
+    let saturated = refusal(0, &format!("    step{}()\n", usize::BITS), &chain);
+    assert!(
+        saturated.contains("past the limit") && !saturated.contains("step"),
+        "{saturated}"
+    );
+
+    let bindings = refusal(
+        0,
+        &"    put(1, 2, 3, 4)\n".repeat(257),
+        "  action put(a: number, b: number, c: number, d: number)\n    n = a + b + c + d\n",
+    );
+    assert!(
+        bindings.contains("257 calls to `put` add 4 argument bindings each"),
+        "{bindings}"
+    );
+}
+
+/// The checker sees every arm. Lowering keeps an authored `if false`
+/// and prunes the spinner when a caller supplies `loading=false`.
+#[test]
+fn only_a_use_argument_drops_an_arm_and_only_for_lowering() {
+    let file = crate::parse(
+        r#"component App
+  state busy = false
+  view
+    column
+      if false:
+        Spinner()
+      Button(loading=false)
+      Button(loading=true)
+      Button(loading=busy)
+component Button
+  props
+    loading: bool
+  view
+    if loading:
+      Spinner()
+    else:
+      text "go"
+component Spinner
+  view
+    text "wait"
+"#,
+    )
+    .unwrap();
+    let spinners = |expanded: &super::Expanded| {
+        let all = expanded.instances.iter();
+        all.filter(|i| i.component == "Spinner").count()
+    };
+    let checked = super::expand(&file).unwrap();
+    assert!(checked.decided_arms);
+    assert_eq!(spinners(&checked), 4, "the checker sees every arm");
+    let (pruned, errors) = super::expand_pruned(&file, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        spinners(&pruned),
+        3,
+        "if false, loading=true and loading=busy"
+    );
+    let live = crate::Node::walk(&pruned.root.view)
+        .find_map(|n| match n {
+            crate::Node::When {
+                cond: Expr::Ident(name, _),
+                then,
+                otherwise,
+                ..
+            } if name == "busy" => Some((then.len(), otherwise.len())),
+            _ => None,
+        })
+        .expect("the live state's `if` is kept");
+    assert!(
+        live.0 > 0 && live.1 > 0,
+        "both arms kept for a live state: {live:?}"
+    );
+}
+
+#[test]
+fn selecting_the_only_arm_needs_no_second_expansion() {
+    let file = crate::parse(
+        r#"component App
+  view
+    Label(shown=true)
+component Label(shown: bool)
+  view
+    if shown:
+      text "Ready"
+"#,
+    )
+    .unwrap();
+    assert!(!super::expand(&file).unwrap().decided_arms);
 }

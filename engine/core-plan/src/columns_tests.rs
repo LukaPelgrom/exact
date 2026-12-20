@@ -110,6 +110,14 @@ fn binding_ordinals_select_the_named_rules_without_allocating() {
             if named.is_some() {
                 assert_eq!(count, 0, "{key}");
             }
+            if kind == BindingKind::Style {
+                if let Some(style) = crate::vocab::StyleId::from_bit(id.into()) {
+                    let mut operand = None;
+                    let count = allocations(|| operand = crate::style_operand(style));
+                    assert_eq!(operand, expected.and_then(Lower::style), "{key}");
+                    assert_eq!(count, 0, "{key}");
+                }
+            }
         }
         b.id = u16::MAX;
         assert_eq!(rule_of(&b, None), None);

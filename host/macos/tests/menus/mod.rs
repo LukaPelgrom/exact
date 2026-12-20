@@ -353,6 +353,16 @@ fn settings_link_opens_and_reuses_its_own_window() {
 #[test]
 #[ignore = "presents an AppKit status popover on a logged-in Mac"]
 fn status_popover_follows_its_button() {
+    status_popover_window(false);
+}
+
+#[test]
+#[ignore = "presents an AppKit status popover on a logged-in Mac with a worker session"]
+fn status_popover_on_worker() {
+    status_popover_window(true);
+}
+
+fn status_popover_window(worker: bool) {
     let app = tempfile::tempdir().unwrap();
     std::fs::write(
         app.path().join("app.contract"),
@@ -361,14 +371,56 @@ fn status_popover_follows_its_button() {
     .unwrap();
     std::fs::write(
         app.path().join("app.json"),
-        r#"{"app":{"name":"Panel","id":"org.example.panel"},"host":{"macos":{"activationPolicy":"accessory"}}}"#,
+        serde_json::json!({
+            "app":{"name":"Panel","id":"org.example.panel"},
+            "grants":["clipboard.write"],
+            "host":{"macos":{"activationPolicy":"accessory","workerEngine":worker}}
+        })
+        .to_string(),
     )
     .unwrap();
     exercise_window(
         app.path(),
-        &workspace_root().join("target/macos-status-popover"),
+        &workspace_root().join(format!("target/macos-status-popover-{worker}")),
         "Panel",
-        include_str!("PopoverWindow.swift"),
+        &include_str!("PopoverWindow.swift").replace("expectsWorker", &worker.to_string()),
         true,
+    );
+}
+
+#[test]
+#[ignore = "runs a release AppKit window with a direct session"]
+fn popover_commands_on_main() {
+    popover_window(false);
+}
+
+#[test]
+#[ignore = "runs a release AppKit window with a worker session"]
+fn popover_commands_on_worker() {
+    popover_window(true);
+}
+
+fn popover_window(worker: bool) {
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(
+        app.path().join("app.contract"),
+        include_str!("popover_commands.contract"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.path().join("app.json"),
+        serde_json::json!({
+            "app":{"name":"Popover","id":"org.example.popover"},
+            "host":{"macos":{"workerEngine":worker}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    exercise_window(
+        app.path(),
+        &workspace_root().join(format!("target/macos-popover-{worker}")),
+        "Popover",
+        &include_str!("PopoverCommandsWindow.swift").replace("expectsWorker", &worker.to_string()),
+        false,
     );
 }

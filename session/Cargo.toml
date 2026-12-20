@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ureq = { version = "=3.5.2", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
 exact-origin-state = { path = "../engine/origin-state" }
@@ -19,6 +20,7 @@ exact-diag = { path = "../diag" }
 exact-forma = { path = "../forma" }
 exact-engine-api = { path = "../engine/api" }
 exact-engine-carrier = { path = "../engine/carrier" }
+exact-js-value = { path = "../js/value" }
 exact-js-api = { path = "../js/api" }
 exact-js-ibex = { path = "../js/ibex" }
 exact-js-ibex-compile = { path = "../js/ibex-compile" }

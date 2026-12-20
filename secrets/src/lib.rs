@@ -26,6 +26,7 @@ pub use desktop::{
 };
 pub use file::{LoggedFileBackend, OAuthFileStore};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -274,7 +275,12 @@ impl MemoryBackend {
         let mut map = records.lock().unwrap_or_else(|e| e.into_inner());
         match value {
             Some(value) => {
-                map.insert(name.into(), value.into());
+                if let Some(existing) = map.get_mut(name) {
+                    existing.clear();
+                    existing.push_str(value);
+                } else {
+                    map.insert(name.into(), value.into());
+                }
             }
             None => {
                 map.remove(name);
@@ -375,9 +381,10 @@ impl LeasedBackend for OAuthMemoryStore {
     fn try_flight(&self, name: &str) -> Result<Flight, SecretError> {
         check_name(name)?;
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        if !flights.insert(name.to_owned()) {
+        if flights.contains(name) {
             return Err(SecretError::Busy);
         }
+        flights.insert(name.to_owned());
         let flights = self.flights.clone();
         let name = name.to_owned();
         Ok(Flight::new(MemoryFlight { flights, name }))
@@ -434,93 +441,95 @@ pub const ANDROID_SECRETS_STORE_PATH: &str = "exact_secrets";
 /// explicitly excludes `exact_secrets` from cloud backup and device transfer.
 pub fn verify_android_backup_exclusion(xml: &str) -> Result<(), SecretError> {
     let cleaned = strip_xml_comments(xml)?;
-    let has_data_extraction_rules = has_open_tag(&cleaned, "data-extraction-rules")
-        || has_open_tag(&cleaned, "cloud-backup")
-        || has_open_tag(&cleaned, "device-transfer");
-    let valid = if has_data_extraction_rules {
-        section_excludes_secrets(&cleaned, "cloud-backup")
-            && section_excludes_secrets(&cleaned, "device-transfer")
-    } else if has_open_tag(&cleaned, "full-backup-content") {
-        section_excludes_secrets(&cleaned, "full-backup-content")
-    } else {
-        false
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(SecretError::Unavailable(format!(
-            "Android backup configuration omits active <exclude domain=\"file|sharedpref\" path=\"{ANDROID_SECRETS_STORE_PATH}\"/> rules"
-        )))
-    }
+    let (mut has_der, mut has_fbc, mut depth, mut ok) = (false, false, [0usize; 3], [false; 3]);
+
+    visit_xml_tags(&cleaned, |name, closing, self_closing, attr_str| {
+        if !closing {
+            has_der |= matches!(
+                name,
+                "data-extraction-rules" | "cloud-backup" | "device-transfer"
+            );
+            has_fbc |= name == "full-backup-content";
+        }
+        let section = match name {
+            "cloud-backup" => Some(0),
+            "device-transfer" => Some(1),
+            "full-backup-content" => Some(2),
+            _ => None,
+        };
+        if let Some(idx) = section {
+            depth[idx] = if closing {
+                depth[idx].saturating_sub(1)
+            } else {
+                depth[idx] + usize::from(!self_closing)
+            };
+        } else if !closing && name == "exclude" && depth.iter().any(|&d| d > 0) {
+            let (domain, path) = extract_exclude_attrs(attr_str);
+            if domain.is_some_and(|d| matches!(d, "file" | "sharedpref"))
+                && path.is_some_and(|p| {
+                    p == ANDROID_SECRETS_STORE_PATH
+                        || p.strip_prefix("./") == Some(ANDROID_SECRETS_STORE_PATH)
+                        || p.strip_suffix('/') == Some(ANDROID_SECRETS_STORE_PATH)
+                })
+            {
+                for idx in 0..3 {
+                    ok[idx] |= depth[idx] > 0;
+                }
+            }
+        }
+    });
+
+    ((has_der && ok[0] && ok[1]) || (!has_der && has_fbc && ok[2]))
+        .then_some(())
+        .ok_or_else(|| {
+            SecretError::Unavailable(format!(
+                "Android backup configuration omits active <exclude domain=\"file|sharedpref\" path=\"{ANDROID_SECRETS_STORE_PATH}\"/> rules"
+            ))
+        })
 }
 
-fn strip_xml_comments(xml: &str) -> Result<String, SecretError> {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
+fn strip_xml_comments(xml: &str) -> Result<Cow<'_, str>, SecretError> {
+    let (mut out, mut rest) = (None::<String>, xml);
     while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
+        let buf = out.get_or_insert_with(|| String::with_capacity(xml.len()));
+        buf.push_str(&rest[..start]);
         let after = &rest[start + 4..];
-        let Some(end) = after.find("-->") else {
-            return Err(SecretError::Unavailable(
+        let end = after.find("-->").ok_or_else(|| {
+            SecretError::Unavailable(
                 "Android backup configuration contains an unterminated XML comment".into(),
-            ));
-        };
+            )
+        })?;
         rest = &after[end + 3..];
     }
-    out.push_str(rest);
-    Ok(out)
+    Ok(out.map_or(Cow::Borrowed(xml), |mut buf| {
+        buf.push_str(rest);
+        Cow::Owned(buf)
+    }))
 }
 
-fn has_open_tag(xml: &str, name: &str) -> bool {
-    parse_xml_tags(xml)
-        .into_iter()
-        .any(|tag| !tag.closing && tag.name == name)
-}
-
-fn section_excludes_secrets(xml: &str, section: &str) -> bool {
-    let mut depth = 0usize;
-    for tag in parse_xml_tags(xml) {
-        if tag.name == section {
-            if tag.closing {
-                depth = depth.saturating_sub(1);
-            } else if !tag.self_closing {
-                depth += 1;
-            }
-            continue;
+fn extract_exclude_attrs(mut rest: &str) -> (Option<&str>, Option<&str>) {
+    let (mut domain, mut path) = (None, None);
+    while let Some(eq) = rest.trim_start().find('=') {
+        let trimmed = rest.trim_start();
+        let (key, after_eq) = (trimmed[..eq].trim(), trimmed[eq + 1..].trim_start());
+        let Some(q) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            break;
+        };
+        let val_rest = &after_eq[q.len_utf8()..];
+        let Some(val_end) = val_rest.find(q) else {
+            break;
+        };
+        match key {
+            "domain" if domain.is_none() => domain = Some(&val_rest[..val_end]),
+            "path" if path.is_none() => path = Some(&val_rest[..val_end]),
+            _ => {}
         }
-        if depth > 0
-            && !tag.closing
-            && tag.name == "exclude"
-            && tag
-                .attr("domain")
-                .is_some_and(|d| matches!(d, "file" | "sharedpref"))
-            && tag.attr("path").is_some_and(|p| {
-                p == ANDROID_SECRETS_STORE_PATH
-                    || p == format!("./{ANDROID_SECRETS_STORE_PATH}")
-                    || p == format!("{ANDROID_SECRETS_STORE_PATH}/")
-            })
-        {
-            return true;
-        }
+        rest = &val_rest[val_end + q.len_utf8()..];
     }
-    false
+    (domain, path)
 }
 
-struct XmlTag<'a> {
-    name: &'a str,
-    closing: bool,
-    self_closing: bool,
-    attrs: Vec<(&'a str, &'a str)>,
-}
-
-impl<'a> XmlTag<'a> {
-    fn attr(&self, key: &str) -> Option<&'a str> {
-        self.attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
-    }
-}
-
-fn parse_xml_tags(xml: &str) -> Vec<XmlTag<'_>> {
-    let mut tags = Vec::new();
+fn visit_xml_tags<'a>(xml: &'a str, mut visit: impl FnMut(&'a str, bool, bool, &'a str)) {
     let bytes = xml.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -568,35 +577,7 @@ fn parse_xml_tags(xml: &str) -> Vec<XmlTag<'_>> {
         if name.is_empty() {
             continue;
         }
-        let mut attrs = Vec::new();
-        if !closing {
-            let mut rest = inner[name_end..].trim_start();
-            while !rest.is_empty() {
-                let Some(eq) = rest.find('=') else {
-                    break;
-                };
-                let key = rest[..eq].trim();
-                let after_eq = rest[eq + 1..].trim_start();
-                let Some(q) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
-                    break;
-                };
-                let val_rest = &after_eq[q.len_utf8()..];
-                let Some(val_end) = val_rest.find(q) else {
-                    break;
-                };
-                let val = &val_rest[..val_end];
-                if !key.is_empty() {
-                    attrs.push((key, val));
-                }
-                rest = val_rest[val_end + q.len_utf8()..].trim_start();
-            }
-        }
-        tags.push(XmlTag {
-            name,
-            closing,
-            self_closing,
-            attrs,
-        });
+        let attr_str = if closing { "" } else { &inner[name_end..] };
+        visit(name, closing, self_closing, attr_str);
     }
-    tags
 }

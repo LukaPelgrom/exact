@@ -15,7 +15,7 @@
 use super::{err, renamed_locals};
 use crate::ast::{BinOp, Binding, Component, EnumMatchArm, Expr, Node, Stmt, TemplatePart};
 use crate::parser::SyntaxError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Bounds expanded child-derive expressions to stay within parser-depth and
 /// linear-size budgets across downstream recursive passes.
@@ -26,7 +26,7 @@ const MAX_DERIVE_NODES: usize = 4_096;
 /// its resolved expression. Dependencies also remain available to lowering
 /// as shared bodies when nothing outside another derive reads them.
 pub fn resolved_derives(c: &Component) -> Result<Vec<(&Binding, Expr)>, SyntaxError> {
-    let mut indices = BTreeMap::new();
+    let mut indices = HashMap::with_capacity(c.derives.len());
     for (i, derive) in c.derives.iter().enumerate() {
         if indices.insert(derive.name.as_str(), i).is_some() {
             return err(
@@ -114,10 +114,10 @@ pub(super) fn share_props(
     names: &BTreeSet<String>,
     component: &str,
 ) -> Result<Expr, SyntaxError> {
-    if names.is_empty() {
+    if names.is_empty() || share_props_trivial(e, names) {
         return Ok(e.clone());
     }
-    let indices: BTreeMap<_, _> = names
+    let indices: HashMap<_, _> = names
         .iter()
         .enumerate()
         .map(|(i, name)| (name.as_str(), i))
@@ -185,40 +185,127 @@ fn visit(
     Ok(())
 }
 
+/// Skip placement only when no binder needs freshening, no prop needs a
+/// shared value and the original expression fits both placement budgets.
+fn share_props_trivial(e: &Expr, names: &BTreeSet<String>) -> bool {
+    fn walk<'a>(
+        e: &'a Expr,
+        names: &BTreeSet<String>,
+        first_read: &mut impl FnMut(&'a str) -> bool,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> bool {
+        if depth > MAX_DERIVE_DEPTH {
+            return false;
+        }
+        *nodes += 1;
+        if *nodes > MAX_DERIVE_NODES {
+            return false;
+        }
+        match e {
+            Expr::Match { .. } | Expr::EnumMatch { .. } | Expr::Arrow { .. } => return false,
+            Expr::Ident(name, _) if names.contains(name.as_str()) => return first_read(name),
+            _ => {}
+        }
+        for child in e.operands() {
+            if !walk(child, names, first_read, depth + 1, nodes) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut seen = [None; 8];
+    let mut overflow = HashSet::new();
+    let mut first_read = |name| {
+        for slot in &mut seen {
+            match slot {
+                Some(previous) if *previous == name => return false,
+                Some(_) => {}
+                None => {
+                    *slot = Some(name);
+                    return true;
+                }
+            }
+        }
+        overflow.insert(name)
+    };
+    walk(e, names, &mut first_read, 0, &mut 0)
+}
+
+#[test]
+fn repeated_props_share_across_inline_storage_limits() {
+    let span = crate::Span::default();
+    for count in [8, 9, 32, 33] {
+        let names: BTreeSet<_> = (0..count).map(|i| format!("p{i:02}")).collect();
+        let last = names.last().unwrap();
+        let reads = names
+            .iter()
+            .chain([last])
+            .map(|name| Expr::Ident(name.clone(), span));
+        let list = Expr::List(reads.collect(), span);
+        let shared = share_props(&list, &names, "Row").unwrap();
+        assert!(
+            matches!(shared, Expr::Let { name, .. } if name == *last),
+            "{count} props"
+        );
+    }
+}
+
 /// What evaluating an expression does to each derive: how often its value
 /// is read, through other derives too (0, 1, or 2 for "more"), and whether
 /// it is read on every path through the expression.
+/// Each byte packs `reads` (0..=2) in bits 0..2 and `always` in bit 2.
 #[derive(Clone)]
-struct Summary {
-    reads: Vec<u8>,
-    always: Vec<bool>,
+enum Summary {
+    Inline([u8; 32], usize),
+    Heap(Vec<u8>),
 }
+
+const READ_MASK: u8 = 0b11;
+const ALWAYS_BIT: u8 = 0b100;
 
 impl Summary {
     fn new(n: usize) -> Self {
-        Summary {
-            reads: vec![0; n],
-            always: vec![false; n],
+        if n <= 32 {
+            Summary::Inline([0; 32], n)
+        } else {
+            Summary::Heap(vec![0; n])
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Summary::Inline(buf, n) => &buf[..*n],
+            Summary::Heap(v) => v,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Summary::Inline(buf, n) => &mut buf[..*n],
+            Summary::Heap(v) => v,
         }
     }
 
     fn add(&mut self, other: &Summary) {
-        self.add_sometimes(other);
-        for (mine, theirs) in self.always.iter_mut().zip(&other.always) {
-            *mine |= theirs;
+        for (mine, &theirs) in self.as_mut_slice().iter_mut().zip(other.as_slice()) {
+            let reads = ((*mine & READ_MASK) + (theirs & READ_MASK)).min(2);
+            let always = (*mine | theirs) & ALWAYS_BIT;
+            *mine = reads | always;
         }
     }
 
     /// Reads from a part evaluated on only some paths: counted, not always.
     fn add_sometimes(&mut self, other: &Summary) {
-        for (mine, theirs) in self.reads.iter_mut().zip(&other.reads) {
-            *mine = (*mine + theirs).min(2);
+        for (mine, &theirs) in self.as_mut_slice().iter_mut().zip(other.as_slice()) {
+            let reads = ((*mine & READ_MASK) + (theirs & READ_MASK)).min(2);
+            *mine = (*mine & ALWAYS_BIT) | reads;
         }
     }
 }
 
 /// Summarize `e`, whose derive reads are summarized in `summaries`.
-fn summarize(e: &Expr, indices: &BTreeMap<&str, usize>, summaries: &[Summary]) -> Summary {
+fn summarize(e: &Expr, indices: &HashMap<&str, usize>, summaries: &[Summary]) -> Summary {
     let mut out = Summary::new(summaries.len());
     summarize_into(e, indices, summaries, &mut out);
     out
@@ -226,7 +313,7 @@ fn summarize(e: &Expr, indices: &BTreeMap<&str, usize>, summaries: &[Summary]) -
 
 fn summarize_into(
     e: &Expr,
-    indices: &BTreeMap<&str, usize>,
+    indices: &HashMap<&str, usize>,
     summaries: &[Summary],
     out: &mut Summary,
 ) {
@@ -235,8 +322,9 @@ fn summarize_into(
         Expr::Ident(name, _) => {
             if let Some(&d) = indices.get(name.as_str()) {
                 out.add(&summaries[d]);
-                out.reads[d] = (out.reads[d] + 1).min(2);
-                out.always[d] = true;
+                let slot = &mut out.as_mut_slice()[d];
+                let reads = ((*slot & READ_MASK) + 1).min(2);
+                *slot = reads | ALWAYS_BIT;
             }
         }
         Expr::Binary(BinOp::And | BinOp::Or, a, b, _) => {
@@ -285,14 +373,18 @@ fn summarize_into(
 fn branches(out: &mut Summary, a: &Summary, b: &Summary) {
     out.add_sometimes(a);
     out.add_sometimes(b);
-    for (i, always) in out.always.iter_mut().enumerate() {
-        *always |= a.always[i] && b.always[i];
+    for (mine, (&va, &vb)) in out
+        .as_mut_slice()
+        .iter_mut()
+        .zip(a.as_slice().iter().zip(b.as_slice()))
+    {
+        *mine |= (va & vb) & ALWAYS_BIT;
     }
 }
 
 struct Cx<'a> {
     component: &'a str,
-    indices: &'a BTreeMap<&'a str, usize>,
+    indices: &'a HashMap<&'a str, usize>,
     names: Vec<&'a str>,
     bodies: &'a [Expr],
     summaries: &'a [Summary],
@@ -394,8 +486,13 @@ impl<'a> Cx<'a> {
         nodes: &mut usize,
     ) -> Result<Vec<(usize, Expr)>, SyntaxError> {
         let s = summarize(e, self.indices, self.summaries);
-        let mut shared: Vec<usize> = (0..s.reads.len())
-            .filter(|&d| s.reads[d] >= 2 && s.always[d] && !bound.contains(&d))
+        let mut shared: Vec<usize> = s
+            .as_slice()
+            .iter()
+            .enumerate()
+            .filter_map(|(d, &v)| {
+                ((v & READ_MASK) >= 2 && (v & ALWAYS_BIT) != 0 && !bound.contains(&d)).then_some(d)
+            })
             .collect();
         shared.sort_by_key(|&d| self.rank[d]);
         if depth + shared.len() > MAX_DERIVE_DEPTH {
@@ -704,7 +801,7 @@ fn freshen(e: &Expr, fresh: &mut u32) -> Expr {
 
 /// The derives `expr` reads as values (binders are fresh, so none shadows).
 /// A call head names a function or action, never a derive's value.
-fn dependencies(expr: &Expr, indices: &BTreeMap<&str, usize>, out: &mut BTreeSet<usize>) {
+fn dependencies(expr: &Expr, indices: &HashMap<&str, usize>, out: &mut BTreeSet<usize>) {
     if let Expr::Ident(name, _) = expr {
         if let Some(&i) = indices.get(name.as_str()) {
             out.insert(i);
@@ -779,7 +876,7 @@ pub(super) fn stmt_reads<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
 /// may read.
 fn read_outside_derives<'c>(
     c: &'c Component,
-    indices: &BTreeMap<&'c str, usize>,
+    indices: &HashMap<&'c str, usize>,
 ) -> BTreeSet<&'c str> {
     fn nodes<'a>(view: &'a [Node], out: &mut BTreeSet<&'a str>) {
         for e in Node::walk(view).flat_map(Node::exprs) {

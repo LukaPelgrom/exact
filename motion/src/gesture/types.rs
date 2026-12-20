@@ -66,67 +66,45 @@ pub enum GestureError {
 impl fmt::Display for GestureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSample(why) => {
-                write!(
-                    f,
-                    "gesture.invalid-sample: {why}; supply finite viewport coordinates and monotonic non-negative timestamps"
-                )
-            }
-            Self::InvalidSpec(why) => {
-                write!(
-                    f,
-                    "gesture.invalid-spec: {why}; fix the recognizer or program bounds before registering"
-                )
-            }
-            Self::ContactLimitExceeded => {
-                write!(
-                    f,
-                    "gesture.contact-limit: exceeded {MAX_CONTACTS} active contacts; end or cancel stale pointers first"
-                )
-            }
-            Self::RecognizerLimitExceeded => {
-                write!(
-                    f,
-                    "gesture.recognizer-limit: exceeded {MAX_RECOGNIZERS} recognizers; detach unused nodes before registering more"
-                )
-            }
-            Self::UnknownGesture => {
-                write!(
-                    f,
-                    "gesture.unknown: gesture or program id is absent or detached; register it before referencing it"
-                )
-            }
-            Self::ConflictingRelation(why) => {
-                write!(
-                    f,
-                    "gesture.conflicting-relation: {why}; remove the contradictory combinator edge"
-                )
-            }
-            Self::CyclicRelation => {
-                write!(
-                    f,
-                    "gesture.cyclic-relation: Sequence/RequireFailure edges form a cycle; break the cycle before registering"
-                )
-            }
-            Self::DepthExceeded => {
-                write!(
-                    f,
-                    "gesture.depth-exceeded: combinator chain exceeds depth {MAX_COMBINATOR_DEPTH}; flatten the gesture graph"
-                )
-            }
-            Self::UnobservedSlot { node, property } => {
-                write!(
-                    f,
-                    "gesture.unobserved-slot: node #{node} property '{}' is not observed in Engine; call observe() first or supply initial_value",
-                    property.name()
-                )
-            }
-            Self::EngineRefused(err) => {
-                write!(
-                    f,
-                    "gesture.engine-refused: {err:?}; ensure monotonic engine clock and valid property value shape"
-                )
-            }
+            Self::InvalidSample(why) => write!(
+                f,
+                "gesture.invalid-sample: {why}; supply finite viewport coordinates and monotonic non-negative timestamps"
+            ),
+            Self::InvalidSpec(why) => write!(
+                f,
+                "gesture.invalid-spec: {why}; fix the recognizer or program bounds before registering"
+            ),
+            Self::ContactLimitExceeded => write!(
+                f,
+                "gesture.contact-limit: exceeded {MAX_CONTACTS} active contacts; end or cancel stale pointers first"
+            ),
+            Self::RecognizerLimitExceeded => write!(
+                f,
+                "gesture.recognizer-limit: exceeded {MAX_RECOGNIZERS} recognizers; detach unused nodes before registering more"
+            ),
+            Self::UnknownGesture => f.write_str(
+                "gesture.unknown: gesture or program id is absent or detached; register it before referencing it",
+            ),
+            Self::ConflictingRelation(why) => write!(
+                f,
+                "gesture.conflicting-relation: {why}; remove the contradictory combinator edge"
+            ),
+            Self::CyclicRelation => f.write_str(
+                "gesture.cyclic-relation: Sequence/RequireFailure edges form a cycle; break the cycle before registering",
+            ),
+            Self::DepthExceeded => write!(
+                f,
+                "gesture.depth-exceeded: combinator chain exceeds depth {MAX_COMBINATOR_DEPTH}; flatten the gesture graph"
+            ),
+            Self::UnobservedSlot { node, property } => write!(
+                f,
+                "gesture.unobserved-slot: node #{node} property '{}' is not observed in Engine; call observe() first or supply initial_value",
+                property.name()
+            ),
+            Self::EngineRefused(err) => write!(
+                f,
+                "gesture.engine-refused: {err:?}; ensure monotonic engine clock and valid property value shape"
+            ),
         }
     }
 }
@@ -400,30 +378,36 @@ impl TouchAction {
         if m == Self::MANIPULATION.0 {
             return "manipulation".into();
         }
-        let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+        let mut out = String::with_capacity(24);
+        let mut push = |part: &str| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(part);
+        };
         let x = m & Self::PAN_X;
         if x == Self::PAN_X {
-            parts.push("pan-x");
+            push("pan-x");
         } else if x == Self::PAN_LEFT {
-            parts.push("pan-left");
+            push("pan-left");
         } else if x == Self::PAN_RIGHT {
-            parts.push("pan-right");
+            push("pan-right");
         }
         let y = m & Self::PAN_Y;
         if y == Self::PAN_Y {
-            parts.push("pan-y");
+            push("pan-y");
         } else if y == Self::PAN_UP {
-            parts.push("pan-up");
+            push("pan-up");
         } else if y == Self::PAN_DOWN {
-            parts.push("pan-down");
+            push("pan-down");
         }
         if m & Self::PINCH_ZOOM != 0 {
-            parts.push("pinch-zoom");
+            push("pinch-zoom");
         }
-        if parts.is_empty() {
+        if out.is_empty() {
             "none".into()
         } else {
-            parts.join(" ")
+            out
         }
     }
 }
@@ -481,13 +465,7 @@ pub enum GestureSpec {
 impl GestureSpec {
     /// Standard single-tap recognizer with Exact defaults.
     pub fn tap() -> Self {
-        Self::Tap {
-            max_slop: SLOP,
-            max_duration_s: 0.35,
-            required_taps: 1,
-            max_tap_gap_s: 0.30,
-            max_tap_distance: 40.0,
-        }
+        Self::multi_tap(1)
     }
 
     /// Standard multi-tap recognizer (e.g. `required_taps = 2`).
@@ -541,6 +519,15 @@ impl GestureSpec {
 
     /// Validates all numeric parameters fail-closed (`P13`).
     pub fn validate(&self) -> Result<(), GestureError> {
+        let check = |ok: bool, msg: &'static str| {
+            if ok {
+                Ok(())
+            } else {
+                Err(GestureError::InvalidSpec(msg))
+            }
+        };
+        let non_neg = |v: f64, msg| check(v.is_finite() && v >= 0.0, msg);
+        let pos = |v: f64, msg| check(v.is_finite() && v > 0.0, msg);
         match *self {
             Self::Tap {
                 max_slop,
@@ -549,44 +536,21 @@ impl GestureSpec {
                 max_tap_gap_s,
                 max_tap_distance,
             } => {
-                if !max_slop.is_finite() || max_slop < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "tap max_slop must be finite >= 0",
-                    ));
-                }
-                if !max_duration_s.is_finite() || max_duration_s <= 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "tap max_duration_s must be finite > 0",
-                    ));
-                }
-                if required_taps == 0 {
-                    return Err(GestureError::InvalidSpec("tap required_taps must be >= 1"));
-                }
-                if !max_tap_gap_s.is_finite() || max_tap_gap_s < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "tap max_tap_gap_s must be finite >= 0",
-                    ));
-                }
-                if !max_tap_distance.is_finite() || max_tap_distance <= 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "tap max_tap_distance must be finite > 0",
-                    ));
-                }
+                non_neg(max_slop, "tap max_slop must be finite >= 0")?;
+                pos(max_duration_s, "tap max_duration_s must be finite > 0")?;
+                check(required_taps != 0, "tap required_taps must be >= 1")?;
+                non_neg(max_tap_gap_s, "tap max_tap_gap_s must be finite >= 0")?;
+                pos(max_tap_distance, "tap max_tap_distance must be finite > 0")?;
             }
             Self::LongPress {
                 min_duration_s,
                 max_slop,
             } => {
-                if !min_duration_s.is_finite() || min_duration_s < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "long_press min_duration_s must be finite >= 0",
-                    ));
-                }
-                if !max_slop.is_finite() || max_slop < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "long_press max_slop must be finite >= 0",
-                    ));
-                }
+                non_neg(
+                    min_duration_s,
+                    "long_press min_duration_s must be finite >= 0",
+                )?;
+                non_neg(max_slop, "long_press max_slop must be finite >= 0")?;
             }
             Self::Pan {
                 min_distance,
@@ -596,62 +560,38 @@ impl GestureSpec {
                 edge_yield,
                 ..
             } => {
-                if !min_distance.is_finite() || min_distance < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "pan min_distance must be finite >= 0",
-                    ));
-                }
-                if min_pointers == 0
-                    || max_pointers < min_pointers
-                    || usize::from(max_pointers) > MAX_CONTACTS
-                {
-                    return Err(GestureError::InvalidSpec(
-                        "pan pointer counts must satisfy 1 <= min_pointers <= max_pointers <= MAX_CONTACTS",
-                    ));
-                }
-                if !lock_angle_rad.is_finite()
-                    || lock_angle_rad <= 0.0
-                    || lock_angle_rad >= std::f64::consts::FRAC_PI_2
-                {
-                    return Err(GestureError::InvalidSpec(
-                        "pan lock_angle_rad must lie strictly in (0, pi/2)",
-                    ));
-                }
+                non_neg(min_distance, "pan min_distance must be finite >= 0")?;
+                check(
+                    min_pointers != 0
+                        && max_pointers >= min_pointers
+                        && usize::from(max_pointers) <= MAX_CONTACTS,
+                    "pan pointer counts must satisfy 1 <= min_pointers <= max_pointers <= MAX_CONTACTS",
+                )?;
+                check(
+                    lock_angle_rad.is_finite()
+                        && lock_angle_rad > 0.0
+                        && lock_angle_rad < std::f64::consts::FRAC_PI_2,
+                    "pan lock_angle_rad must lie strictly in (0, pi/2)",
+                )?;
                 match edge_yield {
                     EdgeYield::None => {}
-                    EdgeYield::Leading { inset } if !inset.is_finite() || inset < 0.0 => {
-                        return Err(GestureError::InvalidSpec(
-                            "edge_yield inset must be finite >= 0",
-                        ));
+                    EdgeYield::Leading { inset } => {
+                        non_neg(inset, "edge_yield inset must be finite >= 0")?;
                     }
                     EdgeYield::BothEdges {
                         leading_inset,
                         trailing_inset,
-                    } if !leading_inset.is_finite()
-                        || leading_inset < 0.0
-                        || !trailing_inset.is_finite()
-                        || trailing_inset < 0.0 =>
-                    {
-                        return Err(GestureError::InvalidSpec(
-                            "edge_yield insets must be finite >= 0",
-                        ));
+                    } => {
+                        non_neg(leading_inset, "edge_yield insets must be finite >= 0")?;
+                        non_neg(trailing_inset, "edge_yield insets must be finite >= 0")?;
                     }
-                    _ => {}
                 }
             }
             Self::Pinch { min_scale_delta } => {
-                if !min_scale_delta.is_finite() || min_scale_delta < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "pinch min_scale_delta must be finite >= 0",
-                    ));
-                }
+                non_neg(min_scale_delta, "pinch min_scale_delta must be finite >= 0")?;
             }
             Self::Rotate { min_angle_rad } => {
-                if !min_angle_rad.is_finite() || min_angle_rad < 0.0 {
-                    return Err(GestureError::InvalidSpec(
-                        "rotate min_angle_rad must be finite >= 0",
-                    ));
-                }
+                non_neg(min_angle_rad, "rotate min_angle_rad must be finite >= 0")?;
             }
         }
         Ok(())

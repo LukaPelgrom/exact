@@ -128,5 +128,6 @@ fn a_refused_press_cannot_publish_a_scene_or_start_a_request() {
     assert!(diagnostic.contains("accepted=true"), "{diagnostic}");
     assert!(diagnostic.contains("requests=1,"), "{diagnostic}");
     assert!(phone.node("row-1").is_none());
+    eprintln!();
     eprintln!("seed refused: android-stale-completion-and-refused-turn :: {diagnostic}");
 }

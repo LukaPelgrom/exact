@@ -415,6 +415,15 @@ fn host_support_table_is_pure_source_derived_and_distinguishes_declared_refusals
     let t1 = HostSupportTable::generate(&[&media]).unwrap();
     let t2 = HostSupportTable::generate(&[&media]).unwrap();
     assert_eq!(t1, t2);
+    for row in &t1.rows {
+        assert_eq!(
+            t1.lookup_sorted(&row.package_id, &row.provider, &row.slice, row.target),
+            Some(row)
+        );
+    }
+    let mut duplicate = sample_maps_schema();
+    duplicate.package_id.clone_from(&media.package_id);
+    assert!(HostSupportTable::generate(&[&duplicate, &media]).is_err());
     let ios = t1
         .lookup("@exact/media", "default", "audio", Target::Ios)
         .unwrap();

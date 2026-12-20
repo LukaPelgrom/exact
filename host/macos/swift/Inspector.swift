@@ -13,16 +13,17 @@ private final class MacInspector {
   // A single-line field borrows a different editor in the destination.
   static func move(_ page: NSView, to parent: NSView, id: UInt32, in scene: Snapshot) {
     guard let from = page.window, let to = parent.window, from !== to,
-      let editor = from.firstResponder as? NSTextView, editor.isDescendant(of: page),
+      let responder = from.firstResponder as? NSView, responder.isDescendant(of: page),
       let sheet = (from as? MacRouteSheet) ?? (to as? MacRouteSheet),
       scene.entries.contains(where: { $0.node == id && $0.visit == sheet.visit })
     else {
       parent.addSubview(page)
       return
     }
-    let field = editor.isFieldEditor ? editor.delegate as? NSTextField : nil
-    let selection = field == nil ? nil : editor.selectedRange()
-    let target = (field as NSView?) ?? editor
+    let editor = responder as? NSTextView
+    let field = editor?.isFieldEditor == true ? editor?.delegate as? NSTextField : nil
+    let selection = field == nil ? nil : editor?.selectedRange()
+    let target = (field as NSView?) ?? responder
     parent.addSubview(page)
     guard target.window === to, !target.isHiddenOrHasHiddenAncestor,
       to.makeFirstResponder(target)
@@ -36,7 +37,12 @@ private final class MacInspector {
   }
 
   func resized(_ host: SessionView) -> Bool {
-    size.map { $0 != host.bounds.size } ?? false
+    if let size, size != host.bounds.size { return true }
+    // Page zoom can change the bounds one acknowledgement before the column.
+    guard let split, let session = host.session else { return false }
+    let row = macInspectorColumn(session)
+    return !row.visible || split.view.frame.minX != CGFloat(row.x_px)
+      || split.view.frame.width != CGFloat(row.width_px)
   }
 
   // The document keeps its viewport. Only the detail column is divided.

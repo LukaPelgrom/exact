@@ -652,6 +652,7 @@ fn android_inactive_route_never_paints_through_and_refuses_seeded_visibility() {
         diagnostic.contains("inactive route painted through active detail route"),
         "unexpected seeded diagnostic: {diagnostic}"
     );
+    eprintln!();
     eprintln!("seed refused: android-inactive-route-paint-through :: {diagnostic}");
 }
 

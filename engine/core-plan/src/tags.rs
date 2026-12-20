@@ -1,9 +1,8 @@
 //! Layout supplied by a view's semantic tag. The descriptor carries the kernel's
 //! fixed defaults as implied rules, below the plan's style bindings.
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use crate::sites::{node_bindings, BindingKey};
 use crate::vocab::{NodeType, PropId, StyleId};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use exact_core::style_ir::{
     StyleIr, StyleOperand, StylePropId as P, StyleRule, StyleSite, StyleValue as V,
 };
@@ -11,14 +10,14 @@ use exact_core::{CoreFault, SlotId, Turn};
 use exact_plan::{BindingKind, BindingsRow, NodesId, NodesRow, Opcode, Plan, RegionKind, StrId};
 
 fn literal<'p>(p: &'p Plan, b: &BindingsRow) -> Option<&'p str> {
-    crate::direct(p.code(b.expr), Opcode::Str).map(|id| p.str(StrId(id)))
+    crate::direct(&p.code_at(b.expr), Opcode::Str).map(|id| p.str(StrId(id)))
 }
 
 fn tags<'a>(p: &'a Plan, n: &'a NodesRow) -> impl Iterator<Item = BindingsRow> + 'a {
     n.bindings
         .iter()
         .map(move |id| p.binding(id))
-        .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::SemanticTag as u16)
+        .filter(|b| b.is_prop(PropId::SemanticTag))
 }
 
 /// Whether a generated product needs the implied margins on a region mount.
@@ -35,7 +34,7 @@ pub(super) fn conditional_scope(p: &Plan, n: &NodesRow, word: &str) -> bool {
     // A retained row republishes only changed fields. A second tag could leave stale margins.
     if tags(p, n).nth(1).is_some()
         || word == "dd" && inline_start::<true>(p, n).is_none()
-        || !n.bindings.iter().all(|id| known_margin(p, &p.binding(id)))
+        || !node_bindings(p, n).all(|b| known_margin(p, &b))
     {
         return false;
     }
@@ -78,7 +77,7 @@ fn known_margin(p: &Plan, b: &BindingsRow) -> bool {
         return fixed(v);
     }
     if let Some(slot) = crate::code::value_expr(p, b)
-        .and_then(|expr| crate::direct(p.code(expr), Opcode::LoadSlot))
+        .and_then(|expr| crate::direct(&p.code_at(expr), Opcode::LoadSlot))
         .map(exact_plan::SlotsId)
     {
         if crate::code::external_slot(p, slot) || p.route_hold_slot() == Some(slot) {
@@ -92,11 +91,7 @@ fn known_margin(p: &Plan, b: &BindingsRow) -> bool {
 fn inline_start<const REGIONAL: bool>(p: &Plan, n: &NodesRow) -> Option<P> {
     let mut node = *n;
     loop {
-        let mut directions = node
-            .bindings
-            .iter()
-            .map(|id| p.binding(id))
-            .filter(|b| b.kind == BindingKind::Style && b.id == StyleId::Direction as u16);
+        let mut directions = node_bindings(p, &node).filter(|b| b.is_style(StyleId::Direction));
         if let Some(first) = directions.next() {
             let last = directions.last();
             let word = literal(p, &last.unwrap_or(first))?;
@@ -134,12 +129,7 @@ pub(super) fn inspect(
     for b in tags(p, n) {
         let fixed = literal(p, &b);
         let mut check = |word: &str| {
-            let prop = |id: PropId| {
-                n.bindings
-                    .iter()
-                    .map(|id| p.binding(id))
-                    .find(|b| b.kind == BindingKind::Prop && b.id == id as u16)
-            };
+            let prop = |id: PropId| node_bindings(p, n).find(|b| b.is_prop(id));
             if word == "textarea" && n.node_type == NodeType::TextInput as u8 {
                 let _ = prop(PropId::Rows);
             }
@@ -192,33 +182,122 @@ pub(super) fn mount(
     turn.set_layout_style(node, StyleSite::new(StyleIr::compile(&rules)?))
 }
 
+pub(super) fn implied(rules: &mut Vec<StyleRule>, property: P, value: V) {
+    rules.push(StyleRule {
+        order: rules.len() as u32,
+        property,
+        operand: StyleOperand::Implied(value),
+        ..StyleRule::initial_content_box()
+    });
+}
+
 pub(super) fn defaults<const REGIONAL: bool>(p: &Plan, n: &NodesRow, rules: &mut Vec<StyleRule>) {
     if n.node_type != NodeType::View as u8 {
         return;
     }
-    let Some(b) = tags(p, n).last() else {
-        return;
-    };
-    let mut implied = |property, value| {
-        rules.push(StyleRule {
-            selector: Default::default(),
-            specificity: 0,
-            order: rules.len() as u32,
-            property,
-            operand: StyleOperand::Implied(value),
-        })
-    };
-    match literal(p, &b) {
+    match tags(p, n).last().and_then(|b| literal(p, &b)) {
         Some("dl") => {
             for side in [P::MARGIN_TOP, P::MARGIN_BOTTOM] {
-                implied(side, V::Em(1f32.to_bits()));
+                implied(rules, side, V::Em(1f32.to_bits()));
             }
         }
         Some("dd") => {
             if let Some(side) = inline_start::<REGIONAL>(p, n) {
-                implied(side, V::Length(40 * 64));
+                implied(rules, side, V::Length(40 * 64));
             }
         }
         _ => {}
     }
+}
+
+/// Only a lone heading at the top of a sheet gets the platform layout. A
+/// branch or component beside the heading can introduce another child later.
+pub(crate) fn sheet_headers(p: &Plan) -> Vec<u32> {
+    use crate::sites::literal_prop;
+    let word = |node: &NodesRow, prop| literal_prop(p, node, prop).map(|id| p.str(id));
+    let plain = |node: &NodesRow| {
+        !node_bindings(p, node).any(|b| {
+            b.written && (b.kind == BindingKind::Style || b.is_prop(PropId::FontShorthand))
+        })
+    };
+    let mut headers = Vec::new();
+    for title in p.nodes.iter() {
+        let Some(id) = title.parent else { continue };
+        if title.order != 0 || title.node_type != NodeType::Text as u8 {
+            continue;
+        }
+        let header = p.node(id);
+        let Some(parent) = header.parent else {
+            continue;
+        };
+        if header.order != 0
+            || word(&title, PropId::AccessibilityRole) != Some("heading")
+            || word(&header, PropId::SemanticTag) != Some("header")
+            || !plain(&header)
+            || !plain(&title)
+            || !crate::native_tables::sheet_dialog(p, &p.node(parent))
+        {
+            continue;
+        }
+        headers.push(id.0);
+    }
+    if !headers.is_empty() {
+        headers.sort_unstable();
+        headers.dedup();
+        for parent in p
+            .nodes
+            .iter()
+            .filter(|n| n.order != 0)
+            .filter_map(|n| n.parent)
+            .chain(crate::sites::mount_parents(p))
+        {
+            if let Ok(at) = headers.binary_search(&parent.0) {
+                headers.remove(at);
+                if headers.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    headers
+}
+
+pub(crate) type SheetHeaders = dyn Fn(u32) -> Option<StyleSite>;
+pub(crate) type PrepareHeaders = fn(&Plan) -> Option<Box<SheetHeaders>>;
+
+pub(crate) fn prepare_headers(p: &Plan) -> Option<Box<SheetHeaders>> {
+    use exact_core::style_ir::{Align, Display};
+    let declarations = sheet_headers(p).into_boxed_slice();
+    if declarations.is_empty() {
+        return None;
+    }
+    const JUSTIFY_CENTER: V = V::Keyword(3);
+    const TEXT_CENTER: V = V::Keyword(2);
+    const BORDER_BOX: V = V::Keyword(1);
+    // Keep the heading clear of the corners when it wraps past the minimum height.
+    let rules = [
+        (P::DISPLAY, V::Display(Display::Flex)),
+        (P::ALIGN, V::Align(Align::Center)),
+        (P::JUSTIFY, JUSTIFY_CENTER),
+        (P::TEXT_ALIGN, TEXT_CENTER),
+        (P::BOX_SIZING, BORDER_BOX),
+        (P::MIN_HEIGHT, V::Length(56 * 64)),
+        (P::PAD_LEFT, V::Length(20 * 64)),
+        (P::PAD_RIGHT, V::Length(20 * 64)),
+        (P::PAD_TOP, V::Length(12 * 64)),
+        (P::PAD_BOTTOM, V::Length(12 * 64)),
+    ]
+    .map(|(property, value)| StyleRule {
+        property,
+        // UIKit needs the alignment in the text row to centre wrapped lines.
+        operand: StyleOperand::binding(value, property == P::TEXT_ALIGN),
+        ..StyleRule::initial_content_box()
+    });
+    let style = StyleSite::new(StyleIr::compile(&rules).expect("sheet header defaults"));
+    Some(Box::new(move |id| {
+        declarations
+            .binary_search(&id)
+            .is_ok()
+            .then(|| style.clone())
+    }))
 }

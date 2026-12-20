@@ -12,7 +12,7 @@ xcrun simctl install booted .exact/build/ios/simulator/Frame.app
 xcrun simctl launch booted dev.exact.framecamera
 ```
 
-For a phone, run `exact build ios --profile app-drop`. The command writes `.exact/build/ios/device/Frame.ipa` for AppDrop to re-sign. It leaves upload and distribution to you.
+For a phone, run `exact build ios --profile app-drop --unsigned`. The command writes `.exact/build/ios/device/Frame.ipa` for AppDrop to sign. It leaves upload and distribution to you.
 
 To build the host from source, run these commands at the repository root.
 

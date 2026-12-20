@@ -1,4 +1,5 @@
 //! Platform turns retain list regions as DOM ranges; no element wraps their rows.
+use crate::control_emission::pick;
 use crate::{expr::Scope, plan::Plan};
 use exact_plan::RegionKind;
 type Checked<T> = Result<T, String>;
@@ -194,42 +195,19 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
         source.push_str(&hook(
             STYLE_RUNTIME,
             "/*viewport.style*/",
-            if plan.facts.development {
-                "$work.patchRows+=rows.length;"
-            } else {
-                ""
-            },
+            pick(plan.facts.development, "$work.patchRows+=rows.length;"),
         )?);
     }
     Ok(source)
 }
-const TURN_HOOKS: &[(&str, &str)] = &[
-    (
-        "const saved=snapshot();",
-        "const saved=snapshot();viewportBegin();",
-    ),
-    (
+pub(crate) fn rollback(bindings: &str) -> Checked<String> {
+    crate::active::events::replace_once(
+        bindings,
         "function cacheRefuse(){",
         "function cacheRefuse(){viewportRollback();",
-    ),
-];
-const TURN_END: (&str, &str) = (
-    "turn.error=error;}return verdict;}",
-    "turn.error=error;}viewportEnd();return verdict;}",
-);
-pub(crate) fn finish(plan: &Plan, mut source: String) -> Checked<String> {
-    if !enabled(plan) {
-        return Ok(source);
-    }
-    let hook = crate::active::events::replace_once;
-    for &(from, to) in TURN_HOOKS {
-        source = hook(&source, from, to)?;
-    }
-    if !plan.facts.drawings.enabled() {
-        source = hook(&source, TURN_END.0, TURN_END.1)?;
-    }
-    Ok(source)
+    )
 }
+
 pub(crate) fn preserve(plan: &Plan, source: String, retire: &str, window: bool) -> Checked<String> {
     let platforms = crate::resource::sources::platforms(plan);
     if !platforms && !window {
@@ -256,11 +234,10 @@ pub(crate) fn preserve(plan: &Plan, source: String, retire: &str, window: bool) 
     } else {
         "const wanted=new Set(rows.map(row=>row.key));"
     };
-    let count = if plan.facts.development && platforms {
-        "$work.patchRows+=rows.length;$work.domScans+=old.size;"
-    } else {
-        ""
-    };
+    let count = pick(
+        plan.facts.development && platforms,
+        "$work.patchRows+=rows.length;$work.domScans+=old.size;",
+    );
     let reuse = platforms && !plan.facts.compared_rows.borrow().is_empty();
     let (open, close) = if reuse {
         ("if(!ordered&&old.size){", "}")
@@ -331,6 +308,42 @@ fn ordered(mut source: String) -> Checked<String> {
     Ok(source.replace(PLACE, &format!("if(ordered)continue;{PLACE}")))
 }
 const PLACE: &str = "if(node!==cursor)parent.insertBefore(node,cursor);";
+
+// A passive subtree can reuse its descriptor on the first platform turn.
+// Walk the baked elements once, leaving ranges, controls and metadata to
+// the keyed patcher. An unmatched descendant invalidates its ancestors.
+pub(crate) const COLD: &str = r#"
+function adopt(parent,rows){
+  let cursor=parent.firstElementChild;
+  function visit(rows){
+    let same=true;
+    for(const row of rows){
+      if(row.group){visit(row.children);same=false;continue;}
+      if(row.attrs?.['data-head']!==undefined){same=false;continue;}
+      while(cursor&&(!cursor.dataset.k||cursor.localName!==row.tag)){
+        if(cursor.dataset.k)same=false;
+        cursor=cursor.nextElementSibling;
+      }
+      const node=cursor;
+      if(!node)return false;
+      cursor=node.nextElementSibling;
+      const key=node.dataset.k;
+      if(key!==row.key)node.dataset.k=row.key;
+      /*control.adopt-site*/
+      const matches=row.children?adopt(node,row.children):node.textContent===String(row.text);
+      if(!matches||row.tag!=='div'||row.press||row.action||row.events||row.event||row.control||row.focus||
+          row.scrollFrame!==undefined||row.inert!==undefined||!coldMatch||
+          key!==row.key&&!row.key.startsWith(key+'[')){same=false;continue;}
+      let equal=true;
+      for(const name in row.attrs)if(Object.hasOwn(row.attrs,name)&&node.getAttribute(name)!==String(row.attrs[name])){equal=false;break;}
+      if(equal)node._row=row;
+      else same=false;
+    }
+    return same;
+  }
+  return visit(rows)&&!cursor;
+}
+"#;
 
 pub(crate) fn adopt_rows(plan: &Plan, development: bool, startup: bool) -> &'static str {
     if startup {
@@ -587,49 +600,43 @@ mod tests {
             crate::control_emission::ROW_PLACEMENT,
         )
         .unwrap();
-        assert!(dom(&plan, source.clone(), "").is_ok());
+        let render = |s| dom(&plan, s, "");
+        let generated = render(source.clone()).unwrap();
         for &(anchor, _) in DOM_HOOKS {
-            for value in [String::new(), anchor.repeat(2)] {
-                assert!(dom(&plan, source.replace(anchor, &value), "").is_err());
-            }
+            check_anchor(&source, anchor, render);
         }
-        let generated = dom(&plan, source.clone(), "").unwrap();
-        assert!(ordered(generated.clone()).is_ok());
         for anchor in ORDERED_HOOKS.iter().map(|h| h.0).chain([PLACE]) {
-            for replacement in [String::new(), anchor.repeat(2)] {
-                assert!(
-                    ordered(generated.replace(anchor, &replacement)).is_err(),
-                    "{anchor}"
-                );
-            }
+            check_anchor(&generated, anchor, ordered);
         }
-        assert!(preserve(&plan, generated.clone(), "", false).is_ok());
-        for value in [
-            String::new(),
-            "let cursor=viewportCursor(parent,parent.firstChild);".repeat(2),
-        ] {
-            assert!(preserve(
-                &plan,
-                generated.replace(
-                    "let cursor=viewportCursor(parent,parent.firstChild);",
-                    &value
-                ),
-                "",
-                false,
-            )
-            .is_err());
+        let cursor = "let cursor=viewportCursor(parent,parent.firstChild);";
+        check_anchor(&generated, cursor, |s| preserve(&plan, s, "", false));
+        for source in [include_str!("mutation.js"), include_str!("region-turn.js")] {
+            check_anchor(source, "/*control.adoption*/", |s| {
+                crate::control_emission::parts(&s, &[("adoption", COLD)])
+            });
         }
-        let source = include_str!("mutation.js");
-        let hooks = &[("adopt-rows", adopt_rows(&plan, false, false))];
-        let marker = "/*control.adopt-rows*/";
-        assert!(crate::control_emission::parts(source, hooks).is_ok());
-        for replacement in [String::new(), marker.repeat(2)] {
+    }
+
+    fn check_anchor(source: &str, anchor: &str, render: impl Fn(String) -> Checked<String>) {
+        render(source.to_owned()).unwrap();
+        for replacement in [String::new(), anchor.repeat(2)] {
             assert!(
-                crate::control_emission::parts(&source.replace(marker, &replacement), hooks)
-                    .is_err()
+                render(source.replace(anchor, &replacement)).is_err(),
+                "{anchor}"
             );
         }
     }
+
+    fn check_script(script: &str, expected: &str) {
+        let output = std::process::Command::new("bun")
+            .args(["-e", script])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), expected.is_empty(), "{message}");
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
+
     #[test]
     fn viewport_copies_only_own_attributes() {
         let check = r#"
@@ -657,17 +664,7 @@ if(JSON.stringify(writes)!=='[["data-k","now"],["changed","to"],["fresh","new"]]
                 FILL.replace("Object.hasOwn(prior,name)&&", ""),
             ),
         ] {
-            let output = std::process::Command::new("bun")
-                .args(["-e", &format!("{fill}{check}")])
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(
-                output.status.success(),
-                error.is_empty(),
-                "{error}: {stderr}"
-            );
-            assert!(stderr.contains(error), "{error}: {stderr}");
+            check_script(&format!("{fill}{check}"), error);
         }
     }
     #[test]
@@ -703,17 +700,7 @@ class Set extends globalThis.Set {
         ] {
             let check = "if(removed.join()!=='gone'||old.size!==3)throw Error('wrong survivors');";
             let script = format!("{RUNTIME}{fixture}{code}{check}");
-            let output = std::process::Command::new("bun")
-                .args(["-e", &script])
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(
-                output.status.success(),
-                error.is_empty(),
-                "{error}: {stderr}"
-            );
-            assert!(stderr.contains(error), "{error}: {stderr}");
+            check_script(&script, error);
         }
     }
     #[test]
@@ -748,16 +735,12 @@ viewportForget('viewport-list:0|k');viewportForget('viewport-list:1|k');assert.e
                 runtime,
                 check
             );
-            let output = std::process::Command::new("bun")
-                .args(["-e", &script])
-                .output()
-                .unwrap();
-            assert_eq!(
-                output.status.success(),
-                seed.is_empty(),
-                "{seed}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let error = if seed.is_empty() {
+                ""
+            } else {
+                "cache assertion"
+            };
+            check_script(&script, error);
         }
     }
     #[test]
@@ -880,13 +863,7 @@ if(!Object.is(back.children[0].x,0)||back.children[3]!==mixed.children[5])throw 
                 crate::bindings::EQUALITY,
                 crate::bindings::RUNTIME,
             );
-            let output = std::process::Command::new("bun")
-                .args(["-e", &script])
-                .output()
-                .unwrap();
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), expected.is_empty(), "{error}");
-            assert!(error.contains(expected), "{error}");
+            check_script(&script, expected);
         }
     }
     #[test]
@@ -945,13 +922,7 @@ if(see(all,1).children[3]===start.children[3])throw Error('retired');
             ),
         ] {
             let script = format!("{RUNTIME}{source}{check}");
-            let output = std::process::Command::new("bun")
-                .args(["-e", &script])
-                .output()
-                .unwrap();
-            let message = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), error.is_empty(), "{message}");
-            assert!(message.contains(error), "{error}: {message}");
+            check_script(&script, error);
         }
     }
 
@@ -960,17 +931,13 @@ if(see(all,1).children[3]===start.children[3])throw Error('retired');
         let compiled = contained_plan();
         let plan = Plan::new(&compiled);
         plan.facts.binding_graph.set(true);
-        let anchors = TURN_HOOKS
-            .iter()
-            .map(|(from, _)| *from)
-            .chain([TURN_END.0])
-            .collect::<Vec<_>>();
-        let source = anchors.join(";");
-        assert!(finish(&plan, source.clone()).is_ok());
-        for anchor in anchors {
-            for replacement in [String::new(), anchor.repeat(2)] {
-                assert!(finish(&plan, source.replace(anchor, &replacement)).is_err());
-            }
+        let source = crate::mutation::plan_transaction(&plan);
+        for anchor in ["const saved=snapshot();", "}schedule();return verdict;"] {
+            check_anchor(&source, anchor, |s| {
+                crate::resource::sources::wire(&plan, s, &Default::default(), false, false)
+            });
         }
+        let bindings = crate::bindings::runtime(false).unwrap();
+        check_anchor(&bindings, "function cacheRefuse(){", |s| rollback(&s));
     }
 }

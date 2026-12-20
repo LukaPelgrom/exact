@@ -56,6 +56,8 @@ fn seeded_held_engine_preserves_the_tail_through_close() {
         .unwrap();
     queue.post(Event::Back).unwrap();
     queue.post(Event::Paint(view)).unwrap();
+    #[cfg(feature = "documents")]
+    queue.post(Event::Save).unwrap();
     queue.post(Event::Close).unwrap();
     for i in 1..total {
         if i % TURN == 0 {
@@ -75,6 +77,8 @@ fn seeded_held_engine_preserves_the_tail_through_close() {
     );
     assert!(matches!(events.try_recv(), Ok(Event::Back)));
     assert!(matches!(events.try_recv(), Ok(Event::Paint(v)) if v == view));
+    #[cfg(feature = "documents")]
+    assert!(matches!(events.try_recv(), Ok(Event::Save)));
     assert!(matches!(events.try_recv(), Ok(Event::Close)));
     assert!(events.try_recv().is_err());
     assert_eq!(queue.waiting.capacity(), 0);

@@ -124,12 +124,13 @@ impl CollectionPlan {
         let inner = plan.declaration().sites.visits();
         partition.validate(&plan)?;
         plan.account = Some(*partition);
-        let mut settings = Writer::default();
+        let mut settings = Writer::with_capacity(8);
         partition.write_fields(&mut settings);
-        let mut frame = Writer::default();
+        let settings = settings.into_vec();
+        let mut frame = Writer::with_capacity(20 + settings.len() + origin.len());
         frame.bytes(MAGIC);
         frame.u64(ACCOUNT_ORIGIN_DIGEST);
-        let blocks = [settings.into_vec(), origin];
+        let blocks = [settings, origin];
         for index in ACCOUNT_BLOCK_ORDER {
             let part = &blocks[index];
             frame.u32(account_length(&plan, part.len())?);
@@ -200,10 +201,16 @@ impl Plan {
     /// The answer boundary in resource order, or an empty vector when no
     /// resource is account-scoped.
     pub fn resource_sources(&self) -> Vec<ResourceSource> {
-        if !self.needs_account_classification() {
+        if self.resources.is_empty() {
             return Vec::new();
         }
-        self.classify_account_resources(self.credentialed_fetches().collect())
+        let mut credentialed: Vec<&str> = self.credentialed_fetches().collect();
+        if credentialed.is_empty() && self.account_call().is_none() {
+            return Vec::new();
+        }
+        credentialed.sort_unstable();
+        credentialed.dedup();
+        self.classify_account_resources(&credentialed)
     }
 
     fn credentialed_fetches(&self) -> impl Iterator<Item = &str> {
@@ -219,10 +226,9 @@ impl Plan {
             .map(|row| self.str(self.sources[row.source.0 as usize].name))
     }
 
-    fn classify_account_resources(
-        &self,
-        credentialed: alloc::collections::BTreeSet<&str>,
-    ) -> Vec<ResourceSource> {
+    fn classify_account_resources(&self, credentialed: &[&str]) -> Vec<ResourceSource> {
+        let is_credentialed =
+            |name: &str| !credentialed.is_empty() && credentialed.binary_search(&name).is_ok();
         let mut sources: Vec<_> = self
             .resources
             .iter()
@@ -232,7 +238,7 @@ impl Plan {
                     ResourceSource::Ordinary if crate::is_account_source(name) => {
                         ResourceSource::Account
                     }
-                    ResourceSource::Ordinary if credentialed.contains(name) => {
+                    ResourceSource::Ordinary if is_credentialed(name) => {
                         ResourceSource::CredentialedFetch
                     }
                     source => source,
@@ -255,12 +261,14 @@ impl Plan {
         // Each region is one node: its subject, read where an item, a binding
         // or a position of its frame is read.
         let regions = actions + self.actions.len();
-        let mut dependents = vec![Vec::new(); regions + self.regions.len()];
-        let mut scoped_nodes = vec![false; dependents.len() - derives];
+        let total_nodes = regions + self.regions.len();
+        let mut scoped_nodes = vec![false; total_nodes - derives];
+        let mut raw_edges: Vec<(u32, u32)> = Vec::new();
+        let mut code_reader = self.code.reader();
         let reply = |m: u32| slots + self.mutation(MutationsId(m)).slot.0 as usize;
         for (i, row) in self.actions.iter().enumerate() {
-            let bytes = self.code(row.body);
-            let mut reader = Reader::new(bytes);
+            let bytes = code_reader.get(row.body).expect("validated code range");
+            let mut reader = Reader::new(&bytes);
             let mut visits = 0;
             while !reader.is_empty() {
                 let pc = reader.position();
@@ -270,11 +278,11 @@ impl Plan {
                 if op != Opcode::Send {
                     continue;
                 }
-                let slot = reply(word(bytes, pc + 1));
-                dependents[actions + i].push(slot);
+                let slot = reply(word(&bytes, pc + 1));
+                raw_edges.push(((actions + i) as u32, slot as u32));
                 // The host's reply is account data whatever the arguments read.
-                let name = self.str(StrId(word(bytes, pc + 5)));
-                if (crate::is_account_source(name) || credentialed.contains(name))
+                let name = self.str(StrId(word(&bytes, pc + 5)));
+                if (crate::is_account_source(name) || is_credentialed(name))
                     && !core::mem::replace(&mut scoped_nodes[slot - derives], true)
                 {
                     scoped.push(slot);
@@ -287,9 +295,9 @@ impl Plan {
         // A code unit owned by an arm reads the frames of the regions around
         // it: an item, a binding or a position `depth` frames out is a read of
         // that region's node. Each unit is scanned once.
-        let mut edges = |dependent, code, owner: Option<crate::ArmsId>| {
-            let bytes = self.code(code);
-            let mut reader = Reader::new(bytes);
+        let mut edges = |dependent: usize, code, owner: Option<crate::ArmsId>| {
+            let bytes = code_reader.get(code).expect("validated code range");
+            let mut reader = Reader::new(&bytes);
             let mut visits = 0;
             while !reader.is_empty() {
                 let pc = reader.position();
@@ -298,10 +306,10 @@ impl Plan {
                 };
                 let read = match (op, op.operands()) {
                     (Opcode::Refresh | Opcode::MoreResource | Opcode::RetryResource, _) => continue,
-                    (_, [Operand::Idx("resources")]) => word(bytes, pc + 1) as usize,
-                    (_, [Operand::Idx("derives")]) => derives + word(bytes, pc + 1) as usize,
-                    (Opcode::LoadSlot, _) => slots + word(bytes, pc + 1) as usize,
-                    (_, [Operand::Idx("mutations")]) => reply(word(bytes, pc + 1)),
+                    (_, [Operand::Idx("resources")]) => word(&bytes, pc + 1) as usize,
+                    (_, [Operand::Idx("derives")]) => derives + word(&bytes, pc + 1) as usize,
+                    (Opcode::LoadSlot, _) => slots + word(&bytes, pc + 1) as usize,
+                    (_, [Operand::Idx("mutations")]) => reply(word(&bytes, pc + 1)),
                     (Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex, _) => {
                         let mut arm = owner;
                         for _ in 0..u16::from_le_bytes([bytes[pc + 1], bytes[pc + 2]]) {
@@ -314,7 +322,7 @@ impl Plan {
                     }
                     _ => continue,
                 };
-                dependents[read].push(dependent);
+                raw_edges.push((read as u32, dependent as u32));
             }
         };
         for (i, row) in self.regions.iter().enumerate() {
@@ -368,6 +376,14 @@ impl Plan {
                 edges(action, row.key, None);
             }
         }
+        #[cfg(not(exact_literal_timers))]
+        for row in &self.timer_delays {
+            edges(
+                actions + self.timer(row.timer).action.0 as usize,
+                row.delay,
+                None,
+            );
+        }
         for row in self.sequences.iter() {
             let Some(ended) = row.ended else {
                 continue;
@@ -391,24 +407,46 @@ impl Plan {
             }
         }
         for (i, row) in self.actions.iter().enumerate() {
-            dependents[actions + i].extend(
+            let src = (actions + i) as u32;
+            raw_edges.extend(
                 row.writes
                     .iter()
-                    .map(|write| slots + self.write(write).slot.0 as usize),
+                    .map(|write| (src, (slots + self.write(write).slot.0 as usize) as u32)),
             );
         }
         for row in self.mutations.iter() {
             if let Some(then) = row.then {
-                dependents[slots + row.slot.0 as usize].push(actions + then.0 as usize);
+                raw_edges.push((
+                    (slots + row.slot.0 as usize) as u32,
+                    (actions + then.0 as usize) as u32,
+                ));
             }
         }
         for (i, row) in self.resources.iter().enumerate() {
             if let Some(placeholder) = row.placeholder {
-                dependents[placeholder.0 as usize].push(i);
+                raw_edges.push((placeholder.0, i as u32));
             }
         }
+        // Count into the end offsets, then fill backwards so the same offsets
+        // give each node's start and its dependents keep their encounter order.
+        let mut offsets = vec![0usize; total_nodes + 1];
+        for &(src, _) in &raw_edges {
+            offsets[src as usize] += 1;
+        }
+        for i in 1..=total_nodes {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut targets = vec![0u32; raw_edges.len()];
+        for (src, dst) in raw_edges.into_iter().rev() {
+            let start = &mut offsets[src as usize];
+            *start -= 1;
+            targets[*start] = dst;
+        }
         while let Some(row) = scoped.pop() {
-            for &i in &dependents[row] {
+            let start = offsets[row];
+            let end = offsets[row + 1];
+            for &dst in &targets[start..end] {
+                let i = dst as usize;
                 if let Some(source) = sources.get_mut(i) {
                     if !source.account_scoped() {
                         *source = ResourceSource::AccountDependent {
@@ -439,12 +477,13 @@ impl Plan {
             && !self.mutations.is_empty()
             && self.strings.iter().any(crate::is_account_source)
         {
+            let mut code_reader = self.code.reader();
             self.each_code(&mut |code| {
                 if found.is_some() {
                     return;
                 }
-                let bytes = self.code(code);
-                let mut reader = Reader::new(bytes);
+                let bytes = code_reader.get(code).expect("validated code range");
+                let mut reader = Reader::new(&bytes);
                 let mut visits = 0;
                 while !reader.is_empty() {
                     let pc = reader.position();
@@ -452,7 +491,7 @@ impl Plan {
                         break;
                     };
                     if op == Opcode::Send {
-                        let name = self.str(StrId(word(bytes, pc + 5)));
+                        let name = self.str(StrId(word(&bytes, pc + 5)));
                         if crate::is_account_source(name) {
                             found = Some(name);
                             break;

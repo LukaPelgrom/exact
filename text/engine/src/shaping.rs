@@ -30,34 +30,51 @@ pub enum Joining {
     WholeRun,
 }
 pub fn runs_glyph_equal(a: &ShapedRun, b: &ShapedRun) -> bool {
+    let key = |g: &Glyph| {
+        (
+            g.id,
+            g.cluster,
+            g.advance.to_bits(),
+            g.x_offset.to_bits(),
+            g.y_offset.to_bits(),
+        )
+    };
     a.font == b.font
         && a.glyphs.len() == b.glyphs.len()
-        && a.glyphs.iter().zip(&b.glyphs).all(|(a, b)| {
-            a.id == b.id
-                && a.cluster == b.cluster
-                && a.advance.to_bits() == b.advance.to_bits()
-                && a.x_offset.to_bits() == b.x_offset.to_bits()
-                && a.y_offset.to_bits() == b.y_offset.to_bits()
-        })
+        && a.glyphs
+            .iter()
+            .zip(&b.glyphs)
+            .all(|(x, y)| key(x) == key(y))
 }
-pub fn joining_run(run: &Run) -> bool {
+
+/// The cursive scripts in CSS Text 3 Appendix D.
+fn cursive(run: &Run) -> bool {
     use exact_text_tables::Script::*;
     matches!(
         run.script,
-        Arabic
-            | Syriac
-            | Mongolian
-            | Nko
-            | Mandaic
-            | PhagsPa
-            | Manichaean
-            | PsalterPahlavi
-            | Adlam
-            | HanifiRohingya
-            | Sogdian
-            | OldUyghur
+        Arabic | HanifiRohingya | Mandaic | Mongolian | Nko | PhagsPa | Syriac
     )
 }
+
+pub fn joining_run(run: &Run) -> bool {
+    use exact_text_tables::Script::*;
+    cursive(run)
+        || matches!(
+            run.script,
+            Manichaean | PsalterPahlavi | Adlam | Sogdian | OldUyghur
+        )
+}
+
+/// CSS Text 3 §7.2.1 suppresses spacing even between unjoined cursive letters.
+pub(crate) fn letter_spaced(run: &Run, base: char) -> bool {
+    if cursive(run) {
+        return matches!(base, ' ' | '\u{a0}');
+    }
+    // A standalone variation selector or combining grapheme joiner takes no gap.
+    !hidden(base)
+        && !matches!(base, '\u{34f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 /// A format character that has no glyph of its own on a line.
 pub fn hidden(c: char) -> bool {
     matches!(c,'\u{ad}'|'\u{200b}'|'\u{2060}'|'\u{feff}'|'\u{61c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
@@ -81,6 +98,43 @@ pub fn isolated(
     IsolatedShape::new(run, style, range.clone(), range, edges).finish(shaper, text)
 }
 
+fn plain_request<'a>(
+    text: &'a ShapeParagraph,
+    run: &Run,
+    style: &TextStyle,
+    range: &Range<usize>,
+    font: FontId,
+) -> ShapeRequest<'a> {
+    ShapeRequest {
+        paragraph: text.as_str(),
+        shared: Some(text),
+        context: range.clone(),
+        target: range.clone(),
+        font,
+        features: style.font.features,
+        level: run.level,
+        script: Script(run.script as u32),
+        lang: style.lang,
+    }
+}
+
+async fn has_no_hidden(slice: &str, work: &mut crate::work::Work) -> bool {
+    for (i, chunk) in slice.as_bytes().chunks(256).enumerate() {
+        if !chunk.is_ascii() {
+            // Every preceding chunk was ASCII, so this is a scalar boundary.
+            for ch in slice[i * 256..].chars() {
+                charge!(work);
+                if hidden(ch) {
+                    return false;
+                }
+            }
+            break;
+        }
+        charge_chunk!(work, chunk.len());
+    }
+    true
+}
+
 pub(crate) async fn isolated_steps(
     shaper: &mut dyn Shaper,
     text: &ShapeParagraph,
@@ -90,35 +144,34 @@ pub(crate) async fn isolated_steps(
     edges: Edges,
     work: &mut crate::work::Work,
 ) -> Result<ShapedRun, ShapeFailure> {
-    // Fast synchronous path avoiding per-character/per-glyph state-machine
-    // transitions when there are no virtual joiners or hidden format controls.
-    if !work.can_wait_for_shaping && !edges.join_start && !edges.join_end {
+    if !edges.join_start && !edges.join_end {
         if let Some(slice) = text.as_str().get(range.clone()) {
-            let has_hidden = !slice.is_ascii() && slice.chars().any(hidden);
-            if !has_hidden {
+            if has_no_hidden(slice, work).await {
                 let mut font = run.font;
                 for attempt in 0..2 {
-                    let request = ShapeRequest {
-                        paragraph: text.as_str(),
-                        shared: Some(text),
-                        context: range.clone(),
-                        target: range.clone(),
-                        font,
-                        features: style.font.features,
-                        level: run.level,
-                        script: Script(run.script as u32),
-                        lang: style.lang,
-                    };
+                    let request = plain_request(text, run, style, &range, font);
                     if !request.is_valid() {
                         return Err(ShapeFailure::InvalidReply);
                     }
-                    let reply = shaper.shape(&request);
-                    let mut previous = None;
-                    for glyph in &reply.glyphs {
-                        if !request.accepts_glyph(glyph, previous) {
-                            return Err(ShapeFailure::InvalidReply);
+                    let reply = loop {
+                        charge!(work);
+                        if !work.can_wait_for_shaping {
+                            break shaper.shape(&request);
                         }
-                        previous = Some(glyph.cluster);
+                        match shaper.poll_shape(&request) {
+                            Poll::Ready(reply) => break reply,
+                            Poll::Pending => crate::work::checkpoint().await,
+                        }
+                    };
+                    let mut previous = None;
+                    for chunk in reply.glyphs.chunks(256) {
+                        charge_chunk!(work, chunk.len());
+                        for glyph in chunk {
+                            if !request.accepts_glyph(glyph, previous) {
+                                return Err(ShapeFailure::InvalidReply);
+                            }
+                            previous = Some(glyph.cluster);
+                        }
                     }
                     if attempt == 0 && reply.font != font {
                         font = reply.font;
@@ -161,6 +214,18 @@ pub(crate) async fn collect_request(
     edges: Edges,
     work: &mut crate::work::Work,
 ) {
+    if !edges.join_start && !edges.join_end {
+        if let Some(slice) = text.as_str().get(range.clone()) {
+            let request = plain_request(text, run, style, &range, run.font);
+            if !request.is_valid() {
+                return;
+            }
+            if has_no_hidden(slice, work).await {
+                collector.collect(&request);
+                return;
+            }
+        }
+    }
     let mut shape = IsolatedShape::new(run, style, range.clone(), range, edges);
     loop {
         charge!(work);
@@ -215,7 +280,7 @@ pub(crate) struct IsolatedShape {
     buffer: Option<ShapeBuffer>,
     substituted: bool,
     reply: Option<ShapedRun>,
-    projected: Vec<Glyph>,
+    write: usize,
 }
 
 impl IsolatedShape {
@@ -240,7 +305,7 @@ impl IsolatedShape {
             buffer: None,
             substituted: false,
             reply: None,
-            projected: Vec::new(),
+            write: 0,
         }
     }
 
@@ -362,29 +427,33 @@ impl IsolatedShape {
                     return Poll::Ready(Ok(self.reply.take().unwrap()));
                 } else {
                     self.cursor = 0;
+                    self.write = 0;
                     self.stage = ShapeStage::Project;
                 }
             }
             ShapeStage::Project => {
-                let reply = self.reply.as_ref().unwrap();
+                let reply = self.reply.as_mut().unwrap();
                 if let Some(glyph) = reply.glyphs.get(self.cursor) {
+                    let (idx, byte) = (self.cursor, glyph.cluster);
                     self.cursor += 1;
-                    let byte = glyph.cluster;
-                    let source = self.buffer.as_ref().map_or(Some(byte), |buffer| {
-                        buffer.sources[byte as usize].map(|byte| byte.get() - 1)
+                    let src = self.buffer.as_ref().map_or(Some(byte), |b| {
+                        b.sources[byte as usize].map(|n| n.get() - 1)
                     });
-                    if let Some(source) =
-                        source.filter(|&source| self.selected.contains(&(source as usize)))
-                    {
-                        let mut glyph = glyph.clone();
-                        glyph.cluster = source;
-                        self.projected.push(glyph);
+                    if let Some(source) = src.filter(|&s| self.selected.contains(&(s as usize))) {
+                        if self.write != idx {
+                            reply.glyphs[self.write] = reply.glyphs[idx].clone();
+                        }
+                        reply.glyphs[self.write].cluster = source;
+                        self.write += 1;
                     }
                 } else {
                     let mut reply = self.reply.take().unwrap();
-                    reply.glyphs = core::mem::take(&mut self.projected).into_boxed_slice();
-                    reply.unsafe_to_break = None;
-                    reply.unsafe_to_concat = None;
+                    if self.write < reply.glyphs.len() {
+                        let mut v = reply.glyphs.into_vec();
+                        v.truncate(self.write);
+                        reply.glyphs = v.into_boxed_slice();
+                    }
+                    (reply.unsafe_to_break, reply.unsafe_to_concat) = (None, None);
                     return Poll::Ready(Ok(reply));
                 }
             }
@@ -429,36 +498,40 @@ impl SafeBits {
         if n == 0 {
             return Self::AllUnsafe;
         }
-        let mut all_safe = n == cluster_count;
-        let mut any_safe = false;
-        for i in 0..n {
-            let safe = !b[i] && !c[i];
-            all_safe &= safe;
-            any_safe |= safe;
-        }
-        if !any_safe {
-            return Self::AllUnsafe;
-        }
-        if all_safe {
-            return Self::AllSafe;
-        }
         if n <= 64 {
-            let mut word = 0u64;
-            for i in 0..n {
-                if !b[i] && !c[i] {
-                    word |= 1u64 << i;
-                }
-            }
-            Self::Inline(word)
-        } else {
-            let mut words = vec![0u64; n.div_ceil(64)];
-            for i in 0..n {
-                if !b[i] && !c[i] {
-                    words[i >> 6] |= 1u64 << (i & 63);
-                }
-            }
-            Self::Heap(words.into_boxed_slice())
+            let w = (0..n).fold(0u64, |w, i| w | (u64::from(!b[i] && !c[i]) << i));
+            return match w {
+                0 => Self::AllUnsafe,
+                w if n == cluster_count && w == (u64::MAX >> (64 - n)) => Self::AllSafe,
+                w => Self::Inline(w),
+            };
         }
+        // A long uniform run needs only the tag. Allocate words once we
+        // have seen both kinds of boundary or an incomplete safety map.
+        let safe = |i: usize| !b[i] && !c[i];
+        let first = safe(0);
+        let prefix = (1..n).find(|&i| safe(i) != first).unwrap_or(n);
+        if prefix == n {
+            if !first {
+                return Self::AllUnsafe;
+            }
+            if n == cluster_count {
+                return Self::AllSafe;
+            }
+        }
+        let mut words = vec![0u64; n.div_ceil(64)];
+        if first {
+            words[..prefix / 64].fill(u64::MAX);
+            if prefix % 64 != 0 {
+                words[prefix / 64] = (1 << (prefix % 64)) - 1;
+            }
+        }
+        for i in prefix..n {
+            if safe(i) {
+                words[i / 64] |= 1 << (i % 64);
+            }
+        }
+        Self::Heap(words.into_boxed_slice())
     }
 
     #[inline]
@@ -581,12 +654,15 @@ impl CachedRun {
     }
     fn glyph_range(&self, range: Range<usize>) -> Range<usize> {
         let gs = &self.glyphs;
+        if range == self.run.bytes {
+            return 0..gs.len();
+        }
         if self.run.level.0 & 1 == 0 {
-            gs.partition_point(|g| (g.cluster as usize) < range.start)
-                ..gs.partition_point(|g| (g.cluster as usize) < range.end)
+            let start = gs.partition_point(|g| (g.cluster as usize) < range.start);
+            start..start + gs[start..].partition_point(|g| (g.cluster as usize) < range.end)
         } else {
-            gs.partition_point(|g| g.cluster as usize >= range.end)
-                ..gs.partition_point(|g| g.cluster as usize >= range.start)
+            let start = gs.partition_point(|g| g.cluster as usize >= range.end);
+            start..start + gs[start..].partition_point(|g| g.cluster as usize >= range.start)
         }
     }
     pub fn on_line(
@@ -599,11 +675,9 @@ impl CachedRun {
         edges: Edges,
     ) -> Result<ShapedRun, ShapeFailure> {
         match self.line_source(style, range, joining, edges, shaper.capabilities()) {
-            LineSource::Cached(indices) => Ok(ShapedRun {
-                font: self.font,
-                glyphs: self.glyphs[indices].into(),
-                unsafe_to_break: None,
-                unsafe_to_concat: None,
+            LineSource::Cached(r) => Ok(ShapedRun {
+                glyphs: self.glyphs[r].into(),
+                ..empty_run(self.font)
             }),
             LineSource::Shape(shape) => shape.finish(shaper, text),
         }
@@ -618,10 +692,10 @@ impl CachedRun {
         caps: ShaperCapabilities,
     ) -> LineSource {
         let whole = joining == Joining::WholeRun && (edges.join_start || edges.join_end);
-        let left_safe = range.start == self.run.bytes.start
-            || caps.unsafe_to_break && caps.unsafe_to_concat && self.safe_at(range.start);
-        let right_safe = range.end == self.run.bytes.end
-            || caps.unsafe_to_break && caps.unsafe_to_concat && self.safe_at(range.end);
+        let (start, end) = (self.run.bytes.start, self.run.bytes.end);
+        let ok = |b: usize| caps.unsafe_to_break && caps.unsafe_to_concat && self.safe_at(b);
+        let left_safe = range.start == start || ok(range.start);
+        let right_safe = range.end == end || ok(range.end);
         if !edges.hyphen
             && (left_safe || whole && edges.join_start)
             && (right_safe || whole && edges.join_end)
@@ -641,15 +715,16 @@ impl CachedRun {
             } else {
                 range.end
             };
+            let edges = Edges {
+                hyphen: edges.hyphen,
+                ..Default::default()
+            };
             return LineSource::Shape(IsolatedShape::new(
                 &self.run,
                 style,
                 start..end,
                 range,
-                Edges {
-                    hyphen: edges.hyphen,
-                    ..Default::default()
-                },
+                edges,
             ));
         }
         LineSource::Shape(IsolatedShape::new(

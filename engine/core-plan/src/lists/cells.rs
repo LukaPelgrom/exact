@@ -1,16 +1,28 @@
 //! A cells list supplies the padding its row's author left unsaid. Compile that
 //! decision against the host's metric column once for each row declaration.
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 use crate::{RegionLinks, StyleColumn};
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, vec::Vec};
 use core::any::Any;
 use exact_core::keyed::tree::Node;
 use exact_core::scene_delta::Field;
-use exact_core::style_ir::{StyleOperand, StylePropId as P, StyleRule, StyleValue};
+use exact_core::style_ir::{StylePropId as P, StyleRule, StyleValue};
 use exact_core_eval::Trap;
+
+// The same bits select the static rules and the fields of each rendered occurrence.
+const DEFAULTS: [(u8, StyleId, P); 4] = [
+    (1, StyleId::FlexShrink, P::SHRINK),
+    (2, StyleId::PaddingLeft, P::PAD_LEFT),
+    (4, StyleId::PaddingRight, P::PAD_RIGHT),
+    (8, StyleId::BoxSizing, P::BOX_SIZING),
+];
+const MASK_PAD_ALL: u8 = 0b1110;
+
+fn properties(mask: u8) -> impl Iterator<Item = P> {
+    DEFAULTS
+        .into_iter()
+        .filter_map(move |(bit, _, prop)| (mask & bit != 0).then_some(prop))
+}
 
 pub(crate) fn pads_rows(p: &Plan, parent: NodesId) -> bool {
     bindings(p, parent).any(|b| {
@@ -18,67 +30,64 @@ pub(crate) fn pads_rows(p: &Plan, parent: NodesId) -> bool {
     })
 }
 
-fn defaults(
-    p: &Plan,
-    id: NodesId,
-    column: StyleColumn,
-    parent: Option<NodesId>,
-) -> Vec<(P, Value)> {
-    let n = p.node(id);
-    let Some(parent) = parent.filter(|&id| p.node(id).node_type == NodeType::List as u8) else {
-        return Vec::new();
-    };
-    let written = |style| {
-        bindings(p, id).any(|b| b.written && b.kind == BindingKind::Style && b.id == style as u16)
-    };
-    let mut out = Vec::new();
-    if enabled(p, parent) && fallback_eager(p, parent) && !written(StyleId::FlexShrink) {
-        out.push((P::SHRINK, Value::Number(0.0)));
-    }
-    if column == StyleColumn::Terminal
-        || !pads_rows(p, parent)
-        || n.node_type == NodeType::TextInput as u8
-        || n.node_type == NodeType::Control as u8 && !crate::sites::button(p, &n)
-    {
-        return out;
-    }
-    let Some(inset) = crate::vocab::list_row_inset(column) else {
-        return out;
-    };
-    let padding = Value::Number(f64::from(inset));
-    for (style, prop, v) in [
-        (StyleId::PaddingLeft, P::PAD_LEFT, padding.clone()),
-        (StyleId::PaddingRight, P::PAD_RIGHT, padding),
-        (StyleId::BoxSizing, P::BOX_SIZING, Value::str("border-box")),
-    ] {
-        if !written(style) {
-            out.push((prop, v));
-        }
-    }
-    out
+fn parent_flags(p: &Plan, parent: NodesId, host: &crate::Links, has_inset: bool) -> u8 {
+    u8::from(enabled(p, parent) && fallback_eager(p, parent, host))
+        | (u8::from(has_inset && pads_rows(p, parent)) * MASK_PAD_ALL)
 }
 
-pub(crate) fn rules(p: &Plan, id: NodesId, column: StyleColumn, out: &mut Vec<StyleRule>) {
-    for (property, value) in defaults(p, id, column, p.layout_parent(&p.node(id))) {
-        let v = match value {
-            Value::Number(n) if property == P::SHRINK => StyleValue::Factor((n as f32).to_bits()),
-            Value::Number(n) => StyleValue::Length((n * 64.) as i32),
-            _ => StyleValue::Keyword(1),
+fn node_mask(p: &Plan, id: NodesId, mut mask: u8) -> u8 {
+    let n = p.node(id);
+    if n.node_type == NodeType::TextInput as u8
+        || (n.node_type == NodeType::Control as u8 && !crate::sites::button(p, &n))
+    {
+        mask &= !MASK_PAD_ALL;
+    }
+    for b in bindings(p, id).filter(|b| b.written && b.kind == BindingKind::Style) {
+        if let Some((bit, _, _)) = DEFAULTS.iter().find(|(_, style, _)| *style as u16 == b.id) {
+            mask &= !bit;
+        }
+    }
+    mask
+}
+
+fn host_inset(host: &crate::Links) -> Option<f64> {
+    let col = host.style_column.unwrap_or(StyleColumn::Web);
+    if col == StyleColumn::Terminal {
+        return None;
+    }
+    crate::vocab::list_row_inset(col).map(f64::from)
+}
+
+pub(crate) fn rules(p: &Plan, id: NodesId, host: &crate::Links, out: &mut Vec<StyleRule>) {
+    let Some(parent) = p
+        .layout_parent(&p.node(id))
+        .filter(|&pid| p.node(pid).node_type == NodeType::List as u8)
+    else {
+        return;
+    };
+    let inset = host_inset(host);
+    let mask = node_mask(p, id, parent_flags(p, parent, host, inset.is_some()));
+    for property in properties(mask) {
+        let value = match property {
+            P::SHRINK => StyleValue::Factor(0.0f32.to_bits()),
+            P::BOX_SIZING => StyleValue::Keyword(1),
+            _ => StyleValue::Length((inset.unwrap_or(0.0) * 64.) as i32),
         };
-        out.push(StyleRule {
-            selector: Default::default(),
-            specificity: 0,
-            order: out.len() as u32,
-            property,
-            operand: StyleOperand::Implied(v),
-        });
+        crate::tags::implied(out, property, value);
     }
 }
+
+fn mask_for(fields: &[(u32, u8)], id: u32) -> Option<u8> {
+    let at = fields.binary_search_by_key(&id, |&(d, _)| d).ok()?;
+    Some(fields[at].1)
+}
+
 type Program = Box<dyn Any>;
 struct Cells {
     program: Program,
     links: RegionLinks,
-    fields: BTreeMap<u32, Vec<(P, Value)>>,
+    inset: f64,
+    fields: Box<[(u32, u8)]>,
 }
 impl Cells {
     fn get(program: &dyn Any) -> Result<&Self, Trap> {
@@ -86,12 +95,15 @@ impl Cells {
     }
     fn apply(&self, nodes: &mut [Node<Value>]) {
         for node in nodes {
-            if let Some(fields) = self.fields.get(&node.declaration) {
-                node.fields.extend(
-                    fields
-                        .iter()
-                        .map(|(prop, v)| (Field::Style(*prop, false), Some(v.clone()))),
-                );
+            if let Some(mask) = mask_for(&self.fields, node.declaration) {
+                for prop in properties(mask) {
+                    let value = match prop {
+                        P::SHRINK => Value::Number(0.0),
+                        P::BOX_SIZING => Value::str("border-box"),
+                        _ => Value::Number(self.inset),
+                    };
+                    node.fields.push((Field::Style(prop, false), Some(value)));
+                }
             }
             self.apply(&mut node.children);
         }
@@ -101,35 +113,48 @@ impl Cells {
 pub(crate) fn authored(program: &dyn Any) -> &dyn Any {
     program
         .downcast_ref::<Cells>()
-        .map_or(program, |cells| cells.program.as_ref())
+        .map_or(program, |c| c.program.as_ref())
 }
 
 /// A region's original entries continue to render the authored bindings. Only
 /// a region with a cell row links this final application of its implied fields.
 pub(crate) fn select(
     p: &Plan,
-    column: StyleColumn,
+    host: &crate::Links,
     mut links: RegionLinks,
     program: Program,
 ) -> (RegionLinks, Program) {
+    let inset = host_inset(host);
+    let mut lists = Vec::new();
+    for (i, node) in p.nodes.iter().enumerate() {
+        if node.node_type == NodeType::List as u8 {
+            let mask = parent_flags(p, NodesId(i as u32), host, inset.is_some());
+            if mask != 0 {
+                lists.push((i as u32, mask));
+            }
+        }
+    }
+    if lists.is_empty() {
+        return (links, program);
+    }
     let parent = p.layout_parents();
-    let fields = p
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.arm.is_some())
-        .filter_map(|(i, node)| {
-            let values = defaults(p, NodesId(i as u32), column, parent(&node));
-            (!values.is_empty()).then_some((i as u32, values))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut fields = Vec::new();
+    for (i, node) in p.nodes.iter().enumerate().filter(|(_, n)| n.arm.is_some()) {
+        if let Some(mask) = parent(&node).and_then(|id| mask_for(&lists, id.0)) {
+            let mask = node_mask(p, NodesId(i as u32), mask);
+            if mask != 0 {
+                fields.push((i as u32, mask));
+            }
+        }
+    }
     if fields.is_empty() {
         return (links, program);
     }
     let cells = Box::new(Cells {
         program,
         links,
-        fields,
+        inset: inset.unwrap_or(0.0),
+        fields: fields.into_boxed_slice(),
     });
     links.render = |erased, p, scope, previous, writes, hook| {
         let cells = Cells::get(erased)?;

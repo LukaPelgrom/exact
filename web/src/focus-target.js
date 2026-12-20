@@ -81,7 +81,7 @@ function focusById(id,key/*control.target-arg*/){
   const node=nodes.values().next().value;
   for(let parent=node;;parent=parent.parentElement){
     if(parent.hasAttribute('inert')){/*control.focus-inert*/}
-    if(parent.getAttribute('aria-hidden')==='true'){/*control.focus-hidden*/}
+    if(/*control.check-aria*/parent.getAttribute('aria-hidden')==='true'){/*control.focus-hidden*/}
     if(parent===r)break;
   }
   /*control.target-action*/node.focus?.();

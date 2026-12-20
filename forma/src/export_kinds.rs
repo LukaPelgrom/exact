@@ -115,39 +115,48 @@ fn keyword_curve(e: &str) -> Option<[f64; 4]> {
 /// A `cubic-bezier(…)`'s four numbers.
 fn bezier(e: &str) -> Option<[f64; 4]> {
     let inner = e.trim().strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-    let n: Vec<f64> = inner
-        .split(',')
-        .map(|p| exact_num::parse_f64(p.trim()).ok())
-        .collect::<Option<_>>()?;
-    <[f64; 4]>::try_from(n).ok()
+    let mut parts = inner.split(',');
+    let a = exact_num::parse_f64(parts.next()?.trim()).ok()?;
+    let b = exact_num::parse_f64(parts.next()?.trim()).ok()?;
+    let c = exact_num::parse_f64(parts.next()?.trim()).ok()?;
+    let d = exact_num::parse_f64(parts.next()?.trim()).ok()?;
+    parts.next().is_none().then_some([a, b, c, d])
 }
 
-/// A family stack's members without their quotes.
-fn members(stack: &str) -> Vec<String> {
-    let (mut out, mut start, mut quote) = (Vec::new(), 0, None);
+/// `members` as one string or a list, as DTCG's `fontFamily` takes them.
+fn family_json(stack: &str) -> Json {
+    let (mut first, mut rest, mut start, mut quote): (
+        Option<String>,
+        Vec<Json>,
+        usize,
+        Option<char>,
+    ) = (None, Vec::new(), 0, None);
+    let mut push = |seg: &str| {
+        let s = seg.trim().trim_matches(['"', '\'']).to_string();
+        if let Some(prev) = first.take() {
+            rest.push(Json::String(prev));
+            rest.push(Json::String(s));
+        } else if rest.is_empty() {
+            first = Some(s);
+        } else {
+            rest.push(Json::String(s));
+        }
+    };
     for (i, c) in stack.char_indices() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (None, '"' | '\'') => quote = Some(c),
             (None, ',') => {
-                out.push(&stack[start..i]);
+                push(&stack[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    out.push(&stack[start..]);
-    out.into_iter()
-        .map(|m| m.trim().trim_matches(['"', '\'']).to_string())
-        .collect()
-}
-
-/// `members` as one string or a list, as DTCG's `fontFamily` takes them.
-fn family_json(stack: &str) -> Json {
-    let m = members(stack);
-    match m.len() {
-        1 => json!(m[0]),
-        _ => json!(m),
+    push(&stack[start..]);
+    match first {
+        Some(one) => Json::String(one),
+        None => Json::Array(rest),
     }
 }
 
@@ -227,7 +236,11 @@ pub(crate) fn written(v: &Value, dark: bool, vocab: &Vocab) -> Option<Written> {
                 exact.insert("lossy".into(), json!("none"));
             }
             // Over base names: its source, as a length's (stage 12 B3).
-            if !s.bases().is_empty() {
+            if s.list.iter().any(|one| {
+                one.lengths
+                    .iter()
+                    .any(|l| matches!(l, crate::ShadowLength::Base(_)))
+            }) {
                 exact.insert("lossy".into(), json!(s.css()));
             }
             ("shadow", shadows(s, dark, vocab)?)
@@ -252,144 +265,193 @@ fn num(n: f64) -> String {
 /// A DTCG dimension as a design writes a length.
 fn read_dimension(v: &Json) -> Option<String> {
     let value = v["value"].as_f64()?;
-    match v["unit"].as_str()? {
-        "px" => Some(format!("{}px", num(value))),
-        "rem" => Some(format!("{}rem", num(value))),
-        _ => None,
-    }
+    let unit = match v["unit"].as_str()? {
+        "px" => "px",
+        "rem" => "rem",
+        _ => return None,
+    };
+    let mut s = num(value);
+    s.push_str(unit);
+    Some(s)
 }
 
-/// A family member as a stack writes it: identifiers bare, else quoted.
-fn member_text(m: &str) -> String {
+fn push_member_text(out: &mut String, m: &str) {
     let bare = !m.is_empty()
         && m.split_whitespace().all(|w| {
             w.chars()
                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
                 && !w.starts_with(|c: char| c.is_ascii_digit())
         });
-    match bare {
-        true => m.to_string(),
-        false => format!("\"{m}\""),
+    if bare {
+        out.push_str(m);
+    } else {
+        out.push('"');
+        out.push_str(m);
+        out.push('"');
     }
 }
 
 fn read_family(v: &Json) -> Option<String> {
-    let list: Vec<&str> = match v {
-        Json::String(s) => vec![s.as_str()],
-        Json::Array(a) => a.iter().map(Json::as_str).collect::<Option<_>>()?,
-        _ => return None,
-    };
-    // A name a design's quotes can't hold (a quote, a backslash, a control
-    // character) is no family it reads: reported, never written broken.
-    if list
-        .iter()
-        .any(|m| m.chars().any(|c| c == '"' || c == '\\' || c.is_control()))
-    {
-        return None;
+    let bad = |m: &str| m.chars().any(|c| c == '"' || c == '\\' || c.is_control());
+    match v {
+        Json::String(s) => {
+            if bad(s) {
+                return None;
+            }
+            let mut out = String::with_capacity(s.len() + 2);
+            push_member_text(&mut out, s);
+            Some(out)
+        }
+        Json::Array(a) => {
+            let mut out = String::with_capacity(a.len() * 16);
+            for (i, item) in a.iter().enumerate() {
+                let m = item.as_str()?;
+                if bad(m) {
+                    return None;
+                }
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_member_text(&mut out, m);
+            }
+            Some(out)
+        }
+        _ => None,
     }
-    Some(
-        list.into_iter()
-            .map(member_text)
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
 }
 
-/// An incoming DTCG value of `ty` as the text a design writes for a token
-/// of that kind; the baseline's value and `exact` extensions say what the
-/// export left unsaid or lost (a type's size kept as its text style where
-/// it did not change). `None` when the value is no such type's.
-pub(crate) fn read(ty: &str, v: &Json, base: &Json, exact: &Json) -> Option<String> {
+fn as_list(value: &Json) -> &[Json] {
+    match value {
+        Json::Array(items) => items,
+        one => std::slice::from_ref(one),
+    }
+}
+
+/// Forma exports these dimensions as zero because the token cannot store them.
+fn check_placeholder(ty: &str, value: &Json, exact: &Json) -> Result<(), String> {
+    let (field, token) = match ty {
+        "typography" => ("letterSpacing", "type token"),
+        "shadow" if exact["kind"] == "text-shadow" => ("spread", "text shadow"),
+        _ => return Ok(()),
+    };
+    let unheld = |part: &Json| part["value"].as_f64() != Some(0.0);
+    if as_list(value)
+        .iter()
+        .filter_map(|v| v.get(field))
+        .any(unheld)
+    {
+        return Err(format!(
+            "A {token} cannot store `{field}`. Set it to 0px and import again."
+        ));
+    }
+    Ok(())
+}
+
+/// Read a DTCG value as Forma source. The baseline and its extensions
+/// restore details the export lost, such as an unchanged text style.
+fn read(ty: &str, v: &Json, base: &Json, exact: &Json) -> Option<String> {
     match ty {
         "dimension" => read_dimension(v),
         "number" => Some(num(v.as_f64()?)),
         "fontFamily" => read_family(v),
         "duration" => {
             let value = v["value"].as_f64()?;
-            match v["unit"].as_str()? {
-                "ms" => Some(format!("{}ms", num(value))),
-                "s" => Some(format!("{}ms", num(value * 1000.0))),
-                _ => None,
-            }
+            let ms = match v["unit"].as_str()? {
+                "ms" => value,
+                "s" => value * 1000.0,
+                _ => return None,
+            };
+            let mut s = num(ms);
+            s.push_str("ms");
+            Some(s)
         }
         "cubicBezier" => {
-            let n: Vec<f64> = v
-                .as_array()?
-                .iter()
-                .map(Json::as_f64)
-                .collect::<Option<_>>()?;
-            let [a, b, c, d] = <[f64; 4]>::try_from(n).ok()?;
+            let [a, b, c, d] = v.as_array()?.as_slice() else {
+                return None;
+            };
             Some(format!(
                 "cubic-bezier({}, {}, {}, {})",
-                num(a),
-                num(b),
-                num(c),
-                num(d)
+                num(a.as_f64()?),
+                num(b.as_f64()?),
+                num(c.as_f64()?),
+                num(d.as_f64()?)
             ))
         }
         "typography" => {
-            let unsaid: Vec<&str> = exact["unsaid"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Json::as_str).collect())
-                .unwrap_or_default();
+            let unsaid_arr = exact["unsaid"].as_array();
             // Unsaid in the export, unless the file moved it: then it is said.
-            let said = |p: &str| !unsaid.contains(&p) || !alike(&v[p], &base[p]);
-            let mut out = Vec::new();
+            let said = |p: &str| {
+                !unsaid_arr.is_some_and(|a| a.iter().any(|x| x.as_str() == Some(p)))
+                    || !alike(&v[p], &base[p])
+            };
+            let mut out = String::with_capacity(48);
             if let Some(style) = exact["fontStyle"].as_str() {
-                out.push(style.to_string());
+                out.push_str(style);
             }
             if said("fontWeight") {
-                out.push(num(v["fontWeight"].as_f64()?));
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&num(v["fontWeight"].as_f64()?));
+            }
+            if !out.is_empty() {
+                out.push(' ');
             }
             // A source the export lost (a text style, a leading in a unit)
             // where the file did not move its placeholder; its own value
             // where it did.
-            let size = match exact["lossy"].as_str() {
-                Some(source) if alike(&v["fontSize"], &base["fontSize"]) => source.to_string(),
-                _ => read_dimension(&v["fontSize"])?,
-            };
-            let kept = alike(&v["lineHeight"], &base["lineHeight"]);
-            out.push(match (said("lineHeight"), exact["leading"].as_str()) {
-                (false, _) => size,
-                (true, Some(source)) if kept => format!("{size}/{source}"),
-                (true, _) => format!("{size}/{}", num(v["lineHeight"].as_f64()?)),
-            });
-            if said("fontFamily") {
-                out.push(read_family(&v["fontFamily"])?);
+            match exact["lossy"].as_str() {
+                Some(source) if alike(&v["fontSize"], &base["fontSize"]) => out.push_str(source),
+                _ => out.push_str(&read_dimension(&v["fontSize"])?),
             }
-            Some(out.join(" "))
+            if said("lineHeight") {
+                out.push('/');
+                match exact["leading"].as_str() {
+                    Some(source) if alike(&v["lineHeight"], &base["lineHeight"]) => {
+                        out.push_str(source)
+                    }
+                    _ => out.push_str(&num(v["lineHeight"].as_f64()?)),
+                }
+            }
+            if said("fontFamily") {
+                out.push(' ');
+                out.push_str(&read_family(&v["fontFamily"])?);
+            }
+            Some(out)
         }
         "shadow" => {
-            let list = match v {
-                Json::Array(a) => a.clone(),
-                one => vec![one.clone()],
-            };
             let text = exact["kind"] == "text-shadow";
-            let bases = match base {
-                Json::Array(a) => a.clone(),
-                one => vec![one.clone()],
-            };
-            let mut parts = Vec::new();
-            for (i, s) in list.iter().enumerate() {
+            let bases = as_list(base);
+            let items = as_list(v);
+            let mut out = String::with_capacity(items.len() * 36);
+            for (i, s) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
                 let px = |k: &str| s[k]["value"].as_f64().filter(|_| s[k]["unit"] == "px");
-                let mut words = Vec::new();
                 if s["inset"] == true {
-                    words.push("inset".to_string());
+                    out.push_str("inset ");
                 }
                 let lengths = [px("offsetX")?, px("offsetY")?, px("blur")?, px("spread")?];
                 let keep = if text { 3 } else { 4 };
-                words.extend(lengths[..keep].iter().map(|n| format!("{}px", num(*n))));
+                for (j, &n) in lengths[..keep].iter().enumerate() {
+                    if j > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&num(n));
+                    out.push_str("px");
+                }
                 // `currentcolor` stays, unless the file gave the shadow a colour.
                 let current = exact["currentcolor"] == true
                     && bases
                         .get(i)
                         .is_some_and(|b| alike(&b["color"], &s["color"]));
                 if !current {
-                    words.push(crate::import::dtcg::colour(&s["color"])?);
+                    out.push(' ');
+                    out.push_str(&crate::import::dtcg::colour(&s["color"])?);
                 }
-                parts.push(words.join(" "));
             }
-            Some(parts.join(", "))
+            Some(out)
         }
         _ => None,
     }
@@ -443,6 +505,10 @@ pub(crate) fn reimport_ops(
         // baseline's.
         let (base, kept) = baseline(&sides[0]);
         let exact = if theirs.is_object() { theirs } else { kept };
+        // Check each side before combining them so the report names the edited context.
+        for (side, value) in sides.iter().zip([&light, &dark]) {
+            check_placeholder(&ty, value, &exact).map_err(|why| (side.clone(), why))?;
+        }
         let text = if alike(&light, &dark) {
             read(&ty, &light, &base, &exact)
         } else if ty == "shadow" {
@@ -531,11 +597,10 @@ pub(crate) fn reimport_ops(
         let t = before.tokens.get(index)?;
         t.values.get(before.tuple(pins)?).map(Value::css)
     };
+    let mut pins: Vec<(&str, &str)> = Vec::new();
     for (i, (modes, sides)) in tuples.iter().enumerate() {
-        let pins: Vec<(&str, &str)> = modes
-            .iter()
-            .map(|(a, v)| (a.as_str(), v.as_str()))
-            .collect();
+        pins.clear();
+        pins.extend(modes.iter().map(|(a, v)| (a.as_str(), v.as_str())));
         let Some(value) = folding.tuple(&pins).and_then(|t| checked.values.get(t)) else {
             continue;
         };
@@ -590,43 +655,49 @@ fn canonical(want: &str, like: &Value, vocab: &Vocab) -> String {
 /// A shadow whose light and dark sides differ only in their colours, as
 /// one value with each colour a `light-dark()` pair; `None` otherwise.
 fn shadow_sides(light: &Json, dark: &Json, exact: &Json) -> Option<String> {
-    let list = |v: &Json| match v {
-        Json::Array(a) => a.clone(),
-        one => vec![one.clone()],
-    };
-    let (l, d) = (list(light), list(dark));
+    let (l, d) = (as_list(light), as_list(dark));
     if l.len() != d.len() || exact["currentcolor"] == true {
         return None;
     }
     let text = exact["kind"] == "text-shadow";
-    let mut parts = Vec::new();
-    for (a, b) in l.iter().zip(&d) {
-        let mut words = Vec::new();
+    let mut out = String::with_capacity(l.len() * 48);
+    for (i, (a, b)) in l.iter().zip(d).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
         if a["inset"] != b["inset"] {
             return None;
         }
         if a["inset"] == true {
-            words.push("inset".to_string());
+            out.push_str("inset ");
         }
         let keys: &[&str] = if text {
             &["offsetX", "offsetY", "blur"]
         } else {
             &["offsetX", "offsetY", "blur", "spread"]
         };
-        for k in keys {
+        for (j, k) in keys.iter().enumerate() {
             if !alike(&a[*k], &b[*k]) || a[*k]["unit"] != "px" {
                 return None;
             }
-            words.push(format!("{}px", num(a[*k]["value"].as_f64()?)));
+            if j > 0 {
+                out.push(' ');
+            }
+            out.push_str(&num(a[*k]["value"].as_f64()?));
+            out.push_str("px");
         }
         let cl = crate::import::dtcg::colour(&a["color"])?;
         let cd = crate::import::dtcg::colour(&b["color"])?;
-        words.push(if cl == cd {
-            cl
+        out.push(' ');
+        if cl == cd {
+            out.push_str(&cl);
         } else {
-            format!("light-dark({cl}, {cd})")
-        });
-        parts.push(words.join(" "));
+            out.push_str("light-dark(");
+            out.push_str(&cl);
+            out.push_str(", ");
+            out.push_str(&cd);
+            out.push(')');
+        }
     }
-    Some(parts.join(", "))
+    Some(out)
 }

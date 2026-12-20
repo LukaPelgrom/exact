@@ -2,23 +2,19 @@
 
 use super::*;
 
+type IfBranch = (Span, Expr, Vec<Node>);
+
 impl Parser<'_> {
     #[inline(never)]
     pub(super) fn record_extent(&mut self, span: Span) {
-        let end = self.tokens[..self.pos].iter().rev().find(|t| {
-            !matches!(
-                t.kind,
-                TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent | TokenKind::Eof
-            )
-        });
         self.names
             .extents
-            .insert(span, end.map_or(span, |t| t.span));
+            .insert(span, self.last_content_span.unwrap_or(span));
     }
 
     pub(super) fn view_block(&mut self) -> R<Vec<Node>> {
         if matches!(self.peek_kind(), TokenKind::Indent) {
-            self.next();
+            self.bump();
             self.view_rest()
         } else {
             Ok(Vec::new())
@@ -55,59 +51,68 @@ impl Parser<'_> {
         Ok(body)
     }
 
+    #[inline(never)]
+    pub(super) fn node_children(&mut self, span: Span, out: &mut Vec<Node>) -> R<()> {
+        self.bump();
+        self.newline()?;
+        self.record_extent(span);
+        out.push(Node::Children { span });
+        Ok(())
+    }
+
     /// `if cond:` / `elif cond:` / `else:` (`LLP 1248` D1).
     #[inline(never)]
-    pub(super) fn node_if(&mut self, span: Span, out: &mut Vec<Node>) -> R<()> {
-        let cond = self.node_if_head()?;
-        let then = self.required_view(span, "if")?;
-        let mut chain = vec![(span, cond, then)];
-        let mut depth_added = 0usize;
-        while self.at_ident("elif") {
-            if self.view_depth >= 256 {
-                self.view_depth -= depth_added;
-                return self.err("syntax-view-depth", "views nest more than 256 sites deep");
+    pub(super) fn node_if(&mut self, mut span: Span, out: &mut Vec<Node>) -> R<()> {
+        let mut earlier = Vec::new();
+        loop {
+            let cond = self.node_if_head()?;
+            let then = self.required_view(span, "if")?;
+            if !self.at_ident("elif") {
+                let otherwise = if self.at_ident("else") {
+                    self.node_if_else(span)?
+                } else {
+                    Vec::new()
+                };
+                self.finish_node_if(earlier, (span, cond, then), otherwise, out);
+                return Ok(());
             }
-            self.view_depth += 1;
-            depth_added += 1;
-            let elif_span = self.peek().span;
-            let elif_res = (|| {
-                let elif_cond = self.node_if_head()?;
-                let elif_then = self.required_view(elif_span, "if")?;
-                Ok((elif_span, elif_cond, elif_then))
-            })();
-            match elif_res {
-                Ok(entry) => chain.push(entry),
-                Err(e) => {
-                    self.view_depth -= depth_added;
-                    return Err(e);
-                }
-            }
+            earlier.push((span, cond, then));
+            self.enter_view_site()?;
+            span = self.peek().span;
         }
-        let else_res = if self.at_ident("else") {
-            let last_span = chain.last().map_or(span, |c| c.0);
-            self.node_if_else(last_span)
-        } else {
-            Ok(Vec::new())
-        };
-        self.view_depth -= depth_added;
-        let mut otherwise = else_res?;
-        for (branch_span, branch_cond, branch_then) in chain.into_iter().rev() {
-            self.record_extent(branch_span);
-            otherwise = vec![Node::When {
+    }
+
+    // Keep Node construction off the stack while parsing nested bodies.
+    #[inline(never)]
+    fn finish_node_if(
+        &mut self,
+        mut earlier: Vec<IfBranch>,
+        mut branch: IfBranch,
+        mut otherwise: Vec<Node>,
+        out: &mut Vec<Node>,
+    ) {
+        loop {
+            let (span, cond, then) = branch;
+            self.record_extent(span);
+            let node = Node::When {
                 tag: 0,
-                cond: branch_cond,
-                then: branch_then,
+                cond,
+                then,
                 otherwise,
-                span: branch_span,
-            }];
+                span,
+            };
+            let Some(previous) = earlier.pop() else {
+                out.push(node);
+                return;
+            };
+            otherwise = vec![node];
+            branch = previous;
         }
-        out.extend(otherwise);
-        Ok(())
     }
 
     #[inline(never)]
     fn node_if_head(&mut self) -> R<Expr> {
-        self.next();
+        self.bump();
         let cond = self.expr()?;
         if self.at_punct("{") {
             return self.err(
@@ -121,7 +126,7 @@ impl Parser<'_> {
 
     #[inline(never)]
     fn node_if_else(&mut self, span: Span) -> R<Vec<Node>> {
-        let else_span = self.next().span;
+        let else_span = self.bump();
         if self.at_ident("if") {
             return self.err(
                 "syntax-legacy-else-if",
@@ -151,10 +156,10 @@ impl Parser<'_> {
     /// `for x in xs key=…`, or `for x, i in xs key=…` (@ref LLP 1116.015 D1).
     #[inline(never)]
     pub(super) fn node_for(&mut self, span: Span, out: &mut Vec<Node>) -> R<()> {
-        self.next();
+        self.bump();
         let var = self.named_ident(span)?;
         let index = if self.at_punct(",") {
-            self.next();
+            self.bump();
             let var_span = self.names.name(span);
             let index = self.named_ident(span)?;
             self.names.names.insert(self.names.name(span), var_span);
@@ -214,7 +219,7 @@ impl Parser<'_> {
                         Some(TokenKind::Indent)
                     )));
         if has_empty_clause {
-            self.next();
+            self.bump();
             self.eat_block_colon_newline()?;
             let empty_body = self.view_block()?;
             self.record_extent(span);
@@ -227,7 +232,7 @@ impl Parser<'_> {
     }
     #[inline(never)]
     pub(super) fn node_match(&mut self, span: Span, out: &mut Vec<Node>) -> R<()> {
-        self.next();
+        self.bump();
         let mut subject = Some(self.expr()?);
         if self.is_enum_match_ahead() {
             return self.node_match_arms(&mut subject, span, out);
@@ -242,16 +247,16 @@ impl Parser<'_> {
         }
         self.eat_block_colon_newline()?;
         if matches!(self.peek_kind(), TokenKind::Indent) {
-            self.next();
+            self.bump();
             loop {
                 match self.peek_kind() {
                     TokenKind::Dedent => {
-                        self.next();
+                        self.bump();
                         break;
                     }
                     TokenKind::Eof => break,
                     TokenKind::Newline => {
-                        self.next();
+                        self.bump();
                     }
                     _ => {
                         let (var, case_span) = self.match_case_header(span)?;
@@ -302,12 +307,12 @@ impl Parser<'_> {
     #[inline(never)]
     fn match_case_header(&mut self, span: Span) -> R<(Option<String>, Span)> {
         let case_span = if self.at_ident("case") {
-            self.next().span
+            self.bump()
         } else {
             self.peek().span
         };
         if self.at_ident("some") {
-            self.next();
+            self.bump();
             self.expect_punct("(")?;
             let var = self.named_ident(span)?;
             self.expect_punct(")")?;
@@ -331,7 +336,7 @@ impl Parser<'_> {
     ) -> R<()> {
         let arms = self.block_or_brace(|p| {
             let case_span = if p.at_ident("case") {
-                p.next().span
+                p.bump()
             } else {
                 p.peek().span
             };
@@ -392,7 +397,7 @@ impl Parser<'_> {
     }
     #[inline(never)]
     pub(super) fn node_use(&mut self, word: String, span: Span, out: &mut Vec<Node>) -> R<()> {
-        self.next();
+        self.bump();
         self.expect_punct("(")?;
         let args = self.parse_component_call_args()?;
         if self.at_punct("{") {
@@ -414,7 +419,7 @@ impl Parser<'_> {
     }
     #[inline(never)]
     pub(super) fn node_element(&mut self, word: String, span: Span, out: &mut Vec<Node>) -> R<()> {
-        self.next();
+        self.bump();
         let mut positional = Vec::new();
         let mut attrs = Vec::new();
         let head_span = self.eat_tag_hash_id(span, &mut attrs)?;
@@ -435,8 +440,16 @@ impl Parser<'_> {
         self.eat_block_colon_newline()?;
         let mut children = Vec::new();
         if matches!(self.peek_kind(), TokenKind::Indent) {
-            self.next();
-            while self.at_continuation() || self.at_part() || self.at_state() {
+            self.bump();
+            while self.at_continuation() || self.at_part() || self.at_state() || self.at_media() {
+                if self.at_media() {
+                    self.names.vnext_mut().element_media = true;
+                    self.parse_media_style_block(&format!("`{word}`"), true, true, &mut attrs)?;
+                    if matches!(self.peek_kind(), TokenKind::Newline) {
+                        self.next();
+                    }
+                    continue;
+                }
                 if self.at_part() {
                     self.part(&format!("`{word}`"), false, &mut attrs)?;
                     continue;

@@ -1,7 +1,7 @@
 use crate::{
     document, evaluate, floor, input,
     input::Files,
-    replay::{browser, replay},
+    replay::{browser, replay, Page},
     Font, Outcome,
 };
 use sha2::{Digest, Sha256};
@@ -53,13 +53,19 @@ fn browser_record<'a>(
     files: &Files,
     refresh: bool,
 ) -> BTreeSet<&'a str> {
+    let pages = || {
+        candidates
+            .iter()
+            .map(|(path, run)| Page {
+                path,
+                html: run.html.as_deref().expect("admitted reading"),
+                check_ahem_at_load: run.check_ahem_at_load,
+            })
+            .collect::<Vec<_>>()
+    };
     if refresh {
         let browser = browser().expect("EXACT_WPT_BROWSER");
-        let pages: Vec<_> = candidates
-            .iter()
-            .map(|(path, run)| (*path, run.html.as_deref().expect("admitted reading")))
-            .collect();
-        let record = replay(&browser, files, &pages);
+        let record = replay(&browser, files, &pages());
         let mut refused = BTreeSet::new();
         for line in record
             .strip_prefix(BROWSER_HEADER)
@@ -121,11 +127,7 @@ fn browser_record<'a>(
     let Some(browser) = browser() else {
         return refused;
     };
-    let pages: Vec<_> = candidates
-        .iter()
-        .map(|(path, run)| (*path, run.html.as_deref().expect("admitted reading")))
-        .collect();
-    let record = replay(&browser, files, &pages);
+    let record = replay(&browser, files, &pages());
     if record != BROWSER {
         print!("{record}");
     }

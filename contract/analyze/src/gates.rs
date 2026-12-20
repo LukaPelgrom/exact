@@ -7,29 +7,37 @@ use contract_syntax::inline::routes::collect_expr_idents;
 use contract_syntax::{Component, Expr, FnDecl, Stmt, TaskKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Every gate or key of `c`'s tasks that reads the clock.
+/// Task and sequence expressions that cannot observe a moving clock.
 pub(super) fn check(c: &Component, fns: &[FnDecl]) -> Vec<AnalyzeError> {
     let mut errors = reactive_cycles(c, fns);
     for t in &c.tasks {
-        for (what, e) in [("gate", &t.gate), ("key", &t.key)] {
+        let delay = (t.kind == TaskKind::After && (t.gate.is_some() || t.key.is_some()))
+            .then_some(&t.timer.0);
+        for (what, e) in [
+            ("gate", t.gate.as_ref()),
+            ("key", t.key.as_ref()),
+            ("delay", delay),
+        ] {
             let Some(e) = e else { continue };
-            let mut seen = BTreeSet::new();
-            if let Some(at) = clock(e, c, fns, &mut seen, &BTreeSet::new()) {
-                errors.push(AnalyzeError {
-                    id: "analyze-task-gate-clock",
-                    message: format!(
-                        "`task {}`'s {what} reads `performanceNow()`{}. A gate is read at commits, not as the clock moves, so an `after` gated on `performanceNow()` cannot be dropped before it fires, and an `every` stops up to an interval late. Gate on state (`toast != \"\"`) and let `after(5000, …)` measure the time",
-                        t.name,
-                        match at {
-                            Through::Direct => String::new(),
-                            Through::Derive(d) => format!(" through `{d}`"),
-                            Through::Fn(f) => format!(" through `fn {f}`"),
-                        }
-                    ),
-                    span: e.span(),
-                    related: Vec::new(),
-                });
-            }
+            let Some(through) = clock_path(e, c, fns) else {
+                continue;
+            };
+            let name = &t.name;
+            let (id, message) = if what == "delay" {
+                ("analyze-task-delay-clock", format!(
+                    "`task {name}`'s computed `after` delay reads `performanceNow()`{through}. Use a duration from state such as `after(backoffMs, …)`. The timer measures from the commit that arms it."
+                ))
+            } else {
+                ("analyze-task-gate-clock", format!(
+                    "`task {name}`'s {what} reads `performanceNow()`{through}. A gate is read at commits, not as the clock moves, so an `after` gated on `performanceNow()` cannot be dropped before it fires, and an `every` stops up to an interval late. Gate on state (`toast != \"\"`) and let `after(5000, …)` measure the time"
+                ))
+            };
+            errors.push(AnalyzeError {
+                id,
+                message,
+                span: e.span(),
+                related: Vec::new(),
+            });
         }
     }
     // @ref LLP 1125 D2 — a sequence's gate and key as a task's; its `play`
@@ -44,16 +52,10 @@ pub(super) fn check(c: &Component, fns: &[FnDecl]) -> Vec<AnalyzeError> {
         let play = [("tracks", Some(&q.tracks))].into_iter().chain(options);
         for (what, e) in gates.into_iter().chain(play) {
             let Some(e) = e else { continue };
-            let mut seen = BTreeSet::new();
-            let Some(at) = clock(e, c, fns, &mut seen, &BTreeSet::new()) else {
+            let Some(through) = clock_path(e, c, fns) else {
                 continue;
             };
             let gate = matches!(what, "gate" | "key");
-            let through = match at {
-                Through::Direct => String::new(),
-                Through::Derive(d) => format!(" through `{d}`"),
-                Through::Fn(f) => format!(" through `fn {f}`"),
-            };
             errors.push(AnalyzeError {
                 id: if gate { "analyze-task-gate-clock" } else { "analyze-sequence-clock" },
                 message: if gate {
@@ -67,6 +69,16 @@ pub(super) fn check(c: &Component, fns: &[FnDecl]) -> Vec<AnalyzeError> {
         }
     }
     errors
+}
+
+fn clock_path(e: &Expr, c: &Component, fns: &[FnDecl]) -> Option<String> {
+    Some(
+        match clock(e, c, fns, &mut BTreeSet::new(), &BTreeSet::new())? {
+            Through::Direct => String::new(),
+            Through::Derive(d) => format!(" through `{d}`"),
+            Through::Fn(f) => format!(" through `fn {f}`"),
+        },
+    )
 }
 
 enum Through {
@@ -255,7 +267,7 @@ fn reactive_cycles(c: &Component, fns: &[FnDecl]) -> Vec<AnalyzeError> {
                         continue;
                     }
                     out.extend(m.refreshes.iter().map(|(n, _)| n.as_str()));
-                    if let Some((name, _)) = &m.then {
+                    for (name, _) in m.continuations() {
                         if let Some(a) = c.actions.iter().find(|a| &a.name == name) {
                             effects(&a.body, &mut out, &mut sends);
                         }

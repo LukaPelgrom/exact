@@ -220,26 +220,42 @@ test('release: a one-event local shadow changes on plain HTTP', async () => {
   }, {insecure:true});
 });
 
-// One changed shadow: T=1, B<=1, one native style write. The existing
-// binder visits at most N retained direct siblings and patches at most N+3 rows.
-const primitiveProbe = `globalThis.shadowWork={turns:0,bindings:0,patchRows:0,rowVisits:0,writes:0};for(const [proto,name]of [[Element.prototype,'setAttribute'],[Node.prototype,'insertBefore'],[Element.prototype,'remove']]){const original=proto[name];proto[name]=function(...args){if(this.isConnected&&document.body?.contains(this))shadowWork.writes++;return original.apply(this,args)}}`;
-const keptHook = 'function kept(id,key,inputs,compute,site){';
+// One turn evaluates the shadow once and writes one style. It visits at
+// most N retained siblings and patches at most N+3 rows.
+const primitiveProbe = `
+globalThis.shadowWork = {turns:0, bindings:0, patchRows:0, rowVisits:0, writes:0, scriptRemovals:0};
+for (const [proto,name] of [[Element.prototype,'setAttribute'],[Node.prototype,'insertBefore'],[Element.prototype,'remove']]) {
+  const original = proto[name];
+  proto[name] = function(...args) {
+    if (this.isConnected && document.body?.contains(this)) {
+      if (name === 'remove' && this === globalThis.shadowScript) shadowWork.scriptRemovals++;
+      else shadowWork.writes++;
+    }
+    return original.apply(this,args);
+  };
+}`;
+const turn = 'function turn(body){';
+const patchRow = 'for(const row of rows){let node';
+const shadow = '(s0?"box-shadow:';
+const rowKey = 'key(v,site)';
+
+// Large release ranges inline the shadow and use an indexed loop. Both
+// paths evaluate the same style expression and compute one key per row.
+function bareInstrument(source) {
+  source = once(source, turn, 'globalThis.shadowScript=document.currentScript;' + turn + 'shadowWork.turns++;');
+  source = once(source, patchRow, 'for(const row of rows){shadowWork.patchRows++;let node');
+  return once(source, shadow, '((shadowWork.bindings++,s0)?"box-shadow:');
+}
 function instrument(source, excess=false, missingBinding=false) {
-  source=once(source,'function turn(body){','function turn(body){shadowWork.turns++;');
-  source=once(source,keptHook,keptHook+'const original=compute;compute=(...args)=>{if(id.startsWith("binding:"))shadowWork.bindings+='+(missingBinding ? 0 : 1)+';return original(...args)};');
-  source=once(source,'let cursor=parent.firstElementChild;for(const row of rows){','let cursor=parent.firstElementChild;for(const row of rows){shadowWork.patchRows++;');
-  source=once(source,'rows.flatMap(v=>{','rows.flatMap(v=>{shadowWork.rowVisits++;');
+  source = bareInstrument(source);
+  source = once(source, rowKey, `(shadowWork.rowVisits++,${rowKey})`);
+  if (missingBinding) source = once(source, 'shadowWork.bindings++', '0');
   if(excess) {
     const [property, writer] = source.includes('function hostBindStyle(')
       ? ["'style'", "node.setAttribute('style',value);"] : ['name', 'node.setAttribute(name,value);'];
     source=once(source,writer,`(()=>{for(let i=0;i<8;i++)node.setAttribute(${property},value)})();`);
   }
   return source;
-}
-function bareInstrument(source) {
-  source=once(source,'function turn(body){','function turn(body){shadowWork.turns++;');
-  source=once(source,'let cursor=parent.firstElementChild;for(const row of rows){','let cursor=parent.firstElementChild;for(const row of rows){shadowWork.patchRows++;');
-  return once(source,'(s0?"box-shadow:','((shadowWork.bindings++,s0)?"box-shadow:');
 }
 function workFindings(r,size) {
   return Object.entries({
@@ -250,15 +266,22 @@ function workFindings(r,size) {
     rowVisits: r.rowVisits>=0 && r.rowVisits<=size,
   }).filter(([,within])=>!within).map(([field])=>field);
 }
+async function measureChange(e) {
+  // Cold adoption can leave the activation script for the first patch to remove.
+  const pending = await e('Object.keys(shadowWork).forEach(k=>shadowWork[k]=0);shadowScript.isConnected');
+  const start = performance.now();
+  await click(e);
+  const counts = {...await e('({...shadowWork})'), ms:performance.now()-start};
+  expect(counts.scriptRemovals).toBe(pending ? 1 : 0);
+  return counts;
+}
 async function cost(mode,size,{excess=false,missingBinding=false,routed=false}={}) {
   const name = (routed ? 'build-routes-other-rows-' : 'rows-')+size;
   return page(name,mode,'dark',async e=>{
     expect(await e(`document.querySelectorAll('[data-testid=retained]').length`)).toBe(size);
     const results=[];
     for(let change=0;change<2;change++) {
-      await e(`Object.keys(shadowWork).forEach(k=>shadowWork[k]=0)`);
-      const start=performance.now(); await click(e);
-      const result={...await e('({...shadowWork})'),ms:performance.now()-start};
+      const result = await measureChange(e);
       compare(await value(e),expected(change===0?1:0,'dark'));
       results.push(result);
     }
@@ -268,9 +291,7 @@ async function cost(mode,size,{excess=false,missingBinding=false,routed=false}={
 for (const mode of ['release','development']) {
   test(`${mode}: shadow update without binding or scope helpers`,async()=>{
     for (const [name,path] of [['live','/'], ['build-routes-other','/other']]) await page(name,mode,'dark',async e=>{
-      await e(`Object.keys(shadowWork).forEach(k=>shadowWork[k]=0)`);
-      const start=performance.now();await click(e);
-      const counts={...await e('({...shadowWork})'),ms:performance.now()-start};
+      const counts = await measureChange(e);
       compare(await value(e),expected(1,'dark'));expect(workFindings(counts,0),JSON.stringify(counts)).toEqual([]);
       console.info(`SHADOW_WORK ${mode} ${name} ${JSON.stringify(counts)}`);
     },{probe:true,path,seed:bareInstrument});
@@ -283,7 +304,10 @@ for (const mode of ['release','development']) {
     }
   });
   test(`${mode}: a missing binding count fails the work law`, async()=>{
-    for (const row of await cost(mode,8,{missingBinding:true})) expect(workFindings(row,8)).toEqual(['bindings']);
+    for (const size of [8,64]) {
+      const rows = await cost(mode, size, {missingBinding:true});
+      for (const row of rows) expect(workFindings(row, size)).toEqual(['bindings']);
+    }
   });
   test(`${mode}: excess writes fail the same work law`, async()=>{
     for(const routed of [false,true])for(const size of [8,64])for(const row of await cost(mode,size,{excess:true,routed}))expect(workFindings(row,size)).toEqual(['writes']);
@@ -292,15 +316,16 @@ for (const mode of ['release','development']) {
 test('bare shadow instrumentation refuses missing and duplicate anchors',()=>{
   for(const mode of ['release','development']) {
     const original=readFileSync(resolve(temp,`live-${mode}.html`),'utf8');bareInstrument(original);
-    for(const anchor of ['function turn(body){','let cursor=parent.firstElementChild;for(const row of rows){','(s0?"box-shadow:'])
+    for(const anchor of [turn, patchRow, shadow])
       for(const replacement of ['',anchor+anchor])expect(()=>bareInstrument(once(original,anchor,replacement))).toThrow('shadow hook needs one anchor');
   }
 });
 test('shadow instrumentation refuses missing and duplicate anchors',()=>{
-  for(const mode of ['release','development']) {
-    const original=readFileSync(resolve(temp,`rows-8-${mode}.html`),'utf8');instrument(original);
+  for (const mode of ['release','development']) for (const size of [8,64]) {
+    const original = readFileSync(resolve(temp, `rows-${size}-${mode}.html`), 'utf8');
+    instrument(original);
     const writer = mode === 'development' ? "node.setAttribute('style',value);" : 'node.setAttribute(name,value);';
-    for(const anchor of ['function turn(body){',keptHook,'let cursor=parent.firstElementChild;for(const row of rows){','rows.flatMap(v=>{',writer])
+    for(const anchor of [turn, patchRow, shadow, rowKey, writer])
       for(const replacement of ['',anchor+anchor])expect(()=>instrument(once(original,anchor,replacement),true)).toThrow('shadow hook needs one anchor');
   }
 });

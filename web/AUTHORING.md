@@ -1,3 +1,5 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Build a website
 
 A website is an app directory with `app.json` and `app.contract`. Exact builds an HTML document for each route and adds script only where a page needs it. For a game, see [Package a game and its Contract HUD](#package-a-game-and-its-contract-hud).
@@ -24,7 +26,7 @@ component App:
     text "Welcome"
 ```
 
-Run `exact --static-web build . --out dist` beside `app.json` and `app.contract`. Use a new output directory. After the build succeeds, open `dist/index.html`. While you edit, `exact dev web` serves a development build on loopback HTTP, opens it in your browser and rebuilds after each saved change.
+Run `exact --static-web build . --out dist` beside `app.json` and `app.contract`. Use a new output directory. After the build succeeds, open `dist/index.html`. While you edit, `exact dev web` serves a development build on loopback HTTP, opens it in your browser and rebuilds after each saved change. To open it from another device on a trusted private IPv4 network, run `exact dev web --lan` and replace `127.0.0.1` in the printed URL with this computer's LAN IPv4 address.
 
 ## Add pages
 
@@ -40,6 +42,7 @@ component App:
   view:
     column:
       if top(nav).name == "about":
+        head title="About" description="Who keeps the field guide" image="/about.png" canonical="https://example.com/about" robots="noindex"
         h1 "About"
         text "## The field guide" markup="markdown"
       elif top(nav).name == "notfound":
@@ -55,6 +58,8 @@ component App:
         input type="text" aria-label="Short message"
         text "Open daily at 12:30" color="light-dark(#18202a, #eaeef2)"
 ```
+
+Place a `head` node in a page's view to set its document metadata: `title`, `description`, `image` (the `og:image` preview), `canonical` and `robots`. Exact prints the fields in the page's HTML. When the route or state changes which `head` is shown, Exact updates those fields, restores `app.json`'s `name` when no `head` sets `title`, and removes any omitted metadata tag. If several `head` nodes are shown, the deepest one wins for each field (or the later one at the same depth). `image` and `canonical` accept the same URLs as `image` and `link href`. A relative URL stays relative.
 
 ## Routes with parameters
 
@@ -73,7 +78,17 @@ component App:
         text "First entry"
 ```
 
-- **Reserved literals.** For plain client routes, `web_routes.reserved_literals` lets a literal declared before a capture reserve its exact path. If `/items/new` precedes `/items/:id`, the literal opens at `/items/new`. Both `exact check web` and the web build reject `path("item", "new")` and `path("item", code)` (a dynamic value could spell `new`), reporting `route-unknown` for the route that would open on reload. Use a distinct path such as `/items/by-id/:id` for dynamic IDs. Non-reserved literals such as `path("item", "newer")` and longer paths such as `/items/new/edit` still work.
+- **Path segments.** Keep literals plain if you use `path()`. One escaped literal prevents every `path()` link in the table, even a link to a plain route. The default `location` reader rejects any table with a non-identifier literal.
+  The web publisher, browser and static host split paths at slashes, decode each segment once as UTF-8 and compare literals case-sensitively. The pattern `/%2B/:id` matches both `/+/x` and `/%2b/x`. A capture reads `%252F` as the text `%2F`.
+- **Escaped literals.** The web build rejects a route literal containing an escaped slash (`%2F`), backslash (`%5C`), NUL (`%00`), a malformed escape or invalid UTF-8.
+  When the build writes `routes.json` without `web_routes.client_shell` or `web.snapshots`, it includes a fully escaped spelling of each non-root literal path, using uppercase hex for every byte except `/`. The static host redirects that spelling to the canonical path with HTTP 308 if the two differ. For example, `/%61%20%62/%78` redirects to `/a%20b/x`. A route declared as `/%2B` needs no redirect.
+- **Static redirects.** The static host reads redirects from `routes.json`. It matches literal sources before decoding path segments and parameterized sources after decoding. For a literal match, it escapes characters such as `|` and keeps existing percent escapes exactly as written. Redirects preserve the query.
+  For example, with `redirect "/old%2Fpath" -> home` in the published table, `/old%2Fpath` returns 302. Invalid paths without a matching redirect, such as `/old%2fpath`, return 404. Declared redirects from `/old%00path` and `/old%5Cpath` also return 302 by default. The `location` reader in `exact check web` rejects all three sources.
+- **Sites sharing an origin.** If another site serves `/docs`, add `"web_routes": {"external_paths": ["/docs"]}` to `app.json`. Serve those requests before the app's fallback. The browser loads `link href="/docs"` and `` link href=`/docs/${slug}?from=home#start` `` as documents. The publisher skips these links. Only root-relative links qualify. Match the entire prefix before a slash, query, fragment or the end of the link. Write that boundary before any interpolation. Relative links, full URLs, `/docstore` and `/d%6Fcs` keep their usual checks. A backslash, percent sign, ASCII space or control character, or a `.` or `..` segment anywhere in the path also keeps the link local. Queries and fragments pass through unchanged. Use nonempty prefix segments made of ASCII letters, digits and `-._~`, excluding `.` and `..`. Exact refuses the root, reserved paths and overlaps with other prefixes, local routes, redirects or published files.
+- **Reserved literals.** Routes without typed parameters or redirects can set `web_routes.reserved_literals`, including in tabs. An earlier literal path reserves that URL. You can include static pages if no two capture patterns overlap. For example, `/shop/bookmarks` before `/shop/:category` can coexist with `/guide/:slug` and its list of pages.
+  For two routes with captures to share URLs, omit static pages and use only ASCII letters, digits, `-`, `.`, `_` and `~` in every literal segment in the table. Find the first position with a literal opposite a capture and declare the route with the literal first. For example, declare `/studio/:id` before `/:ws/search` and `/:ws/studio/reports` before `/:ws/studio/:id`. The earlier row owns each shared URL. Routes that differ only in parameter names still fail.
+  Both `exact check web` and the web build reject `path("search", "studio")` because `/studio/search` opens the studio route. `path("search", "acme")` needs no check.
+  If the table reserves only fully literal paths, both commands also reject dynamic arguments that could name a reserved path. For example, with `/items/new` before `/items/:id`, they reject `path("item", code)` because `code` could be `"new"`. If any two capture routes overlap, the app checks dynamic values when it builds the path, even for fully literal reservations. Keep the same owner for links you have already published.
 - **Static page sets.** To prerender a finite set of pages with 0 B script (compatible with `"web_host": "exact-path"`), load typed static `.json`/`.md`/`.txt` files via top-level `data items: Item[] from "./items.json"` and declare `render=build pages=<expr>` (`string[]`) on a single-parameter route. Unenumerated slugs fall through to `404.html`, and `--previous` builds require a `redirect` before removing a published slug. External `pages=source(...)` calls and open parameterized routes under `"web_host": "exact-path"` are refused.
 - **Build-time data.** Declare a finite list of URLs in `web.url_states` and map request URLs to response files in `web.snapshots`. See the [snapshot example](../apps/web-fixture/products) and the [URL snapshots guide](README.md#url-snapshots).
 
@@ -82,14 +97,8 @@ component App:
 - **Static pages.** Links and browser controls can work without app script. A tab list can still need script for keyboard focus. Measure a release build because `--dev` can add inspection code.
 - **Interactive regions.** Exact puts the initial text or field value in the HTML and updates the existing DOM after activation. In the [counter example](../apps/web-fixture/counter), a press updates `/counter` while `/` stays static. From the checkout, run `exact --static-web build apps/web-fixture/counter --out dist-counter --json`. Compare the `raw` and `brotli` byte counts for `index.html` and `counter/index.html` in `result.files`.
 - **Browser sessions.** Parameterized routes, live URL bindings and navigation actions use a session to track the route. Supported visit state, live resources and controls can share it. Bindings and actions determine which code ships. Build errors point to the source when available. See [browser interactions](INTERACTIONS.md) for early input, editor shortcuts, dialog dismissal and [tooltips](INTERACTIONS.md#show-a-tooltip).
-
-### Preview another app
-
-See [Preview another app](INTERACTIONS.md#preview-another-app) for fixed and interactive iframe examples and the readiness callback.
-
-## Data layers and `app.ts`
-
-The [web data guide](DATA.md) covers declared sources, porting TypeScript logic, routed saves and recovery. Use [typed runs for a feed](DATA.md#formatted-replies-and-ordered-history) or [live Markdown for a selected document or a keyed transcript](DATA.md#preview-a-selected-markdown-document). The [streaming example](DATA.md#follow-a-declared-stream) receives ordered events on one connection.
+- **Embedded apps.** See [Preview another app](INTERACTIONS.md#preview-another-app) for fixed and interactive iframe examples and the readiness callback.
+- **Data layers and `app.ts`.** The [web data guide](DATA.md) covers declared sources, porting TypeScript logic, routed saves and recovery. Use [typed runs for a feed](DATA.md#formatted-replies-and-ordered-history) or [live Markdown for a selected document or a keyed transcript](DATA.md#preview-a-selected-markdown-document). The [streaming example](DATA.md#follow-a-declared-stream) receives ordered events on one connection.
 
 ## Read the browser clock and color scheme
 
@@ -101,7 +110,6 @@ The [web data guide](DATA.md) covers declared sources, porting TypeScript logic,
 
 The [element and style reference](ELEMENTS-AND-STYLES.md) lists the HTML and CSS emitted for each Contract spelling. Some properties, values and interactions have further limits: omit unsupported CSS such as `text-underline-offset`. For build errors, see the [refusal codes](README.md#refusals).
 
-- For a static list, use `column role="list"` with `role="listitem"` on each row. For a heading with a related link, place the `link` beside the heading.
 - Use `markup="markdown"` on constant text (or baked static `data` fields). Write numeric `line-height` without quotes.
 - To show a local date, bind epoch milliseconds with `time datetime=event.at`. Add `format="relative"` for a live age. The browser sets the UTC `datetime` and updates the label. For a page without script, use formatted `text`.
 - Local `assets/*` `image` tags emit intrinsic `width`/`height` (PNG/JPEG/WebP/GIF) with responsive `auto` CSS when one axis is set; pass `loading="eager"` for above-the-fold hero images.
@@ -118,6 +126,7 @@ The [element and style reference](ELEMENTS-AND-STYLES.md) lists the HTML and CSS
 ### Colors, themes and animation
 
 - For light and dark colours, write a `light-dark(light, dark)` pair and leave `color-scheme` unset to inherit the scheme. Use a single `light` or `dark` to fix a subtree's scheme, or call `setScheme("system" | "light" | "dark")` inside an action to build a theme toggle. Form controls inherit browser defaults unless you set `background-color`/`color`, and `disabled` buttons with an explicit `background-color` need authored `opacity`.
+- To dim the page behind an open dialog, set `background-color="light-dark(#00000066, #00000099)"` in a `::backdrop` block on the dialog or in its style. A hex color or a Forma color token works too. The backdrop follows the dialog’s scheme without closing the dialog or resetting its fields.
 - Use `::selection` with `color` and `background-color` on the editor that owns a selection theme. For a scrolling panel, `scrollbar-color="rail.ink transparent"` sets the thumb and track. These colors accept Forma color tokens, inherit through the subtree and yield to forced colors.
 - To change a hover color with selection, declare a Forma token such as `tool-hover` with values for `selection=idle` and `selection=selected`. Set `-exact-mode=(on ? "selection=selected" : "selection=idle")` on the button and use `background-color="var(--tool-hover)"` in its `:hover` block.
 - On macOS, `-webkit-font-smoothing="antialiased"` requests grayscale smoothing. Omit it to use the browser default or set `"auto"` to reset an inherited choice. Browsers that do not support the property ignore it.
@@ -156,12 +165,8 @@ Put the game’s built directory inside the app and declare the name used by the
 - **Whole-game pages.** A whole-game page may combine `devices: true` and `embed` in `page.mjs` so the game gets device bindings while Contract keeps its shortcuts and HUD. In a development build, listen for the bubbling `exactgameframe` event on the canvas to read `event.detail`.
 
 ```contract
-type Count = {
-  count: number,
-}
-type Hud = {
-  count: Count,
-}
+type Count = { count: number }
+type Hud = { count: Count }
 component App:
   resource hud = exactSurface("world") as shape Hud
   state problem = ""
@@ -182,9 +187,7 @@ This example uses the bridge fixture’s `count` publication and text command. A
 Use `sendGameMessage("world", "topic", value)` for a named input. The publisher checks the topic and the Contract payload type against the bundle’s `bridge.json`. Record fields match by name, including nested records and lists. For the counter game, these two messages add 12 and emit two `added` edits in order.
 
 ```contract
-type Delta = {
-  amount: number,
-}
+type Delta = { amount: number }
 component App:
   action addBoth:
     sendGameMessage("world", "commands", "add 7")

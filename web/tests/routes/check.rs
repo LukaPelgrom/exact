@@ -488,7 +488,6 @@ fn routes_check_stays_under_its_line_ceiling() {
         "web/tests/routes/scroll-ownership/fallback-back.contract",
         "web/tests/routes/scroll-ownership/jump-before-restore.contract",
         "web/tests/routes/scroll-ownership/keyboard-before-reset.contract",
-        "web/tests/routes/scroll-ownership/link-before-reset.contract",
         "web/tests/routes/scroll-ownership/literal-link.contract",
         "web/tests/routes/scroll-ownership/literal-store.contract",
         "web/tests/routes/scroll-ownership/manual-window-back.contract",
@@ -507,14 +506,11 @@ fn routes_check_stays_under_its_line_ceiling() {
         "apps/web-fixture/routes/gates/app.contract",
         "apps/web-fixture/tabs/app.contract",
     ];
-    let lines: usize = files
-        .iter()
-        .map(|p| {
-            std::fs::read_to_string(generate::root().join(p))
-                .unwrap()
-                .lines()
-                .count()
-        })
+    let root = generate::root();
+    let lines = files
+        .into_iter()
+        .map(|file| std::fs::read_to_string(root.join(file)).unwrap())
+        .map(|text| text.lines().count())
         .sum();
     ceiling(lines);
     println!("routes check: {lines}/{ROUTES_CHECK_CEILING}");
@@ -523,15 +519,11 @@ fn routes_check_stays_under_its_line_ceiling() {
 fn seeded_routes_source_rows_cannot_disappear() {
     let text = "fn table(){for url in [\"/?q=first\",\"/?_campaign=1\"] {}}";
     let rows = generate::literals(text);
-    let entries = generate::entries();
+    let mut entries = generate::entries();
     let covered = |entries: &[String]| rows.iter().all(|(_, raw)| entries.contains(raw));
     assert!(covered(&entries));
-    assert!(!covered(
-        &entries
-            .into_iter()
-            .filter(|s| s != "/?_campaign=1")
-            .collect::<Vec<_>>()
-    ));
+    entries.retain(|s| s != "/?_campaign=1");
+    assert!(!covered(&entries));
 }
 #[test]
 fn seeded_routes_ceiling_refuses_growth() {

@@ -1,13 +1,14 @@
 //! Policy-scoped, cursor-safe, byte-bounded read-only `query` tool handler (LLP 1216.001 D2, D4).
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::tools::{
     decode_scalar, owned_value_json, parse_max_bytes, reject_unknown_keys, type_str,
 };
 use crate::{
-    McpSession, OperationHost, OwnedValue, QueryRequest, RegisteredQuery, MAX_CURSOR_BYTES,
-    MAX_QUERY_ROWS,
+    json_encoded_len, push_json_item_len, McpSession, OperationHost, OwnedValue, QueryRequest,
+    RegisteredQuery, MAX_CURSOR_BYTES, MAX_QUERY_ROWS,
 };
 
 pub(crate) fn describe_query(q: &RegisteredQuery) -> Value {
@@ -59,54 +60,52 @@ impl<H: OperationHost> McpSession<H> {
         };
         let max_bytes = parse_max_bytes(args.get("max_bytes"), "query")?;
 
-        let Some(reg) = self.queries.get(query_name).cloned() else {
-            return Ok((
-                json!({ "ok": false, "error": "unknown_query", "query": query_name }),
-                true,
-            ));
-        };
-
-        let decoded_args = match decode_query_args(&reg, query_args) {
-            Ok(v) => v,
-            Err(msg) => {
+        let (decoded_args, disallowed) = {
+            let Some(reg) = self.queries.get(query_name) else {
                 return Ok((
-                    json!({
-                        "ok": false,
-                        "error": "invalid_arguments",
-                        "query": query_name,
-                        "message": msg
-                    }),
+                    json!({ "ok": false, "error": "unknown_query", "query": query_name }),
                     true,
                 ));
-            }
-        };
-
-        // Static collection allowlist check before invoking OperationHost::query (0 host calls).
-        if let Some(allowed) = &self.policy.allowed_collections {
-            for &collection in &reg.read_collections {
-                if !allowed.contains(&collection) {
-                    self.record_audit(
-                        query_name,
-                        "query",
-                        "collection_not_allowed",
-                        false,
-                        None,
-                        0,
-                        0,
-                        0,
-                        None,
-                    );
+            };
+            let decoded = match decode_query_args(reg, query_args) {
+                Ok(v) => v,
+                Err(msg) => {
                     return Ok((
                         json!({
                             "ok": false,
+                            "error": "invalid_arguments",
                             "query": query_name,
-                            "denial": "collection_not_allowed",
-                            "detail": { "collection": collection },
+                            "message": msg
                         }),
                         true,
                     ));
                 }
-            }
+            };
+            let bad = self
+                .policy
+                .allowed_collections
+                .as_ref()
+                .and_then(|allowed| {
+                    reg.read_collections
+                        .iter()
+                        .copied()
+                        .find(|c| !allowed.contains(c))
+                });
+            (decoded, bad)
+        };
+
+        // Static collection allowlist check before invoking OperationHost::query (0 host calls).
+        if let Some(collection) = disallowed {
+            self.audit_query_fail(query_name, "collection_not_allowed");
+            return Ok((
+                json!({
+                    "ok": false,
+                    "query": query_name,
+                    "denial": "collection_not_allowed",
+                    "detail": { "collection": collection },
+                }),
+                true,
+            ));
         }
 
         let req = QueryRequest {
@@ -118,17 +117,7 @@ impl<H: OperationHost> McpSession<H> {
         let page = match self.host.query(&req) {
             Ok(p) => p,
             Err(msg) => {
-                self.record_audit(
-                    query_name,
-                    "query",
-                    "query_error",
-                    false,
-                    None,
-                    0,
-                    0,
-                    0,
-                    None,
-                );
+                self.audit_query_fail(query_name, "query_error");
                 return Ok((
                     json!({
                         "ok": false,
@@ -142,249 +131,209 @@ impl<H: OperationHost> McpSession<H> {
         };
 
         // Defense-in-depth fail-closed host verification (LLP 1216.001 D2).
-        if page.rows.len() > MAX_QUERY_ROWS {
-            self.record_audit(
-                query_name,
-                "query",
-                "host_policy_violation",
-                false,
-                None,
-                0,
-                0,
-                0,
-                None,
-            );
+        let mut violation: Option<String> = if page.rows.len() > MAX_QUERY_ROWS {
+            Some(format!(
+                "host returned {} rows (limit {MAX_QUERY_ROWS})",
+                page.rows.len()
+            ))
+        } else if page
+            .next_cursor
+            .as_deref()
+            .is_some_and(|c| !valid_cursor(c))
+        {
+            Some("host returned invalid next_cursor".into())
+        } else {
+            None
+        };
+        if violation.is_none() {
+            let reg = self.queries.get(query_name).expect("checked above");
+            for row in &page.rows {
+                let declared = reg.read_collections.contains(&row.collection);
+                let allowed = self
+                    .policy
+                    .allowed_collections
+                    .as_ref()
+                    .is_none_or(|list| list.contains(&row.collection));
+                if !declared || !allowed {
+                    violation = Some(format!(
+                        "host returned row from unauthorized collection {}",
+                        row.collection
+                    ));
+                    break;
+                }
+                if row.cursor.as_deref().is_some_and(|c| !valid_cursor(c)) {
+                    violation = Some("host returned invalid row cursor".into());
+                    break;
+                }
+            }
+        }
+        if let Some(message) = violation {
+            self.audit_query_fail(query_name, "host_policy_violation");
             return Ok((
                 json!({
                     "ok": false,
                     "error": "host_policy_violation",
                     "query": query_name,
-                    "message": format!("host returned {} rows (limit {MAX_QUERY_ROWS})", page.rows.len()),
+                    "message": message,
                 }),
                 true,
             ));
         }
-        if let Some(ref c) = page.next_cursor {
-            if !valid_cursor(c) {
-                self.record_audit(
-                    query_name,
-                    "query",
-                    "host_policy_violation",
-                    false,
-                    None,
-                    0,
-                    0,
-                    0,
-                    None,
-                );
-                return Ok((
-                    json!({
-                        "ok": false,
-                        "error": "host_policy_violation",
-                        "query": query_name,
-                        "message": "host returned invalid next_cursor",
-                    }),
-                    true,
-                ));
-            }
-        }
-        for row in &page.rows {
-            let declared = reg.read_collections.contains(&row.collection);
-            let allowed = self
-                .policy
-                .allowed_collections
-                .as_ref()
-                .is_none_or(|list| list.contains(&row.collection));
-            if !declared || !allowed {
-                self.record_audit(
-                    query_name,
-                    "query",
-                    "host_policy_violation",
-                    false,
-                    None,
-                    0,
-                    0,
-                    0,
-                    None,
-                );
-                return Ok((
-                    json!({
-                        "ok": false,
-                        "error": "host_policy_violation",
-                        "query": query_name,
-                        "message": format!("host returned row from unauthorized collection {}", row.collection),
-                    }),
-                    true,
-                ));
-            }
-            if let Some(ref c) = row.cursor {
-                if !valid_cursor(c) {
-                    self.record_audit(
-                        query_name,
-                        "query",
-                        "host_policy_violation",
-                        false,
-                        None,
-                        0,
-                        0,
-                        0,
-                        None,
-                    );
-                    return Ok((
-                        json!({
-                            "ok": false,
-                            "error": "host_policy_violation",
-                            "query": query_name,
-                            "message": "host returned invalid row cursor",
-                        }),
-                        true,
-                    ));
-                }
-            }
-        }
 
-        // Serialize rows with human-readable names and field-level redaction (LLP 1216.001 D4).
-        let rendered_rows: Vec<Value> = page
-            .rows
-            .iter()
-            .map(|row| {
-                let collection_name = self.collection_names.get(&row.collection);
-                let fields: Vec<Value> = row
-                    .fields
-                    .iter()
-                    .map(|(field, val)| {
-                        let field_name = self.field_names.get(&(row.collection, *field));
-                        let redacted = self.is_redacted(row.collection, *field);
-                        let value_json = if redacted {
-                            Value::String("[redacted]".into())
-                        } else {
-                            owned_value_json(val)
-                        };
-                        json!({
-                            "field": field,
-                            "field_name": field_name,
-                            "value": value_json,
-                            "redacted": redacted,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "collection": row.collection,
-                    "collection_name": collection_name,
-                    "key": row.key.iter().map(owned_value_json).collect::<Vec<_>>(),
-                    "fields": fields,
-                })
-            })
-            .collect();
-
-        // Pack complete rows within max_bytes without ever silently skipping rows.
-        let total_in_page = rendered_rows.len();
+        // Pack complete rows lazily within max_bytes without ever silently skipping rows.
+        let total_in_page = page.rows.len();
         let mut packed: Vec<Value> = Vec::new();
-        for (idx, row_json) in rendered_rows.iter().enumerate() {
-            packed.push(row_json.clone());
+        let mut rows_bytes = 0usize;
+        for (idx, row) in page.rows.iter().enumerate() {
+            let collection_name = self.collection_names.get(&row.collection);
+            let fields: Vec<Value> = row
+                .fields
+                .iter()
+                .map(|(field, val)| {
+                    let field_name = self.field_names.get(&(row.collection, *field));
+                    let redacted = self.is_redacted(row.collection, *field);
+                    let value_json = if redacted {
+                        Value::String("[redacted]".into())
+                    } else {
+                        owned_value_json(val)
+                    };
+                    json!({
+                        "field": field,
+                        "field_name": field_name,
+                        "value": value_json,
+                        "redacted": redacted,
+                    })
+                })
+                .collect();
+            let row_json = json!({
+                "collection": row.collection,
+                "collection_name": collection_name,
+                "key": row.key.iter().map(owned_value_json).collect::<Vec<_>>(),
+                "fields": fields,
+            });
+            let next_bytes =
+                push_json_item_len(rows_bytes, packed.is_empty(), json_encoded_len(&row_json));
+            let returned = packed.len() + 1;
             let truncated = idx + 1 < total_in_page;
-            let omitted = total_in_page - packed.len();
+            let omitted = total_in_page - returned;
             let candidate_cursor = if truncated {
-                page.rows[idx].cursor.clone()
+                row.cursor.as_deref()
             } else {
-                page.next_cursor.clone()
+                page.next_cursor.as_deref()
             };
-            let hint = if truncated && candidate_cursor.is_none() {
-                Some("retry_with_larger_max_bytes")
-            } else {
-                None
-            };
-            let candidate = build_query_envelope(
+            let hint =
+                (truncated && candidate_cursor.is_none()).then_some("retry_with_larger_max_bytes");
+            let encoded_len = query_envelope_meta_len(
                 query_name,
-                &packed,
+                returned,
                 truncated,
                 omitted,
-                candidate_cursor.as_deref(),
+                candidate_cursor,
                 hint,
-            );
-            let encoded_len = serde_json::to_string(&candidate).map_or(usize::MAX, |s| s.len());
+            )
+            .saturating_add(next_bytes);
             if encoded_len > max_bytes {
-                if packed.len() == 1 {
-                    self.record_audit(
-                        query_name,
-                        "query",
-                        "item_too_large",
-                        false,
-                        None,
-                        0,
-                        0,
-                        0,
-                        None,
-                    );
-                    return Ok((
-                        json!({
-                            "ok": false,
-                            "error": "item_too_large",
-                            "query": query_name,
-                            "required_bytes": encoded_len,
-                            "max_bytes": max_bytes,
-                        }),
-                        true,
-                    ));
+                if packed.is_empty() {
+                    return Ok(self.query_item_too_large(query_name, encoded_len, max_bytes));
                 }
-                packed.pop();
                 break;
             }
+            rows_bytes = next_bytes;
+            packed.push(row_json);
         }
 
         let returned = packed.len();
         let truncated = returned < total_in_page;
         let omitted_in_page = total_in_page - returned;
         let next_cursor = if truncated {
-            page.rows[returned - 1].cursor.clone()
+            page.rows[returned - 1].cursor.as_deref()
         } else {
-            page.next_cursor.clone()
+            page.next_cursor.as_deref()
         };
-        let hint = if truncated && next_cursor.is_none() {
-            Some("retry_with_larger_max_bytes")
-        } else {
-            None
-        };
-        let envelope = build_query_envelope(
+        let hint = (truncated && next_cursor.is_none()).then_some("retry_with_larger_max_bytes");
+        let final_len = query_envelope_meta_len(
             query_name,
-            &packed,
+            returned,
             truncated,
             omitted_in_page,
-            next_cursor.as_deref(),
+            next_cursor,
+            hint,
+        )
+        .saturating_add(rows_bytes);
+        if final_len > max_bytes {
+            return Ok(self.query_item_too_large(query_name, final_len, max_bytes));
+        }
+        let envelope = build_query_envelope(
+            query_name,
+            packed,
+            truncated,
+            omitted_in_page,
+            next_cursor,
             hint,
         );
-        let final_len = serde_json::to_string(&envelope).map_or(usize::MAX, |s| s.len());
-        if final_len > max_bytes {
-            self.record_audit(
-                query_name,
-                "query",
-                "item_too_large",
-                false,
-                None,
-                0,
-                0,
-                0,
-                None,
-            );
-            return Ok((
-                json!({
-                    "ok": false,
-                    "error": "item_too_large",
-                    "query": query_name,
-                    "required_bytes": final_len,
-                    "max_bytes": max_bytes,
-                }),
-                true,
-            ));
-        }
         self.record_audit(query_name, "query", "ok", false, None, returned, 0, 0, None);
         Ok((envelope, false))
     }
+
+    fn audit_query_fail(&mut self, query: &str, outcome: &str) {
+        self.record_audit(query, "query", outcome, false, None, 0, 0, 0, None);
+    }
+
+    fn query_item_too_large(
+        &mut self,
+        query: &str,
+        required_bytes: usize,
+        max_bytes: usize,
+    ) -> (Value, bool) {
+        self.audit_query_fail(query, "item_too_large");
+        (
+            json!({
+                "ok": false,
+                "error": "item_too_large",
+                "query": query,
+                "required_bytes": required_bytes,
+                "max_bytes": max_bytes,
+            }),
+            true,
+        )
+    }
+}
+
+fn query_envelope_meta_len(
+    query: &str,
+    returned: usize,
+    truncated: bool,
+    omitted_in_page: usize,
+    next_cursor: Option<&str>,
+    hint: Option<&str>,
+) -> usize {
+    #[derive(Serialize)]
+    struct Meta<'a> {
+        ok: bool,
+        query: &'a str,
+        returned: usize,
+        truncated: bool,
+        omitted_in_page: usize,
+        next_cursor: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<&'a str>,
+        rows: &'static [u8],
+    }
+    json_encoded_len(&Meta {
+        ok: true,
+        query,
+        returned,
+        truncated,
+        omitted_in_page,
+        next_cursor,
+        hint,
+        rows: &[],
+    })
 }
 
 fn build_query_envelope(
     query_name: &str,
-    rows: &[Value],
+    rows: Vec<Value>,
     truncated: bool,
     omitted_in_page: usize,
     next_cursor: Option<&str>,
@@ -403,7 +352,7 @@ fn build_query_envelope(
     if let Some(h) = hint {
         map.insert("hint".into(), Value::String(h.into()));
     }
-    map.insert("rows".into(), Value::Array(rows.to_vec()));
+    map.insert("rows".into(), Value::Array(rows));
     Value::Object(map)
 }
 

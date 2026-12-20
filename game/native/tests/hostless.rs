@@ -243,7 +243,7 @@ fn grouped_inspect_draws_each_target_once_after_its_events() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn grouped_inspect_refuses_ambiguous_targets_and_input_past_the_first_capture() {
+fn grouped_inspect_refuses_ambiguous_targets_and_input_past_the_latest_capture() {
     let parse = |targets: &str| {
         exact_game_native::Command::parse(
             format!("--held --hash --screenshot out.png --capture-at {targets}")
@@ -296,18 +296,76 @@ fn grouped_inspect_refuses_ambiguous_targets_and_input_past_the_first_capture() 
         command.input = Some(script.clone());
         run(&options, &command)
     };
-    for grouped in [parse("1").unwrap(), command] {
-        assert_eq!(
-            check(grouped).unwrap_err(),
-            "script tick 2 is past the earliest shot at 1; fix: move the earliest shot to the last script event or give later shots their own script"
-        );
-    }
-    check(parse("2,5,9").unwrap()).unwrap();
+    assert_eq!(
+        check(parse("1").unwrap()).unwrap_err(),
+        "script tick 2 is past the latest shot at 1; fix: move the latest shot to the last script event or remove the later events"
+    );
+    check(command).unwrap();
     assert_eq!(
         check(held(1)).unwrap_err(),
         "script tick 2 is past the run's end at 1; fix: raise --ticks"
     );
     check(held(2)).unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn grouped_inspect_applies_each_script_event_before_the_first_shot_at_or_after_it() {
+    // D goes down on the first stop, is held across the second and comes up on the third.
+    let lines = ["1 key KeyD down", "5 key KeyD up", "7 key KeyA down"];
+    let script = |name: &str, lines: &[&str]| {
+        let path = scratch(name);
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        path
+    };
+    let (_send, events) = mpsc::channel();
+    let run = |command: &_| {
+        let options = drift(DriftArgs::default());
+        let time = &mut std::time::Instant::now();
+        held::run_on(&options, command, Some((Box::new(()), &events)), time).map(|(_, d)| d)
+    };
+    let report = scratch("stops.json");
+    let command = exact_game_native::Command {
+        input: Some(script("stops.script", &lines)),
+        report: Some(report.clone()),
+        capture_at: vec![1, 3, 5, 9],
+        ..held(9)
+    };
+    let last = run(&command).unwrap();
+    let mut hashes = vec![];
+    for (tick, events) in [(1, 1), (3, 1), (5, 2), (9, 3)] {
+        let single = exact_game_native::Command {
+            input: Some(script("prefix.script", &lines[..events])),
+            ..held(tick)
+        };
+        let fresh = run(&single).unwrap().hash;
+        let json = match tick {
+            9 => held::json(&last),
+            _ => std::fs::read_to_string(report.with_added_extension(tick.to_string())).unwrap(),
+        };
+        assert!(
+            json.contains(&format!(r#""tick":{tick},"hash":"{fresh:016x}""#)),
+            "tick {tick}"
+        );
+        hashes.push(fresh);
+    }
+    assert_ne!(hashes[1], run(&held(3)).unwrap().hash);
+    assert_ne!(hashes[3], run(&held(9)).unwrap().hash);
+    // An event that no shot would see is refused before any shot is written.
+    let stale = report.with_added_extension("1");
+    std::fs::remove_file(&stale).unwrap();
+    let late = exact_game_native::Command {
+        input: Some(script(
+            "stops.script",
+            &[&lines[..], &["10 key KeyA up"]].concat(),
+        )),
+        ..command
+    };
+    assert_eq!(
+        run(&late).map(drop).unwrap_err(),
+        "script tick 10 is past the latest shot at 9; fix: move the latest shot to the last script event or remove the later events"
+    );
+    assert!(!stale.exists());
 }
 
 #[cfg(debug_assertions)]

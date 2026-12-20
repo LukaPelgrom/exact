@@ -5,20 +5,11 @@ private final class TabBarHostAssocKey {
   static let token = TabBarHostAssocKey()
 }
 
-/// Opt-in UIKit native `UITabBarController` + `UITabAccessory` (`bottomAccessory`) presenter
-/// (`LLP 1059`, `LLP 1212`, `P9` opt-in link unit, `P12` session-scoped via associated object).
-///
-/// Projects a qualifying root `role="tablist"` (`Table::TabBar`, `Table::TabBarItem`,
-/// `Table::TabBarAccessory`) onto UIKit's native `UITabBarController`:
-/// - On iOS 18+ / 26+ / 27+: creates `UITab` (and `UISearchTab` for `rel="search"`), delivers
-///   floating Liquid Glass tab bar chrome on compact iPhone / folded iPhone Duo and automatic
-///   right-edge floating vertical tab rail adaptation on unfolded iPhone Duo, and hosts dynamic
-///   interactive Contract views inside `UITabBarController.bottomAccessory` (`UITabAccessory`).
-/// - On iOS 16–17: uses `UITabBarController.viewControllers` with `UITabBarItem`s.
-/// - A tab tap dispatches a native `Press` to the authored control. Realized tabs select directly
-///   in the touch transaction; shared-outlet or lazy tabs keep the outgoing preview until commit.
-/// - Mirrors `testId` onto `UITab.accessibilityIdentifier` / `UITabBarItem.accessibilityIdentifier`
-///   and exposes the tab controller’s visible controls in `SessionView.rootAccessibility`.
+/// Presents a root `role="tablist"` and its accessory in UIKit (LLP 1172.007 E7).
+/// Only apps with a native tab bar link this host. UIKit can adapt the bar to a
+/// vertical rail on an unfolded iPhone Duo.
+/// A tap sends a press to the authored control. UIKit can select a realized stack
+/// immediately, while a shared outlet keeps the outgoing preview until commit.
 @MainActor
 final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationControllerDelegate {
   private struct ItemSpec: Equatable {
@@ -29,7 +20,13 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let badge: String
     let disabled: Bool
     let isSearch: Bool
+    let untitled: Bool
     var identifier: String?
+
+    // A symbol can be unavailable on an older OS. Keep the tab visible in that case.
+    func barTitle(for image: UIImage?) -> String {
+      untitled && image != nil ? "" : title
+    }
   }
 
   #if COLOUR_SCOPES
@@ -163,25 +160,23 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     barNode = bar.node
     outletNode = bar.outlet
     pendingSelectionToken &+= 1
+    let structureChanged = !items.elementsEqual(currentItems) {
+      $0.node == $1.node && $0.isSearch == $1.isSearch
+    }
     if #available(iOS 18.0, *), tabController != nil,
       items.contains(where: { $0.identifier != nil })
-        || currentItems.contains(where: { $0.identifier != nil })
+        || currentItems.contains(where: { $0.identifier != nil }),
+      structureChanged || !items.elementsEqual(currentItems, by: { $0.identifier == $1.identifier })
     {
-      let needsRebuild =
-        items.count != currentItems.count
-        || zip(items, currentItems).contains { a, b in
-          a.node != b.node || a.isSearch != b.isSearch || a.identifier != b.identifier
-        }
-      if needsRebuild {
-        rebuildTabController(on: session)
-        return
-      }
+      rebuildTabController(on: session)
+      return
     }
+    selectedTabIndex = min(Int(bar.selected_index), items.count - 1)
     let tbc: UITabBarController
     if let existing = tabController {
       tbc = existing
       ensureTabController(tbc: tbc, outlet: bar.outlet, on: session)
-      syncTabs(tbc: tbc, items: items, selectedIndex: Int(bar.selected_index), on: session)
+      syncTabs(tbc: tbc, items: items, structureChanged: structureChanged, on: session)
     } else {
       tbc = UITabBarController()
       appliedMinimize = 0
@@ -190,7 +185,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         tbc.mode = .tabBar
       }
       // UIKit copies tab identifiers to its buttons when the controller first appears.
-      syncTabs(tbc: tbc, items: items, selectedIndex: Int(bar.selected_index), on: session)
+      syncTabs(tbc: tbc, items: items, structureChanged: structureChanged, on: session)
       selectTab(tbc: tbc, index: selectedTabIndex)
       tabController = tbc
       ensureTabController(tbc: tbc, outlet: bar.outlet, on: session)
@@ -256,7 +251,14 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     if tbc.view.frame != targetBounds {
       tbc.view.frame = targetBounds
     }
-    tbc.view.layoutIfNeeded()
+    // When a bar changes edges it can cover the whole controller and give
+    // the selected child a full-height bottom inset. Let UIKit place it again.
+    if !hidden, tbc.view.window != nil, !tbc.view.bounds.isEmpty,
+      tbc.tabBar.bounds.size == tbc.view.bounds.size, !tbc.tabBar.isHidden,
+      tbc.tabBar.convert(tbc.tabBar.bounds, to: tbc.view) == tbc.view.bounds
+    {
+      tbc.view.setNeedsLayout()
+    }
     #if NAVIGATION
       if session.splitColumnCount(outletNode) > 1 {
         session.layoutSplitColumns(outletNode)
@@ -273,13 +275,16 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         }
         if nav.view.frame != container.view.bounds {
           nav.view.frame = container.view.bounds
-          nav.view.layoutIfNeeded()
         }
       }
     #endif
     if let wrap = accessoryWrapper, let view = accessoryView {
       let sz = wrap.bounds.size
-      if sz.width > 0 && sz.height > 0 && view.frame != CGRect(origin: .zero, size: sz) {
+      if hatchesSelected(session) {
+        if sz.width > 0 && sz.height > 0 {
+          placeAccessory(accessoryNode, view, size: sz, notify: false, on: session)
+        }
+      } else if sz.width > 0 && sz.height > 0 && view.frame != CGRect(origin: .zero, size: sz) {
         view.frame = CGRect(origin: .zero, size: sz)
       }
     }
@@ -571,6 +576,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           badge: badge,
           disabled: (row.flags & (1 << 1)) != 0,
           isSearch: (row.flags & (1 << 2)) != 0,
+          untitled: (row.flags & (1 << 3)) != 0,
           identifier: tabTestIdentifier(session, cid)))
     }
     specs.sort { $0.ordinal < $1.ordinal }
@@ -656,15 +662,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       }
       return
     }
-    if let owner = session.hostViewController() {
-      owner.addChild(tbc)
-      insertInTarget()
-      tbc.view.frame = mountTarget.bounds
-      tbc.didMove(toParent: owner)
-    } else {
-      insertInTarget()
-      tbc.view.frame = mountTarget.bounds
-    }
+    let owner = session.hostViewController()
+    owner?.addChild(tbc)
+    insertInTarget()
+    tbc.view.frame = mountTarget.bounds
+    if let owner { tbc.didMove(toParent: owner) }
   }
 
   // The last visible item can be UIKit’s More control.
@@ -674,7 +676,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   }
 
   private func syncTabs(
-    tbc: UITabBarController, items: [ItemSpec], selectedIndex: Int, on session: SessionView
+    tbc: UITabBarController, items: [ItemSpec], structureChanged: Bool, on session: SessionView
   ) {
     let traits = tbc.traitCollection
     let points: CGFloat =
@@ -696,13 +698,6 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       }
       return drawn.withRenderingMode(.alwaysTemplate)
     }
-    selectedTabIndex = min(max(0, selectedIndex), items.count - 1)
-    let structureChanged =
-      items.count != currentItems.count
-      || zip(items, currentItems).contains { a, b in
-        a.node != b.node || a.isSearch != b.isSearch
-      }
-
     updating = true
     defer { updating = false }
 
@@ -711,31 +706,32 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       // never orphans them inside discarded slot view controllers.
       if let nav = adoptedNav { Self.detachController(nav) }
       for sec in adoptedSecondaryNavs { Self.detachController(sec) }
+      detachInactiveSlotNavs(except: adoptedNav)
+      slotControllers = items.map { _ in
+        let vc = UIViewController()
+        vc.view.backgroundColor = .clear
+        return vc
+      }
     }
 
     if #available(iOS 18.0, *) {
       if structureChanged {
-        detachInactiveSlotNavs(except: adoptedNav)
-        slotControllers = items.map { _ in
-          let vc = UIViewController()
-          vc.view.backgroundColor = .clear
-          return vc
-        }
         var searchAssigned = false
         let uiTabs: [UITab] = items.enumerated().map { idx, spec in
           let vc = slotControllers[idx]
           let img = tabImage(spec.symbol)
+          let title = spec.barTitle(for: img)
           let tab: UITab
           // UIKit enforces a single UISearchTab system identifier per UITabBarController;
           // fall back to a distinct UITab for any duplicate rel="search" entry.
           if spec.isSearch && !searchAssigned {
             searchAssigned = true
             let st = UISearchTab { _ in vc }
-            st.title = spec.title
+            st.title = title
             st.image = img
             tab = st
           } else {
-            tab = UITab(title: spec.title, image: img, identifier: "exact-tab-\(spec.node)") {
+            tab = UITab(title: title, image: img, identifier: "exact-tab-\(spec.node)") {
               _ in vc
             }
           }
@@ -743,6 +739,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           if #available(iOS 18.4, *) {
             tab.isEnabled = !spec.disabled
           }
+          tab.accessibilityLabel = spec.title
           tab.accessibilityIdentifier = spec.identifier
           vc.tabBarItem.accessibilityIdentifier = spec.identifier
           return tab
@@ -751,27 +748,30 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         if let barItems = authoredItems(in: tbc) {
           for (idx, spec) in items.enumerated() where idx < barItems.count {
             barItems[idx].accessibilityIdentifier = spec.identifier
+            barItems[idx].accessibilityLabel = spec.title
           }
         }
       } else {
         for (idx, spec) in items.enumerated() where idx < tbc.tabs.count {
           let prev = currentItems[idx]
+          guard prev != spec else { continue }
           let tab = tbc.tabs[idx]
-          if prev.title != spec.title { tab.title = spec.title }
           if prev.symbol != spec.symbol {
             tab.image = tabImage(spec.symbol)
+          }
+          let title = spec.barTitle(for: tab.image)
+          if tab.title != title { tab.title = title }
+          if prev.title != spec.title {
+            tab.accessibilityLabel = spec.title
+            if let barItems = authoredItems(in: tbc), idx < barItems.count {
+              barItems[idx].accessibilityLabel = spec.title
+            }
           }
           if prev.badge != spec.badge {
             tab.badgeValue = spec.badge.isEmpty ? nil : spec.badge
           }
           if prev.disabled != spec.disabled, #available(iOS 18.4, *) {
             tab.isEnabled = !spec.disabled
-          }
-          if prev.identifier != spec.identifier {
-            tab.accessibilityIdentifier = spec.identifier
-            if let barItems = authoredItems(in: tbc), idx < barItems.count {
-              barItems[idx].accessibilityIdentifier = spec.identifier
-            }
           }
         }
       }
@@ -784,26 +784,27 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       }
     } else {
       if structureChanged {
-        detachInactiveSlotNavs(except: adoptedNav)
-        slotControllers = items.map { spec in
-          let vc = UIViewController()
-          vc.view.backgroundColor = .clear
+        for (vc, spec) in zip(slotControllers, items) {
           let img = tabImage(spec.symbol)
-          vc.tabBarItem = UITabBarItem(title: spec.title, image: img, tag: Int(spec.node))
+          vc.tabBarItem = UITabBarItem(
+            title: spec.barTitle(for: img), image: img, tag: Int(spec.node))
+          vc.tabBarItem.accessibilityLabel = spec.title
           vc.tabBarItem.badgeValue = spec.badge.isEmpty ? nil : spec.badge
           vc.tabBarItem.isEnabled = !spec.disabled
           vc.tabBarItem.accessibilityIdentifier = spec.identifier
-          return vc
         }
         tbc.setViewControllers(slotControllers, animated: false)
       } else {
         for (idx, spec) in items.enumerated() where idx < slotControllers.count {
           let prev = currentItems[idx]
+          guard prev != spec else { continue }
           let item = slotControllers[idx].tabBarItem!
-          if prev.title != spec.title { item.title = spec.title }
           if prev.symbol != spec.symbol {
             item.image = tabImage(spec.symbol)
           }
+          let title = spec.barTitle(for: item.image)
+          if item.title != title { item.title = title }
+          if prev.title != spec.title { item.accessibilityLabel = spec.title }
           if prev.badge != spec.badge {
             item.badgeValue = spec.badge.isEmpty ? nil : spec.badge
           }
@@ -835,11 +836,14 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     }
     updating = true
     defer { updating = false }
-    // The initial slot must be mounted synchronously. Once visible, suppressing
-    // animations also prevents the glass highlight from moving between tabs.
     if #available(iOS 26.0, *), animate, tbc.viewIfLoaded?.window != nil,
       !UIAccessibility.isReduceMotionEnabled
     {
+      // The renderer disables animations while applying the revision. Let UIKit
+      // animate the glass highlight only for the selection itself.
+      let prior = UIView.areAnimationsEnabled
+      UIView.setAnimationsEnabled(true)
+      defer { UIView.setAnimationsEnabled(prior) }
       select()
     } else {
       UIView.performWithoutAnimation(select)
@@ -1108,10 +1112,12 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       return
     }
     if accessoryNode == accessoryId && accessoryView === view, let wrap = accessoryWrapper {
-      if view.superview !== wrap {
-        wrap.addSubview(view)
+      if view.superview !== wrap { wrap.addSubview(view) }
+      if hatchesSelected(session) {
+        placeAccessory(accessoryId, view, size: view.bounds.size, notify: false, on: session)
+      } else {
+        view.frame = CGRect(origin: .zero, size: view.frame.size)
       }
-      view.frame = CGRect(origin: .zero, size: view.frame.size)
       return
     }
     let old = accessoryNode
@@ -1119,24 +1125,61 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     if old != 0 && old != accessoryId && session.views[old] != nil {
       session.mount(old, ordering: true, framing: true)
     }
-    let wrap = UIView(frame: CGRect(origin: .zero, size: view.frame.size))
+    let size = hatchesSelected(session) ? view.bounds.size : view.frame.size
+    let wrap = UIView(frame: CGRect(origin: .zero, size: size))
     wrap.backgroundColor = .clear
     view.removeFromSuperview()
     if !syncNativeAccessoryMaskHook(session, view, true) {
       view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     }
-    view.frame = CGRect(origin: .zero, size: view.frame.size)
     wrap.addSubview(view)
-    #if APPEARANCE
-      if let layer = session.layers[accessoryId] {
-        session.placeLayer(layer, below: view.layer, in: wrap.layer)
-        layer.frame = view.frame
-      }
-    #endif
     accessoryNode = accessoryId
     accessoryView = view
     accessoryWrapper = wrap
+    if hatchesSelected(session) {
+      placeAccessory(accessoryId, view, size: size, notify: true, on: session)
+    } else {
+      view.frame = CGRect(origin: .zero, size: size)
+      #if APPEARANCE
+        if let layer = session.layers[accessoryId] {
+          session.placeLayer(layer, below: view.layer, in: wrap.layer)
+          layer.frame = view.frame
+        }
+      #endif
+    }
     tbc.bottomAccessory = UITabAccessory(contentView: wrap)
+  }
+
+  func placeAccessory(
+    _ id: UInt32, _ view: UIView, size: CGSize, notify: Bool?, on session: SessionView
+  ) {
+    guard id != 0, accessoryNode == id, accessoryView === view, let wrap = accessoryWrapper else {
+      return
+    }
+    let rect = CGRect(origin: .zero, size: size)
+    let owns = { [weak self] in
+      self?.accessoryNode == id && self?.accessoryView === view && self?.accessoryWrapper === wrap
+    }
+    let needsChild = {
+      view.bounds.size != rect.size || view.center != CGPoint(x: rect.midX, y: rect.midY)
+    }
+    func settleLayer() {
+      #if APPEARANCE
+        if let layer = session.layers[id] {
+          session.placeLayer(layer, below: view.layer, in: wrap.layer)
+          session.frameLayer(layer, rect)
+        }
+      #endif
+    }
+    guard let force = notify, force || needsChild() || hatchFrameChanged(session, view, rect) else {
+      settleLayer()
+      return
+    }
+    withHatchFrame(session, id, view, rect) {
+      guard owns() else { return }
+      settleLayer()
+      if owns() && needsChild() { session.frameView(view, rect) }
+    }
   }
 
   private func releaseAccessory() {
@@ -1183,6 +1226,12 @@ extension SessionView {
     -> Bool
   {
     guard let host = TabBarHost.attached(to: self), host.ownsAccessory(id) else { return false }
+    if hatchesSelected(self) {
+      host.placeAccessory(
+        id, object, size: framing ? frame.size : object.bounds.size,
+        notify: framing ? true : nil, on: self)
+      return true
+    }
     if framing { frameView(object, CGRect(origin: .zero, size: frame.size)) }
     #if APPEARANCE
       if let layer = layers[id] {
@@ -1222,6 +1271,13 @@ extension SessionView {
 
 @inline(__always) private func syncNativeAccessoryMaskHook<T: UIView>(
   _: T, _: UIView, _: Bool
+) -> Bool { false }
+@inline(__always) private func hatchesSelected<T: UIView>(_: T) -> Bool { false }
+@inline(__always) private func withHatchFrame<T: UIView>(
+  _: T, _: UInt32, _: UIView, _: CGRect, _ body: () -> Void
+) { body() }
+@inline(__always) private func hatchFrameChanged<T: UIView>(
+  _: T, _: UIView, _: CGRect
 ) -> Bool { false }
 
 #if NAVIGATION && NATIVE_HINTS

@@ -1,0 +1,4 @@
+{
+  "app": { "name": "Chat history", "id": "dev.exact.chat" },
+  "grants": ["clipboard.write", "fs.write doc:/"]
+}

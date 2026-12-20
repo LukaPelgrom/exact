@@ -15,6 +15,7 @@
 //! executor — but the same engine under a virtual clock is the oracle a web
 //! host's output is compared against.
 
+use crate::animation::properties_in_mask;
 use crate::property::{Property, Value};
 use crate::transition::{Curve, Running, Transition, TransitionError, Transitions};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -111,10 +112,10 @@ struct Live {
 /// Bitwise, so a settled slot hands back exactly the value it was given
 /// (`-0` is not `0` here).
 fn same(a: Value, b: Value) -> bool {
-    [a.x, a.y, a.z, a.w]
-        .iter()
-        .zip([b.x, b.y, b.z, b.w])
-        .all(|(a, b)| a.to_bits() == b.to_bits())
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
 }
 
 impl Slot {
@@ -333,7 +334,7 @@ impl Engine {
     /// churns.
     pub fn trim(&mut self) {
         self.slots.trim();
-        if self.dirty.capacity() > 2 * self.dirty.len().max(256) {
+        if self.dirty.is_empty() || self.dirty.capacity() > 2 * self.dirty.len().max(256) {
             self.dirty.shrink_to_fit();
         }
     }
@@ -425,16 +426,11 @@ impl Engine {
                 .next()
                 .is_none_or(|key| key.0 != node)
         };
-        let mut held = self.slots.held(node);
-        let mut settled = true;
-        while held != 0 && settled {
-            let property = Property::from_slot(held.trailing_zeros());
-            held &= held - 1;
-            settled = self
-                .slots
+        let settled = properties_in_mask(self.slots.held(node)).all(|property| {
+            self.slots
                 .get(&(node, property))
-                .is_none_or(|slot| slot.live.is_none());
-        }
+                .is_none_or(|slot| slot.live.is_none())
+        });
         settled
             && self.transitions.get(&node).is_none_or(|t| t.0.is_empty())
             && !self.layout.contains_key(&node)
@@ -469,13 +465,29 @@ impl Engine {
         // (`dirty`) present nothing once its slots and animations are gone
         // (`frame` finds neither), so the next frame's drain takes them.
         for keys in [&mut self.running, &mut self.pending, &mut self.played] {
-            let of_node: Vec<(u64, Property)> = keys
+            if keys.is_empty() {
+                continue;
+            }
+            let mut props = [Property::Translate; Property::SLOTS];
+            let mut count = 0usize;
+            for &(_, prop) in keys
                 .range((node, Property::Translate)..)
                 .take_while(|key| key.0 == node)
-                .copied()
-                .collect();
-            for key in of_node {
-                keys.remove(&key);
+            {
+                props[count] = prop;
+                count += 1;
+            }
+            for &prop in &props[..count] {
+                keys.remove(&(node, prop));
+            }
+        }
+        if !self.held.is_empty() {
+            for prop in properties_in_mask(self.slots.held(node)) {
+                if let Some(Owner::Held(serial)) =
+                    self.slots.get(&(node, prop)).and_then(Slot::owner)
+                {
+                    self.held.remove(&serial);
+                }
             }
         }
         self.slots.remove_node(node);
@@ -493,7 +505,11 @@ impl Engine {
         self.running.remove(&(node, property));
         self.pending.remove(&(node, property));
         self.played.remove(&(node, property));
-        self.slots.remove(&(node, property)).is_some()
+        let removed = self.slots.remove(&(node, property));
+        if let Some(Owner::Held(serial)) = removed.as_ref().and_then(Slot::owner) {
+            self.held.remove(&serial);
+        }
+        removed.is_some()
     }
 
     /// Whether this property is held or has a running curve, including delay.
@@ -588,7 +604,6 @@ impl Engine {
             validate_value(change.property, velocity)?;
         }
         let key = (change.node, change.property);
-        let basis = self.translate_box(change.node, change.property);
         let now = self.sample_time();
         let pend = self.start_on_frame.then_some(now);
         // Environment cause snaps idle targets immediately and shifts running
@@ -611,7 +626,7 @@ impl Engine {
                 return Ok(());
             }
             let after = change.value;
-            let played = self.played.remove(&key);
+            let _ = !self.played.is_empty() && self.played.remove(&key);
             if change.property == Property::Layout {
                 if let Some(mut running) = slot.take_running() {
                     let delta = after - slot.target;
@@ -621,16 +636,15 @@ impl Engine {
                         running.from = from;
                         running.to = after;
                         running.reversing_adjusted_start = rev;
-                        let sample = running.sample(now);
-                        if !sample.done {
+                        let (value, done) = running.sample_value(now);
+                        if !done {
                             slot.set_target(after);
                             slot.set_running(Some(running));
-                            slot.set_presented(sample.value);
+                            slot.set_presented(value);
                             self.running.insert(key);
                             if slot.running().is_some_and(|r| r.pending.is_some()) {
                                 self.pending.insert(key);
                             }
-                            let _ = played;
                             self.dirty.insert(key);
                             return Ok(());
                         }
@@ -657,31 +671,41 @@ impl Engine {
         // Layout moves only under `-exact-layout-transition`; a spring on a
         // property no spring drives as physics is its curve from rest (LLP
         // 1062 D3).
-        let matching = if change.property == Property::Layout {
-            self.layout.get(&change.node)
+        let (matching, covered) = if change.property == Property::Layout {
+            let m = self.layout.get(&change.node);
+            (m, m.is_some())
+        } else if self.transitions.is_empty() {
+            (None, true)
         } else {
-            self.transitions
-                .get(&change.node)
-                .and_then(|t| t.matching(change.property))
+            match self.transitions.get(&change.node) {
+                Some(t) => {
+                    let m = t.matching(change.property);
+                    (m, m.is_some())
+                }
+                None => (None, true),
+            }
         };
-        let covered = matching.is_some()
-            || change.property != Property::Layout && !self.transitions.contains_key(&change.node);
         let declaration = matching
             .filter(|t| t.starts() && !self.still)
             .map(|t| t.governing(change.property));
 
         // An unchanged settled slot (most of a touched node's) changes
         // nothing; asking for it mutably would make an entry of a bit.
-        let released = change.velocity.is_some_and(|v| v != Value::ZERO)
-            && declaration
-                .as_ref()
-                .is_some_and(|t| matches!(t.timing, crate::TimingFunction::Spring(_)));
+        let is_spring = declaration
+            .as_ref()
+            .is_some_and(|t| matches!(t.timing, crate::TimingFunction::Spring(_)));
+        let released = change.velocity.is_some_and(|v| v != Value::ZERO) && is_spring;
         let unchanged =
             |slot: &Slot| !released && slot.live.is_none() && slot.target == change.value;
         if self.slots.get(&key).is_some_and(unchanged) {
-            self.played.remove(&key);
+            if !self.played.is_empty() {
+                self.played.remove(&key);
+            }
             return Ok(());
         }
+        let basis = is_spring
+            .then(|| self.translate_box(change.node, change.property))
+            .flatten();
         let Some(slot) = self.slots.get_mut(&key) else {
             self.keep(key, Slot::settled(change.value));
             self.dirty.insert(key);
@@ -691,7 +715,7 @@ impl Engine {
         let after = change.value;
         // A played transition comes back to be sampled (or played again):
         // a retarget measures from its curve, as for a running one.
-        let played = self.played.remove(&key);
+        let played = !self.played.is_empty() && self.played.remove(&key);
         if matches!(slot.owner(), Some(Owner::Held(_))) {
             slot.set_target(after);
             return Ok(());
@@ -717,7 +741,7 @@ impl Engine {
                             basis,
                         );
                         running.pending = pend;
-                        let presented = running.sample(now).value;
+                        let presented = running.sample_value(now).0;
                         slot.set_running(Some(running));
                         slot.set_presented(presented);
                     }
@@ -755,35 +779,31 @@ impl Engine {
                     declaration.timing,
                     crate::transition::TimingFunction::Easing(_)
                 );
-                let mut next = if is_easing && after.same(running.reversing_adjusted_start) {
-                    // CSS §3.2, the reversing case.
-                    let progress = running.easing_progress(now);
-                    let factor = (progress * running.reversing_shortening
-                        + (1.0 - running.reversing_shortening))
-                        .abs()
-                        .clamp(0.0, 1.0);
-                    Running::start(
-                        &declaration,
-                        (current.value, inherited),
-                        after,
-                        now,
-                        running.to,
-                        factor,
-                        basis,
-                    )
-                } else {
-                    Running::start(
-                        &declaration,
-                        (current.value, inherited),
-                        after,
-                        now,
-                        current.value,
-                        1.0,
-                        basis,
-                    )
-                };
+                let (rev_start, factor) =
+                    if is_easing && after.same(running.reversing_adjusted_start) {
+                        // CSS §3.2, the reversing case.
+                        let progress = running.easing_progress(now);
+                        (
+                            running.to,
+                            (progress * running.reversing_shortening
+                                + (1.0 - running.reversing_shortening))
+                                .abs()
+                                .clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (current.value, 1.0)
+                    };
+                let mut next = Running::start(
+                    &declaration,
+                    (current.value, inherited),
+                    after,
+                    now,
+                    rev_start,
+                    factor,
+                    basis,
+                );
                 next.pending = pend;
-                let presented = next.sample(now).value;
+                let presented = next.sample_value(now).0;
                 slot.set_running(Some(next));
                 slot.set_presented(presented);
             }
@@ -851,26 +871,31 @@ impl Engine {
         self.validate_time(now)?;
         self.now = now;
         let now = self.sample_time();
-        self.running.retain(|key| {
-            let slot = self.slots.get_mut(key).expect("running slot");
-            let sample = slot.running().expect("indexed curve").sample(now);
-            // Done presents the target in its own encoding: the curve may
-            // have run in Oklab (LLP 1100 D2).
-            slot.set_presented(if sample.done {
-                slot.target
-            } else {
-                sample.value
+        if !self.running.is_empty() {
+            self.running.retain(|key| {
+                let slot = self.slots.get_mut(key).expect("running slot");
+                let (value, done) = slot.running().expect("indexed curve").sample_value(now);
+                // Done presents the target in its own encoding: the curve may
+                // have run in Oklab (LLP 1100 D2).
+                slot.set_presented(if done { slot.target } else { value });
+                if done {
+                    slot.set_running(None);
+                    slot.set_owner(None);
+                    if !self.pending.is_empty() {
+                        self.pending.remove(key);
+                    }
+                    self.slots.compact(key);
+                }
+                self.dirty.insert(*key);
+                !done
             });
-            if sample.done {
-                slot.set_running(None);
-                slot.set_owner(None);
-                self.pending.remove(key);
-            }
-            self.dirty.insert(*key);
-            !sample.done
-        });
-        self.retire_played(now);
-        self.advance_animations();
+        }
+        if !self.played.is_empty() {
+            self.retire_played(now);
+        }
+        if !self.animating.is_empty() {
+            self.advance_animations();
+        }
         Ok(())
     }
 
@@ -889,31 +914,47 @@ impl Engine {
     pub fn frame(&mut self) -> Vec<Presentation> {
         // A timeline's consumers are held where its source now is, so this
         // frame carries both (LLP 1057.003 D2).
-        self.seek_timelines();
-        let mut dirty: Vec<_> = std::mem::take(&mut self.dirty).into_iter().collect();
-        dirty.sort_unstable();
-        dirty
-            .into_iter()
-            .filter_map(|key| {
-                let slot = self.slots.get(&key);
-                let underlying = slot.map(Slot::presented);
-                // A sampling host paints an animation over the property's own
-                // value; a running transition is above animations in the CSS
-                // cascade, so it wins while it runs (LLP 1055 D5).
-                let transitioning = slot.is_some_and(|s| s.running().is_some());
-                let animated = (!self.lowered_for(key.0, key.1) && !transitioning)
-                    .then(|| {
-                        let base = underlying.or_else(|| base(key.1))?;
-                        self.animated(key.0, key.1, base)
-                    })
-                    .flatten();
-                animated.or(underlying).map(|value| Presentation {
+        if !self.timelines.is_empty() {
+            self.seek_timelines();
+        }
+        if self.dirty.is_empty() {
+            return Vec::new();
+        }
+        let mut dirty = std::mem::take(&mut self.dirty);
+        let mut out = Vec::with_capacity(dirty.len());
+        let has_animations = !self.animations.is_empty();
+        for key in dirty.drain() {
+            let slot = self.slots.get(&key);
+            let underlying = slot.map(Slot::presented);
+            // A sampling host paints an animation over the property's own
+            // value; a running transition is above animations in the CSS
+            // cascade, so it wins while it runs (LLP 1055 D5).
+            let animated = if has_animations
+                && !self.lowered_for(key.0, key.1)
+                && !slot.is_some_and(|s| s.running().is_some())
+            {
+                underlying
+                    .or_else(|| base(key.1))
+                    .and_then(|b| self.animated(key.0, key.1, b))
+            } else {
+                None
+            };
+            if let Some(value) = animated.or(underlying) {
+                out.push(Presentation {
                     node: key.0,
                     property: key.1,
                     value,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        if dirty.capacity() > 512 && self.quiescent() {
+            dirty.shrink_to(64);
+        }
+        self.dirty = dirty;
+        if out.len() > 1 {
+            out.sort_unstable_by_key(|p| (p.node, p.property));
+        }
+        out
     }
 
     /// The running spring's identity, without allocating, sampling, or computing
@@ -1013,7 +1054,7 @@ impl Engine {
                 .filter(|p| {
                     p.hold.is_none() && p.local(self.sample_time()) <= p.animation.end_time()
                 })
-                .any(|p| p.animation.keyframes.properties().into_iter().any(spatial))
+                .any(|p| properties_in_mask(p.animation.keyframes.property_mask()).any(spatial))
     }
 
     /// The clock time at which the last running or played transition or

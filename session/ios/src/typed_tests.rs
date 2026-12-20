@@ -344,11 +344,7 @@ fn typed_replay_work_reports_awaited_binding_bound() {
     let root = std::env::temp_dir().join(format!("ex-ios-style-work-{}", std::process::id()));
     let app = root.join("app");
     fs::create_dir_all(&app).unwrap();
-    fs::write(
-        app.join("app.json"),
-        r#"{"name":"Typed edit work","app":{"id":"typed-edit-work","name":"Typed edit work"}}"#,
-    )
-    .unwrap();
+    resident_tests::fixture_manifest(&app, "Typed edit work", "typed-edit-work");
     let mut binding_work = Vec::new();
     let mut failures = Vec::new();
     for count in [8, 64] {
@@ -739,11 +735,7 @@ fn seeded_horizontal_children_do_not_supply_a_vertical_gap() {
     let root = std::env::temp_dir().join(format!("ex-ios-gap-axis-{}", std::process::id()));
     let app = root.join("app");
     fs::create_dir_all(&app).unwrap();
-    fs::write(
-        app.join("app.json"),
-        r#"{"name":"Gap axes","app":{"id":"gap-axes","name":"Gap axes"}}"#,
-    )
-    .unwrap();
+    resident_tests::fixture_manifest(&app, "Gap axes", "gap-axes");
     fs::write(app.join("app.contract"), "component App\n  view\n    column\n      row testId=\"across\" gap=8\n        text \"First\"\n        text \"Second\"\n      column testId=\"down\" gap=8\n        text \"First\"\n        text \"Second\"\n").unwrap();
     let mut host = Ios::launch("gap-axis", &app, &root.join("host")).unwrap();
     opened(&mut host, "/");

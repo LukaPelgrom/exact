@@ -30,6 +30,7 @@ export function reloadClamp(html,css) {
 
 function mutation({seed, fixture}) {
   if (typeof seed === 'function') return seed;
+  if (seed === 'delayed-blur') return source => attachProbe(source, 'function routeFieldEvent(e,run){', 'return run(e);');
   if (seed === 'eager-retirement' && fixture === undefined) {
     return source => attachProbe(source, retirementAnchor, 'if(target)routeRetire(nav);', true);
   }
@@ -49,6 +50,8 @@ export function serve(site, config = {}) {
   const probe = config.evict ? {
     anchor: evictionAnchor,
     code: "matrix.evictRegion=name=>{regionLoads.delete(name);return regionViews.delete(name);};",
+  } : config.seed === 'forget-link' ? {
+    anchor:'routeInput(destination,owner);', code:'traversing=false;', before:true,
   } : config.chunkSeed;
   const chunk = probe && seedChunk(site, regions[probe.module ?? 'continuation'],
     source => attachProbe(source, probe.anchor, probe.code, probe.before, probe.name));

@@ -5,10 +5,7 @@ use crate::fragment::CompactIntrinsicKey;
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 
-const NO_NODE: NodeKey = NodeKey {
-    index: u32::MAX,
-    generation: u32::MAX,
-};
+pub(super) const MAX_QUESTIONS: usize = 6;
 const NO_FRAGMENT: FragmentId = FragmentId(u32::MAX);
 
 /// One question a parent solver asked a child during the parent's most recent run,
@@ -124,14 +121,16 @@ impl ObservedQuestions {
             Self::Empty => Self::One(entry),
             Self::One(first) => Self::Two([first, entry]),
             Self::Two([a, b]) => {
-                let mut list = Vec::with_capacity(3);
+                let mut list = Vec::with_capacity(4);
                 list.push(a);
                 list.push(b);
                 list.push(entry);
                 Self::Many(list)
             }
             Self::Many(mut list) => {
-                list.reserve_exact(1);
+                if list.len() == list.capacity() {
+                    list.reserve_exact(2);
+                }
                 list.push(entry);
                 Self::Many(list)
             }
@@ -235,6 +234,14 @@ impl ObservedNode {
         self.accepted_raw = next.unwrap_or(NO_FRAGMENT);
         old
     }
+    fn set_accepted(&mut self, arena: &FragmentArena, frag: FragmentId) {
+        if self.accepted() != Some(frag) {
+            arena.retain(frag);
+            if let Some(old) = self.replace_accepted(Some(frag)) {
+                arena.release(old);
+            }
+        }
+    }
     pub(super) fn clone_retaining(&self, arena: &FragmentArena) -> Self {
         for entry in self.questions.iter() {
             entry.retain(arena);
@@ -263,16 +270,16 @@ impl ObservedNode {
 
 /// Every fragment field a parent solver can observe from a child's layout or measure answer.
 pub(crate) fn parent_summary_eq(style: &BoxStyle, a: &Fragment, b: &Fragment) -> bool {
+    if a.size != b.size || a.index != b.index || a.baselines != b.baselines {
+        return false;
+    }
     let edges_observable = style.leaf_sizing == LeafSizing::Button
         || (style.display == Display::Block
             && style.overflow[0] == Overflow::Visible
             && style.overflow[1] == Overflow::Visible)
         || a.break_token.is_some()
         || b.break_token.is_some();
-    a.index == b.index
-        && a.size == b.size
-        && a.overflow_for_parent(style) == b.overflow_for_parent(style)
-        && a.baselines == b.baselines
+    a.overflow_for_parent(style) == b.overflow_for_parent(style)
         && (!edges_observable || (a.padding == b.padding && a.border == b.border))
         && a.bfc_block_offset == b.bfc_block_offset
         && a.self_collapsing == b.self_collapsing
@@ -494,12 +501,7 @@ impl<T: LayoutTree> LayoutJob<T> {
                 obs.clear_questions(arena);
                 obs.ineligible = false;
                 if let FrameAnswer::Layout(frag) = answer {
-                    if obs.accepted() != Some(frag) {
-                        arena.retain(frag);
-                        if let Some(old) = obs.replace_accepted(Some(frag)) {
-                            arena.release(old);
-                        }
-                    }
+                    obs.set_accepted(arena, frag);
                 }
             }
             Some((parent, parent_solver, parent_epoch, parent_run)) => {
@@ -509,17 +511,13 @@ impl<T: LayoutTree> LayoutJob<T> {
                     let keep = usize::from(pm).min(obs.questions.len());
                     obs.questions.drain_from(keep, arena);
                     obs.standing = obs.standing.min(keep as u8);
-                    obs.parent_epoch = parent_epoch;
-                    obs.parent_run = parent_run;
-                    obs.ineligible = false;
-                    obs.lost = false;
+                    (obs.parent_epoch, obs.parent_run, obs.ineligible, obs.lost) =
+                        (parent_epoch, parent_run, false, false);
                 } else if obs.parent() != Some(parent) || obs.parent_epoch != parent_epoch {
                     obs.clear_questions(arena);
                     obs.set_parent(Some(parent));
-                    obs.parent_epoch = parent_epoch;
-                    obs.parent_run = parent_run;
-                    obs.ineligible = false;
-                    obs.lost = false;
+                    (obs.parent_epoch, obs.parent_run, obs.ineligible, obs.lost) =
+                        (parent_epoch, parent_run, false, false);
                 } else if parent_run != 0 && obs.parent_run != parent_run {
                     // Another layout run of the same parent at the same epoch. What its
                     // measuring frames asked still stands: the answers they gave the
@@ -535,59 +533,61 @@ impl<T: LayoutTree> LayoutJob<T> {
                 {
                     obs.ineligible = true;
                 }
-                let entry = match (kind, answer) {
-                    (CacheInput::Box(ck, space, _), FrameAnswer::Layout(frag)) => {
-                        if ck == CacheKind::Layout && obs.accepted() != Some(frag) {
-                            arena.retain(frag);
-                            if let Some(old) = obs.replace_accepted(Some(frag)) {
-                                arena.release(old);
-                            }
-                        }
-                        ObservedEntry::Box(ck, solver, space, frag)
-                    }
-                    (CacheInput::Intrinsic(input), FrameAnswer::Intrinsic(sizes)) => {
-                        ObservedEntry::Intrinsic(
-                            solver,
-                            alloc::rc::Rc::new(IntrinsicAnswer::new(solver, input, sizes)),
-                        )
-                    }
-                    _ => return,
-                };
                 let stands = parent_run == 0;
+                if let (CacheInput::Box(CacheKind::Layout, _, _), FrameAnswer::Layout(frag)) =
+                    (kind, answer)
+                {
+                    obs.set_accepted(arena, frag);
+                }
                 if obs.ineligible {
                     obs.lost |= stands;
-                } else {
-                    let already = obs.questions.iter().position(|a| {
-                        a.solver() == solver
-                            && match (a, &entry) {
-                                (
-                                    ObservedEntry::Box(ak, _, a_sp, _),
-                                    ObservedEntry::Box(bk, _, b_sp, _),
-                                ) => ak == bk && a_sp == b_sp,
-                                (
-                                    ObservedEntry::Intrinsic(_, a),
-                                    ObservedEntry::Intrinsic(_, b),
-                                ) => a.input == b.input,
-                                _ => false,
-                            }
-                    });
-                    if already.is_none() && obs.questions.len() >= 6 {
-                        obs.ineligible = true;
-                        obs.lost |= stands;
-                        return;
+                    return;
+                }
+                let already = obs.questions.iter().position(|a| match (kind, a) {
+                    (CacheInput::Box(ck, sp, _), ObservedEntry::Box(ak, s, asp, _)) => {
+                        *s == solver && *ak == ck && *asp == sp
                     }
+                    (CacheInput::Intrinsic(inp), ObservedEntry::Intrinsic(s, ia)) => {
+                        *s == solver && ia.input.matches(solver, inp)
+                    }
+                    _ => false,
+                });
+                if already.is_none() && obs.questions.len() >= MAX_QUESTIONS {
+                    obs.ineligible = true;
+                    obs.lost |= stands;
+                    return;
+                }
+                let at = already.unwrap_or(obs.questions.len());
+                let unchanged = match (obs.questions.as_slice().get(at), answer) {
+                    (Some(ObservedEntry::Box(_, _, _, old)), FrameAnswer::Layout(f)) => *old == f,
+                    (Some(ObservedEntry::Intrinsic(_, old)), FrameAnswer::Intrinsic(s)) => {
+                        old.sizes == s
+                    }
+                    _ => false,
+                };
+                if !unchanged {
+                    let entry = match (kind, answer) {
+                        (CacheInput::Box(ck, sp, _), FrameAnswer::Layout(f)) => {
+                            ObservedEntry::Box(ck, solver, sp, f)
+                        }
+                        (CacheInput::Intrinsic(input), FrameAnswer::Intrinsic(sizes)) => {
+                            ObservedEntry::Intrinsic(
+                                solver,
+                                alloc::rc::Rc::new(IntrinsicAnswer::new(solver, input, sizes)),
+                            )
+                        }
+                        _ => return,
+                    };
                     entry.retain(arena);
-                    let at = already.unwrap_or(obs.questions.len());
                     if let Some(idx) = already {
-                        let old = obs.questions.replace_at(idx, entry);
-                        old.release(arena);
+                        obs.questions.replace_at(idx, entry).release(arena);
                     } else {
                         obs.questions.push(entry);
                     }
-                    if stands && at >= usize::from(obs.standing) {
-                        obs.questions.move_to(at, usize::from(obs.standing));
-                        obs.standing += 1;
-                    }
+                }
+                if stands && at >= usize::from(obs.standing) {
+                    obs.questions.move_to(at, usize::from(obs.standing));
+                    obs.standing += 1;
                 }
             }
         }

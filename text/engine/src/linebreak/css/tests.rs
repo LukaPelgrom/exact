@@ -9,7 +9,7 @@ fn flow_of(cells: usize, cell: impl Fn(usize) -> (char, ItemKind)) -> Flow {
         let (ch, kind) = cell(index);
         flow.push_raw(ch, index..index + 1, 0, kind, false);
     }
-    flow.finish_indices();
+    crate::work::finish(flow.finish_indices(&mut Default::default()));
     flow
 }
 
@@ -101,6 +101,68 @@ fn restoring_breaks_reads_each_left_out_cell_once() {
                 .chunks(2)
                 .all(|pair| pair[0].byte + 2 * '\u{fffc}'.len_utf8() == pair[1].byte));
             assert_eq!(read <= cells / 2, !seed);
+        }
+    }
+}
+
+#[test]
+fn streaming_ascii_breaks_match_explicit_tokenized_path() {
+    let long_ascii = "alpha-123 -456 foo/bar a>b (x-y) \t  double  spaces\nnext-line ".repeat(6);
+    let printable: String = (' '..='~').collect();
+    let inputs = [
+        printable.as_str(),
+        "",
+        "x",
+        "   ",
+        "a-1 -1 a--b foo/bar a>b a!>b \t-x\t-1\nline2",
+        "ctrl\x00mid\x07end\x7f\x0b\x0c tail",
+        long_ascii.as_str(),
+    ];
+    let configs = [
+        CssLineBreakConfig::default(),
+        CssLineBreakConfig {
+            line_break: LineBreak::Loose,
+            overflow_wrap: OverflowWrap::Anywhere,
+            ..Default::default()
+        },
+        CssLineBreakConfig {
+            white_space: WhiteSpace::PreWrap,
+            word_break: WordBreak::BreakAll,
+            overflow_wrap: OverflowWrap::BreakWord,
+            ..Default::default()
+        },
+        CssLineBreakConfig {
+            white_space: WhiteSpace::BreakSpaces,
+            word_break: WordBreak::KeepAll,
+            line_break: LineBreak::Strict,
+            ..Default::default()
+        },
+        CssLineBreakConfig {
+            white_space: WhiteSpace::Normal,
+            line_break: LineBreak::Anywhere,
+            ..Default::default()
+        },
+        CssLineBreakConfig {
+            white_space: WhiteSpace::Nowrap,
+            overflow_wrap: OverflowWrap::Anywhere,
+            ..Default::default()
+        },
+    ];
+    for text in inputs {
+        let explicit = grapheme::GraphemeBounds::Explicit((0..=text.len()).collect());
+        for config in configs {
+            let fast = tailored(text, config, &[]);
+            let mut slow = Vec::new();
+            crate::work::finish(tailored_from(
+                text,
+                (|_| config, |_, _, _| None),
+                &explicit,
+                &[],
+                BreakState::default(),
+                &mut Default::default(),
+                &mut |b| slow.push(b),
+            ));
+            assert_eq!(fast, slow, "text={text:?} config={config:?}");
         }
     }
 }

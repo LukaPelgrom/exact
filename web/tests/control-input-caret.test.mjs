@@ -186,3 +186,91 @@ test('ordinary.rs and control.rs do not restrict caret preservation to textarea 
   // text.rs links the caret-preserving writer for single-line text controls as well.
   expect(textRs).toContain('textarea.js');
 });
+
+// The styled Markdown field over a plain element. It has no reader here, so its one run is its source.
+function makeStyledEditor(maxLength, value) {
+  const handlers = new Map();
+  const attributes = new Map([['maxlength', String(maxLength)], ['data-exact-editor', '']]);
+  const element = () => ({
+    style: {},
+    textContent: '',
+    isConnected: true,
+    setAttribute: (name, text) => attributes.set(name, text),
+    getAttribute: (name) => attributes.get(name) ?? null,
+    hasAttribute: (name) => attributes.has(name),
+    append(node) { this.firstChild = node; },
+    addEventListener: (type, run) => handlers.set(type, [...(handlers.get(type) ?? []), run]),
+    dispatchEvent(event) { for (const run of handlers.get(event.type) ?? []) run(event); },
+    replaceChildren(...nodes) { this.textContent = nodes.map((n) => n.firstChild?.data ?? '').join(''); },
+  });
+  const document = {
+    activeElement: null,
+    createElement: () => Object.assign(element(), { contentEditable: 'plaintext-only' }),
+    createTextNode: (data) => ({ data }),
+    createRange: () => ({ setStart() {}, setEnd() {} }),
+    getSelection: () => null,
+    addEventListener() {},
+  };
+  const sources = ['editor.js', 'styled_editor.js'].map((f) => readFileSync(resolve(root, 'web/src', f), 'utf8'));
+  const { styledEditor, replaceEditor } = new Function('document', 'r', 'InputEvent', 'liveReader',
+    `${sources.join('\n')}\nreturn {styledEditor, replaceEditor};`)(document, { addEventListener() {} }, Event, undefined);
+  const field = styledEditor();
+  field.focus = () => { document.activeElement = field; };
+  field.value = value;
+  return {
+    field,
+    document,
+    // The browser edits the visible text before it reports the input.
+    edit(text) {
+      field.textContent = text;
+      for (const run of handlers.get('input')) run({ isTrusted: true, inputType: 'deleteContentBackward' });
+      return field.value;
+    },
+    command(text) {
+      replaceEditor(field, text, [0, 0], 0, field.value.length);
+      return field.value;
+    },
+  };
+}
+
+test('a styled Markdown field over its maxlength can be shortened and cannot grow', () => {
+  const { field, document, edit, command } = makeStyledEditor(5, 'hello world');
+  expect(edit('hello worldx')).toBe('hello world');
+  expect(field.textContent).toBe('hello world');
+  expect(edit('hello worl')).toBe('hello worl');
+  expect(edit('hello wor!')).toBe('hello worl');
+  expect(command('hello wor!!')).toBe('hello worl');
+  expect(document.activeElement).toBeNull();
+  expect(command('hello wo')).toBe('hello wo');
+  expect(document.activeElement).toBe(field);
+  expect(edit('hello')).toBe('hello');
+  expect(edit('hello!')).toBe('hello');
+});
+
+// Chrome cuts the text that `insertText` adds at the field's limit, after it has removed the selection.
+test('a toolbar command leaves a native field over its maxlength as it was', () => {
+  const field = {
+    maxLength: 12,
+    value: 'x **hello** world',
+    focus() { document.activeElement = field; },
+    setSelectionRange(start, end) { [field.selectionStart, field.selectionEnd] = [start, end]; },
+    dispatchEvent() {},
+  };
+  let heard = () => {};
+  const document = {
+    activeElement: null,
+    execCommand(_, __, text) {
+      const before = field.value.slice(0, field.selectionStart), after = field.value.slice(field.selectionEnd);
+      field.value = before + text.slice(0, Math.max(0, field.maxLength - before.length - after.length)) + after;
+      heard({ target: field });
+    },
+  };
+  const window = { addEventListener: (_, run) => { heard = run; }, removeEventListener() {} };
+  const source = readFileSync(resolve(root, 'web/src/editor.js'), 'utf8');
+  const replaceEditor = new Function('document', 'window', 'r', `${source}\nreturn replaceEditor;`)(document, window, { addEventListener() {} });
+  replaceEditor(field, 'x hello world', [2, 7], 2, 11);
+  expect(field.value).toBe('x **hello** world');
+  field.maxLength = 13;
+  replaceEditor(field, 'x hello world', [2, 7], 2, 11);
+  expect(field.value).toBe('x hello world');
+});

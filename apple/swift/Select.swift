@@ -9,6 +9,7 @@ final class SceneSelect: UIButton {
     changesSelectionAsPrimaryAction = false
     showsMenuAsPrimaryAction = false
     menu = nil
+    configurationUpdateHandler = nil
     configuration = nil
     faceDirection = nil
     setTitle(nil, for: .normal)
@@ -84,9 +85,12 @@ extension SessionView {
       }
     }
     // UIKit can retain the previous title and indicator positions across configuration updates.
+    var handler: UIButton.ConfigurationUpdateHandler?
     if select.faceDirection != direction
       || select.configuration?.contentInsets != face.contentInsets
     {
+      handler = select.configurationUpdateHandler
+      select.configurationUpdateHandler = nil
       select.configuration = nil
       select.faceDirection = direction
     }
@@ -100,5 +104,9 @@ extension SessionView {
     select.menu = actions.isEmpty ? nil : UIMenu(children: actions)
     select.changesSelectionAsPrimaryAction = chosen != nil
     select.titleLabel?.textAlignment = position
+    if let handler {
+      select.configurationUpdateHandler = handler
+      select.setNeedsUpdateConfiguration()
+    }
   }
 }

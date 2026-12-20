@@ -1,9 +1,6 @@
 //! Update the fields of stationary leaf rows without replacing their frames.
 //! Only the ordinary publisher touches the style cascade (LLP 1190 C9.2).
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 
 pub(super) struct Refresh {
     bindings: Vec<(usize, Field)>,
@@ -58,7 +55,7 @@ impl Rows {
                 if !ready {
                     return Ok(None);
                 }
-                if reads != kept.reads {
+                if reads != *kept.reads {
                     updates.changed_reads.push((index, reads));
                 } else if reads.len() <= 1 {
                     // Removing the single shared input keeps the root allocation.
@@ -126,7 +123,7 @@ impl Rows {
         let dirty_indices = if all {
             Vec::new()
         } else {
-            let mut indices: Vec<usize> = dirty.iter().map(|&id| self.at[id]).collect();
+            let mut indices: Vec<usize> = dirty.iter().map(|&id| self.position(id)).collect();
             indices.sort_unstable();
             indices
         };
@@ -266,7 +263,7 @@ impl Rows {
                     .is_some_and(|old| crate::held(old, current.unwrap()))
             });
 
-            if reads != kept.reads {
+            if reads != *kept.reads {
                 changed_reads.push((row.index, reads));
                 empty = BTreeSet::new();
             } else if reads.len() <= 11 {
@@ -352,10 +349,11 @@ impl Rows {
 
 fn with_reads(kept: &Kept, reads: BTreeSet<usize>, bytes: usize) -> Kept {
     Kept {
-        reads,
-        identity: kept.identity.clone(),
+        reads: alloc::rc::Rc::new(reads),
+        identity: alloc::rc::Rc::clone(&kept.identity),
         key: kept.key.clone(),
         item: kept.item.clone(),
+        first_else: kept.first_else,
         key_bytes: kept.key_bytes,
         own: kept.own,
         bytes,
@@ -395,11 +393,11 @@ pub(super) struct Projection {
 }
 
 fn constant_list(p: &Plan, subject: exact_plan::Code) -> bool {
-    let body = p.code(subject);
-    let bytes = crate::direct(body, Opcode::LoadDerive)
-        .map(|d| p.code(p.derive(DerivesId(d)).body))
+    let body = p.code_at(subject);
+    let bytes = crate::direct(&body, Opcode::LoadDerive)
+        .map(|d| p.code_at(p.derive(DerivesId(d)).body))
         .unwrap_or(body);
-    let mut r = exact_plan::bytes::Reader::new(bytes);
+    let mut r = exact_plan::bytes::Reader::new(&bytes);
     while let Ok((op, _)) = exact_core_eval::instruction(&mut r) {
         match op {
             Opcode::Number | Opcode::Str | Opcode::Neg | Opcode::Record | Opcode::List => (),
@@ -411,22 +409,13 @@ fn constant_list(p: &Plan, subject: exact_plan::Code) -> bool {
 }
 
 fn observes_geometry(p: &Plan) -> bool {
-    let mut found = false;
-    p.each_code(&mut |code| {
-        let mut r = exact_plan::bytes::Reader::new(p.code(code));
-        while !r.is_empty() && !found {
-            let Ok((op, arg)) = exact_core_eval::instruction(&mut r) else {
-                found = true;
-                break;
-            };
-            found = op == Opcode::Call
-                && matches!(
-                    Stdlib::from_wire(arg[0] as u8),
-                    Some(Stdlib::Frame | Stdlib::Measure | Stdlib::RangeFrame)
-                );
-        }
-    });
-    found
+    crate::code::any_instruction(p, |ins| {
+        ins.op == Opcode::Call
+            && matches!(
+                Stdlib::from_wire(ins.args[0] as u8),
+                Some(Stdlib::Frame | Stdlib::Measure | Stdlib::RangeFrame)
+            )
+    })
 }
 
 fn eligible(p: &Plan) -> Option<()> {
@@ -470,7 +459,7 @@ fn eligible(p: &Plan) -> Option<()> {
             let literal = || crate::literal_value(p, &b);
             let keyword = |k| literal().and_then(|v| v.as_str().map(|s| s == k)) == Some(true);
             let style = StyleId::from_bit(b.id.into())?;
-            if child && !matches!(style, Top | Left) && !Forest::invariant(p.code(b.expr)) {
+            if child && !matches!(style, Top | Left) && !Forest::invariant(&p.code_at(b.expr)) {
                 return None;
             }
             match style {

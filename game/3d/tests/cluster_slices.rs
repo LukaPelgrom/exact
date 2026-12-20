@@ -42,6 +42,60 @@ fn case(ortho: bool, near: f32, k: usize, end: End) -> (State, usize, usize) {
         End::Far => (s, k - 1, k),
     }
 }
+/// Expose the lookup before light attenuation can hide a wrong cell.
+fn show_lookup(text: &str, result: &str) -> String {
+    let mut text = text.replace(
+        "return lit_shade(in, front, 1.0);",
+        "return vec4f(lit_local(in, vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0, 0.0), 1.0);",
+    );
+    let start = text.find("var c = vec3f(0.0);\nfor (var i = 1u;").unwrap();
+    let end = start + text[start..].find("return c;\n}").unwrap() + "return c;".len();
+    text.replace_range(start..end, result);
+    text
+}
+
+#[test]
+fn five_reads_choose_the_farther_slice_at_every_tie() {
+    let (sim, view, mut renderer) = prepare(State::default(), SIZE);
+    let mut frame = draw(&sim, &view, &mut renderer, SIZE, true);
+    edit::shader(&mut frame, |text| {
+        // Give column x depth x and the inner boundaries depths 1 through 23.
+        // This hits every tie exactly, independent of interpolation precision.
+        let mut text = show_lookup(
+            text,
+            "return vec3f(f32(z == min(u32(in.position.x), 23u)), f32(reads == 5u), f32(highest < 23u));",
+        )
+        .replace(
+            "dot(in.world - lit_grid.eye.xyz, lit_grid.forward.xyz)",
+            "floor(in.position.x)",
+        )
+        .replace("lit_grid.ends[i / 4u][i % 4u]", "counted_end(i)");
+        text.push_str(
+            "
+var<private> reads: u32;
+var<private> highest: u32;
+fn counted_end(i: u32) -> f32 {
+    reads++;
+    highest = max(highest, i);
+    return f32(i + 1u);
+}",
+        );
+        text
+    });
+    let frames = [frame];
+    let pictures = device::draw(
+        &mut device::device().expect("slice check needs an adapter"),
+        &frames,
+    );
+    record::record("slice-ties", &frames, &pictures);
+    for x in 0..=24 {
+        let pixel = &pictures[0][4 * x..];
+        assert!(pixel[0] > 100, "wrong slice at depth {x}");
+        assert!(pixel[2] > 100, "read the last endpoint at depth {x}");
+        assert!(pixel[1] > 100, "expected five reads at depth {x}");
+    }
+}
+
 /// Whether the fragment at the screen's centre reads the light, for each case drawn in
 /// order on one device; `seed` forces every lookup to that slice.
 fn reads(name: &str, cases: &[(bool, f32, usize, End)], seed: Option<usize>) -> Vec<bool> {
@@ -65,15 +119,7 @@ fn reads(name: &str, cases: &[(bool, f32, usize, End)], seed: Option<usize>) -> 
             "{c:?}: the lists must end at the boundary"
         );
         edit::shader(&mut f, |text| {
-            // At its range a light has zero attenuation. Read its cell membership
-            // through the actual fragment lookup so that a missing cell stays visible.
-            let mut text = text.replace(
-                "return lit_shade(in, front, 1.0);",
-                "return vec4f(lit_local(in, vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0, 0.0), 1.0);",
-            );
-            let start = text.find("var c = vec3f(0.0);\nfor (var i = 1u;").unwrap();
-            let end = start + text[start..].find("return c;\n}").unwrap() + "return c;\n}".len();
-            text.replace_range(start..end, "return vec3f(f32(cell.x & 255u));\n}");
+            let mut text = show_lookup(text, "return vec3f(f32(cell.x & 255u));");
             if let Some(z) = seed {
                 let start = text
                     .find("let depth = dot(in.world - lit_grid.eye.xyz")

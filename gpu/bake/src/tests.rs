@@ -253,3 +253,34 @@ fn cs(@builtin(global_invocation_id) id: vec3u) {
         );
     }
 }
+
+#[test]
+fn filtering_is_specific_to_each_entry_and_helper_argument() {
+    let shader = Shader::parse(
+        "
+@group(0) @binding(0) var a: texture_2d<f32>;
+@group(0) @binding(1) var b: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+fn gather(t: texture_2d<f32>, samp: sampler) -> vec4f {
+    return textureGather(0, t, samp, vec2f(0.0));
+}
+@fragment fn first() -> @location(0) vec4f {
+    return gather(a, s) + textureLoad(b, vec2i(0), 0);
+}
+@fragment fn second() -> @location(0) vec4f {
+    return gather(b, s) + textureLoad(a, vec2i(0), 0);
+}",
+    )
+    .unwrap();
+    use BindingKind::{Texture, TextureUnfilterable};
+    let kinds = |i: usize| {
+        shader.reflection.entries[i]
+            .bindings
+            .iter()
+            .take(2)
+            .map(|b| b.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(0), [Texture, TextureUnfilterable]);
+    assert_eq!(kinds(1), [TextureUnfilterable, Texture]);
+}

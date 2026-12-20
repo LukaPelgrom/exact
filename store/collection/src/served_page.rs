@@ -1,22 +1,25 @@
 use crate::{
-    coverage::{Marks, SpanKeys},
+    coverage::{split_version, Cover, Marks, SpanKeys},
     layout::layout_key,
-    point::{gather, position_error, Point, Rows, Writes},
-    storage::{family_key, head_key, primary_key, state_key},
+    point::{gather_one, position_error, Point, Prior, Writes},
+    storage::{
+        family_bytes, head_key, head_key_bytes, ordered_bytes, primary_key, span_range, state_key,
+        state_key_bytes,
+    },
     store_refusal, Engine,
 };
 use exact_collection_api::{
-    origin::collection_id, Collection, Counts, Coverage, Cut, Demand, Descriptor, DescriptorError,
-    Layout, Presented, Refusal, Row, Scalar, SourceId, Span, Value, Wire,
+    origin::collection_id, Collection, Coverage, Cut, Demand, Descriptor, DescriptorError, Layout,
+    Presented, Refusal, Row, Scalar, SourceId, Span, Value, Wire,
 };
-use exact_store_api::{Bound, Durability, Range, Store, StoreRead, MAX_BATCH_BYTES};
-use std::collections::BTreeSet;
+use exact_store_api::{Batch, Durability, Operation, Store, StoreRead, MAX_BATCH_BYTES};
+use space::Spaces;
+use std::{borrow::Cow, collections::BTreeSet};
 
 mod checkpoint;
 mod space;
 pub use checkpoint::Checkpoint;
 use checkpoint::Load;
-use space::Spaces;
 
 const PAGED_HEAD: u8 = 2;
 
@@ -31,7 +34,7 @@ pub(crate) fn check_flat_sources(
             None => DescriptorError::OpenSource(source.id, why),
         };
         let head = store
-            .read(&head_key(source.id))
+            .read(&head_key_bytes(source.id))
             .map_err(|why| refused(store_refusal(why)))?;
         // An absent head is a source never written; a stored one is never empty.
         let Some(head) = head else {
@@ -98,11 +101,12 @@ impl<'a> PagedCollection<'a> {
             return Err(DescriptorError::InvalidPrefix(id));
         }
         let rank = match collection.order {
-            [order] if !collection.primary.contains(&order.field) => {
-                let slot = collection.fields.iter().position(|field| {
-                    field.number == order.field && field.scalar == Scalar::Unsigned
-                });
-                Some(slot.filter(|_| !order.descending).ok_or_else(invalid)?)
+            [o] if !collection.primary.contains(&o.field) => {
+                let slot = collection
+                    .fields
+                    .iter()
+                    .position(|f| f.number == o.field && f.scalar == Scalar::Unsigned);
+                Some(slot.filter(|_| !o.descending).ok_or_else(invalid)?)
             }
             _ => None,
         };
@@ -129,29 +133,21 @@ impl<'a> PagedCollection<'a> {
             _ => opened(why),
         })?;
         if store
-            .read(&family_key(id, 8, false))
-            .map_err(|why| opened(store_refusal(why)))?
+            .read(&family_bytes(id, 8))
+            .map_err(|e| opened(store_refusal(e)))?
             .is_some()
         {
             return Err(migrate);
         }
         if checkpoint.is_none() {
-            let [lo, hi] = [1, 7].map(|family| family_key(id, family, false));
+            let [lo, hi] = [1, 7].map(|f| family_bytes(id, f));
             let mut occupied = false;
             store
-                .visit(
-                    Range {
-                        lo: Bound::Included(&lo),
-                        hi: Bound::Excluded(&hi),
-                        limit: 1,
-                        reverse: false,
-                    },
-                    &mut |_, _| {
-                        occupied = true;
-                        false
-                    },
-                )
-                .map_err(|why| opened(store_refusal(why)))?;
+                .visit(span_range(&lo, &hi, 1, false), &mut |_, _| {
+                    occupied = true;
+                    false
+                })
+                .map_err(|e| opened(store_refusal(e)))?;
             if occupied {
                 return Err(migrate);
             }
@@ -233,13 +229,13 @@ impl<'a> PagedCollection<'a> {
         changed_head: E,
         refused: impl Fn(Refusal) -> E,
     ) -> Result<(u64, Option<Checkpoint>), E> {
-        let keys = [
-            head_key(self.source),
-            state_key(self.source),
-            layout_key(self.collection.id),
-        ];
+        let (head_k, state_k, layout_k) = (
+            head_key_bytes(self.source),
+            state_key_bytes(self.source),
+            family_bytes(self.collection.id, 7),
+        );
         let [head, state, layout] = store
-            .read_many(&keys.each_ref().map(Vec::as_slice))
+            .read_many(&[&head_k, &state_k, &layout_k])
             .map_err(|why| refused(store_refusal(why)))?
             .try_into()
             .map_err(|_| refused(Refusal::DamagedStore))?;
@@ -286,23 +282,16 @@ pub struct ServedPages<'a, S> {
 impl<'a, S: Store> ServedPages<'a, S> {
     /// Recover the head and checkpoint; reads from now on see the checkpoint's active space.
     fn resume(&self) -> Result<(u64, Option<Checkpoint>), Refusal> {
-        self.check_authority()?;
-        let resumed = self.engine.fence(self.admitted.resume(
+        self.engine.check_authority()?;
+        let res = self.engine.fence(self.admitted.resume(
             self.store(),
             Refusal::SchemaChanged,
-            |why| why,
+            |w| w,
         ))?;
         self.engine
             .store()
-            .show(resumed.1.map_or(0, Checkpoint::active));
-        Ok(resumed)
-    }
-
-    fn check_authority(&self) -> Result<(), Refusal> {
-        if self.engine.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
-        Ok(())
+            .show(res.1.map_or(0, Checkpoint::active));
+        Ok(res)
     }
 
     pub fn page(&mut self) -> Result<ServedPage<'_, 'a, S>, Refusal> {
@@ -358,20 +347,20 @@ impl<'a, S: Store> ServedPages<'a, S> {
             (self.reclaim_owed, self.reclaim_full) = (false, false);
             return Ok(false);
         };
-        // A full store keeps room for one delete-only record, not for the cursor put: once
-        // refused as full, the job's later slices submit that record alone until the job ends.
-        match part {
-            Some(part) if self.reclaim_full => self.engine.commit(&part, Durability::Strict)?,
-            part => match (self.engine.commit(&batch, Durability::Strict), part) {
-                (Err(Refusal::Full), Some(part)) => {
-                    self.engine.commit(&part, Durability::Strict)?;
-                    self.reclaim_full = true;
-                }
-                (outcome, _) => {
-                    outcome?;
-                    self.reclaim_full = false;
-                }
-            },
+        match (self.engine.commit(&batch, Durability::Strict), part) {
+            (Err(Refusal::Full), Some(n)) if !self.reclaim_full => {
+                let ops = batch
+                    .entries()
+                    .take(n)
+                    .map(|(k, _)| Operation::Delete(k.to_vec()));
+                self.engine
+                    .commit(&Batch::new(ops).map_err(store_refusal)?, Durability::Strict)?;
+                self.reclaim_full = true;
+            }
+            (outcome, _) => {
+                outcome?;
+                self.reclaim_full &= part.is_some();
+            }
         }
         Ok(true)
     }
@@ -404,7 +393,7 @@ impl<S: Store> ServedPage<'_, '_, S> {
 
     /// Stage the submitted rows and derive their digest and served positions.
     pub fn rank_rows(&mut self, rows: Vec<Row>, next: Checkpoint) -> Result<(), Refusal> {
-        self.owner.check_authority()?;
+        self.owner.engine.check_authority()?;
         self.staged = None;
         let engine = &self.owner.engine;
         self.staged = Some(engine.fence(self.stage(rows, next))?);
@@ -431,17 +420,14 @@ impl<S: Store> ServedPage<'_, '_, S> {
                     marks: Marks::default(),
                     writes: None,
                     retires: false,
-                })
+                });
             }
             Load::First => (self.head == 0, [None; 2]),
-            // Each reload starts an empty space at its page one.
             Load::Reload { retired } => (next.page == 1, retired),
         };
         let seq = self.head.checked_add(1).ok_or(Refusal::Exhausted)?;
-        let engine = &self.owner.engine;
-        let admitted = self.owner.admitted;
-        let collection = admitted.collection;
-        let space = next.target();
+        let (engine, admitted) = (&self.owner.engine, self.owner.admitted);
+        let (collection, space) = (admitted.collection, next.target());
         let (marks, mut writes) = engine.store().within(space, |store| {
             write_rows(store, &engine.jobs, admitted, fresh, rows, &mut next, seq)
         })?;
@@ -451,7 +437,6 @@ impl<S: Store> ServedPage<'_, '_, S> {
         for space in retired.into_iter().flatten() {
             writes.put(space::job_key(collection.id, space), Vec::new())?;
         }
-        // A staged page's receipt lets its late retry be told from a restart.
         if space != 0 && next.next {
             let key = space::receipt_key(collection.id, space, next.page);
             writes.put(key, next.receipt())?;
@@ -465,7 +450,7 @@ impl<S: Store> ServedPage<'_, '_, S> {
     }
 
     pub fn commit(self, token: Option<String>, limit: usize) -> Result<(), Refusal> {
-        self.owner.check_authority()?;
+        self.owner.engine.check_authority()?;
         let staged = self.staged.ok_or(Refusal::WrongPage)?;
         let (next, marks) = (staged.next, staged.marks);
         if next.next != token.is_some() {
@@ -509,8 +494,7 @@ fn write_rows(
     seq: u64,
 ) -> Result<(Marks, Writes), Refusal> {
     let collection = admitted.collection;
-    let mut writes = Writes::new(None);
-    let mut marks = Marks::default();
+    let (mut writes, mut marks) = (Writes::new(None), Marks::default());
     if fresh {
         let span = Span {
             prefix: Vec::new(),
@@ -527,35 +511,52 @@ fn write_rows(
             &mut writes,
         )?;
     }
+    let uniform = if rows.is_empty() || jobs.contains(&collection.id) {
+        None
+    } else {
+        uniform_generation(store, collection.id)?
+    };
     let mut seen = BTreeSet::new();
-    let mut counts = Counts::default();
     for mut row in rows {
-        let position = collection.position(&row).map_err(position_error)?;
-        let key = primary_key(collection, &position.key)?;
+        let mut pos = collection.position(&row).map_err(position_error)?;
+        let key = primary_key(collection, &pos.key)?;
         if !seen.insert(key.clone()) {
             return Err(Refusal::WrongPage);
         }
-        // The point's old and new records live only for this iteration.
-        let mut prior = Rows::new();
+        let old = gather_one(store, collection, &key)?;
         if let Some(slot) = admitted.rank {
-            let old = gather(store, &mut prior, collection, &key)?;
-            let rank = match old.as_ref().and_then(|row| row.position.order.last()) {
+            let rank = match old.as_ref().and_then(|r| r.position.order.last()) {
                 Some(Value::Unsigned(rank)) => *rank,
                 Some(_) => return Err(Refusal::DamagedStore),
                 None => next.take_rank()?,
             };
-            row.fields[slot] = Value::Unsigned(rank);
+            (row.fields[slot], pos.order[0]) = (Value::Unsigned(rank), Value::Unsigned(rank));
         }
-        Point::put(collection, &row)?.apply(
-            store,
-            jobs,
-            seq,
-            &mut prior,
-            &mut writes,
-            &mut counts,
-        )?;
+        let point = Point {
+            collection,
+            key,
+            put: Some((Cow::Owned(row), pos)),
+        };
+        point.apply(store, jobs, seq, Prior::Page(old, uniform), &mut writes)?;
     }
     Ok((marks, writes))
+}
+
+fn uniform_generation(store: &impl Store, id: u32) -> Result<Option<u64>, Refusal> {
+    // If the last cut before High is Low, it covers every row in this space.
+    let lo = ordered_bytes(id, 3);
+    let hi = [&lo[..], &[2]].concat();
+    let mut generation = Some(0);
+    store
+        .range(span_range(&lo, &hi, 1, true), &mut |key, bytes| {
+            generation = match split_version(&key[lo.len()..]) {
+                Ok(([0], _)) => Cover::decode(bytes).ok().map(|cover| cover.generation),
+                _ => None,
+            };
+            false
+        })
+        .map_err(store_refusal)?;
+    Ok(generation)
 }
 
 fn apart_fields<'a>(collection: &'a Collection<'a>) -> impl Iterator<Item = u8> + 'a {

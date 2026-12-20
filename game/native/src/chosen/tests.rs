@@ -487,8 +487,17 @@ fn windowed(build: Build, case: Case, rules: &Rules) -> (Vec<String>, Ended) {
     let ((events, rx), (notes, told)) = (mpsc::channel(), mpsc::channel::<Told>());
     let tell = move |told| drop(notes.send(told));
     let command = Command::default();
-    let world =
-        spawn_by::<Drift, [u32; 2]>(options, &command, display, rx, None, tell, early, None);
+    let world = spawn_by::<Drift, [u32; 2]>(
+        options,
+        &command,
+        display,
+        rx,
+        None,
+        tell,
+        || {},
+        early,
+        None,
+    );
     let world = world.unwrap();
     let (mut closing, deadline) = (false, Instant::now() + Duration::from_secs(20));
     let ended = loop {

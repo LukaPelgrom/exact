@@ -543,6 +543,7 @@ fn android_spurious_history_entries_and_seeded_regression() {
         seed_err.contains("opening / added an extra native history entry"),
         "unexpected seeded refusal diagnostic: {seed_err}"
     );
+    eprintln!();
     eprintln!("seed refused: android-spurious-history-entries :: {seed_err}");
     assert_eq!(SEED_NAME, "android-spurious-history-entries");
 }

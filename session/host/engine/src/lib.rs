@@ -210,37 +210,19 @@ impl Interim {
                         format!("`{test_id}` must be a scroll container: {verdict:?}"),
                     ));
                 }
-                let turns = said!(self, Op::Turns(0), Said::Turns);
-                let Some(exact_engine_api::Turn {
-                    cause:
-                        exact_engine_api::Cause::Event(Event::Scroll {
-                            position: Some(position),
-                            ..
-                        }),
-                    ..
-                }) = turns.last()
-                else {
-                    return Err(other());
-                };
+                let progress = said!(self, Op::Progress, Said::Progress);
                 Answered::Scrolled {
-                    position: *position,
+                    position: progress.position.ok_or_else(other)?,
                     through,
                 }
             }
             Record::Clock { by_ms } => {
-                let answered = self.input(Event::Clock { by_ms })?;
-                if !matches!(
-                    answered,
-                    Answered::Input {
-                        verdict: exact_engine_api::Verdict::Accepted,
-                        ..
-                    }
-                ) {
+                let verdict = said!(self, Op::Input(Event::Clock { by_ms }), Said::Verdict);
+                if verdict != Verdict::Accepted {
                     return Err(explained(ids::SESSION_REFUSED, "clock advance refused"));
                 }
-                let turns = said!(self, Op::Turns(0), Said::Turns);
                 Answered::Clocked {
-                    now_ms: exact_session::cli::clock_time(&turns),
+                    now_ms: said!(self, Op::Progress, Said::Progress).now_ms,
                 }
             }
             Record::Open(url) => Answered::Opened(said!(self, Op::Open(url), Said::Opened)),

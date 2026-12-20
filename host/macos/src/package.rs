@@ -25,6 +25,45 @@ pub struct ReleaseOptions<'a> {
     pub export_host_pack: bool,
 }
 
+impl ReleaseOptions<'_> {
+    /// Fill the planned product's artifact fields after successful publication.
+    pub fn record(
+        &self,
+        result: &mut serde_json::Value,
+        product: &MacosProduct,
+        package: Option<&MacosPackage>,
+        flavor: &str,
+    ) -> String {
+        use serde_json::json;
+        let signed = if product.signed { "signed" } else { "unsigned" };
+        let bundle = product.bundle.display();
+        let mut summary = format!("build macos ({flavor}, {signed}): {bundle}");
+        result["bundle"] = json!(bundle.to_string());
+        result["signed"] = json!(product.signed);
+        result["plan_digest"] = json!(product.plan_digest);
+        result["distributable"] = json!(self.notary_profile.is_some());
+        result["notarized"] = result["distributable"].clone();
+        result["macos_host_pack"] = if self.export_host_pack {
+            json!(product.bundle.parent().map(|dir| dir.join("MacHostPack")))
+        } else {
+            json!(self.host_pack)
+        };
+        result["dsym_archive"] = json!(product
+            .dsym_archive
+            .as_ref()
+            .map(|p| p.display().to_string()));
+        result["hardened_runtime"] =
+            json!(package.map_or(product.hardened_runtime, |p| p.hardened_runtime));
+        if let Some(package) = package {
+            let dmg = package.dmg.display();
+            result["dmg"] = json!(dmg.to_string());
+            result["dmg_bytes"] = json!(package.dmg_bytes);
+            summary.push_str(&format!(" + {dmg}"));
+        }
+        summary
+    }
+}
+
 pub(super) fn private_stage(dir: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
     let mut stage = tempfile::Builder::new();
     #[cfg(unix)]

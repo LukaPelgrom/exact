@@ -134,7 +134,7 @@ impl Engine {
             keys.map(|key| {
                 let slot = &self.slots[&key];
                 slot.running().map_or(slot.presented(), |running| {
-                    running.sample(now_s.max(self.shown)).value
+                    running.sample_value(now_s.max(self.shown)).0
                 })
             })
         });
@@ -143,29 +143,36 @@ impl Engine {
         }
         let serial = allocate_serials(counter, 2)?;
         self.advance(now_s)?;
-        let [translate, scale] = std::array::from_fn(|i| {
-            let key = keys[i];
-            let slot = self.slots.get_mut(&key).expect("both adopted properties");
-            slot.set_presented(values[i]);
-            slot.set_running(None);
-            self.running.remove(&key);
-            self.pending.remove(&key);
-            self.played.remove(&key);
-            slot.set_owner(Some(Owner::Held(serial + i as u64)));
-            self.dirty.insert(key);
-            HoldStart {
-                token: HoldToken {
-                    node,
-                    property: key.1,
-                    serial: serial + i as u64,
-                },
-                value: values[i],
-            }
-        });
-        for start in [translate, scale] {
-            self.track(start.token, now_s, start.value);
-        }
+        let [translate, scale] =
+            std::array::from_fn(|i| self.take_hold(keys[i], serial + i as u64, now_s, values[i]));
         Ok(Some(TransformHold { translate, scale }))
+    }
+
+    fn take_hold(
+        &mut self,
+        key: (u64, Property),
+        serial: u64,
+        now_s: f64,
+        value: Value,
+    ) -> HoldStart {
+        let slot = self.slots.get_mut(&key).expect("adopted property");
+        if let Some(Owner::Held(old_serial)) = slot.owner() {
+            self.held.remove(&old_serial);
+        }
+        slot.set_presented(value);
+        slot.set_running(None);
+        self.running.remove(&key);
+        self.pending.remove(&key);
+        self.played.remove(&key);
+        slot.set_owner(Some(Owner::Held(serial)));
+        self.dirty.insert(key);
+        let token = HoldToken {
+            node: key.0,
+            property: key.1,
+            serial,
+        };
+        self.track(token, now_s, value);
+        HoldStart { token, value }
     }
 
     /// Change BOTH held presentations after validating the complete pair.
@@ -198,15 +205,19 @@ impl Engine {
         }
         self.advance(now_s)?;
         for (start, value) in starts.into_iter().zip(values) {
-            let key = (start.token.node, start.token.property);
-            self.slots
-                .get_mut(&key)
-                .expect("both live holds")
-                .set_presented(value);
-            self.dirty.insert(key);
-            self.track(start.token, now_s, value);
+            self.set_held(start.token, now_s, value);
         }
         Ok(true)
+    }
+
+    fn set_held(&mut self, token: HoldToken, now_s: f64, value: Value) {
+        let key = (token.node, token.property);
+        self.slots
+            .get_mut(&key)
+            .expect("live hold")
+            .set_presented(value);
+        self.dirty.insert(key);
+        self.track(token, now_s, value);
     }
 
     /// Seek to `now_s` and take presentation ownership of an adopted property.
@@ -245,26 +256,15 @@ impl Engine {
         self.advance(now_s)?;
         // A played transition presents its target; its host shows its curve
         let at = self.sample_time();
-        let played = self.played.remove(&key);
-        let slot = self.slots.get_mut(&key).expect("adopted property");
-        let shown = match slot.running() {
-            Some(running) if played => running.sample(at).value,
-            _ => slot.presented(),
-        };
-        let value = presented.unwrap_or(shown);
-        slot.set_presented(value);
-        slot.set_running(None);
-        self.running.remove(&key);
-        self.pending.remove(&key);
-        slot.set_owner(Some(Owner::Held(serial)));
-        self.dirty.insert(key);
-        let token = HoldToken {
-            node,
-            property,
-            serial,
-        };
-        self.track(token, now_s, value);
-        Ok(Some(HoldStart { token, value }))
+        let played = self.played.contains(&key);
+        let value = presented.unwrap_or_else(|| {
+            let slot = &self.slots[&key];
+            match slot.running() {
+                Some(running) if played => running.sample_value(at).0,
+                _ => slot.presented(),
+            }
+        });
+        Ok(Some(self.take_hold(key, serial, now_s, value)))
     }
 
     /// Whether this exact token still owns presentation. Hosts can reject
@@ -317,13 +317,7 @@ impl Engine {
         }
         validate_value(token.property, value)?;
         self.advance(now_s)?;
-        let key = (token.node, token.property);
-        self.slots
-            .get_mut(&key)
-            .expect("live hold")
-            .set_presented(value);
-        self.dirty.insert(key);
-        self.track(token, now_s, value);
+        self.set_held(token, now_s, value);
         Ok(true)
     }
 
@@ -365,7 +359,7 @@ impl Engine {
     fn track(&mut self, token: HoldToken, now_s: f64, value: Value) {
         // A replaced or removed hold leaves its tracker; forget those here,
         // among the few live holds, rather than on every removal path.
-        if !self.held.contains_key(&token.serial) {
+        if !self.held.is_empty() && !self.held.contains_key(&token.serial) {
             let slots = &self.slots;
             self.held.retain(|serial, _| {
                 slots
@@ -484,11 +478,11 @@ impl Engine {
             curve
         });
         let presented = if let Some(curve) = &running {
-            let sample = curve.sample(at);
-            if sample.done {
+            let (value, done) = curve.sample_value(at);
+            if done {
                 running = None;
             }
-            sample.value
+            value
         } else {
             slot.target
         };

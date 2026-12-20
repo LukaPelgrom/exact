@@ -10,6 +10,7 @@
 use crate::block::B;
 use crate::inline::Out;
 use crate::{CODE, IMAGE, LINK};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// How an atom kind is written in the source (LLP 1045.000 D1's forms).
@@ -105,58 +106,75 @@ impl Atoms {
     /// "ariaLabel"}, …]`). Malformed input reads as none.
     pub fn parse(kinds: &str, faces: &str) -> Self {
         let mut out = Atoms::default();
-        if let Some(Json::Array(rows)) = Json::parse(kinds) {
-            for row in rows {
-                let field = |name: &str| row.get(name).and_then(Json::as_str);
-                let Some(name) = field("name").filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                let form = match (field("link"), field("prefix")) {
-                    (Some("relative"), None) => AtomForm::Relative,
-                    (Some(scheme), None) if scheme.ends_with(':') && scheme.len() > 1 => {
-                        AtomForm::Scheme(scheme.to_ascii_lowercase())
-                    }
-                    (None, Some(chars)) if !chars.is_empty() => {
-                        AtomForm::Prefix(chars.chars().collect())
-                    }
-                    _ => continue,
-                };
-                let role = match field("role") {
-                    Some("link") => AtomRole::Link,
-                    _ => AtomRole::Button,
-                };
-                out.kinds.push(AtomKind {
-                    name: name.to_string(),
-                    form,
-                    role,
-                });
-            }
-        }
-        if let Some(Json::Array(rows)) = Json::parse(faces) {
-            for row in rows {
-                let field = |name: &str| row.get(name).and_then(Json::as_str).unwrap_or("");
-                let source = field("source");
-                if source.is_empty() {
-                    continue;
+        let fields = ["name", "link", "prefix", "role"];
+        if Reader::rows(kinds, fields, |[name, link, prefix, role]| {
+            let Some(name) = name.filter(|n| !n.is_empty()) else {
+                return;
+            };
+            let form = match (link.as_deref(), prefix.as_deref()) {
+                (Some("relative"), None) => AtomForm::Relative,
+                (Some(scheme), None) if scheme.ends_with(':') && scheme.len() > 1 => {
+                    AtomForm::Scheme(scheme.to_ascii_lowercase())
                 }
+                (None, Some(chars)) if !chars.is_empty() => {
+                    AtomForm::Prefix(chars.chars().collect())
+                }
+                _ => return,
+            };
+            let role = match role.as_deref() {
+                Some("link") => AtomRole::Link,
+                _ => AtomRole::Button,
+            };
+            out.kinds.push(AtomKind {
+                name: name.into_owned(),
+                form,
+                role,
+            });
+        })
+        .is_none()
+        {
+            out.kinds = Vec::new();
+        }
+
+        let fields = [
+            "source",
+            "label",
+            "icon",
+            "title",
+            "color",
+            "backgroundColor",
+            "direction",
+            "ariaLabel",
+        ];
+        if Reader::rows(
+            faces,
+            fields,
+            |[source, label, icon, title, color, background_color, direction, aria_label]| {
+                let Some(source) = source.filter(|s| !s.is_empty()) else {
+                    return;
+                };
                 out.faces.insert(
-                    source.to_string(),
+                    source.into_owned(),
                     AtomFace {
-                        label: field("label").to_string(),
-                        icon: field("icon").to_string(),
-                        title: field("title").to_string(),
-                        color: field("color").to_string(),
-                        background_color: field("backgroundColor").to_string(),
-                        // Any other word follows the line, as an empty one does.
-                        direction: match field("direction") {
-                            d @ ("ltr" | "rtl") => d.to_string(),
-                            _ => String::new(),
-                        },
-                        aria_label: field("ariaLabel").to_string(),
+                        label: label.unwrap_or_default().into_owned(),
+                        icon: icon.unwrap_or_default().into_owned(),
+                        title: title.unwrap_or_default().into_owned(),
+                        color: color.unwrap_or_default().into_owned(),
+                        background_color: background_color.unwrap_or_default().into_owned(),
+                        direction: direction
+                            .filter(|d| matches!(d.as_ref(), "ltr" | "rtl"))
+                            .unwrap_or_default()
+                            .into_owned(),
+                        aria_label: aria_label.unwrap_or_default().into_owned(),
                     },
                 );
-            }
+            },
+        )
+        .is_none()
+        {
+            out.faces.clear();
         }
+
         out
     }
 
@@ -234,22 +252,42 @@ fn space_after(source: &str, at: usize) -> bool {
 pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -> Vec<Found> {
     // (form order, range, kind, href, default label)
     let mut candidates: Vec<(u8, B, usize, String, String)> = Vec::new();
-    let relative = atoms
+    let has_scheme_kind = atoms
         .kinds
         .iter()
-        .position(|k| k.form == AtomForm::Relative);
-    let starts: Vec<usize> = content.iter().map(|r| r.start).collect();
+        .any(|k| matches!(k.form, AtomForm::Scheme(_)));
+    let relative = if atoms.faces.is_empty() {
+        None
+    } else {
+        atoms
+            .kinds
+            .iter()
+            .position(|k| k.form == AtomForm::Relative)
+    };
+    let has_prefix = !atoms.faces.is_empty()
+        && atoms
+            .kinds
+            .iter()
+            .any(|k| matches!(k.form, AtomForm::Prefix(_)));
+    let is_line_start = |pos: usize| content.binary_search_by_key(&pos, |r| r.start).is_ok();
     // The hidden markers inside a range, for a link's default label.
     let label_of = |inner: &B| -> String {
-        let mut text = String::new();
-        let mut at = inner.start;
+        if !out
+            .hidden
+            .iter()
+            .any(|(m, _)| m.start >= inner.start && m.end <= inner.end && !m.is_empty())
+        {
+            return source[inner.clone()].to_string();
+        }
         let mut markers: Vec<&B> = out
             .hidden
             .iter()
             .map(|(m, _)| m)
             .filter(|m| m.start >= inner.start && m.end <= inner.end && !m.is_empty())
             .collect();
-        markers.sort_by_key(|m| m.start);
+        markers.sort_unstable_by_key(|m| m.start);
+        let mut text = String::with_capacity(inner.len());
+        let mut at = inner.start;
         for m in markers {
             if m.start >= at {
                 text.push_str(&source[at..m.start]);
@@ -259,84 +297,103 @@ pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -
         text.push_str(&source[at..inner.end]);
         text
     };
-    for c in &out.constructs {
-        if c.kind & (LINK | IMAGE) == 0 || !source[c.inner.end..].starts_with("](") {
-            continue;
-        }
-        if source[c.outer.clone()].contains('\n') {
-            continue;
-        }
-        let href = c.href.clone().unwrap_or_default();
-        let lower = href.to_ascii_lowercase();
-        if let Some(kind) = atoms
-            .kinds
-            .iter()
-            .position(|k| matches!(&k.form, AtomForm::Scheme(s) if lower.starts_with(s.as_str())))
-        {
-            candidates.push((0, c.outer.clone(), kind, href, label_of(&c.inner)));
-            continue;
-        }
-        if let Some(kind) = relative {
-            let whole = &source[c.outer.clone()];
-            if !has_scheme(&href)
-                && !href.starts_with("//")
-                && space_before(source, c.outer.start, starts.contains(&c.outer.start))
-                && space_after(source, c.outer.end)
-                && atoms.faces.contains_key(whole)
-            {
-                candidates.push((1, c.outer.clone(), kind, href, label_of(&c.inner)));
+    if has_scheme_kind || relative.is_some() {
+        for c in &out.constructs {
+            if c.kind & (LINK | IMAGE) == 0 || !source[c.inner.end..].starts_with("](") {
+                continue;
             }
-        }
-    }
-    // Prefix tokens, outside code, links, images, autolinks, bare URLs and
-    // footnote references; inside emphasis, strong and strikethrough too, as
-    // the reference finds them in its plain text.
-    let mut excluded: Vec<B> = out
-        .constructs
-        .iter()
-        .filter(|c| c.kind & (CODE | LINK | IMAGE) != 0)
-        .map(|c| c.outer.clone())
-        .collect();
-    excluded.extend(
-        out.marks
-            .iter()
-            .filter(|m| m.flags & LINK != 0)
-            .map(|m| m.range.clone()),
-    );
-    excluded.extend(out.footnotes.iter().map(|(r, _)| r.clone()));
-    excluded.retain(|x| !x.is_empty());
-    let overlaps = |r: &B| excluded.iter().any(|x| x.start < r.end && r.start < x.end);
-    for (kind, k) in atoms.kinds.iter().enumerate() {
-        let AtomForm::Prefix(chars) = &k.form else {
-            continue;
-        };
-        for range in content {
-            let text = &source[range.clone()];
-            for (i, c) in text.char_indices() {
-                if !chars.contains(&c) {
+            if source[c.outer.clone()].as_bytes().contains(&b'\n') {
+                continue;
+            }
+            let href = c.href.as_deref().unwrap_or("");
+            if has_scheme_kind {
+                if let Some(kind) = atoms.kinds.iter().position(|k| {
+                    matches!(&k.form, AtomForm::Scheme(s)
+                        if href.len() >= s.len() && href.as_bytes()[..s.len()].eq_ignore_ascii_case(s.as_bytes()))
+                }) {
+                    candidates.push((
+                        0,
+                        c.outer.clone(),
+                        kind,
+                        href.to_owned(),
+                        label_of(&c.inner),
+                    ));
                     continue;
                 }
-                let at = range.start + i;
-                if !space_before(source, at, i == 0) {
-                    continue;
-                }
-                let body = at + c.len_utf8();
-                let Some((end, default)) = token(source, body, range.end, chars) else {
-                    continue;
-                };
-                let r = at..end;
-                if !space_after(source, end)
-                    || overlaps(&r)
-                    || !atoms.faces.contains_key(&source[r.clone()])
+            }
+            if let Some(kind) = relative {
+                let whole = &source[c.outer.clone()];
+                if !has_scheme(href)
+                    && !href.starts_with("//")
+                    && space_before(source, c.outer.start, is_line_start(c.outer.start))
+                    && space_after(source, c.outer.end)
+                    && atoms.faces.contains_key(whole)
                 {
-                    continue;
+                    candidates.push((
+                        1,
+                        c.outer.clone(),
+                        kind,
+                        href.to_owned(),
+                        label_of(&c.inner),
+                    ));
                 }
-                candidates.push((2, r, kind, String::new(), default));
             }
         }
     }
-    candidates.sort_by_key(|c| (c.0, c.1.start));
-    let mut found: Vec<Found> = Vec::new();
+    if has_prefix {
+        // Prefix tokens, outside code, links, images, autolinks, bare URLs and
+        // footnote references; inside emphasis, strong and strikethrough too, as
+        // the reference finds them in its plain text.
+        let mut excluded: Vec<B> = out
+            .constructs
+            .iter()
+            .filter(|c| c.kind & (CODE | LINK | IMAGE) != 0)
+            .map(|c| c.outer.clone())
+            .collect();
+        excluded.extend(
+            out.marks
+                .iter()
+                .filter(|m| m.flags & LINK != 0)
+                .map(|m| m.range.clone()),
+        );
+        excluded.extend(out.footnotes.iter().map(|(r, _)| r.clone()));
+        excluded.retain(|x| !x.is_empty());
+        let overlaps = |r: &B| excluded.iter().any(|x| x.start < r.end && r.start < x.end);
+        for (kind, k) in atoms.kinds.iter().enumerate() {
+            let AtomForm::Prefix(chars) = &k.form else {
+                continue;
+            };
+            for range in content {
+                let text = &source[range.clone()];
+                for (i, c) in text.char_indices() {
+                    if !chars.contains(&c) {
+                        continue;
+                    }
+                    let at = range.start + i;
+                    if !space_before(source, at, i == 0) {
+                        continue;
+                    }
+                    let body = at + c.len_utf8();
+                    let Some((end, default)) = token(source, body, range.end, chars) else {
+                        continue;
+                    };
+                    let r = at..end;
+                    if !space_after(source, end)
+                        || overlaps(&r)
+                        || !atoms.faces.contains_key(&source[r.clone()])
+                    {
+                        continue;
+                    }
+                    candidates.push((2, r, kind, String::new(), default.into_owned()));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_unstable_by_key(|c| (c.0, c.1.start, c.2));
+    let mut found: Vec<Found> = Vec::with_capacity(candidates.len());
     let mut end = 0;
     for (_, range, kind, href, default) in candidates {
         if range.start < end
@@ -354,31 +411,42 @@ pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -
             default,
         });
     }
-    found.sort_by_key(|f| f.range.start);
+    found.sort_unstable_by_key(|f| f.range.start);
     found
 }
 
 /// A token's end and default label from just after its prefix character:
 /// `"` … `"` with `\"` and `\\` escapes and no line break, or one or more
 /// code points that are not whitespace, a prefix character or `"`.
-fn token(source: &str, body: usize, line_end: usize, chars: &[char]) -> Option<(usize, String)> {
+fn token<'a>(
+    source: &'a str,
+    body: usize,
+    line_end: usize,
+    chars: &[char],
+) -> Option<(usize, Cow<'a, str>)> {
     let rest = &source[body..line_end];
     if let Some(quoted) = rest.strip_prefix('"') {
-        let mut label = String::new();
         let mut it = quoted.char_indices();
+        let mut label = String::new();
+        let mut start = 0;
         while let Some((i, c)) = it.next() {
             match c {
-                '"' => return Some((body + 1 + i + 1, label)),
-                '\\' => match it.next() {
-                    Some((_, e @ ('"' | '\\'))) => label.push(e),
-                    Some((_, e)) => {
-                        label.push('\\');
-                        label.push(e);
+                '"' => {
+                    let end = body + i + 2;
+                    if start == 0 {
+                        return Some((end, Cow::Borrowed(&quoted[..i])));
                     }
-                    None => return None,
-                },
+                    label.push_str(&quoted[start..i]);
+                    return Some((end, Cow::Owned(label)));
+                }
                 '\n' | '\r' => return None,
-                c => label.push(c),
+                '\\' => {
+                    if let (at, '"' | '\\') = it.next()? {
+                        label.push_str(&quoted[start..i]);
+                        start = at;
+                    }
+                }
+                _ => {}
             }
         }
         return None;
@@ -387,43 +455,7 @@ fn token(source: &str, body: usize, line_end: usize, chars: &[char]) -> Option<(
         .char_indices()
         .find(|&(_, c)| c.is_whitespace() || c == '"' || chars.contains(&c))
         .map_or(rest.len(), |(i, _)| i);
-    (len > 0).then(|| (body + len, rest[..len].to_string()))
-}
-
-/// The JSON the compiler and the runner write for `atoms` and `atomFaces`:
-/// arrays, objects, strings, numbers and literals, nothing else assumed.
-#[derive(Debug, PartialEq)]
-enum Json {
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-    Str(String),
-    Other,
-}
-
-impl Json {
-    fn parse(text: &str) -> Option<Json> {
-        let mut p = Reader {
-            b: text.as_bytes(),
-            at: 0,
-        };
-        let value = p.value(0)?;
-        p.space();
-        (p.at == p.b.len()).then_some(value)
-    }
-
-    fn get(&self, name: &str) -> Option<&Json> {
-        match self {
-            Json::Object(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
+    (len > 0).then(|| (body + len, Cow::Borrowed(&rest[..len])))
 }
 
 struct Reader<'a> {
@@ -431,7 +463,60 @@ struct Reader<'a> {
     at: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    // Keep the first occurrence of each field, even when its value is not a
+    // string. Unknown values still have to pass the same depth and syntax checks.
+    fn rows<const N: usize>(
+        text: &'a str,
+        fields: [&str; N],
+        mut emit: impl FnMut([Option<Cow<'a, str>>; N]),
+    ) -> Option<()> {
+        let mut reader = Reader {
+            b: text.as_bytes(),
+            at: 0,
+        };
+        reader.eat(b'[').then_some(())?;
+        if !reader.eat(b']') {
+            loop {
+                if reader.eat(b'{') {
+                    let mut row = [const { None }; N];
+                    let mut seen = [false; N];
+                    if !reader.eat(b'}') {
+                        loop {
+                            reader.space();
+                            let key = reader.string_cow()?;
+                            reader.eat(b':').then_some(())?;
+                            reader.space();
+                            let first = fields
+                                .iter()
+                                .position(|&name| name == key)
+                                .filter(|&i| !std::mem::replace(&mut seen[i], true));
+                            match first {
+                                Some(i) if reader.b.get(reader.at) == Some(&b'"') => {
+                                    row[i] = Some(reader.string_cow()?);
+                                }
+                                _ => reader.skip_value(2).then_some(())?,
+                            }
+                            if reader.eat(b'}') {
+                                break;
+                            }
+                            reader.eat(b',').then_some(())?;
+                        }
+                    }
+                    emit(row);
+                } else {
+                    reader.skip_value(1).then_some(())?;
+                }
+                if reader.eat(b']') {
+                    break;
+                }
+                reader.eat(b',').then_some(())?;
+            }
+        }
+        reader.space();
+        (reader.at == reader.b.len()).then_some(())
+    }
+
     fn space(&mut self) {
         while self.b.get(self.at).is_some_and(u8::is_ascii_whitespace) {
             self.at += 1;
@@ -445,50 +530,51 @@ impl Reader<'_> {
         hit
     }
 
-    fn value(&mut self, depth: usize) -> Option<Json> {
+    fn skip_value(&mut self, depth: usize) -> bool {
         if depth > 16 {
-            return None;
+            return false;
         }
         self.space();
-        match *self.b.get(self.at)? {
+        let Some(&ch) = self.b.get(self.at) else {
+            return false;
+        };
+        match ch {
             b'[' => {
                 self.at += 1;
-                let mut items = Vec::new();
                 if self.eat(b']') {
-                    return Some(Json::Array(items));
+                    return true;
                 }
                 loop {
-                    items.push(self.value(depth + 1)?);
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
                     if self.eat(b']') {
-                        return Some(Json::Array(items));
+                        return true;
                     }
                     if !self.eat(b',') {
-                        return None;
+                        return false;
                     }
                 }
             }
             b'{' => {
                 self.at += 1;
-                let mut fields = Vec::new();
                 if self.eat(b'}') {
-                    return Some(Json::Object(fields));
+                    return true;
                 }
                 loop {
                     self.space();
-                    let key = self.string()?;
-                    if !self.eat(b':') {
-                        return None;
+                    if !self.skip_string() || !self.eat(b':') || !self.skip_value(depth + 1) {
+                        return false;
                     }
-                    fields.push((key, self.value(depth + 1)?));
                     if self.eat(b'}') {
-                        return Some(Json::Object(fields));
+                        return true;
                     }
                     if !self.eat(b',') {
-                        return None;
+                        return false;
                     }
                 }
             }
-            b'"' => self.string().map(Json::Str),
+            b'"' => self.skip_string(),
             _ => {
                 let start = self.at;
                 while self
@@ -498,53 +584,99 @@ impl Reader<'_> {
                 {
                     self.at += 1;
                 }
-                (self.at > start).then_some(Json::Other)
+                self.at > start
             }
         }
     }
 
-    fn string(&mut self) -> Option<String> {
+    fn skip_string(&mut self) -> bool {
+        self.string_cow().is_some()
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.b.get(self.at..self.at + 4)?;
+        let mut val = 0u16;
+        for &byte in slice {
+            let d = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return None,
+            };
+            val = (val << 4) | u16::from(d);
+        }
+        self.at += 4;
+        Some(val)
+    }
+
+    fn string_cow(&mut self) -> Option<Cow<'a, str>> {
         if self.b.get(self.at) != Some(&b'"') {
             return None;
         }
         self.at += 1;
-        let mut out: Vec<u16> = Vec::new();
+        let start = self.at;
+        while self.at < self.b.len() {
+            match self.b[self.at] {
+                b'"' => {
+                    let s = std::str::from_utf8(&self.b[start..self.at]).ok()?;
+                    self.at += 1;
+                    return Some(Cow::Borrowed(s));
+                }
+                b'\\' => break,
+                _ => self.at += 1,
+            }
+        }
+        if self.at >= self.b.len() {
+            return None;
+        }
+        let mut out = String::from(std::str::from_utf8(&self.b[start..self.at]).ok()?);
         loop {
             let c = *self.b.get(self.at)?;
             self.at += 1;
             match c {
-                b'"' => return String::from_utf16(&out).ok(),
+                b'"' => return Some(Cow::Owned(out)),
                 b'\\' => {
                     let e = *self.b.get(self.at)?;
                     self.at += 1;
                     match e {
-                        b'"' | b'\\' | b'/' => out.push(u16::from(e)),
-                        b'b' => out.push(8),
-                        b'f' => out.push(12),
-                        b'n' => out.push(10),
-                        b'r' => out.push(13),
-                        b't' => out.push(9),
+                        b'"' | b'\\' | b'/' => out.push(char::from(e)),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
                         b'u' => {
-                            let hex =
-                                std::str::from_utf8(self.b.get(self.at..self.at + 4)?).ok()?;
-                            out.push(u16::from_str_radix(hex, 16).ok()?);
-                            self.at += 4;
+                            let unit = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                if self.b.get(self.at..self.at + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.at += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(unit - 0xD800) << 10) | u32::from(low - 0xDC00));
+                                out.push(char::from_u32(cp)?);
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return None;
+                            } else {
+                                out.push(char::from_u32(u32::from(unit))?);
+                            }
                         }
                         _ => return None,
                     }
                 }
                 _ => {
-                    // The rest of a UTF-8 sequence, copied whole.
-                    let start = self.at - 1;
-                    let len = match c {
-                        0..=0x7f => 1,
-                        0xc0..=0xdf => 2,
-                        0xe0..=0xef => 3,
-                        _ => 4,
-                    };
-                    let s = std::str::from_utf8(self.b.get(start..start + len)?).ok()?;
-                    out.extend(s.encode_utf16());
-                    self.at = start + len;
+                    let seg_start = self.at - 1;
+                    while self.at < self.b.len()
+                        && self.b[self.at] != b'"'
+                        && self.b[self.at] != b'\\'
+                    {
+                        self.at += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.b[seg_start..self.at]).ok()?);
                 }
             }
         }

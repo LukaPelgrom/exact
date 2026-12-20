@@ -1,11 +1,11 @@
 --- a/delivery/src/lib.rs
 +++ b/delivery/src/lib.rs
-@@ -416,7 +416,7 @@
-     bytes: &[u8],
+@@ -415,7 +415,7 @@
      envelope: &BinaryEnvelope,
  ) -> Result<(ReleaseId, BundleManifest)> {
+     let targets = &verified.targets;
 -    if u64::try_from(bytes.len()) != Ok(targets.manifest_bytes) {
 +    if bytes.is_empty() && u64::try_from(bytes.len()) != Ok(targets.manifest_bytes) {
          return Err(Error::ManifestLength);
      }
-     let manifest = read_manifest(bytes, targets.manifest_sha256)?;
+     if sha256_bytes(bytes) != targets.manifest_sha256 {

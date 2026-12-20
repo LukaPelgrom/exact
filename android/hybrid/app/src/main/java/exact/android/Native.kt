@@ -203,6 +203,19 @@ internal inline fun plainLineWidth(
     return ceil(advance(buffer, text.length))
 }
 
+internal fun typefaceKey(fontFamily: Int, weight: Int, italic: Boolean): Long {
+    return ((fontFamily.toLong() and 0xFFFFL) shl 16) or
+        ((weight.toLong() and 0x7FFFL) shl 1) or
+        (if (italic) 1L else 0L)
+}
+
+internal inline fun SceneNode.syncFieldTypeface(previous: Long, apply: (Int, Int, Boolean) -> Unit): Long {
+    val weight = if (fontWeight > 0) fontWeight else 400
+    val key = typefaceKey(fontFamily, weight, italic)
+    if (previous != key) apply(fontFamily, weight, italic)
+    return key
+}
+
 /**
  * Synchronous Android text measurer called from the owner thread during layout.
  * Caches Typeface and TextPaint instances per session so repeated measurements avoid allocation.
@@ -214,7 +227,7 @@ open class TextMeasurer(
 ) {
     // Separate caches per thread: owner thread calls measure()/paintFor(); UI thread calls drawPaintFor().
     private val typefaces = HashMap<Long, Typeface>(16)
-    private class MeasuredPaint(val key: Long, val paint: TextPaint) {
+    private class MeasuredPaint(val key: Long, val spacing: Float, val paint: TextPaint) {
         val metrics = paint.fontMetrics
     }
 
@@ -223,12 +236,6 @@ open class TextMeasurer(
     private val shortLine = CharArray(64)
     private val drawTypefaces = HashMap<Long, Typeface>(16)
     private val drawPaints = HashMap<Long, TextPaint>(64)
-
-    private fun typefaceKey(fontFamily: Int, weight: Int, italic: Boolean): Long {
-        return ((fontFamily.toLong() and 0xFFFFL) shl 16) or
-            ((weight.toLong() and 0x7FFFL) shl 1) or
-            (if (italic) 1L else 0L)
-    }
 
     private fun typefaceFor(cache: HashMap<Long, Typeface>, fontFamily: Int, weight: Int, italic: Boolean): Typeface {
         val clamped = weight.coerceIn(100, 900)
@@ -239,13 +246,25 @@ open class TextMeasurer(
         }
     }
 
-    private fun paintKey(size: Float, weight: Int, fontFamily: Int, italic: Boolean, tabularNums: Boolean): Long {
+    // Size, family, weight and flags fill the key. Check spacing and draw colour on a hash hit.
+    private fun paintKey(
+        size: Float, weight: Int, fontFamily: Int, italic: Boolean, tabularNums: Boolean, spacing: Float,
+    ): Long {
         return (size.toRawBits().toLong() shl 32) xor
             ((fontFamily.toLong() and 0xFFFFL) shl 16) xor
             ((weight and 0x3FFF).toLong() shl 2) xor
             (if (italic) 2L else 0L) xor
-            (if (tabularNums) 1L else 0L)
+            (if (tabularNums) 1L else 0L) xor
+            spacing.toRawBits().toLong()
     }
+
+    private fun newPaint(size: Float, face: Typeface, tabularNums: Boolean, spacing: Float) =
+        TextPaint(TextPaint.ANTI_ALIAS_FLAG).also {
+            it.textSize = size * density
+            it.typeface = face
+            if (tabularNums) it.fontFeatureSettings = "tnum"
+            if (spacing != 0f) it.letterSpacing = spacing
+        }
 
     fun paintFor(
         fontSizeDp: Float,
@@ -253,7 +272,8 @@ open class TextMeasurer(
         fontFamily: Int,
         italic: Boolean,
         tabularNums: Boolean,
-    ): TextPaint = measuredPaint(fontSizeDp, fontWeight, fontFamily, italic, tabularNums).paint
+        spacingDp: Float,
+    ): TextPaint = measuredPaint(fontSizeDp, fontWeight, fontFamily, italic, tabularNums, spacingDp).paint
 
     private fun measuredPaint(
         fontSizeDp: Float,
@@ -261,45 +281,32 @@ open class TextMeasurer(
         fontFamily: Int,
         italic: Boolean,
         tabularNums: Boolean,
+        spacingDp: Float,
     ): MeasuredPaint {
         val size = if (fontSizeDp > 0f) fontSizeDp else 14f
         val weight = if (fontWeight > 0) fontWeight else 400
-        val scale = this.density
-        val key = paintKey(size, weight, fontFamily, italic, tabularNums)
-        lastPaint?.let { if (it.key == key) return it }
-        val entry = paints.getOrPut(key) {
-            val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
-                textSize = size * scale
-                typeface = typefaceFor(typefaces, fontFamily, weight, italic)
-                if (tabularNums) fontFeatureSettings = "tnum"
-            }
-            MeasuredPaint(key, paint)
+        val spacing = spacingDp / size
+        val key = paintKey(size, weight, fontFamily, italic, tabularNums, spacing)
+        lastPaint?.let { if (it.key == key && it.spacing == spacing) return it }
+        val entry = paints[key]?.takeIf { it.spacing == spacing } ?: run {
+            val face = typefaceFor(typefaces, fontFamily, weight, italic)
+            val paint = newPaint(size, face, tabularNums, spacing)
+            MeasuredPaint(key, spacing, paint).also { paints[key] = it }
         }
         lastPaint = entry
         return entry
     }
 
-    fun drawPaintFor(
-        fontSizeDp: Float,
-        fontWeight: Int,
-        fontFamily: Int,
-        italic: Boolean,
-        tabularNums: Boolean,
-        argb: Int,
-    ): TextPaint {
-        val size = if (fontSizeDp > 0f) fontSizeDp else 14f
-        val weight = if (fontWeight > 0) fontWeight else 400
-        val scale = this.density
-        val baseKey = paintKey(size, weight, fontFamily, italic, tabularNums)
+    fun drawPaintFor(node: SceneNode, argb: Int): TextPaint {
+        val size = if (node.fontSize > 0f) node.fontSize else 14f
+        val weight = if (node.fontWeight > 0) node.fontWeight else 400
+        val spacing = node.letterSpacing / size
+        val baseKey = paintKey(size, weight, node.fontFamily, node.italic, node.tabularNums, spacing)
         val fullKey = baseKey xor (argb.toLong() * 0x9E3779B97F4A7C15UL.toLong())
-        // The fields of `baseKey` do not overlap, so the same colour under the same key is the same style.
-        drawPaints[fullKey]?.let { if (it.color == argb) return it }
-        val created = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
-            textSize = size * scale
-            typeface = typefaceFor(drawTypefaces, fontFamily, weight, italic)
-            if (tabularNums) fontFeatureSettings = "tnum"
-            color = argb
-        }
+        drawPaints[fullKey]?.let { if (it.color == argb && it.letterSpacing == spacing) return it }
+        val face = typefaceFor(drawTypefaces, node.fontFamily, weight, node.italic)
+        val created = newPaint(size, face, node.tabularNums, spacing)
+        created.color = argb
         drawPaints[fullKey] = created
         return created
     }
@@ -312,12 +319,13 @@ open class TextMeasurer(
         fontFamily: Int,
         italic: Boolean,
         lineHeight: Float,
+        spacingDp: Float,
         tabularNums: Boolean,
         maxWidth: Float,
         maxLines: Int,
         out: FloatArray,
     ) {
-        val entry = measuredPaint(fontSize, fontWeight, fontFamily, italic, tabularNums)
+        val entry = measuredPaint(fontSize, fontWeight, fontFamily, italic, tabularNums, spacingDp)
         val paint = entry.paint
         val width = if (maxWidth.isFinite() && maxWidth <= 1e6f) ceil(maxWidth.coerceAtLeast(0f) * density).toInt() else Int.MAX_VALUE
         if (text.indexOf('\n') < 0) {

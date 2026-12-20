@@ -11,25 +11,41 @@ use super::super::{Dimension, Env};
 use super::parse::env_parts;
 use cssparser::{ParseError, Parser, ParserInput, Token};
 
+struct Sink {
+    out: String,
+    prev: Option<(usize, usize)>,
+    scratch: String,
+}
+
+impl Sink {
+    fn push(&mut self, token: &str) {
+        if let Some((ps, pe)) = self.prev {
+            if !apart(&self.out[ps..pe], token, &mut self.scratch) {
+                self.out.push_str("/**/");
+            }
+        }
+        let start = self.out.len();
+        self.out.push_str(token);
+        self.prev = Some((start, self.out.len()));
+    }
+}
+
 /// `text` with every `env()` whose variable `env` does not define and that
 /// has a fallback replaced by the fallback's tokens; `None` when one is
 /// undefined without a fallback, or the text is malformed.
 pub(super) fn substitute(text: &str, env: &Env) -> Option<String> {
-    let mut tokens = Vec::new();
-    walk_text(text, Some(env), &mut tokens)?;
-    let mut out = String::with_capacity(text.len());
-    for (i, token) in tokens.iter().enumerate() {
-        if i > 0 && !apart(&tokens[i - 1], token) {
-            out.push_str("/**/");
-        }
-        out.push_str(token);
-    }
-    Some(out)
+    let mut sink = Sink {
+        out: String::with_capacity(text.len()),
+        prev: None,
+        scratch: String::new(),
+    };
+    walk_text(text, Some(env), &mut sink)?;
+    Some(sink.out)
 }
 
-fn walk_text(text: &str, env: Option<&Env>, tokens: &mut Vec<String>) -> Option<()> {
+fn walk_text(text: &str, env: Option<&Env>, sink: &mut Sink) -> Option<()> {
     let mut input = ParserInput::new(text);
-    walk(&mut Parser::new(&mut input), env, tokens).ok()
+    walk(&mut Parser::new(&mut input), env, sink).ok()
 }
 
 /// Each token's text in order, a block's opener and closer each one, a
@@ -38,14 +54,14 @@ fn walk_text(text: &str, env: Option<&Env>, tokens: &mut Vec<String>) -> Option<
 fn walk<'i>(
     p: &mut Parser<'i, '_>,
     env: Option<&Env>,
-    tokens: &mut Vec<String>,
+    sink: &mut Sink,
 ) -> Result<(), ParseError<'i, ()>> {
     loop {
         let start = p.position();
         let Ok(token) = p.next_including_whitespace_and_comments() else {
             return Ok(());
         };
-        let close = match token.clone() {
+        let close = match token {
             Token::Comment(_) => continue,
             Token::Function(name) if env.is_some() && name.eq_ignore_ascii_case("env") => {
                 let env = env.expect("checked");
@@ -56,11 +72,11 @@ fn walk<'i>(
                     _ if term.value(env).is_some() => {
                         let mut text = String::new();
                         super::text::env(term, &mut text);
-                        walk_text(&text, None, tokens).ok_or(p.new_custom_error(()))?
+                        walk_text(&text, None, sink).ok_or(p.new_custom_error(()))?
                     }
                     // The fallback's own `env()` may need substituting too
                     Some(fallback) => {
-                        walk_text(&fallback, Some(env), tokens).ok_or(p.new_custom_error(()))?
+                        walk_text(&fallback, Some(env), sink).ok_or(p.new_custom_error(()))?
                     }
                     None => return Err(p.new_custom_error(())),
                 }
@@ -70,13 +86,13 @@ fn walk<'i>(
             Token::SquareBracketBlock => "]",
             Token::CurlyBracketBlock => "}",
             _ => {
-                tokens.push(p.slice_from(start).to_string());
+                sink.push(p.slice_from(start));
                 continue;
             }
         };
-        tokens.push(p.slice_from(start).to_string());
-        p.parse_nested_block(|p| walk(p, env, tokens))?;
-        tokens.push(close.to_string());
+        sink.push(p.slice_from(start));
+        p.parse_nested_block(|p| walk(p, env, sink))?;
+        sink.push(close);
     }
 }
 
@@ -84,7 +100,7 @@ fn walk<'i>(
 /// first token ends where `a` does, or both are white space, which reads
 /// alike as one. The tokenizer keeps no state between tokens, so `b` then
 /// reads as itself.
-fn apart(a: &str, b: &str) -> bool {
+fn apart(a: &str, b: &str, scratch: &mut String) -> bool {
     let white = |t: &str| {
         t.bytes()
             .all(|c| matches!(c, b'\t' | b'\n' | 0x0c | b'\r' | b' '))
@@ -92,8 +108,23 @@ fn apart(a: &str, b: &str) -> bool {
     if white(a) && white(b) {
         return true;
     }
-    let joined = format!("{a}{b}");
-    let mut input = ParserInput::new(&joined);
+    let total = a.len() + b.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        buf[a.len()..total].copy_from_slice(b.as_bytes());
+        if let Ok(joined) = std::str::from_utf8(&buf[..total]) {
+            let mut input = ParserInput::new(joined);
+            let mut p = Parser::new(&mut input);
+            return p.next_including_whitespace_and_comments().is_ok()
+                && p.position().byte_index() == a.len();
+        }
+    }
+    scratch.clear();
+    scratch.reserve(total);
+    scratch.push_str(a);
+    scratch.push_str(b);
+    let mut input = ParserInput::new(scratch.as_str());
     let mut p = Parser::new(&mut input);
     p.next_including_whitespace_and_comments().is_ok() && p.position().byte_index() == a.len()
 }

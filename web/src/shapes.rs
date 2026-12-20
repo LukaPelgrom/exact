@@ -1,9 +1,13 @@
 //! Explicit sibling sites share their three node functions (LLP 1172.011 §1a).
+use crate::control_emission::pick;
 use crate::{census::Census, plan::Plan};
 use exact_kernel_style::{NodeType, PropId, StyleId};
 use exact_plan::{ArmsId, BindingKind, EventKind, NodesId, Opcode, Stdlib};
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Site {
@@ -27,6 +31,8 @@ pub(crate) struct Shapes {
 #[derive(Default)]
 pub(crate) struct ViewFunctions {
     bodies: Vec<String>,
+    interned: HashMap<(String, String), String>,
+    action_uses: Option<HashMap<exact_plan::Code, usize>>,
     retained: bool,
 }
 
@@ -43,14 +49,51 @@ impl ViewFunctions {
     }
 
     pub fn declare(&mut self, params: &str, body: &str) -> String {
+        let key = (params.to_owned(), body.to_owned());
+        if let Some(existing) = self.interned.get(&key) {
+            return existing.clone();
+        }
         let name = format!("j{}", self.bodies.len());
         self.declare_named(&name, params, body);
+        self.interned.insert(key, name.clone());
         name
     }
 
     pub fn declare_named(&mut self, name: &str, params: &str, body: &str) {
         self.bodies
             .push(format!("function {name}({params}){{{body}}}"));
+    }
+
+    /// Keep site arguments in the event handler. Only the free row and event
+    /// names in the shared body need to cross the call.
+    pub fn hoist_action(
+        &mut self,
+        plan: &Plan,
+        scope: &crate::expr::Scope,
+        handler: &exact_plan::HandlersRow,
+        body: String,
+    ) -> Result<String, String> {
+        if !scope.flat || body.len() <= 64 {
+            return Ok(body);
+        }
+        let action = plan.action(handler.action);
+        let uses = self.action_uses.get_or_insert_with(|| {
+            let mut uses = HashMap::new();
+            for h in plan.view_handlers() {
+                *uses.entry(plan.action(h.action).body).or_default() += 1;
+            }
+            uses
+        });
+        let count = uses.get(&action.body).copied().unwrap_or(0);
+        if count < 2 && body.len() < crate::chunk_api::HOIST_THRESHOLD_BYTES {
+            return Ok(body);
+        }
+        let mut locals = environment(plan, scope);
+        locals.extend((0..action.params.len).map(|i| format!("p{i}")));
+        let mut names = vec!["e", "k", "$ids", crate::window_mode::argument(plan)];
+        names.extend(locals.iter().map(String::as_str));
+        let params = crate::chunk_api::missing_session_helpers(&body, &names)?.join(",");
+        Ok(format!("{}({params});", self.declare(&params, &body)))
     }
 
     pub fn callback(&mut self, plan: &Plan, scope: &crate::expr::Scope, expr: &str) -> String {
@@ -366,11 +409,7 @@ impl Shapes {
         let params = (0..handler.args.len)
             .map(|i| format!("const p{i}=s[{}];", 6 + i))
             .collect::<String>();
-        let result = if handler.event == exact_plan::EventKind::Hover {
-            "return "
-        } else {
-            ""
-        };
+        let result = pick(handler.event == exact_plan::EventKind::Hover, "return ");
         self.function(
             Some(handler.action),
             format!(
@@ -388,11 +427,7 @@ impl Shapes {
     pub fn row(&self, site: Site, row: String) -> Option<String> {
         let func = self.row_function(&format!("return {row}"));
         let at = site.level;
-        let value = if !site.fast || at == 2 {
-            "shapeSlot(s[5])"
-        } else {
-            ""
-        };
+        let value = pick(!site.fast || at == 2, "shapeSlot(s[5])");
         let deps = format!("[{value}]");
         let call = if site.fast && at == 2 {
             let version = self.function(None, format!("(s){{return {deps}}}"));
@@ -462,23 +497,13 @@ impl Shapes {
 
 // Only iteration through the router's tabs and visit stacks supplies a visit key.
 // A collection, including a collection nested directly in a routed document, keeps its row lowering.
-fn in_list(plan: &Plan, mut parent: Option<NodesId>, mut arm: Option<ArmsId>) -> bool {
-    let mut ancestry = Vec::new();
-    loop {
-        if let Some(id) = parent {
-            let node = plan.node(id);
-            if node.node_type == NodeType::List as u8 {
-                return true;
-            }
-            (parent, arm) = (node.parent, node.arm);
-        } else if let Some(id) = arm {
-            let region = plan.region(plan.arm(id).region);
-            ancestry.push(region);
-            (parent, arm) = (region.parent, region.arm);
-        } else {
-            break;
-        }
+fn in_list(plan: &Plan, parent: Option<NodesId>, arm: Option<ArmsId>) -> bool {
+    let first = crate::mode::dom_parent(plan, parent, arm);
+    if crate::mode::ancestry(plan, first).any(|id| plan.node(id).node_type == NodeType::List as u8)
+    {
+        return true;
     }
+    let ancestry: Vec<_> = plan.arm_path(arm).map(|(_, id)| plan.region(id)).collect();
     let mut frames: Vec<Option<exact_plan::TypesId>> = Vec::new();
     for region in ancestry.into_iter().rev() {
         let mut item = None;

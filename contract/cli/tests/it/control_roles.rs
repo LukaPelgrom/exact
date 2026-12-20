@@ -138,6 +138,17 @@ fn a_field_role_is_judged_unless_the_field_writes_its_own_row() {
     );
     let path = app("field-own", "\"macos\": {}", design, &own);
     assert_eq!(unreachable(&path), Vec::<String>::new());
+
+    // With no class the field uses the design's background again.
+    let conditional = format!(
+        "{}\nstyle Painted\n  background-color=\"#ffffff\"\n",
+        view.replace(
+            "input value",
+            "input class=(words == \"a\" ? Painted : none) value"
+        )
+    );
+    let path = app("field-class", "\"macos\": {}", design, &conditional);
+    assert_eq!(unreachable(&path), said);
 }
 
 #[test]

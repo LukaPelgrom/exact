@@ -51,6 +51,7 @@ impl LayoutJob {
             shaping,
             shaper: _, // Session-local host shaper; holds no transactional tree state.
             inline_cache: _, // Non-owning epoch/version-keyed plain-text PreparedCore LRU cache.
+            caches_peak: _, // Non-owning high-water mark for post-burst cache eviction.
             any_patched_descendant: _, // Conservative hint: false implies no observed node has has_patched_descendant.
         } = state;
         let mut out = format!("session {session} generation {generation}\n");
@@ -171,6 +172,7 @@ fn txn_text(txn: &TxnState, out: &mut String) {
         turn_begun,
         flushed_since_turn: _,
         dirty,
+        other_dirty: _,
         dirty_set,
         undo,
         observed_saved,

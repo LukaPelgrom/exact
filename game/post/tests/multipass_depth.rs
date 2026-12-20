@@ -374,6 +374,11 @@ fn full_post() -> Post {
         .lit()
 }
 
+pub(super) const GENERAL_CAMERA: (&str, &str) = (
+    "let fwd = normalize(ao_project(mid, m[3]) - ao_project(near, m[3]));",
+    "let fwd = normalize(ao_world(m, vec2f(0.5), 0.5) - ao_world(m, vec2f(0.5), 1.0));",
+);
+
 /// Reusable live GPU harness sharing one `WgpuDevice` and one `Renderer` across renders.
 struct Harness {
     dev: WgpuDevice,
@@ -399,6 +404,23 @@ impl Harness {
             renderer,
             mutate: mutate.to_vec(),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_camera(&mut self, size: [u32; 2], args: Args, actual: &[[u8; 4]]) {
+        let reference = self.render(size, args).unwrap();
+        assert_eq!(actual.len(), reference.len());
+        let difference = actual
+            .iter()
+            .flatten()
+            .zip(reference.iter().flatten())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            difference <= 1,
+            "{args:?} maximum channel difference from general unprojection was {difference}"
+        );
     }
 
     fn make_target(&mut self, size: [u32; 2]) -> Result<Handle<Texture>, String> {
@@ -480,6 +502,21 @@ fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
     let size = [64, 64];
     let mut gpu = Harness::new(full_post(), &[]);
     #[cfg(debug_assertions)]
+    let mut general = Harness::new(
+        full_post(),
+        &[
+            GENERAL_CAMERA,
+            (
+                "cs_project(cs_cross4(m[0], m[1], m[2] - m[3]), m[3])",
+                "cs_world(m, vec2f(0.5), 1.0)",
+            ),
+            (
+                "cs_project(cs_cross4(m[0], m[1], m[2] - 0.5 * m[3]), m[3])",
+                "cs_world(m, vec2f(0.5), 0.5)",
+            ),
+        ],
+    );
+    #[cfg(debug_assertions)]
     let mut seeded_const_weight = Harness::new(
         full_post(),
         &[("return exp(-abs(z_s - z_0) / sigma);", "return 1.0;")],
@@ -496,15 +533,11 @@ fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
                 },
             )
             .unwrap();
-        let ao_on = gpu
-            .render(
-                size,
-                Args {
-                    scene,
-                    mode: EffectMode::AoOn,
-                },
-            )
-            .unwrap();
+        let args = Args {
+            scene,
+            mode: EffectMode::AoOn,
+        };
+        let ao_on = gpu.render(size, args).unwrap();
         let pillar_cols: Vec<usize> = (26..38)
             .filter(|&x| ao_off[32 * 64 + x][0] > ao_off[32 * 64 + 40][0] + 5)
             .collect();
@@ -529,15 +562,8 @@ fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
 
         #[cfg(debug_assertions)]
         {
-            let ao_seeded = seeded_const_weight
-                .render(
-                    size,
-                    Args {
-                        scene,
-                        mode: EffectMode::AoOn,
-                    },
-                )
-                .unwrap();
+            general.check_camera(size, args, &ao_on);
+            let ao_seeded = seeded_const_weight.render(size, args).unwrap();
             let fg_seeded = rect_mean(&ao_seeded, 64, p_lo..p_hi, 26..38);
             assert!(
                 fg_off - fg_seeded > 8.0,
@@ -554,15 +580,11 @@ fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
                 },
             )
             .unwrap();
-        let cs_on = gpu
-            .render(
-                size,
-                Args {
-                    scene,
-                    mode: EffectMode::CsOn,
-                },
-            )
-            .unwrap();
+        let args = Args {
+            scene,
+            mode: EffectMode::CsOn,
+        };
+        let cs_on = gpu.render(size, args).unwrap();
         let bg_cs_off = rect_mean(&cs_off, 64, p_hi + 1..p_hi + 5, 26..38);
         let bg_cs_on = rect_mean(&cs_on, 64, p_hi + 1..p_hi + 5, 26..38);
         let fg_cs_off = rect_mean(&cs_off, 64, p_hi - 2..p_hi, 26..38);
@@ -578,15 +600,8 @@ fn multipass_depth_bilateral_silhouettes_fallbacks_and_variance() {
 
         #[cfg(debug_assertions)]
         {
-            let cs_seeded = seeded_const_weight
-                .render(
-                    size,
-                    Args {
-                        scene,
-                        mode: EffectMode::CsOn,
-                    },
-                )
-                .unwrap();
+            general.check_camera(size, args, &cs_on);
+            let cs_seeded = seeded_const_weight.render(size, args).unwrap();
             let fg_cs_seeded = rect_mean(&cs_seeded, 64, p_hi - 2..p_hi, 26..38);
             assert!(
                 fg_cs_off - fg_cs_seeded > 8.0,

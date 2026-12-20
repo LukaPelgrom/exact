@@ -3,11 +3,8 @@ use crate::{
     expr::{lower, Scope},
     plan::Plan,
 };
-use exact_core_eval::{lower as lower_eval, run, Scope as EvalScope, Step, Trap};
-use exact_plan::{
-    ArmsId, BindingKind, Code, NodesId, NodesRow, Opcode, RegionKind, RegionsId, SlotsId, Stdlib,
-    Value,
-};
+use exact_core_eval::{lower as lower_eval, run};
+use exact_plan::{ArmsId, Code, NodesId, NodesRow, Opcode, RegionKind, RegionsId, Stdlib, Value};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -21,9 +18,7 @@ pub(super) struct Membership {
 }
 
 pub(super) fn visit(plan: &Plan, node: &NodesRow, scope: &Scope) -> Option<(RegionsId, u64)> {
-    let key = node.bindings.iter().map(|id| plan.binding(id)).find(|b| {
-        b.kind == BindingKind::Prop && b.id == exact_kernel_style::PropId::NavigationKey as u16
-    })?;
+    let key = crate::plan::first_prop(plan, node, exact_kernel_style::PropId::NavigationKey)?;
     let depth = crate::route_scroll::entry_depth(plan, key.expr)?;
     let region = scope.frame_region(depth)?;
     crate::route_scroll::entries(plan, region, false).map(|_| (region, depth))
@@ -89,32 +84,11 @@ pub(super) fn visit_codes<'a>(
 }
 
 fn visit_answer(plan: &Plan, code: Code, depth: usize, name: &str) -> Option<bool> {
-    struct VisitScope {
-        depth: u16,
-        item: Value,
-    }
-    impl EvalScope for VisitScope {
-        fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
-            Err(Trap::Malformed { pc })
-        }
-        fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
-            None
-        }
-        fn cut(&self, _: Option<u32>) -> Option<u16> {
-            Some(0)
-        }
-        fn item(&self, d: u16, pc: usize) -> Result<Value, Trap> {
-            if d == self.depth {
-                Ok(self.item.clone())
-            } else {
-                Err(Trap::BadScope { pc, depth: d })
-            }
-        }
-    }
     let steps = lower_eval(plan.code(code)).ok()?;
-    let mut scope = VisitScope {
-        depth: u16::try_from(depth).ok()?,
-        item: Value::record(vec![Value::Unit, Value::str(name)]),
+    let item = Value::record(vec![Value::Unit, Value::str(name)]);
+    let mut scope = super::ConstantScope {
+        item: Some((u16::try_from(depth).ok()?, item)),
+        ..Default::default()
     };
     match run(&steps, plan, &mut scope).ok()? {
         Value::Bool(yes) => Some(yes),

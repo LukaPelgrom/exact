@@ -9,7 +9,7 @@ use exact_plan::{Plan, Value};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
-type Completion = Box<dyn FnOnce(Option<Result<Vec<u8>, String>>) + Send>;
+type Finish = Box<dyn FnOnce(Option<Result<Vec<u8>, String>>) + Send>;
 
 #[cfg(feature = "ibex-carrier")]
 pub(crate) struct Nested<C> {
@@ -28,7 +28,7 @@ struct Live<C> {
 impl<C> Drop for Live<C> {
     fn drop(&mut self) {
         if let Some(finish) = self.complete.take() {
-            finish(None);
+            (finish.send)(None);
         }
     }
 }
@@ -57,7 +57,7 @@ pub type Receive =
     unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64, bool, *const u8, usize, *const u8, usize);
 pub type Cancel = unsafe extern "C" fn(*mut c_void, u64);
 
-fn wire(
+pub(crate) fn wire(
     plan: &Plan,
     row: &exact_plan::ModulesRow,
     args: &[u8],
@@ -79,11 +79,38 @@ fn wire(
     Ok((body, Shape::from_plan(plan, source.ty)?))
 }
 
+pub(crate) fn decode_value(
+    shape: &Shape,
+    body: &[u8],
+) -> Result<Vec<u8>, (CallFailureKind, String)> {
+    std::str::from_utf8(body)
+        .map_err(|e| (CallFailureKind::BadArguments, e.to_string()))
+        .and_then(|text| {
+            exact_js_value::from_json_text(text, shape)
+                .map(|value| value.to_bytes())
+                .map_err(|e| (CallFailureKind::BadArguments, e))
+        })
+}
+
 fn rejected(kind: CallFailureKind, message: String) -> Reply {
     Reply::Called(Err(CallFailure::new(kind, message)))
 }
 
 type Ticket = <CoreEngine as Engine>::Capability;
+
+pub(crate) struct Completion {
+    #[cfg(feature = "data-actor")]
+    pub(crate) actor: Option<crate::mac_calls::actor::Lease>,
+    pub(crate) send: Finish,
+}
+
+fn live(engine: &CoreEngine, cap: &Ticket, _finish: Option<&Completion>) -> bool {
+    #[cfg(feature = "data-actor")]
+    if let Some(lease) = _finish.and_then(|f| f.actor.as_ref()) {
+        return lease.live(engine.navigation_epoch());
+    }
+    engine.accepts_reply(cap)
+}
 
 /// Owned call data for a synchronous Swift callback, or for the AppKit worker mailbox.
 pub enum Notice {
@@ -146,7 +173,7 @@ impl Pending<Ticket> {
     pub fn collect(&mut self, engine: &mut CoreEngine, activated: bool) -> Vec<Notice> {
         let mut changes = Vec::new();
         self.live.retain(|ticket, request| {
-            let live = engine.accepts_reply(&request.capability);
+            let live = live(engine, &request.capability, request.complete.as_ref());
             if !live {
                 changes.push(Notice::Cancel(*ticket));
             }
@@ -177,7 +204,7 @@ impl Pending<Ticket> {
                     && plan.str(m.declared) == nested.request.operation
                     && nested.request.package.starts_with("local/")
             }) else {
-                (nested.complete)(Some(Err("unlinked app operation".into())));
+                (nested.complete.send)(Some(Err("unlinked app operation".into())));
                 continue;
             };
             ready.push((
@@ -188,11 +215,15 @@ impl Pending<Ticket> {
                 false,
             ));
         }
+        #[cfg(feature = "ibex-carrier")]
+        if self.inbox.capacity() > 32 {
+            self.inbox.shrink_to(16);
+        }
         let mut rejections = vec![];
         for (capability, row, bytes, complete, gesture) in ready {
-            if !engine.accepts_reply(&capability) {
+            if !live(engine, &capability, complete.as_ref()) {
                 if let Some(finish) = complete {
-                    finish(None);
+                    (finish.send)(None);
                 }
                 continue;
             }
@@ -202,7 +233,7 @@ impl Pending<Ticket> {
                 Ok(result) => result,
                 Err(message) => {
                     if let Some(finish) = complete {
-                        finish(Some(Err(message)));
+                        (finish.send)(Some(Err(message)));
                     } else {
                         rejections.push((capability, message));
                     }
@@ -273,7 +304,7 @@ impl Pending<Ticket> {
         let Some(mut request) = self.live.remove(&ticket) else {
             return Verdict::Dropped;
         };
-        if !engine.accepts_reply(&request.capability) {
+        if !live(engine, &request.capability, request.complete.as_ref()) {
             return Verdict::Dropped;
         }
         let reply = if !success {
@@ -282,17 +313,14 @@ impl Pending<Ticket> {
                 "native provider declined the request".into(),
             )
         } else {
-            match std::str::from_utf8(body)
-                .map_err(|e| e.to_string())
-                .and_then(|text| exact_js_value::from_json_text(text, &request.shape))
-            {
-                Ok(value) => Reply::Called(Ok(value.to_bytes())),
-                Err(message) => rejected(CallFailureKind::BadArguments, message),
+            match decode_value(&request.shape, body) {
+                Ok(bytes) => Reply::Called(Ok(bytes)),
+                Err((kind, message)) => rejected(kind, message),
             }
         };
         if let Some(finish) = request.complete.take() {
             if let Reply::Called(value) = reply {
-                finish(Some(value.map_err(|e| e.message)));
+                (finish.send)(Some(value.map_err(|e| e.message)));
             }
             return Verdict::Idle;
         }
@@ -340,10 +368,13 @@ pub unsafe extern "C" fn exact_app_modules_live(raw: *mut c_void, ticket: u64) -
     let Some(request) = session.modules.as_ref().and_then(|p| p.live.get(&ticket)) else {
         return false;
     };
-    session
-        .engine
-        .as_ref()
-        .is_some_and(|loaded| loaded.engine.accepts_reply(&request.capability))
+    session.engine.as_ref().is_some_and(|loaded| {
+        live(
+            &loaded.engine,
+            &request.capability,
+            request.complete.as_ref(),
+        )
+    })
 }
 
 /// # Safety

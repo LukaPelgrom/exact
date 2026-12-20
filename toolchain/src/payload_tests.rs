@@ -10,6 +10,28 @@ use std::os::unix::fs::symlink;
 use std::{collections::BTreeMap, fs};
 
 #[test]
+fn installed_bytes_retry_interruptions_and_report_read_errors_before_mismatches() {
+    use std::io::{self, ErrorKind, Read};
+
+    struct FailOnce(Option<ErrorKind>);
+    impl Read for FailOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+
+    let matches = |reader, expected: &[u8]| crate::matches_bytes(reader, expected, &mut [0; 2]);
+    let interrupted = || FailOnce(Some(ErrorKind::Interrupted)).chain(&b"abc"[..]);
+    assert!(matches(interrupted(), b"abc").unwrap());
+    for wrong in [b"ab".as_slice(), b"abd", b"abcd"] {
+        assert!(!matches(interrupted(), wrong).unwrap());
+    }
+    let unreadable = (&b"abc"[..]).chain(FailOnce(Some(ErrorKind::Other)));
+    let err = crate::matches_bytes(unreadable, b"xyz", &mut [0; 2]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Other);
+}
+
+#[test]
 fn seeded_archive_limit_covers_tar_and_gzip_bytes() {
     let tar = [0; 1024];
     let limit = tar.len() as u64;
@@ -786,23 +808,24 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
             files.insert(format!("{module}.swiftmodule"), binary(module, &triple));
         }
         let index = kit.join("index.json");
-        let stage = |files: &BTreeMap<String, Vec<u8>>| {
-            let mut hashes = BTreeMap::new();
-            for (name, bytes) in files {
-                fs::write(kit.join(name), bytes).unwrap();
-                hashes.insert(name, crate::digest(bytes));
-            }
-            let record =
-                serde_json::json!({"abi":1,"commit":commit,"target":target,"files":hashes});
-            fs::write(&index, record.to_string()).unwrap();
-            record
+        let mut record = serde_json::json!({"abi":1,"commit":commit,"target":target,"files":{}});
+        for (name, bytes) in &files {
+            fs::write(kit.join(name), bytes).unwrap();
+            record["files"][name] = crate::digest(bytes).into();
+        }
+        fs::write(&index, record.to_string()).unwrap();
+        // Keep the index consistent so each mutation reaches the payload check.
+        let replace = |name: &str, bytes: &[u8]| {
+            fs::write(kit.join(name), bytes).unwrap();
+            let mut changed = record.clone();
+            changed["files"][name] = crate::digest(bytes).into();
+            fs::write(&index, changed.to_string()).unwrap();
         };
         let verify = || payload::verify_directory(part, &root, target, true);
         let refuse = |seed| {
             let refusal = verify().expect_err(seed);
             assert_eq!(refusal.code, "toolchain.payload-invalid", "{seed}");
         };
-        let record = stage(&files);
         verify().expect("complete SDK kit and host");
         // Device Rust archives can target iOS 10.0 with LC_VERSION_MIN_IPHONEOS.
         let mut legacy = good[..48].to_vec();
@@ -810,15 +833,13 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
             legacy[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         let rust = build_bsd_archive(&[("compiler_builtins.o", &legacy)]);
-        let mut older = files.clone();
-        older.insert("libExactSession.a".into(), rust.clone());
-        stage(&older);
+        replace("libExactSession.a", &rust);
         if platform == 2 {
             verify().expect("device Rust objects carrying LC_VERSION_MIN_IPHONEOS");
         } else {
             refuse("device-only deployment command in a simulator archive");
         }
-        stage(&files);
+        replace("libExactSession.a", &files["libExactSession.a"]);
         fs::write(&host, &legacy).unwrap();
         refuse("legacy command in the prebuilt executable");
         fs::write(&host, &good).unwrap();
@@ -847,7 +868,7 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
         fs::remove_file(outside).unwrap();
         fs::write(kit.join("ExactHost.o"), [&good[..], &[0]].concat()).unwrap();
         refuse("stale digest on a well-formed object");
-        stage(&files);
+        fs::write(kit.join("ExactHost.o"), &good).unwrap();
         for (name, bad) in [
             ("ExactHost.o", object(other, false)),
             ("ExactHost.o", legacy),
@@ -892,16 +913,66 @@ fn seeded_ios_module_kit_checks_inventory_and_target_without_replacing_the_host(
             ),
             ("Other.json", b"{}".to_vec()),
         ] {
-            let mut changed = files.clone();
-            changed.insert(name.to_string(), bad);
-            stage(&changed);
+            replace(name, &bad);
             refuse(name);
-            fs::remove_file(kit.join(name)).unwrap();
+            if let Some(original) = files.get(name) {
+                fs::write(kit.join(name), original).unwrap();
+            } else {
+                fs::remove_file(kit.join(name)).unwrap();
+            }
         }
         let name = "ExactModules.swiftmodule";
         fs::remove_file(kit.join(name)).unwrap();
-        files.remove(name);
-        stage(&files);
+        record["files"].as_object_mut().unwrap().remove(name);
+        fs::write(&index, record.to_string()).unwrap();
         refuse("missing Swift module even when omitted from index");
+    }
+}
+
+#[test]
+fn android_host_still_catches_elf_disguised_as_metadata_and_managed_rust_skips_rlibs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let android = tmp.path().join("android");
+    fs::create_dir_all(&android).unwrap();
+    fs::write(
+        android.join("libexact.so"),
+        build_elf64(3, 183, 16_384, true, &["libc.so"], None, None),
+    )
+    .unwrap();
+    fs::write(android.join("manifest.json"), b"{\"ok\":true}").unwrap();
+    payload::verify_directory(
+        Component::AndroidHost,
+        &android,
+        "aarch64-linux-android",
+        true,
+    )
+    .unwrap();
+    fs::write(
+        android.join("disguised.json"),
+        build_elf64(3, 183, 4096, true, &["libc.so"], None, None),
+    )
+    .unwrap();
+    let err = payload::verify_directory(
+        Component::AndroidHost,
+        &android,
+        "aarch64-linux-android",
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "toolchain.payload-invalid");
+
+    let rust = tmp.path().join("rust");
+    let lib = rust.join("rust/lib/rustlib/aarch64-apple-darwin/lib");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("libcore.rlib"), [0u8; 64]).unwrap();
+    payload::verify_directory(Component::ManagedRust, &rust, "aarch64-apple-darwin", false)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(lib.join("libcore.rlib"), lib.join("link.rlib")).unwrap();
+        let err =
+            payload::verify_directory(Component::ManagedRust, &rust, "aarch64-apple-darwin", false)
+                .unwrap_err();
+        assert_eq!(err.code, "toolchain.payload-invalid");
     }
 }

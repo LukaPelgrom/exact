@@ -1,6 +1,26 @@
 //! Authored tests: a `test` block and its steps (LLP 1017 P7).
 use crate::{Expr, Span, TapForm};
 
+/// An assertion on HTTP releases since the first launch of a test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchAssertion {
+    /// Prefix of the released request URL.
+    pub prefix: String,
+    /// Optional HTTP method restriction.
+    pub method: Option<String>,
+    /// The assertion on this filter.
+    pub check: FetchCheck,
+}
+
+/// What to check on HTTP requests matching an `expect fetch` filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchCheck {
+    /// Total releases since the test began.
+    Times(u32),
+    /// Presence of a field on the last matching release.
+    HasHeader(String),
+}
+
 /// The literal comparison in an authored `expect state` step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateComparison {
@@ -72,6 +92,14 @@ macro_rules! steps {
             }
         }
     };
+}
+
+impl Step {
+    /// Separate the launch lines from later steps, including faults changed mid-test.
+    pub fn split_launch(steps: &[Step]) -> (&[Step], &[Step]) {
+        let leading = steps.iter().take_while(|s| crate::is_launch(s)).count();
+        steps.split_at(leading)
+    }
 }
 
 /// The right side of a comparison in viewport points.
@@ -162,6 +190,15 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `stored draft "old note"` supplies a persisted root value at first launch.
+    Stored {
+        /// The root state's name.
+        name: String,
+        /// The setting as JSON text.
+        value: String,
+        /// Where.
+        span: Span,
+    },
     /// `epoch "2026-09-21T12:00:00Z"` (or Unix milliseconds, or `now`): the
     /// date at the session clock's zero, the driver's `--epoch`.
     Epoch {
@@ -235,6 +272,15 @@ pub enum Step {
         kind: Option<FetchFailure>,
         /// How many matching fetches fail; `None`, every one until `pass`.
         times: Option<u32>,
+        /// Where.
+        span: Span,
+    },
+    /// A JSON reply delivered to a named source or module operation in this test.
+    AnswerCall {
+        /// Name exported by the provider.
+        source: String,
+        /// The JSON value, checked at the ordinary delivery boundary.
+        body: String,
         /// Where.
         span: Span,
     },
@@ -473,6 +519,15 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `expect name "testId" == "value"` reads a control's accessible name.
+    ExpectName {
+        /// The control's test ID.
+        target: String,
+        /// The whole nonblank name.
+        value: String,
+        /// Source extent.
+        span: Span,
+    },
     /// Inspect a mounted source without starting a drag (LLP 1263.003 D1).
     ExpectDrag {
         /// Source test ID.
@@ -600,6 +655,13 @@ pub enum Step {
         at_most: bool,
         /// The count.
         value: u32,
+        /// Where.
+        span: Span,
+    },
+    /// Check matching HTTP releases since the test began, including earlier launches.
+    ExpectFetch {
+        /// The filter and what it must match.
+        assertion: FetchAssertion,
         /// Where.
         span: Span,
     },

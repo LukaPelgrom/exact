@@ -4,7 +4,7 @@ use exact_model::{
     Response, Schedule, SyncCall, Ticket, Verdict, fixtures::Fixture,
 };
 use exact_plan::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Default)]
 pub struct Comparison {
@@ -37,32 +37,35 @@ struct FixtureOracle {
     bindings: BTreeMap<Ticket, (u64, OracleWork)>,
     /// Issued work waiting for model ticket release (e.g. ordered reads held behind a send).
     waiting: VecDeque<OracleWork>,
-    /// Live occupied mutation targets or `"timer"` in the current session.
-    occupied: BTreeSet<String>,
+    /// Live occupied mutation targets or `"timer"` bitmask in the current session.
+    occupied: u8,
     /// Current concrete slot strings matching `CoreEngine`'s turn write format.
-    slots: BTreeMap<String, String>,
+    slots: BTreeMap<&'static str, String>,
     /// Whether the sender is mounted/visible (`visible` slot).
     visible: bool,
-    /// Timer state (`serial`, `armed`, `timerValue`, `timerFailed`, `timerRefuse`).
+    /// Timer state (`serial`, `armed`).
     serial: i64,
     armed: bool,
-    timer_value: i64,
-    timer_failed: bool,
-    timer_refuse: bool,
     /// Mounted first sender owner (owner 3 after setup).
     mounted_owner: Option<OwnerId>,
-    /// Last accepted durable slots (`p0`, `p2`) kept across `End`/`Restore`.
-    stored: BTreeMap<String, String>,
     /// Whether the host is currently ended.
     ended: bool,
-    /// Whether the session is currently suspended.
-    suspended: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum OracleWork {
-    Mutation { target: String },
+    Mutation { target: &'static str },
     Timer { serial: i64 },
+}
+
+fn occ_bit(slot: &str) -> u8 {
+    match slot {
+        "primary" => 1,
+        "secondary" => 2,
+        "again" => 4,
+        "timer" => 8,
+        _ => unreachable!("unknown fixture slot {slot}"),
+    }
 }
 
 struct StepExpectation {
@@ -84,56 +87,51 @@ impl FixtureOracle {
             observed,
             bindings: BTreeMap::new(),
             waiting: VecDeque::new(),
-            occupied: BTreeSet::new(),
+            occupied: 0,
             slots: BTreeMap::new(),
             visible: true,
             serial: 0,
             armed: false,
-            timer_value: 1,
-            timer_failed: false,
-            timer_refuse: false,
             mounted_owner: None,
-            stored: BTreeMap::new(),
             ended: false,
-            suspended: false,
         };
-        oracle.reset_slots(false);
+        oracle.reset_slots();
         oracle
     }
 
-    fn reset_slots(&mut self, restore_persisted: bool) {
+    fn reset_slots(&mut self) {
         self.slots.clear();
-        self.slots.insert("p0".into(), "0".into());
-        self.slots.insert("p1".into(), "0".into());
-        self.slots.insert("p2".into(), "0".into());
-        self.slots.insert("visible".into(), "true".into());
-        self.slots.insert("divisor".into(), "1".into());
-        self.visible = true;
-        if restore_persisted {
-            for (k, v) in &self.stored {
-                self.slots.insert(k.clone(), v.clone());
-            }
+        for (k, v) in [
+            ("p0", "0"),
+            ("p1", "0"),
+            ("p2", "0"),
+            ("visible", "true"),
+            ("divisor", "1"),
+        ] {
+            self.slots.insert(k, v.into());
         }
+        self.visible = true;
         if self.app == Fixture::Timer {
             self.serial = 0;
             self.armed = false;
-            self.timer_value = 1;
-            self.timer_failed = false;
-            self.timer_refuse = false;
-            self.slots.insert("serial".into(), "0".into());
-            self.slots.insert("armed".into(), "false".into());
-            self.slots.insert("timerValue".into(), "1".into());
-            self.slots.insert("timerFailed".into(), "false".into());
-            self.slots.insert("timerRefuse".into(), "false".into());
+            for (k, v) in [
+                ("serial", "0"),
+                ("armed", "false"),
+                ("timerValue", "1"),
+                ("timerFailed", "false"),
+                ("timerRefuse", "false"),
+            ] {
+                self.slots.insert(k, v.into());
+            }
         } else if self.app != Fixture::Counter {
             for slot in ["primary", "secondary"] {
-                self.slots.insert(slot.into(), "null".into());
+                self.slots.insert(slot, "null".into());
             }
             if matches!(self.app, Fixture::RetiredReply | Fixture::MutationRefetch) {
-                self.slots.insert("again".into(), "null".into());
+                self.slots.insert("again", "null".into());
             }
         }
-        self.occupied.clear();
+        self.occupied = 0;
     }
 
     fn valid_value(&self) -> i64 {
@@ -159,8 +157,11 @@ impl FixtureOracle {
             .then_some(1.0_f64.to_bits())
     }
 
-    fn can_step(&self, command: &Command) -> Result<(), CannotTake> {
-        self.check_actions(command)?;
+    fn can_step(
+        &self,
+        command: &Command,
+    ) -> Result<Option<(Model<Fixture>, Response)>, CannotTake> {
+        let preview = self.check_actions(command)?;
         let lacks = match command {
             Command::Suspend | Command::Resume => Some("oracle models running sessions only"),
             Command::Life {
@@ -202,25 +203,28 @@ impl FixtureOracle {
                 transition: command.to_text(),
                 lacks: lacks.into(),
             }),
-            None => Ok(()),
+            None => Ok(preview),
         }
     }
 
-    fn check_actions(&self, command: &Command) -> Result<(), CannotTake> {
-        if !matches!(
-            command,
-            Command::Drain
-                | Command::Call {
-                    call: Call::Sync(_),
-                    ..
-                }
-        ) {
-            return Ok(());
+    fn check_actions(
+        &self,
+        command: &Command,
+    ) -> Result<Option<(Model<Fixture>, Response)>, CannotTake> {
+        if self.ended
+            || self.app == Fixture::Counter
+            || !matches!(
+                command,
+                Command::Drain
+                    | Command::Call {
+                        call: Call::Sync(_),
+                        ..
+                    }
+            )
+        {
+            return Ok(None);
         }
-        if self.ended {
-            return Ok(());
-        }
-        let mut occupied = self.occupied.clone();
+        let mut occupied = self.occupied;
         let mut preview = self.model.clone();
         let response = preview.step(command.clone());
         let actions = response
@@ -237,39 +241,65 @@ impl FixtureOracle {
                 response.verdict,
             )));
         for (action, verdict) in actions {
-            if self.app == Fixture::Counter || action > 1 || verdict != Verdict::Accepted {
+            if action > 1 || verdict != Verdict::Accepted {
                 continue;
             }
             let slots: &[&str] = match (self.app, action) {
                 (Fixture::Timer, _) => &["timer"],
                 (Fixture::Overlap, 0) => &["primary", "secondary"],
-                (Fixture::RetiredReply, 0) if occupied.contains("primary") => &["again"],
-                (Fixture::MutationRefetch, 1) if occupied.contains("secondary") => &["again"],
+                (Fixture::RetiredReply, 0) if occupied & occ_bit("primary") != 0 => &["again"],
+                (Fixture::MutationRefetch, 1) if occupied & occ_bit("secondary") != 0 => &["again"],
                 (_, 0) => &["primary"],
                 _ => &["secondary"],
             };
             for slot in slots {
-                if !occupied.insert((*slot).into()) {
+                let bit = occ_bit(slot);
+                if occupied & bit != 0 {
                     return Err(CannotTake {
                         transition: command.to_text(),
                         lacks: "the native task or mutation supersedes its pending instance; the fixture asks for independent work".into(),
                     });
                 }
+                occupied |= bit;
             }
         }
-        Ok(())
+        Ok(Some((preview, response)))
     }
 
-    fn set_slot(&mut self, writes: &mut BTreeMap<String, Vec<String>>, name: &str, value: String) {
-        if self.slots.get(name) != Some(&value) {
-            self.slots.insert(name.into(), value.clone());
-            writes.entry(name.into()).or_default().push(value);
+    fn next_target(&self, primary: &'static str) -> &'static str {
+        if self.occupied & occ_bit(primary) != 0 {
+            "again"
+        } else {
+            primary
+        }
+    }
+
+    fn disarm(&mut self, writes: &mut BTreeMap<String, Vec<String>>) {
+        self.armed = false;
+        self.occupied &= !occ_bit("timer");
+        self.set_slot(writes, "armed", "false");
+    }
+
+    fn set_slot_bool(&mut self, w: &mut BTreeMap<String, Vec<String>>, k: &'static str, v: bool) {
+        self.set_slot(w, k, if v { "true" } else { "false" });
+    }
+
+    fn apply_answer(&mut self, w: &mut BTreeMap<String, Vec<String>>, failed: bool, value: i64) {
+        let (slot, delta) = if failed { ("p2", 1) } else { ("p0", value) };
+        let next = self.slot_i64(slot) + delta;
+        self.set_slot(w, slot, &next.to_string());
+    }
+
+    fn set_slot(&mut self, w: &mut BTreeMap<String, Vec<String>>, name: &'static str, value: &str) {
+        if self.slots.get(name).map(String::as_str) != Some(value) {
+            self.slots.insert(name, value.to_owned());
+            w.entry(name.into()).or_default().push(value.to_owned());
         }
     }
 
     fn send_target(
         &mut self,
-        target: &str,
+        target: &'static str,
         calls: &mut Vec<(String, String, Vec<u8>)>,
         issued: &mut Vec<OracleWork>,
     ) {
@@ -280,10 +310,8 @@ impl FixtureOracle {
         };
         let args = Value::list(vec![]).to_bytes();
         calls.push((target.into(), source.into(), args));
-        self.occupied.insert(target.into());
-        issued.push(OracleWork::Mutation {
-            target: target.into(),
-        });
+        self.occupied |= occ_bit(target);
+        issued.push(OracleWork::Mutation { target });
     }
 
     fn apply_action(
@@ -297,50 +325,39 @@ impl FixtureOracle {
         let p1 = self.slot_i64("p1");
         match (self.app, action) {
             (_, 2) => {}
-            (Fixture::Counter, 0) => self.set_slot(writes, "p0", (p0 + 1).to_string()),
+            (Fixture::Counter, 0) => self.set_slot(writes, "p0", &(p0 + 1).to_string()),
             (Fixture::Counter, 3) => {
                 // a3 writes p0 = before + 1 then p0 = before; net slot change is none.
             }
-            (Fixture::Counter, 4) => self.set_slot(writes, "p0", (p0 * 10 + 2).to_string()),
+            (Fixture::Counter, 4) => self.set_slot(writes, "p0", &(p0 * 10 + 2).to_string()),
             (Fixture::Timer, 0 | 1) => {
                 self.serial += 1;
                 self.armed = true;
-                self.occupied.insert("timer".into());
-                self.set_slot(writes, "serial", self.serial.to_string());
-                self.set_slot(writes, "armed", "true".into());
+                self.occupied |= occ_bit("timer");
+                let s = self.serial.to_string();
+                self.set_slot(writes, "serial", &s);
+                self.set_slot(writes, "armed", "true");
                 issued.push(OracleWork::Timer {
                     serial: self.serial,
                 });
             }
             (Fixture::RetiredReply, 0) => {
-                let target = if self.occupied.contains("primary") {
-                    "again"
-                } else {
-                    "primary"
-                };
-                self.send_target(target, calls, issued);
+                self.send_target(self.next_target("primary"), calls, issued);
             }
-            (Fixture::RetiredReply, 3) => {
-                self.send_target("primary", calls, issued);
-            }
+            (Fixture::RetiredReply, 3) => self.send_target("primary", calls, issued),
             (Fixture::MutationRefetch, 0) => {
-                self.set_slot(writes, "p1", (p1 + 1).to_string());
+                self.set_slot(writes, "p1", &(p1 + 1).to_string());
                 self.send_target("primary", calls, issued);
             }
             (Fixture::MutationRefetch, 1) => {
-                let target = if self.occupied.contains("secondary") {
-                    "again"
-                } else {
-                    "secondary"
-                };
-                self.send_target(target, calls, issued);
+                self.send_target(self.next_target("secondary"), calls, issued);
             }
             (Fixture::Overlap, 0) => {
                 self.send_target("primary", calls, issued);
                 self.send_target("secondary", calls, issued);
             }
             (Fixture::RefusedCommit, 0) => {
-                self.set_slot(writes, "p0", (p0 + 1).to_string());
+                self.set_slot(writes, "p0", &(p0 + 1).to_string());
                 self.send_target("primary", calls, issued);
             }
             (_, 0) => self.send_target("primary", calls, issued),
@@ -356,10 +373,21 @@ impl FixtureOracle {
             .unwrap_or(0)
     }
 
-    fn try_step(&mut self, command: Command) -> Result<(Response, StepExpectation), CannotTake> {
-        self.can_step(&command)?;
-        let before = self.observed.clone();
-        let mut response = self.model.step(command.clone());
+    fn try_step(&mut self, command: Command) -> Result<StepExpectation, CannotTake> {
+        let preview = self.can_step(&command)?;
+        let before_session = self.observed.session;
+        let before_refuse = self.observed.refuse_next;
+        let before_queued = self.observed.queued.first().map(|&(_, action)| action);
+        let before_owner_live = self
+            .mounted_owner
+            .map(|owner| owner_refusal(&self.observed, owner).is_none());
+        let response = match preview {
+            Some((next_model, resp)) => {
+                self.model = next_model;
+                resp
+            }
+            None => self.model.step(command.clone()),
+        };
         let mut writes = BTreeMap::new();
         let mut calls = Vec::new();
         let mut issued = Vec::new();
@@ -375,28 +403,17 @@ impl FixtureOracle {
             Command::End if verdict == Verdict::Accepted => {
                 self.ended = true;
                 self.mounted_owner = None;
-                self.stored.clear();
-                if matches!(
-                    self.app,
-                    Fixture::Durable | Fixture::Unrecoverable | Fixture::DurableOrdered
-                ) {
-                    for key in ["p0", "p2"] {
-                        if let Some(val) = self.slots.get(key) {
-                            self.stored.insert(key.into(), val.clone());
-                        }
-                    }
-                }
                 if self.host == HostPolicy::Discard {
                     self.bindings.clear();
                 }
                 self.waiting.clear();
-                self.occupied.clear();
+                self.occupied = 0;
             }
             Command::Restore if verdict == Verdict::Accepted => {
                 self.ended = false;
-                self.reset_slots(false);
-                for (name, value) in &self.slots {
-                    writes.insert(name.clone(), vec![value.clone()]);
+                self.reset_slots();
+                for (&name, value) in &self.slots {
+                    writes.insert(name.into(), vec![value.clone()]);
                 }
                 if !response
                     .records
@@ -408,27 +425,27 @@ impl FixtureOracle {
                 }
             }
             Command::Drain if verdict == Verdict::Accepted => {
-                if let Some(&(_, action)) = before.queued.first() {
+                if let Some(action) = before_queued {
                     self.apply_action(action, &mut writes, &mut calls, &mut issued);
                 }
             }
             Command::Deliver { ticket, completion } => {
                 if !self.ended
-                    && let Some((session, work)) = self.bindings.get(ticket).cloned()
+                    && let Some(&(session, work)) = self.bindings.get(ticket)
                 {
-                    let same_session = session == before.session;
-                    if !same_session {
+                    if session != before_session {
                         verdict = Verdict::WrongSession;
                     } else {
                         match work {
                             OracleWork::Mutation { target } => {
-                                if self.occupied.contains(&target) {
-                                    if before.refuse_next {
+                                let bit = occ_bit(target);
+                                if self.occupied & bit != 0 {
+                                    if before_refuse {
                                         verdict = Verdict::CommitRefused;
                                         self.armed = false;
-                                        self.occupied.remove("timer");
+                                        self.occupied &= !occ_bit("timer");
                                     } else {
-                                        self.occupied.remove(&target);
+                                        self.occupied &= !bit;
                                         verdict = Verdict::Accepted;
                                         let (value, failed) = match completion.answer {
                                             Answer::Value(v) => (v, false),
@@ -438,36 +455,19 @@ impl FixtureOracle {
                                             "[{value},{},{failed},false]",
                                             completion.sequence
                                         );
-                                        self.set_slot(&mut writes, &target, encoded);
-                                        if failed {
-                                            let p2 = self.slot_i64("p2");
-                                            self.set_slot(&mut writes, "p2", (p2 + 1).to_string());
-                                        } else {
-                                            let p0 = self.slot_i64("p0");
-                                            self.set_slot(
-                                                &mut writes,
-                                                "p0",
-                                                (p0 + value).to_string(),
-                                            );
+                                        self.set_slot(&mut writes, target, &encoded);
+                                        self.apply_answer(&mut writes, failed, value);
+                                        if !failed {
                                             if self.app == Fixture::Subscription {
                                                 let p1 = self.slot_i64("p1");
                                                 let next = p1 * 10 + completion.sequence as i64 + 1;
-                                                self.set_slot(&mut writes, "p1", next.to_string());
+                                                self.set_slot(&mut writes, "p1", &next.to_string());
                                             }
                                             if self.app == Fixture::MutationRefetch
                                                 && target == "primary"
                                             {
-                                                let next_target =
-                                                    if self.occupied.contains("secondary") {
-                                                        "again"
-                                                    } else {
-                                                        "secondary"
-                                                    };
-                                                self.send_target(
-                                                    next_target,
-                                                    &mut calls,
-                                                    &mut issued,
-                                                );
+                                                let next = self.next_target("secondary");
+                                                self.send_target(next, &mut calls, &mut issued);
                                             }
                                         }
                                     }
@@ -479,36 +479,17 @@ impl FixtureOracle {
                                         Answer::Value(v) => (v, false),
                                         Answer::Failed(_) => (0, true),
                                     };
-                                    self.set_slot(&mut writes, "timerValue", value.to_string());
-                                    self.set_slot(&mut writes, "timerFailed", failed.to_string());
-                                    self.set_slot(
-                                        &mut writes,
-                                        "timerRefuse",
-                                        before.refuse_next.to_string(),
-                                    );
-                                    self.timer_value = value;
-                                    self.timer_failed = failed;
-                                    self.timer_refuse = before.refuse_next;
-                                    if before.refuse_next {
-                                        verdict = Verdict::CommitRefused;
+                                    self.set_slot(&mut writes, "timerValue", &value.to_string());
+                                    self.set_slot_bool(&mut writes, "timerFailed", failed);
+                                    self.set_slot_bool(&mut writes, "timerRefuse", before_refuse);
+                                    if before_refuse {
                                         self.armed = false;
-                                        self.occupied.remove("timer");
+                                        self.occupied &= !occ_bit("timer");
+                                        verdict = Verdict::CommitRefused;
                                     } else {
                                         verdict = Verdict::Accepted;
-                                        self.armed = false;
-                                        self.occupied.remove("timer");
-                                        self.set_slot(&mut writes, "armed", "false".into());
-                                        if failed {
-                                            let p2 = self.slot_i64("p2");
-                                            self.set_slot(&mut writes, "p2", (p2 + 1).to_string());
-                                        } else {
-                                            let p0 = self.slot_i64("p0");
-                                            self.set_slot(
-                                                &mut writes,
-                                                "p0",
-                                                (p0 + value).to_string(),
-                                            );
-                                        }
+                                        self.disarm(&mut writes);
+                                        self.apply_answer(&mut writes, failed, value);
                                     }
                                 }
                             }
@@ -518,50 +499,40 @@ impl FixtureOracle {
             }
             Command::Drop(ticket) if verdict == Verdict::Dropped && !self.ended => {
                 if let Some((session, work)) = self.bindings.remove(ticket)
-                    && session == before.session
+                    && session == before_session
                 {
                     match work {
                         OracleWork::Mutation { target } => {
-                            if self.occupied.remove(&target) {
-                                self.set_slot(&mut writes, &target, "null".into());
+                            let bit = occ_bit(target);
+                            if self.occupied & bit != 0 {
+                                self.occupied &= !bit;
+                                self.set_slot(&mut writes, target, "null");
                             }
                         }
-                        OracleWork::Timer { serial } => {
-                            if self.armed && self.serial == serial {
-                                self.armed = false;
-                                self.occupied.remove("timer");
-                                self.set_slot(&mut writes, "armed", "false".into());
-                            }
+                        OracleWork::Timer { serial } if self.armed && self.serial == serial => {
+                            self.disarm(&mut writes);
                         }
+                        OracleWork::Timer { .. } => {}
                     }
                 }
             }
             Command::Retire(_) | Command::Life { .. }
                 if verdict == Verdict::Accepted && !self.ended =>
             {
-                if let Some(owner) = self.mounted_owner {
-                    let was_live = owner_refusal(&before, owner).is_none();
+                if let (Some(owner), Some(was_live)) = (self.mounted_owner, before_owner_live) {
                     let live = owner_refusal(&response.observation, owner).is_none();
                     if was_live != live {
                         self.visible = live;
-                        self.set_slot(&mut writes, "visible", live.to_string());
+                        self.set_slot_bool(&mut writes, "visible", live);
                         if !live && self.app == Fixture::Timer && self.armed {
-                            self.armed = false;
-                            self.occupied.remove("timer");
-                            self.set_slot(&mut writes, "armed", "false".into());
+                            self.disarm(&mut writes);
                         }
                         if !live && self.app == Fixture::Subscription {
-                            self.occupied.remove("primary");
-                            self.set_slot(&mut writes, "primary", "null".into());
+                            self.occupied &= !occ_bit("primary");
+                            self.set_slot(&mut writes, "primary", "null");
                         }
                     }
                 }
-            }
-            Command::Suspend if verdict == Verdict::Accepted => {
-                self.suspended = true;
-            }
-            Command::Resume if verdict == Verdict::Accepted => {
-                self.suspended = false;
             }
             _ => {}
         }
@@ -575,16 +546,14 @@ impl FixtureOracle {
                 }
             }
         }
-        response.verdict = verdict;
-        self.observed = response.observation.clone();
-        let expectation = StepExpectation {
+        self.observed = response.observation;
+        Ok(StepExpectation {
             verdict,
             calls,
             writes,
             deadline: self.deadline(),
             content: self.content(),
-        };
-        Ok((response, expectation))
+        })
     }
 }
 
@@ -640,7 +609,7 @@ impl Harness {
             let observed = advance(&mut report.engine_cannot_take, || {
                 engine.try_step(command.clone())
             });
-            let (Some((_, expected)), Some(observed)) = (expected, observed) else {
+            let (Some(expected), Some(observed)) = (expected, observed) else {
                 report.blocked_steps += 1;
                 continue;
             };

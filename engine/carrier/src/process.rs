@@ -52,8 +52,10 @@ impl Carrier {
         let input = Arc::new(input);
         let writer = input.clone();
         std::thread::spawn(move || {
+            let mut line = Vec::new();
             for request in requests {
-                let mut line = serde_json::to_vec(&request).expect("a call encodes");
+                line.clear();
+                serde_json::to_writer(&mut line, &request).expect("a call encodes");
                 line.push(b'\n');
                 if let Err(error) = (&*writer).write_all(&line) {
                     writing(Heard::WriteFailed(format!(
@@ -66,8 +68,9 @@ impl Carrier {
         std::thread::spawn(move || {
             use std::io::Read;
             let mut pipe = BufReader::new(output);
+            let mut line = String::new();
             loop {
-                let mut line = String::new();
+                line.clear();
                 let Ok(n) = pipe
                     .by_ref()
                     .take(line_limit.saturating_add(1))

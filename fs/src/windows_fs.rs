@@ -237,7 +237,7 @@ pub(super) fn perform(
         | FsOp::Symlink
         | FsOp::Digest
         | FsOp::Flock
-        | FsOp::Unlock => Err(FsError::failed("unsupported: on Windows yet".into())),
+        | FsOp::Unlock => Err(FsError::failed("unsupported: on Windows yet")),
     }
 }
 

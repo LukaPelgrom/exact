@@ -9,7 +9,10 @@ use std::cell::RefCell;
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-pub struct Client(RefCell<Line>);
+pub struct Client {
+    line: RefCell<Line>,
+    pub(crate) verb: Option<&'static str>,
+}
 struct Line {
     from: BufReader<UnixStream>,
     to: UnixStream,
@@ -25,18 +28,21 @@ impl Client {
 
     pub fn over(stream: UnixStream) -> io::Result<Client> {
         let to = stream.try_clone()?;
-        Ok(Client(RefCell::new(Line {
-            from: BufReader::new(stream),
-            to,
-            seq: 0,
-            checkpoint: String::new(),
-            refused: vec![],
-        })))
+        Ok(Client {
+            verb: None,
+            line: RefCell::new(Line {
+                from: BufReader::new(stream),
+                to,
+                seq: 0,
+                checkpoint: String::new(),
+                refused: vec![],
+            }),
+        })
     }
 
     /// One request and its reply. A reply to another request, or none, is refused here.
     pub fn call(&self, op: Op) -> Result<Answer, Refused> {
-        let line = &mut *self.0.borrow_mut();
+        let line = &mut *self.line.borrow_mut();
         line.seq += 1;
         let closed = |e: io::Error| {
             Refused::new(Code::Closed, format!("the session's transport failed: {e}"))
@@ -46,6 +52,9 @@ impl Client {
         let reply: api::Reply = match api::receive(&mut line.from) {
             Ok(Some(reply)) => reply,
             Ok(None) => return Err(closed(io::ErrorKind::UnexpectedEof.into())),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return Err(Refused::new(Code::Malformed, e.to_string()))
+            }
             Err(e) => return Err(closed(e)),
         };
         if reply.seq != seq && reply.result.is_ok() {
@@ -60,14 +69,14 @@ impl Client {
 
     /// The checkpoint the last reply named.
     pub fn checkpoint(&self) -> String {
-        self.0.borrow().checkpoint.clone()
+        self.line.borrow().checkpoint.clone()
     }
 
     /// The requests an [`Engine`] method could not report through its own type, each
     /// answered there by the value that does least: `Ended` (`Idle` for a run), nothing, or
     /// the empty URL.
     pub fn refusals(&self) -> Vec<Refused> {
-        self.0.borrow().refused.clone()
+        self.line.borrow().refused.clone()
     }
 
     fn ask<T>(&self, op: Op, pick: impl FnOnce(Answer) -> Result<T, Answer>) -> Option<T> {
@@ -78,7 +87,7 @@ impl Client {
             },
             Err(refused) => refused,
         };
-        self.0.borrow_mut().refused.push(refused);
+        self.line.borrow_mut().refused.push(refused);
         None
     }
 

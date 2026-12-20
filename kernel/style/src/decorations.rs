@@ -64,27 +64,49 @@ impl Edit {
     /// Find the replacement without splitting an astral character at a matching
     /// high or low surrogate. Offsets remain UTF-16, as field selections are.
     pub fn between(before: &str, after: &str) -> Self {
-        let mut prefix_bytes = 0;
-        let mut start = 0;
-        for (a, b) in before.chars().zip(after.chars()) {
-            if a != b {
-                break;
-            }
-            prefix_bytes += a.len_utf8();
-            start += a.len_utf16() as u32;
+        Self::between_with_lengths(before, after).0
+    }
+
+    fn between_with_lengths(before: &str, after: &str) -> (Self, u32, u32) {
+        if before == after {
+            let len = utf16_len(before);
+            return (
+                Self {
+                    start: len,
+                    old_end: len,
+                    new_end: len,
+                },
+                len,
+                len,
+            );
         }
-        let suffix = before[prefix_bytes..]
-            .chars()
-            .rev()
-            .zip(after[prefix_bytes..].chars().rev())
+        let shared = before
+            .bytes()
+            .zip(after.bytes())
             .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf16() as u32)
-            .sum::<u32>();
-        Self {
-            start,
-            old_end: utf16_len(before) - suffix,
-            new_end: utf16_len(after) - suffix,
-        }
+            .count();
+        let prefix_bytes = before.floor_char_boundary(shared);
+        let shared = before[prefix_bytes..]
+            .bytes()
+            .rev()
+            .zip(after[prefix_bytes..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mid_b_end = before.ceil_char_boundary(before.len() - shared);
+        let mid_a_end = after.len() - (before.len() - mid_b_end);
+        let start = utf16_len(&before[..prefix_bytes]);
+        let old_end = start.saturating_add(utf16_len(&before[prefix_bytes..mid_b_end]));
+        let new_end = start.saturating_add(utf16_len(&after[prefix_bytes..mid_a_end]));
+        let suffix_len = utf16_len(&before[mid_b_end..]);
+        (
+            Self {
+                start,
+                old_end,
+                new_end,
+            },
+            old_end.saturating_add(suffix_len),
+            new_end.saturating_add(suffix_len),
+        )
     }
 
     /// Map one old boundary. Replacement-interior boundaries collapse to its
@@ -115,27 +137,38 @@ impl Decorations {
     /// each range adjusted as the DOM adjusts a live `Range` across the one
     /// replacement between the two strings, until the app's next record.
     pub fn resolve(&self, value: &str) -> Resolved {
-        let edit = Edit::between(&self.value, value);
-        let old_length = utf16_len(&self.value);
-        let length = utf16_len(value);
-        Resolved {
-            provisional: self.value != value,
-            spans: self
-                .spans
-                .iter()
-                .filter_map(|s| {
-                    Some(Span {
-                        name: s.name.clone(),
-                        range: edit.range(s.range.clamped(old_length)?, length)?,
-                    })
-                })
-                .collect(),
+        let provisional = self.value != value;
+        let mut spans = Vec::with_capacity(self.spans.len());
+        if self.spans.is_empty() {
+            return Resolved { provisional, spans };
         }
+        let (edit, old_length, length) = Edit::between_with_lengths(&self.value, value);
+        for s in &self.spans {
+            let mut range = s.range.clamped(old_length);
+            if provisional {
+                range = range.and_then(|r| edit.range(r, length));
+            }
+            if let Some(range) = range {
+                spans.push(Span {
+                    name: s.name.clone(),
+                    range,
+                });
+            }
+        }
+        Resolved { provisional, spans }
     }
 }
 
 fn utf16_len(value: &str) -> u32 {
-    value.encode_utf16().count().min(u32::MAX as usize) as u32
+    if value.is_ascii() {
+        return value.len().min(u32::MAX as usize) as u32;
+    }
+    // Each leading byte starts a code unit. Four-byte scalars need a second one.
+    let mut units = 0usize;
+    for &b in value.as_bytes() {
+        units += usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0);
+    }
+    units.min(u32::MAX as usize) as u32
 }
 
 #[cfg(test)]
@@ -164,6 +197,7 @@ mod tests {
             ("abcdef", "abef", (2, 4, 2)),
             ("abcdef", "abXYZef", (2, 4, 5)),
             ("a😀z", "a😎z", (1, 3, 3)),
+            ("😀éz", "😀ũz", (2, 3, 3)),
             ("a😀z", "😀z", (0, 1, 0)),
             ("a😀z", "a😀😀z", (3, 3, 5)),
             ("aaa", "a", (1, 3, 1)),

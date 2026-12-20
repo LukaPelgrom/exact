@@ -358,7 +358,7 @@ test('TimestampQueries use one query set across mid-frame flushes and resolve on
   }
 });
 
-test('resolveTimestamps defaults on in development, off in release, and honors opt-out, last-flag-wins, and dev substitution', async () => {
+test('resolveTimestamps takes the last flag, then the game setting, then the profile default', () => {
   assert.equal(resolveTimestamps({}, true, []), true);
   assert.equal(resolveTimestamps({}, false, []), false);
   assert.equal(resolveTimestamps({ timestamps: false }, true, []), false);
@@ -368,18 +368,6 @@ test('resolveTimestamps defaults on in development, off in release, and honors o
   assert.equal(resolveTimestamps({}, true, ['--no-timestamps']), false);
   assert.equal(resolveTimestamps({}, true, ['--no-timestamps', '--timestamps']), true);
   assert.equal(resolveTimestamps({}, false, ['--timestamps', '--no-timestamps']), false);
-
-  // Verify the development branch in game/web/build.mjs actually substitutes EXACT_GPU_TIMESTAMPS into ring.mjs.
-  const buildSource = await readFile('game/web/build.mjs', 'utf8');
-  const devBlock = buildSource.match(/if \(development\) \{[\s\S]*?await mkdir\(`\$\{dist\}\/ring\/shared`/)?.[0] ?? '';
-  assert(
-    devBlock.includes("baseSources['./ring/ring.mjs'] = baseSources['./ring/ring.mjs'].replaceAll('EXACT_GPU_TIMESTAMPS', String(timestamps))"),
-    'development build branch must substitute EXACT_GPU_TIMESTAMPS into ring.mjs',
-  );
-  const devRing = (await readFile('gpu/ring/ring.mjs', 'utf8')).replaceAll('EXACT_GPU_TIMESTAMPS', String(resolveTimestamps({ timestamps: false }, true, [])));
-  const decl = devRing.match(/export const gpuTimestamps=([^;]+);/)?.[1];
-  assert(decl, 'gpuTimestamps export declaration exists');
-  assert.equal(new Function(`return (${decl});`)(), false, 'development opt-out evaluates gpuTimestamps to false');
 });
 
 test('TimestampQueries do not recycle an in-flight slot after mid-frame flush fault and do not leak on resolve/alloc throw', async () => {

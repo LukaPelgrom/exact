@@ -1,3 +1,4 @@
+use super::SwiftFiles;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +16,7 @@ pub struct LinkSelection {
     pub companion: bool,
     pub accessible: bool,
     pub navigation: bool,
+    pub dialog_sheet: bool,
     pub core_in_app: bool,
     pub styled: bool,
     pub worker: bool,
@@ -48,6 +50,7 @@ impl CapturedInputs {
                             | EventKind::Key
                             | EventKind::Keycapture
                             | EventKind::Hover
+                            | EventKind::Scrolldragstart
                             | EventKind::Load
                             | EventKind::Error
                             | EventKind::Message
@@ -67,314 +70,139 @@ impl CapturedInputs {
         );
     }
 
+    fn input_prefix(self, worker: bool) -> &'static str {
+        if worker {
+            "exact_worker_"
+        } else {
+            self.prefix()
+        }
+    }
+
     pub fn emit_identifiers(self, header: &mut String, swift: &mut String, worker: bool) {
-        let symbol = format!(
-            "{}identifiers",
-            if worker {
-                "exact_worker_"
-            } else {
-                self.prefix()
-            }
-        );
+        let symbol = format!("{}identifiers", self.input_prefix(worker));
         *header += &format!(
             "ExactIdentifierCursor *{symbol}(void *, ExactIdentifierCursor *, void *, ExactIdentifierReceive);\n"
         );
         *swift += &format!("let exact_session_identifiers = {symbol}\n");
     }
 
-    pub fn emit(
-        self,
-        header: &mut String,
-        swift: &mut String,
-        LinkSelection {
-            native,
-            reports,
-            development,
-            inspect,
-            companion,
-            accessible,
-            navigation,
-            core_in_app,
-            styled,
-            worker,
-        }: LinkSelection,
-    ) {
-        let mut emit = |selected, name: &str, result: &str, args: &str| {
-            if selected {
-                let override_ = matches!(
-                    name,
-                    "take"
-                        | "free"
-                        | "acknowledge"
-                        | "refuse"
-                        | "press"
-                        | "text"
-                        | "native"
-                        | "run"
-                        | "run_shown"
-                        | "shown_identity"
-                        | "wake"
-                );
-                let mut symbol = format!(
-                    "{}{name}",
-                    if worker {
-                        "exact_worker_"
-                    } else if companion && override_ {
-                        self.image_prefix()
-                    } else {
-                        self.prefix()
-                    }
-                );
-                if companion && !worker && name == "take" {
-                    if accessible {
-                        symbol += "_accessible";
-                    }
-                    if reports {
-                        symbol += "_paired";
-                    }
-                }
-                *header += &format!("{result} {symbol}({args});\n");
-                *swift += &format!("let exact_session_{name} = {symbol}\n");
-            }
+    pub fn emit(self, header: &mut String, swift: &mut String, links: LinkSelection) {
+        // Each entry pairs its Swift namespace with the C prefix that implements it.
+        let session = ("session", self.input_prefix(links.worker));
+        let images = ("images", Self::publisher(true));
+        let publishes_images = links.companion && !links.worker;
+        let publisher = if publishes_images {
+            ("session", Self::publisher(true))
+        } else {
+            session
         };
-        emit(true, "open", "bool", "void *, const uint8_t *, size_t");
-        emit(true, "resize", "bool", "void *, float, float, float");
-        emit(true, "back", "bool", "void *");
-        emit(true, "dismiss_modal", "bool", "void *, uint64_t, uint32_t");
-        emit(
-            navigation,
-            "set_webpage_origin",
-            "void",
-            "void *, const uint8_t *, size_t",
+        let navigation = links.navigation;
+        let controller = navigation || links.dialog_sheet;
+        let inspect = links.inspect || links.development;
+        // Workers accept posted input. Viewport and decision queries are synchronous.
+        let posted = links.native && self.shown;
+        let direct = links.native && !links.worker;
+        let bytes_in = "void *, const uint8_t *, size_t";
+        let length_out = "void *, size_t *";
+        let ack = "void *, const ExactSceneAcknowledgement *";
+        let geometry = "void *, size_t *, ExactContentOwnerId *";
+        let scroll = |output: &str| format!("void *, uint64_t, uint32_t, {output} *");
+        let owner = "void *, ExactContentOwnerId, const ExactOwnerSample *";
+        let controller_args = format!("{owner}, float, float, const float *");
+        let regions = format!("{controller_args}, const ExactLayoutRegions *");
+        let (create, measure) = if links.styled {
+            ("create_styled_in_app", "ExactStyledMeasure")
+        } else {
+            ("create_in_app", "ExactMeasure")
+        };
+        let create_args = format!(
+            "void *, uint64_t, bool, bool, float, float, float, {measure}, void *, const uint8_t *, \
+             size_t, void *, void (*)(void *), void (*)(void *)"
         );
-        emit(navigation, "set_dual_screen", "void", "void *, bool");
-        emit(
-            navigation,
-            "set_fold_geometry",
-            "void",
-            "void *, bool, uint32_t, uint32_t",
-        );
-        for (name, args) in [
-            ("attach_inspector", "void *, uint64_t, ExactContentOwnerId, bool"),
-            ("update_owner", "void *, ExactContentOwnerId, const ExactOwnerSample *"),
-            ("update_owner_with_keyboard", "void *, ExactContentOwnerId, const ExactOwnerSample *, float"),
-            ("update_controller", "void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *"),
-            ("set_modal_bounds", "void *, uint32_t, float, float"),
+        for (selected, (namespace, prefix), name, result, args) in [
+            (true, session, "open", "bool", bytes_in),
+            (true, session, "resize", "bool", "void *, float, float, float"),
+            (true, session, "back", "bool", "void *"),
+            (true, session, "dismiss_modal", "bool", "void *, uint64_t, uint32_t"),
+            (navigation, session, "set_webpage_origin", "void", bytes_in),
+            (navigation, session, "set_dual_screen", "void", "void *, bool"),
+            (navigation, session, "set_fold_geometry", "void", "void *, bool, uint32_t, uint32_t"),
+            (navigation, session, "attach_inspector", "int32_t", "void *, uint64_t, ExactContentOwnerId, bool"),
+            (navigation, session, "set_sheet_interaction", "int32_t", "void *, uint64_t, ExactContentOwnerId, bool"),
+            (controller, session, "update_owner", "int32_t", owner),
+            (navigation, session, "update_owner_with_keyboard", "int32_t", &format!("{owner}, float")),
+            (controller, session, "update_controller", "int32_t", &controller_args),
+            (navigation, session, "set_modal_bounds", "int32_t", "void *, uint32_t, float, float"),
+            (controller && links.native, session, "update_controller_chain", "int32_t", &format!("{regions}, const ExactNativeBand *, size_t")),
+            (controller && links.native, session, "update_controller_regions", "int32_t", &regions),
+            (navigation, session, "target_id", "const uint8_t *", length_out),
+            (navigation, session, "sync_auth_fence", "bool", "void *"),
+            (navigation, session, "take_window_intent", "uint32_t", "void *, const uint8_t **, size_t *, const uint8_t **, size_t *, bool *, uint64_t *"),
+            (navigation, session, "export_nav", "const uint8_t *", length_out),
+            (navigation, session, "restore_nav", "bool", bytes_in),
+            (links.core_in_app, session, create, "void *", &create_args),
+            (true, publisher, "run", "bool", "void *"),
+            (true, publisher, "take", "void *", "void *"),
+            (true, publisher, "free", "void", "void *"),
+            (true, session, "error", "const uint8_t *", length_out),
+            (true, session, "url", "const uint8_t *", length_out),
+            (true, publisher, "acknowledge", "bool", ack),
+            (true, publisher, "refuse", "bool", ack),
+            (inspect, session, "drive", "const uint8_t *", "void *, const uint8_t *, size_t, size_t *"),
+            (inspect, session, "keep_turns", "void", "void *"),
+            (true, session, "fixtures", "bool", bytes_in),
+            (links.development, session, "development_sites", "bool", bytes_in),
+            (links.reports, session, "scrolled", "bool", "void *, uint64_t, uint32_t, const ExactSceneTarget *, double, double, bool"),
+            (links.reports, session, "scroll_quiet", "bool", "void *, uint32_t, double *, double *"),
+            (links.reports, session, "scroll_interactive", "void", "void *, bool"),
+            (links.reports, session, "take_renewed", "void", "void *, void *, void (*)(void *, uint32_t)"),
+            (posted, publisher, "native", "bool", "void *, const ExactSceneTarget *, const ExactShownIdentity *, uint32_t, uint64_t, const uint8_t *, size_t, bool *"),
+            (direct, session, "native_decision", "bool", "void *, ExactSceneNativeDecision *"),
+            (direct, session, "resize_with_insets", "int32_t", "void *, float, float, float, ExactSafeAreaInsets"),
+            (direct, session, "resize_with_sample", "int32_t", "void *, const ExactViewportSample *"),
+            (direct, session, "keyboard_settled", "int32_t", "void *, float"),
+            (direct, session, "update_view_geometry", "int32_t", "void *, uint64_t, ExactContentOwnerId, const ExactLayoutRegions *, const ExactSafeAreaInsets *"),
+            (direct, session, "update_scroll_geometry", "int32_t", "void *, uint64_t, ExactContentOwnerId, const ExactScrollMeasurement *"),
+            (direct, session, "resize_placed", "int32_t", "void *, const ExactViewportSample *, float"),
+            (direct, session, "resize_placed_chain", "int32_t", "void *, const ExactViewportSample *, float, const ExactNativeBand *, size_t"),
+            (direct, session, "column_rects", "size_t", "void *, ExactColumnRect *, size_t"),
+            (direct, session, "next_view_geometry", "uint8_t", geometry),
+            (direct, session, "next_scroll_sample", "int32_t", "void *, size_t *, ExactContentOwnerId *, uint8_t *, ExactScrollMeasurement *"),
+            (direct, session, "scroll_terms", "bool", &scroll("ExactScrollTerms")),
+            (direct, session, "scroll_padding", "bool", &scroll("ExactSafeAreaInsets")),
+            (direct, session, "scroll_clearance", "bool", &scroll("ExactScrollClearance")),
+            (direct, session, "navigation_clearance", "bool", &scroll("ExactNavigationClearance")),
+            (direct && navigation, session, "inset_readers", "ExactInsetReaders", "void *"),
+            (direct && navigation, session, "sheet_preferences", "void", "void *, void *, void (*)(void *, uint32_t, bool), void (*)(void *, uint32_t, bool, const bool *, const bool *, size_t)"),
+            (direct && navigation, session, "route_stops", "void", "void *, void *, void (*)(void *, uint32_t, size_t, const char *, double)"),
+            (direct, session, "reads_native_hierarchy", "bool", "void *, bool"),
+            (direct, session, "viewport_cover", "bool", "void *"),
+            (direct, session, "viewport_layout_pass", "uint64_t", "void *"),
+            (self.clock, session, "live_clock", "bool", "void *, ExactNow"),
+            (self.clock, session, "deadline", "bool", "void *, double, double *, double *, ExactArmedDeadline **"),
+            (self.clock, publisher, "wake", "bool", "void *, const ExactArmedDeadline *, double, bool *"),
+            (direct && self.shown, session, "alert_target", "bool", "void *, const ExactSceneTarget *"),
+            (self.shown, publisher, "run_shown", "bool", "void *, bool *"),
+            (self.shown, publisher, "shown_identity", "ExactShownIdentity *", "void *"),
+            (self.shown, publisher, "press", "bool", "void *, const ExactSceneTarget *, const ExactShownIdentity *, bool *"),
+            (self.shown, publisher, "text", "bool", "void *, const ExactSceneTarget *, const ExactShownIdentity *, const uint8_t *, size_t, bool *"),
+            (links.companion && links.reports, images, "scrolled", "bool", "void *, uint64_t, const ExactSceneTarget *, double, double, bool"),
+            (links.companion, images, "sizes", "bool", "void *, const ExactSceneNaturalImageSize *, size_t, const uint8_t *, size_t"),
         ] {
-            emit(navigation, name, "int32_t", args);
-        }
-        for (name, args) in [
-            ("update_controller_chain", "void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *, const ExactLayoutRegions *, const ExactNativeBand *, size_t"),
-            ("update_controller_regions", "void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *, const ExactLayoutRegions *"),
-        ] {
-            emit(navigation && native, name, "int32_t", args);
-        }
-        emit(
-            navigation,
-            "target_id",
-            "const uint8_t *",
-            "void *, size_t *",
-        );
-        emit(navigation, "sync_auth_fence", "bool", "void *");
-        emit(
-            navigation,
-            "take_window_intent",
-            "uint32_t",
-            "void *, const uint8_t **, size_t *, const uint8_t **, size_t *, bool *, uint64_t *",
-        );
-        emit(
-            navigation,
-            "export_nav",
-            "const uint8_t *",
-            "void *, size_t *",
-        );
-        emit(
-            navigation,
-            "restore_nav",
-            "bool",
-            "void *, const uint8_t *, size_t",
-        );
-        emit(
-            core_in_app && !styled,
-            "create_in_app",
-            "void *",
-            "void *, uint64_t, bool, bool, float, float, float, ExactMeasure, void *, const uint8_t *, size_t, void *, void (*)(void *), void (*)(void *)",
-        );
-        emit(
-            core_in_app && styled,
-            "create_styled_in_app",
-            "void *",
-            "void *, uint64_t, bool, bool, float, float, float, ExactStyledMeasure, void *, const uint8_t *, size_t, void *, void (*)(void *), void (*)(void *)",
-        );
-        emit(true, "run", "bool", "void *");
-        emit(true, "take", "void *", "void *");
-        emit(true, "free", "void", "void *");
-        emit(true, "error", "const uint8_t *", "void *, size_t *");
-        emit(true, "url", "const uint8_t *", "void *, size_t *");
-        emit(
-            true,
-            "acknowledge",
-            "bool",
-            "void *, const ExactSceneAcknowledgement *",
-        );
-        emit(
-            true,
-            "refuse",
-            "bool",
-            "void *, const ExactSceneAcknowledgement *",
-        );
-        emit(
-            inspect || development,
-            "drive",
-            "const uint8_t *",
-            "void *, const uint8_t *, size_t, size_t *",
-        );
-        emit(inspect || development, "keep_turns", "void", "void *");
-        emit(true, "fixtures", "bool", "void *, const uint8_t *, size_t");
-        emit(
-            development,
-            "development_sites",
-            "bool",
-            "void *, const uint8_t *, size_t",
-        );
-        emit(
-            reports,
-            "scrolled",
-            "bool",
-            "void *, uint64_t, uint32_t, const ExactSceneTarget *, double, double, bool",
-        );
-        emit(
-            reports,
-            "scroll_quiet",
-            "bool",
-            "void *, uint32_t, double *, double *",
-        );
-        emit(reports, "scroll_interactive", "void", "void *, bool");
-        emit(
-            reports,
-            "take_renewed",
-            "void",
-            "void *, void *, void (*)(void *, uint32_t)",
-        );
-        emit(
-            native && self.shown,
-            "native",
-            "bool",
-            "void *, const ExactSceneTarget *, const ExactShownIdentity *, uint32_t, uint64_t, const uint8_t *, size_t, bool *",
-        );
-        // Worker sessions only accept posted input. Direct viewport and
-        // decision queries require a synchronous session.
-        let native = native && !worker;
-        emit(
-            native,
-            "native_decision",
-            "bool",
-            "void *, ExactSceneNativeDecision *",
-        );
-        for (name, args) in [
-            (
-                "resize_with_insets",
-                "void *, float, float, float, ExactSafeAreaInsets",
-            ),
-            ("resize_with_sample", "void *, const ExactViewportSample *"),
-            ("keyboard_settled", "void *, float"),
-            (
-                "update_view_geometry",
-                "void *, uint64_t, ExactContentOwnerId, const ExactLayoutRegions *, const ExactSafeAreaInsets *",
-            ),
-            (
-                "update_scroll_geometry",
-                "void *, uint64_t, ExactContentOwnerId, const ExactSafeAreaInsets *",
-            ),
-            (
-                "resize_placed",
-                "void *, const ExactViewportSample *, float",
-            ),
-            (
-                "resize_placed_chain",
-                "void *, const ExactViewportSample *, float, const ExactNativeBand *, size_t",
-            ),
-        ] {
-            emit(native, name, "int32_t", args);
-        }
-        emit(
-            native,
-            "column_rects",
-            "size_t",
-            "void *, ExactColumnRect *, size_t",
-        );
-        emit(
-            native,
-            "next_view_geometry",
-            "uint8_t",
-            "void *, size_t *, ExactContentOwnerId *",
-        );
-        emit(
-            native,
-            "next_scroll_geometry",
-            "bool",
-            "void *, size_t *, ExactContentOwnerId *",
-        );
-        for (name, output) in [
-            ("scroll_terms", "ExactScrollTerms"),
-            ("scroll_padding", "ExactSafeAreaInsets"),
-            ("scroll_clearance", "ExactScrollClearance"),
-            ("navigation_clearance", "ExactNavigationClearance"),
-        ] {
-            let args = format!("void *, uint64_t, uint32_t, {output} *");
-            emit(native, name, "bool", &args);
-        }
-        emit(native, "viewport_cover", "bool", "void *");
-        emit(native, "viewport_layout_pass", "uint64_t", "void *");
-        emit(self.clock, "live_clock", "bool", "void *, ExactNow");
-        if self.clock {
-            emit(
-                true,
-                "deadline",
-                "bool",
-                "void *, double, double *, double *, ExactArmedDeadline **",
-            );
-            emit(
-                true,
-                "wake",
-                "bool",
-                "void *, const ExactArmedDeadline *, double, bool *",
-            );
-        }
-        if self.shown {
-            emit(
-                native,
-                "alert_target",
-                "bool",
-                "void *, const ExactSceneTarget *",
-            );
-            emit(true, "run_shown", "bool", "void *, bool *");
-            emit(true, "shown_identity", "ExactShownIdentity *", "void *");
-            emit(
-                true,
-                "press",
-                "bool",
-                "void *, const ExactSceneTarget *, const ExactShownIdentity *, bool *",
-            );
-            emit(
-                true,
-                "text",
-                "bool",
-                "void *, const ExactSceneTarget *, const ExactShownIdentity *, const uint8_t *, size_t, bool *",
-            );
-        }
-        if companion {
-            let prefix = self.image_prefix();
-            if reports {
-                *header += &format!(
-                    "bool {prefix}scrolled(void *, uint64_t, const ExactSceneTarget *, double, double, bool);\n"
-                );
-                *swift += &format!("let exact_images_scrolled = {prefix}scrolled\n");
+            if !selected {
+                continue;
             }
-            *header += &format!(
-                "bool {prefix}sizes(void *, const ExactSceneNaturalImageSize *, size_t, const uint8_t *, size_t);\n"
-            );
-            *swift += &format!("let exact_images_sizes = {prefix}sizes\n");
+            let mut symbol = format!("{prefix}{name}");
+            if publishes_images && name == "take" {
+                if links.accessible {
+                    symbol += "_accessible";
+                }
+                if links.reports {
+                    symbol += "_paired";
+                }
+            }
+            *header += &format!("{result} {symbol}({args});\n");
+            *swift += &format!("let exact_{namespace}_{name} = {symbol}\n");
         }
     }
 }
@@ -385,6 +213,13 @@ pub(super) struct DialogEntries {
     pub commands: bool,
     pub guards: bool,
     resident: bool,
+}
+
+pub(super) fn dialog_header(header: &mut String, prefix: &str) {
+    header.push_str(&format!(
+        "bool {prefix}acknowledge_dialogs(void *, const ExactSceneAcknowledgement *, void *, void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t));\n\
+         void {prefix}set_presented_dialogs(void *, const uint32_t *, size_t);\n"
+    ));
 }
 
 impl DialogEntries {
@@ -402,11 +237,7 @@ impl DialogEntries {
         let commands = resident || exact_core_plan::dialog_commands_required(plan);
         let guards = resident || exact_core_plan::back_guards_required(plan);
         (commands || guards).then_some(Self {
-            prefix: if companion {
-                "exact_images_clock_shown_"
-            } else {
-                "exact_clock_shown_"
-            },
+            prefix: CapturedInputs::publisher(companion),
             commands,
             guards,
             resident,
@@ -423,121 +254,11 @@ impl DialogEntries {
             });
         }
         if self.commands {
-            *header += &format!(
-                "bool {prefix}acknowledge_dialogs(void *, const ExactSceneAcknowledgement *, void *, void (*)(void *, uint32_t, bool));\n\
-                 void {prefix}set_presented_dialogs(void *, const uint32_t *, size_t);\n"
-            );
+            dialog_header(header, prefix);
             *swift += &format!(
                 "let takeDialogCommands = {prefix}acknowledge_dialogs\n\
                  let publishDialogStack = {prefix}set_presented_dialogs\n"
             );
-        }
-    }
-}
-
-#[test]
-fn date_picker_in_a_scroll_without_handlers_needs_shown_input() {
-    let plan = contract::compile(
-        "component App:\n  view:\n    scroll height=120:\n      input type=\"date\" aria-label=\"Due\"\n",
-    )
-    .unwrap();
-    let scroll = crate::selection::native(&plan, "Scroll");
-    assert!(scroll && plan.handlers.is_empty());
-    let captured = CapturedInputs::for_plan(&plan, false, scroll, false, false).unwrap();
-    assert!(captured.shown);
-}
-
-#[test]
-fn image_take_selects_paired_only_when_reports_selected() {
-    let inputs = CapturedInputs {
-        clock: true,
-        shown: true,
-    };
-    for (reports, accessible, expected) in [
-        (false, false, "exact_images_clock_shown_take"),
-        (false, true, "exact_images_clock_shown_take_accessible"),
-        (true, false, "exact_images_clock_shown_take_paired"),
-        (
-            true,
-            true,
-            "exact_images_clock_shown_take_accessible_paired",
-        ),
-    ] {
-        let (mut header, mut swift) = (String::new(), String::new());
-        inputs.emit(
-            &mut header,
-            &mut swift,
-            LinkSelection {
-                reports,
-                companion: true,
-                accessible,
-                ..Default::default()
-            },
-        );
-        assert!(
-            swift.contains(&format!("let exact_session_take = {expected}\n")),
-            "reports={reports} accessible={accessible}: {swift}"
-        );
-    }
-}
-
-#[test]
-fn dialog_products_select_their_constructor_and_acknowledgement_together() {
-    let compile = |path| contract::compile_path(&crate::root().join(path)).unwrap();
-    let ordinary = compile("apple/tool/tests/navigation_forms/dialog_commands.contract");
-    let forms = compile("apps/navigation-forms/app.contract");
-    let hello = compile("apps/hello/app.contract");
-    assert!(DialogEntries::for_plan(&hello, false, false, false).is_none());
-    assert!(DialogEntries::for_plan(&forms, true, false, false).is_none());
-    assert!(crate::selection::native(&forms, "Image"));
-    assert!(!crate::selection::native(&ordinary, "Image"));
-    for (plan, companion, prefix) in [
-        (&ordinary, false, "exact_clock_shown_"),
-        (&forms, true, "exact_images_clock_shown_"),
-    ] {
-        let dialogs = DialogEntries::for_plan(plan, false, false, companion)
-            .expect("each publication selects its own dialog acknowledgement");
-        let mut create = format!("{prefix}create_styled_inputs");
-        let mut header = String::new();
-        let mut swift = String::new();
-        dialogs.emit(&mut create, &mut header, &mut swift);
-        assert_eq!(create, format!("{prefix}create_styled_inputs_dialogs"));
-        assert!(header.contains(&format!("{prefix}acknowledge_dialogs")));
-        assert!(header.contains(&format!("{prefix}set_presented_dialogs")));
-        assert_eq!(
-            swift,
-            format!(
-                "let takeDialogCommands = {prefix}acknowledge_dialogs\n\
-                     let publishDialogStack = {prefix}set_presented_dialogs\n"
-            )
-        );
-    }
-}
-
-#[test]
-fn back_guard_products_use_the_ordinary_acknowledgement() {
-    let plan = contract::compile(include_str!(
-        "../../tests/navigation_forms/guard_only.contract"
-    ))
-    .unwrap();
-    for (companion, prefix) in [
-        (false, "exact_clock_shown_"),
-        (true, "exact_images_clock_shown_"),
-    ] {
-        let selected = DialogEntries::for_plan(&plan, false, false, companion).unwrap();
-        assert!(selected.guards && !selected.commands);
-        for kind in [
-            "create",
-            "create_styled",
-            "create_inputs",
-            "create_styled_inputs",
-        ] {
-            let mut constructor = format!("{prefix}{kind}");
-            let mut header = String::new();
-            let mut swift = String::new();
-            selected.emit(&mut constructor, &mut header, &mut swift);
-            assert_eq!(constructor, format!("{prefix}{kind}_back_guards"));
-            assert!(header.is_empty() && swift.is_empty());
         }
     }
 }
@@ -573,28 +294,35 @@ pub(super) fn add_event_sources(
         && (all_events
             || crate::selection::field_handles(plan, Focus)
             || crate::selection::field_handles(plan, Blur));
-    if observe {
-        sources.push(crate::root().join("apple/swift/FieldEvents.swift"));
-    }
-    if observe || other_native {
-        sources.push(crate::root().join("apple/swift/NativeInput.swift"));
-    }
+    sources.swift(observe, "swift/FieldEvents");
+    sources.swift(
+        observe || other_native || crate::selection::scroll_drag_start(plan),
+        "swift/NativeInput",
+    );
 }
 
 impl super::swift_hooks::SwiftHooks {
-    pub(crate) fn select_header_search(&mut self, search: bool, sources: &mut Vec<PathBuf>) {
-        if self.owner.inspector && self.window_host {
-            sources.push(crate::root().join("apple/swift/Inspector.swift"));
-        }
+    pub(crate) fn select_editors(
+        &mut self,
+        header: bool,
+        keyboard: bool,
+        sources: &mut Vec<PathBuf>,
+    ) {
         self.header_search =
-            search && self.field && self.window_host && !self.worker_engine && !self.canvas;
-        if self.header_search {
-            sources.push(crate::root().join("apple/swift/HeaderSearch.swift"));
-            sources.push(crate::root().join("apple/swift/SearchFont.swift"));
-            if self.owner.search_detail {
-                sources.push(crate::root().join("apple/swift/SearchResults.swift"));
-            }
-        }
+            header && self.field && self.window_host && !self.worker_engine && !self.canvas;
+        let detail = self.header_search && self.owner.search_detail;
+        let search_insets = self.search_field && self.padded_fields;
+        sources.swift(self.owner.inspector && self.window_host, "swift/Inspector");
+        sources.swift(self.header_search, "swift/HeaderSearch");
+        sources.swift(self.header_search, "swift/SearchFont");
+        sources.swift(detail, "swift/SearchResults");
+        sources.swift(keyboard, "swift/KeyboardHost");
+        sources.swift(self.textarea, "swift/TextArea");
+        sources.swift(self.growing_textarea, "swift/GrowingTextArea");
+        sources.swift(self.textarea_selection, "swift/TextAreaSelection");
+        sources.swift(self.padded_fields, "swift/InsetTextField");
+        sources.swift(self.search_field, "swift/SearchField");
+        sources.swift(search_insets, "swift/InsetSearchTextField");
     }
 }
 
@@ -609,70 +337,33 @@ pub(super) fn no_header_search(swift: &mut String) {
         );
 }
 
-pub(super) fn add_editor_sources(
-    sources: &mut Vec<PathBuf>,
-    keyboard: bool,
-    insets: bool,
-    textarea: bool,
-) {
-    for (selected, name) in [
-        (keyboard, "KeyboardHost"),
-        (insets, "InsetTextField"),
-        (textarea, "TextArea"),
-    ] {
-        if selected {
-            sources.push(crate::root().join(format!("apple/swift/{name}.swift")));
-        }
-    }
-}
-
 pub(super) fn emit_field_entries(
     sources: &mut Vec<PathBuf>,
     header: &mut String,
     swift: &mut String,
-    FieldEntries {
-        origin,
-        canvas,
-        selected,
-        companion,
-        submit,
-        completion,
-        commands,
-        autofocus,
-        image_queue_probe,
-        secure,
-        shown,
-    }: FieldEntries,
+    fields: FieldEntries,
 ) {
     let root = crate::root();
     sources.push(root.join("apple/swift/Field.swift"));
-    if submit {
-        sources.push(root.join("apple/swift/FieldSubmit.swift"));
-    }
-    let prefix = if let Some(origin) = origin {
+    sources.swift(fields.submit, "swift/FieldSubmit");
+    let prefix = if let Some(origin) = fields.origin {
         origin
-    } else if canvas {
+    } else if fields.canvas {
         "exact_canvas_"
     } else {
-        let inputs = selected.expect("a UIKit field selects the shown-input session");
-        if commands || autofocus {
-            sources.push(root.join("apple/swift/FieldFocus.swift"));
+        let inputs = fields
+            .selected
+            .expect("a UIKit field selects the shown-input session");
+        sources.swift(fields.commands || fields.autofocus, "swift/FieldFocus");
+        sources.swift(fields.autofocus, "swift/FieldAutofocus");
+        if fields.commands {
+            super::sharing::emit_drain(Some(inputs), fields.companion, sources, header, swift);
         }
-        if autofocus {
-            sources.push(root.join("apple/swift/FieldAutofocus.swift"));
-        }
-        if commands {
-            super::sharing::emit_drain(Some(inputs), sources, header, swift);
-        }
-        if companion {
-            inputs.image_prefix()
-        } else {
-            inputs.prefix()
-        }
+        CapturedInputs::publisher(fields.companion)
     };
     *header += &format!("bool {prefix}field_edit_queued(void *, uint32_t, uint32_t);\n");
-    if image_queue_probe {
-        assert!(companion && !canvas);
+    if fields.image_queue_probe {
+        assert!(fields.companion && !fields.canvas);
         *header += "bool exact_clock_shown_field_edit_queued(void *, uint32_t, uint32_t);\n";
         *swift += &format!(
             "let exact_session_field_edit_queued = argument(\"--applier-seed\") == \"image-field-engine-only\" ? exact_clock_shown_field_edit_queued : {prefix}field_edit_queued\n"
@@ -680,36 +371,29 @@ pub(super) fn emit_field_entries(
     } else {
         *swift += &format!("let exact_session_field_edit_queued = {prefix}field_edit_queued\n");
     }
-    let capture_symbol = (secure && shown).then(|| {
-        if canvas {
-            "exact_canvas_post_text_with_capture".into()
-        } else {
-            format!("{prefix}text_with_capture")
-        }
-    });
-    emit_field_capture(header, swift, shown, capture_symbol, submit);
-    if completion && !canvas && !companion {
-        assert!(shown);
+    let post = if fields.canvas {
+        "exact_canvas_post_"
+    } else {
+        prefix
+    };
+    let capture = (fields.secure && fields.shown).then(|| format!("{post}text_with_capture"));
+    emit_field_capture(header, swift, fields.shown, capture, fields.submit);
+    if fields.completion && !fields.canvas && !fields.companion {
+        assert!(fields.shown);
         sources.push(root.join("apple/swift/FieldCompletion.swift"));
-        if !submit {
-            sources.push(root.join("apple/swift/FieldCompletionReturn.swift"));
-        }
-        emit_field_completion_entries(header, swift, selected.is_some_and(|inputs| inputs.clock));
+        sources.swift(!fields.submit, "swift/FieldCompletionReturn");
+        let clock = fields.selected.is_some_and(|inputs| inputs.clock);
+        emit_field_completion_entries(header, swift, clock);
     }
     *swift += "extension SessionView { @inline(__always) func discardFieldDraft<T>(_ id: T, retainingCapture: Bool) {} }\n";
-    if !submit {
+    if !fields.submit {
         *swift += "extension SessionView { func rememberFieldDelivery(_ id: UInt32, _ value: String) {}; func settleFieldDelivery(_ id: UInt32, _ field: UITextField) {}; func clearRecycledFieldSubmit(_ field: UITextField) {} }\n";
         return;
     }
-    let symbol = if canvas {
-        "exact_canvas_post_submit".into()
-    } else {
-        format!("{prefix}submit")
-    };
     *header += &format!(
-        "bool {symbol}(void *, const ExactSceneTarget *, const ExactShownIdentity *, bool *);\n"
+        "bool {post}submit(void *, const ExactSceneTarget *, const ExactShownIdentity *, bool *);\n"
     );
-    *swift += &format!("let postFieldSubmit = {symbol}\n");
+    *swift += &format!("let postFieldSubmit = {post}submit\n");
 }
 
 fn emit_field_completion_entries(header: &mut String, swift: &mut String, clock: bool) {
@@ -944,224 +628,13 @@ pub(super) fn check_clock(
     Ok(())
 }
 
-#[test]
-fn compile_clock_check_refuses_divergent_flags_and_archives() {
-    let flags = crate::strings(&["-D", "CLOCK", "-D", "CAPTURED_CLOCK"]);
-    let inputs = Some(CapturedInputs {
-        clock: true,
-        shown: true,
-    });
-    assert!(check_clock(true, inputs, "inputs", &flags).is_ok());
-    let wrong_swift = check_clock(true, inputs, "inputs", &flags[..2]).unwrap_err();
-    assert!(wrong_swift
-        .to_string()
-        .contains("disagree with the plan clock selection"));
-    let wrong_archive = check_clock(true, inputs, "shown", &flags).unwrap_err();
-    assert!(wrong_archive
-        .to_string()
-        .contains("disagree with the plan clock selection"));
-    assert!(check_clock(false, None, "images_shown", &[]).is_ok());
-    assert!(check_clock(false, None, "vectors", &[])
-        .unwrap_err()
-        .to_string()
-        .contains("disagree with the plan clock selection"));
-}
-
 #[cfg(test)]
 #[path = "guard_selection_tests.rs"]
 mod guard_selection;
 
 #[cfg(test)]
-mod field_observation_selection {
-    use super::*;
-
-    const NATIVE: &str = "exact_canvas_post_native";
-    const CANVAS_HEADER: &str = include_str!("../../../include/Canvas.h");
-    const COMMON_HEADER: &str = include_str!("../../../include/Session.h");
-    const NATIVE_SWIFT: &str = include_str!("../../../swift/NativeInput.swift");
-    const FIELD_SWIFT: &str = include_str!("../../../swift/Field.swift");
-
-    fn check_ordinary(header: &str, swift: &str) -> Result<(), &'static str> {
-        // Session.h declares a general native door, not a field observation producer.
-        // Canvas uses its own native door with a focus or blur event kind.
-        if header.contains(NATIVE) || swift.contains(NATIVE) {
-            return Err("an ordinary field selects the Canvas focus entry");
-        }
-        if [header, swift].iter().any(|text| {
-            [
-                "_post_composition",
-                "_report_composition",
-                "_post_focus",
-                "_report_focus",
-            ]
-            .iter()
-            .any(|entry| text.contains(entry))
-        }) {
-            return Err("an ordinary field selects a composition or focus observation entry");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn uikit_field_listeners_use_the_shared_native_input_entry() {
-        use exact_plan::EventKind::{Blur, Focus};
-        let canvas = include_str!("../../../canvas/swift/ResidentCanvas.swift");
-        assert!(CANVAS_HEADER.contains(&format!(
-            "bool {NATIVE}(void *, const ExactSceneTarget *, const ExactShownIdentity *"
-        )));
-        assert!(canvas.contains(&format!("let exact_session_native = {NATIVE}")));
-        assert!(NATIVE_SWIFT.contains("exact_session_native("));
-        assert!(FIELD_SWIFT.contains("textInputFocus(input, focused: true)"));
-        assert!(FIELD_SWIFT.contains("endTextInputFocus(UInt32(clamping: field.tag), field)"));
-        assert!(FIELD_SWIFT.contains("endTextInputFocus(id, input)"));
-        assert!(FIELD_SWIFT.contains("textInputFocus(input, focused: false)"));
-        let plan_source = r#"component App
-  state text = ""
-  action edit(value: string)
-    text = value
-  action focused
-    text = "focus"
-  action blurred
-    text = "blur"
-  view
-    column
-"#;
-        let mut count = 0;
-        for (handlers, focus) in [
-            ("input=edit", false),
-            ("change=edit", false),
-            ("input=edit change=edit", false),
-            ("type=\"password\" input=edit", false),
-            ("input=edit focus=focused blur=blurred", true),
-            (
-                "input=edit aria-label=\"Draft\"\n      input change=edit",
-                false,
-            ),
-        ] {
-            for image in [false, true] {
-                let mut source = format!(
-                    "{plan_source}      input value=text {handlers} aria-label=\"Field\"\n"
-                );
-                if image {
-                    source.push_str("      image \"assets/sample.png\" aria-label=\"Picture\"\n");
-                }
-                let plan = contract::compile(&source).unwrap();
-                let field = crate::selection::native(&plan, "Field");
-                let companion = crate::selection::native(&plan, "Image");
-                assert!(field);
-                assert_eq!(companion, image);
-                assert_eq!(crate::selection::field_handles(&plan, Focus), focus);
-                assert_eq!(crate::selection::field_handles(&plan, Blur), focus);
-                let mut sources = Vec::new();
-                add_event_sources(&mut sources, &plan, field, false, false);
-                for name in ["FieldEvents.swift", "NativeInput.swift"] {
-                    assert_eq!(
-                        sources.iter().any(|path| path.ends_with(name)),
-                        focus,
-                        "{handlers}"
-                    );
-                }
-                assert!(crate::selection::kind_refusals(&plan, false).is_empty());
-                assert!(crate::selection::style_refusals(&plan).is_empty());
-                crate::recorded_canvas::check_plan(&plan).unwrap();
-
-                for (development, clock) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let ((mut header, mut swift), _) =
-                        crate::selection::swift_registry(&plan.encode()).unwrap();
-                    header.insert_str(0, COMMON_HEADER);
-                    let selected =
-                        CapturedInputs::for_plan(&plan, clock, false, companion, false).unwrap();
-                    selected.emit(
-                        &mut header,
-                        &mut swift,
-                        LinkSelection {
-                            native: crate::selection::native_hints(&plan)
-                                || crate::selection::field_policy(&plan),
-                            development,
-                            companion,
-                            ..Default::default()
-                        },
-                    );
-                    if companion {
-                        let (image_header, image_swift) =
-                            super::super::images::image_api(false).unwrap();
-                        header += &image_header;
-                        swift += &image_swift;
-                    }
-                    emit_field_entries(
-                        &mut Vec::new(),
-                        &mut header,
-                        &mut swift,
-                        FieldEntries {
-                            selected: Some(selected),
-                            companion,
-                            completion: crate::selection::field_completion(&plan),
-                            secure: crate::selection::secure_field_text(&plan),
-                            shown: selected.shown,
-                            ..Default::default()
-                        },
-                    );
-                    let prefix = if companion {
-                        selected.image_prefix()
-                    } else {
-                        selected.prefix()
-                    };
-                    if focus {
-                        assert!(
-                            swift.contains(&format!("let exact_session_native = {prefix}native"))
-                        );
-                    }
-                    assert!(header.contains(&format!("{prefix}text(")));
-                    assert!(swift.contains(&format!("let exact_session_text = {prefix}text")));
-                    assert!(swift.contains("func postFieldText"));
-                    let completion = handlers == "input=edit change=edit" && !companion;
-                    assert_eq!(
-                        header.contains("exact_clock_shown_field_completed"),
-                        completion
-                    );
-                    assert_eq!(
-                        swift.contains("func postFieldCompletion("),
-                        completion && !clock
-                    );
-                    assert_eq!(
-                        header.contains("exact_clock_shown_field_verdict"),
-                        completion && clock
-                    );
-                    assert_eq!(swift.contains("func readFieldCompletion("), completion);
-                    check_ordinary(&header, &swift).unwrap_or_else(|reason| {
-                        panic!("{handlers}, image={image}, development={development}: {reason}")
-                    });
-                    count += 1;
-                }
-            }
-        }
-        assert_eq!(count, 48);
-        for field in ["input", "textarea"] {
-            for handler in ["focus=focused", "blur=blurred"] {
-                let plan = contract::compile(&format!(
-                    "{plan_source}      {field} {handler} aria-label=\"Field\"\n"
-                ))
-                .unwrap();
-                let mut sources = Vec::new();
-                add_event_sources(&mut sources, &plan, true, false, true);
-                assert!(crate::selection::field_policy(&plan));
-                assert_eq!(
-                    sources
-                        .iter()
-                        .filter(|s| s.ends_with("NativeInput.swift"))
-                        .count(),
-                    1
-                );
-                assert!(sources.iter().any(|s| s.ends_with("FieldEvents.swift")));
-            }
-        }
-        let refused = Err("an ordinary field selects the Canvas focus entry");
-        assert_eq!(check_ordinary(CANVAS_HEADER, ""), refused);
-        assert_eq!(check_ordinary("", canvas), refused);
-    }
-}
+#[path = "field_observation_tests.rs"]
+mod field_observation_selection;
 
 #[cfg(test)]
 #[path = "captured_turn_tests.rs"]

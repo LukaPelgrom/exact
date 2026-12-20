@@ -9,15 +9,45 @@ where
         &mut self,
         viewport: Viewport,
         insets: SafeAreaInsets,
-        window: exact_engine_api::WindowInsets,
+        mut window: exact_engine_api::WindowInsets,
     ) -> Verdict {
         let mut next = self.viewport_sample();
         next.width = viewport.width;
         next.height = viewport.height;
         next.font = viewport.font;
         next.safe_area = insets;
+        if let Some(dark) = window.system_dark {
+            next.preferences = (next.preferences & !16) | (u32::from(dark) << 4);
+        }
         let gap = self.window.layout_env().keyboard_gap;
-        self.resize_placed_at::<true>(next, gap, Some(window), None, false)
+        // Keep the host values for hierarchy readers. Only layout uses page points.
+        let bands = if let Some(frames) = window.frames.take() {
+            let zoom = frames.page_zoom;
+            if !zoom.is_finite() || zoom <= 0. {
+                return Verdict::AppRefused;
+            }
+            let bands = appkit_bands(frames, insets, window.content, window.screen);
+            if !NativeBand::valid_chain(&bands) {
+                return Verdict::AppRefused;
+            }
+            if zoom != 1. {
+                let logical =
+                    |edges| super::insets(inset_edges(edges).map(|v| (f64::from(v) / zoom) as f32));
+                next.safe_area = logical(insets);
+                window.content = window.content.map(logical);
+                window.screen = window.screen.map(logical);
+            }
+            Some(bands)
+        } else {
+            None
+        };
+        self.resize_placed_at::<true>(
+            next,
+            gap,
+            Some(window),
+            bands.as_ref().map(|b| b.as_slice()),
+            false,
+        )
     }
 
     fn resize_with_insets(&mut self, viewport: Viewport, insets: SafeAreaInsets) -> Verdict {
@@ -32,37 +62,15 @@ where
             return self.resize_placed_at::<true>(next, gap, None, None, false);
         }
         self.log.resize_refused = None;
-        let mut values = [0; 4];
-        for (out, points) in
-            values
-                .iter_mut()
-                .zip([insets.top, insets.right, insets.bottom, insets.left])
-        {
-            #[cfg(not(exact_core_no_std))]
-            let units = (f64::from(points) * 64.).round();
-            #[cfg(exact_core_no_std)]
-            let units = libm::round(f64::from(points) * 64.);
-            if points < 0. || !(0. ..=f64::from(i32::MAX)).contains(&units) {
-                return Verdict::AppRefused;
-            }
-            *out = units as i32;
-        }
+        let env = exact_core::layout_seam::LayoutEnv {
+            safe_area: inset_edges(insets),
+            ..Default::default()
+        };
+        let Some(values) = env.safe_area_units() else {
+            return Verdict::AppRefused;
+        };
         self.resize_viewport::<true>(viewport, Some(values))
     }
-}
-
-pub(super) fn valid_frames(f: WindowFrames) -> bool {
-    let s = f.content_safe;
-    [f.session, f.content, f.display].iter().all(|r| {
-        r.x.is_finite()
-            && r.y.is_finite()
-            && r.width.is_finite()
-            && r.width >= 0.
-            && r.height.is_finite()
-            && r.height >= 0.
-    }) && [s.top, s.right, s.bottom, s.left]
-        .iter()
-        .all(|n| n.is_finite() && *n >= 0.)
 }
 
 impl WindowState {
@@ -70,7 +78,7 @@ impl WindowState {
         &self,
     ) -> (
         exact_core::layout_seam::LayoutEnv,
-        Option<alloc::rc::Rc<[exact_core_plan::NativeBand]>>,
+        Option<alloc::rc::Rc<[NativeBand]>>,
         bool,
     ) {
         (
@@ -81,35 +89,31 @@ impl WindowState {
     }
 }
 
-pub(super) fn band(
-    relation: u32,
-    rect: SegmentRect,
-    insets: Option<[f32; 4]>,
-) -> exact_core_plan::NativeBand {
-    exact_core_plan::NativeBand {
+pub(super) fn band(relation: u32, rect: SegmentRect, insets: Option<[f32; 4]>) -> NativeBand {
+    NativeBand {
         relation,
-        kinds: 0,
-        vertical_bar_edge: 0,
         available: u32::from(insets.is_some()),
         frame: [rect.x, rect.y, rect.width, rect.height],
         insets: insets.unwrap_or_default(),
+        ..Default::default()
     }
 }
 
-pub(super) fn appkit_bands(
+fn appkit_bands(
     frames: WindowFrames,
-    env: &exact_core::layout_seam::LayoutEnv,
-) -> [exact_core_plan::NativeBand; 6] {
-    // The content view is the AppKit window's root. Its own safe area
-    // may differ from the clearance supplied by contentLayoutRect.
-    let s = frames.content_safe;
-    let root = Some([s.top, s.right, s.bottom, s.left]);
+    insets: SafeAreaInsets,
+    content: Option<SafeAreaInsets>,
+    screen: Option<SafeAreaInsets>,
+) -> [NativeBand; 6] {
+    let session = Some(inset_edges(insets));
+    // The content view supplies its own raw safe area, independent of contentLayoutRect.
+    let root = Some(inset_edges(frames.content_safe));
     [
-        band(0, frames.session, Some(env.safe_area)),
-        band(2, frames.session, Some(env.safe_area)),
+        band(0, frames.session, session),
+        band(2, frames.session, session),
         band(3, frames.content, root),
         band(4, frames.content, root),
-        band(6, frames.content, env.window_content),
-        band(7, frames.display, env.screen),
+        band(6, frames.content, content.map(inset_edges)),
+        band(7, frames.display, screen.map(inset_edges)),
     ]
 }

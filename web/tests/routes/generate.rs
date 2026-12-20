@@ -492,7 +492,8 @@ pub(super) const fn operations_classified(mut source: &[u8]) -> bool {
                 | b"dismiss_group" | b"select" | b"go" | b"validate_restored" => true,
                 // Constructors and table inspection methods add no top-level operations.
                 b"launch" | b"launch_rooted" | b"counts" | b"new" | b"observed" | b"matches"
-                | b"matches_pattern" | b"index_named" => !top_level,
+                | b"matches_canonical" | b"matches_pattern" => !top_level,
+                b"matches_pattern_index" | b"index_named" => !top_level,
                 _ => false,
             };
             if !known || end == name.len() {
@@ -514,6 +515,7 @@ fn seeded_operation_inventory_refuses_an_unused_verb() {
     assert!(!operations_classified(b"pub fn teleport(table: Table) {}"));
     assert!(operations_classified(b"    pub fn new() {}"));
     assert!(!operations_classified(b"pub fn new() {}"));
+    assert!(!operations_classified(b"pub fn matches_pattern_index() {}"));
     assert!(!operations_classified(b"pub fn pus() {}"));
     assert!(!operations_classified(b"pub fn push_more() {}"));
     assert!(!operations_classified(

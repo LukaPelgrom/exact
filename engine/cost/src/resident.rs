@@ -43,6 +43,7 @@ pub struct Resident {
 }
 struct Pools {
     free: [*mut u8; CLASSES],
+    free_count: [usize; CLASSES],
     next: usize,
     end: usize,
     /// The largest block of `WITNESSED` bytes or more asked for since `asked` took it.
@@ -61,15 +62,7 @@ pub fn asked() -> usize {
 /// sides of a call to see how many of that size the call freed.
 #[allow(dead_code)]
 pub fn waiting(size: usize) -> usize {
-    RESIDENT.with(|p| {
-        let (mut block, mut count) = (p.free[class(size, 1).0], 0);
-        while !block.is_null() {
-            // A freed block holds the next one's address.
-            block = unsafe { *block.cast::<*mut u8>() };
-            count += 1;
-        }
-        count
-    })
+    RESIDENT.with(|p| p.free_count[class(size, 1).0])
 }
 // The pools are reached only while `lock` is held.
 unsafe impl Sync for Resident {}
@@ -86,6 +79,7 @@ impl Resident {
             lock: AtomicBool::new(false),
             pools: UnsafeCell::new(Pools {
                 free: [std::ptr::null_mut(); CLASSES],
+                free_count: [0; CLASSES],
                 next: 0,
                 end: 0,
                 asked: 0,
@@ -119,6 +113,7 @@ unsafe impl GlobalAlloc for Resident {
             let head = p.free[c];
             if !head.is_null() {
                 p.free[c] = *head.cast::<*mut u8>();
+                p.free_count[c] -= 1;
                 return head;
             }
             if block > SLAB / 4 {
@@ -145,6 +140,7 @@ unsafe impl GlobalAlloc for Resident {
         self.with(|p| {
             *ptr.cast::<*mut u8>() = p.free[c];
             p.free[c] = ptr;
+            p.free_count[c] += 1;
         })
     }
     unsafe fn realloc(&self, ptr: *mut u8, l: Layout, size: usize) -> *mut u8 {

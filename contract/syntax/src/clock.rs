@@ -12,8 +12,9 @@ use std::collections::{HashMap, HashSet};
 /// left as written (a bare name there may be a binding, and a component's
 /// prop, inject, state, derive, resource, mutation, action, or a `for` or
 /// `match` binder of the name shadows the timeline as it shadows any name);
-/// in a style, where only a timeline's name is admitted, one no `timeline`
-/// declares is refused. A quoted declared name, `animation-timeline="Name"`,
+/// in a style, a bare name that is neither a `timeline`'s nor one of the
+/// style's parameters, which shadow a timeline too, is refused. A quoted
+/// declared name, `animation-timeline="Name"`,
 /// is refused with the unquoted spelling, unless it is a CSS keyword or a
 /// local takes the name: as a string it would be a CSS timeline's name, and
 /// CSS's are `--dashed`.
@@ -34,11 +35,12 @@ pub fn resolve_clock_timelines_in(
     names: &HashMap<String, String>,
 ) -> Result<(), SyntaxError> {
     for style in &mut file.styles {
-        attrs(names, &HashSet::new(), &mut style.attrs)?;
+        let params: HashSet<String> = style.params.iter().map(|p| p.name.clone()).collect();
+        attrs(names, &params, &mut style.attrs)?;
         if let Some(a) = style
             .attrs
             .iter()
-            .find(|a| matches!(a.value, Expr::Ident(..)))
+            .find(|a| matches!(&a.value, Expr::Ident(name, _) if !params.contains(name)))
         {
             let Expr::Ident(name, _) = &a.value else {
                 unreachable!()
@@ -190,6 +192,18 @@ mod tests {
         assert_eq!(
             timelines(src),
             ["-exact-clock(P)", "ident P", "-exact-clock(P)"]
+        );
+    }
+
+    #[test]
+    fn a_style_parameter_of_the_name_shadows_the_timeline() {
+        let src = "timeline P\nstyle s(P: string)\n  animation-timeline=P\ncomponent App\n  view\n    text \"a\"\n";
+        let mut file = crate::parse(src).unwrap();
+        resolve_clock_timelines(&mut file).unwrap();
+        let value = &file.styles[0].attrs[0].value;
+        assert!(
+            matches!(value, Expr::Ident(name, _) if name == "P"),
+            "{value:?}"
         );
     }
 

@@ -144,6 +144,37 @@ fn ordinary_spring_samples_and_keyframes_match_origin_main() {
 }
 
 #[test]
+fn easing_keeps_the_strided_keyframes_and_the_exact_endpoint() {
+    let undamped = SpringConfig {
+        damping: 0.0,
+        ..under()
+    };
+    for config in [under(), critical(), over(), undamped] {
+        let (duration, frames) = keyframes(&config, 1.0, 0.0, 0.0);
+        let (actual_duration, easing) = config.easing();
+        assert_eq!(actual_duration, duration);
+        let exact_motion::Easing::PiecewiseLinear(stops) = easing else {
+            panic!("expected linear stops");
+        };
+        let step = frames.len() / (duration * 60.0).ceil() as usize;
+        let expected = frames
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % step == 0 || i + 1 == frames.len())
+            .map(|(_, frame)| {
+                (
+                    frame.offset as f32 as f64,
+                    (1.0 - frame.value) as f32 as f64,
+                )
+            });
+        assert!(
+            stops.iter().map(|s| (s.input, s.output)).eq(expected),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
 fn every_regime_starts_where_released_and_settles_at_the_target() {
     for config in [under(), critical(), over()] {
         let start = config.sample(100.0, 0.0, 0.0);

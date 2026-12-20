@@ -26,20 +26,35 @@ fn check<'a>(
 ) -> Result<(), LayoutRefusal> {
     let button = read(owner);
     let items = |s: &BoxStyle| matches!(s.display, Display::Flex | Display::Grid);
-    let has_label = !tree.children(owner).is_empty();
-    if !has_label && !button.establishes_columns() {
+    let children = tree.children(owner);
+    if children.is_empty() && !button.establishes_columns() {
         return Ok(());
+    }
+    let shifted_control = !children.is_empty()
+        && button.display == Display::Flex
+        && button.is_scroll_container()
+        && button.position == Position::Relative
+        && matches!(button.inset[0], LengthValue::Px(offset) if offset != 0.);
+    // An atomic non-inline child without layout text has no label context to resolve.
+    let mut sole = None;
+    if let &[node] = children {
+        if !shifted_control
+            && !button.establishes_columns()
+            && tree.children(node).is_empty()
+            && tree.text(node).is_empty()
+        {
+            let style = read(node);
+            if !crate::is_inline(style) {
+                return Ok(());
+            }
+            sole = Some(style);
+        }
     }
     let parent = tree.parent(owner);
     let mut columns = false;
     let mut parent_item = false;
     let mut scrolling_item = false;
     let mut outer_button = None;
-    let shifted_control = has_label
-        && button.display == Display::Flex
-        && button.is_scroll_container()
-        && button.position == Position::Relative
-        && matches!(button.inset[0], LengthValue::Px(offset) if offset != 0.);
     let mut baseline_item = None;
     for node in core::iter::successors(parent, |&n| tree.parent(n)) {
         let s = read(node);
@@ -87,59 +102,62 @@ fn check<'a>(
             "column button in a flex, grid or fragmented flow",
         ));
     }
-    if !has_label {
+    if children.is_empty() {
         return Ok(());
     }
-    let fixed = !columns
-        && !button.is_scroll_container()
-        && matches!(button.position, Position::Static | Position::Relative)
-        && button.size.iter().all(|s| matches!(s, LengthValue::Px(_)));
-    let mut stack = vec![(
+    let in_flow = |s: &BoxStyle| matches!(s.position, Position::Static | Position::Relative);
+    let flow_button = in_flow(button) && !button.is_scroll_container();
+    let fixed = flow_button && matches!(button.size, [LengthValue::Px(_), LengthValue::Px(_)]);
+    let mut stack = Vec::new();
+    let mut root = (
         owner,
         0,
         !outer_button.unwrap_or(false) && !scrolling_item,
         columns || button.establishes_columns(),
-    )];
-    while let Some((parent, index, compound, fragmented)) = stack.last_mut() {
+    );
+    loop {
+        let (parent, index, compound, fragmented) = stack.last_mut().unwrap_or(&mut root);
         let Some(&node) = tree.children(*parent).get(*index) else {
-            stack.pop();
+            if stack.pop().is_none() {
+                break;
+            }
             continue;
         };
         *index += 1;
-        let style = read(node);
+        let style = sole.take().unwrap_or_else(|| read(node));
         if style.display == Display::None || style.leaf_sizing == LeafSizing::Button {
             continue;
         }
         let direct = *parent == owner;
         let auto = style.size == [LengthValue::Auto; 2];
-        // A direct text leaf can use the final inner width without affecting
-        // an intrinsic button offer. Absolute offsets also need this button
-        // to establish the containing block, or adjacent tiles share an origin.
+        let has_text = !tree.text(node).is_empty();
+        // A pixel width contributes to the button's intrinsic size. Percentages
+        // need its final width, and absolute offsets need the button itself
+        // to establish the containing block.
         if tier2_labels
-            && direct
-            && fixed
+            && has_text
+            && flow_button
             && *compound
             && !*fragmented
-            && button.display == Display::Block
             && style.display == Display::Block
             && style.size[1] == LengthValue::Auto
             && !style.is_scroll_container()
-            && tree.children(node).is_empty()
-            && !tree.text(node).is_empty()
         {
+            let fixed_parent = direct && fixed && button.display == Display::Block;
+            let pixels = matches!(style.size[0], LengthValue::Px(_));
             let percent = style.size[0].is_percentage();
-            let inset_label = style.position == Position::Absolute
+            let sized_label = in_flow(style) && (pixels || fixed_parent && percent);
+            let inset_label = fixed_parent
+                && style.position == Position::Absolute
                 && button.position == Position::Relative
-                && (auto || percent || matches!(style.size[0], LengthValue::Px(_)))
+                && (auto || percent || pixels)
                 && matches!(style.inset[0], LengthValue::Px(_))
                 && matches!(style.inset[3], LengthValue::Px(_));
-            if inset_label
-                || percent && matches!(style.position, Position::Static | Position::Relative)
-            {
+            if (sized_label || inset_label) && tree.children(node).is_empty() {
                 continue;
             }
         }
-        if (!tree.text(node).is_empty() || crate::is_inline(style))
+        if (has_text || crate::is_inline(style))
             && (*fragmented
                 || !*compound && !(direct && style.display == Display::Block && auto)
                 || !(style.display == Display::Block
@@ -150,7 +168,7 @@ fn check<'a>(
                     || items(style)
                         && !button.is_scroll_container()
                         && !(direct && button.size[1].is_percentage()))
-                || !matches!(style.position, Position::Static | Position::Relative)
+                || !in_flow(style)
                 || !(auto
                     || fixed
                         && style
@@ -162,6 +180,9 @@ fn check<'a>(
             return Err(LayoutRefusal::UnsupportedFragmentation(
                 "button label in a nested formatting context",
             ));
+        }
+        if tree.children(node).is_empty() {
+            continue;
         }
         let next = (
             node,
@@ -211,7 +232,11 @@ mod tests {
                 read_count
             };
             assert_eq!(validate(&tree, false), 1);
-            for _ in 0..n {
+            let label = tree.insert(Some(owner), style.clone());
+            assert_eq!(validate(&tree, false), 2);
+            tree.set_text(label, "caption".into());
+            assert_eq!(validate(&tree, false), n + 2);
+            for _ in 1..n {
                 tree.insert(Some(owner), style.clone());
             }
             let bound = 1 + 2 * n;

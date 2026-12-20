@@ -8,9 +8,8 @@ impl Scope<'_, '_> {
     pub(super) fn declared(&mut self, name: &str) -> Option<Result<Value, FoldError>> {
         let c = &mut *self.checker;
         let token = c.names.get(name).copied().or_else(|| {
-            c.names
-                .get(&c.role_key(name)?.1.to_ascii_lowercase())
-                .copied()
+            let (_, row) = c.role_key(name)?;
+            lookup(&c.names, "", row).copied()
         });
         if let Some(j) = token {
             c.note_token(j);
@@ -66,12 +65,15 @@ impl Names for Scope<'_, '_> {
             });
         }
         let c = &mut *self.checker;
-        let lower = name.to_ascii_lowercase();
-        if c.refused_names.contains(name) || c.refused_names.contains(&lower) {
-            return Err(FoldError {
-                id: "",
-                message: String::new(),
-            });
+        if !c.refused_names.is_empty() {
+            if c.refused_names.contains(name)
+                || c.refused_names.contains(&name.to_ascii_lowercase())
+            {
+                return Err(FoldError {
+                    id: "",
+                    message: String::new(),
+                });
+            }
         }
         if c.icons.contains(name) {
             return Err(FoldError {
@@ -79,8 +81,8 @@ impl Names for Scope<'_, '_> {
                 message: format!("`{name}` is an icon: a `symbol:` source names it, not a value"),
             });
         }
-        if let Some((_, row)) = c.roles.get(&lower) {
-            return Ok(Named::Role(row.clone()));
+        if let Some((_, row)) = lookup(&c.roles, "", name) {
+            return Ok(Named::Role(row.to_owned()));
         }
         Ok(Named::Unknown)
     }

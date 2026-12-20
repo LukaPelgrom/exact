@@ -81,7 +81,46 @@ fn run_with_probe(exec: &Path, probe_path: &Path) -> serde_json::Value {
     run_with_probe_and_script(exec, probe_path, None)
 }
 
-fn measure_memory_at_rest(exec: &Path, probe_path: &Path, settle_secs: u64) -> (u64, f64) {
+fn process_usage(pid: libc::pid_t) -> Option<libc::rusage_info_v4> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: the buffer matches the requested version and is read only after success.
+    unsafe {
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) != 0 {
+            return None;
+        }
+        Some(usage.assume_init())
+    }
+}
+
+fn memory_report(sample: Option<libc::rusage_info_v4>, secs: u64) -> String {
+    match sample {
+        Some(usage) => format!(
+            "rss@{secs}s={} KiB, footprint@{secs}s={:.1} MiB",
+            usage.ri_resident_size / 1024,
+            usage.ri_phys_footprint as f64 / 1_048_576.0
+        ),
+        None => format!("rss@{secs}s=unavailable, footprint@{secs}s=unavailable"),
+    }
+}
+
+#[test]
+fn macos_memory_report_keeps_rss_and_footprint_separate() {
+    let mut usage = process_usage(std::process::id() as libc::pid_t).unwrap();
+    assert!(usage.ri_resident_size > 0 && usage.ri_phys_footprint > 0);
+
+    usage.ri_resident_size = 8192 * 1024;
+    usage.ri_phys_footprint = 2560 * 1024;
+    assert_eq!(
+        memory_report(Some(usage), 3),
+        "rss@3s=8192 KiB, footprint@3s=2.5 MiB"
+    );
+    assert_eq!(
+        memory_report(process_usage(-1), 3),
+        "rss@3s=unavailable, footprint@3s=unavailable"
+    );
+}
+
+fn measure_memory_at_rest(exec: &Path, probe_path: &Path, settle_secs: u64) -> String {
     let _ = fs::remove_file(probe_path);
     let mut child = Command::new(exec)
         .args([
@@ -101,42 +140,10 @@ fn measure_memory_at_rest(exec: &Path, probe_path: &Path, settle_secs: u64) -> (
         exec.display()
     );
     std::thread::sleep(Duration::from_secs(settle_secs));
-    let pid = child.id().to_string();
-    let ps = Command::new("/bin/ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .unwrap();
-    let rss_kb: u64 = String::from_utf8_lossy(&ps.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    let foot = Command::new("/usr/bin/footprint")
-        .args(["-p", &pid])
-        .output()
-        .ok();
-    let mut footprint_mb = rss_kb as f64 / 1024.0;
-    if let Some(out) = foot.filter(|o| o.status.success()) {
-        let s = String::from_utf8_lossy(&out.stdout);
-        for line in s.lines() {
-            if let Some(idx) = line.find("phys_footprint:") {
-                let rest = line[idx + "phys_footprint:".len()..].trim();
-                let parts: Vec<_> = rest.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Ok(val) = parts[0].parse::<f64>() {
-                        footprint_mb = match parts[1] {
-                            "KB" => val / 1024.0,
-                            "MB" => val,
-                            "GB" => val * 1024.0,
-                            _ => footprint_mb,
-                        };
-                    }
-                }
-            }
-        }
-    }
+    let sample = process_usage(child.id() as libc::pid_t);
     let _ = child.kill();
     let _ = child.wait();
-    (rss_kb, footprint_mb)
+    memory_report(sample, settle_secs)
 }
 
 fn build_floor_app(out_dir: &Path) -> (PathBuf, PathBuf) {
@@ -246,69 +253,44 @@ fn windows_line_endings_collapse_to_one_space() {
     let source = include_str!("../swift/Text.swift");
     let start = source.find("func collapseWhitespace(").unwrap();
     let end = source.find("func clampBaseline(").unwrap();
-    let program = format!(
-        r#"import Foundation
-{}
-precondition(collapseWhitespace("  Natural\r\n  spacing  ") == "Natural spacing")
-precondition(collapseWhitespace("\r\n🍰\t\tcafé\r\n") == "🍰 café")
-"#,
-        &source[start..end]
-    );
-    assert!(Command::new("swift")
+    run_swift(&[
+        "import Foundation",
+        &source[start..end],
+        r#"precondition(collapseWhitespace("  Natural\r\n  spacing  ") == "Natural spacing")
+precondition(collapseWhitespace("\r\n🍰\t\tcafé\r\n") == "🍰 café")"#,
+    ]);
+}
+
+fn run_swift(parts: &[&str]) {
+    let program = parts.join("\n");
+    let status = Command::new("swift")
         .args(["-e", &program])
         .status()
-        .unwrap()
-        .success());
+        .unwrap();
+    assert!(status.success(), "Swift probe exited with {status}");
 }
 
 #[test]
 #[ignore = "runs the native AppKit editor with the Swift toolchain"]
 fn seeded_text_area_undo_cannot_escape_the_edited_note() {
     let source = include_str!("../swift/Field.swift");
-    let start = source.find("class SceneTextAreaView:").unwrap();
-    let end = source.find("final class SceneTextAreaScroll:").unwrap();
-    let program = format!(
-        r#"import AppKit
-func macViewIsDark(_ view: NSView) -> Bool {{ false }}
-final class SessionView {{
-  var changes: [String] = []
-  let isDarkAppearance = false
-  func deliverFieldText(nodeId: UInt32, value: String) {{ changes.append(value) }}
-  func flushPendingFocusOut() {{}}
-  func deliverFieldFocus(nodeId: UInt32, focused: Bool) {{}}
-  func noteFieldBlur(_ node: UInt32) {{}}
-}}
-{}
-_ = NSApplication.shared
-let host = SessionView()
-let view = SceneTextAreaView(nodeId: 1, frame: .zero)
-view.host = host
-view.applyControlledValue("one")
-view.insertText("!", replacementRange: NSRange(location: 3, length: 0))
-view.applyControlledValue("one!")
-precondition(view.editorUndo.canUndo)
-view.isEditable = false
-view.undo(nil)
-precondition(view.string == "one!", "read-only undo")
-view.isEditable = true
-view.undo(nil)
-precondition(view.string == "one" && host.changes == ["one!", "one"], "undo once")
-view.isEditable = false
-view.redo(nil)
-precondition(view.string == "one", "read-only redo")
-view.isEditable = true
-view.redo(nil)
-precondition(host.changes == ["one!", "one", "one!"], "redo once")
-view.applyControlledValue("second")
-precondition(!view.editorUndo.canUndo && !view.editorUndo.canRedo, "stale history")
-"#,
-        &source[start..end]
-    );
-    assert!(Command::new("swift")
-        .args(["-e", &program])
-        .status()
-        .unwrap()
-        .success());
+    let section =
+        |start: &str, end: &str| &source[source.find(start).unwrap()..source.find(end).unwrap()];
+    run_swift(&[
+        field_input::text_comparison(),
+        section("private let macAreaLight", "extension NSTextField {"),
+        section(
+            "class SceneTextAreaView:",
+            "final class SceneTextAreaScroll:",
+        ),
+        include_str!("../../../apple/selection/TextReplacement.swift"),
+        include_str!("../swift/ReplaceText.swift"),
+        include_str!("../swift/PlainReplacement.swift"),
+        include_str!("FieldSelectionStub.swift"),
+        include_str!("Replacement.swift"),
+        include_str!("../swift/MarkdownImages.swift"),
+        include_str!("ImageReplacement.swift"),
+    ]);
 }
 
 #[test]
@@ -324,8 +306,7 @@ fn slice1a_builds_launches_and_measures_hello_appearance_and_text_against_appkit
     let floor_zip_bytes = zip_bytes(&floor_bundle, &out_root.join("Floor.zip"));
     let floor_cold = run_with_probe(&floor_exec, &out_root.join("floor-cold.json"));
     let floor_warm = run_with_probe(&floor_exec, &out_root.join("floor-warm.json"));
-    let (floor_rss_3s, floor_fp_3s) =
-        measure_memory_at_rest(&floor_exec, &out_root.join("floor-mem.json"), 3);
+    let floor_memory = measure_memory_at_rest(&floor_exec, &out_root.join("floor-mem.json"), 3);
 
     // 2. Build & verify release `no_std` `apps/hello`.
     let hello = build_app(
@@ -401,7 +382,7 @@ fn slice1a_builds_launches_and_measures_hello_appearance_and_text_against_appkit
         texts.iter().any(|t| t.contains("Hello world")),
         "apps/hello did not present Hello world: {texts:?}"
     );
-    let (hello_rss_3s, hello_fp_3s) =
+    let hello_memory =
         measure_memory_at_rest(&hello.executable, &out_root.join("hello-mem3.json"), 3);
 
     // 3. Build & verify interactive `apps/apple-appearance` (buttons, opacity, pointer-events, scroll).
@@ -428,17 +409,15 @@ fn slice1a_builds_launches_and_measures_hello_appearance_and_text_against_appkit
 
     eprintln!(
         "\n=== LLP 1252 Slice 1a macOS Hardware Measurements ===\n\
-         AppKit Floor: exec={floor_exec_bytes} B, zip={floor_zip_bytes} B, cold={:.1} ms, warm={:.1} ms, rss@3s={} KB, footprint@3s={floor_fp_3s:.1} MB\n\
-         apps/hello  : exec={} B, zip={hello_zip_bytes} B, cold={:.1} ms, warm={:.1} ms, rss@3s={} KB, footprint@3s={hello_fp_3s:.1} MB (no_std={}, piece={}, tracking_areas={}, key_loop_rebuilds={})\n\
+         AppKit Floor: exec={floor_exec_bytes} B, zip={floor_zip_bytes} B, cold={:.1} ms, warm={:.1} ms, {floor_memory}\n\
+         apps/hello  : exec={} B, zip={hello_zip_bytes} B, cold={:.1} ms, warm={:.1} ms, {hello_memory} (no_std={}, piece={}, tracking_areas={}, key_loop_rebuilds={})\n\
          apple-appear: exec={} B, views={}, tracking_areas={}, key_loop_rebuilds={}, warm={:.1} ms (piece={}, cat={})\n\
          apple-text  : exec={} B, views={}, tracking_areas={}, key_loop_rebuilds={}, warm={:.1} ms (piece={}, cat={})\n",
         floor_cold["launch_ms"].as_f64().unwrap_or(-1.0),
         floor_warm["launch_ms"].as_f64().unwrap_or(-1.0),
-        floor_rss_3s,
         hello.executable_bytes,
         hello_cold["launch_ms"].as_f64().unwrap_or(-1.0),
         hello_warm["launch_ms"].as_f64().unwrap_or(-1.0),
-        hello_rss_3s,
         hello.no_std,
         hello.piece,
         hello_warm["tracking_areas"],
@@ -496,7 +475,7 @@ fn slice1b_verifies_tier2_exgl_fields_and_virtualized_list_work_laws() {
     );
     assert_eq!(fields_probe["tracking_areas"].as_u64(), Some(1));
     assert_eq!(fields_probe["key_loop_rebuilds"].as_u64(), Some(0));
-    assert_eq!(fields_probe["script"]["field_views"].as_u64(), Some(2));
+    assert_eq!(fields_probe["script"]["field_views"].as_u64(), Some(3));
     assert_eq!(fields_probe["script"]["steps"].as_u64(), Some(2));
 
     // 3. 1,000-row virtualized list benchmark app exercising cursor moves (`press`),
@@ -1204,28 +1183,32 @@ mod package;
 
 #[test]
 fn appkit_reports_title_and_toolbar_bands_at_fixed_size() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("main.swift");
-    fs::write(
-        &source,
-        concat!(
-            include_str!("../swift/ViewInsets.swift"),
-            include_str!("../swift/Viewport.swift"),
-            "\n",
-            include_str!("Viewport.swift")
-        ),
-    )
-    .unwrap();
-    let output = Command::new("xcrun")
-        .arg("swift")
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    check_viewport(&[
+        include_str!("../swift/ViewInsets.swift"),
+        include_str!("Viewport.swift"),
+    ]);
+}
+
+#[test]
+fn appkit_reports_the_system_scheme_under_window_overrides() {
+    check_viewport(&[
+        include_str!("../swift/WindowInsets.swift"),
+        include_str!("../swift/SystemScheme.swift"),
+        include_str!("SystemScheme.swift"),
+    ]);
+}
+
+fn check_viewport(parts: &[&str]) {
+    let shared = concat!(
+        include_str!("../swift/PageZoom.swift"),
+        include_str!("../swift/Viewport.swift"),
+        include_str!("ViewportSession.swift")
     );
+    assert!(Command::new("xcrun")
+        .args(["swift", "-e", &format!("{shared}\n{}", parts.join("\n"))])
+        .status()
+        .unwrap()
+        .success());
 }
 
 #[test]
@@ -1242,7 +1225,7 @@ fn fieldbook_uses_real_appkit_editing_and_restores_the_workspace() {
     );
     let root = home.path();
     for name in [
-        "light", "panel", "note", "saved", "markdown", "table", "narrow", "dark",
+        "light", "panel", "note", "saved", "markdown", "divider", "table", "narrow", "dark",
     ] {
         let filename = format!("{name}.png");
         let png = fs::read(root.join(&filename)).unwrap();
@@ -1372,6 +1355,7 @@ fn build_window_fixture(
         };
         compile.arg(path);
     }
+    compile.args([work.join("Links.swift"), work.join("Scene.swift")]);
     let menus = selected.dialogs || selected.menus || selected.shortcuts || selected.context_menus;
     let chrome = selected.nav_chrome
         || selected.material
@@ -1385,6 +1369,7 @@ fn build_window_fixture(
         ),
         (config.store || app.join("app.ts").is_file(), "Calls"),
         (selected.scroll, "Scroll"),
+        (selected.scroll, "ScrollReports"),
         (selected.scroll, "RowRecycle"),
         (menus, "Menus"),
         (selected.field, "DragDrop"),
@@ -1406,6 +1391,7 @@ fn build_window_fixture(
         (selected.custom_fonts, "Fonts"),
         (selected.clock, "Wake"),
         (selected.transport, "TransportHost"),
+        (selected.video_controls, "VideoControls"),
     ] {
         if enabled {
             compile.arg(host.join(format!("{file}.swift")));
@@ -1430,6 +1416,15 @@ fn build_window_fixture(
             .arg(host.join("VideoView.swift"))
             .args(["-framework", "AVFoundation"]);
     }
+    if name == "ProcessIdentity" {
+        compile
+            .arg(work.join("AppModules.swift"))
+            .arg(ws.join("apple/native-views/NativeProviders.swift"))
+            .arg(ws.join("apple/native-views/NativeCalls.swift"))
+            .arg("-L")
+            .arg(&work)
+            .args(["-lLocalDiagnostics", "-lExactAppModules", "-lExactModules"]);
+    }
     if selected.archive_plan.clipboard_writer {
         mail::clipboard::link_named_board(&mut compile, &ws, &work, &root);
     }
@@ -1448,8 +1443,6 @@ fn build_window_fixture(
     let target = exact_macos::select::macos_target_triple();
     let library = format!("release/libexact_apple_{}.a", product.piece);
     let status = compile
-        .arg(work.join("Scene.swift"))
-        .arg(work.join("Links.swift"))
         .arg(work.join("Clock.o"))
         .arg(work.join(core).join(target).join(library))
         .arg("-o")
@@ -1460,11 +1453,11 @@ fn build_window_fixture(
     home
 }
 
-fn run_window(home: &tempfile::TempDir, name: &str, argument: Option<&str>) {
+fn run_window<'a>(home: &tempfile::TempDir, name: &str, args: impl IntoIterator<Item = &'a str>) {
     let root = home.path().canonicalize().unwrap();
     let executable = root.join(format!("{name}.app/Contents/MacOS/{name}"));
     let result = Command::new(executable)
-        .args(argument)
+        .args(args)
         .current_dir(&root)
         .env("HOME", &root)
         .env("CFFIXED_USER_HOME", &root)
@@ -1478,6 +1471,9 @@ fn run_window(home: &tempfile::TempDir, name: &str, argument: Option<&str>) {
         panic!("{name} window {}: {stderr}\n{report}", result.status);
     }
 }
+
+#[path = "mail/field_input.rs"]
+mod field_input;
 
 mod mail;
 
@@ -1493,3 +1489,7 @@ mod select;
 
 #[path = "buttons/mod.rs"]
 mod buttons;
+
+mod cold_boot;
+mod geometry;
+mod images;

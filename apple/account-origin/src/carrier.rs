@@ -93,6 +93,8 @@ pub(crate) enum Completion {
     Exchanged(u64, SignInTicket, Exchanged),
     Refreshed(u64, RefreshTicket, Refreshing),
     Answered(u64, DoorCapability, Reply),
+    #[cfg(feature = "app-sources")]
+    Called(DoorCapability, Reply),
     /// A token exchange that sent nothing, the store's lease being held.
     Unsent(u64),
 }
@@ -160,12 +162,12 @@ pub(crate) struct ExchangeGate {
 #[derive(Default)]
 struct ExchangeState {
     cancelled: bool,
-    sent: bool,
+    sent: Option<u64>,
 }
 
 impl ExchangeGate {
-    /// Mark the exchange cancelled; returns whether it was already handed to the carrier.
-    pub(crate) fn cancel(&self) -> bool {
+    /// Mark the exchange cancelled; return the last ID handed to the carrier.
+    pub(crate) fn cancel(&self) -> Option<u64> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
         state.sent
@@ -178,22 +180,54 @@ impl ExchangeGate {
 pub(crate) struct HostTransport {
     carrier: Arc<dyn Carrier>,
     id: u64,
-    gate: Option<Arc<ExchangeGate>>,
+    gate: Arc<ExchangeGate>,
+    profile: Option<(String, Url)>,
 }
 
 impl HostTransport {
-    pub(crate) fn gated(carrier: Arc<dyn Carrier>, id: u64, gate: Arc<ExchangeGate>) -> Self {
+    pub(crate) fn gated(
+        carrier: Arc<dyn Carrier>,
+        id: u64,
+        gate: Arc<ExchangeGate>,
+        profile: Option<(String, Url)>,
+    ) -> Self {
         Self {
             carrier,
             id,
-            gate: Some(gate),
+            gate,
+            profile,
+        }
+    }
+
+    fn send(&self, request: Request) -> Result<Vec<u8>, AuthError> {
+        let token = request.id == self.id;
+        let (answered, answer) = mpsc::sync_channel(1);
+        let done: SendDone = Box::new(move |answer| {
+            let _ = answered.send(answer);
+        });
+        {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled {
+                return Err(AuthError::TokenTransport);
+            }
+            state.sent = Some(request.id);
+            self.carrier.send(request, done);
+        }
+        match answer.recv_timeout(TOKEN_WAIT) {
+            Ok(Answer::Response {
+                status: 200, body, ..
+            }) => Ok(body),
+            Ok(Answer::Response { status, body, .. }) if token => {
+                Err(TokenResponse::refusal(status, &body))
+            }
+            Ok(Answer::Response { status, .. }) => Err(AuthError::TokenHttp(status)),
+            Ok(Answer::Failed { .. }) | Err(_) => Err(AuthError::TokenTransport),
         }
     }
 }
 
 impl TokenTransport for HostTransport {
     fn exchange(&self, endpoint: &Url, form: &str) -> Result<TokenResponse, AuthError> {
-        let (answered, answer) = mpsc::sync_channel(1);
         let request = Request {
             id: self.id,
             method: "POST".into(),
@@ -207,26 +241,26 @@ impl TokenTransport for HostTransport {
             ],
             body: form.as_bytes().to_vec(),
         };
-        let done: SendDone = Box::new(move |answer| {
-            let _ = answered.send(answer);
-        });
-        if let Some(gate) = &self.gate {
-            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.cancelled {
-                return Err(AuthError::TokenTransport);
-            }
-            state.sent = true;
-            self.carrier.send(request, done);
-        } else {
-            self.carrier.send(request, done);
-        }
-        match answer.recv_timeout(TOKEN_WAIT) {
-            Ok(Answer::Response {
-                status: 200, body, ..
-            }) => TokenResponse::from_json(&body),
-            Ok(Answer::Response { status, body, .. }) => Err(TokenResponse::refusal(status, &body)),
-            Ok(Answer::Failed { .. }) | Err(_) => Err(AuthError::TokenTransport),
-        }
+        let body = self.send(request)?;
+        let Some((issuer, profile)) = &self.profile else {
+            return TokenResponse::from_json(&body);
+        };
+        let received = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| AuthError::InvalidTokenResponse)?;
+        let tokens = TokenResponse::with_user_info(&body, issuer, |access| {
+            self.send(Request {
+                id: self.id + 1,
+                method: "GET".into(),
+                url: profile.to_string(),
+                headers: vec![
+                    ("Authorization".into(), format!("Bearer {access}")),
+                    ("Accept".into(), "application/json".into()),
+                ],
+                body: Vec::new(),
+            })
+        })?;
+        Ok(tokens.received_at(Some(received)))
     }
 }
 
@@ -260,47 +294,5 @@ pub fn decode_headers(mut bytes: &[u8]) -> Option<Vec<(String, String)>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    type Headers = Vec<(String, String)>;
-
-    /// Whether every pair, a value with a newline included, crosses as itself.
-    fn crosses(
-        encode: fn(&[(String, String)]) -> Vec<u8>,
-        decode: fn(&[u8]) -> Option<Headers>,
-    ) -> bool {
-        let headers = vec![
-            ("X-Note".to_owned(), "one\nInjected: two".to_owned()),
-            ("Authorization".to_owned(), "Bearer t".to_owned()),
-            ("Empty".to_owned(), String::new()),
-        ];
-        decode(&encode(&headers)) == Some(headers)
-    }
-
-    #[test]
-    fn a_header_value_with_a_newline_stays_one_header() {
-        assert!(crosses(encode_headers, decode_headers));
-        let encoded = encode_headers(&[("A".into(), "b".into())]);
-        assert_eq!(decode_headers(&encoded[..encoded.len() - 1]), None);
-        assert_eq!(decode_headers(&[]), Some(Vec::new()));
-    }
-
-    #[test]
-    fn seeded_newline_separated_headers_are_refused() {
-        // The seed: `name: value` lines, split on newlines at the host.
-        fn lines(headers: &[(String, String)]) -> Vec<u8> {
-            let lines: String = headers.iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
-            lines.into_bytes()
-        }
-        fn split(bytes: &[u8]) -> Option<Headers> {
-            let text = std::str::from_utf8(bytes).ok()?;
-            let pair = |line: &str| {
-                let (name, value) = line.split_once(':')?;
-                Some((name.to_owned(), value.trim_start().to_owned()))
-            };
-            text.lines().map(pair).collect()
-        }
-        assert!(!crosses(lines, split), "the check passed split headers");
-    }
-}
+#[path = "carrier_tests.rs"]
+mod tests;

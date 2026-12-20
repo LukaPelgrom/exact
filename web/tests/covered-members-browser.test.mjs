@@ -1106,11 +1106,11 @@ describe('covered collection membership', () => {
           globalThis.rejectEqual=false;globalThis.rejectedMembership={entry,previous,inputs};
           throw Error('Refuse the equal decoded reply');
         }`);
-      source = once(source, 'putBack(saved);forced.clear();', `putBack(saved);
+      source = once(source, 'putBack(saved);', `putBack(saved);
         if(globalThis.rejectedMembership){
           const {entry,previous,inputs}=globalThis.rejectedMembership;
           globalThis.equalIdentity=[entry.memberInputs===previous,entry.memberInputs===inputs];
-        }forced.clear();`);
+        }`);
       const undo = source.includes('cacheUndo?.push([Object.assign,entry,{memberInputs:previous}]);')
         ? 'cacheUndo?.push([Object.assign,entry,{memberInputs:previous}]);'
         : 'cacheUndo?.push(()=>entry.memberInputs=previous);';

@@ -355,10 +355,11 @@ def stage_module_guide(core, tracked):
         "llp/1172.008.002-reusing-the-native-host.rfc.md",
     }
     examples = (
-        "apps/shop/modules/", "apps/stocktake/",
+        "apps/process-identity/", "apps/shop/modules/", "apps/stocktake/",
         "android/hybrid/tests/fixtures/scanner/",
         "android/hybrid/tests/fixtures/camera-scanner/",
         "android/hybrid/tests/fixtures/native-calls-demo/",
+        "apple/tool/tests/fixtures/track-probe/",
     )
     for name in sorted(tracked):
         if name in guides or name.startswith(examples):
@@ -429,6 +430,7 @@ def stage_android(core, directory, commit):
         dest.mkdir(parents=True)
         shutil.copyfile(kit / "libexact_android.so", dest / "libexact_android.so")
     for name in ("android/hybrid/build.sh", "android/hybrid/compile/ExactProtocol.kt",
+                 "android/hybrid/compile/ImageResultsStub.kt",
                  "modules/packages/clipboard/android/ClipboardText.kt"):
         dest = core / name
         dest.parent.mkdir(parents=True, exist_ok=True)

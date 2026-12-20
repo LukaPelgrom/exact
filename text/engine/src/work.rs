@@ -66,6 +66,14 @@ macro_rules! charge {
     };
 }
 
+macro_rules! charge_chunk {
+    ($work:expr, $n:expr) => {
+        if $work.due_chunk($n) {
+            crate::work::checkpoint().await;
+        }
+    };
+}
+
 pub(crate) fn finish<T>(future: impl Future<Output = T>) -> T {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
@@ -79,6 +87,19 @@ pub(crate) fn finish<T>(future: impl Future<Output = T>) -> T {
 /// The elements one charge fills or copies of a table as long as a paragraph: such a
 /// table takes its room once and is filled or copied a bounded part a poll.
 const PART: usize = 256;
+
+pub(crate) async fn is_ascii(text: &str, work: &mut Work) -> bool {
+    if !work.can_wait_for_shaping {
+        return text.is_ascii();
+    }
+    for chunk in text.as_bytes().chunks(PART) {
+        charge_chunk!(work, chunk.len());
+        if !chunk.is_ascii() {
+            return false;
+        }
+    }
+    true
+}
 
 /// `len` copies of `value`.
 pub(crate) async fn filled<T: Copy>(work: &mut Work, value: T, len: usize) -> Vec<T> {
@@ -131,6 +152,12 @@ impl<T> Default for Parts<T> {
     }
 }
 impl<T> Parts<T> {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            full: Vec::new(),
+            last: Vec::with_capacity(cap.min(PART)),
+        }
+    }
     pub(crate) fn push(&mut self, value: T) {
         if self.last.len() == PART {
             let full = core::mem::replace(&mut self.last, Vec::with_capacity(PART));
@@ -177,10 +204,16 @@ impl<T> Parts<T> {
         }
     }
     pub(crate) async fn gather(self, work: &mut Work) -> Vec<T> {
+        let charges = core::mem::size_of::<T>().div_ceil(16).max(1);
+        if self.full.is_empty() {
+            for _ in 0..charges {
+                charge!(work);
+            }
+            return self.last;
+        }
         let mut out = Vec::with_capacity(self.len());
         // A part is `PART` elements whatever their size: a charge for each 16 bytes of
         // one, so a poll gathers about a megabyte.
-        let charges = core::mem::size_of::<T>().div_ceil(16).max(1);
         for part in self.full.into_iter().chain([self.last]) {
             for _ in 0..charges {
                 charge!(work);

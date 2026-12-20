@@ -33,8 +33,7 @@ pub(super) fn scan(
     carried_rows: &[Attr],
 ) -> Said {
     if !cx.keep_design_scan {
-        let read = Read::of_lite(file, root);
-        return read.bind(design);
+        return Read::bind_lite(file, root, design);
     }
     let typing = typing();
     // The expansion is scanned independently of the design, but for the rows

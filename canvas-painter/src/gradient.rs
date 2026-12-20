@@ -67,18 +67,14 @@ impl Definition {
     ) -> Result<Gradient, Exhausted> {
         if self.snapshot.is_none() {
             left.take(self.count.checked_mul(STOP_POINTS).ok_or(Exhausted)?)?;
-            self.snapshot = Some(
-                self.stops
-                    .iter()
-                    .flat_map(|(&at, colors)| {
-                        colors.iter().map(move |&color| (f64::from_bits(at), color))
-                    })
-                    .collect(),
-            );
+            let mut flat = Vec::with_capacity(self.count);
+            for (&at, colors) in &self.stops {
+                flat.extend(colors.iter().map(|&c| (f64::from_bits(at), c)));
+            }
+            self.snapshot = Some(Arc::from(flat));
         }
         Ok(Gradient {
-            kind: self.kind,
-            inverse,
+            kind: PreparedKind::new(self.kind, inverse),
             stops: Arc::clone(self.snapshot.as_ref().expect("materialized above")),
             alpha,
             layer: false,
@@ -86,10 +82,75 @@ impl Definition {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PreparedKind {
+    Linear([f32; 3]),
+    Conic(Matrix, [f32; 4]),
+    Radial(Matrix, [f64; 8]),
+}
+
+impl PreparedKind {
+    fn new(kind: Kind, inverse: Matrix) -> Self {
+        match kind {
+            // A zero-length line paints nothing (HTML §4.12.5.1.10).
+            Kind::Linear { from, to } if from == to => Self::Linear([f32::NAN; 3]),
+            Kind::Linear {
+                from: [a, b],
+                to: [c, d],
+            } => Self::Linear(unit_row([a, b, c, d].map(|v| v as f32), inverse)),
+            Kind::Conic {
+                angle,
+                center: [x, y],
+            } => {
+                let ((s, c), x, y) = ((angle as f32).sin_cos(), x as f32, y as f32);
+                Self::Conic(inverse, [s, c, -(c * x + s * y), s * x - c * y])
+            }
+            Kind::Radial {
+                from: [x, y, r],
+                to,
+            } => {
+                let (dx, dy, dr) = (to[0] - x, to[1] - y, to[2] - r);
+                let a = dx * dx + dy * dy - dr * dr;
+                Self::Radial(inverse, [x, y, r, dx, dy, dr, a, r * r])
+            }
+        }
+    }
+
+    #[inline]
+    fn offset(self, x: u32, y: u32) -> Option<f64> {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let t = match self {
+            Self::Linear([u, v, w]) => f64::from(px.mul_add(u, py.mul_add(v, w))),
+            Self::Conic(inverse, [sin, cos, tx, ty]) => {
+                let (x, y) = inverse.apply(f64::from(px), f64::from(py));
+                let (x, y) = (x as f32, y as f32);
+                f64::from(unit_angle(cos * x + sin * y + tx, cos * y - sin * x + ty))
+            }
+            Self::Radial(inverse, [x0, y0, r0, dx, dy, dr, a, r0_sq]) => {
+                let (x, y) = inverse.apply(f64::from(px), f64::from(py));
+                let (x, y) = (x - x0, y - y0);
+                let b = -2. * (x * dx + y * dy + r0 * dr);
+                let c = x * x + y * y - r0_sq;
+                let roots = if a == 0. {
+                    [-c / b, f64::NAN]
+                } else {
+                    let q = -0.5 * (b + (b * b - 4. * a * c).sqrt().copysign(b));
+                    if q == 0. { [0., 0.] } else { [q / a, c / q] }
+                };
+                // The latest circle covers earlier ones, including at radius zero.
+                roots
+                    .into_iter()
+                    .filter(|t| t.is_finite() && r0 + dr * t >= 0.)
+                    .max_by(f64::total_cmp)?
+            }
+        };
+        t.is_finite().then_some(t)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Gradient {
-    kind: Kind,
-    inverse: Matrix,
+    kind: PreparedKind,
     stops: Arc<[Stop]>,
     alpha: f32,
     /// Drawn first into an 8-bit layer, as the browser draws an operator
@@ -105,21 +166,20 @@ impl Shade for Gradient {
         let [r, g, b, a] = self.color(x, y);
         let d = dither(x, y) / 255.;
         let [r, g, b] = [r, g, b].map(|c| (c + d).clamp(0., a));
-        let step = |c: f32| match self.layer {
-            true => (c * 255.).round() / 255.,
-            false => c,
-        };
-        [r, g, b, a].map(step)
+        let rgba = [r, g, b, a];
+        if self.layer {
+            rgba.map(|c| (c * 255.).round() / 255.)
+        } else {
+            rgba
+        }
     }
 }
 
 impl Gradient {
     /// The premultiplied colour at the pixel's centre, before dithering.
+    #[inline]
     fn color(&self, x: u32, y: u32) -> Rgba {
-        let Some(t) = self.kind.offset(self.inverse, x, y) else {
-            return [0.; 4];
-        };
-        let Some(&first) = self.stops.first() else {
+        let (Some(t), Some(&first)) = (self.kind.offset(x, y), self.stops.first()) else {
             return [0.; 4];
         };
         let upper = self.stops.partition_point(|&(at, _)| at <= t);
@@ -128,7 +188,8 @@ impl Gradient {
             (Some(&(_, a)), None) => a,
             (Some(&(a_at, a)), Some(&(b_at, b))) => {
                 let frac = ((t - a_at) / (b_at - a_at)) as f32;
-                std::array::from_fn(|i| a[i] * (1. - frac) + b[i] * frac)
+                let inv = 1. - frac;
+                [0, 1, 2, 3].map(|i| a[i] * inv + b[i] * frac)
             }
         };
         let [r, g, b, a] = rgba;
@@ -144,21 +205,20 @@ impl Gradient {
 /// squared length overflows single precision is built in double.
 fn unit_row([x0, y0, x1, y1]: [f32; 4], inverse: Matrix) -> [f32; 3] {
     let (dx, dy) = (x1 - x0, y1 - y0);
-    if !(dx * dx + dy * dy).is_finite() {
+    let [sx, kx, tx] = if !(dx * dx + dy * dy).is_finite() {
         let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f64::from);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let inv = 1. / dx.hypot(dy);
         let (cos, sin) = (dx * inv, -(dy * inv));
         let tx = sin * y0 + (1. - cos) * x0 - x0;
-        let [sx, kx, tx] = [cos * inv, -sin * inv, tx * inv];
-        let [a, b, c, d, e, f] = inverse.operands();
-        return [sx * a + kx * b, sx * c + kx * d, sx * e + kx * f + tx].map(|v| v as f32);
-    }
-    let mag = (dx * dx + dy * dy).sqrt();
-    let inv = if mag == 0. { 0. } else { 1. / mag };
-    let (cos, sin) = (dx * inv, -(dy * inv));
-    let tx = sin * y0 + (1. - cos) * x0 - x0;
-    let [sx, kx, tx] = [cos * inv, -sin * inv, tx * inv].map(f64::from);
+        [cos * inv, -sin * inv, tx * inv]
+    } else {
+        let mag = (dx * dx + dy * dy).sqrt();
+        let inv = if mag == 0. { 0. } else { 1. / mag };
+        let (cos, sin) = (dx * inv, -(dy * inv));
+        let tx = sin * y0 + (1. - cos) * x0 - x0;
+        [cos * inv, -sin * inv, tx * inv].map(f64::from)
+    };
     let [a, b, c, d, e, f] = inverse.operands();
     [sx * a + kx * b, sx * c + kx * d, sx * e + kx * f + tx].map(|v| v as f32)
 }
@@ -188,64 +248,6 @@ fn dither(x: u32, y: u32) -> f32 {
     let y = y ^ x;
     let m = (y & 1) << 5 | (x & 1) << 4 | (y & 2) << 2 | (x & 2) << 1 | (y & 4) >> 1 | (x & 4) >> 2;
     m as f32 * (2. / 128.) - 63. / 128.
-}
-
-impl Kind {
-    /// The gradient parameter at a device pixel's centre, mapped to paint
-    /// space by `inverse`.
-    fn offset(self, inverse: Matrix, x: u32, y: u32) -> Option<f64> {
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        let (x, y) = inverse.apply(f64::from(px), f64::from(py));
-        let t = match self {
-            // A zero-length line paints nothing (HTML §4.12.5.1.10).
-            Self::Linear { from, to } if from == to => return None,
-            // As the browser maps a pixel to the unit line: one
-            // single-precision row of the composed matrix, fused.
-            Self::Linear {
-                from: [x0, y0],
-                to: [x1, y1],
-            } => {
-                let [u, v, w] = unit_row([x0, y0, x1, y1].map(|v| v as f32), inverse);
-                f64::from(px.mul_add(u, py.mul_add(v, w)))
-            }
-            Self::Conic {
-                angle,
-                center: [cx, cy],
-            } => {
-                // The point turned by the start angle, then the browser's
-                // single-precision arctangent polynomial, in turns.
-                let (sin, cos) = (angle as f32).sin_cos();
-                let [x, y, cx, cy] = [x, y, cx, cy].map(|v| v as f32);
-                let (tx, ty) = (-(cos * cx + sin * cy), sin * cx - cos * cy);
-                f64::from(unit_angle(cos * x + sin * y + tx, cos * y - sin * x + ty))
-            }
-            Self::Radial {
-                from: [x0, y0, r0],
-                to: [x1, y1, r1],
-            } => {
-                let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
-                let (x, y) = (x - x0, y - y0);
-                let a = dx * dx + dy * dy - dr * dr;
-                let b = -2. * (x * dx + y * dy + r0 * dr);
-                let c = x * x + y * y - r0 * r0;
-                let roots = if a == 0. {
-                    [-c / b, f64::NAN]
-                } else {
-                    let d = (b * b - 4. * a * c).sqrt();
-                    let q = -0.5 * (b + d.copysign(b));
-                    if q == 0. { [0., 0.] } else { [q / a, c / q] }
-                };
-                // Later positive-radius circles cover earlier ones.
-                roots
-                    .into_iter()
-                    // A pixel centre on a circle of radius zero takes its
-                    // parameter, as the browser paints it.
-                    .filter(|t| t.is_finite() && r0 + dr * t >= 0.)
-                    .max_by(f64::total_cmp)?
-            }
-        };
-        t.is_finite().then_some(t)
-    }
 }
 
 #[cfg(test)]

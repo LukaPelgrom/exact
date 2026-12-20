@@ -1,8 +1,8 @@
-//! Explicit session-owned Contract compiler context (`LLP 1243.003` D1–D3, `P12`).
+//! Explicit session-owned Contract compiler context (`LLP 1243.003` D1–D4, `P12`).
 //!
 //! Owns overlays (`contract_overlays`, `design_overlay`), optional [`WorkspacePolicy`],
-//! Forma design-server retention state ([`crate::Kept`]), and the Layer 1 content-addressed
-//! [`SessionCache`] (parsed files, `FileRefSummary`, parsed designs, and static data).
+//! Forma design-server retention state ([`crate::Kept`]), and a [`SessionCache`] for parsed
+//! files, reference summaries, designs, static data and the last ordinary plan.
 //!
 //! Multiple [`CompileSession`] instances may run concurrently on separate threads with
 //! conflicting overlays and policies without cross-talk or process-wide/thread-local state.
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Explicit session-owned compiler state (`LLP 1243.003` D1–D3, `P12`).
+/// Explicit session-owned compiler state (`LLP 1243.003` D1–D4, `P12`).
 #[derive(Default)]
 pub struct CompileSession {
     observed_paths: Option<Vec<PathBuf>>,
@@ -142,17 +142,17 @@ impl CompileSession {
         self.cache.parse_design(text)
     }
 
-    /// Layer 1 cache statistics for this session.
+    /// Cache statistics for this session.
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }
 
-    /// Reset Layer 1 cache counters (keeps cached entries intact).
+    /// Reset cache counters (keeps cached entries intact).
     pub fn reset_cache_stats(&mut self) {
         self.cache.reset_stats();
     }
 
-    /// Clear all cached Layer 1 entries.
+    /// Clear the front-end caches and the last lowered plan.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
     }
@@ -178,6 +178,7 @@ impl CompileSession {
                 .map(ActivePolicy::from_policy),
             cache: Some(&mut self.cache),
             retention: None,
+            authored_test: false,
             verification_entry: None,
             diagnostic_sources: None,
             observed_paths: self.observed_paths.as_mut(),
@@ -187,7 +188,7 @@ impl CompileSession {
         result
     }
 
-    /// Compile the Contract program at `path` inside this session, reusing Layer 1 caches.
+    /// Compile the Contract program at `path` inside this session, reusing cached inputs and plans.
     pub fn compile_path(&mut self, path: &Path) -> Result<Plan, CompileError> {
         self.with_cx(|cx| crate::compile_path_in(cx, path))
     }
@@ -206,8 +207,7 @@ impl CompileSession {
         self.with_cx(|cx| crate::compile_path_mapped_in(cx, path))
     }
 
-    /// Compile for web publication inside this session, reusing Layer 1 parse/design/data caches
-    /// (`LLP 1243.003` D2/D3).
+    /// Compile for web publication inside this session, reusing cached inputs and plans.
     pub fn compile_path_mapped_with_omissions(
         &mut self,
         path: &Path,
@@ -243,7 +243,14 @@ impl CompileSession {
                     }
                 }
             }
-            compiled
+            // Presenter checks need every authored control and its own locations.
+            compiled.map(|app| match app {
+                PortCompiled::Ordinary(plan, map) => {
+                    let (plan, map) = map.into_admission(plan);
+                    PortCompiled::Ordinary(plan, map)
+                }
+                _ => app,
+            })
         })
     }
 

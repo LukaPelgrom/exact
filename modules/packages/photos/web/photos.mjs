@@ -129,7 +129,7 @@ export function createPhotosSession({
     const files = await awaitSelection(input);
     ensureAlive();
     if (files.length === 0) {
-      throw new Error("Cancelled");
+      throw Object.assign(new Error("Cancelled"), { code: "Cancelled" });
     }
     if (files.length > boundedMax) {
       throw new Error(`selection count ${files.length} exceeds limit ${boundedMax}`);

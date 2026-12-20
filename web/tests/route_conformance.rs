@@ -130,6 +130,7 @@ routes nav:
     secret "/browse/secret" Secret:
       when signedIn else redirect login
   login "/login" ?next: string = "" Login
+  tab saved "/saved" Saved
   redirect "/legacy/:id" -> note status = 301
   notfound NotFound
 
@@ -209,6 +210,10 @@ component Browse:
 component Secret:
   view:
     text "Secret"
+
+component Saved:
+  view:
+    text "Saved"
 
 component Login:
   view:
@@ -350,6 +355,14 @@ component NotFound
             pattern: "/login",
             parent: None,
             tab: false,
+            notfound: false,
+            pages: None,
+        },
+        Declared {
+            name: "saved",
+            pattern: "/saved",
+            parent: None,
+            tab: true,
             notfound: false,
             pages: None,
         },
@@ -612,6 +625,7 @@ component NotFound
         .replace("state signedIn = true", "state signedIn = false")
         .replace("  tab home ", "  home ")
         .replace("  tab browse ", "  browse ")
+        .replace("  tab saved ", "  saved ")
         .replace(
             r#"      row role="tablist"
         button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=selectBrowse
@@ -643,17 +657,11 @@ component NotFound
     // Extract actual emitted JS snippets from the real built sites!
     let rich_codec_and_win =
         extract_between(&rich_js, "const {routeRows,", "function routeFocus()");
-    let rich_win_block = {
-        let start = rich_js
-            .find("const routeWinPolicies=")
-            .expect("routeWinPolicies");
-        let rest = &rich_js[start..];
-        let end = rest
-            .find("try{routeWinBc?.postMessage({type:'focus',key:name});}catch{}}")
-            .expect("end of routeOpenWindow")
-            + "try{routeWinBc?.postMessage({type:'focus',key:name});}catch{}}".len();
-        &rest[..end]
-    };
+    let rich_win_block = extract_between(
+        &rich_js,
+        "const routeWinPolicies=",
+        "function patch(parent,rows)",
+    );
     let rich_guards_block = {
         let start = rich_js.find("const routeGuards=").expect("routeGuards");
         let rest = &rich_js[start..];
@@ -769,6 +777,7 @@ function makeRichEnv(extra = {}) {
     },
     addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
     r: { textContent: '', dataset: {}, isConnected: false, querySelector: () => null },
+    browserCommands: null,
     routeCapture() {},
     routeRetire() {},
     turn(fn) { fn(); },
@@ -856,7 +865,7 @@ function makeRichEnv(extra = {}) {
   eq(visits, [['home', id, ''], ['home', id, 'sec'], ['home', id, 'details'], ['home', id, 'details']],
     'go updates only the new tuple and keeps the fragment on a return without one');
 
-  const shared = vm.runInContext(`routeMove('go', routeMove('open', routeMove('push', nav, '/browse'), '/login'), '/browse').tab`, ctx);
+  const shared = vm.runInContext(`routeMove('go', routeMove('open', routeMove('push', nav, '/browse'), '/saved'), '/browse').tab`, ctx);
   eq(shared, 'home', 'go takes the first matching retained tab');
 
   // W1 Seed 5: dropping go fragment update fails parity!

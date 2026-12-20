@@ -1,6 +1,9 @@
 import Dispatch
 import Foundation
 
+// Products with a synchronous session constructor supply the concrete hook in Links.swift.
+@inline(__always) private func deliverySessionRefusal<T>(_ plan: T) -> String? { nil }
+
 /// Coordinates cancellation from `DeliveryHost.close()` into any active `BoundedDeliveryFetcher`.
 private final class DeliveryCancelGate: @unchecked Sendable {
   private let lock = NSLock()
@@ -42,17 +45,22 @@ private final class DeliveryCancelGate: @unchecked Sendable {
 /// goes to memory (small metadata) or, chunk by chunk, to a file (blobs).
 private final class BoundedDeliveryFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let maxBytes: Int
+  private let metadata: Bool
   private let sinkLock = NSLock()
   private var sink: FileHandle?
   private var sinkClosed = false
   private var buffer = Data()
   private var received = 0
-  private var failure: NSError?
+  private var failure: Error?
+  struct NoMetadata: LocalizedError {
+    var errorDescription: String? { "delivery fetch returned HTTP 404" }
+  }
   private var finished = false
   private let semaphore = DispatchSemaphore(value: 0)
 
   private init(maxBytes: Int, sink: FileHandle?) {
     self.maxBytes = maxBytes
+    metadata = sink == nil
     self.sink = sink
   }
 
@@ -70,17 +78,28 @@ private final class BoundedDeliveryFetcher: NSObject, URLSessionDataDelegate, @u
     }
   }
 
+  private static func asciiEquals(_ a: String, _ b: StaticString) -> Bool {
+    guard a.utf8.count == b.utf8CodeUnitCount else { return false }
+    var i = 0
+    for byte in a.utf8 {
+      let lower = (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+      if lower != b.utf8Start[i] { return false }
+      i += 1
+    }
+    return true
+  }
+
   static func validateOriginURL(_ url: URL) throws {
-    guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else {
+    guard let scheme = url.scheme, let host = url.host, !host.isEmpty else {
       throw Self.err("invalid delivery origin URL")
     }
     if url.user != nil || url.password != nil || url.query != nil || url.fragment != nil {
       throw Self.err("delivery URL must not contain credentials, query, or fragment")
     }
-    if scheme == "https" {
+    if asciiEquals(scheme, "https") {
       return
     }
-    if scheme == "http" && (host == "127.0.0.1" || host == "::1") {
+    if asciiEquals(scheme, "http") && (host == "127.0.0.1" || host == "::1") {
       return
     }
     throw Self.err("delivery URL must use HTTPS (or literal loopback HTTP for local testing)")
@@ -180,7 +199,11 @@ private final class BoundedDeliveryFetcher: NSObject, URLSessionDataDelegate, @u
     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
   ) {
     if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-      failure = Self.err("delivery fetch returned HTTP \(http.statusCode)")
+      if metadata && http.statusCode == 404 {
+        failure = NoMetadata()
+      } else {
+        failure = Self.err("delivery fetch returned HTTP \(http.statusCode)")
+      }
       completionHandler(.cancel)
       return
     }
@@ -188,6 +211,9 @@ private final class BoundedDeliveryFetcher: NSObject, URLSessionDataDelegate, @u
       failure = Self.err("delivery response exceeds declared byte limit (\(maxBytes))")
       completionHandler(.cancel)
       return
+    }
+    if metadata && response.expectedContentLength > 0 {
+      buffer.reserveCapacity(Int(response.expectedContentLength))
     }
     completionHandler(.allow)
   }
@@ -251,6 +277,13 @@ public final class DeliveryHost: @unchecked Sendable {
   private let marker: UnsafeMutableRawPointer?
   /// The configured update origin, checked once after first pixel.
   public let origin: URL?
+  enum CheckStatus: Sendable { case idle, checking, current, selected, failed }
+  typealias Report = @MainActor @Sendable (CheckStatus, UInt64, Bool) -> Void
+  private var observers: [ObjectIdentifier: Report] = [:]
+  private var status = CheckStatus.idle
+  private var staged = false
+  private var checkedLaunch = false
+  private var originDirectories = [URL]()
   private var firstPixelRequested = false
   private var healthTimer: DispatchWorkItem?
   public var onError: ((Error) -> Void)?
@@ -277,23 +310,16 @@ public final class DeliveryHost: @unchecked Sendable {
     priorOsBootId: UInt64 = 0,
     origin: URL? = nil
   ) throws {
-    let storePath = storeRoot.path
-    let embPath = embeddedDir.path
+    var storePath = storeRoot.path
+    var embPath = embeddedDir.path
     let h: UnsafeMutableRawPointer? = bootstrapJSON.withUnsafeBytes { bs in
-      storePath.utf8CString.withUnsafeBufferPointer { st in
-        embPath.utf8CString.withUnsafeBufferPointer { em in
+      storePath.withUTF8 { st in
+        embPath.withUTF8 { em in
           embeddedAssetsJSON.withUnsafeBytes { ea in
             exact_delivery_open_bootstrap(
-              bs.bindMemory(to: UInt8.self).baseAddress,
-              bs.count,
-              UnsafeRawPointer(st.baseAddress)?.assumingMemoryBound(to: UInt8.self),
-              max(0, st.count - 1),
-              UnsafeRawPointer(em.baseAddress)?.assumingMemoryBound(to: UInt8.self),
-              max(0, em.count - 1),
-              ea.bindMemory(to: UInt8.self).baseAddress,
-              ea.count,
-              priorOsBootId
-            )
+              bs.bindMemory(to: UInt8.self).baseAddress, bs.count, st.baseAddress, st.count,
+              em.baseAddress, em.count, ea.bindMemory(to: UInt8.self).baseAddress, ea.count,
+              priorOsBootId)
           }
         }
       }
@@ -375,6 +401,10 @@ public final class DeliveryHost: @unchecked Sendable {
   }
 
   public static func attach(_ host: DeliveryHost?, to owner: AnyObject) {
+    if let previous = attached(to: owner), previous !== host {
+      let id = ObjectIdentifier(owner)
+      previous.queue.async { [weak previous] in previous?.observers[id] = nil }
+    }
     objc_setAssociatedObject(owner, key, host, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
   }
 
@@ -399,15 +429,28 @@ public final class DeliveryHost: @unchecked Sendable {
   public static func originPlanPath(
     attachedTo owner: AnyObject,
     name: String = "origin.plan",
+    withScript: Bool = false,
     directory: URL = FileManager.default.temporaryDirectory,
     open: () -> DeliveryHost? = DeliveryHost.launchBundled
   ) -> String? {
     if attached(to: owner) == nil { attach(open(), to: owner) }
+    let names = withScript ? [name, "app.ibc"] : [name]
     guard let host = attached(to: owner), host.runsStaged,
-      let plan = loadPlan(attachedTo: owner, name: name)
+      let files = launchAssets(owner, plan: name, names: names),
+      let plan = files[name]
     else { return nil }
-    let file = directory.appendingPathComponent("ExactDelivery-\(name)")
     do {
+      let file: URL
+      if withScript {
+        guard let script = files["app.ibc"] else { throw Self.err("missing app.ibc") }
+        let root = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        host.queue.sync { host.originDirectories.append(root) }
+        try script.write(to: root.appendingPathComponent("app.ibc"), options: .atomic)
+        file = root.appendingPathComponent("origin.plan")
+      } else {
+        file = directory.appendingPathComponent("ExactDelivery-\(name)")
+      }
       try plan.write(to: file, options: .atomic)
       return file.path
     } catch {
@@ -420,22 +463,48 @@ public final class DeliveryHost: @unchecked Sendable {
     }
   }
 
-  private var runsStaged: Bool {
-    guard let status = try? statusJSON(),
-      let object = try? JSONSerialization.jsonObject(with: status) as? [String: Any]
-    else { return false }
-    return object["kind"] as? String == "staged"
+  var runsStaged: Bool {
+    queue.sync { exact_delivery_is_staged(raw) }
   }
 
   private static let key = unsafeBitCast(DeliveryHost.self, to: UnsafeRawPointer.self)
 
-  /// Reads `name` from the active release of the host `owner` holds. On a refusal it logs,
-  /// abandons the boot attempt so the next launch counts it, closes and detaches the host; the
-  /// app runs its embedded plan.
   public static func loadPlan(attachedTo owner: AnyObject, name: String = "hello.plan") -> Data? {
+    launchAssets(owner, plan: name, names: [name])?[name]
+  }
+
+  /// Read both files from the same pin, including after a session refusal.
+  public static func loadPlanAndAsset(
+    attachedTo owner: AnyObject,
+    planName: String = "hello.plan",
+    assetName: String
+  ) -> (plan: Data, asset: Data)? {
+    guard let files = launchAssets(owner, plan: planName, names: [planName, assetName]),
+      let plan = files[planName], let asset = files[assetName]
+    else { return nil }
+    return (plan, asset)
+  }
+
+  private static func launchAssets(
+    _ owner: AnyObject, plan: String, names: [String]
+  ) -> [String: Data]? {
     guard let host = attached(to: owner) else { return nil }
     do {
-      return try host.openAsset(name)
+      return try host.queue.sync {
+        guard let h = host.raw else { throw Self.err("delivery host is closed") }
+        var files = try readAssets(h, names)
+        // Transport, the view and the carrier can all request this launch.
+        if host.checkedLaunch { return files }
+        while exact_delivery_is_staged(h), let data = files[plan],
+          let refusal = deliverySessionRefusal(data)
+        {
+          NSLog("ExactDelivery: session refused the update: %@", refusal)
+          guard exact_delivery_reject_launch(h) else { throw Self.lastErr(h) }
+          files = try readAssets(h, names)
+        }
+        host.checkedLaunch = true
+        return files
+      }
     } catch {
       NSLog("ExactDelivery: running the embedded release: %@", error.localizedDescription)
       do { try host.abandon() } catch {
@@ -462,41 +531,24 @@ public final class DeliveryHost: @unchecked Sendable {
   public func openAssets(_ names: [String]) throws -> [String: Data] {
     try queue.sync {
       guard let h = raw else { throw Self.err("delivery host is closed") }
-      var out: [String: Data] = [:]
-      out.reserveCapacity(names.count)
-      for name in names {
-        var s = name
-        var ptr: UnsafePointer<UInt8>?
-        var len = 0
-        let ok = s.withUTF8 { exact_delivery_open_asset(h, $0.baseAddress, $0.count, &ptr, &len) }
-        guard ok else { throw Self.lastErr(h) }
-        out[name] = (ptr != nil && len > 0) ? Data(bytes: ptr!, count: len) : Data()
-      }
-      return out
+      return try Self.readAssets(h, names)
     }
   }
 
-  /// Reads `planName` and `assetName` atomically from the single pinned generation of `owner`'s
-  /// delivery host so a staged OTA plan is never paired with an embedded `Bundle.main` asset.
-  /// On any refusal, abandons and detaches the host so the caller falls back cleanly to embedded.
-  public static func loadPlanAndAsset(
-    attachedTo owner: AnyObject,
-    planName: String = "hello.plan",
-    assetName: String
-  ) -> (plan: Data, asset: Data)? {
-    guard let host = attached(to: owner) else { return nil }
-    do {
-      let pair = try host.openAssets([planName, assetName])
-      guard let plan = pair[planName], let asset = pair[assetName] else { return nil }
-      return (plan, asset)
-    } catch {
-      NSLog("ExactDelivery: running the embedded release: %@", error.localizedDescription)
-      do { try host.abandon() } catch {
-        NSLog("ExactDelivery: abandon failed: %@", error.localizedDescription)
-      }
-      detach(from: owner)
-      return nil
+  private static func readAssets(
+    _ h: UnsafeMutableRawPointer, _ names: [String]
+  ) throws -> [String: Data] {
+    var out: [String: Data] = [:]
+    out.reserveCapacity(names.count)
+    for name in names {
+      var s = name
+      var ptr: UnsafePointer<UInt8>?
+      var len = 0
+      let ok = s.withUTF8 { exact_delivery_open_asset(h, $0.baseAddress, $0.count, &ptr, &len) }
+      guard ok else { throw Self.lastErr(h) }
+      out[name] = (ptr != nil && len > 0) ? Data(bytes: ptr!, count: len) : Data()
     }
+    return out
   }
 
   public func markFirstPixel(nowMs: UInt64) throws {
@@ -651,6 +703,52 @@ public final class DeliveryHost: @unchecked Sendable {
       metadataURL: metadataURL, blobsBaseURL: blobsBaseURL, nowClock: { nowUnixSeconds })
   }
 
+  /// Each window observes the launch it borrowed. A window opened later receives
+  /// the last result even when the automatic check has already completed.
+  func observeChecks(_ owner: AnyObject, report: @escaping Report) {
+    let id = ObjectIdentifier(owner)
+    queue.async { [weak self] in
+      guard let self, let h = self.raw, self.observers[id] == nil else { return }
+      self.observers[id] = report
+      if self.status != .idle {
+        self.publish(report, h)
+      }
+    }
+  }
+
+  private func publish(_ report: @escaping Report, _ h: UnsafeMutableRawPointer) {
+    let sequence = exact_delivery_launch_sequence(h)
+    DispatchQueue.main.async { [status, staged] in report(status, sequence, staged) }
+  }
+
+  func checkForUpdate() {
+    queue.async { [weak self] in self?.beginCheck() }
+  }
+
+  // The first pixel and manual requests share this latch on the delivery queue.
+  private func beginCheck() {
+    guard firstPixelRequested, status != .checking, let h = raw, let origin else { return }
+    status = .checking
+    for report in observers.values { publish(report, h) }
+    fetchAndApplyUpdate(from: origin) { [weak self] result in
+      guard let self else { return }
+      self.queue.async { [weak self] in
+        guard let self, let h = self.raw else { return }
+        switch result {
+        case .success(let sequence):
+          self.staged = sequence != exact_delivery_launch_sequence(h)
+          self.status = self.staged ? .selected : .current
+        case .failure(is BoundedDeliveryFetcher.NoMetadata):
+          self.status = .current
+        case .failure:
+          self.status = .failed
+        }
+        for report in self.observers.values { self.publish(report, h) }
+      }
+      self.onUpdate?(result)
+    }
+  }
+
   /// Marks first pixel once, schedules the 30-second stability mark, and starts one
   /// background update check from the configured origin. Later calls return at once while
   /// a request is in flight or after first pixel has been recorded; a transient failure
@@ -674,9 +772,7 @@ public final class DeliveryHost: @unchecked Sendable {
       }
       self.healthTimer = work
       self.queue.asyncAfter(deadline: .now() + Self.stabilityDelaySeconds, execute: work)
-      if let origin = self.origin {
-        self.fetchAndApplyUpdate(from: origin) { [weak self] result in self?.onUpdate?(result) }
-      }
+      self.beginCheck()
     }
   }
 
@@ -696,6 +792,7 @@ public final class DeliveryHost: @unchecked Sendable {
   deinit {
     cancelGate.cancelAll()
     healthTimer?.cancel()
+    for directory in originDirectories { try? FileManager.default.removeItem(at: directory) }
     if let h = raw { exact_delivery_close(h) }
     if let marker { exact_delivery_crash_marker_release(marker) }
   }
@@ -719,33 +816,35 @@ public final class DeliveryHost: @unchecked Sendable {
     else {
       throw Self.err("malformed stage_metadata reply")
     }
-    let base =
-      blobsBaseURL ?? metadataURL.deletingLastPathComponent().appendingPathComponent("blobs")
-    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-      "ExactDelivery-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-    defer {
-      do { try FileManager.default.removeItem(at: scratch) } catch {
-        NSLog("ExactDelivery: download cleanup failed: %@", error.localizedDescription)
+    if !missing.isEmpty {
+      let base =
+        blobsBaseURL ?? metadataURL.deletingLastPathComponent().appendingPathComponent("blobs")
+      let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "ExactDelivery-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+      defer {
+        do { try FileManager.default.removeItem(at: scratch) } catch {
+          NSLog("ExactDelivery: download cleanup failed: %@", error.localizedDescription)
+        }
       }
-    }
-    for item in missing {
-      guard !cancelGate.isClosed else { throw Self.err("delivery host closed") }
-      guard
-        let digest = item["sha256"] as? String,
-        let declaredBytes = (item["bytes"] as? NSNumber)?.intValue,
-        declaredBytes >= 0
-      else {
-        throw Self.err("malformed missing blob entry")
+      for item in missing {
+        guard !cancelGate.isClosed else { throw Self.err("delivery host closed") }
+        guard
+          let digest = item["sha256"] as? String,
+          let declaredBytes = (item["bytes"] as? NSNumber)?.intValue,
+          declaredBytes >= 0
+        else {
+          throw Self.err("malformed missing blob entry")
+        }
+        let file = scratch.appendingPathComponent(digest)
+        try BoundedDeliveryFetcher.download(
+          url: base.appendingPathComponent(digest), maxBytes: declaredBytes, to: file,
+          cancelGate: cancelGate)
+        guard !cancelGate.isClosed else { throw Self.err("delivery host closed") }
+        try stageBlob(
+          sequence: seq, manifestSha256: manifestSha, digestSha256: digest, fileURL: file)
+        try FileManager.default.removeItem(at: file)
       }
-      let file = scratch.appendingPathComponent(digest)
-      try BoundedDeliveryFetcher.download(
-        url: base.appendingPathComponent(digest), maxBytes: declaredBytes, to: file,
-        cancelGate: cancelGate)
-      guard !cancelGate.isClosed else { throw Self.err("delivery host closed") }
-      try stageBlob(
-        sequence: seq, manifestSha256: manifestSha, digestSha256: digest, fileURL: file)
-      try FileManager.default.removeItem(at: file)
     }
     guard !cancelGate.isClosed else { throw Self.err("delivery host closed") }
     try activate(sequence: seq, manifestSha256: manifestSha)

@@ -1,0 +1,38 @@
+type Rect = { x: number, y: number, width: number, height: number }
+type Insets = { top: number, right: number, bottom: number, left: number }
+type ChainEntry = { number: number?, relation: string?, kinds: string[], frame: Rect?, insets: Insets? }
+type Chain = { available: bool, generation: number, entries: ChainEntry[]? }
+fn entryTop(e: ChainEntry) -> number = match e.insets { case some(i) => i.top, case none => -1 }
+fn entries(c: Chain) -> ChainEntry[] = match c.entries { case some(es) => es, case none => [] }
+fn related(e: ChainEntry, name: string) -> bool = match e.relation { case some(r) => r == name, case none => false }
+fn ownerTop(c: Chain) -> number = match entries(c).at(0) { case some(e) => entryTop(e), case none => -1 }
+fn relatedTop(c: Chain, name: string) -> number = match entries(c).filter(e => related(e, name)).at(0) { case some(e) => entryTop(e), case none => -1 }
+routes nav:
+  home "/":
+    form "/form" modal detents="large":
+      options "/form/options" modal detents="50%,large"
+component App:
+  resource chain = exactNativeChain("nested-probe") as shape Chain
+  action open:
+    nav = push(nav, "/form")
+  action options:
+    nav = push(nav, "/form/options")
+  action close:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="close" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            button press=open:
+              text "Open form"
+        if e.name == "form":
+          column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="none":
+            button press=options:
+              text "Options"
+        if e.name == "options":
+          column navigationKey=`${e.id}` position="absolute" inset=0 navigationBar="none":
+            column id="nested-probe" width=270 height=100:
+              text `Presenter ${round(relatedTop(chain, "presenter"))}, child ${round(ownerTop(chain))}, root ${round(relatedTop(chain, "root"))}`
+              button press=close:
+                text "Done"

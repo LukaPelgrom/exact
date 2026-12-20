@@ -93,9 +93,6 @@ impl<'a> Matcher<'a> {
             #[cfg(debug_assertions)]
             {
                 self.counts.old_rows += 1;
-            }
-            #[cfg(debug_assertions)]
-            {
                 self.counts.comparisons += 1;
             }
             if old_key == key {
@@ -183,9 +180,8 @@ impl<'a> Matcher<'a> {
         #[cfg(debug_assertions)]
         {
             self.counts.key_operations = self.keys.operations();
+            Ok(self.counts)
         }
-        #[cfg(debug_assertions)]
-        return Ok(self.counts);
         #[cfg(not(debug_assertions))]
         Ok(IngestionCounters::default())
     }

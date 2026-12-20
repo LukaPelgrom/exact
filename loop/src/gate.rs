@@ -245,10 +245,10 @@ pub(crate) fn evaluate(
     };
     let mut report = run_gate(options, execute, work, invocation);
     if !report.verdict.passed {
-        let paths = regex::Regex::new(
+        static PATH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let paths = PATH_RE.get_or_init(|| regex::Regex::new(
             r#"(?m)(^|[\s"'\x60=(:,\[<>])(?:https?://[^\s"'\x60<>]+|(?:file://)?(?:[a-zA-Z]:[\\/]|\\\\|/+|~[^/\s]*/)[^\s"'\x60<>()\[\]{},;:]*)"#,
-        )
-        .unwrap();
+        ).unwrap());
         let mut value = serde_json::to_value(&report).unwrap();
         remove_absolute_paths(&mut value, &paths);
         report = serde_json::from_value(value).unwrap();
@@ -258,12 +258,11 @@ pub(crate) fn evaluate(
             if dry || cancelled { Ok(()) } else { save_failure(&options.cache, &mut report) }
         {
             report.verdict.record = None;
-            report.verdict.failures.push(Finding {
-                unit: "qualification-record".into(),
-                append: None,
-                command: format!("scripts/gate --base {}", report.verdict.base),
-                reason: format!("check-failed: cannot save the gate verdict in failed-qualifications: {}; make the gate cache writable and retry", relative_diagnostic(&error.to_string(), &paths)),
-            });
+            report.verdict.failures.push(sys_finding(
+                "qualification-record",
+                format!("scripts/gate --base {}", report.verdict.base),
+                format!("check-failed: cannot save the gate verdict in failed-qualifications: {}; make the gate cache writable and retry", relative_diagnostic(&error.to_string(), &paths)),
+            ));
         }
     }
     report
@@ -387,29 +386,31 @@ pub(crate) fn run_gate(
     let verdict = &mut report.verdict;
     if let Err(reason) = result {
         if let Some((units, selection)) = pending {
-            let reported: HashSet<_> = verdict
+            let reported: HashSet<&str> = verdict
                 .passed_units
                 .iter()
-                .map(|unit| unit.unit.as_str())
+                .map(|u| u.unit.as_str())
                 .chain(
                     [&verdict.failures, &verdict.not_started, &verdict.hourly, &verdict.skipped]
                         .into_iter()
                         .flatten()
-                        .map(|unit| unit.unit.as_str()),
+                        .map(|u| u.unit.as_str()),
                 )
                 .collect();
-            let unreported = selection
-                .gate
-                .into_iter()
-                .chain(selection.hourly.into_iter().map(|(i, _)| i))
+            let missing =
+                selection.gate.into_iter().chain(selection.hourly.into_iter().map(|(i, _)| i));
+            let unreported: Vec<_> = missing
                 .map(|i| &units.units[i])
                 .filter(|u| !reported.contains(u.id.as_str()))
                 .map(|u| finding(u, format!("gate stopped before recording this unit: {reason}")))
-                .collect::<Vec<_>>();
+                .collect();
             verdict.not_started.extend(unreported);
         }
-        let command = format!("scripts/gate --base {}", options.base);
-        verdict.failures.push(Finding { unit: "discovery".into(), command, reason, append: None });
+        verdict.failures.push(sys_finding(
+            "discovery",
+            format!("scripts/gate --base {}", options.base),
+            reason,
+        ));
     }
     #[cfg(debug_assertions)]
     {
@@ -539,16 +540,17 @@ fn run(
     if admission {
         verdict.not_run = Some("admission only".into());
     } else if let Some(refused) = landing {
-        let mut reasons = refused.into_iter().collect::<Vec<_>>();
-        if !failures.is_empty() {
-            reasons.push("integrated revision checks refused");
-        }
-        if checks.as_ref().is_some_and(|report| !report.unchecked.is_empty()) {
-            reasons.push("privacy categories were unchecked");
-        }
-        if units.is_err() {
-            reasons.push("unit discovery refused");
-        }
+        let reasons: Vec<_> = refused
+            .into_iter()
+            .chain((!failures.is_empty()).then_some("integrated revision checks refused"))
+            .chain(
+                checks
+                    .as_ref()
+                    .is_some_and(|r| !r.unchecked.is_empty())
+                    .then_some("privacy categories were unchecked"),
+            )
+            .chain(units.is_err().then_some("unit discovery refused"))
+            .collect();
         if !reasons.is_empty() {
             verdict.not_run = Some(reasons.join("; "));
         }
@@ -717,12 +719,7 @@ fn run(
             if let Err(reason) = verdict.timed("build_directory", || {
                 deps_files(&units.build, options.build_files, lock_deadline)
             }) {
-                verdict.skipped.push(Finding {
-                    unit: "build-directory".into(),
-                    append: None,
-                    command: "scripts/gate".into(),
-                    reason,
-                });
+                verdict.skipped.push(sys_finding("build-directory", "scripts/gate".into(), reason));
             }
         }
         if confirmation.is_none() && matches!(invocation, Invocation::Integration { .. }) {
@@ -941,14 +938,12 @@ fn run(
         changed = !unchanged(&snapshot, &root, &before, &unit.check, verdict, allowance)?;
         if !changed && component(&crate::process::cargo_configuration(&root)?) != configuration {
             changed = true;
-            let reason =
-                "the Cargo configuration outside the tree changed; keep it stable during the gate";
-            verdict.failures.push(Finding {
-                unit: "tree-changed".into(),
-                append: None,
-                command: unit.check.clone(),
-                reason: reason.into(),
-            });
+            verdict.failures.push(sys_finding(
+                "tree-changed",
+                unit.check.clone(),
+                "the Cargo configuration outside the tree changed; keep it stable during the gate"
+                    .into(),
+            ));
         }
         if changed {
             continue;
@@ -1003,36 +998,33 @@ fn unchanged(
     if after == *before {
         return Ok(true);
     }
-    let files = BTreeSet::from([
+    let mut files: BTreeSet<String> = [
         (&before.working, &after.working),
         (&before.indexed, &after.indexed),
         (&before.receipt, &after.receipt),
-    ])
+    ]
     .into_iter()
-    .filter(|(old, new)| old != new)
-    .flat_map(|(old, new)| {
-        tree_difference(root, old, new, deadline).lines().map(str::to_string).collect::<Vec<_>>()
+    .filter(|(o, n)| o != n)
+    .flat_map(|(o, n)| {
+        tree_difference(root, o, n, deadline).lines().map(str::to_string).collect::<Vec<_>>()
     })
-    .chain(
+    .collect();
+    files.extend(
         before
             .ignored_links
             .keys()
             .chain(after.ignored_links.keys())
             .filter(|p| before.ignored_links.get(*p) != after.ignored_links.get(*p))
             .cloned(),
-    )
-    .collect::<BTreeSet<_>>()
-    .into_iter()
-    .collect::<Vec<_>>()
-    .join("\n");
-    verdict.failures.push(Finding {
-        unit: "tree-changed".into(),
-        append: None,
-        command: command.into(),
-        reason: format!(
+    );
+    let files = files.into_iter().collect::<Vec<_>>().join("\n");
+    verdict.failures.push(sys_finding(
+        "tree-changed",
+        command.into(),
+        format!(
             "the tree, index or declared inputs changed; keep them stable during the gate: {files}"
         ),
-    });
+    ));
     Ok(false)
 }
 
@@ -1112,20 +1104,26 @@ pub(crate) fn build_command(check: &str) -> Option<String> {
     if !check.bytes().all(|b| b.is_ascii_alphanumeric() || b" \t_-./:=,+".contains(&b)) {
         return None;
     }
-    let words: Vec<_> = check.split_whitespace().collect();
-    match words.get(..2) {
-        Some(["cargo", "build"]) => return Some(check.into()),
-        Some(["cargo", "test"]) => {}
+    let mut words = check.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("cargo"), Some("build")) => return Some(check.into()),
+        (Some("cargo"), Some("test")) => {}
         _ => return None,
     }
-    let separator = regex::Regex::new(r"\s+--(?:\s|$)").unwrap();
-    let cargo = separator.find(check).map_or(check, |m| &check[..m.start()]);
-    let words: Vec<_> = cargo.split_whitespace().filter(|w| *w != "--doc").collect();
-    if words.iter().any(|w| matches!(*w, "--no-run" | "--help" | "-h" | "--list")) {
-        return None;
+    let mut out = String::with_capacity(check.len() + 9);
+    out.push_str("cargo test");
+    for word in words.take_while(|&w| w != "--") {
+        if matches!(word, "--no-run" | "--help" | "-h" | "--list") {
+            return None;
+        }
+        if word != "--doc" {
+            out.push(' ');
+            out.push_str(word);
+        }
     }
     // A documentation row prepares the library and dev-dependencies its examples link.
-    Some(words.join(" ") + " --no-run")
+    out.push_str(" --no-run");
+    Some(out)
 }
 
 pub(crate) fn prepare_part_only_builds(part: &str) -> bool {
@@ -1158,7 +1156,11 @@ pub(crate) fn text(unit: &Unit) -> String {
 }
 
 fn finding(unit: &Unit, reason: String) -> Finding {
-    Finding { unit: unit.id.clone(), command: unit.check.clone(), reason, append: None }
+    sys_finding(&unit.id, unit.check.clone(), reason)
+}
+
+fn sys_finding(unit: &str, command: String, reason: String) -> Finding {
+    Finding { unit: unit.into(), command, reason, append: None }
 }
 
 fn pass(verdict: &mut Verdict, unit: &Unit, reused: bool, key: Key) {
@@ -1207,23 +1209,18 @@ fn private_index(
             continue;
         }
         let path = entry.path();
-        let live = match fs::File::options().append(true).open(path.join("live")) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        // The sweep lock covers creation. A directory without a live file never finished starting.
-        if let Some(file) = &live {
-            match file.try_lock() {
+        match fs::File::options().append(true).open(path.join("live")) {
+            Ok(file) => match file.try_lock() {
                 Ok(()) => {}
                 Err(fs::TryLockError::WouldBlock) => continue,
                 Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        if let Err(e) = fs::remove_dir_all(path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e);
-            }
+        match fs::remove_dir_all(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
     }
     let temporary = tempfile::Builder::new().prefix("run-").tempdir_in(directory)?;
@@ -1319,16 +1316,14 @@ impl Snapshot {
         if !hidden.is_empty() {
             return Err(format!("index flags hide inputs; clear them: {}", hidden.join("; ")));
         }
-        let indexed = self
-            .index_git(root, &staged, &["write-tree"], deadline)
-            .map(|s| s.trim().to_string())
-            .map_err(|e| {
-                if e.starts_with(crate::process::MACHINE_LIMIT) {
-                    e
-                } else {
-                    format!("{e}; resolve the unmerged index and git add the resolved paths")
-                }
-            })?;
+        let indexed = self.index_git(root, &staged, &["write-tree"], deadline).map_err(|e| {
+            if e.starts_with(crate::process::MACHINE_LIMIT) {
+                e
+            } else {
+                format!("{e}; resolve the unmerged index and git add the resolved paths")
+            }
+        })?;
+        let indexed = indexed.trim().to_string();
         let index = self.temporary.path().join("index");
         if !index.exists() {
             // The initial working scan and staged identity read the same index bytes.
@@ -1369,21 +1364,17 @@ impl Snapshot {
             if !names.is_empty() {
                 let list = self.temporary.path().join("dirty");
                 std::fs::write(&list, names).map_err(|e| e.to_string())?;
-                self.index_git(
-                    root,
-                    &index,
-                    &[
-                        "-c",
-                        "core.filemode=true",
-                        "--literal-pathspecs",
-                        "add",
-                        "-f",
-                        "--pathspec-from-file",
-                        list.to_str().ok_or("non UTF-8 temporary path")?,
-                        "--pathspec-file-nul",
-                    ],
-                    deadline,
-                )?;
+                let add_args = [
+                    "-c",
+                    "core.filemode=true",
+                    "--literal-pathspecs",
+                    "add",
+                    "-f",
+                    "--pathspec-from-file",
+                    list.to_str().ok_or("non UTF-8 temporary path")?,
+                    "--pathspec-file-nul",
+                ];
+                self.index_git(root, &index, &add_args, deadline)?;
             }
             self.hash_counts(root, dirty.iter().map(String::as_str));
         }
@@ -1394,23 +1385,19 @@ impl Snapshot {
             deadline,
         )?;
         self.hash_counts(root, others.split_terminator('\0'));
-        self.index_git(
-            root,
-            &index,
-            &[
-                "-c",
-                "core.filemode=true",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.ignorestat=false",
-                "add",
-                "-A",
-                "--",
-                ".",
-            ],
-            deadline,
-        )?;
+        let add_all = [
+            "-c",
+            "core.filemode=true",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.ignorestat=false",
+            "add",
+            "-A",
+            "--",
+            ".",
+        ];
+        self.index_git(root, &index, &add_all, deadline)?;
         let receipt = self.index_git(root, &index, &["write-tree"], deadline)?.trim().to_string();
         let working = if ignored.is_empty() {
             receipt.clone()
@@ -1458,25 +1445,29 @@ fn tools(
     deadline: Option<Instant>,
     environment: Option<&crate::process::BlockingEnvironment>,
 ) -> Result<(String, ToolDigests), String> {
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let mac = cfg!(target_os = "macos");
     let commands = [
         (&["rustc", "-V"][..], false),
         (&["bun", "--version"][..], true),
         (if mac { &["sw_vers", "-productVersion"][..] } else { &["uname", "-r"][..] }, false),
     ];
-    let mut versions = vec![("os", os.into()), ("arch", arch.into())];
+    let mut versions =
+        vec![("os", std::env::consts::OS.into()), ("arch", std::env::consts::ARCH.into())];
     for (args, optional) in
         commands.into_iter().chain(mac.then_some((&["xcodebuild", "-version"][..], true)))
     {
-        let (name, retry) = (args[0], args.join(" "));
-        let failure =
-            |kind| format!("{kind}: {name} version probe failed; run {retry} to diagnose it");
+        let failure = |kind| {
+            format!(
+                "{kind}: {} version probe failed; run {} to diagnose it",
+                args[0],
+                args.join(" ")
+            )
+        };
         let version = match crate::process::capture_blocking(root, args, deadline, environment) {
-            Ok(version) => version.trim().to_string(),
-            Err(error) if error.starts_with(crate::process::MACHINE_LIMIT) => return Err(error),
-            Err(error) if crate::process::stopped(&error) => {
-                return Err(failure(error.split(':').next().unwrap()));
+            Ok(v) => v.trim().to_string(),
+            Err(e) if e.starts_with(crate::process::MACHINE_LIMIT) => return Err(e),
+            Err(e) if crate::process::stopped(&e) => {
+                return Err(failure(e.split(':').next().unwrap()))
             }
             Err(_) if !optional => return Err(failure("check-failed")),
             Err(_) => "absent".into(),
@@ -1486,5 +1477,5 @@ fn tools(
     versions.push(("cargo-config", crate::process::cargo_configuration(root)?));
     let raw =
         versions.iter().map(|(_, v): &(&str, String)| v.as_str()).collect::<Vec<_>>().join("\n");
-    Ok((raw, versions.into_iter().map(|(name, v)| (name.into(), component(&v))).collect()))
+    Ok((raw, versions.into_iter().map(|(n, v)| (n.into(), component(&v))).collect()))
 }

@@ -341,7 +341,7 @@ internal object ExactPredictiveBack {
                 val parent = scene.nodes[pid]
                 if (parent != null && parent.isScrollable) {
                     absX -= parent.scrollX
-                    absY -= parent.scrollY
+                    absY -= scene.shownScrollY(parent)
                 }
             }
             cur = pid

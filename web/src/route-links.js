@@ -1,9 +1,10 @@
 function routeInput(raw,owner){/*action*/turn(()=>{nav=routeMove('go',nav,raw)});}
 /*listener*/
   if(/*startup*/publishing||!r.isConnected||!event.canIntercept||event.hashChange||event.downloadRequest!==null||!['push','replace'].includes(event.navigationType))return;
-  const anchor=event.sourceElement?.closest('a');
+  const a=event.sourceElement?.closest('a');
+  if(a?.matches('/*native-link*/'))return;/*external*/
 /*fragment*/
-  if(anchor&&(anchor.hasAttribute('target')||anchor.hasAttribute('download')))return;
   /*owner*/
   const url=new URL(event.destination.url);if(url.origin!==location.origin)return;
-  let destination;try{destination=routeURL(url.pathname+url.search/*hash1*/).url;}catch(error){event.preventDefault();routeInput(url.pathname+url.search/*hash2*/,owner);return;}
+  const raw=url.pathname+url.search/*raw-hash*/;
+  let destination;try{destination=routeURL(raw).url/*stack-hash*/;}catch{event.preventDefault();routeInput(raw,owner);return;}

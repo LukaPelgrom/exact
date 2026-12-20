@@ -1,4 +1,4 @@
-use exact_js_ts_build::{build_with_default_tools, compile_to_ibc, BuildMode, BuildRequest};
+use exact_js_ts_build::{build_app, compile_to_ibc, BuildMode, BuildRequest, PublicEnv};
 use serde::Deserialize;
 use std::io;
 use std::path::PathBuf;
@@ -8,6 +8,10 @@ struct Request {
     app_dir: PathBuf,
     contract_dts: String,
     sources: Vec<String>,
+    #[serde(default)]
+    settings: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    contract_reads: Vec<String>,
     dep_root: Option<PathBuf>,
     dev: bool,
     skip_typecheck: bool,
@@ -35,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         BuildMode::Release
     };
-    let result = build_with_default_tools(&BuildRequest {
+    let req = BuildRequest {
         app_dir: &request.app_dir,
         entry_file: "app.ts",
         contract_dts: &request.contract_dts,
@@ -43,8 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dep_root: request.dep_root.as_deref(),
         grants: Default::default(),
         mode,
-    })
-    .and_then(|built| {
+    };
+    let env = PublicEnv::for_app(request.settings, request.contract_reads);
+    let result = build_app(&req, &env).and_then(|built| {
         let ibc = compile_to_ibc(&built)?;
         Ok([
             built.bundle_mjs.to_string(),

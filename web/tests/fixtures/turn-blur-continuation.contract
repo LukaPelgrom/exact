@@ -1,0 +1,23 @@
+routes nav:
+  home "/" render=request:
+    detail "/detail" render=request
+    other "/other" render=request
+component App:
+  state draft = ""
+  action edit(value: string):
+    draft = value
+  action follow(url: string):
+    nav = go(nav, url)
+  action redirect:
+    nav = go(nav, "/other")
+  view:
+    main navigationKey=`${top(nav).id}` navigate=follow:
+      if top(nav).name == "home":
+        input value=draft input=edit aria-label="Start"
+        link href="/detail" testId="detail":
+          text "Detail"
+      else:
+        input value=draft input=edit blur=redirect aria-label="Draft" testId="draft"
+        link href="/other" testId="other":
+          text "Other"
+        text top(nav).name testId="live"

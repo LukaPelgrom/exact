@@ -1,0 +1,18 @@
+check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 --exact field_turn::field_writer::bound_edits_agree_in_development_and_release"
+exclusive = ["simulator"]
+simulator_slots = 1
+prebuilt = ["cache:apple-simulator"]
+
+hourly_seconds = 118.0
+
+gate = false
+daily = true
+platform = "macos"
+
+package = "exact-apple-tool"
+
+paths = ["apple", "scene", "engine", "apps/hello/app.json"]
+
+requires = ["xcrun --find simctl", "xcrun --find swiftc"]
+
+reason = "Compare the UIKit editor, its mirror and the displayed model at the largest text size in development and release. A development writer that skips a bound change must leave stale text."

@@ -325,6 +325,32 @@ component App:
     assert_eq!(err.id, "syntax-with-style-non-inherited", "{err}");
 }
 
+/// `style=[cond ? A : B]` admits a host look both styles write alike, and refuses one they
+/// write differently (`LLP 1223.001` D2).
+#[test]
+fn a_style_choice_admits_matching_host_looks() {
+    let same = r##"
+style On:
+  background-color="#111111"
+  :hover:
+    opacity=0.9
+style Off:
+  background-color="#EEEEEE"
+  :hover:
+    opacity=0.9
+component App:
+  state on = true
+  view:
+    column(style=[on ? On : Off]):
+      text("Card")
+"##;
+    contract::compile(same).expect("both styles write the same `:hover`");
+
+    let different = same.replacen("opacity=0.9", "opacity=0.5", 1);
+    let err = contract::compile(&different).unwrap_err();
+    assert_eq!(err.id, "lower-style-conditional-look", "{err}");
+}
+
 /// Property `1223.001/honest-list-grid-chrome-a11y` (D3, D4):
 /// Non-virtualized `@grid` + `@empty` + `@sticky` inside one `<scroll><column>`, virtualized
 /// `list` `@rows` + `@empty` + refusals, post-inlining `chrome` piercing `Use`/`When`, horizontal
@@ -1098,4 +1124,264 @@ component App:
         contract::compile(missing_vocab_arm).unwrap_err().id,
         "type-match-nonexhaustive"
     );
+}
+
+/// Outcome tests in the gate, key, tracks and tempo compile to the same plan
+/// as explicit calls to `pending` and `failed`.
+#[test]
+fn a_sequence_reads_an_outcome() {
+    let app = |ok: &str, pending: &str, failed: &str| {
+        format!(
+            r#"
+type Step = {{
+  beat: number,
+  src: string,
+  gain: number,
+  group: string,
+  note: number,
+  velocity: number,
+  channel: number,
+  duration: number,
+  haptic: string,
+}}
+type Track = {{
+  beats: number,
+  loops: number,
+  offset: number,
+  output: string,
+  steps: Step[],
+}}
+type Song = {{
+  title: string,
+  tracks: Track[],
+}}
+source load() -> Song:
+  url "https://songs.example/song"
+component App:
+  resource song = load() as shape Song else empty()
+  sequence groove when {ok} key=({pending}):
+    play(({ok} ? song.tracks : []), bpm=({failed} ? 60 : 120))
+  view:
+    text song.title
+"#
+        )
+    };
+    let calls = contract::compile(&app(
+        "!pending(song) && !failed(song)",
+        "pending(song)",
+        "failed(song)",
+    ))
+    .unwrap();
+    let outcome = contract::compile(&app("song is Ok", "song is Pending", "song is Failed"))
+        .expect("a sequence reads an outcome");
+    assert_eq!(outcome.encode(), calls.encode());
+}
+
+#[test]
+fn empty_checks_use_row_bindings_without_exposing_them_to_the_empty_section() {
+    for section in ["@rows", "@grid(columns=2)"] {
+        let src = format!(
+            r#"
+type Item = {{
+  id: string,
+  done: bool,
+}}
+component App:
+  state items = [Item(id="a", done=true)]
+  action add:
+    items = [Item(id="b", done=false)]
+  view:
+    column:
+      button("Add", press=add, testId="add")
+      list(flex=1):
+        {section}:
+          let wantDone = false
+          let shown = items.filter(i => i.done == wantDone)
+          for item in shown key=item.id:
+            text(item.id, testId="row")
+        @empty:
+          let shown = "All done"
+          text(shown, testId="empty")
+"#
+        );
+        let (_plan, mut r) = boot(&src, EmptySource);
+        assert_eq!(text_of(&r, "empty"), "All done", "{section}");
+        let add = view_id(&r, "add");
+        r.dispatch(add, Event::Press).unwrap();
+        assert_eq!(text_of(&r, "row"), "b", "{section}");
+        assert!(r.kernel().find_by_test_id("empty").is_empty(), "{section}");
+    }
+}
+
+fn opacity(r: &Runner<EmptySource>, id: &str) -> f32 {
+    let k = r.kernel();
+    k.node_by_key(k.find_by_test_id(id)[0])
+        .unwrap()
+        .style
+        .opacity
+}
+
+#[test]
+fn width_media_follows_the_viewport() {
+    let src = r##"
+style Base:
+  opacity=0.2
+  @media (min-width: 600px):
+    opacity=0.6
+style Card = Base with:
+  @media (min-width: 900):
+    opacity=0.9
+component App:
+  view:
+    column(testId="root"):
+      text("card", class=Card, testId="card")
+      text("narrow", opacity=1, testId="narrow"):
+        @media (max-width: 599px):
+          opacity=0.5
+"##;
+    let file = contract_syntax::parse(src).unwrap();
+    let shape = file
+        .shapes
+        .iter()
+        .find(|s| s.name == contract_syntax::EXACT_RM_SHAPE)
+        .expect("a width block reads the viewport");
+    let fields: Vec<&str> = shape.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["width"], "only the width is read");
+    let (_plan, mut r) = boot(src, EmptySource);
+    for (width, card, narrow) in [
+        (599.0, 0.2, 0.5),
+        (600.0, 0.6, 1.0),
+        (900.0, 0.9, 1.0),
+        (400.0, 0.2, 0.5),
+    ] {
+        r.set_viewport(width, 800.0).unwrap();
+        assert_eq!(opacity(&r, "card"), card, "card at {width}");
+        assert_eq!(opacity(&r, "narrow"), narrow, "narrow at {width}");
+    }
+}
+
+#[test]
+fn width_media_reuses_only_an_unconditional_viewport_in_children() {
+    let src = r#"
+type Window = { width: number }
+component App:
+  state ready = false
+  resource viewport = exactViewport() as shape Window
+  view:
+    Child()
+component Child:
+  state viewport = 1
+  view:
+    text("a", opacity=viewport, testId="a"):
+      @media (min-width: 500px):
+        opacity=0.5
+"#;
+    for (query, count) in [("exactViewport()", 1), ("exactViewport() when ready", 2)] {
+        let (plan, mut runner) = boot(&src.replace("exactViewport()", query), EmptySource);
+        assert_eq!(plan.resources.len(), count);
+        runner.set_viewport(500.0, 800.0).unwrap();
+        assert_eq!(opacity(&runner, "a"), 0.5);
+        runner.set_viewport(499.0, 800.0).unwrap();
+        assert_eq!(opacity(&runner, "a"), 1.0);
+    }
+}
+
+#[test]
+fn width_media_omits_unreachable_rows() {
+    let src = r#"
+style Still:
+  when env.reducedMotion:
+    opacity=0.5
+style Wide:
+  @media (min-width: 600px):
+    opacity=0.75
+component App:
+  view:
+    text("a")
+component Unused:
+  view:
+    text("unused", class=Wide):
+      @media (max-width: 300px):
+        opacity=0.25
+"#;
+    assert!(contract::compile(src).unwrap().resources.is_empty());
+    for (style, expected) in [("Still", "prefersReducedMotion"), ("Wide", "width")] {
+        let file = contract_syntax::parse(
+            &src.replace("text(\"a\")", &format!("text(\"a\", class={style})")),
+        )
+        .unwrap();
+        assert_eq!(file.shapes.len(), 1);
+        let fields = &file.shapes[0].fields;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, expected);
+    }
+}
+
+#[test]
+fn width_media_refuses_unsupported_blocks() {
+    for (query, body, expected) in [
+        (
+            "prefers-reduced-motion: reduce",
+            "opacity=0.5",
+            "syntax-media-unsupported",
+        ),
+        ("min-width: 2em", "opacity=0.5", "syntax-media-unsupported"),
+        (
+            "min-width: 600px",
+            "@media (max-width: 800px):\n          opacity=0.5",
+            "syntax-media-unsupported",
+        ),
+        (
+            "min-width: 600px",
+            ":hover:\n          opacity=0.5",
+            "lower-media-state-literal",
+        ),
+    ] {
+        let src = format!(
+            r#"
+component App:
+  view:
+    text("a"):
+      @media ({query}):
+        {body}
+"#
+        );
+        let err = contract_syntax::parse(&src).unwrap_err();
+        assert_eq!(err.id, expected, "{err}");
+    }
+}
+
+#[test]
+fn width_media_shares_the_motion_resource_and_preserves_row_order() {
+    let src = r#"
+style Card:
+  opacity=0.2
+  @media (min-width: 600px):
+    opacity=0.6
+  when env.reducedMotion:
+    opacity=1
+component App:
+  view:
+    text("card", class=Card, testId="card")
+"#;
+    let (plan, mut r) = boot(src, EmptySource);
+    assert_eq!(plan.resources.len(), 1);
+    r.set_viewport(600.0, 800.0).unwrap();
+    for (reduced_motion, expected) in [(false, 0.6), (true, 1.0), (false, 0.6)] {
+        r.set_preferences(exact_plan_analysis::viewport::Preferences {
+            reduced_motion,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(opacity(&r, "card"), expected);
+    }
+}
+
+#[test]
+fn width_media_respects_the_expression_depth_limit() {
+    let rows = "  @media (min-width: 1px):\n    opacity=1\n".repeat(100);
+    let src =
+        format!("style Card:\n{rows}component App:\n  view:\n    text(\"card\", class=Card)\n");
+    let err = contract_syntax::parse(&src).expect_err("the generated expression is too deep");
+    assert_eq!(err.id, "syntax-expression-depth");
 }

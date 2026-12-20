@@ -243,7 +243,7 @@ fn percent_as_calc(style: &mut BoxStyle, table: &mut CalcTable) {
         .chain(&mut style.padding)
         .chain(&mut style.inset)
         .chain(&mut style.gap)
-        .chain(style.columns.as_deref_mut().map(|c| &mut c.gap))
+        .chain(style.block.as_deref_mut().map(|b| &mut b.columns.gap))
         .chain(std::iter::once(&mut style.flex_basis));
     lengths.for_each(&mut each);
 }

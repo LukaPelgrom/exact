@@ -7,7 +7,7 @@ gate = true
 
 package = "exact-canvas-painter"
 
-paths = ["canvas/src", "gpu/device/src", "gpu/painter/src", "canvas", "gpu/device", "gpu/manifest", "gpu/metal", "gpu/painter", "gpu/wgpu"]
+paths = ["layout/api/tests/support/allocations.rs", "canvas/src", "gpu/device/src", "gpu/painter/src", "canvas", "gpu/device", "gpu/manifest", "gpu/metal", "gpu/painter", "gpu/wgpu"]
 
 builds = "Cargo compiles the Canvas adapter's unit tests and supplies their executable."
 exclusive = ["build-directory"]

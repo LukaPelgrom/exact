@@ -372,22 +372,22 @@ fn start_with_registry(
     } = product();
     let plan =
         read(&envelope, Admission::Open).map_err(|error| StartRefused::envelope(&path, error))?;
-    let name = plan.declaration().name.clone();
+    let name = plan.declaration().name.as_str();
     if clock != ClockEntries::for_plan(&plan) || clock.wake != wakes {
         return Err(StartRefused {
-            name: name.clone(),
+            name: name.to_owned(),
             path,
-            why: Why::product_links(&name),
+            why: Why::product_links(name),
         });
     }
     registry
         .check_origin_plan(plan.plan(), || plan.needs_account_classification())
         .map_err(|reason| StartRefused {
-            name: name.clone(),
+            name: name.to_owned(),
             path: path.clone(),
             why: Why::Engine(reason),
         })?;
-    let partition = collection_partition(&plan.plan().app_id, &name);
+    let partition = collection_partition(&plan.plan().app_id, name);
     let row_pairs = registry.row_pairs;
     exact_origin_start::start_admitted(
         plan,

@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -423,8 +423,9 @@
+@@ -450,8 +450,9 @@
 
      pub fn mark_backgrounded(&mut self, id: BootId) -> Result<()> {
          self.change_boot(id, |_, attempt| {

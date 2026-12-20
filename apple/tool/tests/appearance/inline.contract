@@ -1,5 +1,8 @@
 component App:
   state stage = 0
+  state inset = false
+  action showInset:
+    inset = true
   action advance:
     stage = stage + 1
   view:
@@ -42,5 +45,37 @@ component App:
       text testId="guide" href="https://example.org/guide" aria-label="Park guide":
         text "Park "
         text "guide" color=(stage == 0 ? "#aa3322" : "#116633")
-      button press=advance:
-        text "Advance"
+      column position="relative" z-index=0 width=(stage == 1 ? 260 : 220) height=58 background-image="linear-gradient(to bottom, #a0dbff 0%, #61a2fd 100%)":
+        button position="relative" z-index=-1 press=advance:
+          text "Advance"
+      list height=116 width="100%":
+        for w in [(stage == 0 ? 417 : 220)] key=w:
+          view testId="shadowTile" width=w height=(stage == 0 ? 116 : 58) color-scheme=(stage == 2 ? "dark" : "light") background-image="linear-gradient(light-dark(#2d9082, #26357d), #ba4a57)":
+            view width=48 height=40 box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+      column testId="shadowStack" width=140 height=58 background-image="linear-gradient(#ffccd5, #ba4a57)":
+        view margin-left=65 margin-top=13 width=48 height=40 background-color="#ffffff"
+        column margin-left=60 margin-top=-43:
+          view margin-left=5 margin-top=3 width=48 height=40 box-shadow=(inset == false ? "none" : (stage < 2 ? "inset 0 0 0 4px #14673d" : "inset 0 0 0 7px #14673d"))
+        view testId="rankedFirst" position="relative" z-index=2 margin-top=-40 width=48 height=40 background-color="#d01b27"
+        view testId="rankedLast" margin-top=-40 width=48 height=40 background-color="#1672de"
+      column testId="rankHost" width=80 height=40 background-color="#eeeeee":
+        column position="relative" width=80 height=40 background-image=(stage == 2 ? "linear-gradient(#ffccd5, #ba4a57)" : "none"):
+          view width=48 height=40 box-shadow="inset 0 0 0 4px #14673d"
+          view testId="laterChild" margin-top=-40 width=48 height=40 background-color="#ffffff"
+      column testId="materialStack" width=80 height=40 background-image="linear-gradient(#ffccd5, #ba4a57)" backgroundMaterial=(stage == 1 ? "none" : "regular"):
+        view testId="opaqueChild" width=48 height=40 background-color="#ffffff"
+        view margin-top=-40 width=48 height=40 box-shadow="inset 0 0 0 4px #14673d"
+        view testId="raisedChild" position="relative" z-index=2 margin-left=56 margin-top=-40 width=24 height=40 background-color="#d01b27"
+        view testId="lowerChild" margin-left=56 margin-top=-40 width=24 height=40 background-color="#1672de"
+      row testId="shadowScope" width=234 height=40 background-image="linear-gradient(light-dark(#2d9082, #26357d), #ba4a57)":
+        view testId="directShadow" width=48 height=40 background-color="#ffffff" box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+        view testId="shadowOwner" width=48 height=40 margin-left=14 background-color="#ffffff":
+          view width=48 height=40 box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+        link role="button" testId="pressShadow" press=advance aria-label="Advance stage" width=48 height=40 margin-left=14 box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+        view testId="shadowMaterial" width=48 height=40 margin-left=14 backgroundMaterial="regular":
+          view width=48 height=40 box-shadow="inset 0 0 0 4px light-dark(#14673d, #ffdd20)"
+      button "Add inset" press=showInset
+      text (stage == 0 ? "**bold** and `code`\n- item one\n- item two" : "`bold` and **code**\n- item one\n- item two") markup=(stage < 2 ? "markdown" : "none") testId="reply"
+      text testId="nestedReply":
+        text "Read "
+        text "🌲 **tree**" markup="markdown"

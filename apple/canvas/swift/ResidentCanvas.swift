@@ -64,16 +64,7 @@ extension SessionView {
     _ = exact_canvas_appearance(made, traitCollection.userInterfaceStyle == .dark)
     #if DEVELOPMENT
       do {
-        guard let sites = Bundle.main.url(forResource: "hello", withExtension: "sites") else {
-          throw NSError(domain: "embed the development site table; rebuild the bundle", code: 1)
-        }
-        let table = try Data(contentsOf: sites)
-        let accepted = table.withUnsafeBytes {
-          exact_session_development_sites(made, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
-        }
-        if !accepted {
-          throw NSError(domain: stringBytes { exact_session_error(made, $0) }, code: 1)
-        }
+        try Self.installDevelopmentSites(made)
       } catch {
         exact_session_free(made)
         throw error

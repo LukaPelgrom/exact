@@ -1,15 +1,95 @@
 //! Sheet heights shared by Contract and native plan admission.
 
-/// Whether `word` is one of a `navigationDetent`'s heights: `large`,
-/// `medium`, `fit-content`, a positive point height, or a percentage above
-/// 0% and at most 100%.
+/// One authored stop. Keep system identifiers distinct from equal fractions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Detent {
+    /// A point height above the bottom safe area.
+    Points(f64),
+    /// A percentage of the maximum height.
+    Percent(f64),
+    /// The system medium height.
+    Medium,
+    /// The system maximum height.
+    Large,
+    /// The intrinsic content height.
+    Fit,
+}
+
+impl Detent {
+    /// Parse a single word for both route declarations and dialog admission.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            "fit-content" => Some(Self::Fit),
+            _ => {
+                let percent = word.strip_suffix('%');
+                let value = percent.unwrap_or(word).parse::<f64>().ok()?;
+                if !value.is_finite() || value <= 0.0 {
+                    return None;
+                }
+                match percent {
+                    Some(_) if value > 100.0 => None,
+                    Some(_) => Some(Self::Percent(value)),
+                    None => Some(Self::Points(value)),
+                }
+            }
+        }
+    }
+
+    fn height(self) -> Height {
+        match self {
+            Self::Medium => Height::Scaled(Unit::Percent, 50.0),
+            Self::Large | Self::Percent(100.0) => Height::Maximum,
+            Self::Fit => Height::Content,
+            Self::Percent(v) => Height::Scaled(Unit::Percent, v),
+            Self::Points(v) => Height::Scaled(Unit::Points, v),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Height {
+    Maximum,
+    Content,
+    Scaled(Unit, f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Points,
+    Percent,
+    Content,
+}
+
+/// Whether a word names a valid detent.
 pub fn detent_word(word: &str) -> bool {
-    matches!(word, "large" | "medium" | "fit-content")
-        || word.parse::<f64>().is_ok_and(|h| h.is_finite() && h > 0.0)
-        || word.strip_suffix('%').is_some_and(|p| {
-            p.parse::<f64>()
-                .is_ok_and(|p| p.is_finite() && p > 0.0 && p <= 100.0)
-        })
+    Detent::parse(word).is_some()
+}
+
+/// Order comparable route heights with maximum stops last. Preserve declaration
+/// order among heights that can cross. Keep the declared index for selection.
+pub fn route_order(words: &[alloc::string::String]) -> alloc::vec::Vec<(usize, Detent)> {
+    let mut stops: alloc::vec::Vec<_> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((i, Detent::parse(w)?)))
+        .collect();
+    let mut units = stops.iter().filter_map(|(_, s)| match s.height() {
+        Height::Maximum => None,
+        Height::Content => Some(Unit::Content),
+        Height::Scaled(unit, _) => Some(unit),
+    });
+    let first = units.next();
+    let comparable = units.all(|u| Some(u) == first);
+    stops.sort_by(|(_, a), (_, b)| match (a.height(), b.height()) {
+        (Height::Maximum, Height::Maximum) => core::cmp::Ordering::Equal,
+        (Height::Maximum, _) => core::cmp::Ordering::Greater,
+        (_, Height::Maximum) => core::cmp::Ordering::Less,
+        (Height::Scaled(_, x), Height::Scaled(_, y)) if comparable => x.total_cmp(&y),
+        _ => core::cmp::Ordering::Equal,
+    });
+    stops
 }
 
 /// The first of a `navigationDetent`'s valid words that is not taller than
@@ -20,35 +100,24 @@ pub fn detent_word(word: &str) -> bool {
 /// the maximum, goes last, and `100%` is `large` (the same height, so one
 /// of them only). `fit-content` has its own rule.
 pub fn detent_out_of_order<'a>(words: &[&'a str]) -> Option<&'a str> {
-    let mut last: Option<(bool, f64)> = None;
+    let mut last: Option<(Unit, f64)> = None;
     let mut large = false;
     for word in words {
         if large {
             return Some(word);
         }
-        let (share, height) = match *word {
-            "large" => {
+        let (unit, height) = match Detent::parse(word)?.height() {
+            Height::Maximum => {
                 large = true;
                 continue;
             }
-            "fit-content" => continue,
-            "medium" => (true, 50.0),
-            w => match w.strip_suffix('%') {
-                Some(p) => {
-                    let p: f64 = p.parse().ok()?;
-                    if p >= 100.0 {
-                        large = true;
-                        continue;
-                    }
-                    (true, p)
-                }
-                None => (false, w.parse().ok()?),
-            },
+            Height::Content => continue,
+            Height::Scaled(unit, value) => (unit, value),
         };
-        if last.is_some_and(|(kind, before)| kind != share || height <= before) {
+        if last.is_some_and(|(kind, before)| kind != unit || height <= before) {
             return Some(word);
         }
-        last = Some((share, height));
+        last = Some((unit, height));
     }
     None
 }

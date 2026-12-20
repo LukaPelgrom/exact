@@ -12,7 +12,7 @@ fn admission_work(components: usize, calls: usize, repetitions: usize) -> Admiss
     }
     for i in 0..components {
         source += &format!(
-            "component Badge{i}\n  props\n    gap: number\n  view\n    text \"Badge\" margin-top=gap\n"
+            "component Badge{i}\n  props\n    gap: number\n  view\n    text \"Badge\" margin-top=gap margin-bottom=(gap + 1)\n"
         );
     }
     let file = contract_syntax::parse(&source).unwrap();
@@ -102,6 +102,32 @@ fn a_component_choosing_its_designs_tokens_and_modes_stays_compiled_once() {
 }
 
 #[test]
+fn optional_tints_can_choose_literal_colors_but_the_payload_needs_the_caller() {
+    let source = r##"type Viewport = { width: number }
+component App:
+  view:
+    column:
+      Label(tint=some("#123456"))
+      Label(tint=none)
+component Label(tint: string?, t: number = 1):
+  resource vp = exactViewport() as shape Viewport
+  derive fill = match tint { case some(t) => t, case none => "#abcdef" }
+  view:
+    column:
+      text `${vp.width}` color=fill
+"##;
+    let retained = |src: &str| kept(&contract_syntax::parse(src).unwrap()).0;
+    assert!(retained(source).is_empty());
+    let literal = source.replace("=> t,", "=> \"#123456\",");
+    assert_eq!(retained(&literal), ["Label"]);
+    let arm = literal.replace(
+        "      text `${vp.width}` color=fill",
+        "      match tint:\n        some(t):\n          text \"Label\" color=t\n        case none",
+    );
+    assert_eq!(retained(&arm), ["Label"]);
+}
+
+#[test]
 fn admission_reads_no_measures_an_earlier_design_left() {
     let source = "component App\n  view\n    column\n      Badge(on=true)\n      Badge(on=false)\ncomponent Badge\n  props\n    on: bool\n  view\n    text \"Badge\" margin-top=(on ? \"gap.big\" : \"4px\")\n";
     let file = designed(source, None);
@@ -129,6 +155,54 @@ fn admission_folds_the_design_only_for_a_shared_component() {
     let shared = once.replace("      Other()\n", "      Badge(weight=700)\n");
     let (_, work) = kept(&designed(&shared, Some(CHOOSING_DESIGN)));
     assert_eq!(work.foldings, 1);
+}
+
+#[test]
+fn admission_checks_each_distinct_expanded_style_value_once() {
+    let checks = |values: &[&str]| {
+        let mut source =
+            String::from("enum Size = Small | Large\ncomponent App\n  view\n    column\n");
+        for value in values {
+            source += &format!("      Badge(gap={value})\n");
+        }
+        source += "component Badge\n  props\n    gap: number\n  view\n    text \"Badge\" margin-top=gap\n";
+        let (names, work) = kept(&contract_syntax::parse(&source).unwrap());
+        assert_eq!(names, ["Badge"]);
+        work.style_checks
+    };
+    assert_eq!(checks(&["4"; 64]), 1);
+    assert_eq!(checks(&["4", "8", "4", "8", "12"]), 3);
+    // The same operands with different match patterns must not share a check.
+    let small = "(match Size.Small { case Small => 4, case Large => 8 })";
+    let large = "(match Size.Small { case Large => 4, case Small => 8 })";
+    assert_eq!(checks(&[small, small, large]), 2);
+}
+
+#[test]
+fn admission_indexes_distinct_style_values() {
+    let work = admission_work(1, 64, 1);
+    assert_eq!(work.style_checks, 128);
+    assert!(work.style_probes <= 64, "{work:?}");
+}
+
+#[test]
+fn admission_checks_a_later_invalid_value_for_each_attribute() {
+    let source = r#"component App
+  view
+    column
+      Badge(n=2)
+      Badge(n=2)
+      Badge(n=0)
+component Badge
+  props
+    n: number
+  view
+    text "Badge" margin-top=n widows=n
+"#;
+    // Zero is a valid margin. The minimum for widows is one.
+    let (names, work) = kept(&contract_syntax::parse(source).unwrap());
+    assert_eq!(work.style_checks, 4);
+    assert!(names.is_empty());
 }
 
 #[test]
@@ -167,6 +241,28 @@ fn lower_with_census(
     )
     .unwrap();
     (plan, capture.framing_census)
+}
+
+#[test]
+fn repeated_component_uses_the_default_only_for_an_omitted_prop() {
+    let source = r#"component App
+  view
+    column
+      Badge()
+      Badge(label="Sale")
+
+component Badge(label: string = "New")
+  view
+    text label
+"#;
+    let lower = |src| lower_with_census(src, None, crate::ComponentTier::Frames, false).0;
+    let plan = lower(source);
+    assert_eq!(plan.component_defs.len(), 1);
+    assert_eq!(plan.component_uses.len(), 2);
+    let explicit = source
+        .replace("Badge()", r#"Badge(label="New")"#)
+        .replace(r#" = "New""#, "");
+    assert_eq!(plan, lower(&explicit));
 }
 
 #[test]

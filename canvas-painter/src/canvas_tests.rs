@@ -710,12 +710,13 @@ fn seeded_every_operator_draws_under_a_clip_and_by_its_name() {
         cx.translate(&[&write(&records)])
             .map(|l| draws(&l).last().map(|d| d.1))
     };
-    let drawn = exact_canvas::COMPOSITE
-        .iter()
-        .filter(|&&name| fill(name, false).is_ok())
-        .count();
-    assert_eq!(drawn, exact_canvas::COMPOSITE.len());
-    assert_eq!(drawn, 26);
+    for name in exact_canvas::COMPOSITE {
+        let op = fill(name, false).unwrap().unwrap();
+        assert_eq!(
+            format!("{op:?}").to_ascii_lowercase(),
+            name.replace('-', "")
+        );
+    }
     assert_eq!(fill("xor", true), Ok(Some(CompositeOp::Xor)));
     assert_eq!(fill("source-in", false), Ok(Some(CompositeOp::SourceIn)));
     assert_eq!(fill("source-in", true), Ok(Some(CompositeOp::SourceIn)));

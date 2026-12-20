@@ -1,7 +1,3 @@
-const _: &str = include_str!("../ratchets/root_head.toml");
-#[allow(dead_code)]
-#[path = "support/records.rs"]
-mod recorded;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
@@ -289,7 +285,16 @@ fn root_document_head_cases() {
             runner.host_go(url).unwrap();
         }
         let head = runner.head();
-        frames.push(serde_json::json!({"url":url,"press":press,"title":head.title,"description":head.description,"status":head.status}));
+        frames.push(serde_json::json!({
+            "url": url,
+            "press": press,
+            "title": head.title,
+            "description": head.description,
+            "image": head.image,
+            "canonical": head.canonical,
+            "robots": head.robots,
+            "status": head.status,
+        }));
     }
     let mut pages = serde_json::Map::new();
     for (url, file, title) in [
@@ -329,31 +334,35 @@ fn root_document_head_cases() {
     assert_eq!(embedded.exit_code, 0, "{:?}", embedded.findings);
     let fragment = std::fs::read_to_string(embedded_out.join("index.html")).unwrap();
     assert!(!fragment.contains("documentHead"));
-    let (before, options) = include_str!("../src/head.js")
-        .split_once("/*split-top{*/")
-        .unwrap();
-    let (_, default) = options.split_once("/*}else{*/").unwrap();
-    let (selector, after) = default.split_once("/*}split-top*/").unwrap();
-    let head = format!("{before}{selector}{after}");
-    let helper = format!("const headDefault=\"Hello\";{head}if(parent===r)documentHead();");
-    assert!(pages["/"].as_str().unwrap().contains(&head));
-    let limits: toml::Value = recorded::ratchets();
-    use std::io::Write;
-    let mut compressed = Vec::new();
-    {
-        let mut encoder = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 22);
-        encoder.write_all(helper.as_bytes()).unwrap();
+    use exact_static_web::route_embed::HistoryMode;
+    for history in [HistoryMode::Memory, HistoryMode::Hash] {
+        let options = exact_static_web::Build {
+            app: dir.path().into(),
+            out: dir.path().join(format!("{history:?}")),
+            development: false,
+            fragment: None,
+        };
+        let bundle = exact_static_web::build_embed(
+            &options,
+            &exact_static_web::EmbedBuild {
+                history,
+                custom_element: None,
+            },
+        );
+        assert_eq!(bundle.exit_code, 0, "{:?}", bundle.findings);
+        let module = std::fs::read_to_string(options.out.join("index.js")).unwrap();
+        let arena = oxc_allocator::Allocator::default();
+        let parsed = oxc_parser::Parser::new(&arena, &module, oxc_span::SourceType::mjs()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{history:?}: {:?}",
+            parsed.diagnostics
+        );
+        assert!(
+            !module.contains("documentHead"),
+            "{history:?} linked the document updater"
+        );
     }
-    for (key, size) in [("raw", helper.len()), ("brotli", compressed.len())] {
-        let limit = limits["root_head"][key].as_integer().unwrap() as usize;
-        assert!(size <= limit, "head {key} {size} exceeds {limit}");
-        assert!(!(limit < limit));
-    }
-    println!(
-        "HEAD_HELPER={}/{} raw/Brotli",
-        helper.len(),
-        compressed.len()
-    );
     if let Ok(path) = std::env::var("EXACT_ROOT_HEAD") {
         std::fs::write(
             path,

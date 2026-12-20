@@ -2,6 +2,7 @@ component App:
   state rows = range(80)
   state subject = ""
   state note = ""
+  state noteSelection = ""
   state code = ""
   state copies = ""
   state events = ""
@@ -44,6 +45,8 @@ component App:
   action editNote(value: string):
     note = value
     events = events + "C"
+  action moved(e: InputEvent):
+    noteSelection = `${e.value} ${e.selectionStart} ${e.selectionEnd}`
   action editCode(value: string):
     code = value
     events = events + "C"
@@ -67,6 +70,10 @@ component App:
       selectText("subject")
     elif keyName == "m":
       selectText("note")
+    elif keyName == "r":
+      selectText("subject")
+      setRangeText("subject", "a🌊z")
+      setRangeText("subject", "🌴", 1, 3, "select")
     else:
       events = events + keyName
   action search:
@@ -110,7 +117,7 @@ component App:
         border-bottom-width=(step == 7 ? 0 : 1), border-bottom-style="solid", border-bottom-color="#ff0000",
         padding-left=(step == 1 ? 15 : 0), padding-right=(step == 1 ? 5 : 0),
         padding-top=(step == 7 ? 0 : step == 1 ? 3 : 8), padding-bottom=(step == 7 ? 0 : step == 1 ? 7 : 8),
-        change=editNote, focus=entered, blur=exited, aria-label="Note", testId="note", width=320, height=(step == 7 ? 0 : 90)
+        change=editNote, selectionchange=moved, focus=entered, blur=exited, aria-label="Note", testId="note", width=320, height=(step == 7 ? 0 : 90)
       )
       input(
         type="password", text-align=(step == 1 ? "center" : "right"), font-family="ui-monospace", font-size=13, caret-color="#fb7125", appearance="none", padding="0px 7px", box-sizing="border-box",
@@ -159,6 +166,7 @@ component App:
       text(preview, testId="preview")
       text(subject, testId="saved-subject")
       text(note, testId="saved-note")
+      text(noteSelection, testId="note-selection")
       list id="messages" virtualized=true listStyle="none" width=320 height=180 estimated-item-height=40 testId="rows":
         for i in rows key=`m${i}`:
           row height=40:

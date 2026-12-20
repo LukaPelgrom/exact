@@ -1,0 +1,22 @@
+use start, stop, samples from "local/recorder"
+
+component App:
+  state message = "Ready"
+  mutation status as shape string then display
+  action display:
+    match status:
+      some(value):
+        message = value
+      none:
+        message = "Request failed"
+  resource latest = samples() as shape string
+  action record:
+    send status = start()
+  action finish:
+    send status = stop()
+  view:
+    column:
+      button "Start" press=record
+      button "Stop" press=finish
+      text (failed(status) ? "Check location access" : message)
+      text latest

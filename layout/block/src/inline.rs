@@ -18,8 +18,9 @@ struct Span {
 }
 pub(crate) struct Paragraph {
     items: Items,
-    minimum_items: Option<Items>,
-    styles: alloc::rc::Rc<Vec<TextStyle>>,
+    minimum_items: Option<Box<Items>>,
+    root_style: TextStyle,
+    styles: Option<alloc::rc::Rc<Vec<TextStyle>>>,
     stack: Vec<Span>,
     atomic: Option<(NodeKey, usize)>,
     shrink: Option<(NodeKey, usize)>,
@@ -41,10 +42,12 @@ pub(crate) struct Paragraph {
     arena: FragmentArena,
     piece_indices: HashMap<NodeKey, u32>,
     prepared: Option<Prepared>,
-    preparing: Option<(
-        Preparation<BatchShaper>,
-        alloc::rc::Rc<crate::shaper::PreparationReply>,
-    )>,
+    preparing: Option<
+        Box<(
+            Preparation<BatchShaper>,
+            alloc::rc::Rc<crate::shaper::PreparationReply>,
+        )>,
+    >,
     job: LineJob,
     min_pass: bool,
     has_varying_atomic: bool,
@@ -87,6 +90,8 @@ pub(crate) struct Paragraph {
     plain_cacheable: bool,
     /// Incremental O(1)-per-node digest of visited text node versions/epochs.
     text_digest: u64,
+    /// Deferred single leaf text node awaiting a `PreparedCoreCache` probe before copying.
+    deferred_text: Option<NodeKey>,
 }
 pub(crate) enum InlineStep {
     Work(FrameStep),
@@ -120,6 +125,7 @@ fn start(f: &mut MeasuredBlockFrame, ctx: &StepContext<'_>, text: Option<NodeKey
         text,
         f.intrinsic(),
         run_index,
+        f.walk().is_empty(),
     );
     if f.intrinsic() {
         p.leading_float_run = core::mem::take(&mut f.float_run);
@@ -180,12 +186,14 @@ impl Paragraph {
         text: Option<NodeKey>,
         intrinsic: bool,
         run_index: u32,
+        walk_empty: bool,
     ) -> Self {
         let mut p = Self {
             items: Preparation::<BatchShaper>::collect_items(ctx.arena.clone()),
             minimum_items: intrinsic
-                .then(|| Preparation::<BatchShaper>::collect_items(ctx.arena.clone())),
-            styles: alloc::rc::Rc::new(vec![baseline(ctx.tree.text_style(ctx.node))]),
+                .then(|| Box::new(Preparation::<BatchShaper>::collect_items(ctx.arena.clone()))),
+            root_style: baseline(ctx.tree.text_style(ctx.node)),
+            styles: None,
             stack: vec![],
             atomic: None,
             shrink: None,
@@ -227,11 +235,38 @@ impl Paragraph {
             run_index,
             plain_cacheable: true,
             text_digest: 0,
+            deferred_text: None,
         };
         if let Some(node) = text {
-            p.anonymous_text(ctx, node);
+            if ctx.inline_cache.is_some()
+                && walk_empty
+                && node == ctx.node
+                && ctx.tree.children(ctx.node).is_empty()
+            {
+                let (s, version, _) = ctx.tree.text_source(node);
+                p.text_digest =
+                    crate::inline_cache::mix_text_node(0, node, ctx.tree.epoch(node), version);
+                p.source = s.len();
+                p.deferred_text = Some(node);
+                p.initialized = true;
+            } else {
+                p.anonymous_text(ctx, node);
+            }
         }
         p
+    }
+    #[inline]
+    fn styles_slice(&self) -> &[TextStyle] {
+        self.styles
+            .as_deref()
+            .map_or(core::slice::from_ref(&self.root_style), Vec::as_slice)
+    }
+    fn styles_mut(&mut self) -> &mut Vec<TextStyle> {
+        let root = &self.root_style;
+        alloc::rc::Rc::make_mut(
+            self.styles
+                .get_or_insert_with(|| alloc::rc::Rc::new(vec![root.clone()])),
+        )
     }
     fn text(&mut self, s: &str, style: usize) {
         self.items.push_text(s, self.source, style);
@@ -247,7 +282,7 @@ impl Paragraph {
         }
     }
     fn bidi(&mut self, ctx: &StepContext<'_>, n: NodeKey, style: usize, opening: bool) {
-        let mode = self.styles[style].unicode_bidi;
+        let mode = self.styles_slice()[style].unicode_bidi;
         let dir = ctx.tree.style(n).writing.direction;
         self.items
             .push_bidi_edge(mode, dir, opening, self.source, style);
@@ -257,16 +292,18 @@ impl Paragraph {
     }
     fn intern_style(&mut self, style: TextStyle, reusable: bool) -> usize {
         if reusable {
-            if self.styles.first() == Some(&style) && !self.box_edges.contains_key(&0) {
+            let styles = self.styles_slice();
+            if styles.first() == Some(&style) && !self.box_edges.contains_key(&0) {
                 return 0;
             }
-            let last = self.styles.len() - 1;
-            if last > 0 && self.styles[last] == style && !self.box_edges.contains_key(&last) {
+            let last = styles.len() - 1;
+            if last > 0 && styles[last] == style && !self.box_edges.contains_key(&last) {
                 return last;
             }
         }
-        let index = self.styles.len();
-        alloc::rc::Rc::make_mut(&mut self.styles).push(style);
+        let styles = self.styles_mut();
+        let index = styles.len();
+        styles.push(style);
         index
     }
 
@@ -358,11 +395,9 @@ impl Paragraph {
             let FrameAnswer::Intrinsic(v) = ctx.child.unwrap().unwrap() else {
                 unreachable!()
             };
-            let (contribution, margins) = f.intrinsic_child_contribution(ctx, n, v)?;
-            let min_outer = contribution.min_content + margins;
-            let max_outer = contribution.max_content + margins;
-            f.intrinsics.min_content = f.intrinsics.min_content.max(min_outer);
-            self.inline_floats.push((at, n, max_outer));
+            let outer = f.intrinsic_child_contribution(ctx, n, v)?;
+            f.intrinsics.min_content = f.intrinsics.min_content.max(outer.min_content);
+            self.inline_floats.push((at, n, outer.max_content));
             return Ok(Some(FrameStep::Continue));
         }
         if let Some(mut float) = self.float.take() {
@@ -382,10 +417,7 @@ impl Paragraph {
                     let sz = ctx.arena.with(id, |frag| {
                         logical::logical_size(parent_writing, frag.size)[0]
                     });
-                    MinMaxSizes {
-                        min_content: sz,
-                        max_content: sz,
-                    }
+                    MinMaxSizes::fixed(sz)
                 }
             };
             let mut space = f.child_space(ctx, n);
@@ -412,47 +444,56 @@ impl Paragraph {
             return Ok(Some(f.ask_box(ctx, n, space)));
         }
         if let Some((n, style)) = self.atomic.take() {
-            let s = ctx.tree.style(n);
-            let parent_writing = ctx.tree.style(ctx.node).writing;
-            let m = sides(s.margin, f.metrics.inner(0), ctx.tree.calc_table())?;
-            let lm = logical::LogicalMargins::from_physical(parent_writing, m);
-            let (w, h, base, min) = match ctx.child.unwrap().expect("completed atomic child answer")
+            let (sizes, h, base) = match ctx.child.unwrap().expect("completed atomic child answer")
             {
                 FrameAnswer::Layout(id) => {
+                    let s = ctx.tree.style(n);
+                    let parent = ctx.tree.style(ctx.node);
+                    let parent_writing = parent.writing;
+                    let m = sides(s.margin, f.metrics.inner(0), ctx.tree.calc_table())?;
+                    let lm = logical::LogicalMargins::from_physical(parent_writing, m);
                     let (frag_size, baselines) = ctx.arena.with(id, |a| (a.size, a.baselines));
                     let [width, height] = logical::logical_size(parent_writing, frag_size);
                     f.hold(ctx, id);
                     self.fragments.insert(n, id);
                     let h = height + lm.block_start + lm.block_end;
-                    let baseline = if logical::is_orthogonal(parent_writing, s.writing) {
-                        None
-                    } else {
+                    let mode = parent_writing.mode;
+                    let baseline = if mode == s.writing.mode && s.overflow == [Overflow::Visible; 2]
+                    {
                         super::alignment_baseline(s.display, baselines)
-                    };
-                    let base = if s.overflow == [Overflow::Visible; 2] {
-                        baseline.map_or(h, |v| lm.block_start + v)
                     } else {
-                        h
+                        None
                     };
-                    (width, h, base, width)
+                    let base = match baseline {
+                        Some(v) => logical::line_offset(mode, h, lm.block_start + v),
+                        None if parent.text_orientation.uses_central_baseline(mode) => {
+                            // The midpoint truncates from the left. Line-over
+                            // is on the right in both vertical writing modes.
+                            h - U::from_raw(h.raw() / 2)
+                        }
+                        None => h,
+                    };
+                    let outer = MinMaxSizes::fixed(width + lm.inline_low + lm.inline_high);
+                    (outer, h, base)
                 }
-                FrameAnswer::Intrinsic(s) => (s.max_content, Z, Z, s.min_content),
+                FrameAnswer::Intrinsic(v) => (f.intrinsic_child_contribution(ctx, n, v)?, Z, Z),
             };
+            let vertical_align = self.styles_slice()[style].vertical_align;
             let kind = |width| ItemKind::AtomicInline {
                 node: n,
-                width: width + lm.inline_low + lm.inline_high,
+                width,
                 height: h,
                 baseline: base,
-                vertical_align: self.styles[style].vertical_align,
+                vertical_align,
                 out_of_flow: false,
             };
             self.items
-                .push(kind(w), self.source..self.source + 1, style);
-            if min != w {
+                .push(kind(sizes.max_content), self.source..self.source + 1, style);
+            if sizes.min_content != sizes.max_content {
                 self.has_varying_atomic = true;
             }
             if let Some(m) = &mut self.minimum_items {
-                m.push(kind(min), self.source..self.source + 1, style)
+                m.push(kind(sizes.min_content), self.source..self.source + 1, style)
             }
             self.source += 1;
         }
@@ -572,6 +613,7 @@ impl Paragraph {
                 Direction::Rtl => sides.right,
             };
             self.bidi(ctx, n, style, true);
+            let box_va = self.styles_slice()[style].vertical_align;
             self.push(
                 ItemKind::InlineBoxStart {
                     node: n,
@@ -580,17 +622,18 @@ impl Paragraph {
                     padding_start: start(p),
                     border_start: start(s.border),
                     margin_start: start(m),
-                    vertical_align: self.styles[style].vertical_align,
+                    vertical_align: box_va,
                     paint_only: culled(ctx, n, p, m)?,
                 },
                 style,
             );
             // vertical-align is not inherited: the box shifts its text.
             let mut text = style;
-            if self.styles[style].vertical_align != VerticalAlign::Baseline {
-                text = self.styles.len();
-                let inherited = baseline(&self.styles[style]);
-                alloc::rc::Rc::make_mut(&mut self.styles).push(inherited);
+            if box_va != VerticalAlign::Baseline {
+                let inherited = baseline(&self.styles_slice()[style]);
+                let styles = self.styles_mut();
+                text = styles.len();
+                styles.push(inherited);
             }
             // An inline box's border box extends its content area by its
             // block-axis padding and border (CSS Inline 3 §5, CSS Overflow 3
@@ -706,24 +749,33 @@ impl Paragraph {
                 Ok(None) => (),
             }
         }
-        if self.configured < self.styles.len() {
+        let style_count = self.styles_slice().len();
+        if self.configured < style_count {
             if self.configured == 0 {
+                let style = ctx.tree.style(ctx.node);
+                self.shaper.vertical_orientation = style
+                    .writing
+                    .mode
+                    .is_vertical()
+                    .then_some(style.text_orientation);
                 self.shaper.services = f.font_services.take();
                 self.shaper.releases = Some(ctx.arena.clone());
             }
             self.configured = self.shaper.configure(
-                &self.styles,
+                self.styles
+                    .as_deref()
+                    .map_or(core::slice::from_ref(&self.root_style), Vec::as_slice),
                 self.configured,
                 f.space.env,
                 ctx.tree.epoch(ctx.node),
             );
-            if self.configured < self.styles.len() {
+            if self.configured < style_count {
                 return InlineStep::Work(FrameStep::Continue);
             }
         }
         if self.waiting {
-            if let Some((_, io)) = &self.preparing {
-                if !io.receive(ctx.shaping) {
+            if let Some(prep) = &self.preparing {
+                if !prep.1.receive(ctx.shaping) {
                     return InlineStep::Work(FrameStep::Continue);
                 }
             } else {
@@ -744,7 +796,7 @@ impl Paragraph {
             let cache_key = self.cache_key(f, ctx);
             if self.preparing.is_none() {
                 if (f.has_content || f.preceding_block)
-                    && self.styles[0]
+                    && self.styles_slice()[0]
                         .properties
                         .as_ref()
                         .is_some_and(|p| p.indent != TextIndent::default())
@@ -771,14 +823,17 @@ impl Paragraph {
                         })
                         .flatten()
                         .filter(|core| {
-                            core.styles.as_slice() == self.styles.as_slice()
+                            core.styles.as_slice() == self.styles_slice()
                                 && core.direction == settings.direction
                                 && core.itemization.boxes.is_empty()
                         })
                 });
                 if let Some(core) = cached {
+                    if self.styles.is_none() {
+                        self.styles = Some(core.styles.clone());
+                    }
                     let resolved = match Prepared::resolve_settings(
-                        &self.styles,
+                        self.styles_slice(),
                         settings,
                         f.metrics.inner(0),
                         Some(ctx.tree.calc_table()),
@@ -796,10 +851,16 @@ impl Paragraph {
                     }
                     let _ = core::mem::take(&mut self.items);
                     let _ = self.minimum_items.take();
+                    self.deferred_text = None;
                     self.prepared = Some(p);
+                } else if let Some(node) = self.deferred_text.take() {
+                    self.source = 0;
+                    self.text_cursor = Some((node, 0, 0));
+                    self.initialized = false;
+                    return InlineStep::Work(FrameStep::Continue);
                 } else {
                     let items = if self.min_pass {
-                        self.minimum_items.take().unwrap()
+                        *self.minimum_items.take().unwrap()
                     } else {
                         core::mem::take(&mut self.items)
                     };
@@ -808,9 +869,14 @@ impl Paragraph {
                         ctx.arena.clone(),
                     ));
                     self.shaper.preparation = Some(io.clone());
+                    let root = &self.root_style;
+                    let styles = self
+                        .styles
+                        .get_or_insert_with(|| alloc::rc::Rc::new(vec![root.clone()]))
+                        .clone();
                     let job = Preparation::new(
                         items,
-                        self.styles.clone(),
+                        styles,
                         settings,
                         core::mem::take(&mut self.shaper),
                         f.metrics.inner(0),
@@ -823,13 +889,13 @@ impl Paragraph {
                         ctx.arena.clone(),
                     );
                     match job {
-                        Ok(job) => self.preparing = Some((job, io)),
+                        Ok(job) => self.preparing = Some(Box::new((job, io))),
                         Err(reason) => return InlineStep::Work(FrameStep::Refuse(reason)),
                     }
                 }
             }
             if self.prepared.is_none() {
-                let (job, io) = self.preparing.as_mut().unwrap();
+                let (job, io) = &mut **self.preparing.as_mut().unwrap();
                 let Ready::Ready(result) = job.step(budget) else {
                     if let Some(request) = io.take_post() {
                         self.waiting = true;
@@ -842,6 +908,9 @@ impl Paragraph {
                     Ok(pair) => pair,
                     Err(reason) => return InlineStep::Work(FrameStep::Refuse(reason)),
                 };
+                if shaper.undefined_metrics {
+                    return InlineStep::Work(UnitDiagnostic::NanInput.into());
+                }
                 self.shaper = shaper;
                 self.shaper.preparation = None;
                 self.piece_indices.reserve(
@@ -892,7 +961,9 @@ impl Paragraph {
             .and_then(|held| held.downcast_ref::<Held>())
             .and_then(|held| held.balance)
             .filter(|_| {
-                !f.intrinsic() && self.styles[0].text_wrap == TextWrap::Balance && rects.is_empty()
+                !f.intrinsic()
+                    && self.styles_slice()[0].text_wrap == TextWrap::Balance
+                    && rects.is_empty()
             });
         let result = if let Some(policy) = policy {
             self.balanced.get_or_insert_with(Default::default).next(
@@ -1027,7 +1098,7 @@ impl Paragraph {
             return None;
         }
         if !self.plain_cacheable
-            || self.styles.len() != 1
+            || self.styles_slice().len() != 1
             || !self.box_edges.is_empty()
             || !self.vertical_calc.is_empty()
             || !self.deferred.is_empty()
@@ -1190,15 +1261,16 @@ impl Drop for Paragraph {
     fn drop(&mut self) {
         self.preparing = None;
         self.prepared = None;
-        if self.styles.len() > 8 {
-            if let Ok(styles) = alloc::rc::Rc::try_unwrap(core::mem::replace(
-                &mut self.styles,
-                alloc::rc::Rc::new(Vec::new()),
-            )) {
-                self.arena.retire_values(styles);
+        if let Some(styles) = self.styles.take() {
+            if styles.len() > 8 {
+                if let Ok(styles) = alloc::rc::Rc::try_unwrap(styles) {
+                    self.arena.retire_values(styles);
+                }
             }
         }
-        self.arena
-            .retire_values(core::mem::take(&mut self.fragments));
+        if !self.fragments.is_empty() {
+            self.arena
+                .retire_values(core::mem::take(&mut self.fragments));
+        }
     }
 }

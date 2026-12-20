@@ -520,6 +520,7 @@ fn android_quiet_scroll_wake_and_seeded_regression() {
         seed_err.contains("quiet scroll woke the engine"),
         "unexpected seeded refusal diagnostic: {seed_err}"
     );
+    eprintln!();
     eprintln!("seed refused: android-quiet-scroll-wake :: {seed_err}");
     assert_eq!(SEED_NAME, "android-quiet-scroll-wake");
 }

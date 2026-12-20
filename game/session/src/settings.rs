@@ -1,7 +1,71 @@
 //! Player-owned settings kept outside the world, its save and its hash.
 use crate::{refusal, Bindings, Refusal, Session};
+use exact_game_core::Player;
+use exact_game_input::BindingError;
 
 const MAGIC: &[u8; 9] = b"EXACT3PS\x01";
+const UNBOUND: &str = "#unbound";
+
+/// A player and the name of an action or axis.
+pub(crate) type Target = (Player, String);
+
+fn targets(bindings: &Bindings) -> Vec<Target> {
+    let mut targets = vec![];
+    bindings.each(|player, name, _, _| targets.push((player, name.to_owned())));
+    targets
+}
+
+/// An older reader treats removal records as comments in the bindings text.
+/// Changing the header would make that reader discard the entire saved world.
+fn removals(text: &str, bindings: &Bindings) -> Result<Vec<Target>, Refusal> {
+    let bad = |why: &str| refusal::settings_invalid(why.into());
+    let mut removed = Vec::new();
+    for row in text.lines().filter_map(|line| line.strip_prefix(UNBOUND)) {
+        let (player, name) = row
+            .strip_prefix(" p")
+            .and_then(|row| row.split_once(' '))
+            .ok_or_else(|| bad("an unbound target needs a player and a name"))?;
+        let player = Player(
+            player
+                .parse()
+                .map_err(|_| bad("invalid player in unbound target"))?,
+        );
+        Bindings::check_target(name).map_err(|_| bad("invalid name in unbound target"))?;
+        let target = (player, name.to_owned());
+        if removed.last().is_some_and(|last| *last >= target) {
+            return Err(bad("unbound targets are not in ascending order"));
+        }
+        removed.push(target);
+    }
+    if !removed.is_empty() {
+        let mut overlap = false;
+        bindings.each(|player, name, _, _| {
+            overlap |= removed
+                .binary_search_by(|(p, n)| (*p, n.as_str()).cmp(&(player, name)))
+                .is_ok();
+        });
+        if overlap {
+            return Err(bad("an unbound target is also bound"));
+        }
+    }
+    Ok(removed)
+}
+
+/// A target stays removed until the player assigns a control to it again.
+pub(crate) fn unbound_after(
+    removed: &[Target],
+    current: &Bindings,
+    next: &Bindings,
+) -> Vec<Target> {
+    let mut unbound = targets(current);
+    unbound.extend_from_slice(removed);
+    unbound.sort_unstable();
+    unbound.dedup();
+    let mut bound = targets(next);
+    bound.sort_unstable();
+    unbound.retain(|target| bound.binary_search(target).is_err());
+    unbound
+}
 
 /// A bus volume in thousandths, independent of simulation state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,18 +74,21 @@ pub struct Volume {
     pub level: u16,
 }
 
-/// The bindings a player changed and bus volumes, restored before the first tick.
+/// A player's whole bindings table, the targets the player removed from it and
+/// the bus volumes, restored before the first tick.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerSettings {
     bindings: Option<Bindings>,
     volumes: Vec<Volume>,
+    // Sorted and distinct, and none is in `bindings`.
+    unbound: Vec<Target>,
 }
 
 impl PlayerSettings {
     pub fn new(bindings: Option<Bindings>) -> Self {
         Self {
             bindings,
-            volumes: vec![],
+            ..Self::default()
         }
     }
 
@@ -46,8 +113,78 @@ impl PlayerSettings {
         Ok(())
     }
 
+    /// Add free controls for new actions and axes, preserving player choices.
+    /// Report each conflict and each target whose kind changed.
+    pub fn add_stated(&mut self, stated: &Bindings) -> Vec<String> {
+        let Some(kept) = &mut self.bindings else {
+            self.bindings = Some(stated.clone());
+            return vec![];
+        };
+        if kept == stated {
+            return vec![];
+        }
+        // Test against the original table so the first key added for a new
+        // action does not exclude its other keys.
+        let mut old = vec![];
+        kept.each(|player, name, _, shaping| {
+            old.push(((player, name.to_owned()), shaping.is_some()));
+        });
+        old.sort_unstable();
+        let mut left = vec![];
+        stated.each(|player, name, controls, shaping| {
+            let compare = |(p, n): &Target| (*p, n.as_str()).cmp(&(player, name));
+            if let Ok(i) = old.binary_search_by(|(target, _)| compare(target)) {
+                let axis = old[i].1;
+                if shaping.is_some() == axis {
+                    return;
+                }
+                let kind = |axis| if axis { "an axis" } else { "an action" };
+                let line = format!(
+                    "p{} `{name}` is stated as {} and kept as {}, so it is not added; fix: state it under a new name",
+                    player.0,
+                    kind(shaping.is_some()),
+                    kind(axis)
+                );
+                if !left.contains(&line) {
+                    left.push(line);
+                }
+                return;
+            }
+            if self.unbound.binary_search_by(compare).is_ok() {
+                return;
+            }
+            let added = match (controls, shaping) {
+                (&[up, down, left, right], Some(shaping)) => {
+                    kept.bind_composite(player, name, [up, down, left, right], shaping)
+                }
+                (_, Some(shaping)) => kept.bind_axis(player, name, controls[0], shaping),
+                (_, None) => kept.bind_action(player, name, controls[0]),
+            };
+            let why = match added.map(drop) {
+                Ok(()) => return,
+                Err(BindingError::Ambiguous(_, a, of_a, b, of_b)) => {
+                    let (control, other) = if of_a == name { (b, of_b) } else { (a, of_a) };
+                    format!("the kept bindings give `{control}` to `{other}`; fix: rebind `{other}` to free `{control}`, or state `{name}` on another control")
+                }
+                Err(error) => error.to_string(),
+            };
+            let controls = controls.join("/");
+            left.push(format!(
+                "p{} `{name}` is not bound to `{controls}`: {why}",
+                player.0
+            ));
+        });
+        left
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let text = self.bindings.as_ref().map(Bindings::to_text);
+        use std::fmt::Write;
+        let mut text = self.bindings.as_ref().map(Bindings::to_text);
+        if let Some(text) = &mut text {
+            for (player, name) in &self.unbound {
+                writeln!(text, "{UNBOUND} p{} {name}", player.0).unwrap();
+            }
+        }
         let binding = text.as_deref().unwrap_or("").as_bytes();
         let mut bytes =
             Vec::with_capacity(MAGIC.len() + 10 + binding.len() + self.volumes.len() * 10);
@@ -94,6 +231,9 @@ impl PlayerSettings {
             return Err(bad("the volume count exceeds the bytes left"));
         }
         let mut settings = Self::new(bindings);
+        if let Some(bindings) = &settings.bindings {
+            settings.unbound = removals(text, bindings)?;
+        }
         for _ in 0..count {
             let bus = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
             let level = u16::from_le_bytes(take(&mut at, 2)?.try_into().unwrap());
@@ -109,14 +249,10 @@ impl PlayerSettings {
 impl<V: crate::ViewStorage> Session<V> {
     /// Restores player settings before input or a tick is admitted.
     pub fn restore_settings(&mut self, settings: PlayerSettings) -> Result<(), Refusal> {
-        let PlayerSettings { bindings, volumes } = settings;
-        if let Some(bindings) = bindings {
-            match self.settings_bindings().is_some() {
-                true => self.rebind(bindings)?,
-                false => self.devices(bindings)?,
-            }
+        if let Some(bindings) = settings.bindings {
+            self.restore_bindings(bindings, settings.unbound)?;
         }
-        self.volumes = volumes;
+        self.volumes = settings.volumes;
         Ok(())
     }
 
@@ -132,9 +268,11 @@ impl<V: crate::ViewStorage> Session<V> {
 
     /// The current player settings, separate from the simulation.
     pub fn settings(&self) -> PlayerSettings {
+        let (bindings, unbound) = self.settings_bindings();
         PlayerSettings {
-            bindings: self.settings_bindings(),
+            bindings,
             volumes: self.volumes.clone(),
+            unbound,
         }
     }
 }

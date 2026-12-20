@@ -203,6 +203,28 @@ describe("@exact/sign-in web adapters (P9 slices + combined)", () => {
     spoof.destroy();
   });
 
+  test("a person who leaves Apple's popup cancels the sign-in; another SDK error passes through", async () => {
+    // Sign in with Apple JS rejects with a plain `SignInErrorI`: `{ error }`, no `code`.
+    let reason;
+    const session = createAppleSignInSession({
+      appleClientId: "com.exact.notes",
+      allowedOrigin: "https://app.exact.example",
+      window: {
+        location: { origin: "https://app.exact.example" },
+        AppleID: { auth: { signIn: () => Promise.reject(reason) } },
+      },
+    });
+    for (const error of ["popup_closed_by_user", "user_cancelled_authorize"]) {
+      reason = { error };
+      await expect(session.signInWithApple({ nonce: "fresh-web-nonce-0123456789" })).rejects.toMatchObject({
+        code: "Cancelled",
+      });
+    }
+    reason = { error: "invalid_client" };
+    await expect(session.signInWithApple({ nonce: "fresh-web-nonce-0123456789" })).rejects.toBe(reason);
+    session.destroy();
+  });
+
   test("seeded: Google prompt dismissal settles and a retry can start; destroy settles a hung attempt", async () => {
     const rawNonce = "fresh-web-nonce-gis-0123456789";
     let config;

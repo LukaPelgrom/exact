@@ -108,10 +108,15 @@ impl StagedResources {
 }
 macro_rules! access {
     ($name:ident,$kind:ident,$variant:ident,$t:ty) => {
+        #[inline]
         pub fn $name(&self, index: u32) -> &$t {
             let key = (Kind::$kind as u32, index);
-            let Object::$variant(value) = self.staged.get(&key).unwrap_or_else(|| &self.live[&key])
-            else {
+            let object = if self.staged.is_empty() {
+                &self.live[&key]
+            } else {
+                self.staged.get(&key).unwrap_or_else(|| &self.live[&key])
+            };
+            let Object::$variant(value) = object else {
                 unreachable!("validated resource kind")
             };
             value
@@ -387,7 +392,7 @@ impl MetalDevice {
     ) -> Result<(), Refusal> {
         let archive = self.archive.as_ref();
         let parallel = pending.len() > 1 && !matches!(archive, Some(archive::Archive::Loaded(..)));
-        let mut waiting = Vec::new();
+        let mut waiting = Vec::with_capacity(if parallel { pending.len() } else { 0 });
         let mut failure = None;
         for (command_index, id, prepared) in pending.drain(..) {
             let prepared = match prepared {
@@ -477,7 +482,7 @@ fn prepare_pipeline(
     count: &mut MetalCounters,
 ) -> Result<PreparedPipeline, String> {
     let desc = ffi::pipeline_descriptor()?;
-    let mut stages = Vec::new();
+    let mut stages = Vec::with_capacity(1 + usize::from(d.fragment_entry.is_some()));
     for (stage, range) in [
         (Stages::Vertex, Some(d.vertex_entry)),
         (Stages::Fragment, d.fragment_entry),

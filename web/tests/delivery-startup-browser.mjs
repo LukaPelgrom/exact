@@ -5,15 +5,13 @@ import {join} from 'node:path';
 import {cdpBrowser, suiteBrowser} from '../../tools/browser/launch.mjs';
 import {fixtureReady, stableScroll} from './support/browser.mjs';
 import {withoutStartupRefusal} from './support/reply-script.mjs';
+import {routeScripts} from './support/route-scripts.mjs';
+import {once} from './support/differential.mjs';
 import {firstCaptureTests} from './delivery-first-capture.mjs';
 import './delivery-cold-scroll-browser.test.mjs';
 
 const modes = ['release', 'development'];
 const read = id => `document.querySelector('[data-testid="${id}"]:not([inert] *)')`;
-function once(text, anchor, replacement) {
-  expect(text.split(anchor).length - 1, anchor).toBe(1);
-  return text.replace(anchor, () => replacement);
-}
 function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeClock, dropKeys, countScroll, countHold}) {
   const stats = self.startup = {order: [], boundaries: [], requests: [], replies: [], aborts: [], clicks: [], errors: [],
     decodes:0, tasks:0, scheduled:0, identity:crypto.randomUUID(), shown:[]};
@@ -47,7 +45,11 @@ function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeC
   if (dropKeys) addEventListener('keydown', event => {
     if (event.key === 'ArrowRight') event.stopImmediatePropagation();
   }, true);
-  self.beforeActivation = () => {
+  self.beforeActivation = deferred => {
+    // Wake the deferred script with a press while the launch reply is held.
+    if (deferred && hold && !preAdopt) addEventListener('DOMContentLoaded', () => {
+      find('mark').dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));
+    });
     const saved = sessionStorage.getItem('startup-record');
     if (saved) navigation.updateCurrentEntry({state:JSON.parse(saved)});
     if (historyGap) {
@@ -108,7 +110,8 @@ function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeC
         if (run.name === 'open') stats.boundaries.push(!!find('mark')?.onclick);
         run(...args);
       };
-      if (run.name === 'open' && !delay && (preAdopt && stats.scheduled === 1 || hold && stats.scheduled === 2)) {
+      const transport = deferred ? 1 : 2;
+      if (run.name === 'open' && !delay && (preAdopt && stats.scheduled === 1 || hold && stats.scheduled === transport)) {
         stats.resume = () => nativeTimer(() => {
           stats.tasks++;
           invoke();
@@ -136,7 +139,8 @@ function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeC
     if (new URL(url, location.href).hostname !== 'delivery.example') return send(url, options);
     const path = new URL(url).pathname;
     if (journal) stats.markAtDispatch = find('marked').textContent;
-    stats.requests.push([path, !!document.currentScript?.hasAttribute('data-exact-route-requests')]);
+    const early = !!document.currentScript?.hasAttribute('data-exact-route-requests');
+    stats.requests.push([path, early]);
     stats.order.push(['transport', !!find('mark')?.onclick]);
     options.signal.addEventListener('abort', () => stats.aborts.push(path), {once: true});
     if (path === throwPath) {
@@ -144,12 +148,8 @@ function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeC
       new Request('http://[');
     }
     return send('/reply' + path, options).then(response => {
-      const text = response.text.bind(response);
-      response.text = async () => {
-        const body = await text();
-        stats.replies.push(path);
-        return body;
-      };
+      // The launch task can read a stream or leave it untouched until adoption.
+      if (early) response.clone().arrayBuffer().then(() => stats.replies.push(path), () => stats.networkError = path);
       return response;
     }, error => {
       stats.networkError = path;
@@ -158,12 +158,9 @@ function observe({hold, preAdopt, dropTap, throwPath, journal, historyGap, fakeC
   };
 }
 function checkOrSeed(check, seed, failure) {
-  if (seed) {
-    expect(check).toThrow(failure);
-    console.log('COLD_SHELL_SEED ' + failure);
-  } else {
-    check();
-  }
+  if (!seed) return check();
+  expect(check).toThrow(failure);
+  console.log('COLD_SHELL_SEED ' + failure);
 }
 const pause = 'cold=startupBoundary();';
 const current = "if(!startupAccepts(entry))return;";
@@ -171,10 +168,11 @@ const earlyTake = 'launch?.take(entry.resource,request,forced,routeTop()[2])';
 const journalTurn = 'if(cacheUndo){queueMicrotask(()=>turn(body));return;}';
 const badStatus = 'if(reply.status<200||reply.status>=300)';
 const seeds = {
-  statusOnly: html => once(html, current, "if(entry.status!=='Pending')return;"),
+  statusOnly: html => once(once(html, 'function release(){', 'function release(){if(resources[0].failed)return;'),
+    current, "if(entry.status!=='Pending')return;"),
   lateJournal: html => once(html, journalTurn, journalTurn.replace('queueMicrotask', 'setTimeout')),
-  wrongEntry: html => once(html, current,
-    "if(held){held.reply.then(reply=>complete(resources[entry.resource].active.capability,reply));return;}" + current),
+  wrongEntry: html => once(once(html, 'if(held)entry.controller=held.controller;', ''), current,
+    "if(held)return sendRequest(resources[entry.resource].active,referrer,held);" + current),
   inline: html => once(html, pause, ''),
   cancelled: html => once(html, current, ''),
   unclaimed: html => once(html, earlyTake, earlyTake.replace('request,forced,', 'request,true,')),
@@ -227,9 +225,8 @@ const seeds = {
   missingExit: html => once(html, "addEventListener('pagehide',pageExit);", ''),
 };
 function refuseFirst(html) {
-  const turn = 'function turn(body,retry){';
-  return once(html, turn, turn +
-    'const change=body;body=()=>{change();if(startup.refuse)throw Error("first turn refused");};');
+  return once(html, /function turn\(body(?:,retry)?\)\{/,
+    '$&const change=body;body=()=>{change();if(startup.refuse)throw Error("first turn refused");};');
 }
 function gapPublication(html) {
   // Let the browser parse and operate on the trunk document before its inline script runs.
@@ -242,12 +239,29 @@ function gapPublication(html) {
     'const script=document.createElement("script");script.textContent=' + script +
     ';document.body.append(script);};document.currentScript.remove();' + html.slice(end);
 }
-function beforeActivation(html, seed, countAdoption = false) {
-  if (typeof seed === 'function') html = seed(html);
-  else if (seed && seeds[seed]) html = seeds[seed](html);
-  if (countAdoption) html = once(html, 'function activate(){try{',
-    'function activate(){startup.adoption=(startup.adoption??0)+1;try{');
-  return once(html, '<script>(()=>{', '<script>(()=>{beforeActivation();');
+function startupSite(dir, path, seed, countAdoption, {trunk, countHold} = {}) {
+  const scripts = routeScripts();
+  const read = file => readFileSync(join(dir, file), 'utf8');
+  const observe = html => once(html, /<script>(?=[({])/, `<script>beforeActivation(${html.includes('<script defer src=')});`);
+  let html = read(path.startsWith('/arrivals/') ? 'routes/1.html' : 'index.html');
+  if (['refuseFirst', 'silentFirst'].includes(seed)) html = scripts.edit(dir, html, refuseFirst);
+  if (countHold) {
+    const first = "if(turn(()=>{})==='CommitRefused')throw turn.error;";
+    html = once(html, first, first + 'writeRecord({holdWitness:true});');
+  }
+  if (trunk) html = gapPublication(html);
+  else {
+    const change = typeof seed === 'function' ? seed : seeds[seed];
+    html = seed === 'missingExit' ? change(html) : scripts.edit(dir, html, change);
+    if (countAdoption) html = once(html, 'function activate(){try{',
+      'function activate(){startup.adoption=(startup.adoption??0)+1;try{');
+    html = observe(html);
+  }
+  return pathname => {
+    if (pathname.startsWith('/regions/')) return scripts.region(dir, pathname);
+    const body = pathname === '/other' ? observe(read('other/index.html')) : html;
+    return new Response(body, {headers:{'content-type':'text/html'}});
+  };
 }
 
 describe('cold shell', () => {
@@ -274,8 +288,7 @@ describe('cold shell', () => {
     hold = false, preAdopt = false, path = '/', seed, leave = false, variant = '', throwPath, networkFailure, journal, historyGap, background = false, countAdoption = false,
   }, run) {
     const received = [];
-    const file = path.startsWith('/arrivals/') ? 'routes/1.html' : 'index.html';
-    const html = beforeActivation(readFileSync(join(output, variant, mode, file), 'utf8'), seed, countAdoption);
+    const serve = startupSite(join(output, variant, mode), path, seed, countAdoption);
     const server = Bun.serve({hostname:'127.0.0.1', port:0, fetch(request) {
       const path = new URL(request.url).pathname;
       if (path.startsWith('/reply/')) {
@@ -284,10 +297,7 @@ describe('cold shell', () => {
             {status, headers:{'cache-control':'no-store'}}));
         }}));
       }
-      const body = path === '/other'
-        ? beforeActivation(readFileSync(join(output, variant, mode, 'other/index.html'), 'utf8'))
-        : html;
-      return new Response(body, {headers:{'content-type':'text/html'}});
+      return serve(path);
     }});
     const outside = leave && Bun.serve({hostname:'127.0.0.1', port:0, fetch() {
       return new Response('<!doctype html><title>Outside page</title><p>Outside page</p>',
@@ -374,16 +384,9 @@ describe('cold shell', () => {
     variant = 'inputs', path = '/', seed, hold, historyGap, fakeClock, dropKeys, holdReply,
     gap, cold, holdNavigation, outsideFirst, countScroll, countAdoption, countHold, observeHold,
   }, run) {
-    const file = path.startsWith('/arrivals/') ? 'routes/1.html' : 'index.html';
-    const product = name => readFileSync(join(output, variant, mode, name), 'utf8');
     const baseline = gap && process.env.EXACT_STARTUP_BASELINE;
-    let publication = ['refuseFirst', 'silentFirst'].includes(seed) ? refuseFirst(product(file)) : product(file);
-    if (countHold) {
-      const first = "if(turn(()=>{})==='CommitRefused')throw turn.error;";
-      publication = once(publication, first, first + 'writeRecord({holdWitness:true});');
-    }
-    const html = baseline === 'trunk' && !cold
-      ? gapPublication(publication) : beforeActivation(publication, seed, countAdoption);
+    const serve = startupSite(join(output, variant, mode), path, seed, countAdoption,
+      {trunk:baseline === 'trunk' && !cold, countHold});
     const replies = [];
     let departure, nativeRequest;
     const server = Bun.serve({hostname:'127.0.0.1', port:0, idleTimeout:30, fetch(request) {
@@ -398,8 +401,7 @@ describe('cold shell', () => {
         return new Promise(resolve => replies.push(() => resolve(response)));
       }
       if (pathname === '/outside') return new Response('<p>Outside</p>', {headers:{'content-type':'text/html'}});
-      const body = pathname === '/other' ? beforeActivation(product('other/index.html')) : html;
-      const document = new Response(body, {headers:{'content-type':'text/html'}});
+      const document = serve(pathname);
       if (holdNavigation && pathname === '/other') return new Promise(resolve => {
         nativeRequest = (status = 200) => resolve(status === 200 ? document : new Response(null, {status}));
       });
@@ -1078,10 +1080,13 @@ describe('cold shell', () => {
       }
     }, 25000);
 
-    test(`${mode} queues first transport after a page task with live shell controls`, async () => {
-      for (const [seed, size] of [[undefined, 3], [undefined, 24], ['inline', 3]]) {
-        await journey(mode, {seed}, async ({page, receipt, wait, received}) => {
+    const markers = ['marker-state', 'marker-id', 'marker-comparison', 'marker-caption'];
+    const cases = [{size:3}, {size:24}, {seed:'inline'}, ...markers.map(variant => ({variant}))];
+    for (const {seed, size = 3, variant} of cases) {
+      test(`${mode} queues first transport after a page task with live shell controls (${variant || seed || size})`, async () => {
+        await journey(mode, {seed, variant}, async ({page, receipt, wait, received}) => {
           const request = await receipt(0);
+          expect(request.path).toBe('/reply/inventory');
           await wait('page task', "startup.order.some(([kind])=>kind==='between')");
           const order = await page.evaluate('startup.order');
           expect(await page.evaluate('startup.cold')).toEqual(['0', false, false]);
@@ -1094,11 +1099,11 @@ describe('cold shell', () => {
           expect(await page.evaluate('document.querySelectorAll(\'[data-testid^="row-"]\').length')).toBe(size);
           expect(await page.evaluate('startup.decodes')).toBe(1);
           expect(received).toHaveLength(1);
-          if (!seed) console.log(`COLD_SHELL_LAW ${mode} entries=1 timers=2 starts=1 decodes=1 rows=${size} ms=${
+          if (!seed && !variant) console.log(`COLD_SHELL_LAW ${mode} entries=1 timers=2 starts=1 decodes=1 rows=${size} ms=${
             (await page.evaluate('performance.now()-startup.activationAt')).toFixed(1)}`);
         });
-      }
-    }, 25000);
+      }, 25000);
+    }
 
     test(`${mode} answers a trusted press once while the transport task is held`, async () => {
       for (const seed of [undefined, 'tap']) {
@@ -1176,6 +1181,9 @@ describe('cold shell', () => {
           expect(blocker.path).toBe('/reply/arrival/blocker');
           blocker.reply();
           await wait('failed blocker after a refused view', `${read('gate-state')}?.textContent === 'Failed'`);
+          if (mode === 'development') {
+            expect(await page.evaluate('document.body.exact.status(0)')).toBe(seed ? 'Pending' : 'Cancelled');
+          }
           await page.evaluate('startup.resume()');
           await settle();
           const requests = await page.evaluate('startup.requests.map(([path])=>path)');
@@ -1248,6 +1256,7 @@ describe('cold shell', () => {
       let witness;
       const server = Bun.serve({hostname:'127.0.0.1', port:0, async fetch(request) {
         const path = new URL(request.url).pathname;
+        if (path.startsWith('/regions/')) return routeScripts().region(join(output, mode), path);
         if (path === '/witness') {
           witness = await request.json();
           return new Response();
@@ -1256,10 +1265,9 @@ describe('cold shell', () => {
           attempts.push(path);
           return Response.json({rows:[{id:0, label:'Item 0'}]});
         }
-        const body = path === '/trigger'
+        return new Response(path === '/trigger'
           ? '<script type="speculationrules">{"prerender":[{"source":"list","urls":["/"]}]}</script>'
-          : html;
-        return new Response(body, {headers:{'content-type':'text/html'}});
+          : html, {headers:{'content-type':'text/html'}});
       }});
       // Attaching a page debugger causes Chromium to refuse prerendering.
       const {targetId} = await browser.cdp.send('Target.createTarget', {
@@ -1470,9 +1478,9 @@ describe('cold shell', () => {
     }, 25000);
 
     test(`${mode} mounts retry on HTTP refusal and commits the retry once`, async () => {
-      for (const seed of [undefined, 'http']) {
-        await journey(mode, {seed}, async ({page, received, click, receipt, wait, settle}) => {
-          (await receipt(0)).reply(503);
+      for (const [seed, variant] of [[], ['http'], [undefined, 'marker-failure']]) {
+        await journey(mode, {seed, variant}, async ({page, received, click, receipt, wait, settle}) => {
+          (await receipt(0)).reply(variant ? 404 : 503);
           await wait('HTTP refusal settled', `!!${read('retry')} || !!${read('row-0')}`);
           const refused = await page.evaluate(`[!!${read('retry')}, !!${read('row-0')}]`);
           checkOrSeed(() => expect(refused, 'HTTP refusal shows retry').toEqual([true, false]),

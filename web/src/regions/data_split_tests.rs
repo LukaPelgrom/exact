@@ -12,6 +12,51 @@ const ROUTED: &str = "apps/web-fixture/routes";
 const READ: &str = "web/tests/route-loading/read-routes";
 const STACK_ROUTES: &str = "web/tests/route-loading/stack-routes";
 
+#[test]
+fn the_activation_range_must_include_both_script_boundaries() {
+    let html = format!("{}'é'{}", crate::expr::SCRIPT_START, super::SCRIPT_END);
+    let read = |range| super::activation_body(html.as_bytes(), range, "index.html");
+    assert_eq!(read(0..html.len()).unwrap(), "'é'");
+    for range in [1..html.len(), 0..html.len() - 1, 0..html.len() + 1] {
+        assert!(read(range).unwrap_err().contains("index.html"));
+    }
+}
+
+#[test]
+fn only_a_moved_view_needs_the_arrival_guard() {
+    let hook = "/*split-blur{*/turn.receive=/*}split-blur*/";
+    let label = format!("const label={hook:?};");
+    let source = format!("{label}{hook}()=>0;");
+    for moved in [false, true] {
+        let read = super::select_waits(&source, moved).unwrap();
+        let prefix = if moved { "turn.receive=" } else { "" };
+        assert_eq!(read, format!("{label}{prefix}()=>0;"));
+    }
+    let broken = source.replace("/*}split-blur*/", "");
+    assert_eq!(
+        super::select_waits(&broken, false).unwrap_err(),
+        "Missing end of split-blur"
+    );
+}
+
+#[test]
+fn field_retries_survive_only_in_the_shared_runtime_of_a_moved_view() {
+    let entry = include_str!("../route-turn-entry.js");
+    let body = format!("function turn(){{{entry}}}");
+    let plain = crate::routes::split_hooks(&body, false);
+    let deferred = crate::routes::split_hooks(&body, true);
+    let inline = super::select_waits(&deferred, false).unwrap();
+    assert_eq!(inline, plain);
+    assert!(!inline.contains("routeBlur.pending"));
+    let moved = super::select_waits(&deferred, true).unwrap();
+    assert!(moved.contains("routeBlur.pending"));
+    assert!(moved.contains("routeBlur.steps.push"));
+    for source in [inline, moved] {
+        assert_eq!(source.matches("return routeReceive(arguments)").count(), 1);
+        assert!(!source.contains("split-blur"));
+    }
+}
+
 fn publish(app: &str, cold: ColdEntries, work: PublicationWork) -> (Envelope, tempfile::TempDir) {
     publish_at(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(app),
@@ -97,7 +142,12 @@ fn library_of(runtime: &str) -> Option<&str> {
 /// The top-level statements of an activation body.
 fn statements(body: &str) -> Vec<String> {
     let module = format!("export default function(regionScript){{{body}}}");
-    super::super::data_library::statement_texts(&module).unwrap()
+    let activation = super::super::data_library::read(&module).unwrap();
+    activation
+        .statements
+        .iter()
+        .map(|s| activation.text(s).to_owned())
+        .collect()
 }
 
 /// `text` with each read through a handle written back as the plain name it replaced:
@@ -182,9 +232,14 @@ fn data_split_failures(result: &Envelope, out: &Path) -> Result<Reading, Vec<Str
                 .into_iter()
                 .filter(|statement| statement.len() >= 64)
                 .collect();
-            for url in templates.values() {
+            for (name, url) in &templates {
                 let module = String::from_utf8(read(url)).unwrap();
-                if !module.starts_with("export default function(regionScript,regionLibrary){") {
+                let export = if name.starts_with("$group:") {
+                    super::super::data_arms::ARM_EXPORT
+                } else {
+                    "export default function(regionScript,regionLibrary){"
+                };
+                if !module.starts_with(export) {
                     failures.push(format!("{url} does not receive the shared library"));
                 }
                 if shared
@@ -278,7 +333,11 @@ fn data_split_failures(result: &Envelope, out: &Path) -> Result<Reading, Vec<Str
         Ok(Reading {
             documents: entries.len(),
             modules: modules.len(),
-            views: super::super::data_arms::armed(&runtime),
+            views: runtime
+                .split("(...a){return regionArm(\"")
+                .skip(1)
+                .map(|rest| rest.split_once('"').unwrap().0.to_owned())
+                .collect(),
         })
     } else {
         Err(failures)
@@ -592,6 +651,61 @@ fn cold_home(app: &str, work: PublicationWork) -> (String, BTreeMap<String, Stri
         .iter()
         .map(|(route, path)| (route.clone(), read(path)));
     (cold.concat(), modules.collect())
+}
+
+#[test]
+fn local_state_routes_leave_other_screens_out_of_the_cold_load() {
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(
+        app.path().join("app.json"),
+        r#"{"app":{"id":"test.local.routes","name":"Routes"}}"#,
+    )
+    .unwrap();
+    let mut source = String::from("routes nav:\n  home \"/\" render=client\n");
+    for i in 1..8 {
+        source.push_str(&format!("  page{i} \"/page{i}\" render=client\n"));
+    }
+    source.push_str(
+        r#"component App:
+  state count = 0
+  action increment:
+    count = count + 1
+  action visit(url: string):
+    nav = push(nav, url)
+  view:
+    main navigationKey=top(nav).id.toString() navigate=visit:
+      button count.toString() press=increment
+      button "Next" press=visit("/page1")
+      if top(nav).name == "home":
+        text "Welcome"
+"#,
+    );
+    for i in 1..8 {
+        source.push_str(&format!("      if top(nav).name == \"page{i}\":\n"));
+        for row in 0..20 {
+            source.push_str(&format!("        text \"Screen {i} row {row}\"\n"));
+        }
+    }
+    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    let (cold, modules) = cold_home(app.path().to_str().unwrap(), Default::default());
+    assert!(!cold.contains("Screen "), "home fetches another screen");
+    assert!(cold.contains("routeRows"));
+    for i in 1..8 {
+        let module = &modules[&format!("page{i}")];
+        assert!(module.contains(&format!("Screen {i} row 0")));
+        assert_eq!(module.matches("Screen ").count(), 20);
+        assert!(!module.contains("routeRows"), "page {i} repeats the router");
+    }
+}
+
+#[test]
+fn shared_start_keeps_global_reads_outside_the_loaders_scope() {
+    let start = "export default function(regionScript,regionLibrary){regionModule(regionScript)}";
+    let mut modules = BTreeMap::from([("home", start.to_owned()), ("item", start.to_owned())]);
+    let mut library = String::new();
+    super::share_start(&mut library, &mut modules).unwrap();
+    assert!(library.is_empty());
+    assert!(modules.values().all(|module| module == start));
 }
 
 /// A route drawn by two separate branches draws both from its module: neither is in what a
@@ -1088,4 +1202,94 @@ component App
         gates(&visible).is_empty(),
         "an ordinary list shows every visit"
     );
+}
+
+#[test]
+fn derived_guards_share_one_authenticated_view_only_on_matching_routes() {
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(
+        app.path().join("app.json"),
+        r#"{"app":{"id":"test.group.routes","name":"Tools"}}"#,
+    )
+    .unwrap();
+    let mut source = String::from(
+        r#"routes nav:
+  home "/" render=build
+  research "/research" render=build
+  appraisal "/appraisal" render=build
+  bulkResults "/bulk" render=build
+  generator "/generator" render=build
+  extensions "/extensions" render=build
+  other "/other" render=build
+  extra "/extra" render=build
+component App:
+  state open = false
+  derive page = top(nav).name
+  derive tool = page.endsWith("Results") ? page.slice(0, -7) : page
+  derive valuation = page == "research" || page == "appraisal"
+  action toggle:
+    open = !open
+  action visit(url: string):
+    open = true
+    nav = push(nav, url)
+  view:
+    column:
+      text searchParam(top(nav), "q")
+      link href="/bulk" press=visit("/bulk"):
+        text "Bulk"
+      button "Open" press=toggle
+      button "Research" press=visit("/research")
+      if valuation:
+"#,
+    );
+    for (guard, marker, rows) in [
+        ("", "Valuation", 320),
+        (
+            r#"(page == "appraisal" || page == "research") && open"#,
+            "Details",
+            20,
+        ),
+        (r#"tool == "bulk""#, "Batch", 20),
+        (r#"page == "home" || open"#, "Unrestricted", 20),
+        (r#"page != "bulkResults""#, "Common", 320),
+        (r#"page == "other" || page == "extra""#, "Small group", 20),
+    ] {
+        if !guard.is_empty() {
+            source.push_str(&format!("      if {guard}:\n"));
+        }
+        for row in 0..rows {
+            source.push_str(&format!(
+                "        text \"{marker} workspace entry number {row}\"\n"
+            ));
+        }
+    }
+    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    let (result, temp) = publish_at(app.path(), ColdEntries::Automatic, Default::default());
+    let out = site(&temp);
+    let reading = data_split_failures(&result, &out).unwrap();
+    let group = "$group:appraisal+research";
+    assert_eq!(
+        reading.views,
+        BTreeSet::from(["bulkResults".into(), group.into()])
+    );
+    let regions = &result.result["regions"];
+    let read = |url: &str| std::fs::read_to_string(out.join(url.trim_start_matches('/'))).unwrap();
+    let path = regions["templates"][group].as_str().unwrap();
+    let shared = read(path);
+    assert_eq!(shared.matches("Valuation workspace").count(), 320);
+    assert_eq!(shared.matches("Details workspace").count(), 20);
+    let runtime = read(regions["continuation"].as_str().unwrap());
+    assert!(
+        runtime.contains("Unrestricted workspace") && runtime.contains("Small group workspace")
+    );
+    assert!(!runtime.contains("Valuation workspace") && !runtime.contains("Details workspace"));
+    for (file, entry) in regions["entries"].as_object().unwrap() {
+        let import = format!("import({:?})", path.trim_start_matches('/'));
+        let member = matches!(entry["route"].as_str(), Some("research" | "appraisal"));
+        assert_eq!(
+            read(file).matches(&import).count(),
+            usize::from(member),
+            "{file}"
+        );
+    }
 }

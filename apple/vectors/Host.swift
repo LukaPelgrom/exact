@@ -21,7 +21,10 @@ final class VectorCatalogue {
         UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: at, as: UInt32.self))
       }
     }
-    let count = try word()
+    // Each record or template has at least two words before its payload.
+    let count = Int(try word())
+    guard count <= (data.count - at) / 8 else { throw VectorRecordError.truncated }
+    records.reserveCapacity(count)
     for _ in 0..<count {
       let site = try word()
       let length = Int(try word())
@@ -42,8 +45,9 @@ final class VectorCatalogue {
       #endif
     }
     if at < data.count {
-      let entries = try word()
-      guard entries > 0 else { throw VectorRecordError.truncated }
+      let entries = Int(try word())
+      guard entries > 0, entries <= (data.count - at) / 8 else { throw VectorRecordError.truncated }
+      templates.reserveCapacity(entries)
       for _ in 0..<entries {
         let size = Int(try word())
         guard size > 0, at + size <= data.count,
@@ -82,7 +86,7 @@ final class SceneVectorView: UIView {
   var site: UInt32?
   var runtimeWire: Data?
   var runtimeOverlay: RuntimeOverlayKey?
-  var current: [UInt32] = []
+  var current: (UInt32, UInt32, UInt32)?
   var paints: [(UInt32, UInt32, UInt32)] = []
   override func layoutSubviews() {
     super.layoutSubviews()
@@ -91,13 +95,10 @@ final class SceneVectorView: UIView {
   func resetRecycledVector() {
     vector?.onScrub = nil
     vector?.removeFromSuperview()
-    vector = nil
-    site = nil
-    runtimeWire = nil
-    runtimeOverlay = nil
-    interactiveScrub = false
-    current = []
-    paints = []
+    (vector, site, runtimeWire, runtimeOverlay, interactiveScrub, current) = (
+      nil, nil, nil, nil, false, nil
+    )
+    paints.removeAll(keepingCapacity: true)
   }
 }
 #if IMAGES
@@ -141,15 +142,18 @@ extension SessionView {
   }
   func vectorRoots(_ ids: [UInt32]) -> Set<UInt32> {
     guard let snapshot = snapshot else { return [] }
-    return Set(
-      ids.compactMap { id in
-        var at = Int64(id)
-        while at >= 0 {
-          if snapshot.node(at)?.kind == SceneKind.svg.rawValue { return UInt32(at) }
-          at = snapshot.parent(UInt32(at))
+    var roots = Set<UInt32>()
+    for id in ids {
+      var at = Int64(id)
+      while at >= 0 {
+        if snapshot.node(at)?.kind == SceneKind.svg.rawValue {
+          roots.insert(UInt32(at))
+          break
         }
-        return nil
-      })
+        at = snapshot.parent(UInt32(at))
+      }
+    }
+    return roots
   }
   func vectorFace(_ id: UInt32) {
     guard let snapshot = snapshot, let view = views[id] as? SceneVectorView,
@@ -157,33 +161,33 @@ extension SessionView {
       let record = vectorCatalogue?.records[row.site]
     else { return }
     if view.site != row.site {
-      view.vector?.removeFromSuperview()
+      if view.vector != nil { view.resetRecycledVector() }
       let vector = VectorView(record: record)
-      vector.isUserInteractionEnabled = false
-      vector.isAccessibilityElement = false
+      (vector.isUserInteractionEnabled, vector.isAccessibilityElement) = (false, false)
       vector.accessibilityElementsHidden = true
       view.addSubview(vector)
-      view.vector = vector
-      view.site = row.site
-      view.paints = []
-      vector.frame = view.bounds
+      (view.vector, view.site, vector.frame) = (vector, row.site, view.bounds)
     }
     guard let vector = view.vector else { return }
     #if VECTOR_ACCEPTANCE
       if seeded("vector-extra-work") {
         vector.textColor = .magenta
-        view.current = []
+        view.current = nil
       }
     #endif
-    let current = [row.current, row.light, row.dark]
-    if view.current != current {
+    let current = (row.current, row.light, row.dark)
+    if view.current.map({ $0 != current }) ?? true {
       view.current = current
       vector.textColor = row.current == 0 ? .label : vectorColour(row.light, row.dark)
     }
-    let values: [UInt32: ExactSceneVectorPaint] = Dictionary(
-      uniqueKeysWithValues: snapshot.subtree([id]).compactMap { n in
-        (snapshot.row(n, .vectorpaint) as ExactSceneVectorPaint?).map { ($0.site - row.site, $0) }
-      })
+    guard !record.rows.isEmpty else { return }
+    var values: [UInt32: ExactSceneVectorPaint] = [:]
+    values.reserveCapacity(record.rows.count)
+    for n in snapshot.subtree([id]) {
+      if let v: ExactSceneVectorPaint = snapshot.row(n, .vectorpaint) {
+        values[v.site - row.site] = v
+      }
+    }
     for (index, binding) in record.rows.enumerated() {
       guard let value = values[binding.site] else {
         preconditionFailure("a vector row has no instance; publish its static subtree")

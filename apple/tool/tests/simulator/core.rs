@@ -2,7 +2,7 @@
 //! core product's recipe (LLP 1190 C8): one first frame and the same presented ink, one
 //! frame after a text size change, and launch to the first frame by the reading a phone's
 //! launch shares (`src/launch.rs`), which the core must not lengthen.
-use super::{check, geometry, ink, label_region, named, presented_screenshot, Check};
+use super::{check, geometry, ink, label_region, named, presented_screenshot, rect, Check};
 use exact_apple_tool::{
     build::{self, Options, Product},
     launch::{self, Arm, Mark},
@@ -25,6 +25,53 @@ fn label(tree: &Value) -> Check {
         "label frame differs from the scene",
     )?;
     check(session["revision"] == 1, "first revision is not 1")
+}
+
+#[test]
+#[ignore = "launches a release through the deferred session constructor on a simulator"]
+fn applier_fixtures_literal_with_web_hatch_opens_on_first_layout() -> Result<()> {
+    crate::hourly::catalogue(true)?;
+    let app = tempfile::tempdir().unwrap();
+    let hello = root().join("apps/hello");
+    let source = app.path().join("app.contract");
+    std::fs::copy(hello.join("app.contract"), &source).unwrap();
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(hello.join("app.json")).unwrap()).unwrap();
+    manifest["hatches"] = json!({"badge": ["web"]});
+    std::fs::write(app.path().join("app.json"), manifest.to_string()).unwrap();
+
+    let mut device = Simulator::named("literal-hatch")?;
+    let mut first = None;
+    for (name, contract) in [
+        ("literal-hatch", source),
+        ("literal-root", hello.join("app.contract")),
+    ] {
+        let product = build::build_app_from(
+            Options {
+                simulator: true,
+                development: false,
+                reference: false,
+            },
+            name,
+            &contract,
+        )?;
+        device.install(&product)?;
+        let (tree, pid) = device.launch(&product, &format!("{name}.json"), &[])?;
+        device.stop(pid)?;
+        let session = &tree["sessions"][0];
+        let node = &session["nodes"][0];
+        assert_eq!(session["revision"], 1, "{name} {session}");
+        assert_eq!(node["class"], "UILabel");
+        assert_eq!(node["text"], "Hello world");
+        let scale = tree["scale"].as_f64().unwrap();
+        let mut frame = rect(&node["sceneFrame"])?;
+        frame[3] = (frame[3] * scale).ceil() / scale;
+        assert_eq!(rect(&node["frame"])?, frame);
+        if let Some(expected) = first.replace(node.clone()) {
+            assert_eq!(node, &expected);
+        }
+    }
+    device.delete()
 }
 
 /// The two engines' first frames: the same nodes, viewport and ink inside the label, and

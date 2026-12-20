@@ -173,6 +173,40 @@ fn a_transparent_clip_owner_keeps_its_apple_view_until_the_clip_is_removed() {
     }
 }
 
+#[cfg(all(exact_native, exact_hatches))]
+#[test]
+fn a_hatch_row_raises_box_to_apple_view_without_raising_painted_or_native_view_data() {
+    let mut producer = Producer::new(1, 1).unwrap();
+    let mut snap = Snapshot::default();
+    for hatched in [false, true, false] {
+        let mut scene = tables(Kind::Box, 0, false);
+        if hatched {
+            scene.sides.hatches.insert(1, (Hatch::new(1), "marker\0{}".into()));
+        }
+        let rev = producer.next(scene).unwrap().unwrap();
+        snap.apply(&rev).unwrap();
+        producer.acknowledge(&Acknowledgement::new(1, rev.header.revision, 1)).unwrap();
+        let tier = if hatched { Tier::View } else { Tier::Nothing };
+        for host in [Host::Uikit, Host::Appkit] {
+            assert_eq!(snap.tier(1, host), Some(tier));
+        }
+        assert_eq!(snap.tier(1, Host::Painted), Some(Tier::Nothing));
+        if rev.header.whole == 0 {
+            assert!(rev.nodes.is_empty());
+            assert_eq!(rev.raising(), [1]);
+        }
+    }
+    // NativeViewData alone (e.g. arranged-panes) must keep its original tier.
+    let mut scene = tables(Kind::Box, 0, false);
+    scene
+        .sides
+        .native_views
+        .insert(1, (NativeViewData::new(1), "arranged-panes\0{\"pane-layout\":\"split\"}".into()));
+    let rev = producer.next(scene).unwrap().unwrap();
+    snap.apply(&rev).unwrap();
+    assert_eq!(snap.tier(1, Host::Uikit), Some(Tier::Nothing));
+}
+
 #[test]
 fn a_paint_order_row_raises_transparent_box_to_uikit_view_and_tracks_removal() {
     let make = |row: Option<PaintOrder>| {
@@ -218,17 +252,16 @@ fn a_paint_order_row_raises_transparent_box_to_uikit_view_and_tracks_removal() {
             assert_eq!(rev.raising(), expected_scope);
         }
     }
-    let raising_decl = SWIFT
-        .split_once("var raising: [UInt32]")
-        .expect("generated Swift must define SceneRevision.raising")
-        .1
-        .lines()
-        .next()
-        .unwrap();
+    let mask = SWIFT
+        .split_once("var raising: [UInt32] { nodeIDs(tableMask & 0x")
+        .and_then(|(_, tail)| tail.split_once(','))
+        .and_then(|(hex, _)| u64::from_str_radix(hex, 16).ok())
+        .expect("generated Swift raising mask");
+    assert_ne!(mask & Header::table_bit(Table::PaintOrder as u32), 0);
     assert!(
-        raising_decl.contains("stacking.map { $0.node }")
-            && raising_decl.contains("SceneTable.paintorder.rawValue"),
-        "SceneRevision.raising must include stacking upserts and removals: {raising_decl}"
+        SWIFT.contains("collect(.stacking, MemoryLayout<ExactScenePaintOrder>.stride)")
+            && SWIFT.contains("SceneTable.paintorder.rawValue"),
+        "SceneRevision.raising must include stacking upserts and removals"
     );
     assert!(
         SWIFT.contains("if t.rawValue < SceneTier.view.rawValue && has(.paintorder)"),
@@ -263,4 +296,28 @@ fn seeded_a_tier_that_ignores_paint_order_leaves_z_index_box_viewless() {
     assert_eq!(snap.tier(1, Host::Uikit), Some(Tier::View));
     // Seed: reading only Kind::tier ignores PaintOrder and returns Tier::Nothing.
     assert_eq!(Kind::Box.tier(Host::Uikit, 0), Tier::Nothing);
+}
+
+#[test]
+fn swift_codegen_emits_table_mask_tier_fast_paths_and_switch_control() {
+    for swift in [SWIFT, TYPOGRAPHY_SWIFT] {
+        assert!(swift.contains("var tableMask: UInt64 { get }"));
+        assert!(swift.contains("func sceneTableMask(_ tables: UInt64) -> UInt64"));
+        assert!(swift.contains("func sceneLiveTables(_ header: UnsafePointer<ExactSceneHeader>)"));
+        assert!(swift.contains("func sceneApplyHiddenRoots<R: SceneRevision>("));
+        assert!(swift.contains("func tier(activeTables: UInt64, row:"));
+        assert!(swift.contains("static let authoredBit: UInt64 ="));
+        assert!(swift.contains("static let advisoryTitleBit: UInt64 ="));
+        assert!(swift.contains("static let contextMenuBit: UInt64 ="));
+        assert!(swift.contains("static let pointerTargetBit: UInt64 ="));
+        assert!(swift.contains("guard count > 0 else { return \"\" }"));
+    }
+    assert!(
+        ACCESSIBILITY_SWIFT.contains("var control: Bool { switch self { case "),
+        "SceneRole.control must compile as a switch without array allocation"
+    );
+    assert!(
+        !ACCESSIBILITY_SWIFT.contains("].contains(self)"),
+        "SceneRole.control must not allocate an array per lookup"
+    );
 }

@@ -76,6 +76,22 @@ fn emit_cold(w: &mut String, schema: &Schema) {
     emit_inherited_colors(w, schema);
 }
 
+fn is_coloured_codec(codec: &str) -> bool {
+    match parse_codec(codec) {
+        Codec::ColorValue | Codec::KeywordColor(_) => true,
+        Codec::CssValue { path, .. } => matches!(
+            path,
+            "crate::svg::Paint"
+                | "crate::svg::filter::FilterList"
+                | "crate::gradient::BackgroundImage"
+                | "crate::style::BoxShadows"
+                | "crate::style::TextShadow"
+                | "crate::style::symbols::SymbolPalette"
+        ),
+        _ => false,
+    }
+}
+
 /// The colours an `InheritedStyle` holds, for the wide table's sweep (LLP
 /// 1121 stage 4). Here, not in build.rs, which the schema digest hashes: it
 /// changes no wire byte.
@@ -87,20 +103,7 @@ fn emit_inherited_colors(w: &mut String, schema: &Schema) {
     )
     .unwrap();
     for row in schema.styles.iter().filter(|r| r.inherited) {
-        let coloured = match parse_codec(&row.codec) {
-            Codec::ColorValue | Codec::KeywordColor(_) => true,
-            Codec::CssValue { path, .. } => matches!(
-                path,
-                "crate::svg::Paint"
-                    | "crate::svg::filter::FilterList"
-                    | "crate::gradient::BackgroundImage"
-                    | "crate::style::BoxShadows"
-                    | "crate::style::TextShadow"
-                    | "crate::style::symbols::SymbolPalette"
-            ),
-            _ => false,
-        };
-        if coloured {
+        if is_coloured_codec(&row.codec) {
             writeln!(
                 w,
                 "        crate::style::wide::Colors::colors(&self.{}, m);",
@@ -108,6 +111,80 @@ fn emit_inherited_colors(w: &mut String, schema: &Schema) {
             )
             .unwrap();
         }
+    }
+    writeln!(w, "    }}").unwrap();
+    writeln!(w, "}}").unwrap();
+}
+
+/// Direct field traversal of colour-bearing `StyleProps` rows by storage bucket.
+fn emit_style_props_colors(w: &mut String, schema: &Schema) {
+    let coloured: Vec<&StyleRow> = schema
+        .styles
+        .iter()
+        .filter(|r| is_coloured_codec(&r.codec))
+        .collect();
+    let mut words = vec![0u64; schema.styles.len().div_ceil(64).max(1)];
+    for row in &coloured {
+        words[(row.bit / 64) as usize] |= 1 << (row.bit % 64);
+    }
+    writeln!(
+        w,
+        "pub(crate) const COLOURED_MASK: StyleMask = StyleMask {{ words: {words:?} }};"
+    )
+    .unwrap();
+    writeln!(w, "impl crate::style::wide::Colors for StyleProps {{").unwrap();
+    writeln!(
+        w,
+        "    fn colors(&self, m: &mut crate::style::wide::WideMark) {{"
+    )
+    .unwrap();
+    for row in coloured.iter().filter(|r| r.separate) {
+        writeln!(
+            w,
+            "        crate::style::wide::Colors::colors(&*self.{}, m);",
+            row.field
+        )
+        .unwrap();
+    }
+    writeln!(
+        w,
+        "        let Some(ordinary) = self.ordinary.rows() else {{ return; }};"
+    )
+    .unwrap();
+    for row in coloured
+        .iter()
+        .filter(|r| !r.rare && !r.cold && !r.separate)
+    {
+        writeln!(
+            w,
+            "        crate::style::wide::Colors::colors(&ordinary.{}, m);",
+            row.field
+        )
+        .unwrap();
+    }
+    if coloured.iter().any(|r| r.cold) {
+        writeln!(w, "        if let Some(cold) = ordinary.cold.rows() {{").unwrap();
+        for row in coloured.iter().filter(|r| r.cold) {
+            writeln!(
+                w,
+                "            crate::style::wide::Colors::colors(&cold.{}, m);",
+                row.field
+            )
+            .unwrap();
+        }
+        writeln!(w, "        }}").unwrap();
+    }
+    if coloured.iter().any(|r| r.rare) {
+        writeln!(w, "        if let Some(rare) = ordinary.rare.rows() {{").unwrap();
+        for row in coloured.iter().filter(|r| r.rare) {
+            writeln!(
+                w,
+                "            crate::style::wide::Colors::colors(&rare.{}, m);",
+                row.field
+            )
+            .unwrap();
+        }
+        writeln!(w, "        }}").unwrap();
     }
     writeln!(w, "    }}").unwrap();
     writeln!(w, "}}").unwrap();
@@ -267,6 +344,7 @@ fn emit_style_storage(w: &mut String, schema: &Schema) {
         "    pub fn with_rows(mut self, write: impl FnOnce(&mut Self)) -> Self { write(&mut self); self }\n",
         "}\n",
     ));
+    emit_style_props_colors(w, schema);
 }
 
 /// Each separate row has its own copy-on-write allocation and initial value.

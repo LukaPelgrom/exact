@@ -5,11 +5,13 @@ use crate::preflight::{
     check_packages, source_diagnostic, Issues, PackageUse, PreflightDiagnostic,
 };
 use crate::{CompileError, Manifest, MODULE_TARGETS};
-use contract_syntax::{Expr, Node};
+use contract_syntax::{BinOp, Expr, Node, Span, TemplatePart};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{read_entry_source, uses::ImportScopes, EntrySource};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+type Calls = BTreeMap<String, Span>;
 
 pub(crate) type Loaded = Result<(File, Sources), Vec<CompileError>>;
 
@@ -28,6 +30,7 @@ pub(crate) fn load_admitted(
     super::LOADS.with(|loads| loads.set(loads.get() + 1));
     let EntrySource { key, text } = source;
     let mut loader = Loader::new(cx, source_root, path, path.to_path_buf(), text, key);
+    loader.manifest_root = app;
     loader.sources.admission_root = crate::module_targets::relative_source_root(app, source_root)
         .ok_or_else(|| {
         vec![source_diagnostic(
@@ -262,6 +265,60 @@ fn check_android_image(src: &Expr, errors: &mut Vec<CompileError>) {
     }
 }
 
+// Only the header needs to be known. The payload may depend on the current row.
+fn refused_data_header(prefix: &str) -> bool {
+    use contract_types::url::{admit_url_scheme, UrlRefusal, UrlSink};
+    prefix.find(',').is_some_and(|end| {
+        admit_url_scheme(&prefix[..=end], UrlSink::ImageSrc, &[])
+            == Err(UrlRefusal::DisallowedDataUrl)
+    })
+}
+
+// Follow possible prefixes of the result, skipping conditions and payloads.
+// Preflight runs before type checking, so a cycle of calls must terminate.
+fn refused_image_data_url<'a>(
+    unit: usize,
+    src: &'a Expr,
+    imports: Option<&ImportScopes>,
+    body: impl Fn(&str) -> Option<(usize, &'a Expr)>,
+) -> bool {
+    let mut pending = vec![(unit, src)];
+    let mut called = BTreeSet::new();
+    while let Some((unit, expr)) = pending.pop() {
+        match expr {
+            Expr::Str(text, _) if refused_data_header(text) => return true,
+            Expr::Template(parts, _) => match parts.first() {
+                Some(TemplatePart::Text(text)) if refused_data_header(text) => return true,
+                Some(TemplatePart::Expr(first)) => pending.push((unit, first)),
+                _ => {}
+            },
+            Expr::Binary(BinOp::Add, first, _, _) | Expr::Let { body: first, .. } => {
+                pending.push((unit, first));
+            }
+            Expr::Ternary(_, yes, no, _)
+            | Expr::Match {
+                some: yes,
+                none: no,
+                ..
+            } => {
+                pending.push((unit, yes));
+                pending.push((unit, no));
+            }
+            Expr::EnumMatch { arms, .. } => {
+                pending.extend(arms.iter().map(|arm| (unit, &arm.body)));
+            }
+            Expr::Call(name, _, _) => {
+                let key = scoped(imports, unit, super::Kind::Call, name);
+                if called.insert(key) {
+                    pending.extend(body(key));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl Loader<'_, '_> {
     fn admit_document(
         &mut self,
@@ -287,6 +344,25 @@ impl Loader<'_, '_> {
                     MODULE_TARGETS.join(", ")
                 ),
             );
+        }
+        if let Err(reason) =
+            manifest.admit_data_actor(matches!(target, None | Some("ios" | "macos")), true)
+        {
+            issues.add("contract-module-target-unsupported", "/dataActor", reason);
+        }
+        if let (Some("ios"), Some(parts)) = (target, manifest.json["launch"].as_array()) {
+            for (index, part) in parts.iter().enumerate() {
+                let Some(name) = part.as_str() else { continue };
+                issues.named(
+                    "contract-module-target-unsupported",
+                    format!("/launch/{index}"),
+                    name,
+                    format!(
+                        "iOS cannot run the `{name}` launch module or read `moduleConfig.{name}`. \
+                         Remove `{name}` from `launch` in app.json for iOS."
+                    ),
+                );
+            }
         }
         self.declaration_files.boundary = Some(self.app_root.to_path_buf());
         let app = app_root.join("app.contract");
@@ -324,7 +400,7 @@ impl Loader<'_, '_> {
             names.extend(wrist.map(|watch| watch.component.clone()));
             (primary || wrist.is_none(), names)
         };
-        let calls = src.map_or_else(BTreeSet::new, |src| {
+        let calls = src.map_or_else(Calls::new, |src| {
             self.load_for_admission(key, src, roots(key), data_module, &manifest, target)
         });
         let mut other_results = Vec::new();
@@ -383,7 +459,7 @@ impl Loader<'_, '_> {
                         let pkgs: Vec<(
                             usize,
                             String,
-                            BTreeSet<String>,
+                            BTreeMap<String, Option<(PathBuf, Span)>>,
                             Option<crate::preflight::PackageRequirements>,
                         )> = borrowed_pkgs
                             .iter()
@@ -391,7 +467,15 @@ impl Loader<'_, '_> {
                                 (
                                     *idx,
                                     p.name.to_owned(),
-                                    p.operations.iter().map(|s| (*s).to_owned()).collect(),
+                                    p.operations
+                                        .iter()
+                                        .map(|(&name, site)| {
+                                            (
+                                                name.to_owned(),
+                                                site.map(|(file, at)| (file.to_owned(), at)),
+                                            )
+                                        })
+                                        .collect(),
                                     p.metadata.cloned(),
                                 )
                             })
@@ -473,7 +557,15 @@ impl Loader<'_, '_> {
                             PackageUse {
                                 name: name.as_str(),
                                 metadata: meta.as_ref(),
-                                operations: ops.iter().map(String::as_str).collect(),
+                                operations: ops
+                                    .iter()
+                                    .map(|(name, site)| {
+                                        (
+                                            name.as_str(),
+                                            site.as_ref().map(|(file, at)| (file.as_path(), *at)),
+                                        )
+                                    })
+                                    .collect(),
                             },
                         )
                     })
@@ -571,7 +663,7 @@ impl Loader<'_, '_> {
         data_module: Option<&Path>,
         manifest: &Manifest,
         target: Option<&str>,
-    ) -> BTreeSet<String> {
+    ) -> Calls {
         let clipboard = crate::preflight::lists_package(manifest, "@exact/clipboard");
         self.keep_going = true;
         if let Err(errors) = self.load_source(key, src, 0) {
@@ -579,7 +671,7 @@ impl Loader<'_, '_> {
         }
         if self.units.is_empty() {
             self.keep_going = false;
-            return BTreeSet::new();
+            return Calls::new();
         }
         if let Err(errors) = self.prepare_members() {
             self.edge_errors.extend(errors);
@@ -597,6 +689,16 @@ impl Loader<'_, '_> {
         let mut imports = self.admission_scopes();
         let (roots, reached) = self.reached(imports.as_ref(), primary, &names);
         let mut tags = BTreeSet::new();
+        let functions = std::cell::LazyCell::new(|| {
+            let mut bodies = HashMap::new();
+            for (unit, source) in self.units.iter().enumerate() {
+                for f in &source.file.fns {
+                    let key = scoped(imports.as_ref(), unit, super::Kind::Call, &f.name);
+                    bodies.insert(key, (unit, &f.body));
+                }
+            }
+            bodies
+        });
         for &(unit, index) in &reached {
             for node in Node::walk(&self.units[unit].file.components[index].view) {
                 let Node::Element {
@@ -610,10 +712,26 @@ impl Loader<'_, '_> {
                         scoped(imports.as_ref(), unit, super::Kind::Component, tag).to_owned(),
                     );
                 }
-                if primary && target == Some("android") && tag == "image" {
-                    if let Some(src) = positional.first() {
-                        check_android_image(src, &mut self.edge_errors);
+                if !primary || tag != "image" {
+                    continue;
+                }
+                let Some(src) = positional.first() else {
+                    continue;
+                };
+                match target {
+                    Some("android") => check_android_image(src, &mut self.edge_errors),
+                    Some("ios")
+                        if refused_image_data_url(unit, src, imports.as_ref(), |name| {
+                            functions.get(name).copied()
+                        }) =>
+                    {
+                        self.edge_errors.push(super::name_error(
+                            "ios-image-data-url",
+                            "iOS cannot load this image data URL. For SVG, bind `d` and `fill` on a `path` inside an inline `svg`. For raster images, use a PNG asset.".into(),
+                            src.span(),
+                        ));
                     }
+                    _ => {}
                 }
             }
         }
@@ -636,7 +754,7 @@ impl Loader<'_, '_> {
                     }
                     if let Some((unique, _)) = &imports {
                         match unique[unit].get(&(super::Kind::Call, "writeText".into())) {
-                            Some(name) => { calls.insert(name.clone()); }
+                            Some(name) => { calls.entry(name.clone()).or_default(); }
                             None => self.edge_errors.push(super::name_error("contract-use-declaration",
                                 "The installed clipboard declaration has no `writeText` operation. Restore the SDK declaration.".into(), Default::default())),
                         }
@@ -645,14 +763,15 @@ impl Loader<'_, '_> {
                 Err(errors) => self.edge_errors.extend(errors),
             }
         }
-        calls.extend(tags);
-        calls.extend(
-            self.sources
-                .views
-                .values()
-                .filter(|view| self.sources.linked_locals.contains(&view.package))
-                .map(|view| view.tag.clone()),
-        );
+        let linked = self
+            .sources
+            .views
+            .values()
+            .filter(|view| self.sources.linked_locals.contains(&view.package))
+            .map(|view| view.tag.clone());
+        for tag in tags.into_iter().chain(linked) {
+            calls.entry(tag).or_default();
+        }
         self.imports = imports;
         self.keep_going = false;
         let sources = &self.sources;
@@ -784,9 +903,9 @@ impl Loader<'_, '_> {
         roots: &BTreeSet<(usize, usize)>,
         reached: &BTreeSet<(usize, usize)>,
         clipboard: bool,
-    ) -> (BTreeSet<String>, bool) {
+    ) -> (Calls, bool) {
         let mut writes_clipboard = false;
-        let mut calls = BTreeSet::new();
+        let mut calls = Calls::new();
         if !clipboard && self.package_metadata.is_empty() {
             return (calls, false);
         }
@@ -797,10 +916,14 @@ impl Loader<'_, '_> {
             routes: entry.file.routes.take(),
             ..File::default()
         };
+        let source = |unit, (name, span): (String, Span)| {
+            let key = scoped(imports, unit, super::Kind::Call, &name);
+            (key.to_owned(), span)
+        };
         calls.extend(
-            contract_syntax::scope::sources(&mut routing)
+            contract_syntax::scope::source_sites(&mut routing)
                 .into_iter()
-                .map(|call| scoped(imports, 0, super::Kind::Call, &call).to_owned()),
+                .map(|site| source(0, site)),
         );
         entry.file.routes = routing.routes;
         let events: BTreeSet<_> = self
@@ -825,11 +948,11 @@ impl Loader<'_, '_> {
             let mut names = |unit: usize, component: &mut contract_syntax::Component| {
                 let shadowed = clipboard_aliases.contains(&unit)
                     || component.actions.iter().any(|a| a.name == "copyText");
-                contract_syntax::scope::component_sources_with_commands(component, |name| {
+                contract_syntax::scope::component_source_sites(component, |name| {
                     writes_clipboard |= clipboard && name == "copyText" && !shadowed;
                 })
                 .into_iter()
-                .map(move |call| scoped(imports, unit, super::Kind::Call, &call).to_owned())
+                .map(move |site| source(unit, site))
             };
             calls.extend(names(unit, component));
             if roots.contains(&(unit, index)) && !events.is_empty() {
@@ -837,7 +960,7 @@ impl Loader<'_, '_> {
                     crate::module_events::outer_event_names(component)
                         .map(|attr| scoped(imports, unit, super::Kind::Call, attr))
                         .filter(|name| events.contains(*name))
-                        .map(str::to_owned),
+                        .map(|name| (name.to_owned(), Span::default())),
                 );
             }
             let members: Vec<_> = loaded
@@ -869,7 +992,7 @@ impl Loader<'_, '_> {
                 digest: self.sources.digests[*index].clone(),
                 operations: package
                     .operations
-                    .iter()
+                    .keys()
                     .map(|name| (*name).to_owned())
                     .collect(),
                 events: self.units[*index]
@@ -878,7 +1001,7 @@ impl Loader<'_, '_> {
                     .iter()
                     .filter(|module| {
                         module.kind == contract_syntax::ModuleKind::Event
-                            && package.operations.contains(module.declared.as_str())
+                            && package.operations.contains_key(module.declared.as_str())
                     })
                     .map(|module| (module.package.clone(), module.declared.clone()))
                     .collect(),
@@ -953,7 +1076,7 @@ impl Loader<'_, '_> {
         }
     }
 
-    fn packages<'a>(&'a self, calls: &BTreeSet<String>) -> Vec<(usize, PackageUse<'a>)> {
+    fn packages<'a>(&'a self, calls: &Calls) -> Vec<(usize, PackageUse<'a>)> {
         self.package_metadata
             .iter()
             .filter_map(|(&index, metadata)| {
@@ -961,26 +1084,31 @@ impl Loader<'_, '_> {
                     Origin::Pinned(name) | Origin::Package { name, .. } => name,
                     _ => return None,
                 };
-                let mut operations: BTreeSet<_> = self.units[index]
+                let mut operations: BTreeMap<_, _> = self.units[index]
                     .file
                     .modules
                     .iter()
-                    .filter(|m| {
-                        m.imported
-                            || self.imports.as_ref().is_some_and(|(unique, _)| {
-                                unique[index]
-                                    .get(&(super::Kind::Call, m.name.clone()))
-                                    .is_some_and(|name| calls.contains(name))
-                            })
+                    .filter_map(|m| {
+                        let site = self.imports.as_ref().and_then(|(unique, _)| {
+                            let key = unique[index].get(&(super::Kind::Call, m.name.clone()))?;
+                            calls.get(key)
+                        });
+                        if !m.imported && site.is_none() {
+                            return None;
+                        }
+                        let call = site.filter(|at| at.line != 0).map(|at| {
+                            let names = &self.units[at.source_id as usize].file.names;
+                            (self.sources.path(*at), *names.sources.get(at).unwrap_or(at))
+                        });
+                        Some((m.declared.as_str(), call))
                     })
-                    .map(|m| m.declared.as_str())
                     .collect();
                 if name.starts_with("local/") {
                     if let Some((unique, _)) = &self.imports {
                         operations.extend(unique[index].iter().filter_map(
                             |((kind, declared), tag)| {
-                                (*kind == super::Kind::Component && calls.contains(tag))
-                                    .then_some(declared.as_str())
+                                (*kind == super::Kind::Component && calls.contains_key(tag))
+                                    .then_some((declared.as_str(), None))
                             },
                         ));
                     }

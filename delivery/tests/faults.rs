@@ -60,7 +60,10 @@ fn archive() -> SymbolArchive {
 
 #[test]
 fn offline_symbolicate_resolves_contract_ibex_rust_game_and_rollback_records() {
-    let sym = archive();
+    let mut sym = archive();
+    let location = sym.ibex_offsets[&SymbolArchive::ibex_key(1, 128)].clone();
+    sym.ibex_offsets
+        .insert(SymbolArchive::ibex_key(u32::MAX, u32::MAX), location);
     let cases = [
         FaultKind::ContractPlanSite {
             site_id: 42,
@@ -69,6 +72,11 @@ fn offline_symbolicate_resolves_contract_ibex_rust_game_and_rollback_records() {
         FaultKind::IbexBytecode {
             module_id: 1,
             bytecode_offsets: vec![128],
+            error_code: "TypeError".into(),
+        },
+        FaultKind::IbexBytecode {
+            module_id: u32::MAX,
+            bytecode_offsets: vec![u32::MAX],
             error_code: "TypeError".into(),
         },
         FaultKind::RustPanic {
@@ -126,6 +134,7 @@ fn seeded_digest_mismatch_and_pii_telemetry_keys_are_refused() {
     assert!(validate_telemetry_tag_key("route_group").is_ok());
     assert!(validate_telemetry_tag_key("user_email").is_err());
     assert!(validate_telemetry_tag_key("auth_token").is_err());
+    assert!(validate_telemetry_tag_key("route_UsEr_Id_tag").is_err());
 
     let mut ring = TelemetryRing::new(2);
     for cold_start_ms in [100, 120, 140] {

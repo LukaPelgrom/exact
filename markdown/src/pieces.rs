@@ -14,7 +14,7 @@
 
 use crate::atoms::{AtomRole, Atoms};
 use crate::block::{BlockKind, MarkerKind, B};
-use crate::style::{analyze_with, Replacement};
+use crate::style::{analyze_for_pieces, Replacement};
 use crate::{BOLD, CODE, ITALIC, LINK, MARKER, STRIKE};
 
 /// The colour a piece takes, resolved by the host from its theme.
@@ -101,8 +101,12 @@ pub const LIST_INDENT: f32 = 40.0;
 
 impl Piece {
     fn glyph(text: &str, role: Role) -> Piece {
+        Self::glyph_owned(text.to_string(), role)
+    }
+
+    fn glyph_owned(text: String, role: Role) -> Piece {
         Piece {
-            text: text.to_string(),
+            text,
             scale: 1.0,
             weight: 0,
             italic: false,
@@ -116,6 +120,183 @@ impl Piece {
             atom: None,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_merge(
+    last: &Piece,
+    scale: f32,
+    weight: u16,
+    italic: bool,
+    mono: bool,
+    strike: bool,
+    href: &str,
+    role: Role,
+    indent: f32,
+    hang: bool,
+    source: Option<&crate::Range>,
+) -> bool {
+    last.scale == scale
+        && last.weight == weight
+        && last.italic == italic
+        && last.mono == mono
+        && last.strike == strike
+        && last.href == href
+        && last.role == role
+        && last.indent == indent
+        && !last.hang
+        && !hang
+        && last.atom.is_none()
+        && last.source.is_some() == source.is_some()
+        && last
+            .source
+            .as_ref()
+            .zip(source)
+            .is_none_or(|(a, b)| a.end == b.start)
+}
+
+fn push_piece(out: &mut Vec<Piece>, p: Piece) {
+    if p.atom.is_none() {
+        if let Some(last) = out.last_mut() {
+            if can_merge(
+                last,
+                p.scale,
+                p.weight,
+                p.italic,
+                p.mono,
+                p.strike,
+                &p.href,
+                p.role,
+                p.indent,
+                p.hang,
+                p.source.as_ref(),
+            ) {
+                last.text.push_str(&p.text);
+                if let (Some(a), Some(b)) = (&mut last.source, &p.source) {
+                    a.end = b.end;
+                }
+                return;
+            }
+        }
+    }
+    out.push(p);
+}
+
+fn push_newline(out: &mut Vec<Piece>, indent: f32, scale: f32) {
+    if let Some(last) = out.last_mut() {
+        if can_merge(
+            last,
+            scale,
+            0,
+            false,
+            false,
+            false,
+            "",
+            Role::Ink,
+            indent,
+            false,
+            None,
+        ) {
+            last.text.push('\n');
+            return;
+        }
+    }
+    let mut p = Piece::glyph("\n", Role::Ink);
+    p.scale = scale;
+    p.indent = indent;
+    out.push(p);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_run(
+    out: &mut Vec<Piece>,
+    raw: &str,
+    bars: &str,
+    list: bool,
+    mono: bool,
+    scale: f32,
+    weight: u16,
+    role: Role,
+    indent: f32,
+    span: Option<&(B, u8, String)>,
+    source_range: crate::Range,
+) {
+    let flags = span.map_or(0, |s| s.1);
+    let p_scale = scale * if flags & CODE != 0 { 0.92 } else { 1.0 };
+    let p_weight = if flags & BOLD != 0 { 700 } else { weight };
+    let p_italic = flags & ITALIC != 0;
+    let p_mono = mono || flags & CODE != 0;
+    let p_strike = flags & STRIKE != 0;
+    let p_href = if flags & LINK != 0 {
+        span.map_or("", |s| s.2.as_str())
+    } else {
+        ""
+    };
+    let p_role = if flags & LINK != 0 {
+        Role::Link
+    } else if flags & CODE != 0 {
+        Role::Code
+    } else if flags & MARKER != 0 {
+        Role::Marker
+    } else {
+        role
+    };
+    let needs_join = !mono && raw.as_bytes().contains(&b'\n');
+    if !needs_join {
+        if let Some(last) = out.last_mut() {
+            if can_merge(
+                last,
+                p_scale,
+                p_weight,
+                p_italic,
+                p_mono,
+                p_strike,
+                p_href,
+                p_role,
+                indent,
+                false,
+                Some(&source_range),
+            ) {
+                last.text.push_str(raw);
+                if let Some(a) = &mut last.source {
+                    a.end = source_range.end;
+                }
+                return;
+            }
+        }
+    }
+    let text = if needs_join {
+        let lead = if list { "" } else { bars };
+        let mut lines = raw.split('\n');
+        let first = lines.next().unwrap_or("");
+        let mut joined = String::with_capacity(raw.len() + lead.len());
+        joined.push_str(first);
+        for line in lines {
+            joined.push('\n');
+            joined.push_str(lead);
+            joined.push_str(line.trim_start());
+        }
+        joined
+    } else {
+        raw.to_string()
+    };
+    push_piece(
+        out,
+        Piece {
+            text,
+            scale: p_scale,
+            weight: p_weight,
+            italic: p_italic,
+            mono: p_mono,
+            strike: p_strike,
+            href: p_href.to_owned(),
+            role: p_role,
+            source: Some(source_range),
+            indent,
+            hang: false,
+            atom: None,
+        },
+    );
 }
 
 /// A list item's marker at `depth` (0 the outermost), as the browser's UA
@@ -161,11 +342,18 @@ fn block_ranges<'a, T>(pending: &mut &'a [T], block: &B, bounds: fn(&T) -> &B) -
 /// `[n]`, and an atom its accessible name (LLP 1045, "Accessibility";
 /// LLP 1045.000 D8).
 pub fn spoken(pieces: &[Piece]) -> String {
-    let name = |p: &Piece| match &p.atom {
-        Some(atom) if !atom.aria_label.is_empty() => atom.aria_label.clone(),
-        _ => p.text.clone(),
-    };
-    pieces.iter().map(name).collect()
+    fn name(piece: &Piece) -> &str {
+        match &piece.atom {
+            Some(atom) if !atom.aria_label.is_empty() => &atom.aria_label,
+            _ => &piece.text,
+        }
+    }
+    let names = pieces.iter().map(name);
+    let mut out = String::with_capacity(names.clone().map(str::len).sum());
+    for text in names {
+        out.push_str(text);
+    }
+    out
 }
 
 /// Flattens `source` into pieces for one paragraph engine.
@@ -176,7 +364,7 @@ pub fn pieces(source: &str) -> Vec<Piece> {
 /// The pieces with `atoms` recognized: each atom one piece whose text is its
 /// label, its runs of white space one space (LLP 1045.000 D4, D6).
 pub fn pieces_with(source: &str, atoms: &Atoms) -> Vec<Piece> {
-    flatten(source, atoms, &analyze_with(source, None, atoms))
+    flatten(source, atoms, &analyze_for_pieces(source, atoms))
 }
 
 pub(crate) fn flatten(
@@ -185,7 +373,9 @@ pub(crate) fn flatten(
     analysis: &crate::style::Analysis,
 ) -> Vec<Piece> {
     let offsets = crate::offsets::Offsets::new(source);
-    let mut out: Vec<Piece> = Vec::new();
+    let mut out: Vec<Piece> = Vec::with_capacity(analysis.blocks.len() * 2);
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut bars = String::new();
     let mut previous: Option<BlockKind> = None;
     let blocks = &analysis.blocks;
     let mut remaining_spans = analysis.spans.as_slice();
@@ -197,10 +387,13 @@ pub(crate) fn flatten(
         // Spacing: none inside a run of list items or code lines, a short line
         // otherwise. A blank line between items ends the list or makes it
         // loose, and either way the browser puts the items' margins between.
+        // It may hold spaces, quote markers or a carriage return.
         let adjacent = n > 0
             && !source
                 .get(blocks[n - 1].range.end..block.range.start)
-                .is_some_and(|between| between.contains("\n\n"));
+                .is_some_and(|between| {
+                    between.as_bytes().iter().filter(|&&b| b == b'\n').count() > 1
+                });
         let tight = matches!(
             (&previous, kind),
             (
@@ -215,9 +408,7 @@ pub(crate) fn flatten(
             ) | (Some(BlockKind::Table), BlockKind::Table)
         );
         if n > 0 && !tight {
-            let mut gap = Piece::glyph("\n", Role::Ink);
-            gap.scale = GAP;
-            out.push(gap);
+            push_newline(&mut out, 0.0, GAP);
         }
         previous = Some(kind.clone());
         if matches!(kind, BlockKind::Fence) {
@@ -234,29 +425,46 @@ pub(crate) fn flatten(
         } else {
             0.0
         };
-        let bars = "▎ ".repeat(quote);
-        let marker = match kind {
-            BlockKind::Bullet => bullet(depth).0.to_string(),
-            BlockKind::Task(true) => "☑ ".to_string(),
-            BlockKind::Task(false) => "☐ ".to_string(),
-            // The source's own number and delimiter, `1.` or `1)`.
-            BlockKind::Ordered => block
+        bars.clear();
+        for _ in 0..quote {
+            bars.push_str("▎ ");
+        }
+        let static_marker = match kind {
+            BlockKind::Bullet => Some(bullet(depth).0),
+            BlockKind::Task(true) => Some("☑ "),
+            BlockKind::Task(false) => Some("☐ "),
+            BlockKind::Rule => Some("──────────"),
+            _ => None,
+        };
+        let ordered_slice = if matches!(kind, BlockKind::Ordered) {
+            block
                 .markers
                 .iter()
                 .find(|(_, m)| matches!(m, MarkerKind::Ordered))
-                .map(|(r, _)| format!("{} ", &source[r.clone()]))
-                .unwrap_or_default(),
-            BlockKind::Rule => "──────────".to_string(),
-            _ => String::new(),
+                .map(|(r, _)| &source[r.clone()])
+        } else {
+            None
         };
-        let mut prefix = Piece::glyph(&format!("{bars}{marker}"), Role::Marker);
-        prefix.indent = indent;
-        prefix.hang = list;
-        if matches!(kind, BlockKind::Bullet) {
-            prefix.scale = bullet(depth).1;
-        }
-        if !prefix.text.is_empty() {
-            out.push(prefix);
+        let has_prefix = !bars.is_empty() || static_marker.is_some() || ordered_slice.is_some();
+        if has_prefix {
+            let cap = bars.len()
+                + static_marker.map_or(0, str::len)
+                + ordered_slice.map_or(0, |s| s.len() + 1);
+            let mut prefix_text = String::with_capacity(cap);
+            prefix_text.push_str(&bars);
+            if let Some(m) = static_marker {
+                prefix_text.push_str(m);
+            } else if let Some(ord) = ordered_slice {
+                prefix_text.push_str(ord);
+                prefix_text.push(' ');
+            }
+            let mut prefix = Piece::glyph_owned(prefix_text, Role::Marker);
+            prefix.indent = indent;
+            prefix.hang = list;
+            if matches!(kind, BlockKind::Bullet) {
+                prefix.scale = bullet(depth).1;
+            }
+            push_piece(&mut out, prefix);
         }
         let (scale, weight) = match kind {
             BlockKind::Heading(level) => (heading_scale(*level), 700),
@@ -269,7 +477,7 @@ pub(crate) fn flatten(
         };
         let mono = matches!(kind, BlockKind::Code | BlockKind::Table);
         if matches!(kind, BlockKind::Rule) {
-            out.push(Piece::glyph("\n", Role::Ink));
+            push_newline(&mut out, 0.0, 1.0);
             continue;
         }
         // The block's text, cut at every span, hidden range and replacement;
@@ -283,7 +491,28 @@ pub(crate) fn flatten(
         let mut hidden = block_ranges(&mut remaining_hidden, &range, |r| r);
         let mut replaced = block_ranges(&mut remaining_replaced, &range, |r| &r.0);
         let mut found = block_ranges(&mut remaining_atoms, &range, |a| &a.range);
-        let mut cuts: Vec<usize> = vec![range.start, range.end];
+        if spans.is_empty() && hidden.is_empty() && replaced.is_empty() && found.is_empty() {
+            if range.start < range.end {
+                push_text_run(
+                    &mut out,
+                    &source[range.clone()],
+                    &bars,
+                    list,
+                    mono,
+                    scale,
+                    weight,
+                    role,
+                    indent,
+                    None,
+                    offsets.range16(&range),
+                );
+            }
+            push_newline(&mut out, indent, 1.0);
+            continue;
+        }
+        cuts.clear();
+        cuts.push(range.start);
+        cuts.push(range.end);
         for a in found {
             cuts.extend([a.range.start, a.range.end]);
         }
@@ -312,9 +541,10 @@ pub(crate) fn flatten(
                 .filter(|a| a.range.start <= start && end <= a.range.end)
             {
                 if start == a.range.start {
-                    out.push(atom_piece(
-                        source, &offsets, atoms, a, spans, scale, weight, indent,
-                    ));
+                    push_piece(
+                        &mut out,
+                        atom_piece(source, &offsets, atoms, a, spans, scale, weight, indent),
+                    );
                 }
                 continue;
             }
@@ -331,114 +561,50 @@ pub(crate) fn flatten(
                 if start == r.start {
                     // A definition's label keeps its trailing space.
                     let spaced = source[start..end].ends_with(' ');
-                    let (text, small) = match with {
-                        Replacement::Bullet | Replacement::TaskBox(_) | Replacement::Rule => {
-                            (String::new(), false)
+                    if let Replacement::Footnote(n) = with {
+                        let mut text = String::with_capacity(n.len() + 2 + usize::from(spaced));
+                        text.push('[');
+                        text.push_str(n);
+                        text.push(']');
+                        if spaced {
+                            text.push(' ');
                         }
-                        Replacement::Footnote(n) => {
-                            (format!("[{n}]{}", if spaced { " " } else { "" }), true)
-                        }
-                    };
-                    if !text.is_empty() {
-                        let mut p = Piece::glyph(&text, Role::Marker);
-                        p.scale = if small { 0.75 } else { 1.0 };
+                        let mut p = Piece::glyph_owned(text, Role::Marker);
+                        p.scale = 0.75;
                         p.indent = indent;
-                        out.push(p);
+                        push_piece(&mut out, p);
                     }
                 }
                 continue;
             }
-            let mut text = source[start..end].to_string();
-            // A continuation line of a list item starts at the item's indent;
-            // one of a quote keeps the bars in place of its own indent.
-            if text.contains('\n') && !mono {
-                let lead = if list { String::new() } else { bars.clone() };
-                let mut lines = text.split('\n');
-                let mut joined = lines.next().unwrap_or("").to_string();
-                for line in lines {
-                    joined.push('\n');
-                    joined.push_str(&lead);
-                    joined.push_str(line.trim_start());
-                }
-                text = joined;
-            }
             let span = spans
                 .first()
                 .filter(|(r, _, _)| r.start <= start && end <= r.end);
-            let flags = span.map_or(0, |s| s.1);
-            let href = span.map(|s| s.2.clone()).unwrap_or_default();
-            out.push(Piece {
-                text,
-                scale: scale * if flags & CODE != 0 { 0.92 } else { 1.0 },
-                weight: if flags & BOLD != 0 { 700 } else { weight },
-                italic: flags & ITALIC != 0,
-                mono: mono || flags & CODE != 0,
-                strike: flags & STRIKE != 0,
-                href: if flags & LINK != 0 {
-                    href
-                } else {
-                    String::new()
-                },
-                role: if flags & LINK != 0 {
-                    Role::Link
-                } else if flags & CODE != 0 {
-                    Role::Code
-                } else if flags & MARKER != 0 {
-                    Role::Marker
-                } else {
-                    role
-                },
-                source: Some(offsets.range16(&(start..end))),
+            push_text_run(
+                &mut out,
+                &source[start..end],
+                &bars,
+                list,
+                mono,
+                scale,
+                weight,
+                role,
                 indent,
-                hang: false,
-                atom: None,
-            });
+                span,
+                offsets.range16(&(start..end)),
+            );
         }
-        let mut end = Piece::glyph("\n", Role::Ink);
-        end.indent = indent;
-        out.push(end);
+        push_newline(&mut out, indent, 1.0);
     }
-    // Merge neighbours that paint alike, and drop the final newline.
-    let mut merged: Vec<Piece> = Vec::with_capacity(out.len());
-    for p in out {
-        match merged.last_mut() {
-            Some(last)
-                if last.scale == p.scale
-                    && last.weight == p.weight
-                    && last.italic == p.italic
-                    && last.mono == p.mono
-                    && last.strike == p.strike
-                    && last.href == p.href
-                    && last.role == p.role
-                    && last.indent == p.indent
-                    && !last.hang
-                    && !p.hang
-                    && last.atom.is_none()
-                    && p.atom.is_none()
-                    && last.source.is_some() == p.source.is_some()
-                    && last
-                        .source
-                        .as_ref()
-                        .zip(p.source.as_ref())
-                        .is_none_or(|(a, b)| a.end == b.start) =>
-            {
-                last.text.push_str(&p.text);
-                if let (Some(a), Some(b)) = (&mut last.source, &p.source) {
-                    a.end = b.end;
-                }
-            }
-            _ => merged.push(p),
-        }
-    }
-    if let Some(last) = merged.last_mut() {
+    if let Some(last) = out.last_mut() {
         if last.text.ends_with('\n') {
             last.text.pop();
             if last.text.is_empty() {
-                merged.pop();
+                out.pop();
             }
         }
     }
-    merged
+    out
 }
 
 /// An atom's piece: its label in the formats around it (`**[x](…)**` draws a
@@ -469,8 +635,15 @@ fn atom_piece(
     }
     let flags = flags.unwrap_or(0);
     let kind = &atoms.kinds[a.kind];
+    let mut collapsed = String::with_capacity(label.len());
+    for word in label.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
     Piece {
-        text: label.split_whitespace().collect::<Vec<_>>().join(" "),
+        text: collapsed,
         scale,
         weight: if flags & BOLD != 0 { 700 } else { weight },
         italic: flags & ITALIC != 0,

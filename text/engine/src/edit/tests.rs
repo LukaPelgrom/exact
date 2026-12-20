@@ -61,3 +61,20 @@ fn seeded_numbered_restarts_require_a_resolved_prefix() {
         assert!(!permits(prefix), "{prefix:?}");
     }
 }
+
+#[test]
+fn typing_inside_one_style_keeps_a_single_text_run() {
+    let mut source = StyledSource::new("az", &Items::plain("az"));
+    for i in 1..=64 {
+        source.apply(&EditReceipt {
+            epoch: Epoch(i as u64),
+            range: i..i,
+            new_text: "b".into(),
+        });
+    }
+    let text = format!("a{}z", "b".repeat(64));
+    let mut items = Items::default();
+    source.window(&mut items, &text, 0..text.len());
+    assert_eq!(items.text(), text);
+    assert_eq!(items.items().len(), 1);
+}

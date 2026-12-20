@@ -1,7 +1,7 @@
 check = "cargo run --offline --quiet -p exact-loop --bin exact-loop -- defects --platform android"
 # The sum of the hourly estimates for the distinct active Android defect units.
 # Hourly derives the run deadline from the sum of its distinct candidates' effective phase allowances plus wrapper overhead.
-hourly_seconds = 990.0
+hourly_seconds = 1020.0
 
 unavailable_exit = 77
 
@@ -10,8 +10,8 @@ platform = "macos"
 whole_tables = true
 cargo_inputs = true
 
-builds = "The candidates build and drive the Android hybrid APK and native store probes on an attached Android emulator."
-exclusive = ["build-directory"]
+builds = "Build the Android hybrid APK, native store probes and browser publication for the emulator."
+exclusive = ["browser", "build-directory", "bun-install"]
 
 requires = ["command -v adb"]
 
@@ -24,6 +24,14 @@ paths = [
     "loader",
     "android",
     "apps/notes",
+    "apps/hello/app.json",
+    "cli",
+    "web/src",
+    "web/tests/multi-browser-divergence-browser.test.mjs",
+    "web/tests/multi-browser-divergence-helpers.mjs",
+    "tools/browser",
+    "package.json",
+    "bun.lock",
     "store/file-host",
     "store/api",
     "store/files",

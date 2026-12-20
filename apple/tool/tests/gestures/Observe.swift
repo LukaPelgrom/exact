@@ -405,21 +405,120 @@ final class Observe: XCTestCase {
   }
 
   @MainActor
-  func testHoldConsumesButtonPress() {
+  func testCommittedGesturesConsumeButtonPress() {
+    continueAfterFailure = false
     let app = XCUIApplication(bundleIdentifier: "org.exact.skeleton.hold-press-core.release")
     app.launch()
     defer { app.terminate() }
 
+    func checkTotals(taps: Int, holds: Int, swipes: Int) {
+      // Read on a later press to include any touchUpInside sent after the gesture.
+      app.buttons["Read totals"].tap()
+      let totals = app.staticTexts["totals"]
+      let expected = "Taps \(taps), holds \(holds), swipes \(swipes)"
+      XCTAssertTrue(totals.wait(for: \.label, toEqual: expected, timeout: 5), totals.label)
+    }
     for (count, label) in ["Direct", "Nested"].enumerated() {
       let button = app.buttons[label]
       XCTAssertTrue(button.waitForExistence(timeout: 5))
       button.press(forDuration: 0.8)
       button.tap()
-      app.buttons["Read totals"].tap()
-      let expected = count + 1
-      XCTAssertTrue(
-        app.staticTexts["Taps \(expected), holds \(expected)"].waitForExistence(timeout: 5))
+      checkTotals(taps: count + 1, holds: count + 1, swipes: 0)
     }
+
+    func drag(_ label: String, by dx: CGFloat) {
+      let center = app.buttons[label].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      let start = center.withOffset(CGVector(dx: -dx / 2, dy: 0))
+      start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: dx, dy: 0)))
+    }
+    drag("Swipe left", by: -128)
+    drag("Swipe right", by: 128)
+    checkTotals(taps: 2, holds: 2, swipes: 2)
+    drag("Swipe left", by: -20)
+    checkTotals(taps: 3, holds: 2, swipes: 2)
+    app.buttons["Swipe right"].tap()
+    checkTotals(taps: 4, holds: 2, swipes: 2)
+  }
+
+  @MainActor
+  private func settle(_ description: String, _ ready: @escaping () -> Bool) {
+    let condition = NSPredicate { _, _ in ready() }
+    expectation(for: condition, evaluatedWith: self)
+    waitForExpectations(timeout: 5) { error in
+      if error != nil { XCTFail(description) }
+    }
+  }
+
+  @MainActor
+  func testGroupedDeleteConsumesOneSidewaysDrag() {
+    continueAfterFailure = false
+    let app = XCUIApplication(bundleIdentifier: "org.exact.skeleton.delete-rows-core.release")
+    app.launch()
+    defer { app.terminate() }
+
+    let first = app.staticTexts["Oat bowl 0"]
+    let second = app.staticTexts["Eggs 0"]
+    let day = app.staticTexts["Day 0"]
+    settle("The first day should show both rows") { first.exists && second.exists && day.exists }
+    let start = day.frame.minX
+    let a = first.frame.minX
+    let b = second.frame.minX
+    func swipe(_ row: XCUIElement, by distance: CGFloat) {
+      let from = app.coordinate(withNormalizedOffset: .zero).withOffset(
+        CGVector(dx: start + 300, dy: row.frame.midY))
+      from.press(
+        forDuration: 0, thenDragTo: from.withOffset(CGVector(dx: -distance, dy: 0)),
+        withVelocity: 340, thenHoldForDuration: 0)
+    }
+    for (target, distance) in [(second, CGFloat(110)), (day, CGFloat(285))] {
+      swipe(first, by: 110)
+      settle("Only the first row should reveal Delete") {
+        first.frame.minX < a - 30 && abs(second.frame.minX - b) < 1
+          && app.buttons["Oat bowl 0-delete"].isHittable
+      }
+      swipe(target, by: distance)
+      settle("Dismissal should restore both rows on the same page") {
+        abs(first.frame.minX - a) < 1 && abs(second.frame.minX - b) < 1
+          && abs(day.frame.minX - start) < 1
+      }
+      XCTAssertTrue(app.staticTexts["Idle 0 on page 0"].exists)
+    }
+    swipe(day, by: 285)
+    settle("The next drag should page") { app.staticTexts["Idle 0 on page 1"].exists }
+  }
+
+  @MainActor
+  func testDeleteRowInPager() {
+    continueAfterFailure = false
+    let app = XCUIApplication(bundleIdentifier: "org.exact.skeleton.delete-rows-core.release")
+    app.launch()
+    defer { app.terminate() }
+    let idle = app.staticTexts["Idle 0 on page 0"]
+    settle("The counter should start at zero") { idle.exists }
+    let x = app.staticTexts["Oat bowl 0"].frame.minX
+    let origin = app.coordinate(withNormalizedOffset: .zero)
+    func swipe(_ item: String, by distance: CGFloat) {
+      let label = app.staticTexts[item]
+      XCTAssertTrue(label.isHittable)
+      let start = origin.withOffset(CGVector(dx: 319, dy: label.frame.midY))
+      start.press(
+        forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: -distance, dy: 0)),
+        withVelocity: 900, thenHoldForDuration: 0)
+    }
+    swipe("Disabled 0", by: 280)
+    settle("A disabled swipe should leave the action closed") {
+      idle.exists && abs(app.staticTexts["Disabled 0"].frame.minX - x) < 1
+    }
+    swipe("Eggs 0", by: 280)
+    let once = app.staticTexts["Eggs 1 on page 0"]
+    settle("A full swipe should press once and close the row") {
+      once.exists && abs(app.staticTexts["Eggs 0"].frame.minX - x) < 1
+    }
+    swipe("Oat bowl 0", by: 90)
+    let delete = app.buttons["Oat bowl 0-delete"]
+    settle("A short swipe should only reveal Delete") { delete.isHittable && once.exists }
+    delete.tap()
+    settle("Tapping Delete should press once") { app.staticTexts["Oat bowl 2 on page 0"].exists }
   }
 
   func testDevelopment() { driveGestures("development") }

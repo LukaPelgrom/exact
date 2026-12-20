@@ -218,7 +218,9 @@ component Meter(onEnd: action(Sample)):
         .unwrap();
     let info = contract_types::HoleInfo::from_message(&hole.message).unwrap();
     assert_eq!(info.expected, "action(Sample)");
-    assert_eq!(info.candidates, ["accept", "clear"]);
+    assert_eq!(info.candidates, ["accept"]);
+    let missing = source.replace("ended=accept", "ended=clear");
+    assert_eq!(compile(&missing).err().unwrap().id, "lower-handler-arity");
 
     let media = source.replace("ended=clear", "ended=accept");
     let errors = contract::compile_path_source_all(&path, &media, false)
@@ -527,4 +529,31 @@ fn android_permission_approval_names_are_unique_and_literal() {
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn a_package_imports_a_local_provider_the_app_lists() {
+    let app = meters();
+    std::fs::create_dir_all(app.0.join("node_modules/@acme/ui")).unwrap();
+    app.write(
+        "node_modules/@acme/ui/package.json",
+        r#"{"name":"@acme/ui","version":"1.0.0","exports":{".":"./index.contract"}}"#,
+    );
+    app.write(
+        "node_modules/@acme/ui/index.contract",
+        "use read from \"local/one\"\ncomponent Sampler\n  action sample\n    read(label=\"L\")\n  view\n    button \"Sample\" press=sample\n",
+    );
+    app.write(
+        "app.contract",
+        "use Sampler from \"@acme/ui\"\ncomponent App:\n  view:\n    Sampler()\n",
+    );
+    app.run(PREFLIGHT, 0);
+    let plan = contract::compile_path(&app.0.join("app.contract")).unwrap();
+    assert_eq!(
+        contract::reached_module_slices(&plan),
+        [("local/one".into(), "core".into())]
+    );
+    app.manifest(&json!({"app":{"id":"example.meters","name":"Meters"},"packages":["local/two"]}));
+    let errors = app.run(PREFLIGHT, 1);
+    assert_eq!(errors[0]["id"], "contract-use-local", "{errors:?}");
 }

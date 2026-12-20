@@ -1,6 +1,11 @@
-//! cold-session specialization helpers for single-session `tx_split` documents.
-//! Keeps `mutation.rs` and `region_tx.rs` modular and under the 1,500-line file cap.
-use crate::{active::events, plan::Plan};
+//! Specialize initial documents and sibling modules for a shared route session.
+use crate::control_emission::pick;
+use crate::{
+    active::{self, events},
+    plan::Plan,
+};
+use exact_plan::{bytecode::Instruction, Opcode, Operand, Stdlib};
+use std::collections::BTreeSet;
 
 /// Drawing arguments participate in binding dependencies. The delivery and
 /// cold patch predicates below still keep the drawing hooks in the runtime.
@@ -19,7 +24,6 @@ pub(crate) fn release_single_session(
         && census.embed.is_none()
         && !census.edit_only
         && !census.split_regions
-        && !crate::routes::visit_state(plan)
         && !crate::resource::sources::platforms(plan)
         && !crate::window_mode::enabled(plan)
         && (tx_split || large() || shared_columns(plan, census))
@@ -35,17 +39,13 @@ fn shared_columns(plan: &Plan, census: &crate::census::Census) -> bool {
 }
 
 pub(crate) fn fast_scopes(plan: &Plan) -> bool {
-    plan.facts.tx_split
-        || !crate::routes::visit_state(plan)
-            && (plan.facts.release_single_session || plan.nodes.len() >= 48)
+    plan.facts.tx_split || plan.facts.release_single_session || plan.nodes.len() >= 48
 }
 
 /// True when a release single-session plan has zero resources and only `newest`-mode mutations,
 /// enabling generator-fact pruning of dead resource/queue/parallel machinery.
 pub(crate) fn newest_only_no_resources(plan: &Plan, development: bool) -> bool {
-    !development
-        && (plan.facts.tx_split || plan.facts.release_single_session)
-        && plan.resources.is_empty()
+    no_resources(plan, development)
         && !plan.mutations.is_empty()
         && plan
             .mutations
@@ -92,11 +92,10 @@ pub(crate) fn prune_dead_mutation_runtime(
     plan: &Plan,
     development: bool,
     delivery: bool,
-    drop_adopt: bool,
+    cold_patch: bool,
     mut runtime: String,
 ) -> String {
-    if drop_adopt {
-        strip_adopt_fn(&mut runtime);
+    if cold_patch {
         // Skip expensive `snapshot()` (structuredClone of large state tables) during settled
         // cold boot (`coldPatch === true`) where `body` is a no-op and rollback is unreachable.
         runtime = runtime.replace(
@@ -248,46 +247,6 @@ pub(crate) fn prune_dead_mutation_runtime(
     runtime
 }
 
-/// Remove the unused `function adopt(parent,rows){...}` declaration when `coldPatch`
-/// handles cold boot without an early-press fallback path.
-fn strip_adopt_fn(runtime: &mut String) {
-    const HEAD: &str = "function adopt(parent,rows){";
-    let Some(start) = runtime.find(HEAD) else {
-        return;
-    };
-    let bytes = runtime.as_bytes();
-    let mut depth = 0i32;
-    let mut in_str: Option<u8> = None;
-    let mut escape = false;
-    let mut i = start + HEAD.len() - 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == q {
-                in_str = None;
-            }
-        } else {
-            match b {
-                b'\'' | b'"' | b'`' => in_str = Some(b),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        runtime.replace_range(start..=i, "");
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Slot writes invalidate pending work only when the plan declares mutations.
 pub(crate) fn apply_write(plan: &Plan, development: bool) -> &'static str {
     if plan.mutations.is_empty() {
@@ -302,7 +261,7 @@ pub(crate) fn apply_write(plan: &Plan, development: bool) -> &'static str {
 }
 
 /// Emit one mutation row literal (compact form when `newest_only_no_resources`).
-pub(crate) fn mutation_row(
+fn mutation_row(
     plan: &Plan,
     development: bool,
     row: &exact_plan::MutationsRow,
@@ -363,21 +322,21 @@ pub(crate) fn has_virtualized_list(plan: &Plan) -> bool {
     })
 }
 
-/// True when single-pass `coldPatch` activation applies to this cold transactional document.
-/// Covers release `tx_split` documents as well as non-tabbed single-session release
-/// documents large enough to amortize the positional adoption preamble.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cold_patch_eligible(
-    plan: &Plan,
-    development: bool,
-    restore_readers: bool,
-    census: &crate::census::Census,
-    focus: bool,
-    retire: bool,
-    split: bool,
-    mode_sheet: bool,
-    viewport_lists: bool,
-) -> bool {
+/// Both cold paths require a complete document with the ordinary row lifecycle.
+pub(crate) fn cold_rows(plan: &Plan, census: &crate::census::Census) -> bool {
+    !plan.facts.route_options.client_shell
+        && !census.list_windows.enabled()
+        && !has_virtualized_list(plan)
+        && !census.mode_children
+        && !plan.facts.drawings.enabled()
+        && !plan.facts.worlds.enabled()
+        && !plan.facts.modules.enabled()
+        && !plan.facts.motion.enabled()
+        && !plan.facts.media.enabled()
+}
+
+/// The transactional cold patch skips binding the original readers and references.
+pub(crate) fn cold_patch_eligible(plan: &Plan, census: &crate::census::Census) -> bool {
     let scope_ok = plan.facts.tx_split || !census.split_regions && fast_scopes(plan);
     // A parameter shell or a path shared by several queries can open
     // with different row values from the ones in its static markup.
@@ -388,28 +347,8 @@ pub(crate) fn cold_patch_eligible(
             .as_ref()
             .is_some_and(|cold| cold.has_url);
     scope_ok
-        && !plan.facts.route_options.client_shell
-        && !development
         && !reads_url
-        // Restored readers and queued gestures bind to the original nodes during adoption.
-        && !restore_readers
-        && !crate::resource::sources::platforms(plan)
-        && !focus
-        // Repeated controls need the runtime instance IDs and references before
-        // a dialog command can address them. Cold adoption skips those writes.
         && !crate::projection::nodes::scoped_ids(plan)
-        && !retire
-        && !census.list_windows.enabled()
-        && !has_virtualized_list(plan)
-        && !census.mode_children
-        && !split
-        && !plan.facts.drawings.enabled()
-        && !plan.facts.worlds.enabled()
-        && !plan.facts.modules.enabled()
-        && !plan.facts.motion.enabled()
-        && !plan.facts.media.enabled()
-        && !mode_sheet
-        && !viewport_lists
         && !crate::web_persist::has_persisted_slots(plan)
         && !crate::leaf_updates::enabled(plan)
 }
@@ -439,69 +378,29 @@ pub(crate) fn is_unconditional_static_keep(
     }
     // 1. Verify entire ancestry from cold route root is unconditionally mounted
     // (only baked route arms allowed; never inside dynamic When/Match/Each).
-    let mut cur_parent = node.parent;
-    let mut cur_arm = node.arm;
-    loop {
-        if let Some(arm_id) = cur_arm {
-            let region_id = plan.arm(arm_id).region;
-            if plan.route_arm(region_id.0).is_none() {
-                return false;
-            }
-            let region = plan.region(region_id);
-            cur_parent = region.parent;
-            cur_arm = region.arm;
-        } else if let Some(p_id) = cur_parent {
-            let p = plan.node(p_id);
-            cur_parent = p.parent;
-            cur_arm = p.arm;
-        } else {
-            break;
-        }
+    if plan
+        .arm_path(node.arm)
+        .any(|(_, id)| plan.route_arm(id.0).is_none())
+    {
+        return false;
     }
     // 2. Verify entire subtree below `id` is static-pure (no state/resource/mutation reads,
     // no handlers, no controls, no <head> metadata, no dynamic regions).
     subtree_static_pure(plan, id, false)
 }
 
-fn only_reads_route_name(plan: &Plan, code: exact_plan::Code, router: u64) -> bool {
-    use exact_plan::bytecode::{instructions, Instruction};
-    use exact_plan::{Opcode, Stdlib};
-    let is_router = |op: Instruction| op.op == Opcode::LoadSlot && op.args[0] == router;
-    let is_top = |op: Instruction| op.op == Opcode::Call && op.args[0] == Stdlib::Top as u64;
-    let is_name = |op: Instruction| op.op == Opcode::Field && op.args[0] == 1;
-    let mut pending = vec![code];
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(body) = pending.pop() {
-        if !seen.insert((body.offset, body.len)) {
-            continue;
-        }
-        let Ok(list) = instructions(plan.code(body)).collect::<Result<Vec<_>, _>>() else {
-            return false;
-        };
-        let mut ops = list.into_iter().peekable();
-        while let Some(op) = ops.next() {
-            if is_router(op) && !(ops.next().is_some_and(is_top) && ops.next().is_some_and(is_name))
-            {
-                return false;
-            }
-            if op.op == Opcode::LoadDerive {
-                let dbody = plan.derives[op.args[0] as usize].body;
-                let Ok(dlist) = instructions(plan.code(dbody)).collect::<Result<Vec<_>, _>>()
-                else {
-                    return false;
-                };
-                let mut dops = dlist.into_iter();
-                let projects_name = ops.peek().copied().is_some_and(is_name)
-                    && dops.next().is_some_and(is_router)
-                    && dops.next().is_some_and(is_top)
-                    && dops.next().is_some_and(|i| i.op == Opcode::Return);
-                if !projects_name {
-                    pending.push(dbody);
-                }
-            }
-        }
-    }
-    true
+// Both route folding and cold subtree selection require stable inputs.
+// The caller decides which local bindings and router reads are fixed.
+pub(crate) fn needs_live_input(ins: &Instruction) -> bool {
+    matches!(
+        ins.op,
+        Opcode::LoadSlot
+            | Opcode::PendingMutation
+            | Opcode::FailedMutation
+            | Opcode::FailureMutation
+    ) || ins.op.operands().contains(&Operand::Idx("resources"))
+        || (ins.op == Opcode::Call
+            && Stdlib::from_wire(ins.args[0] as u8).is_some_and(active::reads_host_or_url))
 }
 
 /// True when an included `Each` region on the currently selected cold route reads mutable
@@ -515,59 +414,26 @@ pub(crate) fn has_reactive_each(plan: &Plan) -> bool {
     })
 }
 
-pub(crate) fn expr_pure_static(
-    plan: &Plan,
-    code: exact_plan::Code,
-    allow_local_item: bool,
-) -> bool {
-    use exact_plan::{Opcode, Stdlib};
+fn expr_pure_static(plan: &Plan, code: exact_plan::Code, allow_local_item: bool) -> bool {
     let router = plan.router.map(|r| u64::from(r.0));
     let mut reads_router = false;
-    let ok = crate::active::walk(plan, vec![code]).iter().all(|ins| {
+    for ins in active::walk(plan, vec![code]) {
         if ins.op == Opcode::LoadSlot && Some(ins.args[0]) == router {
+            if plan.facts.route_arms.is_none() {
+                return false;
+            }
             reads_router = true;
-            return plan.facts.route_arms.is_some();
-        }
-        let disallowed_op = matches!(
-            ins.op,
-            Opcode::LoadSlot
-                | Opcode::PendingMutation
-                | Opcode::FailedMutation
-                | Opcode::FailureMutation
-        ) || ins
-            .op
-            .operands()
-            .contains(&exact_plan::Operand::Idx("resources"))
+        } else if needs_live_input(&ins)
             || (!allow_local_item
                 && matches!(
                     ins.op,
                     Opcode::LoadItem | Opcode::LoadIndex | Opcode::LoadBound
-                ));
-        let disallowed_call = ins.op == Opcode::Call
-            && matches!(
-                Stdlib::from_wire(ins.args[0] as u8),
-                Some(
-                    Stdlib::PerformanceNow
-                        | Stdlib::SearchParam
-                        | Stdlib::Fragment
-                        | Stdlib::SharedFiles
-                        | Stdlib::Frame
-                        | Stdlib::Measure
-                        | Stdlib::RangeFrame
-                        | Stdlib::ElementFromPoint
-                        | Stdlib::ElementsFromPoint
-                        | Stdlib::QuerySelectorAll
-                )
-            );
-        !disallowed_op && !disallowed_call
-    });
-    if !ok {
-        return false;
+                ))
+        {
+            return false;
+        }
     }
-    if reads_router {
-        return router.is_some_and(|r| only_reads_route_name(plan, code, r));
-    }
-    true
+    !reads_router || router.is_some_and(|r| crate::regions::only_route_names(plan, code, r))
 }
 
 fn region_static_pure(plan: &Plan, reg_idx: usize, allow_local_item: bool) -> bool {
@@ -683,11 +549,11 @@ fn needs_boot_url_parse(plan: &Plan) -> bool {
     }
     let mut codes = crate::regions::codes(plan);
     codes.extend(plan.derives.iter().map(|d| d.body));
-    crate::active::walk(plan, codes).iter().any(|i| {
-        i.op == exact_plan::Opcode::Call
+    active::walk(plan, codes).iter().any(|i| {
+        i.op == Opcode::Call
             && matches!(
-                exact_plan::Stdlib::from_wire(i.args[0] as u8),
-                Some(exact_plan::Stdlib::SearchParam | exact_plan::Stdlib::Fragment)
+                Stdlib::from_wire(i.args[0] as u8),
+                Some(Stdlib::SearchParam | Stdlib::Fragment)
             )
     })
 }
@@ -696,20 +562,18 @@ fn needs_boot_url_parse(plan: &Plan) -> bool {
 /// `regions/nav-<hash>.js` behind a synchronous `intercept()` shim.
 pub(crate) fn defer_nav_eligible(
     plan: &Plan,
-    development: bool,
+    census: &crate::census::Census,
     startup: bool,
-    visit: bool,
-    is_embed: bool,
-    split: bool,
 ) -> bool {
     plan.facts.tx_split
         && !plan.facts.route_options.stack_hash
-        && !development
+        && !census.development
         && !startup
-        && !visit
-        && !is_embed
-        && !split
+        && census.embed.is_none()
+        && !crate::routes::split::active(plan, census)
         && plan.resources.is_empty()
+        // Window commands and reuse messages need the URL codec before the first link.
+        && !crate::route_window::enabled(plan)
         && plan.route_guards.is_empty()
         && plan.redirects.is_empty()
         && plan.query_params.is_empty()
@@ -740,6 +604,14 @@ fn extract_scope_key(full_session: &str) -> Result<&str, String> {
 /// deferring `routeURL`, `routeMove`, `route-scroll`, and `route-focus` to `regions/nav-<hash>.js`.
 pub(crate) fn cold_nav_core(plan: &Plan, full_session: &str) -> Result<String, String> {
     let scope_key = extract_scope_key(full_session)?;
+    let external = crate::routes::external_return(plan).unwrap_or_default();
+    // Timers read this binding before navigation loads. The module increments it
+    // through the same session context as the router.
+    let revision = full_session
+        .matches(",routeRevision=0")
+        .next()
+        .unwrap_or_default();
+    let paint = pick(plan.facts.route_blur.get(), "routePaint();");
     let expanded = crate::routes::expanded(plan);
     let tabs_helpers = if expanded {
         let mut idx_entries = Vec::new();
@@ -780,8 +652,8 @@ function routeShape(v){{return Object.defineProperties(v,{{stack:{{get(){{return
         "{scope_key}{url_encode}{tabs_helpers}\
 const navigation=globalThis.navigation||{{currentEntry:{{key:'0',index:0,getState:()=>history.state}},entries(){{return[this.currentEntry]}},updateCurrentEntry(o){{history.replaceState(o.state,'')}},addEventListener(t,f){{t=='currententrychange'&&addEventListener('popstate',()=>f({{navigationType:'traverse'}}))}},removeEventListener(){{}},traverseTo(){{}}}};\
 const historyEntry=()=>navigation.currentEntry;\
-let record,writing,published,traversing,publishing=0,navMod,navLoad,routeMove,routeCommitFn,routeScrollRestore;\
-let routeHref=r=>{{if(typeof r!='string'||/\\p{{Cc}}/u.test(r)||(r=r.replace(/^ +| +$/g,''),/^[/\\\\]{{2}}|^(?!(?:https?|mailto|tel):)[^/?#\\\\:]*:/i.test(r)))throw Error('Unsafe href');return /^[/\\\\]/.test(r)?r.replace(/^[^?]*/,p=>p.replace(/\\\\/g,'/')):r;}};\
+let record,writing,published,traversing,publishing=0{revision},navMod,navLoad,routeMove,routeCommitFn,routeScrollRestore;\
+let routeHref=r=>{{{external}if(typeof r!='string'||/\\p{{Cc}}/u.test(r)||(r=r.replace(/^ +| +$/g,''),/^[/\\\\]{{2}}|^(?!(?:https?|mailto|tel):)[^/?#\\\\:]*:/i.test(r)))throw Error('Unsafe href');return /^[/\\\\]/.test(r)?r.replace(/^[^?]*/,p=>p.replace(/\\\\/g,'/')):r;}};\
 const current=()=>record??=readRecord();\
 function readRecord(){{const s=historyEntry().getState();if(!s)return {{}};if(typeof s.scope==='string'&&s.scope.startsWith(scopeKey))return s;const {{scope,router,visitState,focus,focusVisit,focusFrame,scroll,kept,...host}}=s;return host;}}\
 const routeAddress=()=>location.pathname+location.search;\
@@ -790,7 +662,7 @@ let nav={TX_COLD_NAV_MARK};\
 if(start.router?.stack?.at(-1)?.[2]===routeAddress())nav={restore_router};\
 if(start.scope){{const at=historyEntry().index;for(const e of navigation.entries()){{const s=e.index===at?start:e.getState();const next=s?.router?.next;if(s?.scope===routeScope&&next>nav.next)nav.next=next;}}}}\
 const routeTop=()=>nav.stack.at(-1);\
-function routeCommit(){{if(routeCommitFn)return routeCommitFn();publishing++;try{{if(publishing>1)return;if(!published){{const old=current(),state={{...old,scope:routeScope,router:nav}};delete state.kept;delete state.visitState;writing=true;try{{navigation.updateCurrentEntry({{state}});if(record===old)record=state;}}finally{{writing=false;}}}}published=nav;}}finally{{publishing--;}}}}"
+function routeCommit(){{if(routeCommitFn)return routeCommitFn();publishing++;try{{if(publishing>1)return;{paint}if(!published){{const old=current(),state={{...old,scope:routeScope,router:nav}};delete state.kept;delete state.visitState;writing=true;try{{navigation.updateCurrentEntry({{state}});if(record===old)record=state;}}finally{{writing=false;}}}}published=nav;}}finally{{publishing--;}}}}"
     ))
 }
 
@@ -814,7 +686,12 @@ fn cold_visit_params(plan: &Plan, url: &str, param_names: &[String]) -> String {
 }
 
 /// Emit the compile-time-baked initial `nav` expression for a specific cold route document.
-pub(crate) fn cold_nav_init(plan: &Plan, route_name: &str, url: &str) -> Result<String, String> {
+pub(crate) fn cold_nav_init(
+    plan: &Plan,
+    route_name: &str,
+    url: &str,
+    boot: &mut crate::tx_lazy::Boot,
+) -> Result<String, String> {
     let target_idx = plan
         .routes
         .iter()
@@ -822,11 +699,7 @@ pub(crate) fn cold_nav_init(plan: &Plan, route_name: &str, url: &str) -> Result<
         .ok_or_else(|| format!("defer_nav: unknown cold route {route_name}"))?;
     let q = crate::resource::quote;
     let param_names = crate::routes::codec::CodecSpec::from_plan(plan).param_names();
-    let empty_params = if param_names.is_empty() {
-        "[]".to_owned()
-    } else {
-        serde_json::to_string(&vec![""; param_names.len()]).unwrap()
-    };
+    let empty_params = serde_json::to_string(&vec![""; param_names.len()]).unwrap();
     let target_params = cold_visit_params(plan, url, &param_names);
     let first_root = plan
         .routes
@@ -848,100 +721,80 @@ pub(crate) fn cold_nav_init(plan: &Plan, route_name: &str, url: &str) -> Result<
     let root_idx = chain[0];
     let root_name = plan.str(plan.routes[root_idx].name);
 
-    if crate::routes::expanded(plan) {
-        let mut next_id = 0usize;
-        let mut tabs_js = Vec::new();
-        let mut tab_stacks: Vec<(usize, String, Vec<String>)> = Vec::new();
-        for (idx, row) in plan.routes.iter().enumerate() {
-            if !row.notfound && row.parent.is_none() {
-                let name = plan.str(row.name);
-                let (url, params) = if idx == target_idx {
-                    ("routeAddress()".to_owned(), target_params.as_str())
-                } else {
-                    (q(plan.str(row.pattern)), empty_params.as_str())
-                };
-                let visit = format!("[{next_id},{},{url},{},{params},'']", q(name), q(name));
-                next_id += 1;
-                tab_stacks.push((idx, name.to_owned(), vec![visit]));
+    use std::fmt::Write;
+    boot.wrapped_shape = crate::routes::expanded(plan);
+    let mut visit = |js: &mut String, id: usize, index: usize, root: &str| {
+        let row = &plan.routes[index];
+        write!(js, "[{id},{},", q(plan.str(row.name))).unwrap();
+        let params = if index == target_idx {
+            boot.address = js.len();
+            js.push_str("routeAddress()");
+            &target_params
+        } else {
+            js.push_str(&q(plan.str(row.pattern)));
+            &empty_params
+        };
+        write!(js, ",{},{params},'']", q(root)).unwrap();
+    };
+    let mut js = String::new();
+    if boot.wrapped_shape {
+        // Root visits own the first IDs, before the selected tab's descendants.
+        let tabs = plan
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.notfound && r.parent.is_none());
+        let mut next = tabs.clone().count();
+        js.push_str("routeShape({tabs:[");
+        for (id, (idx, row)) in tabs.enumerate() {
+            if id > 0 {
+                js.push(',');
             }
-        }
-        if chain.len() > 1 {
-            if let Some((_, _, stack)) = tab_stacks.iter_mut().find(|(idx, _, _)| *idx == root_idx)
-            {
-                for &c_idx in &chain[1..] {
-                    let row = &plan.routes[c_idx];
-                    let name = plan.str(row.name);
-                    let (url, params) = if c_idx == target_idx {
-                        ("routeAddress()".to_owned(), target_params.as_str())
-                    } else {
-                        (q(plan.str(row.pattern)), empty_params.as_str())
-                    };
-                    stack.push(format!(
-                        "[{next_id},{},{url},{},{params},'']",
-                        q(name),
-                        q(root_name)
-                    ));
-                    next_id += 1;
+            let name = plan.str(row.name);
+            write!(js, "[{},[", q(name)).unwrap();
+            visit(&mut js, id, idx, name);
+            if idx == root_idx {
+                for &child in &chain[1..] {
+                    js.push(',');
+                    visit(&mut js, next, child, name);
+                    next += 1;
                 }
             }
+            js.push_str("]]");
         }
-        for (_, name, stack) in tab_stacks {
-            tabs_js.push(format!("[{},[{}]]", q(&name), stack.join(",")));
-        }
-        Ok(format!(
-            "routeShape({{tabs:[{}],tab:{},next:{next_id}}})",
-            tabs_js.join(","),
-            q(root_name)
-        ))
+        write!(js, "],tab:{},next:{next}}})", q(root_name)).unwrap();
     } else {
-        let mut stack_js = Vec::new();
-        for (i, &c_idx) in chain.iter().enumerate() {
-            let row = &plan.routes[c_idx];
-            let name = plan.str(row.name);
-            let (url, params) = if c_idx == target_idx {
-                ("routeAddress()".to_owned(), target_params.as_str())
-            } else {
-                (q(plan.str(row.pattern)), empty_params.as_str())
-            };
-            stack_js.push(format!(
-                "[{i},{},{url},{},{params},'']",
-                q(name),
-                q(root_name)
-            ));
+        js.push_str("{stack:[");
+        for (id, &idx) in chain.iter().enumerate() {
+            if id > 0 {
+                js.push(',');
+            }
+            visit(&mut js, id, idx, root_name);
         }
-        Ok(format!(
-            "{{stack:[{}],next:{}}}",
-            stack_js.join(","),
-            chain.len()
-        ))
+        write!(js, "],next:{}}}", chain.len()).unwrap();
     }
+    Ok(js)
 }
 
 /// Emit the tiny inline synchronous `intercept()` + `currententrychange` shim for deferred
 /// parallel loading of `regions/nav-<hash>.js` and destination/cold route chunks.
 pub(crate) fn cold_nav_intercept(plan: &Plan) -> Result<String, String> {
-    let authored = plan
-        .handlers
-        .iter()
-        .any(|h| h.event == exact_plan::EventKind::Navigate);
-    let action = if authored {
-        "if(owner){owner._navigateRun({location:raw,stopPropagation(){}});return;}"
-    } else {
-        ""
-    };
-    let owner_expr = if authored {
-        "let owner=anchor;while(owner&&!owner._navigateRun)owner=owner.parentElement;owner??=r.querySelector('[data-route-navigate]');"
-    } else {
-        "const owner=null;"
-    };
+    let authored = crate::routes::has_navigate_handler(plan);
+    let action = pick(
+        authored,
+        "if(owner){owner._navigateRun({location:raw,stopPropagation(){}});return;}",
+    );
+    let owner_expr = crate::routes::link_owner(authored);
+    let native = crate::routes::NATIVE_LINK;
+    let external = crate::routes::external_guard(plan, "a");
     Ok(format!(
         "function routeInput(raw,owner){{{action}turn(()=>{{nav=routeMove('go',nav,raw)}});}}\
-function regionRunLink(event,url,anchor){{{owner_expr}const guess=regionUrlMap[url.pathname];return (async()=>{{const seq=++regionNavSeq;traversing='link';try{{const [nm]=await Promise.all([loadNav(),guess?regionLoad(guess):null]);event.signal.throwIfAborted();if(seq!==regionNavSeq)return;await nm.handleLink(event,url,owner,seq);}}catch(error){{if(!event.signal.aborted)location.assign(event.destination.url);}}finally{{traversing=false;routeScrollRestore?.(false);}}}})();}}\
+function regionRunLink(event,url,a){{{owner_expr}const guess=regionUrlMap[url.pathname];return (async()=>{{const seq=++regionNavSeq;traversing='link';try{{const [nm]=await Promise.all([loadNav(),guess?regionLoad(guess):null]);event.signal.throwIfAborted();if(seq!==regionNavSeq)return;await nm.handleLink(event,url,owner,seq);}}catch(error){{if(!event.signal.aborted)location.assign(event.destination.url);}}finally{{traversing=false;routeScrollRestore?.(false);}}}})();}}\
 function regionEntryChange(e){{if(navMod)return navMod.onEntryChange(e);if(writing){{writing=false;return;}}record=null;if(e.navigationType!=='traverse')return;const seq=++regionNavSeq,guess=regionUrlMap[location.pathname];Promise.all([loadNav(),guess?regionLoad(guess):null]).then(([nm])=>{{if(seq===regionNavSeq&&!hidden)nm.onEntryChange(e);}},()=>{{if(seq===regionNavSeq&&!hidden)location.reload();}});}}\
 navigation.addEventListener('navigate',event=>{{if(publishing||!r.isConnected||!event.canIntercept||event.hashChange||event.downloadRequest!==null||!['push','replace'].includes(event.navigationType))return;\
-const anchor=event.sourceElement?.closest('a');if(anchor&&(anchor.hasAttribute('target')||anchor.hasAttribute('download')))return;\
-const url=new URL(event.destination.url);if(url.origin!==location.origin)return;\
-event.intercept({{focusReset:'manual',scroll:'manual',handler:()=>regionRunLink(event,url,anchor)}});\
+const a=event.sourceElement?.closest('a');if(a?.matches('{native}'))return;\
+const url=new URL(event.destination.url);if(url.origin!==location.origin)return;{external}\
+event.intercept({{focusReset:'manual',scroll:'manual',handler:()=>regionRunLink(event,url,a)}});\
 }});\
 navigation.addEventListener('currententrychange',regionEntryChange);"
     ))
@@ -954,10 +807,10 @@ pub(crate) fn build_nav_module(plan: &Plan) -> Result<String, String> {
     let prelude = crate::routes::prelude(plan, true, false);
     let full = crate::routes::session(
         plan,
-        no_delivery_routed(plan, false, false),
-        false,
-        false,
-        (false, false),
+        crate::routes::Session {
+            deferred_local: no_delivery_routed(plan, false, false),
+            ..Default::default()
+        },
     )?;
     // 1. Slice [0 .. const scopeKey=) from `full` (usually empty when prelude is separate)
     // and prepend the full URL codec prelude (`routeURL`, `routeRows`, `urlDecode`, `urlEncode`).
@@ -1040,11 +893,10 @@ pub(crate) fn build_nav_module(plan: &Plan) -> Result<String, String> {
     // Use local `_routeMove` inside `onEntryChange` and elsewhere in nav module.
     tail_part = tail_part.replace("routeMove(", "_routeMove(");
 
-    let scroll_assign = if tail_part.contains("function routeScrollRestore(") {
-        "routeScrollRestore=_routeScrollRestore;"
-    } else {
-        ""
-    };
+    let scroll_assign = pick(
+        tail_part.contains("function routeScrollRestore("),
+        "routeScrollRestore=_routeScrollRestore;",
+    );
     if !scroll_assign.is_empty() {
         tail_part = tail_part.replace("routeScrollRestore(", "_routeScrollRestore(");
     }
@@ -1108,21 +960,19 @@ pub(crate) fn prune_constant_record_fields(
             .map(|a| plan.action(a).body),
     );
     for r in &plan.resources {
-        queue.extend(crate::active::resource_inputs(plan, r));
+        queue.extend(active::resource_inputs(plan, r));
     }
-    for t in &plan.timers {
-        queue.extend([t.gate, t.key, plan.action(t.action).body]);
-    }
+    queue.extend(plan.all_timer_codes());
     for d in &plan.derives {
         if d.owner.is_none() && crate::derive::validation_candidate(plan, d.body) {
             queue.push(d.body);
         }
     }
 
-    let mut seen_derives = std::collections::BTreeSet::new();
-    let mut used_fields: std::collections::BTreeMap<u32, std::collections::BTreeSet<usize>> =
+    let mut seen_derives = BTreeSet::new();
+    let mut used_fields: std::collections::BTreeMap<u32, BTreeSet<usize>> =
         std::collections::BTreeMap::new();
-    let mut escaped = std::collections::BTreeSet::new();
+    let mut escaped = BTreeSet::new();
     let mut cursor = 0usize;
     while cursor < queue.len() {
         let code = queue[cursor];
@@ -1133,13 +983,13 @@ pub(crate) fn prune_constant_record_fields(
             return;
         };
         for (idx, ins) in ops.iter().enumerate() {
-            if ins.op != exact_plan::Opcode::LoadDerive {
+            if ins.op != Opcode::LoadDerive {
                 continue;
             }
             let did = ins.args[0] as u32;
             if folded.contains_key(&did) {
                 match ops.get(idx + 1) {
-                    Some(next) if next.op == exact_plan::Opcode::Field => {
+                    Some(next) if next.op == Opcode::Field => {
                         used_fields
                             .entry(did)
                             .or_default()
@@ -1199,54 +1049,59 @@ pub(crate) fn prune_constant_record_fields(
 /// True when sibling mutation bodies (request builders, JSON decoders, `then` continuations)
 /// can be hoisted out of cold `tx_split` documents into sibling `regions/<hash>.js` chunks
 /// while keeping the complete root slot table and stub `mutations[]` rows intact.
-pub(crate) fn hoist_mutations_eligible(plan: &Plan, development: bool) -> bool {
+fn hoist_mutations_eligible(plan: &Plan, development: bool) -> bool {
     plan.facts.tx_split
         && newest_only_no_resources(plan, development)
         && plan.facts.route_arms.is_some()
         && plan.mutations.len() > 1
 }
 
-/// Compute `(reachable_mutations, reachable_fetches, mutation_fetch_pairs)` reachable from the
-/// currently selected route (`plan.facts.route_arms`) including transitive `mutation.then` sends.
-pub(crate) fn route_mutations(
-    plan: &Plan,
-) -> (
-    std::collections::BTreeSet<usize>,
-    std::collections::BTreeSet<usize>,
-    std::collections::BTreeMap<usize, usize>,
-) {
-    use exact_plan::Opcode;
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut queue = crate::regions::codes(plan);
-    for timer in &plan.timers {
-        queue.push(plan.action(timer.action).body);
-    }
-    let mut muts = BTreeSet::new();
-    let mut fetches = BTreeSet::new();
-    let mut pairs = BTreeMap::new();
+#[derive(Default)]
+struct RouteRequests {
+    mutations: BTreeSet<usize>,
+    fetches: BTreeSet<usize>,
+}
+
+/// Include sends reached transitively through mutation handlers.
+fn route_requests(plan: &Plan) -> RouteRequests {
+    let mut queue = crate::regions::codes_with_timer_actions(plan);
+    let mut reached = RouteRequests::default();
     while !queue.is_empty() {
-        let batch = std::mem::take(&mut queue);
-        for ins in crate::active::walk(plan, batch) {
-            if ins.op == Opcode::Send {
-                let m = ins.args[0] as usize;
-                let name = plan.str(exact_plan::StrId(ins.args[1] as u32));
-                if let Some(f_idx) = plan
-                    .fetches
-                    .iter()
-                    .position(|f| plan.str(plan.sources[f.source.0 as usize].name) == name)
-                {
-                    fetches.insert(f_idx);
-                    pairs.insert(m, f_idx);
-                }
-                if muts.insert(m) {
-                    if let Some(then_id) = plan.mutations[m].then {
-                        queue.push(plan.action(then_id).body);
-                    }
+        for ins in active::walk(plan, std::mem::take(&mut queue)) {
+            if ins.op != Opcode::Send {
+                continue;
+            }
+            let m = ins.args[0] as usize;
+            let name = plan.str(exact_plan::StrId(ins.args[1] as u32));
+            if let Some(index) = crate::resource::sources::fetch_index(plan, name) {
+                reached.fetches.insert(index);
+            }
+            if reached.mutations.insert(m) {
+                if let Some(id) = plan.mutations[m].then {
+                    queue.push(plan.action(id).body);
                 }
             }
         }
     }
-    (muts, fetches, pairs)
+    reached
+}
+
+fn request_factory(plan: &Plan, fetch: &exact_plan::FetchesRow) -> Result<String, String> {
+    let request = crate::mutation::request(plan, fetch)?;
+    Ok(crate::admission::auth::factory(plan, fetch, request))
+}
+
+fn mutation_handler(plan: &Plan, census: &mut crate::census::Census, index: usize) -> String {
+    let Some(id) = plan.mutations[index].then else {
+        return "null".into();
+    };
+    let body = census.action_expression(
+        plan,
+        id,
+        &crate::expr::Scope::default(),
+        &format!("mutation:{index}"),
+    );
+    format!("({})=>{{{body}}}", crate::window_mode::argument(plan))
 }
 
 pub(crate) const TX_NAV_HANDLER: &str = concat!(
@@ -1268,22 +1123,18 @@ pub(crate) fn emit_source_tables(
     page: &crate::projection::Page,
     census: &mut crate::census::Census,
     js: &mut String,
+    direct: bool,
 ) -> Result<bool, String> {
-    if hoist_mutations_eligible(plan, development) {
-        emit_hoisted_mutations(plan, development, reached, page, census, js)?;
-        return Ok(false);
-    }
+    let route = hoist_mutations_eligible(plan, development).then(|| route_requests(plan));
     let mut reply_source = false;
     js.push_str("const sources=[");
     for (index, f) in plan.fetches.iter().enumerate() {
-        if page.request_head.sources.contains(&index) {
+        if route.as_ref().is_some_and(|r| !r.fetches.contains(&index)) {
+            js.push_str("null");
+        } else if page.request_head.sources.contains(&index) {
             js.push_str(&format!("formatters[{index}]"));
         } else {
-            js.push_str(&crate::admission::auth::factory(
-                plan,
-                f,
-                crate::mutation::request(plan, f)?,
-            ));
+            js.push_str(&request_factory(plan, f)?);
         }
         js.push(',');
     }
@@ -1320,117 +1171,36 @@ pub(crate) fn emit_source_tables(
             census.record(format!("resource {i}"), "script");
             continue;
         }
-        let initial = crate::resource::sources::resource(plan, row)?;
-        let source = plan
-            .fetches
-            .iter()
-            .position(|f| plan.str(plan.sources[f.source.0 as usize].name) == plan.str(row.source))
-            .ok_or("mutation refresh needs a declared source")?;
-        let args = crate::resource::sources::arguments(plan, row)?;
-        let request = if !plan.resource_pages.is_empty() {
-            format!("inputs:()=>[{args}],request:args=>pageRequest({source},args)")
-        } else {
-            format!("request:()=>requestFor({source},[{args}])")
-        };
-        let gates = crate::resource::sources::gates(plan, row)?;
-        js.push_str(&format!(
-            "{{value:{},pending:false,failed:false,failure:null,active:null,gate:{},{request},decode:v=>{},source:{},origin:{}}},",
-            initial,
-            crate::mutation::resource_gate(&gates, &initial),
-            crate::admission::auth::seen(
-                plan,
-                row,
-                crate::resource::decode(
-                    plan,
-                    row.ty,
-                    &crate::resource::sources::selected(plan, plan.fetches[source].pointer, "v"),
-                    Some(plan.str(row.name))
-                )?
-            ),
-            crate::resource::quote(plan.str(row.source)),
-            crate::resource::quote(plan.str(plan.fetches[source].origin))
-        ));
+        js.push_str(&crate::resource::sources::scalar_row(plan, row, direct)?);
+        js.push(',');
         let key = format!("resource {i}");
         if !census.drops(&key) {
             census.record(key, "script");
         }
+    }
+    // Account changes reset every mutation, including on a read-only account page.
+    if crate::resource::sources::read_only(plan) && !crate::admission::auth::declared(plan) {
+        return Ok(reply_source);
     }
     js.push_str("],mutations=[");
     for (mutation_id, row) in plan.mutations.iter().enumerate() {
         let slot = reached
             .binary_search(&row.slot.0)
             .map_err(|_| "mutation slot")?;
-        let then_fn = row
-            .then
-            .map(|id| {
-                let body = census.action_expression(
-                    plan,
-                    id,
-                    &crate::expr::Scope::default(),
-                    &format!("mutation:{mutation_id}"),
-                );
-                format!("({})=>{{{body}}}", crate::window_mode::argument(plan))
-            })
-            .unwrap_or("null".into());
+        if route
+            .as_ref()
+            .is_some_and(|r| !r.mutations.contains(&mutation_id))
+        {
+            js.push_str(&format!(
+                "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},pending:false,failure:null,active:[],then:null,due:Infinity}},"
+            ));
+            continue;
+        }
+        let then_fn = mutation_handler(plan, census, mutation_id);
         let dec = crate::resource::decode(plan, row.ty, "v", Some(plan.str(row.name)))?;
         js.push_str(&mutation_row(plan, development, row, slot, &then_fn, &dec));
     }
     Ok(reply_source)
-}
-
-/// Emit `sources=[...]` and `mutations=[...]` for `tx_split` cold documents with optional
-/// sibling-mutation body hoisting.
-pub(crate) fn emit_hoisted_mutations(
-    plan: &Plan,
-    development: bool,
-    reached: &[u32],
-    page: &crate::projection::Page,
-    census: &mut crate::census::Census,
-    js: &mut String,
-) -> Result<(), String> {
-    let (reach_m, reach_f, _) = route_mutations(plan);
-    js.push_str("const sources=[");
-    for (index, f) in plan.fetches.iter().enumerate() {
-        if !reach_f.contains(&index) {
-            js.push_str("null,");
-        } else if page.request_head.sources.contains(&index) {
-            js.push_str(&format!("formatters[{index}],"));
-        } else {
-            js.push_str(&crate::admission::auth::factory(
-                plan,
-                f,
-                crate::mutation::request(plan, f)?,
-            ));
-            js.push(',');
-        }
-    }
-    js.push_str("],resources=[],mutations=[");
-    for (mutation_id, row) in plan.mutations.iter().enumerate() {
-        let slot = reached
-            .binary_search(&row.slot.0)
-            .map_err(|_| "mutation slot")?;
-        if !reach_m.contains(&mutation_id) {
-            js.push_str(&format!(
-                "{{get value(){{return s{slot}}},set value(v){{s{slot}=v}},pending:false,failure:null,active:[],then:null,due:Infinity}},"
-            ));
-        } else {
-            let then_fn = row
-                .then
-                .map(|id| {
-                    let body = census.action_expression(
-                        plan,
-                        id,
-                        &crate::expr::Scope::default(),
-                        &format!("mutation:{mutation_id}"),
-                    );
-                    format!("({})=>{{{body}}}", crate::window_mode::argument(plan))
-                })
-                .unwrap_or("null".into());
-            let dec = crate::resource::decode(plan, row.ty, "v", Some(plan.str(row.name)))?;
-            js.push_str(&mutation_row(plan, development, row, slot, &then_fn, &dec));
-        }
-    }
-    Ok(())
 }
 
 /// Emit `regionRegisterMutations(srcs, muts);` inside a sibling `regions/<hash>.js` module for
@@ -1442,35 +1212,20 @@ pub(crate) fn emit_sibling_mutation_registration(
     if !newest_only_no_resources(plan, false) || plan.mutations.len() <= 1 {
         return Ok(String::new());
     }
-    let (reach_m, reach_f, _) = route_mutations(plan);
-    if reach_m.is_empty() && reach_f.is_empty() {
+    let route = route_requests(plan);
+    if route.mutations.is_empty() && route.fetches.is_empty() {
         return Ok(String::new());
     }
     let mut srcs = Vec::new();
-    for fi in reach_f {
-        let req_js = crate::admission::auth::factory(
-            plan,
-            &plan.fetches[fi],
-            crate::mutation::request(plan, &plan.fetches[fi])?,
-        );
+    for fi in route.fetches {
+        let req_js = request_factory(plan, &plan.fetches[fi])?;
         srcs.push(format!("[{fi},{req_js}]"));
     }
     let mut muts = Vec::new();
-    for m in reach_m {
+    for m in route.mutations {
         let row = &plan.mutations[m];
         let dec = crate::resource::decode(plan, row.ty, "v", Some(plan.str(row.name)))?;
-        let then_fn = row
-            .then
-            .map(|id| {
-                let body = census.action_expression(
-                    plan,
-                    id,
-                    &crate::expr::Scope::default(),
-                    &format!("mutation:{m}"),
-                );
-                format!("({})=>{{{body}}}", crate::window_mode::argument(plan))
-            })
-            .unwrap_or("null".into());
+        let then_fn = mutation_handler(plan, census, m);
         muts.push(format!("[{m},v=>{dec},{then_fn}]"));
     }
     Ok(format!(

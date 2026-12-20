@@ -324,6 +324,8 @@ component App
   derive label = count > 0 ? "pos" : "zero"
   action joinPair(a: string, b: string)
     out = a + b
+  action formatPair(a: string, n: number)
+    out = `${a}/${n}/${out}`
   action guardedInc(flag: bool)
     if flag
       count = count + 1
@@ -339,7 +341,8 @@ component App
 
     // 2. W1 Seed: Swapping parameter 0 and parameter 1 on two same-typed string arguments
     //    is caught symbolically by Stage 2 even if fixtures only pass ("a", "a")!
-    let swapped_src = src.replace("out = a + b", "out = b + a");
+    let swapped_src =
+        src.replace("out = a + b", "out = b + a").replace("${a}/${n}/${out}", "${out}/${n}/${a}");
     let swapped_plan = contract::compile(&swapped_src).unwrap();
     let swap_report = validate_plan(&file, &expanded, &swapped_plan);
     assert!(
@@ -348,6 +351,12 @@ component App
             .iter()
             .any(|v| matches!(v, BodyVerdict::Mismatch { body, .. } if body == "action joinPair")),
         "swapped same-typed string params MUST be caught: {swap_report:?}"
+    );
+    assert!(
+        swap_report.verdicts.iter().any(
+            |v| matches!(v, BodyVerdict::Mismatch { body, .. } if body == "action formatPair")
+        ),
+        "swapping a string parameter with a string slot must fail: {swap_report:?}"
     );
     assert!(swap_report.require_all_validated().is_err());
 

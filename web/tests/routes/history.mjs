@@ -431,13 +431,29 @@ export function historyTests({test,tab,afterAll}){
  test('routed history refuses a missing document navigation reset',async()=>{
   await assert.rejects(()=>run(windowScroll,s=>once(s,"if(published&&changed&&!traversing&&!target)scrollTo({left:0,top:0,behavior:'instant'});",''),'window'),e=>e.code==='ERR_ASSERTION');
  },120000);
- async function lateScroll(p){
-  await p.evaluate(`document.querySelector('[data-testid=scroller]').scrollTop=230`);await click(p,'push-product');await click(p,'shrink');await traverse(p,-1);
+ const lateScrollAfter=input=>async p=>{
+  await dom(p,"node('scroller').scrollTop=230");
+  await click(p,'push-product');
+  await click(p,'shrink');
+  await traverse(p,-1);
   assert.equal((await offsets(p)).own[1],0,'short pending content cannot reach saved offset');
-  await click(p,'expand');await settle(p);assert.equal((await offsets(p)).own[1],230,'restore once later content has its extent');
- }
+  if(input==='pointerdown'){
+   const point=await dom(p,"const b=node('expand').getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}");
+   for(const type of ['mousePressed','mouseReleased'])await p.call('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
+   await settle(p);
+  }else{
+   if(input==='keydown')for(const type of ['keyDown','keyUp'])await p.call('Input.dispatchKeyEvent',
+    {type,key:'PageDown',code:'PageDown',windowsVirtualKeyCode:34});
+   await click(p,'expand');
+  }
+  assert.ok(await dom(p,"const s=node('scroller');return s.scrollHeight-s.clientHeight>=230"),'expanded content can reach the saved offset');
+  assert.equal((await offsets(p)).own[1],input?0:230,input?'late content respects '+input:'restore once later content has its extent');
+ };
+ const lateScroll=lateScrollAfter();
  acceptance('late-scroll',lateScroll);
  acceptance('late-scroll-release',lateScroll,'release');
+ for(const input of ['pointerdown','keydown'])for(const mode of ['dev','release'])
+  acceptance('late-scroll yields to '+input+'/'+mode,lateScrollAfter(input),mode);
  test('routed history scroll restoration rejects lost offsets and late stale restores',async()=>{
   await assert.rejects(()=>run(lateScroll,s=>once(s,'function routeScrollRestore(restore,task){','function routeScrollRestore(restore,task){return;')),
    e=>e.code==='ERR_ASSERTION'&&e.message.split('\n',1)[0]==='restore once later content has its extent');

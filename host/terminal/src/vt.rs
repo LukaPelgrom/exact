@@ -109,7 +109,7 @@ impl Vt {
                     let staged = host.stage_frame();
                     let chunk = if self.shown.as_ref() != Some(&staged.grid) {
                         let bytes = staged.grid.diff(self.shown.as_ref());
-                        self.shown = Some(staged.grid.clone());
+                        Grid::store_into(&mut self.shown, &staged.grid);
                         bytes
                     } else {
                         String::new()

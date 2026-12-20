@@ -51,9 +51,9 @@ const paired = async (source, read, select, options) => {
   }
 };
 
+const outside = baseline.replace(openLink, openLink + '\n        text "[Outside](/outside)" markup="markdown"');
 test('A1 an outside Markdown link preserves the current route and counter', async () => {
-  const source = baseline.replace(openLink, openLink + '\n        text "[Outside](/outside)" markup="markdown"');
-  await paired(source, async ({page, open, documents}) => {
+  await paired(outside, async ({page, open, documents}) => {
     await open();
     await page.getByTestId('increment').click();
     await page.getByRole('link', {name: 'Outside'}).click({noWaitAfter: true});
@@ -65,6 +65,25 @@ test('A1 an outside Markdown link preserves the current route and counter', asyn
     assert.deepEqual(settled, {path: '/', value: '1'});
     assert.deepEqual(documents, ['/']);
   }, false);
+});
+
+test('external paths keep literal regions and leave Markdown links to the browser', async () => {
+  const site = publishLiteral(work, 'sibling', outside, cli, false, {external_paths: ['/outside']});
+  assert.ok(site.ok, JSON.stringify(site.findings));
+  assert.ok(site.regions, 'the local link to /b still selects literal regions');
+  await precommit(site, async ({page, open, transfers}) => {
+    const requests = [];
+    await page.route('**/outside', route => {
+      requests.push(route.request().resourceType());
+      return route.fulfill({contentType: 'text/html', body: '<h1>Sibling</h1>'});
+    });
+    await open();
+    transfers.length = 0;
+    await page.getByRole('link', {name: 'Outside'}).click();
+    assert.equal(await page.locator('h1').innerText(), 'Sibling');
+    assert.deepEqual(requests, ['document']);
+    assert.deepEqual(transfers, []);
+  });
 });
 
 test('A2 authored carriage returns survive initial paint and a local press', async () => {

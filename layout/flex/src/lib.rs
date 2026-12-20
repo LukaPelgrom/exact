@@ -30,6 +30,7 @@ mod simple_inline;
 
 use exact_layout::*;
 pub use fast_path::{diagnose_fast_path_exit, FastPathExitReason};
+use FlexMode::{Fast, General, Quirks};
 
 enum State {
     Pooled(layout::FlexScratch),
@@ -38,18 +39,25 @@ enum State {
     Intrinsic(Box<intrinsic::Intrinsic>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlexMode {
+    Fast,
+    General,
+    Quirks,
+}
+
 pub struct FlexFrame {
     state: State,
-    enable_fast: bool,
+    mode: FlexMode,
     children: fn(NodeKey) -> BoxChildren,
     resume: Option<Box<dyn resume::Resuming>>,
 }
 
 impl FlexFrame {
-    fn new(kind: &QuestionKind, enable_fast: bool, children: fn(NodeKey) -> BoxChildren) -> Self {
+    fn new(kind: &QuestionKind, mode: FlexMode, children: fn(NodeKey) -> BoxChildren) -> Self {
         Self {
             state: State::Initial(kind.clone(), layout::FlexScratch::default()),
-            enable_fast,
+            mode,
             children,
             resume: None,
         }
@@ -96,7 +104,7 @@ impl FlexFrame {
                     parent,
                     space,
                     ctx,
-                    self.enable_fast,
+                    self.mode,
                     self.resume.take(),
                     (self.children)(ctx.node),
                     scratch,
@@ -175,7 +183,7 @@ impl SolverFrame for FlexFrame {
         self.resume.is_some()
     }
     fn allows_cold_inline_dispatch(&self) -> bool {
-        self.enable_fast
+        self.mode == Fast
     }
     fn try_answer_cold_inline(
         &self,
@@ -184,7 +192,7 @@ impl SolverFrame for FlexFrame {
         cold: &mut ColdContext<'_>,
         budget: &mut Budget,
     ) -> Option<Result<FrameAnswer, LayoutRefusal>> {
-        if !self.enable_fast {
+        if self.mode != Fast {
             return None;
         }
         simple_inline::try_answer_simple_flex(kind, ctx, cold, budget)
@@ -213,7 +221,15 @@ pub fn flex_factory(
     _: NodeKey,
     kind: &QuestionKind,
 ) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
-    Ok(Box::new(FlexFrame::new(kind, true, BoxChildren::new)))
+    Ok(Box::new(FlexFrame::new(kind, Fast, BoxChildren::new)))
+}
+
+/// Horizontal flex layout with quirks mode percentage bounds on replaced items.
+pub fn quirks_flex_factory(
+    _: NodeKey,
+    kind: &QuestionKind,
+) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
+    Ok(Box::new(FlexFrame::new(kind, Quirks, BoxChildren::new)))
 }
 
 /// Flex layout for a store that supplies text as measured leaves.
@@ -221,7 +237,7 @@ pub fn measured_flex_factory(
     _: NodeKey,
     kind: &QuestionKind,
 ) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
-    Ok(Box::new(FlexFrame::new(kind, true, BoxChildren::measured)))
+    Ok(Box::new(FlexFrame::new(kind, Fast, BoxChildren::measured)))
 }
 
 /// A frame that neither keeps a layout nor resumes one, and links nothing that does.
@@ -255,7 +271,7 @@ impl SolverFrame for Whole {
 pub fn row_factory(_: NodeKey, kind: &QuestionKind) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
     Ok(Box::new(Whole(FlexFrame::new(
         kind,
-        true,
+        Fast,
         BoxChildren::new,
     ))))
 }
@@ -267,7 +283,7 @@ pub fn measured_row_factory(
 ) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
     Ok(Box::new(Whole(FlexFrame::new(
         kind,
-        true,
+        Fast,
         BoxChildren::measured,
     ))))
 }
@@ -277,7 +293,7 @@ pub fn general_flex_factory(
     _: NodeKey,
     kind: &QuestionKind,
 ) -> Result<Box<dyn SolverFrame>, LayoutRefusal> {
-    Ok(Box::new(FlexFrame::new(kind, false, BoxChildren::new)))
+    Ok(Box::new(FlexFrame::new(kind, General, BoxChildren::new)))
 }
 
 pub fn register_flex(registry: &mut SolverRegistry) {

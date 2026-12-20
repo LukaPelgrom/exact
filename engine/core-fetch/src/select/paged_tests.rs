@@ -339,6 +339,10 @@ fn paged_link_resolves_current_path_and_compares_first_origin() {
             "https://example.com/next",
         ),
         ("<?p=3>; rel=next", "https://example.com/feed/pages/two?p=3"),
+        (
+            r#"<?p=4>; rel="ne\xt""#,
+            "https://example.com/feed/pages/two?p=4",
+        ),
         ("<../other>; rel=next", "https://example.com/feed/other"),
         (
             "<//example.com/other>; rel=next",

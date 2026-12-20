@@ -439,7 +439,7 @@ def taskGate (p : Program) (t : TaskDecl) : Bool :=
       | _ => false
     | .none => true)
 def checkTask (p : Program) (t : TaskDecl) : Bool :=
-  inferLe p (compScope p) [] t.ms .number && taskAction p t && (t.ms matches .num _) && taskGate p t
+  inferLe p (compScope p) [] t.ms .number && taskAction p t && (t.armDelay || (t.ms matches .num _)) && taskGate p t
 /-- A mutation's `then`, if any, names an action of no parameters. -/
 def thenAction (p : Program) (m : MutationDecl) : Bool :=
   match m.andThen with
@@ -1025,9 +1025,9 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
     split at this
     · next a ha => exact ⟨a, ha, by simpa using this⟩
     · simp at this
-  · intro t ht
+  · intro t ht hliteral
     simp only [checkTask, Bool.and_eq_true] at htasks
-    have := (htasks t ht).1.2
+    have := (Bool.or_eq_true _ _).mp (htasks t ht).1.2 |>.resolve_left hliteral
     split at this
     · next b hb => exact ⟨b, hb⟩
     · simp at this

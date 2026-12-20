@@ -254,10 +254,13 @@ impl Sources {
             .files
             .get(name)
             .map_or_else(|| self.root.join(name), |file| file.path.clone());
+        let affects_contract = name == "app.contract" || is_contract(&path);
         self.files
             .insert(name.into(), File::new(path, text.as_bytes()));
         self.revision = Self::graph_revision(&self.files, false);
-        self.contract_revision = Self::graph_revision(&self.files, true);
+        if affects_contract {
+            self.contract_revision = Self::graph_revision(&self.files, true);
+        }
     }
 
     /// Check the held inputs. The staged writer checks the file it will replace.
@@ -552,13 +555,15 @@ fn source_name(path: &Path, origin: &contract::Origin, app: &Path) -> Result<Str
     })
 }
 
-fn offset(text: &str, line: u32, column: u32) -> u32 {
+fn line_offset(text: &str, line: u32) -> u32 {
     text.split_inclusive('\n')
         .take(line as usize - 1)
         .map(str::len)
         .sum::<usize>() as u32
-        + column
-        - 1
+}
+
+fn offset(text: &str, line: u32, column: u32) -> u32 {
+    line_offset(text, line) + column - 1
 }
 
 /// A checked single literal replacement or attribute insertion.
@@ -575,10 +580,8 @@ pub struct Shift {
 
 impl Shift {
     pub fn range(before: &str, span: Span) -> [u32; 2] {
-        [
-            offset(before, span.line, span.col),
-            offset(before, span.line, span.end_col),
-        ]
+        let base = line_offset(before, span.line);
+        [base + span.col - 1, base + span.end_col - 1]
     }
 
     pub fn new(file: &str, before: &str, after: &str, [start, end]: [u32; 2]) -> Self {
@@ -681,7 +684,8 @@ impl Shift {
         if place.end >= end {
             place.end = (i64::from(place.end) + delta) as u32;
         }
-        *revision = after.into();
+        revision.clear();
+        revision.push_str(after);
         Ok(())
     }
 }

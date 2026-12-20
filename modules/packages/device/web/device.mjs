@@ -16,8 +16,17 @@ function sessionDestroyedError() {
   return err;
 }
 
-function classifyArch(nav) {
-  const raw = String(nav?.userAgentData?.architecture ?? nav?.platform ?? "wasm").toLowerCase();
+/** The browser may withhold the architecture or reject the request. */
+async function architectureHint(nav) {
+  try {
+    return (await nav.userAgentData.getHighEntropyValues(["architecture"])).architecture ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function classifyArch(nav, hint) {
+  const raw = String(hint || (nav?.platform ?? "wasm")).toLowerCase();
   if (raw.includes("arm") || raw.includes("aarch64")) return "aarch64";
   if (raw.includes("64") || raw.includes("x86") || raw.includes("intel")) return "x86_64";
   return "web";
@@ -58,6 +67,7 @@ export function createDeviceSession(env = globalThis) {
   const startedAtMs = nowFn();
 
   let destroyed = false;
+  let hintRequest, releaseHint;
   let currentNetwork = readNetwork(nav);
   let pendingSnapshot = null;
   let flushTimer = null;
@@ -124,9 +134,20 @@ export function createDeviceSession(env = globalThis) {
 
     async getInfo() {
       if (destroyed) throw sessionDestroyedError();
+      let hint;
+      if (typeof nav.userAgentData?.getHighEntropyValues === "function") {
+        // Share the static hint. The browser request cannot be aborted, so destroy
+        // releases readers even if the browser never answers.
+        hintRequest ??= new Promise((resolve) => {
+          releaseHint = resolve;
+          architectureHint(nav).then(resolve);
+        });
+        hint = await hintRequest;
+        if (destroyed) throw sessionDestroyedError();
+      }
       const rawCpus = Number(nav?.hardwareConcurrency ?? 1);
       const logicalCpus = Number.isFinite(rawCpus) && rawCpus >= 1 ? Math.floor(rawCpus) : 1;
-      return { os: "web", arch: classifyArch(nav), logicalCpus };
+      return { os: "web", arch: classifyArch(nav, hint), logicalCpus };
     },
 
     /** Answers the settled network, or waits for the first signal up to the bound. */
@@ -153,6 +174,7 @@ export function createDeviceSession(env = globalThis) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      releaseHint?.();
       pendingSnapshot = null;
       if (flushTimer !== null) timerHost.clearTimeout(flushTimer);
       flushTimer = null;

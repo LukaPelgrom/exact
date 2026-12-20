@@ -3,7 +3,9 @@ use crate::{require, Descriptor, Invalid};
 /// Each packet starts with version 1 and a record tag. Integers and lengths are big-endian.
 pub fn encode<T: Record>(schema: &Descriptor<'_>, record: &T) -> Result<Vec<u8>, Invalid> {
     record.validate(schema)?;
-    let mut bytes = vec![1, T::TAG];
+    let mut bytes = Vec::with_capacity(2 + record.encoded_size());
+    bytes.push(1);
+    bytes.push(T::TAG);
     record.write(&mut bytes)?;
     Ok(bytes)
 }
@@ -31,6 +33,7 @@ pub trait Record: Wire {
 pub trait Wire: Sized {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Invalid>;
     fn read(input: &mut &[u8]) -> Result<Self, Invalid>;
+    fn encoded_size(&self) -> usize;
 }
 
 macro_rules! record {
@@ -45,6 +48,9 @@ macro_rules! record {
             }
             fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
                 Ok(Self { $($field: <$ty>::read(input)?),* })
+            }
+            fn encoded_size(&self) -> usize {
+                0 $(+ self.$field.encoded_size())*
             }
         }
     };
@@ -72,6 +78,14 @@ macro_rules! choice {
                     _ => Err(Invalid::Tag),
                 }
             }
+
+            fn encoded_size(&self) -> usize {
+                match self {
+                    $(choice!(@pattern value $variant $($ty)?) => {
+                        1 $(+ choice!(@value value $ty).encoded_size())?
+                    }),*
+                }
+            }
         }
     };
     (@pattern $value:ident $variant:ident $ty:ident) => { Self::$variant($value) };
@@ -94,7 +108,7 @@ pub(super) fn frame(
     write: impl FnOnce(&mut Vec<u8>) -> Result<(), Invalid>,
 ) -> Result<(), Invalid> {
     let start = out.len();
-    out.extend([0; 4]);
+    out.extend_from_slice(&[0; 4]);
     write(out)?;
     let bytes = u32::try_from(out.len() - start - 4).map_err(|_| Invalid::Length)?;
     out[start..start + 4].copy_from_slice(&bytes.to_be_bytes());
@@ -106,21 +120,43 @@ pub(super) fn framed<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Invalid> {
     take(input, count)
 }
 
+impl Wire for u8 {
+    #[inline]
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Invalid> {
+        out.push(*self);
+        Ok(())
+    }
+    #[inline]
+    fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
+        Ok(take(input, 1)?[0])
+    }
+    #[inline]
+    fn encoded_size(&self) -> usize {
+        1
+    }
+}
+
 macro_rules! fixed {
     ($($ty:ty),+) => {$(
         impl Wire for $ty {
+            #[inline]
             fn write(&self, out: &mut Vec<u8>) -> Result<(), Invalid> {
-                out.extend(self.to_be_bytes());
+                out.extend_from_slice(&self.to_be_bytes());
                 Ok(())
             }
+            #[inline]
             fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
                 let bytes = take(input, size_of::<Self>())?;
                 Ok(Self::from_be_bytes(bytes.try_into().unwrap()))
             }
+            #[inline]
+            fn encoded_size(&self) -> usize {
+                size_of::<Self>()
+            }
         }
     )+};
 }
-fixed!(u8, u32, u64, i64);
+fixed!(u32, u64, i64);
 
 impl Wire for f64 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Invalid> {
@@ -134,6 +170,10 @@ impl Wire for f64 {
         )?;
         Ok(number)
     }
+    #[inline]
+    fn encoded_size(&self) -> usize {
+        8
+    }
 }
 
 pub(super) fn canonical(number: f64) -> Result<f64, Invalid> {
@@ -142,8 +182,10 @@ pub(super) fn canonical(number: f64) -> Result<f64, Invalid> {
 }
 
 impl Wire for bool {
+    #[inline]
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Invalid> {
-        u8::from(*self).write(out)
+        out.push(u8::from(*self));
+        Ok(())
     }
     fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
         match u8::read(input)? {
@@ -151,6 +193,10 @@ impl Wire for bool {
             1 => Ok(true),
             _ => Err(Invalid::Tag),
         }
+    }
+    #[inline]
+    fn encoded_size(&self) -> usize {
+        1
     }
 }
 
@@ -163,6 +209,9 @@ impl<T: Wire> Wire for Vec<T> {
             element.write(out)?;
         }
         Ok(())
+    }
+    fn encoded_size(&self) -> usize {
+        4 + self.iter().map(Wire::encoded_size).sum::<usize>()
     }
     fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
         let count = u32::read(input)? as usize;
@@ -198,6 +247,10 @@ impl Wire for String {
             .map(str::to_owned)
             .map_err(|_| Invalid::Text)
     }
+    #[inline]
+    fn encoded_size(&self) -> usize {
+        4 + self.len()
+    }
 }
 
 impl<T: Wire> Wire for Option<T> {
@@ -210,5 +263,9 @@ impl<T: Wire> Wire for Option<T> {
     }
     fn read(input: &mut &[u8]) -> Result<Self, Invalid> {
         bool::read(input)?.then(|| T::read(input)).transpose()
+    }
+    #[inline]
+    fn encoded_size(&self) -> usize {
+        1 + self.as_ref().map_or(0, Wire::encoded_size)
     }
 }

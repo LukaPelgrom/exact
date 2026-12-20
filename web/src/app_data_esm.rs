@@ -1,10 +1,6 @@
-//! Plain browser ESM carrier for general `app.ts` modules (`LLP 1208` D1/D5, `P9`).
-//!
-//! Parses `app.ts` with `oxc_parser`, checks static purity and declared exports, strips TypeScript
-//! type syntax to valid browser ESM, emits content-addressed modules, and wires
-//! opt-in transactional resource evaluation with 0 B cost
-//! for plans that do not carry an ESM `app.ts` module.
+//! Publish named TypeScript sources as browser ES modules (LLP 1208 D1/D5).
 use crate::{plan::Plan, resource::quote};
+use exact_js_ts_build::GrantedCapabilities;
 use exact_plan::{ResourcesRow, TypeKind, TypesId};
 use oxc_ast::{ast, AstKind};
 use oxc_span::{GetSpan, SourceType};
@@ -127,20 +123,32 @@ fn relative_module(
             "app.ts needs a relative named TypeScript import for {name:?}"
         ));
     }
-    let mut path = parent.join(name);
-    if path.extension().is_none() {
-        path.set_extension("ts");
+    let extension = Path::new(name).extension().and_then(|v| v.to_str());
+    let mut file = parent.join(name);
+    let index = if extension == Some("ts") {
+        None
+    } else {
+        let index = file.join("index.ts");
+        file.as_mut_os_string().push(".ts");
+        Some(index)
+    };
+    let mut invalid = false;
+    for candidate in std::iter::once(file).chain(index) {
+        let Ok(path) = resolve(&candidate) else {
+            continue;
+        };
+        if path.starts_with(root) && path.is_file() {
+            return Ok(path);
+        }
+        invalid = true;
     }
-    if path.extension().and_then(|v| v.to_str()) != Some("ts") {
-        return Err(format!("expected a .ts module for {name:?}"));
-    }
-    let path = resolve(&path).map_err(|_| format!("missing TypeScript module {name:?}"))?;
-    if !path.starts_with(root) || !path.is_file() {
-        return Err(format!(
-            "TypeScript module {name:?} must be a file inside the app directory"
-        ));
-    }
-    Ok(path)
+    Err(if invalid {
+        format!("TypeScript module {name:?} must be a file inside the app directory")
+    } else if matches!(extension, None | Some("ts")) {
+        format!("missing TypeScript module {name:?}")
+    } else {
+        format!("expected a .ts module for {name:?}")
+    })
 }
 
 /// Link native ESM imports by module index. Hashing the linked group allows
@@ -158,6 +166,7 @@ pub(crate) fn prepare(
     let mut entry_bytes = Some(entry_bytes);
     let mut inputs = Inputs::new();
     let mut modules = Vec::new();
+    let mut grants = GrantedCapabilities::default();
     let mut local = false;
     let mut required = vec![(0, required_exports.to_vec())];
     // Finish the runtime graph first. A file reached both ways still gets one ESM index.
@@ -189,6 +198,10 @@ pub(crate) fn prepare(
         if let Some(error) = parsed.diagnostics.first() {
             return Err(format!("{name} failed to parse: {error}"));
         }
+        if modules.is_empty() {
+            exact_js_ts_build::app_grant_export(&parsed.program, &mut grants)
+                .map_err(|e| e.message)?;
+        }
         let semantic = oxc_semantic::SemanticBuilder::new()
             .with_build_nodes(true)
             .build(&parsed.program)
@@ -217,7 +230,7 @@ pub(crate) fn prepare(
             Ok(format!("./m{index}.mjs"))
         };
         if !type_only {
-            let module = transpile_and_admit(&semantic, link).map_err(|reason| {
+            let module = transpile_and_admit(&semantic, grants, link).map_err(|reason| {
                 if modules.is_empty() {
                     reason
                 } else {
@@ -260,7 +273,7 @@ pub(crate) fn prepare(
             contract_dts: &contract::typescript(plan)?,
             expected_sources: required_exports,
             dep_root: None,
-            grants: Default::default(),
+            grants,
             mode: BuildMode::Release,
         };
         let linked = modules
@@ -482,6 +495,7 @@ fn check_object_pattern_purity(
 
 fn transpile_and_admit(
     semantic: &oxc_semantic::Semantic<'_>,
+    grants: GrantedCapabilities,
     mut resolve_import: impl FnMut(&str, Vec<String>) -> Result<String, String>,
 ) -> Result<(String, BTreeSet<String>), String> {
     let source = semantic.source_text();
@@ -601,10 +615,41 @@ fn transpile_and_admit(
 
     let scoping = semantic.scoping();
 
-    // Reject unresolved references to forbidden/impure host globals.
-    for (name, _) in scoping.root_unresolved_references() {
+    for (name, refs) in scoping.root_unresolved_references() {
         let ident = name.as_str();
-        if FORBIDDEN_GLOBALS.contains(&ident) {
+        if !FORBIDDEN_GLOBALS.contains(&ident) {
+            continue;
+        }
+        let granted = |&id| {
+            let node = scoping.get_reference(id).node_id();
+            let mut ancestors = semantic.nodes().ancestor_kinds(node);
+            let direct = match ancestors.next() {
+                Some(AstKind::NewExpression(expr)) => {
+                    ident == "Date"
+                        && grants.clock
+                        && expr.callee.span() == semantic.nodes().kind(node).span()
+                }
+                Some(AstKind::StaticMemberExpression(member)) => {
+                    let allowed = match (ident, member.property.name.as_str()) {
+                        ("Date", "now") => grants.clock,
+                        ("Date", "UTC" | "parse") => true,
+                        ("crypto", "randomUUID") => grants.crypto_random,
+                        _ => false,
+                    };
+                    allowed
+                        && matches!(ancestors.next(), Some(AstKind::CallExpression(call)) if call.callee.span() == member.span)
+                }
+                _ => false,
+            };
+            direct
+                && ancestors.any(|kind| {
+                    matches!(
+                        kind,
+                        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                    )
+                })
+        };
+        if !refs.iter().all(granted) {
             return Err(format!("app.ts references forbidden global `{ident}`"));
         }
     }
@@ -1031,7 +1076,7 @@ pub(crate) fn runtime(plan: &Plan) -> String {
         let operations = providers.join(",");
         // Native adapters can report a refusal as an error record.
         dispatch = format!(
-            "function answer(v){{if(typeof v?.error==='string')throw Error(v.error);return v}}\
+            "function answer(v){{if(typeof v?.error==='string')throw Object.assign(Error(v.error),{{code:v.error}});return v}}\
              const $packageCalls={{{operations}}};"
         );
         let package = "$modReady.then(()=>$packageCalls)";
@@ -1069,20 +1114,6 @@ pub(crate) fn runtime(plan: &Plan) -> String {
         )
     };
     let local = module.local_imports;
-    let (ready, before_import, before_call) =
-        if plan.resource_pages.is_empty() && !has_provider && !owned && !local {
-            ("$appMod", "", "")
-        } else {
-            (
-                if owned {
-                    "$appMod&&$appMod[fnName]?.pure===true"
-                } else {
-                    "$appMod&&!row.afterPages"
-                },
-                "if(!prom&&(hidden||resources[i]?.seq!==seq))continue;",
-                "if(hidden||resources[i]?.seq!==seq)return;",
-            )
-        };
     let member = if crate::resource::sources::keyed(plan) {
         "familyRows(resources[row.family]);"
     } else {
@@ -1131,7 +1162,13 @@ pub(crate) fn runtime(plan: &Plan) -> String {
         )
     } else {
         (
-            ready,
+            if owned {
+                "$appMod&&$appMod[fnName]?.pure===true"
+            } else if has_provider || !plan.resource_pages.is_empty() {
+                "$appMod&&!row.afterPages"
+            } else {
+                "$appMod"
+            },
             format!("function {loader}(){{return $appMod?Promise.resolve($appMod):($appModP??={load}.then(m=>($appMod=m)).catch(e=>{{$appModP=null;throw e;}}));}}"),
             "",
             "",
@@ -1173,7 +1210,7 @@ pub(crate) fn runtime(plan: &Plan) -> String {
          function appEsmRelease(){{\
            {retire}const jobs=$appPending;$appPending=[];{retire_stream}\
            {release}\
-             {before_import}\
+             if(!prom&&(hidden||resources[i]?.seq!==seq))continue;\
              const settle=(ok,val)=>{{\
                const cur=resources[i];if(hidden||!cur||cur.seq!==seq)return;\
                const verdict=turn(()=>{{\
@@ -1189,7 +1226,10 @@ pub(crate) fn runtime(plan: &Plan) -> String {
                  {member}turn(()=>{{}});\
                }}\
              }};\
-             (prom||$appLoad(fnName{owner}).then(m=>{{{before_call}const fn=m[fnName];if(typeof fn!=='function')throw Error('missing export '+fnName);return {call};}})).then(v=>{start},e=>settle(false,e));\
+             (prom||$appLoad(fnName{owner}).then(m=>{{\
+               if(hidden||resources[i]?.seq!==seq)return;\
+               const fn=m[fnName];if(typeof fn!=='function')throw Error('missing export '+fnName);return {call};\
+             }})).then(v=>{start},e=>settle(false,e));\
            }}\
          }}"
     )
@@ -1257,7 +1297,7 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
                     "r.entries||r.platform||r.appEsm",
                 )?;
             }
-        } else if crate::routes::repeat_page_gates(plan) {
+        } else if crate::mutation::repeat_page_gates(plan) {
             // Settle key changes before release. A prior current() check
             // must not send an obsolete reply under a new identity.
             let rows = if plan.resource_pages.is_empty() {
@@ -1282,36 +1322,27 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
             "function release(){",
             "function release(){appEsmRelease();",
         )?;
-        if runtime.contains("putBack(saved);") {
-            runtime = runtime.replace("putBack(saved);", "$appPending=[];putBack(saved);");
-        }
+        // Each gate pass starts a fresh queue. A synchronous turn during commit
+        // must return the enclosing turn's jobs after releasing its own. A routed
+        // blur skips release and joins its jobs to the enclosing turn instead.
+        runtime = replace(
+            &runtime,
+            "function snapshot(){return {",
+            "function snapshot(){return {jobs:$appPending,",
+        )?;
+        runtime = replace(
+            &runtime,
+            "release();",
+            "release();$appPending=saved?.jobs??[];",
+        )?;
+        // Loaded exports can reject even when rollback discards their replies.
+        runtime = replace(
+            &runtime,
+            "function putBack(saved){",
+            "function putBack(saved){if($appPending.length){Promise.allSettled($appPending.map(([,,,,promise])=>promise));}$appPending=saved.jobs;",
+        )?;
     }
     Ok(runtime)
-}
-
-/// Wire `appEsmSync()` into routed `routeGates()` in `head` when present.
-pub(crate) fn wire_route_gates(mut head: String, repeat: bool) -> String {
-    if head.contains("function routeGates(") {
-        if repeat {
-            return head
-                .replacen("function routeGates(){", "function routeGates(){$appPending=[];", 1)
-                .replacen(
-                    "for(const [index,row]of resources.entries()){",
-                    concat!(
-                        "for(const [index,row]of resources.entries()){",
-                        "if(row.appEsm){if(appEsmSync(false,index))changed=true;forced.delete(index);continue;}"
-                    ),
-                    1,
-                );
-        }
-        head = head.replacen(
-            "for(const [index,row]of resources.entries()){",
-            "for(const [index,row]of resources.entries()){if(row.appEsm)continue;",
-            1,
-        );
-        head = head.replacen("forced.clear();", "appEsmSync();forced.clear();", 1);
-    }
-    head
 }
 
 /// Check that all `app.ts` resource rows are supported by the browser ESM carrier.
@@ -1327,113 +1358,7 @@ pub(crate) fn admit_resources(plan: &exact_plan::Plan, names: &[String]) -> Resu
     }
     Ok(())
 }
+
 #[cfg(test)]
-#[test]
-fn local_ts_calls_bind_per_root_and_keep_import_aliases() {
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    fs::write(
-        root.join("app.json"),
-        r#"{"app":{"id":"example.meter","name":"Meter"},"packages":["local/one","local/two"]}"#,
-    )
-    .unwrap();
-    for slug in ["one", "two"] {
-        let dir = root.join("modules").join(slug);
-        fs::create_dir_all(dir.join("web")).unwrap();
-        fs::write(dir.join("web/index.mjs"), "export async function read(){}").unwrap();
-        fs::write(
-            dir.join("module.contract"),
-            "module:\n  async read(label: string) -> string\n",
-        )
-        .unwrap();
-    }
-    let app = root.join("app.ts");
-    let source = r#"import {read as first} from 'local/one'
-import {other} from './other'
-export async function lookup():Promise<string> {
-    return other(await first({label:"begin"}))
-}"#;
-    fs::write(&app, source).unwrap();
-    fs::write(
-        root.join("other.ts"),
-        "import {read as second} from 'local/two'\nexport function other(label:string){return second({label})}",
-    ).unwrap();
-    fs::write(
-        root.join("app.contract"),
-        r#"component App:
-  resource result = lookup() as shape string else empty()
-  view:
-    text "Demo"
-"#,
-    )
-    .unwrap();
-    let plan = contract::compile_path(&root.join("app.contract")).unwrap();
-    let (_, m) = prepare(
-        &root,
-        &app,
-        source.as_bytes().to_vec(),
-        &["lookup".into()],
-        &plan,
-        &mut |p| p.canonicalize(),
-    )
-    .unwrap();
-    let text = std::str::from_utf8(&m.assets[&m.asset_path]).unwrap();
-    let mut bound = Plan::new(&plan);
-    bound.facts.app_module = m.clone();
-    let loader = runtime(&bound).replace(
-        &format!("import({})", quote(&format!("/{}", m.asset_path))),
-        "Promise.resolve({bind})",
-    );
-    let check = r#"
-function session(prefix) {
-    const $modReady=Promise.resolve({
-        call(pkg,op,[{label}]) { return label + "/" + prefix + "/" + pkg + "/" + op; }
-    });
-    LOAD
-    return $appLoad();
-}
-const [a,b]=await Promise.all([session("a"),session("b")]);
-if(await a.lookup() !== "begin/a/local/one/read/a/local/two/read" ||
-   await b.lookup() !== "begin/b/local/one/read/b/local/two/read") throw Error("incorrect provider");
-let finish,started,observed;
-const first=new Promise(resolve=>{finish=resolve});
-const called=new Promise(resolve=>{started=resolve});
-const calls=[];
-const $modReady=Promise.resolve({call(pkg,op,args,signal){
-  calls.push(pkg); observed=signal; started(); return first;
-}});
-const resources=[{seq:1,pending:true}]; let hidden=false;
-LOAD
-$appPending.push([0,1,"lookup",[],null]);
-appEsmRelease();
-await called;
-resources[0].seq=2;
-appEsmRelease();
-finish("late");
-await Bun.sleep(1);
-if(!observed?.aborted||calls.length!==1)throw Error("retired resource called a provider again");
-"#.replace("LOAD",&loader);
-    let out = std::process::Command::new("bun")
-        .args(["-e", &format!("{text}\n{check}")])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let wrong = source.replace("\"begin\"", "123");
-    fs::write(&app, &wrong).unwrap();
-    let Err(why) = prepare(
-        &root,
-        &app,
-        wrong.into_bytes(),
-        &["lookup".into()],
-        &plan,
-        &mut |p| p.canonicalize(),
-    ) else {
-        panic!("expected the wrong argument type to fail")
-    };
-    assert!(why.contains("app.ts") && why.contains("number"), "{why}");
-}
+#[path = "app_data_esm_tests.rs"]
+mod tests;

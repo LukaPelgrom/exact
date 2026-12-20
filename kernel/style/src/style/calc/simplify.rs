@@ -9,30 +9,58 @@ use super::{pick, Node, Unit};
 /// The tree `root` simplified, every NaN the one NaN: CSS writes a NaN as
 /// `NaN`, whatever its sign or payload (§10.13), so the tree holds no other.
 pub(super) fn simplify(root: Node) -> Node {
-    canonical(fold(root))
+    let mut node = fold(root);
+    canonical_in_place(&mut node);
+    node
 }
 
-fn canonical(n: Node) -> Node {
-    let all = |c: Vec<Node>| c.into_iter().map(canonical).collect();
+fn canonical_in_place(n: &mut Node) {
     match n {
-        Node::Value(v, unit) if v.is_nan() => Node::Value(f64::NAN, unit),
-        Node::Value(..) | Node::Env(..) => n,
-        Node::Sum(c) => Node::Sum(all(c)),
-        Node::Product(c) => Node::Product(all(c)),
-        Node::Min(c) => Node::Min(all(c)),
-        Node::Max(c) => Node::Max(all(c)),
-        Node::Negate(c) => Node::Negate(Box::new(canonical(*c))),
-        Node::Invert(c) => Node::Invert(Box::new(canonical(*c))),
-        Node::Clamp(c) => Node::Clamp(Box::new(c.map(|a| a.map(canonical)))),
+        Node::Value(v, _) => {
+            if v.is_nan() {
+                *v = f64::NAN;
+            }
+        }
+        Node::Env(..) => {}
+        Node::Sum(c) | Node::Product(c) | Node::Min(c) | Node::Max(c) => {
+            for child in c {
+                canonical_in_place(child);
+            }
+        }
+        Node::Negate(c) | Node::Invert(c) => canonical_in_place(c),
+        Node::Clamp(c) => {
+            for arg in c.iter_mut().flatten() {
+                canonical_in_place(arg);
+            }
+        }
+    }
+}
+
+fn fold_children(children: &mut [Node]) {
+    for child in children {
+        let taken = std::mem::replace(child, Node::Value(0.0, Unit::Number));
+        *child = fold(taken);
     }
 }
 
 fn fold(root: Node) -> Node {
     match root {
         Node::Value(..) | Node::Env(..) => root,
-        Node::Min(c) => min_max(c.into_iter().map(fold).collect(), false),
-        Node::Max(c) => min_max(c.into_iter().map(fold).collect(), true),
-        Node::Clamp(c) => clamp(c.map(|a| a.map(fold))),
+        Node::Min(mut c) => {
+            fold_children(&mut c);
+            min_max(c, false)
+        }
+        Node::Max(mut c) => {
+            fold_children(&mut c);
+            min_max(c, true)
+        }
+        Node::Clamp(mut c) => {
+            for arg in c.iter_mut().flatten() {
+                let taken = std::mem::replace(arg, Node::Value(0.0, Unit::Number));
+                *arg = fold(taken);
+            }
+            clamp(c)
+        }
         Node::Negate(c) => negate(fold(*c)),
         Node::Invert(c) => match fold(*c) {
             // The reciprocal of a number; dividing by zero is an infinity
@@ -40,8 +68,14 @@ fn fold(root: Node) -> Node {
             Node::Invert(c) => *c,
             c => Node::Invert(Box::new(c)),
         },
-        Node::Sum(c) => sum(c.into_iter().map(fold).collect()),
-        Node::Product(c) => product(c.into_iter().map(fold).collect()),
+        Node::Sum(mut c) => {
+            fold_children(&mut c);
+            sum(c)
+        }
+        Node::Product(mut c) => {
+            fold_children(&mut c);
+            product(c)
+        }
     }
 }
 
@@ -56,40 +90,46 @@ fn comparable(n: &Node) -> Option<(f64, Unit)> {
 
 /// A Min or Max node: its children of one comparable unit combined into the
 /// first of them; one child left is the node.
-fn min_max(children: Vec<Node>, max: bool) -> Node {
-    let mut out: Vec<Node> = Vec::with_capacity(children.len());
-    for child in children {
-        let merged = comparable(&child).and_then(|(v, unit)| {
-            out.iter_mut()
+fn min_max(mut children: Vec<Node>, max: bool) -> Node {
+    let mut write = 0usize;
+    for read in 0..children.len() {
+        if let Some((v, unit)) = comparable(&children[read]) {
+            if let Some(Node::Value(w, _)) = children[..write]
+                .iter_mut()
                 .find(|o| comparable(o).is_some_and(|(_, u)| u == unit))
-                .map(|o| {
-                    let (w, _) = comparable(o).expect("found comparable");
-                    *o = Node::Value(pick(w, v, max), unit);
-                })
-        });
-        if merged.is_none() {
-            out.push(child);
+            {
+                *w = pick(*w, v, max);
+                continue;
+            }
         }
+        if write != read {
+            children.swap(write, read);
+        }
+        write += 1;
     }
-    if out.len() == 1 {
-        return out.pop().expect("one child");
+    children.truncate(write);
+    if children.len() == 1 {
+        return children.pop().expect("one child");
     }
     if max {
-        Node::Max(out)
+        Node::Max(children)
     } else {
-        Node::Min(out)
+        Node::Min(children)
     }
 }
 
 /// A Clamp node: its result where its children are values of one
 /// comparable unit (`none` taking no part), else the node.
-fn clamp(c: [Option<Node>; 3]) -> Node {
-    let units: Vec<_> = c.iter().flatten().map(comparable).collect();
-    let one_unit = units
-        .iter()
-        .all(|u| u.is_some_and(|(_, unit)| Some(unit) == units[0].map(|(_, u)| u)));
-    if let ([lo, Some(v), hi], true) = (&c, one_unit) {
-        let (mut x, unit) = comparable(v).expect("comparable");
+fn clamp(c: Box<[Option<Node>; 3]>) -> Node {
+    let [lo, mid, hi] = &*c;
+    if let Some((mut x, unit)) = mid.as_ref().and_then(comparable) {
+        if [lo, hi]
+            .into_iter()
+            .flatten()
+            .any(|n| !matches!(n, Node::Value(_, u) if *u == unit))
+        {
+            return Node::Clamp(c);
+        }
         if let Some((h, _)) = hi.as_ref().and_then(comparable) {
             x = pick(x, h, false);
         }
@@ -98,7 +138,7 @@ fn clamp(c: [Option<Node>; 3]) -> Node {
         }
         return Node::Value(x, unit);
     }
-    Node::Clamp(Box::new(c))
+    Node::Clamp(c)
 }
 
 /// A Negate node: a value negated, a negation cancelled, a sum's children
@@ -107,7 +147,13 @@ pub(super) fn negate(child: Node) -> Node {
     match child {
         Node::Value(v, unit) => Node::Value(-v, unit),
         Node::Negate(c) => *c,
-        Node::Sum(c) => sum(c.into_iter().map(negate).collect()),
+        Node::Sum(mut c) => {
+            for item in &mut c {
+                let taken = std::mem::replace(item, Node::Value(0.0, Unit::Number));
+                *item = negate(taken);
+            }
+            sum(c)
+        }
         c => Node::Negate(Box::new(c)),
     }
 }
@@ -115,18 +161,21 @@ pub(super) fn negate(child: Node) -> Node {
 /// A Sum node: its sums' children taken in, its values of one unit added
 /// into one (a zero kept: it is never simply removed), one child left the
 /// child.
-fn sum(children: Vec<Node>) -> Node {
-    let mut flat = Vec::with_capacity(children.len());
-    for child in children {
-        match child {
-            Node::Sum(c) => flat.extend(c),
-            c => flat.push(c),
+fn sum(mut children: Vec<Node>) -> Node {
+    if children.iter().any(|c| matches!(c, Node::Sum(_))) {
+        let mut flat = Vec::with_capacity(children.len());
+        for child in children {
+            match child {
+                Node::Sum(c) => flat.extend(c),
+                c => flat.push(c),
+            }
         }
+        children = flat;
     }
-    let mut out: Vec<Node> = Vec::with_capacity(flat.len());
-    for child in flat {
-        if let Node::Value(v, unit) = child {
-            if let Some(Node::Value(w, _)) = out
+    let mut write = 0;
+    for read in 0..children.len() {
+        if let Node::Value(v, unit) = children[read] {
+            if let Some(Node::Value(w, _)) = children[..write]
                 .iter_mut()
                 .find(|o| matches!(o, Node::Value(_, u) if *u == unit))
             {
@@ -134,65 +183,81 @@ fn sum(children: Vec<Node>) -> Node {
                 continue;
             }
         }
-        out.push(child);
+        if write != read {
+            children.swap(write, read);
+        }
+        write += 1;
     }
-    if out.len() == 1 {
-        return out.pop().expect("one child");
+    children.truncate(write);
+    if children.len() == 1 {
+        return children.pop().expect("one child");
     }
-    Node::Sum(sort(out))
+    Node::Sum(sort(children))
 }
 
 /// A Product node: its products' children taken in and its numbers
 /// multiplied into one; a number times a sum of values spread over it;
 /// values alone multiplied out; one child left the child.
 fn product(children: Vec<Node>) -> Node {
-    let mut flat = Vec::with_capacity(children.len());
-    for child in children {
-        match child {
-            Node::Product(c) => flat.extend(c),
-            c => flat.push(c),
+    let mut rest = if children.iter().any(|c| matches!(c, Node::Product(_))) {
+        let mut flat = Vec::with_capacity(children.len());
+        for child in children {
+            match child {
+                Node::Product(c) => flat.extend(c),
+                c => flat.push(c),
+            }
         }
-    }
+        flat
+    } else {
+        children
+    };
     let mut number: Option<f64> = None;
-    let mut rest = Vec::with_capacity(flat.len());
-    for child in flat {
-        match child {
-            Node::Value(v, Unit::Number) => number = Some(number.unwrap_or(1.0) * v),
-            c => rest.push(c),
+    rest.retain(|child| {
+        if let Node::Value(v, Unit::Number) = child {
+            number = Some(number.unwrap_or(1.0) * v);
+            false
+        } else {
+            true
         }
-    }
+    });
     match (number, &rest[..]) {
         (Some(k), []) => return Node::Value(k, Unit::Number),
         // A number times a sum whose children are all values
         (Some(k), [Node::Sum(c)]) if c.iter().all(|n| matches!(n, Node::Value(..))) => {
-            let Some(Node::Sum(c)) = rest.pop() else {
+            let Some(Node::Sum(mut c)) = rest.pop() else {
                 unreachable!("matched a sum");
             };
-            return sum(c.into_iter().map(|n| scale(n, k)).collect());
+            for item in &mut c {
+                if let Node::Value(v, _) = item {
+                    *v *= k;
+                }
+            }
+            return sum(c);
         }
         // Values alone: the type check leaves one unit at most among them
         (k, [Node::Value(v, unit)]) => return Node::Value(k.unwrap_or(1.0) * v, *unit),
         (None, [_]) => return rest.pop().expect("one child"),
         _ => {}
     }
-    let mut children: Vec<Node> = number
-        .map(|k| Node::Value(k, Unit::Number))
-        .into_iter()
-        .collect();
-    children.extend(rest);
-    Node::Product(sort(children))
+    if let Some(k) = number {
+        rest.push(Node::Value(k, Unit::Number));
+    }
+    Node::Product(sort(rest))
 }
 
-fn scale(n: Node, k: f64) -> Node {
-    match n {
-        Node::Value(v, unit) => Node::Value(k * v, unit),
-        n => n,
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
     }
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
 }
 
 /// §10.13's order: the number, the percentage, the dimensions by unit
 /// (ASCII, case-insensitively), then every other child as it was.
-pub(super) fn sort(children: Vec<Node>) -> Vec<Node> {
+pub(super) fn sort(mut children: Vec<Node>) -> Vec<Node> {
     let rank = |n: &Node| match n {
         Node::Value(_, Unit::Number) => 0,
         Node::Value(_, Unit::Percent) => 1,
@@ -203,14 +268,11 @@ pub(super) fn sort(children: Vec<Node>) -> Vec<Node> {
         Node::Value(_, u) => u.name(),
         _ => "",
     };
-    let mut children = children;
     // A stable sort keeps the others in their order
     children.sort_by(|a, b| {
-        rank(a).cmp(&rank(b)).then_with(|| {
-            unit(a)
-                .to_ascii_lowercase()
-                .cmp(&unit(b).to_ascii_lowercase())
-        })
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| cmp_ascii_ci(unit(a), unit(b)))
     });
     children
 }

@@ -6,42 +6,47 @@ func watchDocumentEdge(_ host: SessionView) -> (() -> Void)? {
   return FoldHost.observeBarEdge(host) { [weak host] in host?.scheduleViewportUpdate() }
 }
 
-// The first band carries the preferred edge of the measured view. An
-// edge-only reader needs neither coordinate conversion nor an ancestor walk.
+@inline(__always) private func readKeyboardGuide<T: UIView>(_: T, _: inout ExactNativeBand) {}
+
+// The allocation alone carries chrome and keyboard readings.
 @MainActor
-func ownerBand(_ view: UIView?, kinds: UInt16 = 0) -> ExactNativeBand {
-  var band = readsNativeHierarchy ? nativeBand(view, kinds: kinds) : ExactNativeBand()
+func ownerBand(_ view: UIView?, _ reading: ExactNativeBand? = nil, sidebar: UInt8 = 0)
+  -> ExactNativeBand
+{
+  var band = reading ?? ExactNativeBand()
+  band.relation = 0
+  if sidebar != 0 {
+    band.available = 1
+    band.sidebar_available = sidebar
+  }
   if readsVerticalBarEdge, let view, view.window != nil {
     band.available = 1
     band.vertical_bar_edge = FoldHost.verticalBarEdgeCode(of: view)
   }
+  if let view { readKeyboardGuide(view, &band) }
   return band
 }
 
 @MainActor
 func nativeBand(
-  _ view: UIView?, relation: UInt32 = 0, kinds: UInt16 = 0, guide: CGRect? = nil
+  _ view: UIView?, relation: UInt32 = 0, insets: ExactSafeAreaInsets? = nil
 ) -> ExactNativeBand {
   var entry = ExactNativeBand()
   entry.relation = relation
-  entry.kinds = kinds
-  if let view, let window = (view as? UIWindow) ?? view.window {
-    let bounds = view.bounds
-    let frame = view.convert(bounds, to: window)
-    entry.available = 1
-    entry.frame = ExactSegmentRect(
-      x: Float(frame.minX), y: Float(frame.minY),
-      width: Float(frame.width), height: Float(frame.height))
-    let safe =
-      guide.map { rect in
-        UIEdgeInsets(
-          top: max(0, rect.minY - bounds.minY), left: max(0, rect.minX - bounds.minX),
-          bottom: max(0, bounds.maxY - rect.maxY), right: max(0, bounds.maxX - rect.maxX))
-      } ?? view.safeAreaInsets
-    entry.insets = ExactSafeAreaInsets(
-      top: Float(safe.top), right: Float(safe.right),
-      bottom: Float(safe.bottom), left: Float(safe.left))
+  guard let view, let window = (view as? UIWindow) ?? view.window else { return entry }
+  let frame = view.convert(view.bounds, to: window)
+  entry.available = 1
+  entry.frame = ExactSegmentRect(
+    x: Float(frame.minX), y: Float(frame.minY),
+    width: Float(frame.width), height: Float(frame.height))
+  if let insets {
+    entry.insets = insets
+    return entry
   }
+  let safe = view.safeAreaInsets
+  entry.insets = ExactSafeAreaInsets(
+    top: Float(safe.top), right: Float(safe.right),
+    bottom: Float(safe.bottom), left: Float(safe.left))
   return entry
 }
 
@@ -52,9 +57,14 @@ struct SessionBands {
   let root: ExactNativeBand?
   let window: ExactNativeBand
 
-  @MainActor init(_ host: SessionView, window: UIWindow?) {
-    session = nativeBand(host, relation: 2)
-    root = window?.rootViewController.map { nativeBand($0.viewIfLoaded, relation: 3) }
+  @MainActor init(
+    _ host: SessionView, window: UIWindow?, insets: ExactSafeAreaInsets? = nil,
+    rootInsets: ExactSafeAreaInsets? = nil
+  ) {
+    session = nativeBand(host, relation: 2, insets: insets)
+    root = window?.rootViewController.map {
+      nativeBand($0.viewIfLoaded, relation: 3, insets: rootInsets)
+    }
     self.window = nativeBand(window, relation: 4)
   }
 
@@ -75,30 +85,30 @@ struct SessionBands {
 // This view can lie inside the safe rectangle even when the window has a
 // large top inset. Use the session's own bounds for the numbered entry.
 @MainActor
-func documentBands(_ host: SessionView, matching previous: [ExactNativeBand]?) -> [ExactNativeBand]?
-{
-  guard readsNativeHierarchy else {
-    let owner = ownerBand(host)
-    if let first = previous?.first, sameBand(owner, first) { return nil }
-    return [owner]
+func documentBands(
+  _ host: SessionView, insets: ExactSafeAreaInsets, matching previous: [ExactNativeBand]?
+) -> [ExactNativeBand]? {
+  let hierarchy = readsNativeHierarchy(host)
+  guard hierarchy || readsOwnerBand else { return nil }
+  let bands = hierarchy ? SessionBands(host, window: host.window, insets: insets) : nil
+  let owner = ownerBand(host, bands?.session)
+  if let previous, let first = previous.first, sameBand(first, owner),
+    bands?.matches(previous) ?? true
+  {
+    return nil
   }
-  let bands = SessionBands(host, window: host.window)
-  var owner = bands.session
-  owner.relation = 0
-  if readsVerticalBarEdge && owner.available != 0 {
-    owner.vertical_bar_edge = FoldHost.verticalBarEdgeCode(of: host)
-  }
-  if let previous, bands.matches(previous), sameBand(previous[0], owner) { return nil }
   var entries = [owner]
-  bands.append(to: &entries)
+  bands?.append(to: &entries)
   return entries
 }
 
 private func sameBand(_ a: ExactNativeBand, _ b: ExactNativeBand) -> Bool {
   a.relation == b.relation && a.available == b.available && a.kinds == b.kinds
-    && a.vertical_bar_edge == b.vertical_bar_edge
-    && a.frame.x == b.frame.x && a.frame.y == b.frame.y
-    && a.frame.width == b.frame.width && a.frame.height == b.frame.height
+    && a.vertical_bar_edge == b.vertical_bar_edge && a.sidebar_available == b.sidebar_available
+    && a.keyboard_kind == b.keyboard_kind && a.keyboard_tracking == b.keyboard_tracking
+    && a.keyboard_near == b.keyboard_near && a.keyboard_away == b.keyboard_away
+    && FoldHost.sameSegment(a.keyboard_frame, b.keyboard_frame)
+    && FoldHost.sameSegment(a.frame, b.frame)
     && a.insets.top == b.insets.top && a.insets.right == b.insets.right
     && a.insets.bottom == b.insets.bottom && a.insets.left == b.insets.left
 }

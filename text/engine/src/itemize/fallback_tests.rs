@@ -73,7 +73,12 @@ fn read_fallback(text: &str) -> (usize, Vec<Range<usize>>) {
         context: &flow.text,
     };
     let mut work = crate::work::Work::scheduled(Default::default());
-    let bounds = crate::grapheme::boundaries(&flow.text);
+    let bounds = crate::work::finish(boundary_steps_compact(
+        &flow.text,
+        flow.cells.len(),
+        Some(flow.is_ascii()),
+        &mut Default::default(),
+    ));
     let mut task = pin!(itemize_steps(
         &flow,
         &style,

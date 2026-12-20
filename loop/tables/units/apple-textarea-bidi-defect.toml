@@ -1,0 +1,13 @@
+check = "cargo test -p exact-apple-tool --test s2_textarea -- --ignored --nocapture"
+exclusive = ["simulator"]
+hourly_seconds = 240.0
+
+gate = false
+# defects-ios-simulator runs this unit each hour.
+daily = true
+platform = "macos"
+package = "exact-apple-tool"
+paths = ["apple/swift", "apple/selection/TextReplacement.swift", "apple/selection/MarkdownEdit.swift", "apple/glass/GlassHost.swift", "apple/tool", "scene"]
+requires = ["xcrun --find simctl", "xcrun --find swiftc", "xcrun --sdk iphonesimulator --show-sdk-path"]
+
+reason = "Drive UIKit editors in a standalone simulator process. A session double echoes the edit. Reject a textarea that collapses the mixed-direction selection on that echo."

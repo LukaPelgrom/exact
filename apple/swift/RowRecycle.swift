@@ -43,6 +43,7 @@ extension SessionView {
       if label.layer.cornerRadius != 0 { label.layer.cornerRadius = 0 }
       if label.layer.masksToBounds { label.layer.masksToBounds = false }
     }
+    resetInspectorCard(self, id, view)
     resetRecycledAccess(id, view)
     resetRecycledHover(view)
     resetRecycledColourScope(id, view)
@@ -62,7 +63,9 @@ extension SessionView {
   func poolRemovedView(_ id: UInt32, _ view: UIView) -> Bool {
     let vt = type(of: view)
     let k = ObjectIdentifier(vt)
-    guard isPoolableView(vt), (pool.views[k]?.count ?? 0) < 128 else { return false }
+    guard !hasActiveHatch(self, view), isPoolableView(vt), (pool.views[k]?.count ?? 0) < 128 else {
+      return false
+    }
     resetRecycledCommon(id, view)
     (view as? UIControl)?.isEnabled = true
     (view.isHidden, view.alpha) = (false, 1)
@@ -111,7 +114,8 @@ extension SessionView {
     var (seenOld, seenNew, result) = (Set<UInt32>(), Set<UInt32>(), RowRecyclePlan())
     func matches(_ old: UInt32, _ new: UInt32) -> ExactSceneNode? {
       guard !seenOld.contains(old), !seenNew.contains(new), gone.contains(old),
-        !(views[old].map { chromeOwnsReadoutView(self, old, $0) } ?? false),
+        !(views[old].map { chromeOwnsReadoutView(self, old, $0) || hasActiveHatch(self, $0) }
+          ?? false),
         let a = snapshot.node(old), let b = rows[new],
         a.kind == b.kind, a.tier == b.tier, (a.flags ^ b.flags) & shapeFlags == 0
       else { return nil }
@@ -139,12 +143,11 @@ extension SessionView {
   }
 
   func detachRecycledViews(_ pairs: RowRecyclePlan) -> RecycledViews {
-    guard !pairs.isEmpty else { return [] }
     var detached: RecycledViews = []
     detached.reserveCapacity(pairs.count)
     for (old, new) in pairs {
-      var keptView: UIView?
-      if let view = views.removeValue(forKey: old) {
+      let keptView = views.removeValue(forKey: old)
+      if let view = keptView {
         containerAccess.remove(ObjectIdentifier(view))
         resetRecycledCommon(old, view, next: new)
         resetRecycledImage(old, view)
@@ -153,7 +156,6 @@ extension SessionView {
         resetRecycledSelectHook(self, view)
         resetRecycledVector(old, view)
         resetRecycledInput(old, view)
-        keptView = view
       }
       let keptLayer = detachRecycledLayer(old)
       if let keptLayer { cancelFoldPaintTree(self, keptLayer) }
@@ -181,69 +183,40 @@ extension SessionView {
   func recycledPairedChildren(_ plan: RowRecyclePlan, _ snapshot: Snapshot) -> Set<UInt32> {
     guard !plan.isEmpty else { return [] }
     let pairedNew = Set(plan.map(\.new))
-    return Set(
-      plan.map(\.new).filter { id in
-        let p = snapshot.parent(id)
-        return p >= 0 && pairedNew.contains(UInt32(p)) && views[id]?.superview != nil
-          && views[id]?.superview === views[UInt32(p)]
-      })
-  }
-
-  private static let archetypePoolCap = 8
-
-  func enqueueRecycledArchetype(_ templateId: UInt32, _ view: UIView) {
-    #if REPORTS
-      var bucket = rowArchetypePool[templateId] ?? []
-      guard bucket.count < Self.archetypePoolCap else { return }
-      bucket.append(view)
-      rowArchetypePool[templateId] = bucket
-    #endif
-  }
-
-  func dequeueRecycledArchetype(_ templateId: UInt32) -> UIView? {
-    #if REPORTS
-      guard var bucket = rowArchetypePool[templateId], let reused = bucket.popLast() else {
-        return nil
+    return pairedNew.filter { id in
+      let p = snapshot.parent(id)
+      guard p >= 0, pairedNew.contains(UInt32(p)), let parent = views[UInt32(p)] else {
+        return false
       }
-      rowArchetypePool[templateId] = bucket.isEmpty ? nil : bucket
-      return reused
-    #else
-      return nil
-    #endif
+      return views[id]?.superview === parent
+    }
   }
 }
-@inline(__always)
-private func resetRecycledLabel<T: UIView>(_: T, _: UIView) {}
-@inline(__always)
-private func resetRecycledVideo<T: UIView>(_: T, _: UIView) {}
-@inline(__always)
-private func resetRecycledNativeView<T: UIView>(_: T, _: UIView) {}
-@inline(__always)
-private func resetRecycledMaterial<T: UIView>(_: T, _: UInt32, _: UIView) {}
-@inline(__always)
-private func resetRecycledBoxShadow<T: UIView>(_: T, _: UInt32) {}
-@inline(__always)
-private func resetRecycledTransform<T: UIView>(_: T, _: UInt32, _: UIView) {}
-@inline(__always)
-private func resetRecycledScrollEdge<T: UIView>(_: T, _: UInt32, _: UIView) {}
-@inline(__always)
-private func resetRecycledRefreshHook<T: UIView>(_: T, _: UInt32, _: UIView) {}
-@inline(__always)
-private func resetRecycledMotion<T: UIView>(_: T, _: UInt32, _: UIView) {}
-@inline(__always)
-private func resetPooledLayerMotion<T: UIView>(_: T, _: CALayer) {}
-@inline(__always)
+private func resetRecycledLabel(_: some UIView, _: UIView) {}
+private func resetRecycledVideo(_: some UIView, _: UIView) {}
+private func resetRecycledNativeView(_: some UIView, _: UIView) {}
+private func hasActiveHatch(_: some UIView, _: UIView) -> Bool { false }
+private func resetRecycledMaterial(_: some UIView, _: UInt32, _: UIView) {}
+private func resetRecycledBoxShadow(_: some UIView, _: UInt32) {}
+private func resetRecycledTransform(_: some UIView, _: UInt32, _: UIView) {}
+private func resetRecycledScrollEdge(_: some UIView, _: UInt32, _: UIView) {}
+private func resetRecycledRefreshHook(_: some UIView, _: UInt32, _: UIView) {}
+private func resetRecycledMotion(_: some UIView, _: UInt32, _: UIView) {}
+private func resetPooledLayerMotion(_: some UIView, _: CALayer) {}
 private func resetPooledLayerScope<T>(_ layer: T) {}
 
-@inline(__always) private func resetRecycledSelectHook<T: UIView>(_: T, _: UIView) {}
+private func resetRecycledSelectHook(_: some UIView, _: UIView) {}
 
-@inline(__always) private func resetGradient<T: UIView>(_: T) {}
+private func resetGradient(_: some UIView) {}
 
-@inline(__always) private func paragraphOwner<T: UIView>(_: T, _: UInt32) -> Bool { false }
+private func paragraphOwner(_: some UIView, _: UInt32) -> Bool { false }
 
-@inline(__always) private func resetRecycledParagraph<T: UIView>(_: T, _: UIView) {}
-@inline(__always) private func resetViewMargins<T: UIView>(_: T, _: UIView) {}
-@MainActor @inline(__always)
-private func chromeOwnsReadoutView<T: UIView>(_: T, _: UInt32, _: UIView) -> Bool { false }
-@MainActor @inline(__always) private func cancelFoldViewAnimations<T: UIView>(_: T, _: UIView) {}
-@MainActor @inline(__always) private func cancelFoldPaintTree<T: UIView>(_: T, _: CALayer) {}
+private func resetRecycledParagraph(_: some UIView, _: UIView) {}
+private func resetViewMargins(_: some UIView, _: UIView) {}
+@MainActor private func chromeOwnsReadoutView(_: some UIView, _: UInt32, _: UIView) -> Bool {
+  false
+}
+@MainActor private func cancelFoldViewAnimations(_: some UIView, _: UIView) {}
+@MainActor private func cancelFoldPaintTree(_: some UIView, _: CALayer) {}
+
+private func resetInspectorCard(_: some UIView, _: UInt32, _: UIView) {}

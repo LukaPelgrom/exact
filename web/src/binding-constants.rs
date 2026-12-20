@@ -1,6 +1,6 @@
 //! Evaluate a binding only after proving that every input is fixed at build time.
 use crate::{bindings::fixed_slot, plan::Plan};
-use exact_core_eval::{lower, run, Scope, Step, Trap};
+use exact_core_eval::{lower, run, ResourcePart, Scope, Step, Trap};
 use exact_plan::{Code, Opcode, SlotsId, Stdlib, Value};
 use std::collections::HashSet;
 
@@ -21,9 +21,14 @@ struct Constants<'a> {
     evaluating: HashSet<Code>,
 }
 
-struct ConstantScope<'a> {
-    slots: &'a [Value],
-    derives: &'a [Option<Value>],
+/// Each build-time proof supplies only its known inputs. A read outside
+/// that set traps, so the caller keeps the live expression.
+#[derive(Default)]
+pub(crate) struct ConstantScope<'a> {
+    pub slots: &'a [Value],
+    pub derives: &'a [Option<Value>],
+    pub resources: &'a [Option<Value>],
+    pub item: Option<(u16, Value)>,
 }
 
 impl Scope for ConstantScope<'_> {
@@ -39,6 +44,24 @@ impl Scope for ConstantScope<'_> {
             .get(index as usize)
             .and_then(|v| v.clone())
             .ok_or(Trap::Malformed { pc })
+    }
+
+    fn resource(&mut self, index: u32, part: ResourcePart, pc: usize) -> Result<Value, Trap> {
+        match part {
+            ResourcePart::Value => self
+                .resources
+                .get(index as usize)
+                .and_then(|v| v.clone())
+                .ok_or(Trap::Malformed { pc }),
+            _ => Err(Trap::Malformed { pc }),
+        }
+    }
+
+    fn item(&self, depth: u16, pc: usize) -> Result<Value, Trap> {
+        match &self.item {
+            Some((d, value)) if *d == depth => Ok(value.clone()),
+            _ => Err(Trap::BadScope { pc, depth }),
+        }
     }
 
     fn executable(&self, _id: u32) -> Option<std::rc::Rc<[Step]>> {
@@ -84,6 +107,7 @@ impl Constants<'_> {
         let mut scope = ConstantScope {
             slots: &self.slots,
             derives: &self.derives,
+            ..Default::default()
         };
         run(&steps, plan, &mut scope).ok()
     }

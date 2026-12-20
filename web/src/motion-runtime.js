@@ -4,6 +4,8 @@
 const PROPS = ['translate', 'scale', 'rotate', 'opacity', 'height'];
 const GP_KINDS = ['began', 'changed', 'ended', 'cancelled'];
 const GP_HAPTICS = ['selection', 'impact-light', 'impact-medium', 'commit'];
+const GP_PHASES = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'];
+const GP_SAMPLES = GP_PHASES.slice(1);
 
 function touchActionCss(mask) {
   const m = mask & 0x3f;
@@ -296,7 +298,6 @@ export async function engine({
       if (id == null) return () => {};
       const prevTouchAction = el.style?.touchAction ?? '';
       if (!handleBinding && el.style) el.style.touchAction = gestureProgram.touchAction(id);
-      const PHASE = { pointerdown: 0, pointermove: 1, pointerup: 2, pointercancel: 3, lostpointercapture: 4 };
       const hitChainOf = (start) => {
         const chain = [];
         for (let cur = start; cur; cur = cur.parentElement) {
@@ -313,11 +314,12 @@ export async function engine({
         return rtl ? [right, left] : [left, right];
       };
       let deadlineTimer = null;
-      const dispatchBatch = ({ status, events }) => {
+      const dispatchBatch = ({ status, events }, move) => {
         for (const ev of events) {
           const targetEl = views.get(ev.node) ?? (ev.node === id ? el : null);
           if (ev.type === 'lifecycle') {
             if (ev.kind === 'began') {
+              if (move?.isTrusted && ev.node === id) el.setPointerCapture(move.pointerId);
               if (targetEl?.style && !authored.has(ev.node)) authored.set(ev.node, targetEl.style.cssText ?? '');
               api.animate?.({ op: 'animate', id: ev.node, property: ev.property, delay: 0, duration: 0, values: [] });
             } else if (ev.kind === 'ended') {
@@ -365,28 +367,50 @@ export async function engine({
           scheduleDeadline(d);
         }, delayMs);
       };
+      // Track the contact beyond the hit box without taking the child's click.
+      const scope = el.ownerDocument?.defaultView ?? el;
+      let contacts;
+      const stopTracking = () => {
+        for (const type of GP_SAMPLES) scope.removeEventListener(type, onPointer, true);
+        for (const pointer of contacts) {
+          if (el.hasPointerCapture?.(pointer)) el.releasePointerCapture(pointer);
+        }
+        contacts = null;
+      };
       const onPointer = (e) => {
         if (e.type === 'lostpointercapture' && e.target && e.target !== el) return;
-        const phase = PHASE[e.type];
-        if (phase == null) return;
+        const phase = GP_PHASES.indexOf(e.type);
+        const pointer = e.pointerId ?? 1;
+        if (phase !== 0 && !contacts?.has(pointer)) return;
         const point = handleBinding ? handleBinding.sample(e, phase) : e;
         if (!point) return;
-        if (phase === 0) { try { el.setPointerCapture?.(e.pointerId); } catch {} }
+        if (phase === 0) {
+          if (!contacts) {
+            contacts = new Set();
+            for (const type of GP_SAMPLES) scope.addEventListener(type, onPointer, true);
+          }
+          contacts.add(pointer);
+          if (e.isTrusted && (handleBinding || e.target === el)) el.setPointerCapture(pointer);
+        } else if (phase >= 2) {
+          contacts.delete(pointer);
+          if (!contacts.size) stopTracking();
+        }
         const timeS = (typeof e.timeStamp === 'number' && Number.isFinite(e.timeStamp) && e.timeStamp >= 0 ? e.timeStamp : now()) / 1000;
         const [lead, trail] = phase === 0 ? edgeDistances(e) : [Infinity, Infinity];
         const chain = phase === 0 ? hitChainOf(el) : [];
-        dispatchBatch(gestureProgram.pointer(e.pointerId ?? 1, phase, point.clientX ?? 0, point.clientY ?? 0, timeS, chain, lead, trail));
+        const batch = gestureProgram.pointer(pointer, phase, point.clientX ?? 0, point.clientY ?? 0, timeS, chain, lead, trail);
+        dispatchBatch(batch, phase === 1 ? e : null);
         handleBinding?.afterSample(e, phase);
         scheduleDeadline(timeS);
       };
-      const types = Object.keys(PHASE);
-      for (const t of types) el.addEventListener?.(t, onPointer);
+      el.addEventListener('pointerdown', onPointer);
       let detached = false;
       const detach = () => {
         if (detached) return;
         detached = true;
         if (deadlineTimer != null) { clearTimeout(deadlineTimer); deadlineTimer = null; }
-        for (const t of types) el.removeEventListener?.(t, onPointer);
+        el.removeEventListener('pointerdown', onPointer);
+        if (contacts) stopTracking();
         if (!handleBinding && el.style) el.style.touchAction = prevTouchAction;
         if (cancelNodeOnDetach) gestureProgram.cancelNode(id);
         else if (programId) gestureProgram.remove(programId);

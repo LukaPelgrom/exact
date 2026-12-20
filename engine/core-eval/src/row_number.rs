@@ -1,8 +1,7 @@
 //! Register allocation for long arithmetic bindings on a projected row (LLP 1190 C9.2).
 //! The first step reads a slot. The rest can only observe that value and the row item.
 use super::{execute, lower, Frame, Fuel, Opcode, Plan, Scope, Step, Trap, Value};
-#[cfg(exact_core_no_std)]
-use crate::no_std_prelude::*;
+use alloc::{boxed::Box, vec, vec::Vec};
 use exact_plan::Stdlib;
 
 pub type RowNumber = Box<dyn Fn(&Plan, &mut dyn Scope, &Value) -> Result<Value, Trap>>;
@@ -247,14 +246,8 @@ fn eval(code: &[(u8, [u8; 2], Action)], bank: [f64; 8], input: f64, item: &Value
             Neg => -r[lhs as usize],
             Max => exact_stdlib::number::js_max(r[lhs as usize], r[rhs as usize]),
             Min => exact_stdlib::number::js_min(r[lhs as usize], r[rhs as usize]),
-            #[cfg(not(exact_core_no_std))]
-            Floor => r[lhs as usize].floor(),
-            #[cfg(exact_core_no_std)]
-            Floor => libm::floor(r[lhs as usize]),
-            #[cfg(not(exact_core_no_std))]
-            Ceil => r[lhs as usize].ceil(),
-            #[cfg(exact_core_no_std)]
-            Ceil => libm::ceil(r[lhs as usize]),
+            Floor => crate::float::floor(r[lhs as usize]),
+            Ceil => crate::float::ceil(r[lhs as usize]),
             Eq => f64::from(r[lhs as usize] == r[rhs as usize]),
             Gt => f64::from(r[lhs as usize] > r[rhs as usize]),
             Lt => f64::from(r[lhs as usize] < r[rhs as usize]),

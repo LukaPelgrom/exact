@@ -144,19 +144,21 @@ impl OAuthFileStore {
             directory.check_credential_directory(&parent)?;
         }
         let attachment = file_identity(parent.file())?;
-        let binding = format!(
+        let canonical_bytes = canonical_root.as_os_str().as_encoded_bytes();
+        let mut binding = Vec::with_capacity(80 + canonical_bytes.len());
+        let _ = write!(
+            binding,
             "2 {} {} {} {}\n",
             identity.device, identity.index, attachment.device, attachment.index
         );
         #[cfg(unix)]
-        let marker = directory.open_bound_marker(LEASE_FILE, binding.as_bytes(), LEASE_STAGE)?;
+        let marker = directory.open_bound_marker(LEASE_FILE, &binding, LEASE_STAGE)?;
         #[cfg(not(unix))]
         let marker = directory.open_marker(LEASE_FILE)?;
         #[cfg(not(unix))]
         lock_file(&marker, deadline)?;
 
-        let mut binding = binding.into_bytes();
-        binding.extend_from_slice(canonical_root.as_os_str().as_encoded_bytes());
+        binding.extend_from_slice(canonical_bytes);
         #[cfg(not(unix))]
         let marker = Some(marker);
 
@@ -212,6 +214,7 @@ impl OAuthFileStore {
             directory,
             parent,
             root,
+            oauth_path: path,
             canonical_root,
             identity,
             attachment,
@@ -239,7 +242,7 @@ fn record_attachment(
             ));
         }
         opened.rewind()?;
-        let mut previous = Vec::new();
+        let mut previous = Vec::with_capacity(expected.len() + 1);
         (&opened)
             .take(expected.len() as u64 + 1)
             .read_to_end(&mut previous)?;
@@ -380,6 +383,7 @@ struct FileLease<'a> {
     directory: Directory,
     parent: Directory,
     root: &'a Path,
+    oauth_path: std::path::PathBuf,
     canonical_root: std::path::PathBuf,
     identity: FileIdentity,
     attachment: FileIdentity,
@@ -402,11 +406,8 @@ impl FileLease<'_> {
     }
 
     fn check_attachment(&self) -> io::Result<()> {
-        self.directory.check_attachment(
-            &self.root.join(OAUTH_DIR),
-            self.identity,
-            self.attachment,
-        )?;
+        self.directory
+            .check_attachment(&self.oauth_path, self.identity, self.attachment)?;
         if self.root.canonicalize()? != self.canonical_root {
             return Err(moved());
         }

@@ -218,7 +218,7 @@ impl Store {
         // One body for every caller's snapshot type (LLP 1047 §6).
         Store::from_snapshot(
             grants,
-            snapshot.into_iter().collect(),
+            &mut snapshot.into_iter(),
             Some(crate::grants::validate),
         )
     }
@@ -230,12 +230,12 @@ impl Store {
         snapshot: impl IntoIterator<Item = (String, Vec<u8>)>,
         link: crate::grants::GrantsLink,
     ) -> Store {
-        Store::from_snapshot(grants, snapshot.into_iter().collect(), link)
+        Store::from_snapshot(grants, &mut snapshot.into_iter(), link)
     }
 
     fn from_snapshot(
         grants: &str,
-        snapshot: Vec<(String, Vec<u8>)>,
+        snapshot: &mut dyn Iterator<Item = (String, Vec<u8>)>,
         link: crate::grants::GrantsLink,
     ) -> Store {
         let (granted, presence, unparsed): (Vec<String>, Vec<_>, _) =
@@ -274,7 +274,7 @@ impl Store {
             presence,
             None,
             ScopeReader::default(),
-            snapshot,
+            &mut snapshot.into_iter(),
         )
     }
 
@@ -283,10 +283,9 @@ impl Store {
         presence: Vec<(String, exact_grants::Presence)>,
         unparsed: Option<String>,
         scope_reader: ScopeReader,
-        snapshot: Vec<(String, Vec<u8>)>,
+        snapshot: &mut dyn Iterator<Item = (String, Vec<u8>)>,
     ) -> Store {
         let mut values = snapshot
-            .into_iter()
             .filter(|(n, _)| {
                 granted.iter().any(|g| g == n)
                     || (Store::is_kept(n) && presence::admits_entry(n, &presence))
@@ -441,29 +440,18 @@ impl Store {
     #[doc(hidden)]
     pub fn keep(&mut self, name: &str, value: Vec<u8>) {
         debug_assert!(Store::is_kept(name));
-        if self.values.get(name) == Some(&value) {
-            return;
+        if self.put_if_changed(name, &value) {
+            self.push_write(name, Some(value));
         }
-        self.remember(name);
-        self.values.insert(name.to_string(), value.clone());
-        self.writes.push(StoreWrite {
-            durable: false,
-            name: name.to_string(),
-            value: Some(value),
-        });
     }
 
     /// Discard an incompatible runner-owned answer without dirtying app secrets.
     #[doc(hidden)]
     pub fn forget_kept(&mut self, name: &str) {
         debug_assert!(Store::is_kept(name));
-        self.remember(name);
-        if self.values.remove(name).is_some() {
-            self.writes.push(StoreWrite {
-                durable: false,
-                name: name.to_string(),
-                value: None,
-            });
+        if let Some(old) = self.values.remove(name) {
+            self.record_undo(name.to_owned(), Some(old));
+            self.push_write(name, None);
         }
     }
 
@@ -472,11 +460,7 @@ impl Store {
     #[doc(hidden)]
     pub fn forget_unread_kept(&mut self, name: &str) {
         debug_assert!(Store::is_kept(name) && !self.values.contains_key(name));
-        self.writes.push(StoreWrite {
-            durable: false,
-            name: name.to_string(),
-            value: None,
-        });
+        self.push_write(name, None);
     }
 
     /// Whether the snapshot this store opened with held a granted secret:
@@ -538,18 +522,13 @@ impl Store {
         if self.writes_locked(name) {
             return self.set_locked(name, value);
         }
-        if self.values.get(name).map(Vec::as_slice) == Some(value.as_bytes()) {
+        let bytes = value.as_bytes();
+        if !self.put_if_changed(name, bytes) {
             return Ok(());
         }
-        self.remember(name);
-        self.values.insert(name.to_string(), value.into());
         self.written_plain(name);
         self.revision += 1;
-        self.writes.push(StoreWrite {
-            durable: false,
-            name: name.to_string(),
-            value: Some(value.into()),
-        });
+        self.push_write(name, Some(bytes.to_vec()));
         Ok(())
     }
 
@@ -565,16 +544,12 @@ impl Store {
                 .occupancy(name)
                 .is_some_and(|state| state != crate::presence::Occupancy::Absent)
         {
-            self.remember(name);
-            self.values.remove(name);
+            let old = self.values.remove(name);
+            self.record_undo(name.to_string(), old);
             self.absent(name);
             self.revision += 1;
         }
-        self.writes.push(StoreWrite {
-            durable: false,
-            name: name.to_string(),
-            value: None,
-        });
+        self.push_write(name, None);
         Ok(())
     }
 
@@ -653,25 +628,20 @@ impl Store {
             }
         }
         presence::settle_entries(&mut next, &self.presence);
-        let mut names: Vec<String> = self.values.keys().chain(next.keys()).cloned().collect();
-        names.sort();
-        names.dedup();
         let mut change = StoreChange::default();
-        for name in names {
-            if self.values.get(&name) == next.get(&name) {
+        for (name, old) in self.values.extract_if(.., |key, _| !next.contains_key(key)) {
+            change.any = true;
+            change.read |= !Self::runner_owned(&name);
+            self.undo.push((name, Some(old)));
+        }
+        for (name, value) in next {
+            if self.values.get(&name).is_some_and(|v| *v == value) {
                 continue;
             }
             change.any = true;
             change.read |= !Self::runner_owned(&name);
-            self.remember(&name);
-            match next.get(&name) {
-                Some(value) => {
-                    self.values.insert(name, value.clone());
-                }
-                None => {
-                    self.values.remove(&name);
-                }
-            }
+            let old = self.values.insert(name.clone(), value);
+            self.record_undo(name, old);
         }
         // A kept answer or a persisted slot is the runner's own record, never
         // a reader's input: two sessions keeping different answers to one
@@ -817,6 +787,7 @@ impl Store {
     #[doc(hidden)]
     pub fn checkpoint(&mut self) -> StoreCheckpoint {
         self.undo.clear();
+        self.undo.shrink_to(32);
         StoreCheckpoint {
             revision: self.revision,
             writes: self.writes.len(),
@@ -832,15 +803,41 @@ impl Store {
                 None => self.values.remove(&name),
             };
         }
+        self.undo.shrink_to(32);
         self.revision = c.revision;
         self.writes.truncate(c.writes);
     }
 
-    /// Record `name`'s value before a write, for `restore`.
+    fn push_write(&mut self, name: &str, value: Option<Vec<u8>>) {
+        self.writes.push(StoreWrite {
+            durable: false,
+            name: name.to_string(),
+            value,
+        });
+    }
+
+    fn put_if_changed(&mut self, name: &str, bytes: &[u8]) -> bool {
+        let old = match self.values.get_mut(name) {
+            Some(slot) if slot.as_slice() == bytes => return false,
+            Some(slot) => Some(std::mem::replace(slot, bytes.to_vec())),
+            None => {
+                self.values.insert(name.to_string(), bytes.to_vec());
+                None
+            }
+        };
+        self.record_undo(name.to_string(), old);
+        true
+    }
+
     fn remember(&mut self, name: &str) {
         let old = self.values.get(name).cloned();
-        self.copied += name.len() + old.as_ref().map_or(0, Vec::len);
-        self.undo.push((name.to_string(), old));
+        self.copied += old.as_ref().map_or(0, Vec::len);
+        self.record_undo(name.to_owned(), old);
+    }
+
+    fn record_undo(&mut self, name: String, old: Option<Vec<u8>>) {
+        self.copied += name.len();
+        self.undo.push((name, old));
     }
 
     /// Bytes copied to make transactions refusable, since the store was made.

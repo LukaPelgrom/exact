@@ -1,6 +1,8 @@
+#[cfg(test)]
+use crate::encode::encode;
 use crate::{
     blur::{BLUR_SAMPLES, blur_samples},
-    encode::{BatchQueue, EncodeState, encode},
+    encode::{BatchQueue, EncodeScratch, EncodeState, encode_with_scratch},
     glyph::{
         ClippedGlyph, GlyphAtlasCache, GlyphKey, GlyphRasterizer, PreparedGlyph,
         clip_glyph_to_mask, prepare_doc,
@@ -91,6 +93,27 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn spans(
+        spans: Vec<RowSpan>,
+        ink: Ink,
+        pipeline: u32,
+        scissor: d::Rect,
+        constant: Option<[f32; 4]>,
+    ) -> Self {
+        Self {
+            spans: spans.into_iter(),
+            leading: 0,
+            ink,
+            pipeline,
+            scissor,
+            constant,
+            copies: vec![],
+            group: None,
+            glyphs: None,
+            blur_tiles: None,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.spans.as_slice().is_empty()
             && self.glyphs.as_ref().is_none_or(BatchQueue::is_empty)
@@ -123,6 +146,10 @@ fn by_coverage(spans: Vec<RowSpan>) -> (Vec<RowSpan>, Vec<RowSpan>) {
     for s in spans {
         if s.bytes.is_empty() {
             full.push(s);
+            continue;
+        }
+        if !s.bytes.contains(&255) {
+            part.push(s);
             continue;
         }
         let mut i = 0;
@@ -428,32 +455,22 @@ impl Replay {
                             for g in &prepared {
                                 match clip_glyph_to_mask(g, clip_mask, width, height) {
                                     Some(ClippedGlyph::Alpha { mask, color }) => {
-                                        batches.push_back(Batch {
-                                            spans: mask.spans.into_iter(),
-                                            leading: 0,
-                                            ink: Ink::Solid(color),
-                                            pipeline: CompositeOp::SourceOver as u32,
-                                            scissor: scissor.clone(),
-                                            constant: None,
-                                            copies: vec![],
-                                            group: None,
-                                            glyphs: None,
-                                            blur_tiles: None,
-                                        });
+                                        batches.push_back(Batch::spans(
+                                            mask.spans,
+                                            Ink::Solid(color),
+                                            CompositeOp::SourceOver as u32,
+                                            scissor.clone(),
+                                            None,
+                                        ));
                                     }
                                     Some(ClippedGlyph::Color { mask, shade }) => {
-                                        batches.push_back(Batch {
-                                            spans: mask.spans.into_iter(),
-                                            leading: 0,
-                                            ink: Ink::Shaded(shade),
-                                            pipeline: CompositeOp::SourceOver as u32,
-                                            scissor: scissor.clone(),
-                                            constant: None,
-                                            copies: vec![],
-                                            group: None,
-                                            glyphs: None,
-                                            blur_tiles: None,
-                                        });
+                                        batches.push_back(Batch::spans(
+                                            mask.spans,
+                                            Ink::Shaded(shade),
+                                            CompositeOp::SourceOver as u32,
+                                            scissor.clone(),
+                                            None,
+                                        ));
                                     }
                                     None => {}
                                 }
@@ -484,18 +501,13 @@ impl Replay {
                             height,
                         ));
                         if !mask.spans.is_empty() {
-                            batches.push_back(Batch {
-                                spans: mask.spans.into_iter(),
-                                leading: 0,
-                                ink: Ink::Solid(deco.color),
-                                pipeline: CompositeOp::SourceOver as u32,
-                                scissor: scissor.clone(),
-                                constant: None,
-                                copies: vec![],
-                                group: None,
-                                glyphs: None,
-                                blur_tiles: None,
-                            });
+                            batches.push_back(Batch::spans(
+                                mask.spans,
+                                Ink::Solid(deco.color),
+                                CompositeOp::SourceOver as u32,
+                                scissor.clone(),
+                                None,
+                            ));
                         }
                     }
                     continue;
@@ -591,18 +603,13 @@ impl Replay {
             plan.close();
             let mut push_with = |m: SparseStripMask, ink, pipeline, constant| {
                 if !m.spans.is_empty() {
-                    batches.push_back(Batch {
-                        scissor: scissor.clone(),
-                        spans: m.spans.into_iter(),
-                        leading: 0,
+                    batches.push_back(Batch::spans(
+                        m.spans,
                         ink,
                         pipeline,
+                        scissor.clone(),
                         constant,
-                        copies: vec![],
-                        group: None,
-                        glyphs: None,
-                        blur_tiles: None,
-                    })
+                    ))
                 }
             };
             let mut push = |m, ink, pipeline| push_with(m, ink, pipeline, None);
@@ -720,6 +727,15 @@ pub struct Painter {
     retiring: Option<SubmissionId>,
     fatal: bool,
     fault: Option<String>,
+    encode_scratch: EncodeScratch,
+    step_frame: Frame,
+}
+
+fn empty_frame() -> Frame {
+    Frame {
+        bytes: vec![],
+        commands: vec![],
+    }
 }
 
 impl Painter {
@@ -747,6 +763,8 @@ impl Painter {
             retiring: None,
             fatal: false,
             fault: None,
+            encode_scratch: EncodeScratch::default(),
+            step_frame: empty_frame(),
         }
     }
 
@@ -820,7 +838,7 @@ impl Painter {
         SubmissionId(id)
     }
 
-    fn on_device_lost(&mut self) {
+    fn clear_runtime_state(&mut self) {
         self.resources = None;
         self.pipelines = 0;
         self.scratch = false;
@@ -832,6 +850,16 @@ impl Painter {
         self.trimming = false;
         self.creating = None;
         self.retiring = None;
+        self.release_buffers();
+    }
+
+    fn release_buffers(&mut self) {
+        self.encode_scratch = EncodeScratch::default();
+        self.step_frame = empty_frame();
+    }
+
+    fn on_device_lost(&mut self) {
+        self.clear_runtime_state();
         self.fatal = true;
         self.fault = Some("device lost; rebuild the painter".into());
     }
@@ -983,7 +1011,13 @@ impl Painter {
         if self.resources.is_none() && self.base > u32::MAX - HANDLE_STRIDE {
             return Err("painter handle range exhausted".into());
         }
-        let in_flight: Vec<u64> = self.slots.iter().filter_map(|s| s.map(|id| id.0)).collect();
+        let mut in_flight_buf = [0u64; 2];
+        let mut in_flight_len = 0usize;
+        for id in self.slots.iter().flatten() {
+            in_flight_buf[in_flight_len] = id.0;
+            in_flight_len += 1;
+        }
+        let in_flight = &in_flight_buf[..in_flight_len];
         let next_id = SubmissionId(self.next);
         let start_cmds = out.commands.len();
         let start_bytes = out.bytes.len();
@@ -1043,14 +1077,14 @@ impl Painter {
             dim: ATLAS_DIM,
             slot: slot as u32,
             submission: next_id.0,
-            in_flight: &in_flight,
+            in_flight,
             target_format: self.target_format,
             pipelines: &mut pipelines,
             scratch,
             glyph_ready,
             glyph_cache: &mut self.glyph_cache,
         };
-        let encoded = encode(&mut enc_state, replay);
+        let encoded = encode_with_scratch(&mut enc_state, replay, &mut self.encode_scratch);
         if !encoded {
             // Nothing could be encoded. Either every remaining glyph was dropped as TooLarge
             // (so batches is now empty -> complete/pending cleanly), or glyph atlas shelves
@@ -1231,18 +1265,8 @@ impl Painter {
 
     /// Reset internal GPU resource tracking after device recovery into a fresh generation.
     pub fn reset_for_generation(&mut self) {
-        self.resources = None;
-        self.pipelines = 0;
-        self.scratch = false;
-        self.glyph_ready = false;
-        self.blur_ready = false;
-        self.glyph_cache.clear();
-        self.making.clear();
-        self.slots = [None; 2];
+        self.clear_runtime_state();
         self.other.clear();
-        self.trimming = false;
-        self.creating = None;
-        self.retiring = None;
         self.fatal = false;
         self.fault = None;
     }
@@ -1266,6 +1290,7 @@ impl Painter {
         {
             return Err(fault.clone());
         }
+        self.release_buffers();
         let Some(r) = self.resources else {
             self.fault = None;
             self.trimming = false;
@@ -1294,15 +1319,15 @@ impl Painter {
         replay: &mut Replay,
     ) -> Result<Progress, String> {
         self.poll(device)?;
-        let mut frame = Frame {
-            bytes: vec![],
-            commands: vec![],
-        };
-        let (progress, id) = self.encode_step(device.generation(), replay, &mut frame)?;
-        if let Some(id) = id {
+        let mut frame = std::mem::replace(&mut self.step_frame, empty_frame());
+        frame.bytes.clear();
+        frame.commands.clear();
+        let result = self.encode_step(device.generation(), replay, &mut frame);
+        if let Ok((_, Some(id))) = result {
             device.submit(id, &frame);
         }
-        Ok(progress)
+        self.step_frame = frame;
+        result.map(|(progress, _)| progress)
     }
 
     /// Replay `list` whole, waiting on this thread for its completion. A
@@ -1351,10 +1376,7 @@ impl Painter {
         if self.fatal {
             result?;
         }
-        let mut frame = Frame {
-            bytes: vec![],
-            commands: vec![],
-        };
+        let mut frame = empty_frame();
         let (progress, id) = self.encode_trim_step(&mut frame)?;
         if let Some(id) = id {
             d.submit(id, &frame);

@@ -52,7 +52,7 @@ fn digest(text: &str) -> String {
     format!("{h:016x}")
 }
 
-pub(crate) fn write(f: &Folding) -> String {
+fn body(f: &Folding) -> String {
     let d = &f.design;
     let mut body = String::new();
     body.push_str("  \"name\": ");
@@ -191,6 +191,15 @@ pub(crate) fn write(f: &Folding) -> String {
         }
         body.push_str("\n  ]");
     }
+    body
+}
+
+pub(crate) fn design_digest(f: &Folding) -> String {
+    digest(&body(f))
+}
+
+pub(crate) fn write(f: &Folding) -> String {
+    let body = body(f);
     let mut out = format!(
         "{{\n  \"format\": {FORMAT},\n  \"digest\": \"{}\",\n",
         digest(&body)

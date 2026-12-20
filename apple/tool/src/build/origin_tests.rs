@@ -124,6 +124,8 @@ fn notebook_admits_its_origin_envelope_for_apple_selection() {
     )
     .unwrap();
     let decoded = CollectionPlan::decode(&selected.envelope, Admission::Open).unwrap();
+    assert!(selected.check_view(false, true).is_err());
+    selected.check_view(true, true).unwrap();
     assert_eq!(decoded.declaration().name, "notes");
     assert_eq!(
         decoded.plan().app_id,
@@ -484,7 +486,20 @@ fn the_apple_origin_selection_is_the_one_the_native_hosts_emit() -> Result<()> {
     let mut compared = 0;
     for (name, order, declared) in orders {
         let (_app, compiled) = ordered(name, order);
-        let apple = OriginCollection::for_envelope(&compiled.envelope).unwrap();
+        let selected = crate::selection::OriginArchive::for_envelope(&compiled.envelope)?;
+        let apple = selected.collection;
+        assert!(!selected.paged_code);
+        assert!(selected.with_updates(true).paged_code);
+        let mut large = compiled.plan.plan().clone();
+        large
+            .code_mut()
+            .resize(64 * 1024, exact_plan::Opcode::Return as u8);
+        let envelope =
+            CollectionPlan::encode(&large, std::slice::from_ref(compiled.plan.declaration()))
+                .unwrap();
+        let large = crate::selection::OriginArchive::for_envelope(&envelope)?;
+        assert_eq!(large.collection, apple);
+        assert!(large.with_updates(false).paged_code);
         let emitted = exact_core_link::emit_collection(&compiled.plan);
         let expected = match apple {
             OriginCollection::Flat => "exact_engine_origin::CollectionLinks::FLAT",
@@ -501,7 +516,7 @@ fn the_apple_origin_selection_is_the_one_the_native_hosts_emit() -> Result<()> {
     let notebook = root().join("apps/notes/fixtures/local/app.contract");
     let compiled = contract::compile_path_collection_mapped(&notebook).unwrap();
     assert_eq!(
-        OriginCollection::for_envelope(&compiled.envelope)?,
+        crate::selection::OriginArchive::for_envelope(&compiled.envelope)?.collection,
         OriginCollection::Notebook,
     );
     assert_eq!(
@@ -549,7 +564,9 @@ fn a_selection_that_disagrees_with_the_plan_is_refused_by_name_before_linking() 
     ] {
         assert_eq!(selected.check(opened(plan)).unwrap(), selected);
         assert_eq!(
-            OriginCollection::for_envelope(&plan.envelope).unwrap(),
+            crate::selection::OriginArchive::for_envelope(&plan.envelope)
+                .unwrap()
+                .collection,
             selected
         );
     }
@@ -685,11 +702,9 @@ fn duo_lab_keeps_live_viewports_after_loading_fixed_answers() {
             "{name}"
         );
     }
-    assert!(
-        app_bytecode::resolve(&dir, &plan, &map, false, false, false)
-            .unwrap()
-            .is_none()
-    );
+    assert!(app_bytecode::resolve(&dir, &plan, &map, false, false)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -825,4 +840,47 @@ fn arrangement_controllers_only_link_for_the_routed_panes_hatch() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn search_and_arrangement_share_one_pane_controller_when_needed() {
+    for search in [false, true] {
+        for arranged in [false, true] {
+            let mut hooks = super::swift_hooks::SwiftHooks {
+                window_host: true,
+                scroll: true,
+                header_search: search,
+                ..Default::default()
+            };
+            hooks.owner.search_detail = true;
+            hooks.owner.arrangement = arranged;
+            let mut links = String::new();
+            hooks.emit(&mut links);
+            assert_eq!(
+                links.matches("class ContentPane:").count(),
+                usize::from(search || arranged),
+                "search={search}, arranged={arranged}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hidden_checkbox_still_needs_a_uikit_presenter() {
+    let app = App::new(
+        "hidden-checkbox",
+        r#"component App
+  view
+    column
+      Panel(shown=false)
+component Panel(shown: bool)
+  view
+    if shown:
+      input type="checkbox" aria-label="Agree"
+    else:
+      text "Ready"
+"#,
+    );
+    let error = build_preparing(OPTIONS, &app.source(), no_catalogue).unwrap_err();
+    assert!(error.to_string().contains("checkbox"), "{error}");
 }

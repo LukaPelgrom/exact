@@ -1,6 +1,7 @@
 use super::*;
 use crate::{BootId, Generation};
 use exact_trust::TrustError;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
@@ -423,23 +424,16 @@ fn seeded_discovery_cannot_overwrite_a_concurrent_selection() {
 }
 
 #[test]
-fn seeded_discovery_resumes_only_a_verified_published_prefix() {
+fn seeded_discovery_resumes_only_a_well_formed_published_prefix() {
     let f = Fixture::new();
-    let mut root = f.root.clone();
-    let mut successor = || {
-        root.version += 1;
-        f.sign(&exact_trust::serialize_root(&root))
-    };
-    let second = successor();
-    let third = successor();
-    let fourth = successor();
-    let chain = [second.as_slice(), third.as_slice(), fourth.as_slice()];
+    let roots = ["2", "3", "4"].map(|name| chain_entry(&f, name));
+    let chain = roots.each_ref().map(Vec::as_slice);
     let signed = f.signed(1, &f.manifest(&[("plan", b"next")]));
     let mut store = f.open();
     let mut original = signed.input();
     original.root_chain = &chain[..2];
     let staged = store.stage_published_update(original, SCHEMA).unwrap();
-    let damaged = [&b"wrong"[..], third.as_slice(), fourth.as_slice()];
+    let damaged = [&b"wrong"[..], chain[1], chain[2]];
     let mut wrong = signed.input();
     wrong.root_chain = &damaged;
     assert!(matches!(
@@ -455,4 +449,309 @@ fn seeded_discovery_resumes_only_a_verified_published_prefix() {
         store.stage_update(strict, SCHEMA),
         Err(Error::Trust(TrustError::VersionJump { .. }))
     ));
+}
+
+/// One entry of a published chain, by name: `garbage`, or a version and how the entry differs
+/// from the root its publisher signed. Root 3 expires five seconds after `NOW`.
+fn chain_entry(f: &Fixture, name: &str) -> Vec<u8> {
+    let digits = name.trim_end_matches(char::is_alphabetic);
+    let Ok(version) = digits.parse() else {
+        return name.into();
+    };
+    let intruder = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    let public_key: [u8; 32] = intruder.public_key().as_ref().try_into().unwrap();
+    let mut root = exact_trust::RootMetadata {
+        version,
+        expires_at: if version == 3 { NOW + 5 } else { NOW + 100 },
+        ..f.root.clone()
+    };
+    let kind = &name[digits.len()..];
+    match kind {
+        // Signed again with another expiry.
+        "e" => root.expires_at = NOW + 200,
+        "d" => root.domain = "other.app".into(),
+        "c" => root.channel = "beta".into(),
+        // `s` names a new key and carries its signature alone; `u` lacks that signature.
+        "s" | "u" => {
+            root.root.keys = vec![exact_trust::PublicKeyEntry {
+                key_id: exact_trust::key_id(&public_key),
+                public_key,
+            }]
+        }
+        _ => {}
+    }
+    // `f` is signed by no root key.
+    let key = if matches!(kind, "f" | "s") {
+        &intruder
+    } else {
+        &f.key
+    };
+    let mut bytes = sign_with(key, &exact_trust::serialize_root(&root));
+    match kind {
+        "b" => {
+            let last = bytes.len() - 2;
+            bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
+        }
+        "n" => bytes.push(b'\n'),
+        "o" => bytes.resize(bytes.len() + exact_trust::ROOT_LIMIT, b' '),
+        "t" => bytes.truncate(bytes.len() / 2),
+        _ => {}
+    }
+    bytes
+}
+
+/// The entry names of `chain`, where `a-b` stands for versions `a` to `b`.
+fn chain_names(chain: &str) -> Vec<String> {
+    let expand = |name: &str| match name.split_once('-') {
+        Some((from, to)) => (from.parse().unwrap()..=to.parse::<u64>().unwrap())
+            .map(|version| version.to_string())
+            .collect(),
+        None => vec![name.to_string()],
+    };
+    chain.split_whitespace().flat_map(expand).collect()
+}
+
+/// Chains every install holding root 3 refuses, with root 3 kept.
+const REFUSED_HOLDING_3: &[(&str, &str, &str)] = &[
+    ("garbage 3 4", "Malformed", ""),
+    ("2o 3 4", "Oversized", ""),
+    ("2t 3 4", "Malformed", ""),
+    ("2d 3 4", "DomainMismatch", ""),
+    ("2c 3 4", "ChannelMismatch", ""),
+    ("1 3 4", "VersionJump { expected: 4, got: 1 }", ""),
+    ("2 2 3 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("3 2 3 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("2 3 3 4", "VersionJump { expected: 4, got: 3 }", ""),
+    ("3e 4", "VersionJump { expected: 4, got: 3 }", ""),
+    ("3b 4", "VersionJump { expected: 4, got: 3 }", ""),
+    ("3n 4", "Malformed", ""),
+    ("2 3e 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("2 3b 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("2 3n 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("2 3t 4", "VersionJump { expected: 4, got: 2 }", ""),
+    ("2 3 4t", "Malformed", ""),
+    ("2", "VersionJump { expected: 4, got: 2 }", ""),
+    ("5", "VersionJump { expected: 4, got: 5 }", ""),
+    ("3 5", "VersionJump { expected: 4, got: 5 }", ""),
+    ("3 4s", "root-prev", ""),
+    ("3 4u", "root-next", ""),
+    ("2 3 4s", "root-prev", ""),
+    ("2 3 4u", "root-next", ""),
+    ("2s 3 4s", "root-prev", ""),
+    ("2 3 4d", "DomainMismatch", ""),
+    ("3-19", "ChainTooLong { steps: 17, max: 16 }", ""),
+    ("2-18", "ChainTooLong { steps: 17, max: 16 }", ""),
+    ("3", "RootExpired { version: 3", "late"),
+    ("2 3", "RootExpired { version: 3", "late"),
+    ("2f 3", "RootExpired { version: 3", "late"),
+    ("2 3 4s", "root-prev", "late"),
+    ("2 3 4u", "root-next", "late"),
+    ("2 3", "ClockUnavailable", "no clock"),
+];
+
+/// `(install, chain, outcome, root held afterwards, condition)`. An install is the root its
+/// build embeds, then after `:` a chain it has accepted, then after `|` the root a newer build
+/// embeds.
+const PUBLISHED_CHAINS: &[(&str, &str, &str, u64, &str)] = &[
+    ("3", "3", "ok", 3, ""),
+    ("3", "3 4", "ok", 4, ""),
+    ("3", "2 3", "ok", 3, ""),
+    ("3", "2 3 4", "ok", 4, ""),
+    ("3", "1 2 3 4", "ok", 4, ""),
+    ("3", "4", "ok", 4, ""),
+    ("3", "2f 3 4", "ok", 4, ""),
+    ("3", "2-17", "ok", 17, ""),
+    ("3", "2 3 4", "ok", 4, "late"),
+    ("1: 2 3", "3", "ok", 3, ""),
+    ("1: 2 3", "3 4", "ok", 4, ""),
+    ("1: 2 3", "2 3 4", "ok", 4, ""),
+    ("1: 2 3", "1 2 3 4", "ok", 4, ""),
+    ("1: 2 3", "2f 3 4", "ok", 4, ""),
+    ("1: 2 3", "4", "ok", 4, ""),
+    ("1: 2 3", "2 3 4", "ok", 4, "late"),
+    ("1: 2 3", "2f 3 4", "ok", 4, "late"),
+    ("1: 2 3 4", "3 4 5", "ok", 5, ""),
+    ("1: 2 3 4", "3 4", "ok", 4, ""),
+    ("2: 3", "1 2 3 4", "ok", 4, ""),
+    ("2: 3", "2f 3 4", "ok", 4, ""),
+    ("1: 2 | 3", "2 3 4", "ok", 4, ""),
+    // A later step fails after root 4 is authenticated, and root 4 is kept (LLP 1172.014 E5).
+    ("3", "3 4 5s", "root-prev", 4, ""),
+    ("1: 2 3", "2 3 4 5s", "root-prev", 4, ""),
+    // The build's own root replaces the stale stored one, and no other root 3 stands for it.
+    (
+        "1: 2 | 3",
+        "2 3e 4",
+        "VersionJump { expected: 4, got: 2 }",
+        3,
+        "",
+    ),
+    ("1", "2f 3 4", "root-prev", 1, ""),
+    ("1", "3 4 5", "VersionJump { expected: 2, got: 3 }", 1, ""),
+    ("1: 2", "4 5", "VersionJump { expected: 3, got: 4 }", 2, ""),
+    (
+        "1: 2 3 4",
+        "2 3",
+        "VersionJump { expected: 5, got: 2 }",
+        4,
+        "",
+    ),
+    (
+        "1: 2-16",
+        "1-17",
+        "ChainTooLong { steps: 17, max: 16 }",
+        16,
+        "",
+    ),
+    ("1: 2 3", "2 3", "ClockRollback", 3, "early"),
+    ("1: 2 3", "2 3", "TimestampRollback", 3, "replay"),
+    ("1: 2 3", "2 3", "ImmutableConflict", 3, "conflict"),
+];
+
+type PublishedChain = (&'static str, &'static str, &'static str, u64, &'static str);
+
+fn chain_entries(f: &Fixture, chain: &str) -> Vec<Vec<u8>> {
+    let names = chain_names(chain);
+    names.iter().map(|name| chain_entry(f, name)).collect()
+}
+
+/// An install as `PUBLISHED_CHAINS` names it.
+fn install(install: &str) -> (Fixture, Delivery) {
+    let mut f = Fixture::new();
+    let genuine = |f: &Fixture, version: &str| {
+        let (_, root) = exact_trust::parse_root(&chain_entry(f, version)).unwrap();
+        root
+    };
+    let (build, accepted) = install.split_once(": ").unwrap_or((install, ""));
+    let (accepted, upgraded) = accepted.split_once(" | ").unwrap_or((accepted, ""));
+    f.root = genuine(&f, build);
+    let mut store = f.open();
+    if !accepted.is_empty() {
+        let roots = chain_entries(&f, accepted);
+        let roots: Vec<_> = roots.iter().map(Vec::as_slice).collect();
+        let signed = f.signed(2, &f.manifest(&[("plan", b"accepted")]));
+        let mut update = signed.input();
+        update.root_chain = &roots;
+        store.stage_published_update(update, SCHEMA).unwrap();
+    }
+    if !upgraded.is_empty() {
+        f.root = genuine(&f, upgraded);
+        store = f.restart(store);
+    }
+    (f, store)
+}
+
+/// Serves `chain` to the install and returns the outcome and the root it then holds.
+fn serve(f: &Fixture, store: &mut Delivery, chain: &str, condition: &str) -> (String, u64) {
+    let roots = chain_entries(f, chain);
+    let roots: Vec<_> = roots.iter().map(Vec::as_slice).collect();
+    let sequence = match condition {
+        "replay" => 1,
+        "conflict" => 2,
+        _ => 3,
+    };
+    let signed = f.signed(sequence, &f.manifest(&[("plan", condition.as_bytes())]));
+    let mut update = signed.input();
+    update.root_chain = &roots;
+    update.now = match condition {
+        "late" => Some(NOW + 5),
+        "early" => Some(NOW - 1_400),
+        "no clock" => None,
+        _ => Some(NOW),
+    };
+    let outcome = match store.stage_published_update(update, SCHEMA) {
+        Ok(_) => "ok".into(),
+        Err(error) => format!("{error:?}"),
+    };
+    let stored = store.stored_trust().unwrap().unwrap().root_version;
+    (outcome, stored.max(f.root.version))
+}
+
+/// Serves each chain in turn to one install. Returns the expectations it did not meet and,
+/// for an accepted chain, its entries after the held root with the trust it left. Only the
+/// last chain may change what the install stores.
+fn check_published_chains(chains: &[PublishedChain]) -> (Vec<String>, Option<(String, Vec<u8>)>) {
+    let (f, mut store) = install(chains[0].0);
+    let mut failures = Vec::new();
+    let mut accepted = None;
+    for row @ &(spec, chain, outcome, holds, condition) in chains {
+        let before = (f.trust(), f.record());
+        let held = store.stored_trust().unwrap().unwrap().root_version;
+        let (got, root) = serve(&f, &mut store, chain, condition);
+        let fault = if !got.contains(outcome) || root != holds {
+            format!("got {got} holding root {root}")
+        } else if kept(row) && (f.trust(), f.record()) != before {
+            "the refusal changed the store".into()
+        } else {
+            if outcome == "ok" {
+                let version = |name: &str| name.trim_end_matches(char::is_alphabetic).parse();
+                let mut rest = chain_names(chain);
+                rest.retain(|name| version(name).is_ok_and(|version: u64| version > held));
+                accepted = Some((
+                    format!("{spec} [{}] {condition}", rest.join(" ")),
+                    f.trust(),
+                ));
+            }
+            continue;
+        };
+        let case = format!("{spec} served [{chain}] {condition}");
+        failures.push(format!(
+            "{}: expected {outcome} holding root {holds}; {fault}",
+            case.trim_end()
+        ));
+        // The store may have changed, so the chains after this one are not served.
+        break;
+    }
+    (failures, accepted)
+}
+
+/// Whether the install refuses the chain and holds the root it held before.
+fn kept(&(install, _, outcome, holds, _): &PublishedChain) -> bool {
+    let versions = install.split(|c: char| !c.is_ascii_digit());
+    outcome != "ok" && versions.filter_map(|v| v.parse().ok()).max() == Some(holds)
+}
+
+#[test]
+fn one_published_root_chain_serves_every_install_that_holds_one_of_its_roots() {
+    let everywhere = ["3", "1: 2 3", "2: 3"].into_iter().flat_map(|install| {
+        let row = move |&(chain, outcome, condition)| (install, chain, outcome, 3, condition);
+        REFUSED_HOLDING_3.iter().map(row)
+    });
+    // One store serves every chain an install refuses; a chain that changes trust has its own.
+    let mut stores: Vec<Vec<PublishedChain>> = Vec::new();
+    for row in PUBLISHED_CHAINS.iter().copied().chain(everywhere) {
+        let shared = |chains: &&mut Vec<PublishedChain>| {
+            kept(&row) && kept(&chains[0]) && chains[0].0 == row.0
+        };
+        match stores.iter_mut().find(shared) {
+            Some(chains) => chains.push(row),
+            None => stores.push(vec![row]),
+        }
+    }
+    let checked: Vec<_> = std::thread::scope(|scope| {
+        let checks: Vec<_> = stores
+            .iter()
+            .map(|chains| scope.spawn(|| check_published_chains(chains)))
+            .collect();
+        checks
+            .into_iter()
+            .map(|check| check.join().unwrap())
+            .collect()
+    });
+    let mut failures = Vec::new();
+    // Entries up to the held root add nothing: chains that agree after it leave the same trust.
+    let mut trust_after = std::collections::BTreeMap::new();
+    for (refused, accepted) in checked {
+        failures.extend(refused);
+        if let Some((rest, trust)) = accepted {
+            if *trust_after
+                .entry(rest.clone())
+                .or_insert_with(|| trust.clone())
+                != trust
+            {
+                failures.push(format!("{rest}: the skipped entries changed stored trust"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

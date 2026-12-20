@@ -6,7 +6,10 @@ use exact_windows_editor::{
 use windows::Win32::{
     Foundation::*,
     System::{LibraryLoader::*, Ole::*},
-    UI::{Controls::RichEdit::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{RichEdit::*, EM_REPLACESEL},
+        WindowsAndMessaging::*,
+    },
 };
 use windows_core::{w, ComObject, Owned, Result, PCWSTR};
 
@@ -85,7 +88,7 @@ fn rich_edit_moves(text: &str, doc: &Document) -> Result<Vec<(usize, u32, usize)
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             MSFTEDIT_CLASS,
-            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -96,6 +99,13 @@ fn rich_edit_moves(text: &str, doc: &Document) -> Result<Vec<(usize, u32, usize)
             None,
             None,
         )?;
+        // On ARM64 a title supplied during creation can lose the first digit.
+        SendMessageW(
+            edit,
+            EM_REPLACESEL,
+            None,
+            Some(LPARAM(wide.as_ptr() as isize)),
+        );
         let mut read = [0u16; 128];
         let count = GetWindowTextW(edit, &mut read);
         for offset in doc.grapheme_starts().chain([doc.units()]) {
@@ -132,9 +142,24 @@ fn seeded_word_steps_match_rich_edit_at_grapheme_stops() -> Result<()> {
     let text = "今日は東京です".encode_utf16().collect::<Vec<_>>();
     let segmenter = japanese::segmenter("und")?;
     assert!(japanese::spans(&segmenter, &text)?.is_empty());
+    let block = "A\n今日は東京です\r\nB";
+    let chars = block.chars();
+    assert_eq!(japanese::prefix(chars.clone(), Some(&segmenter), 5), 5);
+    assert_eq!(japanese::prefix(chars.clone(), None, 500), 4);
+    assert_eq!(japanese::prefix(chars.clone().rev(), None, 500), 3);
+    assert_eq!(
+        japanese::prefix(chars.clone(), Some(&segmenter), 500),
+        chars.count()
+    );
+    assert_eq!(
+        japanese::prefix("あ".repeat(4097).chars(), Some(&segmenter), 4097),
+        4096
+    );
     let neutral = |language: &str| -> Result<bool> {
-        let segmenter = japanese::segmenter(language)?;
-        Ok(segmenter.ResolvedLanguage()? == "und")
+        Ok(matches!(
+            japanese::segmenter(language)?,
+            japanese::Rules::Neutral
+        ))
     };
     let chinese = neutral("zh-CN")?;
     let japanese = neutral("ja-JP")?;
@@ -142,6 +167,33 @@ fn seeded_word_steps_match_rich_edit_at_grapheme_stops() -> Result<()> {
     let mut different = 0;
     for (sample, fallback) in [
         ("  one   two ", false),
+        ("hello\tworld", false),
+        ("a\t\tb", false),
+        ("a!\t b", false),
+        ("a \t\tb\t", false),
+        ("🦊\tA\tB", false),
+        ("a\u{a0}b\u{3000}c", false),
+        ("a \u{2009} b", false),
+        ("3\u{202f}500\u{2009}kg", false),
+        ("one\u{200b}\u{2009}two", false),
+        ("A\u{1680}B\u{205f}C", false),
+        ("a\u{2009}!\u{2009}b", false),
+        ("a\u{2009}🦊\u{2009}b", false),
+        ("a\u{2003}b\u{2007}c", false),
+        ("a\t\u{2009}\tb", false),
+        ("https://example.org/a?lang=en", false),
+        ("C:\\notes\\read-me.txt", false),
+        ("isn’t red", false),
+        ("١٢٣٫٤٥ ١٬٢٣٤ ١،٢", false),
+        ("１２３，４５６", false),
+        ("Ａ＿Ｂ ３．１４ １；２", false),
+        ("left·right", false),
+        ("!，a，!b", false),
+        ("a!—b…!c", false),
+        ("a—🦊b", false),
+        ("x©®!y", false),
+        ("A・!B!・C", false),
+        ("a。!b!。c", false),
         ("don't stop", false),
         ("ab_cd 3.14", false),
         ("hello, world!", false),
@@ -201,7 +253,7 @@ fn seeded_word_steps_match_rich_edit_at_grapheme_stops() -> Result<()> {
             different += usize::from(target != native);
         }
     }
-    assert_eq!(compared, 270);
+    assert_eq!(compared, 766);
     println!(
         "Compared {compared} word moves against Rich Edit, {different} dictionary differences"
     );
@@ -247,6 +299,36 @@ fn seeded_held_word_delete_matches_selecting_words_across_lines() -> Result<()> 
             assert_eq!(edits[0].replaced, reference.selection());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn seeded_word_deletion_keeps_the_adjacent_cell() -> Result<()> {
+    for separator in ["\t", "\u{2009}\u{202f}"] {
+        let text = format!("hello{separator}world");
+        let end = 5 + separator.encode_utf16().count();
+        for (caret, forward) in [(end, false), (5, true)] {
+            let store = at(&text, caret);
+            store.enable_history();
+            store.delete_word(forward)?;
+            assert_eq!(store.value()?, "helloworld");
+            assert_eq!(store.take_edits()[0].replaced, 5..end);
+            assert!(store.undo()?);
+            assert_eq!(store.value()?, text);
+            assert_eq!(store.selection(), caret..caret);
+            let motion = if forward {
+                Motion::WordRight
+            } else {
+                Motion::WordLeft
+            };
+            store.navigate(motion, true)?;
+            assert_eq!(store.selected_text()?, separator);
+        }
+    }
+    let store = at("🦊\t\tred", 4);
+    assert_eq!(store.span_words(2, 2, false)?, (4, 2));
+    store.delete_words(false, 2)?;
+    assert_eq!(store.value()?, "🦊red");
     Ok(())
 }
 
@@ -405,7 +487,7 @@ fn seeded_word_ranges_count_only_reachable_destinations() -> Result<()> {
 
 #[test]
 fn seeded_word_search_agrees_with_the_whole_line() -> Result<()> {
-    let sample = "A don't red_3.14 🦊🦊 👩‍🚒 e\u{301}cole! עברית كتب ภาษาไทย ";
+    let sample = "A don't\tred_3.14\u{2009}kg 🦊🦊 👩‍🚒 e\u{301}cole! עברית كتب ภาษาไทย ";
     let width = sample.encode_utf16().count();
     let short = at(&sample.repeat(3), 0);
     let long = at(&sample.repeat(256), 0);
@@ -428,6 +510,36 @@ fn seeded_word_search_agrees_with_the_whole_line() -> Result<()> {
     assert_eq!(store.selection(), 4..4);
     store.navigate(Motion::WordRight, true)?;
     assert_eq!(store.selected_text()?, "!".repeat(8192) + " ");
+    Ok(())
+}
+
+#[test]
+fn seeded_word_stops_survive_mixed_rope_chunks() -> Result<()> {
+    let _ole = Ole::enter()?;
+    let phrase = "今日は東京です ";
+    let short = at(phrase, 0);
+    let width = phrase.encode_utf16().count();
+    for (prefix, first) in [("ab_3.14\t", "ab"), ("🦊\u{2009}🦊\t", "🦊")] {
+        let mut line = prefix.repeat(2048);
+        let start = line.encode_utf16().count();
+        line.push_str(phrase);
+        line.push_str(&prefix.repeat(2048));
+        let store = at(&line, start + width);
+        assert_eq!(store.span_words(0, 1, false)?, (2, 1));
+        assert_eq!(store.span_words(2, 1, false)?, (3, 1));
+        assert_eq!(store.span_words(3, -1, false)?, (2, -1));
+        for i in 0..width {
+            for (offset, count) in [(i, 1), (i + 1, -1)] {
+                let (to, moved) = short.span_words(offset, count, false)?;
+                assert_eq!(
+                    store.span_words(start + offset, count, false)?,
+                    (start + to, moved)
+                );
+            }
+        }
+        store.navigate(Motion::WordRight, true)?;
+        assert_eq!(store.selected_text()?, first);
+    }
     Ok(())
 }
 
@@ -462,14 +574,19 @@ fn seeded_word_moves_cross_a_partial_line_of_stops() -> Result<()> {
 #[test]
 fn seeded_word_counts_cross_whole_lines_like_individual_steps() -> Result<()> {
     let _ole = Ole::enter()?;
-    let rows = "  don't!  3.14\r\n\r\n\n  !..x\r♟\u{2028}🦊\n👩‍🚒...🦊\n\u{301}e\u{301}cole\r\nעברית كتب ภาษาไทย\n";
+    let rows = "  don't!\t\t3.14\u{202f}kg\r\n\r\n\n  !..x\r♟\u{2028}🦊\n👩‍🚒...🦊\n\u{301}e\u{301}cole\r\nעברית كتب ภาษาไทย\n";
     let text = format!(
         "{}東京です\r\n{}\n{}\n",
         rows.repeat(90),
         "a".repeat(4500),
         rows.repeat(90)
     );
-    let single = at(&text, 0);
+    compare_counts(&text)?;
+    compare_counts(&kana_note().repeat(4))
+}
+
+fn compare_counts(text: &str) -> Result<()> {
+    let single = at(text, 0);
     let mut stops = vec![0];
     let end = text.encode_utf16().count();
     while *stops.last().unwrap() != end {
@@ -479,7 +596,7 @@ fn seeded_word_counts_cross_whole_lines_like_individual_steps() -> Result<()> {
         stops.push(next);
     }
     for first in [0, 1, stops.len() / 2, stops.len() - 2, stops.len() - 1] {
-        let store = at(&text, stops[first]);
+        let store = at(text, stops[first]);
         for n in [i32::MIN, -1601, -257, 257, 1601, i32::MAX] {
             for expand in [false, true] {
                 let last = stops.len() - 1 - usize::from(expand);

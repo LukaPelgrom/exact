@@ -260,7 +260,7 @@ export function feedTests({test,expect,tab,site,connection}) {
     const schedule=[{action:'toggle'},{action:'toggle'},{action:'toggle'}];
     await compare(schedule);
     for(const [name,mutate] of [
-      ['waking-default',s=>s.replace('ask(index,before[index]===false)','ask(index)')],
+      ['waking-default',s=>s.replace('ask(index,before===false)','ask(index)')],
       ['first-reload',s=>s.replace("cache:forced?'reload':'default'","cache:'reload'")],
     ]) {
       mutate.seed=name;

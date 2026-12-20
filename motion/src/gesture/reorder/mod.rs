@@ -331,7 +331,8 @@ struct ActiveDrag {
     target_before_key: Option<String>,
     dx: f64,
     dy: f64,
-    samples: Vec<(f64, f64, f64)>,
+    samples: [(f64, f64, f64); 7],
+    samples_len: u8,
     hold_deadline_s: Option<f64>,
     settling: bool,
     key_mode: bool,
@@ -418,7 +419,12 @@ impl ReorderSession {
         now_s: f64,
     ) -> Vec<GestureProgramEvent> {
         let mut out = Vec::new();
-        let previous = core::mem::take(&mut self.lists);
+        let previous = if self.active.is_some() {
+            core::mem::take(&mut self.lists)
+        } else {
+            self.lists.clear();
+            BTreeMap::new()
+        };
         self.list_order.clear();
         for list in lists {
             if has_duplicate_keys(&list.slots) {
@@ -427,6 +433,13 @@ impl ReorderSession {
             self.list_order.push(list.list_node);
             self.lists.insert(list.list_node, list);
         }
+        if self.list_order.is_empty() && self.list_order.capacity() > 16 {
+            self.list_order = Vec::new();
+        } else if self.list_order.capacity() > 64
+            && self.list_order.len() * 4 <= self.list_order.capacity()
+        {
+            self.list_order.shrink_to(16);
+        }
         self.handles.clear();
         for h in handles {
             if self.lists.contains_key(&h.list_node) {
@@ -434,29 +447,32 @@ impl ReorderSession {
             }
         }
 
-        // Clean synthetic Engine entries for rows that are no longer mounted anywhere.
-        let mut mounted_rows: BTreeSet<u64> = self
-            .lists
-            .values()
-            .flat_map(|l| l.slots.iter().map(|s| s.row_node))
-            .collect();
-        let gone: Vec<u64> = self
-            .seeded_siblings
-            .iter()
-            .copied()
-            .filter(|row| !mounted_rows.contains(row))
-            .collect();
-        for row in gone {
-            self.seeded_siblings.remove(&row);
-            self.displaced_targets.remove(&row);
-            engine.remove(REORDER_OFFSET_NODE_BIT | row);
-        }
-
-        // Reuse the membership set to identify rows first mounted during this drag.
-        if self.active.is_some() {
-            for list in previous.values() {
-                for slot in &list.slots {
-                    mounted_rows.remove(&slot.row_node);
+        // Clean synthetic Engine entries for rows that are no longer mounted anywhere,
+        // and identify rows first mounted during an active drag.
+        let mut mounted_rows = BTreeSet::new();
+        if !self.seeded_siblings.is_empty() || self.active.is_some() {
+            mounted_rows.extend(
+                self.lists
+                    .values()
+                    .flat_map(|l| l.slots.iter().map(|s| s.row_node)),
+            );
+            if !self.seeded_siblings.is_empty() {
+                let displaced = &mut self.displaced_targets;
+                self.seeded_siblings.retain(|row| {
+                    if mounted_rows.contains(row) {
+                        true
+                    } else {
+                        displaced.remove(row);
+                        engine.remove(REORDER_OFFSET_NODE_BIT | *row);
+                        false
+                    }
+                });
+            }
+            if self.active.is_some() {
+                for list in previous.values() {
+                    for slot in &list.slots {
+                        mounted_rows.remove(&slot.row_node);
+                    }
                 }
             }
         }
@@ -715,7 +731,7 @@ impl ReorderSession {
             }
 
             PointerPhase::Move | PointerPhase::Up => {
-                if let Some(armed) = self.armed.clone() {
+                if let Some(armed) = self.armed.as_ref() {
                     if armed.pointer_id != pointer_id {
                         return (false, out);
                     }
@@ -738,10 +754,12 @@ impl ReorderSession {
                     if !activate {
                         return (false, out);
                     }
-                    self.armed = None;
+                    let armed = self.armed.take().unwrap();
                     let init_dx = if armed.group.is_some() { dx } else { 0.0 };
                     let before_drop =
                         self.lists[&armed.origin_list_node].neighbors(&armed.origin_key);
+                    let mut samples = [(0.0, 0.0, 0.0); 7];
+                    samples[0] = (time_s, root_x, root_y);
                     let drag = ActiveDrag {
                         pointer_id: Some(pointer_id),
                         grab: armed.grab,
@@ -761,7 +779,8 @@ impl ReorderSession {
                         target_before_key: armed.next_key,
                         dx: init_dx,
                         dy,
-                        samples: vec![(time_s, root_x, root_y)],
+                        samples,
+                        samples_len: 1,
                         hold_deadline_s: None,
                         settling: false,
                         key_mode: false,
@@ -792,7 +811,13 @@ impl ReorderSession {
                     };
                     drag.dy = root_y - drag.grab[1];
                     if phase == PointerPhase::Move {
-                        push_velocity_sample(&mut drag.samples, time_s, root_x, root_y);
+                        push_velocity_sample(
+                            &mut drag.samples,
+                            &mut drag.samples_len,
+                            time_s,
+                            root_x,
+                            root_y,
+                        );
                     }
                     let resolved = self.update_target_and_siblings(engine, time_s, &mut out);
                     if phase == PointerPhase::Up {
@@ -840,17 +865,20 @@ impl ReorderSession {
         }
 
         if self.phase() == ReorderPhase::Settling {
+            // How close to its target each property rests, in its own unit.
             let overlay_busy = engine.settle_time().is_some()
-                && [Property::Translate, Property::Scale, Property::Opacity]
-                    .iter()
-                    .any(|p| {
-                        engine
-                            .value(REORDER_OVERLAY_NODE, *p)
-                            .zip(engine.target(REORDER_OVERLAY_NODE, *p))
-                            .is_some_and(|(v, t)| {
-                                (v.x - t.x).abs() > 0.25 || (v.y - t.y).abs() > 0.25
-                            })
-                    });
+                && [
+                    (Property::Translate, 0.25),
+                    (Property::Scale, 0.001),
+                    (Property::Opacity, 0.01),
+                ]
+                .iter()
+                .any(|&(p, rest)| {
+                    engine
+                        .value(REORDER_OVERLAY_NODE, p)
+                        .zip(engine.target(REORDER_OVERLAY_NODE, p))
+                        .is_some_and(|(v, t)| (v.x - t.x).abs() > rest || (v.y - t.y).abs() > rest)
+                });
             if !overlay_busy {
                 self.finish_to_idle(engine);
             }
@@ -1071,15 +1099,6 @@ impl ReorderSession {
                 1.0,
             )
         };
-        let hidden_row_node = find_mounted_row_node(
-            &self.lists,
-            if drag.settling && drag.hold_deadline_s.is_none() {
-                drag.target_list_node
-            } else {
-                drag.origin_list_node
-            },
-            &drag.origin_key,
-        );
         Some(LiftedVisual {
             origin_row_node: drag.origin_row_node,
             origin_list_node: drag.origin_list_node,
@@ -1090,7 +1109,7 @@ impl ReorderSession {
             scale,
             elevation,
             opacity,
-            hidden_row_node,
+            hidden_row_node: self.hidden_row(drag),
             target_list_node: drag.target_list_node,
             target_before_key: drag.target_before_key.clone(),
             settling: drag.settling || drag.hold_deadline_s.is_some(),
@@ -1113,7 +1132,21 @@ impl ReorderSession {
     }
 
     /// Returns `true` when `row_node` should be hidden (`opacity = 0`) beneath the lifted overlay.
-    pub fn is_row_hidden(&self, row_node: u64, engine: &Engine) -> bool {
-        self.lifted_visual(engine).and_then(|v| v.hidden_row_node) == Some(row_node)
+    pub fn is_row_hidden(&self, row_node: u64, _engine: &Engine) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|drag| !drag.key_mode && self.hidden_row(drag) == Some(row_node))
+    }
+
+    fn hidden_row(&self, drag: &ActiveDrag) -> Option<u64> {
+        find_mounted_row_node(
+            &self.lists,
+            if drag.settling && drag.hold_deadline_s.is_none() {
+                drag.target_list_node
+            } else {
+                drag.origin_list_node
+            },
+            &drag.origin_key,
+        )
     }
 }

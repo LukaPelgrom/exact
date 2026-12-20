@@ -1,14 +1,10 @@
 # closes: A known foreign target is refused before its core runs.
 # test: cargo:targets:seeded_foreign_target_is_named_before_core_runs
 # expect: foreign core ran
---- a/toolchain/src/lib.rs
-+++ b/toolchain/src/lib.rs
-@@ -252,7 +252,7 @@
- }
- fn validate_manifest(m: &Manifest, target: &str) -> Result<()> {
-     Target::parse(&m.target)?;
--    if m.target != target {
-+    if false && m.target != target {
-         let fix = "run the bootstrap built for the pack's target or pin a pack built for this host";
-         return Err(Refusal {
-             code: "toolchain.manifest-mismatch",
+--- a/toolchain/api/src/lib.rs
++++ b/toolchain/api/src/lib.rs
+@@ -194,3 +194,3 @@
+             Self::Core | Self::Javascript | Self::WebBake | Self::ManagedRust => {
+-                parsed == ArtifactTarget::Host(host)
++                self == Self::Core || parsed == ArtifactTarget::Host(host)
+             }

@@ -170,11 +170,11 @@ impl ExactHttpCarrier {
             }
 
             let req = HttpRequest {
-                url: current_url.clone(),
-                origin: current_origin.clone(),
+                url: current_url,
+                origin: current_origin,
                 method: current_method,
-                headers: current_headers.clone(),
-                body: current_body.clone(),
+                headers: current_headers,
+                body: current_body,
             };
             self.session
                 .debit_response_bytes(&lease, 0)
@@ -199,7 +199,9 @@ impl ExactHttpCarrier {
                 let Some(location) = find_header(&resp.headers, "location") else {
                     return Ok(resp);
                 };
-                let next_url = resolve_redirect_url(&current_url, location)?;
+                let next_url = resolve_redirect_url(&req.url, location)?;
+                current_headers = req.headers;
+                current_body = req.body;
                 if resp.status == 303
                     || ((resp.status == 301 || resp.status == 302)
                         && current_method == HttpMethod::Post)
@@ -207,7 +209,7 @@ impl ExactHttpCarrier {
                     current_method = HttpMethod::Get;
                     current_body.clear();
                 }
-                prev_origin = Some(current_origin);
+                prev_origin = Some(req.origin);
                 current_url = next_url;
                 continue;
             }
@@ -235,13 +237,15 @@ impl ExactHttpCarrier {
         method: HttpMethod,
         ip: IpAddr,
     ) -> bool {
+        // The global check excludes metadata addresses, including embedded IPv4.
+        // Only the remaining addresses need formatting for the grant checks.
+        if is_globally_routable_ip(ip) {
+            return true;
+        }
         // Cloud instance metadata endpoints (including CGNAT metadata 100.100.100.200)
         // are NEVER permitted under any grant.
         if is_disallowed_metadata_ip(ip) {
             return false;
-        }
-        if is_globally_routable_ip(ip) {
-            return true;
         }
         let ip_host = match ip {
             IpAddr::V4(v4) => v4.to_string(),
@@ -437,9 +441,14 @@ fn read_response(
                         "response exceeds VM heap headroom".into(),
                     ));
                 }
-                body.try_reserve_exact(count).map_err(|_| {
-                    CarrierError::HeapBudgetExceeded("response allocation failed".into())
-                })?;
+                let spare = body.capacity() - body.len();
+                if spare < count {
+                    let rem = headroom - body.len();
+                    let want = count.max(body.len()).min(rem);
+                    body.try_reserve_exact(want).map_err(|_| {
+                        CarrierError::HeapBudgetExceeded("response allocation failed".into())
+                    })?;
+                }
                 body.extend_from_slice(&chunk[..count]);
             }
             Err(error) => {

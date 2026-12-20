@@ -129,6 +129,22 @@ fn toggle_cycle_merges_across_advancing_epoch_and_restamped_admission() {
 }
 
 #[test]
+fn a_state_the_budget_cut_is_found_again_without_a_panic() {
+    let _case = hostless_case();
+    // The walk keeps the states 0 and 1. It finds 2 from each of them.
+    let app = TempApp::new(
+        "cut-merge",
+        "component Pick:\n  state n = 0\n  action one:\n    n = 1\n  action two:\n    n = 2\n  view:\n    column:\n      text `${n}`\n      button \"One\" press=one\n      button \"Two\" press=two\n",
+    );
+    let options = Options { budget: 2, ..exact_options(None) };
+    let r = verify(app.path(), &options, exact_session::built_carrier(), None)
+        .expect("verify a walk its budget cuts");
+    let w = walk_of(&r, Fact::Controls);
+    assert_eq!((w.states, w.cut), (2, 1));
+    assert_eq!(evidence_kind(&r, Fact::Controls), "tested");
+}
+
+#[test]
 fn seeded_raw_epoch_blocks_toggle_cycle_merge() {
     let _case = hostless_case();
     let app = TempApp::new(
@@ -169,6 +185,135 @@ fn seeded_dropped_stamp_relation_detected_after_forget_input_stamp() {
         before_omitted.bytes, after_omitted.bytes,
         "seeded omission of stamp relation must blind the projection to Admission.stamp"
     );
+}
+
+#[test]
+fn an_after_property_is_read_at_an_input_that_leads_back_to_a_known_state() {
+    let _case = hostless_case();
+    // The first press turns it on. The second turns it off, as the app opened.
+    let app = TempApp::new(
+        "after-merged",
+        r#"component Toggle:
+  state on = false
+  after "flip" "a flip turns it on":
+    expect on
+  after "flip" "a flip starts off":
+    expect !old(on)
+  action flip:
+    on = !on
+  view:
+    column:
+      text (on ? "on" : "off")
+      button "Flip" press=flip testId="flip"
+"#,
+    );
+    for merge in [Merge::Path, Merge::Key, Merge::ExactState] {
+        let options = Options { merge, depth: 2, ..Options::default() };
+        let r = verify(app.path(), &options, exact_session::built_carrier(), None)
+            .expect("verify toggle");
+        assert_eq!(r.properties().len(), 2);
+        for property in r.properties() {
+            assert_eq!(property.verdict(), "false", "{merge:?}: {property}");
+            let claim = serde_json::to_value(property).unwrap();
+            assert_eq!(
+                claim["counterexample"]["inputs"],
+                serde_json::json!(["open /", "press flip", "press flip"]),
+                "{merge:?}: {property}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_timer_can_reach_the_same_state_as_a_press() {
+    let _case = hostless_case();
+    let app = TempApp::new(
+        "clock-merged",
+        r#"component Ticker:
+  state on = false
+  action enable:
+    on = true
+  task timeout when !on:
+    after(10, enable)
+  view:
+    button "On" press=enable
+"#,
+    );
+    std::fs::write(
+        app.path().join("app.test.contract"),
+        "after clock \"still off\":\n  expect !on\n",
+    )
+    .unwrap();
+    let options = Options { merge: Merge::Key, depth: 1, ..Options::default() };
+    let r = verify(app.path(), &options, exact_session::built_carrier(), None).unwrap();
+    let claim = serde_json::to_value(&r.properties()[0]).unwrap();
+    assert_eq!(claim["verdict"], "false", "{claim}");
+    assert_eq!(claim["counterexample"]["inputs"], serde_json::json!(["open /", "clock +10"]));
+}
+
+#[test]
+fn a_refused_timer_does_not_trigger_after_clock_even_when_it_advances_time() {
+    let _case = hostless_case();
+    let app = TempApp::new(
+        "clock-refused",
+        r#"routes nav:
+  home "/"
+component Ticker:
+  state on = false
+  after clock "turned on":
+    expect on
+  action refused:
+    nav = push(nav, "/?unread=1")
+  task timeout mount:
+    after(10, refused)
+  view:
+    text "Waiting"
+"#,
+    );
+    let options = Options { depth: 1, ..exact_options(None) };
+    let r = verify(app.path(), &options, exact_session::built_carrier(), None).unwrap();
+    assert!(r.claim(Fact::NoRuntimeError).detail().contains("CommitRefused"));
+    assert_eq!(walk_of(&r, Fact::Controls).states, 2);
+    assert!(matches!(r.properties()[0].outcome(), Outcome::Unknown { obligation }
+        if obligation.contains("triggering transition")));
+}
+
+#[test]
+fn a_second_input_triggers_after_only_if_the_budget_kept_its_destination() {
+    let _case = hostless_case();
+    let app = TempApp::new(
+        "cut",
+        r#"component Toggle:
+  state on = false
+  after "second" "still off":
+    expect !on
+  action first:
+    on = !on
+  action second:
+    on = !on
+  view:
+    column:
+      button "First" press=first testId="first"
+      button "Second" press=second testId="second"
+"#,
+    );
+    for merge in [Merge::Key, Merge::ExactState] {
+        let options = Options { merge, budget: 1, depth: 1, ..Options::default() };
+        let r = verify(app.path(), &options, exact_session::built_carrier(), None).unwrap();
+        let w = walk_of(&r, Fact::Controls);
+        assert_eq!((w.states, w.cut), (1, 1));
+        assert_eq!(r.properties()[0].verdict(), "unknown");
+
+        let options = Options { budget: 2, ..options };
+        let r = verify(app.path(), &options, exact_session::built_carrier(), None).unwrap();
+        let w = walk_of(&r, Fact::Controls);
+        assert_eq!((w.states, w.cut), (2, 0));
+        let claim = serde_json::to_value(&r.properties()[0]).unwrap();
+        assert_eq!(
+            claim["counterexample"]["inputs"],
+            serde_json::json!(["open /", "press second"])
+        );
+    }
 }
 
 #[test]
@@ -522,13 +667,18 @@ fn seeded_wide_color_and_nested_list_state_distinguished() {
 fn served_cli_merge_exact_state_earns_exhaustive_and_rejects_unknown_mode() {
     let _case = hostless_case();
     let hello = tree().join("apps/hello");
-    let v = exact_session_verify::served(&hello, None, None, Some("exact-state".into()));
+    let run = |merge: &str| {
+        let request =
+            exact_session::api::VerifyRequest { merge: Some(merge.into()), ..Default::default() };
+        exact_session_verify::served(&hello, request)
+    };
+    let v = run("exact-state");
     assert!(v.findings.is_empty(), "hello exact-state should pass: {:?}", v.findings);
     let claims = v.result["claims"].as_array().expect("claims array");
     let controls = claims.iter().find(|c| c["fact"] == "controls").expect("controls claim");
     assert_eq!(controls["evidence"]["kind"], "exhaustive", "{controls}");
     assert_eq!(controls["evidence"]["walk"]["merge"], "exact-state", "{controls}");
 
-    let bad = exact_session_verify::served(&hello, None, None, Some("bogus".into()));
+    let bad = run("bogus");
     assert!(!bad.findings.is_empty(), "unknown --merge value must produce refusal finding");
 }

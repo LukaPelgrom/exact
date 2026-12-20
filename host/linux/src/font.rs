@@ -66,31 +66,32 @@ pub fn width(text: &str) -> u32 {
 pub fn wrap(text: &str, limit: Option<u32>, white_space: WhiteSpace) -> Vec<String> {
     let mut lines = Vec::new();
     each_line(text, limit, white_space, |line, _| {
-        lines.push(line.to_owned())
+        lines.push(line.to_owned());
+        true
     });
     lines
 }
 
 /// Send the painter and measurer the same line and its trimmed width.
 /// A following word makes any trailing spaces part of the interior.
+/// Stop at the first line for which the caller returns false.
 pub(crate) fn each_line(
     text: &str,
     limit: Option<u32>,
     white_space: WhiteSpace,
-    mut emit: impl FnMut(&str, u32),
-) {
+    mut emit: impl FnMut(&str, u32) -> bool,
+) -> bool {
     let preserves = matches!(white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
     let breaks = preserves || white_space == WhiteSpace::PreLine;
     let limit = limit.filter(|_| !matches!(white_space, WhiteSpace::Nowrap | WhiteSpace::Pre));
     let mut line = String::with_capacity(text.len().min(128));
     let mut paragraph = |part: &str| {
-        let mut advance = 0u32;
-        let mut end = 0u32;
+        line.clear();
+        let (mut advance, mut end) = (0u32, 0u32);
         let add = |word: &str| {
             let gap = !preserves && !line.is_empty();
             let start = advance + if gap { glyph(' ').0 } else { 0 };
-            let mut next = start;
-            let mut ink = end;
+            let (mut next, mut ink) = (start, end);
             for c in word.chars() {
                 next += glyph(c).0;
                 if !c.is_whitespace() {
@@ -98,7 +99,9 @@ pub(crate) fn each_line(
                 }
             }
             if !line.is_empty() && limit.is_some_and(|w| ink.saturating_sub(1) > w) {
-                emit(&line, end.saturating_sub(1));
+                if !emit(&line, end.saturating_sub(1)) {
+                    return false;
+                }
                 line.clear();
                 next -= start;
                 ink = ink.saturating_sub(start);
@@ -108,19 +111,19 @@ pub(crate) fn each_line(
             line.push_str(word);
             advance = next;
             end = ink;
+            true
         };
-        if preserves {
-            part.split_inclusive(' ').for_each(add);
+        let complete = if preserves {
+            part.split_inclusive(' ').all(add)
         } else {
-            part.split_ascii_whitespace().for_each(add);
-        }
-        emit(&line, end.saturating_sub(1));
-        line.clear();
+            part.split_ascii_whitespace().all(add)
+        };
+        complete && emit(&line, end.saturating_sub(1))
     };
     if breaks {
-        text.split('\n').for_each(paragraph);
+        text.split('\n').all(paragraph)
     } else {
-        paragraph(text);
+        paragraph(text)
     }
 }
 
@@ -150,6 +153,7 @@ impl StyledPlatform for Measurer {
         each_line(text, limit, request.paragraph.white_space, |_, ink| {
             widest = widest.max(ink);
             count += 1;
+            true
         });
         Metrics::new(
             (widest * scale) as f32,
@@ -170,75 +174,5 @@ pub fn pixels(length: f32) -> u32 {
 }
 
 #[cfg(test)]
-mod line_checks {
-    use super::*;
-
-    // An independent, deliberately slow oracle builds each candidate in full.
-    fn reference(text: &str, limit: Option<u32>, space: WhiteSpace) -> Vec<(String, u32)> {
-        let keep = matches!(space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-        let paragraphs = if keep || space == WhiteSpace::PreLine {
-            text.split('\n').collect()
-        } else {
-            vec![text]
-        };
-        let mut out = Vec::new();
-        for paragraph in paragraphs {
-            let pieces: Vec<_> = if keep {
-                paragraph.split_inclusive(' ').collect()
-            } else {
-                paragraph.split_ascii_whitespace().collect()
-            };
-            let mut line = String::new();
-            for piece in pieces {
-                let gap = if keep || line.is_empty() { "" } else { " " };
-                let trial = format!("{line}{gap}{piece}");
-                if !line.is_empty()
-                    && !matches!(space, WhiteSpace::Pre | WhiteSpace::Nowrap)
-                    && limit.is_some_and(|w| width(trial.trim_end()) > w)
-                {
-                    let ink = width(line.trim_end());
-                    out.push((line, ink));
-                    line = piece.to_owned();
-                } else {
-                    line = trial;
-                }
-            }
-            let ink = width(line.trim_end());
-            out.push((line, ink));
-        }
-        out
-    }
-
-    #[test]
-    fn seeded_line_advance_keeps_spaces_and_exact_breaks() {
-        use WhiteSpace::*;
-        for space in [Normal, Nowrap, Pre, PreWrap, PreLine] {
-            for text in [
-                "",
-                "\n",
-                "\n\n a\n",
-                "  ",
-                " a  b c  ",
-                "w i W i",
-                "\t   a\tb\r\nc\u{a0}  d",
-                "a \u{2003} b",
-                "ab \t  窓 X",
-                "oversize   word \n   \n",
-                "🚀 a \u{a0} ",
-                "i\t \n \n \n tail ",
-            ] {
-                for limit in (0..=width(text) + 1).map(Some).chain([None]) {
-                    let mut actual = Vec::new();
-                    each_line(text, limit, space, |line, ink| {
-                        actual.push((line.to_owned(), ink))
-                    });
-                    assert_eq!(
-                        actual,
-                        reference(text, limit, space),
-                        "{space:?} {text:?} {limit:?}"
-                    );
-                }
-            }
-        }
-    }
-}
+#[path = "font_tests.rs"]
+mod line_checks;

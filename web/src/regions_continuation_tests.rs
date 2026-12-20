@@ -9,6 +9,13 @@ fn seeded_final_continuation_checks_omitted_identifiers() {
         ("const f=`before${deliver}after`;", Some("deliver")),
         ("routeGates();", Some("routeGates")),
         ("release();", Some("release")),
+        ("const run=release=>release();", None),
+        ("const run=release=>release();release();", Some("release")),
+        ("const {id=deliver}=row;", Some("deliver")),
+        ("const {deliver: receive}=row;receive();", None),
+        ("requestFor();", Some("requestFor")),
+        ("encode();", Some("encode")),
+        ("carry();", Some("carry")),
         ("schedule();", Some("schedule")),
         ("send();", Some("send")),
         ("/* deliver(); */ // routeGates();\n", None),
@@ -45,12 +52,10 @@ fn seeded_final_continuation_checks_omitted_identifiers() {
             &script,
             &document,
             definition,
-            "",
             Handoff {
                 literal_build: false,
                 redirects: false,
                 timers: false,
-                covering: false,
                 keep_covering: false,
                 ..Default::default()
             },
@@ -100,7 +105,7 @@ fn seeded_region_loader_refuses_missing_and_duplicate_hooks() {
             )
             .unwrap()
             .contains(author_text));
-            for marker in ["/*region.kernel*/", "/*region.data*/"]
+            for marker in ["/*region.kernel*/", "/*region.data*/", "/*region.native*/"]
                 .into_iter()
                 .chain(source_row.map(|_| "/*region.source*/"))
                 .chain(

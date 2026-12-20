@@ -4,12 +4,11 @@
 use exact_scene::text::{AxisOffer, Measurement, Paragraph, StyledPlatform};
 use exact_scene::Metrics;
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::hash::{BuildHasher, RandomState};
 
 const BUCKETS: usize = 128;
 const WAYS: usize = 8;
 const MAX_BYTES: usize = 256;
+const INLINE_BYTES: usize = 22;
 
 pub(super) fn for_plan(
     platform: Box<dyn StyledPlatform>,
@@ -24,25 +23,206 @@ pub(super) fn for_plan(
     cached(platform)
 }
 
-fn cached(platform: Box<dyn StyledPlatform>) -> Box<dyn StyledPlatform> {
+fn cached(platform: Box<dyn StyledPlatform>) -> Box<Labels> {
     Box::new(Labels {
         platform,
-        hash: RandomState::new(),
-        entries: RefCell::new((0..BUCKETS).map(|_| VecDeque::new()).collect()),
+        cache: RefCell::new(None),
     })
 }
 
+#[inline]
+fn hash_key(text: &[u8], offer: u32, font_size: u32) -> u64 {
+    let mut h = 0x517c_c1b7_2722_0a95u64 ^ ((u64::from(offer) << 32) | u64::from(font_size));
+    h = (h ^ (text.len() as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut chunks = text.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+enum LabelText {
+    Inline { len: u8, bytes: [u8; INLINE_BYTES] },
+    Heap(Box<str>),
+}
+
+const _: () = assert!(size_of::<LabelText>() == 24);
+
+impl LabelText {
+    #[inline]
+    fn from_str(text: &str) -> Self {
+        if text.len() <= INLINE_BYTES {
+            let mut bytes = [0u8; INLINE_BYTES];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            Self::Inline {
+                len: text.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(text.into())
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+}
+
 struct Entry {
-    text: Box<str>,
-    paragraph: Paragraph,
+    text: LabelText,
     width: AxisOffer,
     answer: Metrics,
+    paragraph: u16,
+}
+
+struct ParagraphSlot {
+    value: Paragraph,
+    refs: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Way {
+    tag: u16,
+    slot: u16,
+}
+
+struct Cache {
+    buckets: [[Way; WAYS]; BUCKETS],
+    lens: [u8; BUCKETS],
+    slots: Vec<Entry>,
+    paragraphs: Vec<ParagraphSlot>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self {
+            buckets: [[Way::default(); WAYS]; BUCKETS],
+            lens: [0; BUCKETS],
+            slots: Vec::new(),
+            paragraphs: Vec::new(),
+        }
+    }
+
+    fn intern_paragraph(&mut self, paragraph: Paragraph) -> u16 {
+        let mut free = None;
+        for (i, slot) in self.paragraphs.iter_mut().enumerate() {
+            if slot.refs > 0 {
+                if slot.value == paragraph {
+                    slot.refs += 1;
+                    return i as u16;
+                }
+            } else if free.is_none() {
+                free = Some(i);
+            }
+        }
+        let slot = ParagraphSlot {
+            value: paragraph,
+            refs: 1,
+        };
+        if let Some(i) = free {
+            self.paragraphs[i] = slot;
+            return i as u16;
+        }
+        self.paragraphs.push(slot);
+        (self.paragraphs.len() - 1) as u16
+    }
+
+    #[inline]
+    fn get(
+        &mut self,
+        index: usize,
+        tag: u16,
+        text: &[u8],
+        width: AxisOffer,
+        paragraph: &Paragraph,
+    ) -> Option<Metrics> {
+        let len = usize::from(self.lens[index]);
+        let bucket = &mut self.buckets[index];
+        for pos in 0..len {
+            let way = bucket[pos];
+            if way.tag != tag {
+                continue;
+            }
+            let entry = &self.slots[usize::from(way.slot)];
+            if entry.width == width
+                && entry.text.as_bytes() == text
+                && self.paragraphs[usize::from(entry.paragraph)].value == *paragraph
+            {
+                let answer = entry.answer;
+                if pos > 0 {
+                    bucket.copy_within(0..pos, 1);
+                    bucket[0] = way;
+                }
+                return Some(answer);
+            }
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
+        tag: u16,
+        text: &str,
+        width: AxisOffer,
+        paragraph: Paragraph,
+        answer: Metrics,
+    ) {
+        let len = usize::from(self.lens[index]);
+        let (slot, p) = if len == WAYS {
+            let evicted = self.buckets[index][WAYS - 1].slot;
+            let old_p = self.slots[usize::from(evicted)].paragraph;
+            let p = if self.paragraphs[usize::from(old_p)].value == paragraph {
+                old_p
+            } else {
+                self.paragraphs[usize::from(old_p)].refs -= 1;
+                let idx = self.intern_paragraph(paragraph);
+                while self.paragraphs.last().is_some_and(|s| s.refs == 0) {
+                    self.paragraphs.pop();
+                }
+                idx
+            };
+            (evicted, p)
+        } else {
+            self.lens[index] += 1;
+            if self.slots.len() == self.slots.capacity() {
+                let target = (self.slots.capacity().max(32) * 2).min(BUCKETS * WAYS);
+                self.slots.reserve_exact(target - self.slots.len());
+            }
+            (self.slots.len() as u16, self.intern_paragraph(paragraph))
+        };
+        let entry = Entry {
+            text: LabelText::from_str(text),
+            width,
+            answer,
+            paragraph: p,
+        };
+        if len == WAYS {
+            self.slots[usize::from(slot)] = entry;
+        } else {
+            self.slots.push(entry);
+        }
+        let bucket = &mut self.buckets[index];
+        bucket.copy_within(0..len.min(WAYS - 1), 1);
+        bucket[0] = Way { tag, slot };
+    }
 }
 
 struct Labels {
     platform: Box<dyn StyledPlatform>,
-    hash: RandomState,
-    entries: RefCell<Vec<VecDeque<Entry>>>,
+    cache: RefCell<Option<Box<Cache>>>,
 }
 
 impl StyledPlatform for Labels {
@@ -55,12 +235,12 @@ impl StyledPlatform for Labels {
             return self.platform.measure(request);
         };
         if run.text.len() > MAX_BYTES
-            || run.style != request.paragraph.strut
+            || request.height != AxisOffer::MaxContent
             || run.inline.is_some()
             || !run.edges.is_empty()
-            || request.height != AxisOffer::MaxContent
             || !request.exclusions.is_empty()
             || request.atoms != Default::default()
+            || run.style != request.paragraph.strut
         {
             return self.platform.measure(request);
         }
@@ -74,28 +254,19 @@ impl StyledPlatform for Labels {
             AxisOffer::MaxContent => u32::MAX - 1,
             AxisOffer::Definite(w) => w.to_bits(),
         };
-        let index = self
-            .hash
-            .hash_one((text, offer, run.style.font_size.to_bits())) as usize
-            % BUCKETS;
-        if let Some(entry) = self.entries.borrow()[index].iter().find(|entry| {
-            entry.width == width && entry.text.as_ref() == text && entry.paragraph == paragraph
-        }) {
-            return entry.answer;
+        let hash = hash_key(text.as_bytes(), offer, run.style.font_size.to_bits());
+        let index = hash as usize & (BUCKETS - 1);
+        let tag = (hash >> 16) as u16;
+        if let Some(cache) = self.cache.borrow_mut().as_deref_mut() {
+            if let Some(answer) = cache.get(index, tag, text.as_bytes(), width, &paragraph) {
+                return answer;
+            }
         }
         let answer = self.platform.measure(request);
         if answer.width.is_finite() && answer.height.is_finite() && answer.baseline.is_finite() {
-            let mut entries = self.entries.borrow_mut();
-            let bucket = &mut entries[index];
-            if bucket.len() == WAYS {
-                bucket.pop_back();
-            }
-            bucket.push_front(Entry {
-                text: text.into(),
-                paragraph,
-                width,
-                answer,
-            });
+            let mut guard = self.cache.borrow_mut();
+            let cache = guard.get_or_insert_with(|| Box::new(Cache::new()));
+            cache.insert(index, tag, text, width, paragraph, answer);
         }
         answer
     }
@@ -224,5 +395,90 @@ mod tests {
         let large = "x".repeat(MAX_BYTES + 1);
         assert_eq!(measure(&large, 0, 12.), after + 3.);
         assert_eq!(measure(&large, 0, 12.), after + 4.);
+    }
+
+    #[test]
+    fn lazy_init_inline_vs_heap_labels_lru_promotion_and_paragraph_reclamation() {
+        let count = Rc::new(Cell::new(0));
+        let labels = cached(Box::new(Counter(count)));
+        assert!(
+            labels.cache.borrow().is_none(),
+            "cache must remain unallocated before first measure"
+        );
+
+        let measure_with = |text: &str, family: u16| {
+            let style = ResolvedStyle {
+                font_family: family,
+                font_size: 13.,
+                ..ResolvedStyle::initial()
+            };
+            labels
+                .measure(&Measurement {
+                    runs: &[TextRun::new(text, style)],
+                    paragraph: Paragraph::initial(style),
+                    width: AxisOffer::Definite(200.),
+                    height: AxisOffer::MaxContent,
+                    atoms: Default::default(),
+                    exclusions: &[],
+                })
+                .width
+        };
+
+        let s22 = "é".repeat(INLINE_BYTES / 2);
+        let s23 = format!("{s22}b");
+        let s256 = "c".repeat(MAX_BYTES);
+        for sample in ["", s22.as_str(), s23.as_str(), s256.as_str()] {
+            let first = measure_with(sample, 0);
+            assert_eq!(
+                measure_with(sample, 0),
+                first,
+                "len={} should hit cache",
+                sample.len()
+            );
+        }
+
+        {
+            let guard = labels.cache.borrow();
+            let cache = guard.as_ref().unwrap();
+            assert_eq!(cache.paragraphs.len(), 1);
+            for (i, entry) in cache.slots.iter().enumerate() {
+                assert_eq!(matches!(entry.text, LabelText::Inline { .. }), i < 2);
+            }
+        }
+
+        // The ninth colliding label should evict family 1 after a hit on family 0.
+        let base = measure_with("Hot", 0);
+        for family in 1..WAYS as u16 {
+            let _ = measure_with("Hot", family);
+        }
+        assert_eq!(
+            measure_with("Hot", 0),
+            base,
+            "family 0 must still be present"
+        );
+        let _ = measure_with("Hot", WAYS as u16);
+        assert_eq!(
+            measure_with("Hot", 0),
+            base,
+            "LRU promotion must retain touched family 0"
+        );
+        let remeasured_1 = measure_with("Hot", 1);
+        assert!(
+            remeasured_1 > base + WAYS as f32,
+            "untouched family 1 must be evicted"
+        );
+
+        // Cycling many distinct Paragraph styles must reuse evicted paragraph slots without leaking.
+        for family in 100..260u16 {
+            let _ = measure_with("Cycle", family);
+        }
+        let guard = labels.cache.borrow();
+        let cache = guard.as_ref().unwrap();
+        let live_refs: usize = cache.paragraphs.iter().map(|p| usize::from(p.refs)).sum();
+        assert_eq!(live_refs, cache.slots.len());
+        assert!(
+            cache.paragraphs.len() <= WAYS + 8,
+            "evicted paragraph slots must be reused"
+        );
     }
 }

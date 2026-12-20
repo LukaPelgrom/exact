@@ -467,7 +467,7 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         for line in attr_detail(name, &a) {
             println!("  {line}");
         }
-        if let Some(note) = frames::note(name).or_else(|| vocab::screen_lock_note(name)) {
+        if let Some(note) = frames::note(name).or_else(|| vocab::host_note(name)) {
             println!("  {note}");
         }
         if let Some(only) = only_on(name) {
@@ -482,13 +482,8 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if name == "markup" {
             println!("  \"markdown\" or \"none\" (the default): a `text` reads its string as Markdown, a `textarea` edits it (LLP 1045)");
         }
-        if matches!(name, "intersect" | "intersect-margin") {
-            println!("  IntersectionObserver: nearest scroller or viewport, threshold 0; mount and enter/leave. Optional final IntersectionObserverEntry: isIntersecting (bool), intersectionRatio (number). intersect-margin is a literal 1–4 px/% rootMargin, default 0px. Browser executors and shared AppKit/UIKit/Linux layout/scroll delivery; native geometry qualification remains open, see LLP 1001 for geometry deviations (LLP 1005).");
-        }
         if matches!(name, "reachstart" | "reachend") {
             println!("  {}", vocab::collection_edge_refusal(name));
-        }
-        if matches!(name, "reachstart" | "reachend") {
             println!("  {REACH_MARGIN}");
         }
         if name == "resize" {
@@ -567,8 +562,7 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         );
     }
     if let Some(open) = open {
-        // A hyphenated name such as `outline-width` may be a missing CSS property:
-        // name that possibility before suggesting a module.
+        // An author looking up a CSS property may never have intended a module.
         if open == vocab::MODULE_NOTE {
             println!("{name}: not a built-in tag or attribute, so a built-in tag refuses an attribute of that name; {open}");
         } else {
@@ -851,7 +845,7 @@ const MIDI_SOURCE: &str = "reserved source, `resource midi = exactMIDI() as shap
 
 /// `@exact/notifications`' names (LLP 1209.003 D1/D2), which a package declares
 /// in `modules/registry/declarations/notifications.json`.
-const NOTIFICATIONS: &str = "a name of the standard package `@exact/notifications` (`modules/registry/declarations/notifications.json`, LLP 1209.003 D1/D2): declare `@exact/notifications` in `app.json`, then `use scheduleLocal, subscribePush, unsubscribePush from \"@exact/notifications\"` with the `notifications.deliver` / `notifications.push` capability grants. `scheduleLocal(id, title)` schedules a local reminder whose tap routes via URL; `subscribePush()` and `unsubscribePush()` manage push subscriptions (`showNotification`, `closeNotification`, `notificationclick`, `setAppBadge`, `clearAppBadge`, and `notificationStatus` are not part of `@exact/notifications`)";
+const NOTIFICATIONS: &str = "On the web and in standalone iOS and macOS apps without collections, use `scheduleLocal` from `@exact/notifications` with the `notifications.deliver` grant. Pass `body` for detail and `requestPermission=true` from a button press. Standalone iOS apps can call `subscribePush` and `unsubscribePush` with the `notifications.push` grant and an APNs provisioning profile (LLP 1209.003 D1).";
 
 /// A host command: an action statement, never a value.
 fn command_text(name: &str) -> String {
@@ -864,7 +858,7 @@ fn command_text(name: &str) -> String {
         "setPageZoom" => "; `setPageZoom(factor)` sets the window's page zoom, as View ▸ Zoom In does and `webContents.setZoomFactor`: CSS px per point, so the viewport, media queries, `px` and `rem` all follow (`setPageZoom(1)` is Actual Size). The Mac's own; iOS, Linux, Windows and the web refuse it in the journal (LLP 1021 §5.3.1)",
         "exitFullscreen" => "; `exitFullscreen()`: the document leaves full screen, as the web's `document.exitFullscreen()`; on the Mac the session's window leaves its full-screen space (a video's own full screen is `requestFullscreen(id)`'s). iOS, Linux and Windows refuse it in the journal (LLP 1069.010)",
         "setWindowOpacity" => "; `setWindowOpacity(opacity)` draws the session's window at that opacity, 0 (unseen, still key and still hearing keys) to 1, as `BrowserWindow.setOpacity`: what an app's own quit hold does before it quits. The Mac's; iOS, Linux, Windows and the web refuse it in the journal (LLP 1069.010)",
-        "setLocale" => "; `setLocale(\"de\")` makes the app's `t(…)` texts read the strings table that tag resolves to (the same lookup as the host's locale: `de-AT`, then `de`, then the base), with `lang`, `dir` and `exactTime().resolvedLocale`; `exactTime().locale` and `formatLocale` stay the device's. The choice is kept across launches and read before the first frame; `setLocale(\"\")` forgets it and follows the host's locale again. An app with strings tables only",
+        "setLocale" => ". All five `exact check` targets reject `setLocale` for switching languages at runtime. On iOS, Android, macOS and Linux, `t` uses the host's locale at launch",
         "hideWindow" => "; `hideWindow()` puts the session's window away and keeps the app running, as the person's ⌘W does under `host.macos.window.keepRunning` or while a status item is placed, and as `BrowserWindow.hide`: `exactPage().visibilityState` reads `hidden` and `persisted` `true`, and bare `focus()`, a Dock click or the status item's own press shows it again as a restore (`restores`). For the menu-bar utility whose window goes once its work is done; `close()` still closes and ends the app. The Mac's, refused in the journal where the app would not keep running (no `keepRunning`, no status item placed, a `navigate-new` app); iOS, Linux, Windows, Android and the web refuse it in the journal (LLP 1133.025 D4)",
         "setRootFontSize" => "; `setRootFontSize(px)` sets CSS's `:root { font-size }`, the size every `rem` follows (px above 0), over the host's own; `setRootFontSize(\"125%\")` sets a percentage of the host's size that keeps following it (Dynamic Type, the browser's setting); `setRootFontSize(\"medium\")` hands it back (LLP 1069.000 D3, LLP 1121 D6)",
         _ => frames::command(name).unwrap_or(""),
@@ -898,7 +892,7 @@ fn prop_type(p: PropId) -> String {
         return "a literal list of `atom` names: `atoms=\"citation mention\"`".into();
     }
     if p == PropId::AtomFaces {
-        return "AtomFace[]: AtomFace(source, label, icon, title, color, backgroundColor, direction, ariaLabel), keyed by each atom's whole source text; `color` and `backgroundColor` paint that one atom over its kind's paint: each a colour as a bound `color` takes one, but not in a profile the app declares and with no cascade keyword or substitution function (`var()`, `env()`, `attr()`, `if()`, `inherit()`) outside a role's web form, or empty to keep the kind's; `direction` (`ltr`, `rtl`) pins the pill's own direction, its icon first, or `\"\"` follows its line; `ariaLabel` is the pill's accessible name in place of its label, or `\"\"` for the label".into();
+        return "AtomFace[] keyed by the atom's full source text. Each record takes the named fields `source`, `label`, `icon`, `title`, `color`, `backgroundColor`, `direction` and `ariaLabel`".into();
     }
     if p == PropId::Decorations {
         return "TextDecorations(value, spans): the text the spans were computed for, and TextDecorationSpan(name, start, end) in UTF-16 offsets".into();
@@ -919,7 +913,7 @@ const HIT_SLOP: &str = "not CSS: how far past its box a pointer still reaches th
 const REACH_MARGIN: &str = "reach-margin on a `list virtualized=true`: how far ahead of an edge `reachstart` and `reachend` fire, a literal one or two nonnegative px or % lengths (before, after; a % is of the list's port along its axis), default one port, \"100%\". \"200%\" fires `reachend` when the last row is two ports away (LLP 1145 D4). While the list scrolls toward an end, that end's margin grows by the lead the list's window takes for the scroll, a quarter second of travel up to two ports, so a fling's edge fires as the window loads ahead for it";
 /// What VoiceOver needs to move from a transcript's first message to its last.
 const KEEP_MOUNTED: &str = "keep-mounted on a `list virtualized=true`: the keys of rows it keeps mounted wherever its window is, a list of up to 64 keys as the `for`'s `key=` gives them (an `option` of one too, `none` naming no row): `keep-mounted=[first(ids), ids.at(-1)]` keeps a transcript's first and last message in the accessibility tree, so VoiceOver moves from one to the other; a playing row keeps its player. A key the list does not hold is passed over; another value keeps none and says so in the journal (LLP 1010 §6.11)";
-const TRANSCRIPT_END: &str = "on a `list virtualized=true` (a grouped list never is): `scroll-start=\"end\"` opens it at its last row on iOS, `scrollFollowEnd=true` keeps it at the end as rows arrive and the port resizes, while the reader is there. A chat's transcript: `contract vocab chat-thread`. Any other scroller, a horizontal strip too, opens at the offset its `scrollLeft=` and `scrollTop=` give, and moves when the value changes";
+const TRANSCRIPT_END: &str = "on a `list virtualized=true`, `scroll-start=\"end\"` opens the list at its last row on iOS and in standalone macOS and Android apps. Grouped lists are never virtualized. `scrollFollowEnd=true` keeps the reader at the end as rows arrive or the viewport resizes, until the reader scrolls away. See `contract vocab chat-thread` for a chat transcript. Any other scroller, a horizontal strip too, opens at the offset its `scrollLeft=` and `scrollTop=` give, and moves when the value changes";
 
 /// What reaches `navigate=`, and which tab a location lands in (LLP 1038 D8):
 /// a warm deep link to another tab's route must not open over the tab the
@@ -945,7 +939,11 @@ const APPEARANCE: &str = "Explicit none on a header or root tablist keeps the au
 /// Where an attribute is admitted, if not on every tag.
 fn only_on(name: &str) -> Option<&'static str> {
     if name == "atoms" || name == "atomFaces" {
-        return Some("a `text` or `textarea` with `markup=\"markdown\"`: `atoms` lists the `atom` kinds it recognizes, `atomFaces` the app's `AtomFace(source, label, icon, title, color, backgroundColor, direction, ariaLabel)` records by each atom's source, a face's colours over its kind's, its direction over its line's and its `ariaLabel` over its label as the accessible name; web, macOS and iOS draw pills, Linux, Windows and Android the source (LLP 1045.000)");
+        return Some(
+            "a `text` or `textarea` with `markup=\"markdown\"`. No host accepts `atomFaces`. \
+             iOS, macOS and Android accept `atoms` but show the source without pills. \
+             The Windows preview accepts `atoms` only on display text. Linux and the web refuse `atoms`.",
+        );
     }
     if name == "paragraphDirs" {
         return Some("a `textarea` with `markup=\"markdown\"`: one HTML `dir` word per source line (a Markdown paragraph broken over three source lines takes three), in order, which the web, macOS and iOS draw as that line's base direction; a line past the last word takes the last, so one word sets every line. A list is bound to what the app derives from the value: a literal says one word (`lower-paragraph-dirs-literal`). Words stay with their lines through edits until the app's next words, and a line an edit adds takes the word above it. A line without a word takes the field's `direction`; `auto` is the line's first strong letter outside its syntax and atoms. Linux, Windows and Android show the source as a plain field and ignore it (LLP 1045 D11)");
@@ -1090,7 +1088,7 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
     if let Some(only) = only_on(name) {
         doc["only"] = only.into();
     }
-    if let Some(note) = frames::note(name).or_else(|| vocab::screen_lock_note(name)) {
+    if let Some(note) = frames::note(name).or_else(|| vocab::host_note(name)) {
         let key = if doc.get("note").is_some() {
             "iframe"
         } else {

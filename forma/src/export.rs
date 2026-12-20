@@ -44,7 +44,7 @@ const CONVERSIONS: &[&str] = &[
     "a value that is a role: the role's fallback for the context, with `$extensions.exact.role`",
     "a platform colour: its fallback for the context, with `$extensions.exact.platform`",
     "a role override (`AccentColor = …`): a token named for the role's row, with `$extensions.exact.overrides`",
-    "a colour outside DTCG's spaces or ranges: oklab; one past oklab's lightness (HDR) clipped, with its CSS in `$extensions.exact.lossy`",
+    "colours outside DTCG's spaces or ranges use Oklab. When lightness falls below 0 or above 1, Forma clips it and saves the unclipped colour's CSS in `$extensions.exact.lossy`",
     "dials: this header's `dials`, each its source and folded value",
     "icons: not tokens, not exported",
     "a length: `$type: dimension`, px or `rem`; an `em`, a text style, the hairline or a base name the design leaves unset (its neutral column, the web's look) as px at the default root size (16), its source in `$extensions.exact.lossy`",
@@ -66,24 +66,36 @@ pub(crate) struct Context {
 
 /// Each context, a tuple's light side then its dark side, in tuple order.
 pub(crate) fn contexts(f: &Folding) -> Vec<Context> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(f.tuples * 2);
     for tuple in 0..f.tuples {
-        let modes = modes(f, tuple);
-        for dark in [false, true] {
-            let side = if dark { "dark" } else { "light" };
-            let name = modes
-                .iter()
-                .map(|(a, v)| format!("{a}={v}"))
-                .chain([side.to_string()])
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(Context {
-                name,
-                tuple,
-                dark,
-                modes: modes.clone(),
-            });
+        let m = modes(f, tuple);
+        let mut prefix_len = 0usize;
+        for (a, v) in &m {
+            prefix_len += a.len() + 1 + v.len() + 2;
         }
+        let mut light_name = String::with_capacity(prefix_len + 5);
+        for (a, v) in &m {
+            light_name.push_str(a);
+            light_name.push('=');
+            light_name.push_str(v);
+            light_name.push_str(", ");
+        }
+        let mut dark_name = String::with_capacity(light_name.len() + 4);
+        dark_name.push_str(&light_name);
+        light_name.push_str("light");
+        dark_name.push_str("dark");
+        out.push(Context {
+            name: light_name,
+            tuple,
+            dark: false,
+            modes: m.clone(),
+        });
+        out.push(Context {
+            name: dark_name,
+            tuple,
+            dark: true,
+            modes: m,
+        });
     }
     out
 }
@@ -105,27 +117,12 @@ fn modes(f: &Folding, mut tuple: usize) -> Vec<(String, String)> {
 /// and for the light side of one naming an axis `under scheme=dark`, the
 /// line that tuple's light side comes from.
 fn source<'a>(f: &Folding, t: &'a Token, modes: &[(String, String)], dark: bool) -> &'a str {
-    let under = |axis: &str| {
+    let chosen = select(t, modes, dark, |axis| {
         f.design
             .axes
             .iter()
             .any(|a| a.name.value == axis && a.under_dark)
-    };
-    let select = |base: bool| {
-        let holding = (0..t.whens.len()).filter(|&i| {
-            let w = &t.whens[i];
-            !(base && w.conds.iter().any(|(a, _)| under(a)))
-                && w.conds.iter().all(|c| modes.contains(c))
-        });
-        let most = holding.clone().map(|i| t.whens[i].conds.len()).max()?;
-        holding
-            .into_iter()
-            .find(|&i| t.whens[i].conds.len() == most)
-    };
-    let mut chosen = select(false);
-    if !dark && chosen.is_some_and(|w| t.whens[w].conds.iter().any(|(a, _)| under(a))) {
-        chosen = select(true);
-    }
+    });
     chosen.map_or(&t.value.value, |w| &t.whens[w].value.value)
 }
 
@@ -184,19 +181,27 @@ fn in_range(w: &Wide) -> bool {
     }
 }
 
-/// A colour as 2025.10's object, and whether it lost anything: its own
-/// space where DTCG has it and its components fit, else Oklab, its
-/// lightness clipped past 1 (an HDR colour).
-fn colour_json(h: Half) -> (Value, bool) {
-    let hex = h.clip()[..7].to_string();
-    let mut w = rendered(h);
+/// Return a DTCG colour, its rendered wide value, and whether its Oklab lightness was clipped.
+fn colour_json(h: Half) -> (Value, Wide, bool) {
+    let want = rendered(h);
+    let (r, g, b) = match h {
+        Half::Legacy(c, _) => (c.r, c.g, c.b),
+        Half::Wide(_) => {
+            let c = want.srgb8();
+            (c.r, c.g, c.b)
+        }
+    };
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+    let mut w = want;
     let mut lossy = false;
     if !in_range(&w) {
         let [l, a, b] = exact_color::linear_to_oklab(w.linear_srgb());
-        lossy = l > 1.0;
+        let clipped = l.clamp(0.0, 1.0);
+        // Overflow must still fail the read-back check. serde_json writes NaN as null.
+        lossy = l.is_finite() && l != clipped;
         w = Wide {
             space: Space::Oklab,
-            c: [l.clamp(0.0, 1.0), a, b],
+            c: [clipped, a, b],
             alpha: w.alpha,
             missing: [false; 4],
         };
@@ -211,7 +216,7 @@ fn colour_json(h: Half) -> (Value, bool) {
         obj.insert("alpha".into(), json!(w.alpha));
     }
     obj.insert("hex".into(), json!(hex));
-    (Value::Object(obj), lossy)
+    (Value::Object(obj), want, lossy)
 }
 
 /// The colour a host renders for `h`: a wide one as the kernel reads its
@@ -233,9 +238,9 @@ fn rendered(h: Half) -> Wide {
     }
 }
 
-/// Whether a colour object reads back as the colour a host renders for `h`
+/// Whether a colour object reads back as the colour a host renders (`want`)
 /// (DTCG's numbers are f64, so to a rounding).
-fn reads_as(value: &Value, h: Half) -> bool {
+fn reads_as(value: &Value, want: &Wide) -> bool {
     let Some(read) = colour(value).and_then(|c| exact_color::parse(&c)) else {
         return false;
     };
@@ -244,7 +249,6 @@ fn reads_as(value: &Value, h: Half) -> bool {
         Parsed::Wide(w) => w,
         _ => return false,
     };
-    let want = rendered(h);
     let (a, b) = (read.linear_srgb(), want.linear_srgb());
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6) && (read.alpha - want.alpha).abs() < 1e-3
 }
@@ -252,24 +256,30 @@ fn reads_as(value: &Value, h: Half) -> bool {
 /// Put `token` at `name` in a token tree: dotted segments as groups, and a
 /// name that is also a group (`surface` beside `surface.card`) at `$root`.
 fn insert(tree: &mut Map<String, Value>, name: &str, group: bool, token: Value) {
-    let segs: Vec<&str> = name.split('.').collect();
     let mut at = tree;
-    for s in &segs[..segs.len() - 1] {
+    let mut parts = name.split('.').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            if group {
+                if !at.contains_key(seg) {
+                    at.insert(seg.to_owned(), Value::Object(Map::new()));
+                }
+                at.get_mut(seg)
+                    .and_then(Value::as_object_mut)
+                    .expect("a group")
+                    .insert("$root".into(), token);
+            } else {
+                at.insert(seg.to_owned(), token);
+            }
+            return;
+        }
+        if !at.contains_key(seg) {
+            at.insert(seg.to_owned(), Value::Object(Map::new()));
+        }
         at = at
-            .entry((*s).to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
+            .get_mut(seg)
+            .and_then(Value::as_object_mut)
             .expect("a group");
-    }
-    let last = segs[segs.len() - 1].to_string();
-    if group {
-        at.entry(last)
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .expect("a group")
-            .insert("$root".into(), token);
-    } else {
-        at.insert(last, token);
     }
 }
 
@@ -342,8 +352,8 @@ pub fn dtcg(f: &Folding, vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
                 ));
                 continue;
             };
-            let (value, lossy) = colour_json(half);
-            if !lossy && !reads_as(&value, half) {
+            let (value, want, lossy) = colour_json(half);
+            if !lossy && !reads_as(&value, &want) {
                 errors.push(Diagnostic::new(
                     "forma-export",
                     format!(
@@ -397,15 +407,15 @@ pub fn dtcg(f: &Folding, vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
                 1,
             ));
         }
-        map.insert(c.name.clone(), json!([crate::budget::tree(tree)?]));
+        map.insert(
+            c.name.clone(),
+            Value::Array(vec![crate::budget::tree(tree)?]),
+        );
     }
     if !errors.is_empty() {
         return Err(errors);
     }
-    let digest = serde_json::from_str::<Value>(&f.ir())
-        .ok()
-        .and_then(|ir| ir["digest"].as_str().map(str::to_string))
-        .unwrap_or_default();
+    let digest = crate::ir::design_digest(f);
     let header = json!({
         "export": MARK,
         "design": f.design.name,
@@ -433,15 +443,19 @@ pub fn dtcg(f: &Folding, vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
         f.design.name,
         CONVERSIONS.join("; ")
     );
-    let doc = json!({
+    let mut doc = json!({
         "name": f.design.name,
         "version": "2025.10",
         "description": description,
         "sets": { "exact": { "sources": [ { "$extensions": { "exact": header } } ] } },
-        "modifiers": { "mode": { "contexts": map, "default": contexts[0].name } },
+        "modifiers": { "mode": { "contexts": null, "default": contexts[0].name } },
         "resolutionOrder": [ { "$ref": "#/sets/exact" }, { "$ref": "#/modifiers/mode" } ],
     });
-    Ok(serde_json::to_string_pretty(&doc).expect("JSON") + "\n")
+    // Move the context trees into the document. json! serializes its arguments by reference.
+    doc["modifiers"]["mode"]["contexts"] = Value::Object(map);
+    let mut out = serde_json::to_string_pretty(&doc).expect("JSON");
+    out.push('\n');
+    Ok(out)
 }
 
 /// Whether `text` is a Forma DTCG export, which [`reimport`] reads: one
@@ -511,29 +525,26 @@ fn same(a: &Value, b: &Value) -> bool {
 /// hold; for the light side of one naming an axis `under scheme=dark`, the
 /// line without such axes.
 pub(crate) fn branch(t: &Token, under: &[&str], modes: &Modes, dark: bool) -> Option<usize> {
-    let select = |base: bool| {
-        let holding = (0..t.whens.len()).filter(|&i| {
-            let w = &t.whens[i];
-            !(base && w.conds.iter().any(|(a, _)| under.contains(&a.as_str())))
-                && w.conds.iter().all(|c| modes.contains(c))
-        });
-        let most = holding.clone().map(|i| t.whens[i].conds.len()).max()?;
-        holding
-            .into_iter()
-            .find(|&i| t.whens[i].conds.len() == most)
-    };
-    let chosen = select(false);
-    if !dark
-        && chosen.is_some_and(|w| {
-            t.whens[w]
-                .conds
+    select(t, modes, dark, |axis| under.contains(&axis))
+}
+
+fn select(
+    t: &Token,
+    modes: &[(String, String)],
+    dark: bool,
+    under: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    t.whens
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, w)| {
+            w.conds
                 .iter()
-                .any(|(a, _)| under.contains(&a.as_str()))
+                .all(|c| modes.contains(c) && (dark || !under(&c.0)))
         })
-    {
-        return select(true);
-    }
-    chosen
+        .max_by_key(|(_, w)| w.conds.len())
+        .map(|(i, _)| i)
 }
 
 /// The two sides of a top-level `light-dark(a, b)`, as written.

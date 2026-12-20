@@ -1,4 +1,5 @@
 //! Lazy virtualized row materialization and same-frame slot recycling helpers.
+use crate::control_emission::{pick, when};
 use crate::list_window::{Selection, Window};
 use crate::plan::Plan;
 use exact_kernel_style::{NodeType, PropId};
@@ -83,16 +84,9 @@ pub(super) fn classify(
 }
 
 fn arm_has_owned(plan: &Plan, root: exact_plan::ArmsId) -> bool {
-    let under = |mut owner: Option<exact_plan::ArmsId>| {
-        while let Some(id) = owner {
-            if id == root {
-                return true;
-            }
-            owner = plan.region(plan.arm(id).region).arm;
-        }
-        false
-    };
-    plan.slots.iter().any(|s| under(s.owner))
+    plan.slots
+        .iter()
+        .any(|slot| plan.arm_path(slot.owner).any(|(id, _)| id == root))
 }
 
 pub(super) fn lazy_parent(
@@ -115,47 +109,32 @@ pub(super) fn parts(
     retained: bool,
     (scoped, qualified_keys, scoped_ids): (bool, bool, bool),
 ) -> Result<LazyParts, String> {
-    let dev = |body| if development { body } else { "" };
-    let measured = |body| if selection.estimated() { body } else { "" };
+    let dev = when(development);
+    let measured = when(selection.estimated());
+    let lazy = when(selection.lazy);
+    let recycle = when(selection.recycle);
+    let discover = when(!development && selection.lazy);
     let recycle_guard = if mixed_recycle { "state.recycle&&" } else { "" };
-    let lazy_scoped = selection.lazy && scoped;
-    let slot_scope_drop = if lazy_scoped {
-        "if(slot._windowScope){scopeRetire(slot._windowScope,null);slot._windowScope=null;}"
-    } else {
-        ""
-    };
-    let drop_node_scope = if lazy_scoped {
-        "if(node._windowScope){scopeRetire(node._windowScope,null);node._windowScope=null;}"
-    } else {
-        ""
-    };
+    let lazy_scoped = when(selection.lazy && scoped);
+    let slot_scope_drop = lazy_scoped(
+        "if(slot._windowScope){scopeRetire(slot._windowScope,null);slot._windowScope=null;}",
+    );
+    let drop_node_scope = lazy_scoped(
+        "if(node._windowScope){scopeRetire(node._windowScope,null);node._windowScope=null;}",
+    );
     let close_scopes = format!(
         "{}{}",
-        if lazy_scoped {
-            "for(const s of state.slots.values())if(s._windowScope){scopeRetire(s._windowScope,null);s._windowScope=null;}"
-        } else {
-            ""
-        },
-        if selection.recycle {
-            "state.pool.length=0;"
-        } else {
-            ""
-        }
+        lazy_scoped("for(const s of state.slots.values())if(s._windowScope){scopeRetire(s._windowScope,null);s._windowScope=null;}"),
+        recycle("state.pool.length=0;")
     );
-    let clear_stub = if selection.lazy {
-        "windowClearStub(state.rows?.[i]);"
-    } else {
-        ""
-    };
+    let clear_stub = lazy("windowClearStub(state.rows?.[i]);");
     let leave_slot = if selection.recycle {
         let work_leave =
             dev("const work=state.node.windowRowWork;work.positions++;work.removed++;");
         let unobs = measured("state.observer?.unobserve(s);");
-        let s_scope = if lazy_scoped {
-            "if(s._windowScope){scopeRetire(s._windowScope,null);s._windowScope=null;}"
-        } else {
-            ""
-        };
+        let s_scope = lazy_scoped(
+            "if(s._windowScope){scopeRetire(s._windowScope,null);s._windowScope=null;}",
+        );
         format!(
             "const s=slots.get(i);if(s&&{recycle_guard}s.firstElementChild){{{work_leave}{s_scope}{unobs}s.remove();slots.delete(i);s._windowItem=null;windowClearStub(state.rows?.[i]);state.pool.push(s);}}else windowRemoveSlot(state,i,s);"
         )
@@ -172,14 +151,7 @@ pub(super) fn parts(
     let patch_runtime = if selection.patch_items {
         crate::control_emission::parts(
             include_str!("list-window-patch.js"),
-            &[(
-                "patch-resolve",
-                if selection.lazy {
-                    "row=windowResolve(slot,row);"
-                } else {
-                    ""
-                },
-            )],
+            &[("patch-resolve", lazy("row=windowResolve(slot,row);"))],
         )?
     } else {
         String::new()
@@ -197,9 +169,11 @@ pub(super) fn parts(
         slot_children.into()
     };
     let lazy_runtime = if selection.lazy {
+        let scope = when(scoped);
+        let ids = when(scoped_ids);
         let reuse = if selection.recycle {
             // Rebinding changes keys below the slot as well as on the rail.
-            let reset = |body| if retained { body } else { "" };
+            let reset = when(retained);
             crate::control_emission::parts(
                 include_str!("list-window-reuse.js"),
                 &[
@@ -228,47 +202,31 @@ pub(super) fn parts(
                 ("lazy-key", key),
                 (
                     "page-window",
-                    if selection.page_items_indexed.is_some() {
-                        "if(src.chain)return windowPageRows(src,keyFn,emitFn,site,nodeKey,regionId);"
-                    } else {
-                        ""
-                    },
+                    pick(selection.page_items_indexed.is_some(), "if(src.chain)return windowPageRows(src,keyFn,emitFn,site,nodeKey,regionId);"),
                 ),
                 (
                     "lazy-scope-open",
-                    if scoped {
-                        "const prev=routeSeen,scope=scopeNew();routeSeen=scope;"
-                    } else {
-                        ""
-                    },
+                    scope("const prev=routeSeen,scope=scopeNew();routeSeen=scope;"),
                 ),
                 (
                     "lazy-ids-open",
-                    if scoped_ids { "$ids.push(rk);" } else { "" },
+                    ids("$ids.push(rk);"),
                 ),
                 (
                     "lazy-ids-close",
-                    if scoped_ids { "$ids.pop();" } else { "" },
+                    ids("$ids.pop();"),
                 ),
                 (
                     "lazy-scope-close",
-                    if scoped {
-                        "routeSeen=prev;row._scope=scope;"
-                    } else {
-                        ""
-                    },
+                    scope("routeSeen=prev;row._scope=scope;"),
                 ),
                 (
                     "lazy-scope-sync",
-                    if scoped {
-                        "if(slot&&slot._windowScope!==row._scope){scopeRetire(slot._windowScope,row._scope);slot._windowScope=row._scope;}"
-                    } else {
-                        ""
-                    },
+                    scope("if(slot&&slot._windowScope!==row._scope){scopeRetire(slot._windowScope,row._scope);slot._windowScope=row._scope;}"),
                 ),
                 (
                     "lazy-stub-clear",
-                    if scoped { "row._scope=null;" } else { "" },
+                    scope("row._scope=null;"),
                 ),
                 ("lazy-reuse", &reuse),
             ],
@@ -304,25 +262,13 @@ pub(super) fn parts(
             ""
         },
         close_scopes,
-        discover_open: if !development && selection.lazy {
-            "if(!(rows._same&&before._same===rows._same)){"
-        } else {
-            ""
-        },
-        discover_close: if !development && selection.lazy {
-            "}"
-        } else {
-            ""
-        },
+        discover_open: discover("if(!(rows._same&&before._same===rows._same)){"),
+        discover_close: discover("}"),
         slot_scope_drop,
         clear_stub,
         leave_slot,
         enter_slot,
-        pool_drain: if selection.recycle {
-            "while(state.pool.length>6)patch(state.pool.pop(),[]);"
-        } else {
-            ""
-        },
+        pool_drain: recycle("while(state.pool.length>6)patch(state.pool.pop(),[]);"),
         drop_node_scope,
         patch_runtime,
         slot_item,
@@ -571,14 +517,7 @@ component Row:
             r#"{"name":"Lazy","app":{"id":"dev.exact.lazy","name":"Lazy"}}"#,
         )
         .unwrap();
-        let env = crate::build(&crate::Build {
-            app,
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(env.exit_code, 0, "build failed: {env:?}");
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::publish(&app, &out);
         assert!(
             html.contains("windowEach("),
             "emitted HTML must use lazy windowEach"

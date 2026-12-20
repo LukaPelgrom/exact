@@ -11,9 +11,8 @@ pub(super) fn mount_view_reader(
     node: u32,
     sides: &mut exact_scene::Sides,
 ) {
-    if core
-        .layout_driver()
-        .and_then(|d| d.view_regions())
+    let regions = core.layout_driver().and_then(|d| d.view_regions());
+    if regions
         .and_then(|v| v.get(&slot))
         .is_some_and(|r| r.edges != 0)
     {
@@ -25,7 +24,18 @@ pub(super) fn mount_view_reader(
 }
 
 impl<const SELECT: u32> Sites<SELECT> {
-    pub(super) fn repeated_site(&self, declared: exact_plan::NodesId) -> Option<(Kind, Site)> {
+    pub(crate) fn repeated_site(&self, declaration: u32) -> Option<(Kind, Site)> {
+        if const { SELECT & exact_core_plan::WINDOWS != 0 }
+            && declaration == exact_core_plan::lists::VIEW
+        {
+            let view = Site {
+                declaration,
+                node_type: NodeType::View as u8,
+                ..Site::default()
+            };
+            return Some((Kind::Box, view));
+        }
+        let declared = exact_plan::NodesId(declaration);
         let read = || {
             #[cfg(test)]
             self.repeated_reads.set(self.repeated_reads.get() + 1);
@@ -39,7 +49,7 @@ impl<const SELECT: u32> Sites<SELECT> {
         };
         // Only declaration facts are shared. A control's live role and value
         // still select its kind each time the row is projected.
-        #[cfg(exact_host_appkit)]
+        #[cfg(any(exact_host_appkit, all(target_os = "linux", not(exact_core_no_std))))]
         if const { SELECT & exact_core_plan::WINDOWS != 0 } {
             return *self
                 .repeated
@@ -67,6 +77,12 @@ pub(super) fn header_flags<const SELECT: u32>(
     }
 }
 
+pub(super) fn custom_radio_group<const SELECT: u32>(role: u32, row: &TextNode) -> bool {
+    SELECT & exact_core_plan::PROPERTY_WORDS != 0
+        && role == exact_scene::Role::Radiogroup as u32
+        && row.layout.is_some_and(|layout| layout.appearance & 3 == 2)
+}
+
 pub(super) fn editor_flags(kind: Kind, row: &TextNode) -> u32 {
     #[cfg(all(exact_native, exact_date_input))]
     if kind == Kind::Date && row.properties.flag(PropId::Editable as u16) == Some(false) {
@@ -75,20 +91,15 @@ pub(super) fn editor_flags(kind: Kind, row: &TextNode) -> u32 {
     if kind != Kind::Field {
         return 0;
     }
-    let mut flags = 0;
-    if row
+    let multiline = row
         .properties
         .string(StringProperty::SemanticTag)
-        .is_some_and(|tag| tag == "textarea")
-    {
-        flags |= exact_scene::flag::FIELDMULTILINE;
-    }
+        .is_some_and(|t| t == "textarea");
     // The low two bits hold the computed appearance, including an implied
     // none when an authored background or border resolves to transparent.
-    if row.layout.is_some_and(|layout| layout.appearance & 3 == 2) {
-        flags |= exact_scene::flag::FIELDBARE;
-    }
-    flags
+    let bare = row.layout.is_some_and(|layout| layout.appearance & 3 == 2);
+    (u32::from(multiline) * exact_scene::flag::FIELDMULTILINE)
+        | (u32::from(bare) * exact_scene::flag::FIELDBARE)
 }
 
 /// The rows a navigation entry is read from: each node with a back action, and each node
@@ -140,22 +151,21 @@ impl Keyed {
 
 /// Whether a row carries `navigationSplit="placeholder"` (`LLP 1212.003` D1).
 pub(crate) fn is_split_placeholder(row: &exact_core::scene_delta::TextNode) -> bool {
-    row.properties.carried().is_some_and(|set| {
-        matches!(
-            set.get(exact_core_plan::vocab::PropId::NavigationSplit as u16),
-            Some(exact_core::scene_delta::columns::Value::Str(text)) if *text == "placeholder"
-        )
+    let id = exact_core_plan::vocab::PropId::NavigationSplit as u16;
+    row.properties.carried().is_some_and(|s| {
+        matches!(s.get(id), Some(exact_core::scene_delta::columns::Value::Str(t)) if *t == "placeholder")
     })
 }
 
 /// Whether a row carries a navigation key, a back action, or a split placeholder.
 pub(crate) fn navigates(row: &exact_core::scene_delta::TextNode) -> bool {
-    [
-        StringProperty::NavigationKey,
-        StringProperty::NavigationBack,
-    ]
-    .iter()
-    .any(|&p| row.properties.string(p).is_some())
+    row.properties
+        .string(StringProperty::NavigationKey)
+        .is_some()
+        || row
+            .properties
+            .string(StringProperty::NavigationBack)
+            .is_some()
         || is_split_placeholder(row)
 }
 
@@ -189,17 +199,85 @@ pub(crate) fn fault(e: exact_core::CoreFault) -> String {
     format!("published scene: {e:?}")
 }
 
-/// The side tables in the order every revision builder visits them.
-struct Order(Vec<u32>);
-impl exact_scene::Visit for Order {
-    fn side<R: exact_scene::Side>(&mut self) {
-        self.0.push(R::TABLE as u32);
+pub(super) fn sort_removals(removals: &mut [exact_scene::Removal]) {
+    // The catalogue assigns table numbers in visitor order.
+    removals.sort_unstable_by_key(|r| (r.table, r.key));
+}
+
+impl<const SELECT: u32> Sites<SELECT> {
+    pub(crate) fn check_stacking_updates(
+        &self,
+        core: &exact_core_plan::paint::Reader<'_>,
+        numbers: Option<&NodeNumbers>,
+        last: &Projection,
+        updates: &[TextNode],
+    ) -> Option<Vec<(SlotId, crate::stacking::Inputs)>> {
+        #[cfg(test)]
+        if self.copy_stacking {
+            drop(last.stacking_inputs.as_deref().cloned());
+        }
+        let inputs = (const { SELECT & exact_core_plan::PAINT_ORDER != 0 } && self.stacking)
+            .then_some(last.stacking_inputs.as_deref())
+            .flatten();
+        let Some(inputs) = inputs else {
+            return Some(Vec::new());
+        };
+        let reader = core.reader();
+        let mut changed = Vec::new();
+        for row in updates {
+            let Some(held) = inputs.get(&row.id) else {
+                continue;
+            };
+            let (kind, site) = self.site(core, row.id)?;
+            let next = Self::stacking_inputs(core, row, kind, site);
+            if next == *held {
+                continue;
+            }
+            let numbers = numbers.filter(|_| next.own_eq(*held))?;
+            for &child in &last.tables.items[last.rows.index(row.id)?].children {
+                let id = numbers.id(child)?;
+                let (_, s) = self.site(core, id)?;
+                if crate::stacking::Inputs::child_reads_item(core, &reader.get(id)?, s) {
+                    return None;
+                }
+            }
+            changed.push((row.id, next));
+        }
+        Some(changed)
     }
 }
 
-pub(super) fn sort_removals(removals: &mut [exact_scene::Removal]) {
-    let mut order = Order(Vec::new());
-    exact_scene::each_side(&mut order);
-    let rank = |table: u32| order.0.iter().position(|&t| t == table);
-    removals.sort_by_key(|r| (rank(r.table), r.key));
+/// The rows the pending delta rebuilds, held beside the last projection until the revision
+/// they make is published.
+#[derive(Default)]
+pub(crate) struct Staged {
+    #[cfg(exact_native)]
+    pub(super) dialog_updates: Vec<(u32, crate::native::DialogEntry)>,
+    pub(crate) stacking_updates: Vec<(SlotId, crate::stacking::Inputs)>,
+    /// The records that changed, in preorder, with their children.
+    pub items: Vec<(usize, Item)>,
+    pub rows: exact_scene::Sides,
+    pub removals: Vec<exact_scene::Removal>,
+}
+
+impl Staged {
+    /// Install only the changed records, upserts, and removals into `last`.
+    pub(crate) fn install(
+        self,
+        last: &mut Projection,
+        rows: exact_scene::Sides,
+        removals: &[exact_scene::Removal],
+    ) {
+        #[cfg(exact_native)]
+        for (node, entry) in self.dialog_updates {
+            last.dialogs.apply(node, entry);
+        }
+        for (at, item) in self.items {
+            last.tables.items[at].node = item.node;
+        }
+        for r in removals {
+            last.tables.sides.remove(*r);
+        }
+        last.tables.sides.merge(rows);
+    }
 }

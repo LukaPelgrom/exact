@@ -6,10 +6,17 @@
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 use crate::Request;
-use alloc::collections::{BTreeMap, BTreeSet};
 use exact_plan::launch_set::{Launch, LaunchBody, LaunchRow, LaunchSet};
 use exact_plan::{Plan, Value};
 use exact_route::{Entry, Route, Router, Table};
+
+#[inline]
+fn push_hex(out: &mut String, b: u8, upper: bool) {
+    let alpha = if upper { b'A' - 10 } else { b'a' - 10 };
+    for n in [b >> 4, b & 0xF] {
+        out.push(char::from(if n < 10 { b'0' + n } else { alpha + n }));
+    }
+}
 
 /// Resolved launch-set requests for `url`, derived from an encoded plan.
 #[inline]
@@ -17,49 +24,56 @@ pub fn requests(plan_bytes: &[u8], url: &str) -> Vec<Request> {
     let Ok(plan) = Plan::decode(plan_bytes) else {
         return Vec::new();
     };
-    let path = url
-        .find("://")
-        .map(|i| {
-            let rest = &url[i + 3..];
-            rest.find('/').map(|j| &rest[j..]).unwrap_or("/")
-        })
-        .unwrap_or(url);
     let set: LaunchSet<String> = LaunchSet::derive(&plan);
+    let path = url.find("://").map_or(url, |i| {
+        url[i + 3..].find('/').map_or("/", |j| &url[i + 3 + j..])
+    });
+    if set.rows.is_empty() {
+        return Vec::new();
+    }
+    let Some((entry, params, route_idx)) = top(&plan, path) else {
+        return Vec::new();
+    };
     set.rows
         .iter()
-        .filter_map(|row| resolve(&plan, row, path))
+        .filter_map(|row| resolve_with(&plan, row, entry.as_ref(), &params, route_idx))
         .collect()
+}
+
+#[inline]
+fn resource_id(plan: &Plan, name: &str) -> Option<u32> {
+    plan.resources
+        .iter()
+        .position(|r| plan.str(r.name) == name)
+        .map(|i| i as u32)
 }
 
 /// Whether `row` is safe to fire before the launch URL is known (`LLP 1240.002` D1/D3):
 /// unconditional literal gate, all args literal, and never suppressed by any route guard.
 #[inline]
 pub fn guard_safe_pre_url(plan: &Plan, row: &LaunchRow) -> bool {
-    if row.gate != Launch::Literal(Value::Bool(true)) {
-        return false;
-    }
-    if !row.args.iter().all(|(_, a)| is_pure_literal(a)) {
+    if row.gate != Launch::Literal(Value::Bool(true))
+        || !row.args.iter().all(|(_, a)| is_pure_literal(a))
+    {
         return false;
     }
     if plan.route_guards.is_empty() {
         return true;
     }
-    let Some(res_idx) = plan
-        .resources
-        .iter()
-        .position(|r| plan.str(r.name) == row.resource)
-    else {
+    let Some(res) = resource_id(plan, &row.resource) else {
         return false;
     };
-    // Must be admitted by R(guard) on EVERY guarded route in the plan.
-    let mut by_route: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for g in &plan.route_guards {
-        let entry = by_route.entry(g.route.0 as usize).or_default();
-        for r in plan.route_guard_resources(g) {
-            entry.insert(r as usize);
-        }
+    // The compiler emits ancestors together with each route's own guard.
+    // Group other plan producers' rows before taking the union per route.
+    let mut guards = alloc::borrow::Cow::Borrowed(plan.route_guards.as_slice());
+    if !guards.is_sorted_by_key(|g| g.route.0) {
+        guards.to_mut().sort_unstable_by_key(|g| g.route.0);
     }
-    by_route.values().all(|allowed| allowed.contains(&res_idx))
+    guards.chunk_by(|a, b| a.route == b.route).all(|group| {
+        group
+            .iter()
+            .any(|g| plan.route_guard_resource_ids(g).any(|id| id == res))
+    })
 }
 
 #[inline]
@@ -76,74 +90,78 @@ fn is_pure_literal(t: &Launch) -> bool {
 #[inline]
 pub fn resolve(plan: &Plan, row: &LaunchRow, url: &str) -> Option<Request> {
     let (entry, params, route_idx) = top(plan, url)?;
-    if let Some(route) = route_idx {
-        if !admitted_by_route_guards(plan, route, &row.resource) {
-            return None;
-        }
+    resolve_with(plan, row, entry.as_ref(), &params, route_idx)
+}
+
+#[inline]
+fn resolve_with(
+    plan: &Plan,
+    row: &LaunchRow,
+    entry: Option<&Entry>,
+    params: &[String],
+    route_idx: Option<usize>,
+) -> Option<Request> {
+    if route_idx.is_some_and(|r| !admitted_by_route_guards(plan, r, &row.resource)) {
+        return None;
     }
-    let value = |t| eval(t, entry.as_ref(), &params);
+    let value = |t| eval(t, entry, params);
     if value(&row.gate)? != Value::Bool(true) {
         return None;
     }
-    let (mut out, mut rest) = (String::new(), row.url.as_str());
+    let mut out = String::with_capacity(row.url.len());
+    let (mut rest, mut scratch) = (row.url.as_str(), String::new());
     while let Some(open) = rest.find('{') {
         let close = open + rest[open..].find('}')?;
         let (_, arg) = row.args.iter().find(|(n, _)| *n == rest[open + 1..close])?;
         out.push_str(&rest[..open]);
-        let mut text = String::new();
-        match value(arg)? {
-            Value::Number(n) => exact_num::push_js(n, &mut text),
-            Value::Bool(b) => text.push_str(if b { "true" } else { "false" }),
-            v => text.push_str(v.as_str()?),
-        }
+        let val = value(arg)?;
+        let text: &str = match &val {
+            Value::Number(n) => {
+                scratch.clear();
+                exact_num::push_js(*n, &mut scratch);
+                &scratch
+            }
+            Value::Bool(true) => "true",
+            Value::Bool(false) => "false",
+            v => v.as_str()?,
+        };
         // RFC 6570 simple expansion: every byte but the unreserved, as `%XX`.
         for b in text.bytes() {
-            match b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                true => out.push(char::from(b)),
-                false => out.push_str(&format!("%{b:02X}")),
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(b));
+            } else {
+                out.push('%');
+                push_hex(&mut out, b, true);
             }
         }
         rest = &rest[close + 1..];
     }
     out.push_str(rest);
-    let body = match &row.body {
-        LaunchBody::Empty => Vec::new(),
+    let mut buf = String::new();
+    match &row.body {
+        LaunchBody::Empty => {}
         LaunchBody::Json => {
-            let mut vars = BTreeMap::new();
-            for (name, term) in &row.args {
-                vars.insert(name.as_str(), eval_json(term, entry.as_ref(), &params)?);
-            }
-            let mut buf = String::new();
-            write_json_object(&vars, &mut buf);
-            buf.into_bytes()
+            buf.reserve(32 + row.args.len() * 16);
+            write_fields_json(&row.args, entry, params, &mut buf)?;
         }
         LaunchBody::Graphql(doc) => {
-            let mut vars = BTreeMap::new();
-            for (name, term) in &row.args {
-                vars.insert(name.as_str(), eval_json(term, entry.as_ref(), &params)?);
-            }
-            let mut buf = String::new();
+            buf.reserve(doc.len() + 48 + row.args.len() * 16);
             buf.push_str("{\"query\":");
             write_json_string(doc, &mut buf);
             buf.push_str(",\"variables\":");
-            write_json_object(&vars, &mut buf);
+            write_fields_json(&row.args, entry, params, &mut buf)?;
             buf.push('}');
-            buf.into_bytes()
         }
-    };
-    let (target, method, headers) = (
-        row.resource.clone(),
-        row.method.clone(),
-        row.headers.clone(),
-    );
-    let cacheable = (method == "GET" && body.is_empty())
-        || (method == "POST" && matches!(row.body, LaunchBody::Graphql(_)));
+    }
+    let body = buf.into_bytes();
+    let cacheable = (row.method == "GET" && body.is_empty())
+        || (row.method == "POST" && matches!(row.body, LaunchBody::Graphql(_)));
     Some(Request {
         capability: (),
-        target,
-        method,
+        target: row.resource.clone(),
+        method: row.method.clone(),
         url: out,
-        headers,
+        headers: row.headers.clone(),
         body,
         forced: false,
         cacheable,
@@ -156,10 +174,8 @@ fn admitted_by_route_guards(plan: &Plan, route: usize, resource: &str) -> bool {
     if plan.route_guards.is_empty() {
         return true;
     }
-    // Check matched route and any ancestor route carrying a guard.
-    let mut guarded = false;
-    let mut allowed = BTreeSet::new();
-    let mut cursor = Some(route);
+    let res = resource_id(plan, resource);
+    let (mut guarded, mut cursor) = (false, Some(route));
     while let Some(r_idx) = cursor {
         for g in plan
             .route_guards
@@ -167,8 +183,8 @@ fn admitted_by_route_guards(plan: &Plan, route: usize, resource: &str) -> bool {
             .filter(|g| g.route.0 as usize == r_idx)
         {
             guarded = true;
-            for r in plan.route_guard_resources(g) {
-                allowed.insert(r as usize);
+            if plan.route_guard_resource_ids(g).any(|id| Some(id) == res) {
+                return true;
             }
         }
         cursor = plan
@@ -176,17 +192,7 @@ fn admitted_by_route_guards(plan: &Plan, route: usize, resource: &str) -> bool {
             .get(r_idx)
             .and_then(|r| r.parent.map(|p| p.0 as usize));
     }
-    if !guarded {
-        return true;
-    }
-    let Some(res_idx) = plan
-        .resources
-        .iter()
-        .position(|r| plan.str(r.name) == resource)
-    else {
-        return false;
-    };
-    allowed.contains(&res_idx)
+    !guarded
 }
 
 /// The top route entry, its parameter record, and its matched route index when `plan` opens `url`.
@@ -227,9 +233,9 @@ fn top(plan: &Plan, url: &str) -> Option<(Option<Entry>, Vec<String>, Option<usi
     let names = table.param_names();
     let queries: Vec<_> = plan.query_params.iter().map(|q| plan.str(q.name)).collect();
     let location = exact_location::canonical(&declared, &names, &queries, Some(url)).ok()?;
-    let router = match Router::launch(&table, &location) {
+    let router = match Router::launch_rooted(&table, &location) {
         (router, None) => router,
-        (_, Some(_)) => Router::launch(&table, "/").0,
+        (_, Some(_)) => Router::launch_rooted(&table, "/").0,
     };
     let entry = exact_route::top(&router)?;
     let route_idx = plan
@@ -257,108 +263,111 @@ fn eval(t: &Launch, entry: Option<&Entry>, params: &[String]) -> Option<Value> {
         Launch::Eq(a, b) => Value::Bool(eval(a, entry, params)? == eval(b, entry, params)?),
         Launch::Not(a) => Value::Bool(!bool(a)?),
         Launch::If(c, a, b) => eval(if bool(c)? { a } else { b }, entry, params)?,
-        Launch::Record(fields) => {
-            let mut vals = Vec::with_capacity(fields.len());
-            for (_, v) in fields {
-                vals.push(eval(v, entry, params)?);
-            }
-            Value::record(vals)
-        }
+        Launch::Record(fields) => Value::record(
+            fields
+                .iter()
+                .map(|(_, v)| eval(v, entry, params))
+                .collect::<Option<Vec<_>>>()?,
+        ),
         Launch::OptSome(inner) => Value::some(eval(inner, entry, params)?),
     })
 }
 
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Number(f64),
-    Str(String),
-    Object(BTreeMap<String, JsonVal>),
-}
-
 #[inline]
-fn eval_json(t: &Launch, entry: Option<&Entry>, params: &[String]) -> Option<JsonVal> {
-    match t {
-        Launch::Record(fields) => {
-            let mut obj = BTreeMap::new();
-            for (name, val) in fields {
-                obj.insert(name.clone(), eval_json(val, entry, params)?);
-            }
-            Some(JsonVal::Object(obj))
-        }
-        Launch::OptSome(inner) => eval_json(inner, entry, params),
-        Launch::If(c, a, b) => match eval(c, entry, params)? {
-            Value::Bool(true) => eval_json(a, entry, params),
-            Value::Bool(false) => eval_json(b, entry, params),
-            _ => None,
-        },
-        _ => value_to_json(eval(t, entry, params)?),
-    }
-}
-
-#[inline]
-fn value_to_json(v: Value) -> Option<JsonVal> {
-    match v {
-        Value::Option(None) => Some(JsonVal::Null),
-        Value::Option(Some(inner)) => value_to_json((*inner).clone()),
-        Value::Bool(b) => Some(JsonVal::Bool(b)),
-        Value::Number(n) if n.is_finite() => Some(JsonVal::Number(n)),
-        other => other.as_str().map(|s| JsonVal::Str(s.into())),
-    }
-}
-
-#[inline]
-fn write_json_val(v: &JsonVal, out: &mut String) {
-    match v {
-        JsonVal::Null => out.push_str("null"),
-        JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JsonVal::Number(n) => exact_num::push_js(*n, out),
-        JsonVal::Str(s) => write_json_string(s, out),
-        JsonVal::Object(map) => {
-            out.push('{');
-            for (i, (k, val)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_json_string(k, out);
-                out.push(':');
-                write_json_val(val, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-#[inline]
-fn write_json_object(map: &BTreeMap<&str, JsonVal>, out: &mut String) {
+fn write_fields_json(
+    fields: &[(String, Launch)],
+    entry: Option<&Entry>,
+    params: &[String],
+    out: &mut String,
+) -> Option<()> {
     out.push('{');
-    for (i, (k, val)) in map.iter().enumerate() {
-        if i > 0 {
+    let ordered = fields.windows(2).all(|w| w[0].0 < w[1].0);
+    let mut idx: Vec<usize> = if ordered {
+        Vec::new()
+    } else {
+        (0..fields.len()).collect()
+    };
+    idx.sort_unstable_by(|&a, &b| fields[a].0.cmp(&fields[b].0).then(a.cmp(&b)));
+    let mut first = true;
+    for pos in 0..fields.len() {
+        let i = if ordered { pos } else { idx[pos] };
+        if idx
+            .get(pos + 1)
+            .is_some_and(|&n| fields[n].0 == fields[i].0)
+        {
+            // Only the last value is sent, but a bad earlier value still refuses the row.
+            let start = out.len();
+            write_launch_json(&fields[i].1, entry, params, out)?;
+            out.truncate(start);
+            continue;
+        }
+        if !core::mem::take(&mut first) {
             out.push(',');
         }
-        write_json_string(k, out);
+        write_json_string(&fields[i].0, out);
         out.push(':');
-        write_json_val(val, out);
+        write_launch_json(&fields[i].1, entry, params, out)?;
     }
     out.push('}');
+    Some(())
+}
+
+#[inline]
+fn write_launch_json(
+    t: &Launch,
+    entry: Option<&Entry>,
+    params: &[String],
+    out: &mut String,
+) -> Option<()> {
+    match t {
+        Launch::Record(fields) => write_fields_json(fields, entry, params, out),
+        Launch::OptSome(inner) => write_launch_json(inner, entry, params, out),
+        Launch::If(c, a, b) => match eval(c, entry, params)? {
+            Value::Bool(v) => write_launch_json(if v { a } else { b }, entry, params, out),
+            _ => None,
+        },
+        _ => {
+            let val = eval(t, entry, params)?;
+            let mut cur = &val;
+            while let Value::Option(Some(inner)) = cur {
+                cur = inner;
+            }
+            match cur {
+                Value::Option(None) => out.push_str("null"),
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::Number(n) if n.is_finite() => exact_num::push_js(*n, out),
+                other => write_json_string(other.as_str()?, out),
+            }
+            Some(())
+        }
+    }
 }
 
 #[inline]
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut start = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
         }
+        out.push_str(&s[start..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                out.push_str("\\u00");
+                push_hex(out, b, false);
+            }
+        }
+        start = i + 1;
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 

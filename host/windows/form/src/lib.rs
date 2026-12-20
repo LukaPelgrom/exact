@@ -1,31 +1,18 @@
 //! A new mount starts with its Contract value. Retained controls keep
 //! their live drafts across delayed frames and changes in reading order.
 mod admit;
+#[cfg(feature = "documents")]
+mod document;
 #[cfg(test)]
 #[path = "../tests/edits/mod.rs"]
 mod edits;
-pub use admit::{AppPlan, FormPlan, Keyboard};
+pub use admit::{AppPlan, FormPlan};
 use display::{Host, Painted, Rect};
 use exact_scene::{flag, Font, Kind, Text, TextColour};
 use exact_windows_editor::{Edit, Field};
 use std::sync::Arc;
 
-#[derive(Clone)]
-pub struct Face {
-    pub field: Field,
-    pub area: Rect,
-    pub label: String,
-    pub placeholder: Option<(String, u32)>,
-    pub read_only: bool,
-    pub spellcheck: bool,
-    pub secure: bool,
-    pub multiline: bool,
-    pub markdown: bool,
-    pub submit: bool,
-    pub max_length: Option<u32>,
-    pub keyboard: Option<Keyboard>,
-    pub initial: Arc<str>,
-}
+pub use exact_windows::field::{Face, Keyboard};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ButtonId {
@@ -97,6 +84,8 @@ type FormHost = Host<(), (), false, false, { cfg!(feature = "apps") }>;
 
 pub struct Form {
     host: FormHost,
+    #[cfg(feature = "documents")]
+    document: Option<document::FileSession>,
     #[cfg(windows)]
     measure: exact_windows::LabelMeasurer,
     fields: Vec<Mount>,
@@ -132,6 +121,8 @@ impl FormPlan {
         }
         let mut form = Form {
             host,
+            #[cfg(feature = "documents")]
+            document: None,
             #[cfg(windows)]
             measure,
             fields: Vec::new(),
@@ -396,44 +387,15 @@ impl Form {
                     caption: snap.name(node).unwrap_or_default(),
                 }),
                 Kind::Field => {
-                    let field = Field {
-                        session: snap.header.session,
-                        generation: snap.item(node).unwrap().node.generation.into(),
-                        node,
-                    };
                     let mount = mounts.next();
-                    let companion = self.host.companion();
-                    let meta = &companion.nodes[&node];
-                    fields.push(Face {
-                        field,
-                        initial: mount.map(|m| m.initial.clone()).unwrap_or_default(),
-                        keyboard: mount.and_then(|m| m.keyboard),
+                    fields.push(Face::project(
+                        snap,
+                        &self.host.companion().nodes[&node],
+                        node,
                         area,
-                        label: snap.name(node).unwrap_or_default(),
-                        placeholder: meta
-                            .placeholder
-                            .as_ref()
-                            .filter(|text| !text.is_empty())
-                            .map(|hint| {
-                                let color = meta
-                                    .preferences
-                                    .as_ref()
-                                    .and_then(|prefs| prefs.placeholder_colour)
-                                    .map_or(0x58697aff, |pair| pair[0]);
-                                (hint.clone(), color)
-                            }),
-                        read_only: meta.preferences.as_ref().is_some_and(|p| p.read_only),
-                        spellcheck: !meta.secure
-                            && meta
-                                .preferences
-                                .as_ref()
-                                .is_some_and(|p| !p.read_only && p.spellcheck == Some(true)),
-                        secure: meta.secure,
-                        markdown: meta.markup_markdown,
-                        submit: meta.has_submit,
-                        max_length: meta.preferences.as_ref().and_then(|prefs| prefs.max_length),
-                        multiline: snap.item(node).unwrap().node.flags & flag::FIELDMULTILINE != 0,
-                    });
+                        mount.map(|m| m.initial.clone()).unwrap_or_default(),
+                        mount.and_then(|m| m.keyboard),
+                    ));
                 }
                 Kind::Text => {
                     if let Some((_, text)) = snap.row::<Text>(node) {

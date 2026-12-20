@@ -26,6 +26,7 @@ mod image;
 #[path = "context/text.rs"]
 mod text;
 pub use image::{images_in, CanvasPattern, ColorSpace, ImageData, ImageSlot, ImageTable, Images};
+use text::TextState;
 
 /// A thrown `DOMException` (or `TypeError`, by name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,73 +133,17 @@ impl Env {
 /// `DOMMatrix`'s 2D members, detached: what `get_transform` returns.
 pub type DomMatrix = Matrix;
 
-/// A `letterSpacing` or `wordSpacing`: the authored text, and its length as
-/// `px` plus `em` of the font in force when text is measured or drawn, as
-/// Chrome resolves a font-relative spacing again when the font changes.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Spacing {
-    pub(crate) text: String,
-    pub(crate) px: f64,
-    pub(crate) em: f64,
-}
-
-impl Default for Spacing {
-    fn default() -> Self {
-        Spacing {
-            text: "0px".into(),
-            px: 0.0,
-            em: 0.0,
-        }
-    }
-}
-
-impl Spacing {
-    /// Its length in px under a font of `size` px.
-    pub(crate) fn used(&self, size: f64) -> f64 {
-        self.px + self.em * size
-    }
-}
-
-/// The text attributes (LLP 1056 D8): what shapes a run, and where it goes.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TextState {
-    pub(crate) font: Font,
-    /// `letterSpacing` and `wordSpacing`.
-    pub(crate) letter_spacing: Spacing,
-    pub(crate) word_spacing: Spacing,
-    pub(crate) kerning: u8,
-    pub(crate) rendering: u8,
-    pub(crate) align: u8,
-    pub(crate) baseline: u8,
-    /// 0 ltr, 1 rtl, 2 inherit.
-    pub(crate) direction: u8,
-}
-
-impl Default for TextState {
-    fn default() -> Self {
-        TextState {
-            font: Font::default(),
-            letter_spacing: Spacing::default(),
-            word_spacing: Spacing::default(),
-            kerning: 0,
-            rendering: 0,
-            align: 0,
-            baseline: 3,
-            direction: 2,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct State {
     pub(crate) transform: Matrix,
+    transform_invertible: bool,
     pub(crate) fill: Paint,
     pub(crate) stroke: Paint,
     line_width: f64,
     cap: u8,
     join: u8,
     miter: f64,
-    pub(crate) dash: Vec<f64>,
+    pub(crate) dash: Option<Arc<[f64]>>,
     dash_offset: f64,
     alpha: f64,
     composite: u8,
@@ -206,23 +151,26 @@ pub(crate) struct State {
     shadow_blur: f64,
     shadow_offset: (f64, f64),
     pub(crate) smoothing: (bool, u8),
-    pub(crate) text: TextState,
+    pub(crate) text: Arc<TextState>,
     /// The `Font` record the replayer's state holds, which save and restore
     /// carry as the replayer's stack does.
     pub(crate) font_sent: Option<Arc<[f64]>>,
+    /// True whenever a text attribute feeding `Op::Font` changed since `font_sent` was checked.
+    pub(crate) font_dirty: bool,
 }
 
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    fn with_text(text: Arc<TextState>) -> Self {
         State {
             transform: Matrix::IDENTITY,
+            transform_invertible: true,
             fill: Paint::Color(Rgba::BLACK, None),
             stroke: Paint::Color(Rgba::BLACK, None),
             line_width: 1.0,
             cap: 0,
             join: 0,
             miter: 10.0,
-            dash: Vec::new(),
+            dash: None,
             dash_offset: 0.0,
             alpha: 1.0,
             composite: 0,
@@ -238,14 +186,23 @@ impl Default for State {
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
             smoothing: (true, 0),
-            text: TextState::default(),
+            text,
             font_sent: None,
+            font_dirty: true,
         }
     }
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self::with_text(Arc::new(TextState::default()))
+    }
+}
+
 /// How many parsed colour strings a context keeps.
-const COLOR_CACHE: usize = 8;
+const COLOR_CACHE: usize = 16;
+/// How many parsed font strings a context keeps.
+const FONT_CACHE: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct Inner {
@@ -269,6 +226,14 @@ pub(crate) struct Inner {
     /// colours 3,000 times a frame). `currentColor` is not kept: it follows
     /// the node.
     colors: Vec<(Box<str>, Rgba, Option<Arc<str>>)>,
+    /// The last few parsed font strings, so repeated `font = ...` assignments reuse `Arc<Font>`.
+    fonts: Vec<(Box<str>, Arc<Font>)>,
+    /// Recently emitted `Op::Font` operand buffers, reused when alternating across a font palette.
+    font_records: Vec<Arc<[f64]>>,
+    /// Keep one small pattern while dashes are off.
+    last_dash: Option<Arc<[f64]>>,
+    /// Whether `writer` holds pre-allocated capacity beyond an empty header.
+    writer_warm: bool,
 }
 
 impl std::fmt::Debug for Inner {
@@ -278,12 +243,20 @@ impl std::fmt::Debug for Inner {
 }
 
 impl Inner {
-    pub(crate) fn op(&mut self, op: Op, operands: &[f64]) {
-        if self.writer.len() + 8 + operands.len() * 8 > SEAL_BYTES && !self.writer.is_empty() {
+    fn writer_for(&mut self, len: usize) -> &mut Writer {
+        if self.writer.len() + 8 + len * 8 > SEAL_BYTES && !self.writer.is_empty() {
             let full = std::mem::take(&mut self.writer);
             self.sealed.push(full.finish());
         }
-        self.writer.op(op, operands);
+        &mut self.writer
+    }
+
+    pub(crate) fn op(&mut self, op: Op, operands: &[f64]) {
+        self.writer_for(operands.len()).op(op, operands);
+    }
+
+    pub(crate) fn op_iter(&mut self, op: Op, len: usize, operands: impl Iterator<Item = f64>) {
+        self.writer_for(len).op_iter(op, len, operands);
     }
 
     pub(crate) fn paint_op(&mut self, fill: bool, paint: &Paint) {
@@ -311,6 +284,7 @@ impl Inner {
     fn set_transform(&mut self, m: Matrix) {
         if self.state.transform != m {
             self.state.transform = m;
+            self.state.transform_invertible = m.invertible();
             self.op(Op::SetTransform, &m.operands());
         }
     }
@@ -320,15 +294,17 @@ impl Inner {
     fn replace_transform(&mut self, m: Matrix) {
         let was = self.state.transform;
         self.set_transform(m);
-        self.carry(was, &[Some(was), outline::inverse(outline::clamped(m))]);
+        if self.outline != Outline::Empty {
+            self.carry(was, &[Some(was), outline::inverse(outline::clamped(m))]);
+        }
     }
 
     /// A point in user space, in canvas coordinates; `None` when the matrix
     /// cannot be inverted (Chrome then ignores path calls).
+    #[inline]
     fn to_canvas(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         self.state
-            .transform
-            .invertible()
+            .transform_invertible
             .then(|| self.state.transform.apply(x, y))
     }
 
@@ -340,10 +316,8 @@ impl Inner {
         }
     }
 
-    fn line_to(&mut self, x: f64, y: f64) {
-        let Some(p) = self.to_canvas(x, y) else {
-            return;
-        };
+    #[inline]
+    fn line_to_canvas(&mut self, x: f64, y: f64, p: (f64, f64)) {
         self.outline.line_to(x, y);
         match self.subpath.as_mut() {
             Some(sp) => {
@@ -357,6 +331,12 @@ impl Inner {
         }
     }
 
+    fn line_to(&mut self, x: f64, y: f64) {
+        if let Some(p) = self.to_canvas(x, y) {
+            self.line_to_canvas(x, y, p);
+        }
+    }
+
     /// "Ensure there is a subpath" for a point, then segments after it.
     fn ensure(&mut self, x: f64, y: f64) {
         if self.subpath.is_none() {
@@ -365,10 +345,13 @@ impl Inner {
     }
 
     fn segments(&mut self, segs: &[Seg]) {
+        if !self.state.transform_invertible {
+            return;
+        }
         let m = self.state.transform;
         for s in segs {
             match *s {
-                Seg::Line(x, y) => self.line_to(x, y),
+                Seg::Line(x, y) => self.line_to_canvas(x, y, m.apply(x, y)),
                 Seg::Cubic(a, b, c, d, x, y) => {
                     let (p1, p2, p) = (m.apply(a, b), m.apply(c, d), m.apply(x, y));
                     self.op(Op::CubicTo, &[p1.0, p1.1, p2.0, p2.1, p.0, p.1]);
@@ -388,7 +371,7 @@ impl Inner {
         if self.outline == Outline::Empty {
             return;
         }
-        if !was.invertible() || !self.state.transform.invertible() || by.contains(&None) {
+        if !was.invertible() || !self.state.transform_invertible || by.contains(&None) {
             self.outline.other();
             return;
         }
@@ -398,13 +381,16 @@ impl Inner {
     }
 
     /// Whether paints do anything: Chrome skips them under a singular matrix.
+    #[inline]
     pub(crate) fn paints(&self) -> bool {
-        self.state.transform.invertible()
+        self.state.transform_invertible
     }
 
     /// A colour assignment's value, with `currentColor` resolved.
     pub(crate) fn color(&mut self, v: &str) -> Option<(Rgba, Option<Arc<str>>)> {
-        if let Some((_, c, text)) = self.colors.iter().find(|(k, ..)| &**k == v) {
+        if let Some(idx) = self.colors.iter().rposition(|(k, ..)| &**k == v) {
+            promote(&mut self.colors, idx);
+            let (_, c, text) = self.colors.last().unwrap();
             return Some((*c, text.clone()));
         }
         let (c, text) = match color::parse(v)? {
@@ -417,6 +403,34 @@ impl Inner {
         }
         self.colors.push((v.into(), c, text.clone()));
         Some((c, text))
+    }
+
+    fn close_path(&mut self) {
+        if let Some((start, _)) = self.subpath {
+            self.subpath = Some((start, start));
+            self.outline.close();
+            self.op(Op::ClosePath, &[]);
+        }
+    }
+
+    pub(crate) fn font_parsed(&mut self, v: &str) -> Option<Arc<Font>> {
+        if let Some(idx) = self.fonts.iter().rposition(|(k, _)| &**k == v) {
+            promote(&mut self.fonts, idx);
+            return Some(Arc::clone(&self.fonts.last().unwrap().1));
+        }
+        let f = Arc::new(crate::font::parse(v)?);
+        if self.fonts.len() == FONT_CACHE {
+            self.fonts.remove(0);
+        }
+        self.fonts.push((v.into(), Arc::clone(&f)));
+        Some(f)
+    }
+
+    fn set_smoothing(&mut self, next: (bool, u8)) {
+        if self.state.smoothing != next {
+            self.state.smoothing = next;
+            self.op(Op::ImageSmoothing, &[next.0 as u8 as f64, next.1 as f64]);
+        }
     }
 
     pub(crate) fn note(&mut self, line: String) {
@@ -483,6 +497,28 @@ impl CanvasGradient {
     }
 }
 
+fn dash_matches(dash: &[f64], segments: &[f64]) -> bool {
+    let n = segments.len();
+    let same = |a: &[f64]| {
+        a.iter()
+            .zip(segments)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    if n % 2 == 1 {
+        dash.len() == n * 2 && same(&dash[..n]) && same(&dash[n..])
+    } else {
+        dash.len() == n && same(dash)
+    }
+}
+
+pub(crate) fn promote<T>(v: &mut Vec<T>, idx: usize) {
+    let last = v.len() - 1;
+    if idx != last {
+        let entry = v.remove(idx);
+        v.push(entry);
+    }
+}
+
 pub(crate) fn lock(inner: &Arc<Mutex<Inner>>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -531,10 +567,22 @@ impl Context2d {
     /// [`SEAL_BYTES`] is several.
     pub fn take_lists(&self) -> Vec<Vec<u8>> {
         let mut g = self.g();
-        let mut out = std::mem::take(&mut g.sealed);
-        // The next draw is likely this one's size: its writer starts there.
-        let next = Writer::with_capacity(g.writer.len());
+        if g.sealed.is_empty() && g.writer.is_empty() {
+            if g.writer_warm {
+                g.writer = Writer::with_capacity(0);
+                g.writer_warm = false;
+            }
+            return Vec::new();
+        }
+        // The next draw is likely this one's size, capped to avoid retaining bursts.
+        let next_cap = g.writer.len().min(64 * 1024);
+        let next = Writer::with_capacity(next_cap);
+        g.writer_warm = next_cap > 8;
         let w = std::mem::replace(&mut g.writer, next);
+        if g.sealed.is_empty() {
+            return vec![w.finish()];
+        }
+        let mut out = std::mem::take(&mut g.sealed);
         if !w.is_empty() {
             out.push(w.finish());
         }
@@ -563,8 +611,10 @@ impl Context2d {
             let was = g.state.transform;
             g.state = s;
             g.op(Op::Restore, &[]);
-            let now = outline::inverse(g.state.transform);
-            g.carry(was, &[Some(was), now]);
+            if g.outline != Outline::Empty {
+                let now = outline::inverse(g.state.transform);
+                g.carry(was, &[Some(was), now]);
+            }
         }
     }
 
@@ -572,8 +622,15 @@ impl Context2d {
     /// defaults.
     pub fn reset(&self) {
         let mut g = self.g();
-        g.state = State::default();
-        g.stack.clear();
+        g.stack = Vec::new();
+        g.last_dash = None;
+        if let Some(t) = Arc::get_mut(&mut g.state.text) {
+            t.reset();
+            let text = Arc::clone(&g.state.text);
+            g.state = State::with_text(text);
+        } else {
+            g.state = State::default();
+        }
         g.subpath = None;
         g.outline = Outline::Empty;
         g.op(Op::Reset, &[]);
@@ -587,7 +644,9 @@ impl Context2d {
         let mut g = self.g();
         let was = g.state.transform;
         g.set_transform(was.then(Matrix::new(1.0, 0.0, 0.0, 1.0, x, y)));
-        g.carry(was, &[Some(Matrix::new(1.0, 0.0, 0.0, 1.0, -x, -y))]);
+        if g.outline != Outline::Empty {
+            g.carry(was, &[Some(Matrix::new(1.0, 0.0, 0.0, 1.0, -x, -y))]);
+        }
         Ok(())
     }
 
@@ -598,8 +657,10 @@ impl Context2d {
         let mut g = self.g();
         let was = g.state.transform;
         g.set_transform(was.then(Matrix::new(c, s, -s, c, 0.0, 0.0)));
-        let (s, c) = (-angle).sin_cos();
-        g.carry(was, &[Some(Matrix::new(c, s, -s, c, 0.0, 0.0))]);
+        if g.outline != Outline::Empty {
+            let (s, c) = (-angle).sin_cos();
+            g.carry(was, &[Some(Matrix::new(c, s, -s, c, 0.0, 0.0))]);
+        }
         Ok(())
     }
 
@@ -609,11 +670,13 @@ impl Context2d {
         let mut g = self.g();
         let was = g.state.transform;
         g.set_transform(was.then(Matrix::new(x, 0.0, 0.0, y, 0.0, 0.0)));
-        let Matrix { a, d, .. } = outline::clamped(Matrix::new(x, 0.0, 0.0, y, 0.0, 0.0));
-        g.carry(
-            was,
-            &[Some(Matrix::new(1.0 / a, 0.0, 0.0, 1.0 / d, 0.0, 0.0))],
-        );
+        if g.outline != Outline::Empty {
+            let Matrix { a, d, .. } = outline::clamped(Matrix::new(x, 0.0, 0.0, y, 0.0, 0.0));
+            g.carry(
+                was,
+                &[Some(Matrix::new(1.0 / a, 0.0, 0.0, 1.0 / d, 0.0, 0.0))],
+            );
+        }
         Ok(())
     }
 
@@ -631,7 +694,9 @@ impl Context2d {
         let mut g = self.g();
         let (was, m) = (g.state.transform, Matrix::new(a, b, c, d, e, f));
         g.set_transform(was.then(m));
-        g.carry(was, &[outline::inverse(outline::clamped(m))]);
+        if g.outline != Outline::Empty {
+            g.carry(was, &[outline::inverse(outline::clamped(m))]);
+        }
         Ok(())
     }
 
@@ -698,7 +763,7 @@ impl Context2d {
     pub fn quadratic_curve_to(&self, cpx: f64, cpy: f64, x: f64, y: f64) {
         finite!(cpx, cpy, x, y);
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return;
         }
         g.ensure(cpx, cpy);
@@ -715,7 +780,7 @@ impl Context2d {
     pub fn bezier_curve_to(&self, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64) {
         finite!(cp1x, cp1y, cp2x, cp2y, x, y);
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return;
         }
         g.ensure(cp1x, cp1y);
@@ -724,31 +789,31 @@ impl Context2d {
 
     /// `closePath()`.
     pub fn close_path(&self) {
-        let mut g = self.g();
-        if let Some((start, _)) = g.subpath {
-            g.subpath = Some((start, start));
-            g.outline.close();
-            g.op(Op::ClosePath, &[]);
-        }
+        self.g().close_path();
     }
 
     /// `rect(x, y, w, h)`: a closed subpath, then a new one at (x, y).
     pub fn rect(&self, x: f64, y: f64, w: f64, h: f64) {
         finite!(x, y, w, h);
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return;
         }
-        let before = g.outline;
-        g.move_to(x, y);
-        g.line_to(x + w, y);
-        g.line_to(x + w, y + h);
-        g.line_to(x, y + h);
-        drop(g);
-        self.close_path();
-        let mut g = self.g();
-        g.move_to(x, y);
-        g.outline = before.rect(x, y, w, h);
+        let m = g.state.transform;
+        let (p0, p1, p2, p3) = (
+            m.apply(x, y),
+            m.apply(x + w, y),
+            m.apply(x + w, y + h),
+            m.apply(x, y + h),
+        );
+        g.op(Op::MoveTo, &[p0.0, p0.1]);
+        g.op(Op::LineTo, &[p1.0, p1.1]);
+        g.op(Op::LineTo, &[p2.0, p2.1]);
+        g.op(Op::LineTo, &[p3.0, p3.1]);
+        g.op(Op::ClosePath, &[]);
+        g.op(Op::MoveTo, &[p0.0, p0.1]);
+        g.subpath = Some((p0, p0));
+        g.outline = g.outline.rect(x, y, w, h);
     }
 
     /// `arc(x, y, radius, startAngle, endAngle)`.
@@ -817,12 +882,13 @@ impl Context2d {
             );
         }
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return Ok(());
         }
-        let (first, segs) = geom::ellipse(x, y, rx, ry, rotation, start, end, anticlockwise);
+        let (first, segs, len) =
+            geom::ellipse_stack(x, y, rx, ry, rotation, start, end, anticlockwise);
         g.line_to(first.0, first.1);
-        g.segments(&segs);
+        g.segments(&segs[..len]);
         Ok(())
     }
 
@@ -837,7 +903,7 @@ impl Context2d {
     ) -> Result<(), DomException> {
         finite_ok!(x1, y1, x2, y2, radius);
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return Ok(());
         }
         g.ensure(x1, y1);
@@ -850,11 +916,11 @@ impl Context2d {
         let last = g.subpath.map(|s| s.1).unwrap_or((0.0, 0.0));
         let inv = g.state.transform.invert().unwrap_or_default();
         let p0 = inv.apply(last.0, last.1);
-        match geom::arc_to(p0, (x1, y1), (x2, y2), radius) {
+        match geom::arc_to_stack(p0, (x1, y1), (x2, y2), radius) {
             None => g.line_to(x1, y1),
-            Some((t1, segs)) => {
+            Some((t1, segs, len)) => {
                 g.line_to(t1.0, t1.1);
-                g.segments(&segs);
+                g.segments(&segs[..len]);
             }
         }
         Ok(())
@@ -905,15 +971,14 @@ impl Context2d {
             }
         }
         let mut g = self.g();
-        if !g.state.transform.invertible() {
+        if !g.paints() {
             return Ok(());
         }
-        let (start, segs) = geom::round_rect(x, y, w, h, radii);
+        let (start, segs) = geom::round_rect_stack(x, y, w, h, radii);
         g.move_to(start.0, start.1);
         g.segments(&segs);
-        drop(g);
-        self.close_path();
-        self.g().move_to(x, y);
+        g.close_path();
+        g.move_to(x, y);
         Ok(())
     }
 
@@ -936,7 +1001,7 @@ impl Context2d {
     pub fn stroke(&self) {
         let mut g = self.g();
         if g.paints() {
-            if !g.state.dash.is_empty() && g.outline.rectangle() {
+            if g.state.dash.is_some() && g.outline.rectangle() {
                 g.op(Op::AxisRectangle, &[0.0]);
             }
             g.op(Op::Stroke, &[]);
@@ -1050,19 +1115,39 @@ impl Context2d {
         if segments.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Ok(());
         }
-        let mut list = segments.to_vec();
-        if list.len() % 2 == 1 {
-            list.extend_from_slice(segments);
-        }
         let mut g = self.g();
+        if segments.is_empty() {
+            g.op(Op::LineDash, &[]);
+            if let Some(prev) = g.state.dash.take() {
+                g.last_dash = (prev.len() <= 64).then_some(prev);
+            }
+            return Ok(());
+        }
+        let list = if let Some(existing) = g
+            .state
+            .dash
+            .as_ref()
+            .or(g.last_dash.as_ref())
+            .filter(|d| dash_matches(d, segments))
+        {
+            Arc::clone(existing)
+        } else if segments.len() % 2 == 1 {
+            let mut doubled = Vec::with_capacity(segments.len() * 2);
+            doubled.extend_from_slice(segments);
+            doubled.extend_from_slice(segments);
+            Arc::from(doubled)
+        } else {
+            Arc::from(segments)
+        };
         g.op(Op::LineDash, &list);
-        g.state.dash = list;
+        g.last_dash = None;
+        g.state.dash = Some(list);
         Ok(())
     }
 
     /// `getLineDash()`.
     pub fn get_line_dash(&self) -> Vec<f64> {
-        self.g().state.dash.clone()
+        self.g().state.dash.as_deref().unwrap_or(&[]).to_vec()
     }
 
     /// `lineDashOffset = v`: ignored unless finite.
@@ -1088,18 +1173,18 @@ impl Context2d {
             return;
         };
         let p = Paint::Color(c, text);
-        let slot = if fill {
-            &mut g.state.fill
-        } else {
-            &mut g.state.stroke
-        };
-        if *slot != p {
+        let cur = if fill { &g.state.fill } else { &g.state.stroke };
+        if *cur != p {
             // A wide colour whose sRGB clip is the same still changes a
             // `display-p3` canvas's bytes.
-            let changed = !matches!((&*slot, &p), (Paint::Color(a, x), Paint::Color(b, y)) if a == b && (!p3 || x == y));
-            *slot = p.clone();
+            let changed = !matches!((cur, &p), (Paint::Color(a, x), Paint::Color(b, y)) if a == b && (!p3 || x == y));
             if changed {
                 g.paint_op(fill, &p);
+            }
+            if fill {
+                g.state.fill = p;
+            } else {
+                g.state.stroke = p;
             }
         }
     }
@@ -1169,9 +1254,11 @@ impl Context2d {
     fn gradient(&self, op: Op, operands: &[f64]) -> CanvasGradient {
         let mut g = self.g();
         let id = g.next_object();
-        let mut all = vec![id as f64];
-        all.extend_from_slice(operands);
-        g.op(op, &all);
+        let mut all = [0.0f64; 7];
+        let n = 1 + operands.len();
+        all[0] = id as f64;
+        all[1..n].copy_from_slice(operands);
+        g.op(op, &all[..n]);
         CanvasGradient {
             id,
             inner: self.inner.clone(),
@@ -1273,11 +1360,11 @@ impl Context2d {
         let Some((c, text)) = g.color(v) else {
             return;
         };
-        if g.state.shadow_color != (c, text.clone()) {
+        if g.state.shadow_color.0 != c || g.state.shadow_color.1 != text {
             let operands = g.env.operands(c, text.as_deref());
             g.op(Op::ShadowColor, &operands);
+            g.state.shadow_color = (c, text);
         }
-        g.state.shadow_color = (c, text);
     }
 
     /// `shadowColor`.
@@ -1335,18 +1422,11 @@ impl Context2d {
 
     // --- Image smoothing -------------------------------------------------
 
-    fn set_smoothing(&self, next: (bool, u8)) {
-        let mut g = self.g();
-        if g.state.smoothing != next {
-            g.state.smoothing = next;
-            g.op(Op::ImageSmoothing, &[next.0 as u8 as f64, next.1 as f64]);
-        }
-    }
-
     /// `imageSmoothingEnabled = v`.
     pub fn set_image_smoothing_enabled(&self, v: bool) {
-        let q = self.g().state.smoothing.1;
-        self.set_smoothing((v, q))
+        let mut g = self.g();
+        let next = (v, g.state.smoothing.1);
+        g.set_smoothing(next);
     }
 
     /// `imageSmoothingEnabled`.
@@ -1360,8 +1440,9 @@ impl Context2d {
         let Some(k) = ["low", "medium", "high"].iter().position(|n| *n == v) else {
             return;
         };
-        let e = self.g().state.smoothing.0;
-        self.set_smoothing((e, k as u8))
+        let mut g = self.g();
+        let next = (g.state.smoothing.0, k as u8);
+        g.set_smoothing(next);
     }
 
     /// `imageSmoothingQuality`.

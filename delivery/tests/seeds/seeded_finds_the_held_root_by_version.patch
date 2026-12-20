@@ -1,0 +1,12 @@
+--- a/delivery/src/store.rs
++++ b/delivery/src/store.rs
+@@ -311,7 +311,8 @@
+                         && (&root.domain, &root.channel) == (&trust.domain, &trust.channel)
+                 })
+             };
+-            let held = roots.iter().position(|r| *r == trust.root_bytes);
++            let version = |r: &&[u8]| exact_trust::parse_root(r).map(|(_, root)| root.version);
++            let held = roots.iter().position(|r| version(r) == Ok(trust.root_version));
+             let skip = held.filter(|&end| roots[..end].iter().rev().enumerate().all(earlier));
+             roots = &roots[skip.map_or(0, |end| end + 1)..];
+         }

@@ -37,7 +37,7 @@ component App
         let extra = WindowInsets {
             content: content.map(insets),
             screen: screen.map(insets),
-            frames: None,
+            ..Default::default()
         };
         assert_eq!(
             engine.resize_with_window_insets(viewport, insets(view), extra),
@@ -142,7 +142,11 @@ fn geometry_resource_tracks_adjustment_only_on_the_mounted_scroll() {
     let plan = compile(
         r#"
 type Insets = { top: number, right: number, bottom: number, left: number }
-type ScrollFact = { adjustedContentInset: Insets }
+type Rect = { x: number, y: number, width: number, height: number }
+type ScrollFact = { adjustedContentInset: Insets, frameLayoutGuide: Rect, contentLayoutGuide: Rect }
+type Guide = { contentLayoutGuide: Rect }
+type GuideBox = { scroll: Guide? }
+fn describe(r: Rect) -> string = `${r.x},${r.y},${r.width},${r.height}`
 type Box = { scroll: ScrollFact? }
 fn edges(b: Box) -> string = match b.scroll { case some(s) => `${s.adjustedContentInset.top} ${s.adjustedContentInset.right} ${s.adjustedContentInset.bottom} ${s.adjustedContentInset.left}`, case none => "absent" }
 component App
@@ -150,6 +154,7 @@ component App
   action toggle
     visible = !visible
   resource port = exactGeometry("port") as shape Box
+  resource guide = exactGeometry("port") as shape GuideBox
   resource child = exactGeometry("child") as shape Box
   view
     column
@@ -158,6 +163,8 @@ component App
           column id="child" testId="child" height=400
       text edges(port) testId="answer"
       text edges(child) testId="inside"
+      text (match port.scroll { case some(s) => describe(s.frameLayoutGuide), case none => "absent" }) testId="frame"
+      text (match guide.scroll { case some(s) => describe(s.contentLayoutGuide), case none => "absent" }) testId="extent"
       button "Toggle" press=toggle testId="toggle"
 "#,
     );
@@ -170,15 +177,22 @@ component App
     let revision = scene.header.revision;
     assert_eq!(node_text(&mut engine, &scene, "answer"), "absent");
     let mut cursor = 0;
-    let first = engine.next_scroll_geometry(&mut cursor).unwrap();
+    let (first, fields) = engine.next_scroll_geometry(&mut cursor).unwrap();
+    assert_eq!(fields, 127);
     assert_eq!((first.node, first.generation), (port.node, port.generation));
     assert!(engine.next_scroll_geometry(&mut cursor).is_none());
-    let edges = Some(SafeAreaInsets {
-        top: 58.5,
-        right: -3.,
-        bottom: 21.,
-        left: 4.25,
-    });
+    use exact_engine_api::{ScrollMeasurement, SegmentRect};
+    let measured = ScrollMeasurement {
+        frame: SegmentRect::new(-4.25, 8.5, 200., 120.),
+        content: SegmentRect::new(1., -2.5, 200., 400.5),
+        adjusted: SafeAreaInsets {
+            top: 58.5,
+            right: -3.,
+            bottom: 21.,
+            left: 4.25,
+        },
+    };
+    let edges = Some(measured);
     let stale = ContentOwnerId {
         generation: port.generation + 1,
         ..port
@@ -189,15 +203,50 @@ component App
             Verdict::Accepted
         );
     }
-    assert_eq!(
-        engine.update_scroll_geometry(revision, port, Some(insets(f32::NAN))),
-        Verdict::AppRefused
-    );
+    for invalid in [
+        ScrollMeasurement {
+            adjusted: insets(f32::NAN),
+            ..measured
+        },
+        ScrollMeasurement {
+            frame: SegmentRect::new(0., 0., -1., 0.),
+            ..measured
+        },
+        ScrollMeasurement {
+            content: SegmentRect::new(f32::INFINITY, 0., 0., 0.),
+            ..measured
+        },
+    ] {
+        assert_eq!(
+            engine.update_scroll_geometry(revision, port, Some(invalid)),
+            Verdict::AppRefused
+        );
+    }
     assert!(engine.take_revision().unwrap().is_none());
-    for (value, answer) in [
-        (edges, "58.5 -3 21 4.25"),
-        (None, "absent"),
-        (Some(insets(0.)), "0 0 0 0"),
+    let longer = ScrollMeasurement {
+        content: SegmentRect::new(1., -2.5, 200., 500.5),
+        ..measured
+    };
+    for (value, answer, frame, extent) in [
+        (
+            edges,
+            "58.5 -3 21 4.25",
+            "-4.25,8.5,200,120",
+            "1,-2.5,200,400.5",
+        ),
+        (
+            Some(longer),
+            "58.5 -3 21 4.25",
+            "-4.25,8.5,200,120",
+            "1,-2.5,200,500.5",
+        ),
+        (None, "absent", "absent", "absent"),
+        (
+            Some(ScrollMeasurement::default()),
+            "0 0 0 0",
+            "0,0,0,0",
+            "0,0,0,0",
+        ),
     ] {
         assert_eq!(
             engine.update_scroll_geometry(scene.header.revision, port, value),
@@ -206,9 +255,15 @@ component App
         sync_snapshot(&mut engine, &mut scene);
         assert_eq!(node_text(&mut engine, &scene, "answer"), answer);
         assert_eq!(
-            engine.next_projected_scroll_geometry(&mut 0),
-            Some((port, value))
+            engine.next_acknowledged_scroll_geometry(&mut 0),
+            Some((port, 127, value))
         );
+        assert_eq!(
+            engine.next_projected_scroll_geometry(&mut 0),
+            Some((port, 127, value))
+        );
+        assert_eq!(node_text(&mut engine, &scene, "frame"), frame);
+        assert_eq!(node_text(&mut engine, &scene, "extent"), extent);
         assert_eq!(node_text(&mut engine, &scene, "inside"), "absent");
         let pass = engine.viewport_layout_pass();
         assert_eq!(
@@ -230,6 +285,53 @@ component App
             Verdict::Accepted
         );
     }
+}
+
+#[test]
+fn size_only_scroll_geometry_ignores_motion_and_unrequested_adjustment() {
+    use exact_engine_api::{ScrollMeasurement, SegmentRect};
+    let plan = compile(
+        r#"
+type Size = { width: number, height: number }
+type Guides = { frameLayoutGuide: Size, contentLayoutGuide: Size }
+type Box = { scroll: Guides? }
+component App
+  resource box = exactGeometry("port") as shape Box
+  view
+    column
+      scroll id="port" testId="port" height=100
+        column height=300
+      text (match box.scroll { case some(s) => `${s.frameLayoutGuide.height},${s.contentLayoutGuide.height}`, case none => "absent" }) testId="answer"
+"#,
+    );
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(402., 874.).viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let (port, fields) = engine.next_scroll_geometry(&mut 0).unwrap();
+    assert_eq!(fields, 6);
+    let mut sample = ScrollMeasurement {
+        frame: SegmentRect::new(0., 0., 200., 100.),
+        content: SegmentRect::new(0., 0., 200., 324.25),
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.update_scroll_geometry(scene.header.revision, port, Some(sample)),
+        Verdict::Accepted
+    );
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(node_text(&mut engine, &scene, "answer"), "100,324.25");
+    sample.frame.y = 70.;
+    sample.content.x = -2.5;
+    sample.content.y = 7.;
+    sample.adjusted.top = 58.;
+    let pass = engine.viewport_layout_pass();
+    assert_eq!(
+        engine.update_scroll_geometry(scene.header.revision, port, Some(sample)),
+        Verdict::Idle
+    );
+    assert!(engine.take_revision().unwrap().is_none());
+    assert_eq!(engine.viewport_layout_pass(), pass);
 }
 
 #[test]
@@ -552,6 +654,7 @@ fn geometry_resource_rejects_unguarded_or_unknown_measurements() {
     for fields in [
         "frame: Rect",
         "size: number?",
+        "ownerSize: number?",
         "other: number?",
         "keyboard: Rect?",
         "scroll: Rect?",
@@ -816,6 +919,7 @@ component App
         content: rect,
         display: SegmentRect::new(-100., 0., 1440., 900.),
         content_safe: insets(51.),
+        page_zoom: 1.,
     };
     for (x, screen, expected) in [
         (-100., Some(0.), "88 51 44 0 -100"),
@@ -828,6 +932,7 @@ component App
             content: Some(insets(44.)),
             screen: screen.map(insets),
             frames: Some(frames),
+            ..Default::default()
         };
         assert_eq!(
             engine.resize_with_window_insets(viewport, insets(88.), extra),
@@ -984,23 +1089,33 @@ fn native_chain_document_precedes_open_and_yields_to_the_mounted_owner() {
 }
 
 #[test]
-fn vertical_bar_edge_uses_the_nearest_mounted_trait_even_at_fixed_insets() {
+fn chrome_uses_the_nearest_mounted_controller_even_at_fixed_insets() {
     use exact_core_plan::NativeBand;
     let plan = compile(
         r#"
 type Chrome = { verticalBarEdge: string?, sidebarAvailable: bool? }
 type Box = { chrome: Chrome? }
+type Edge = { verticalBarEdge: string? }
+type EdgeBox = { chrome: Edge? }
+type Sidebar = { sidebarAvailable: bool? }
+type SidebarBox = { chrome: Sidebar? }
 fn edge(b: Box) -> string = match b.chrome { case some(c) => match c.verticalBarEdge { case some(e) => e, case none => "unknown" }, case none => "absent" }
+fn sidebar(b: Box) -> string = match b.chrome { case some(c) => match c.sidebarAvailable { case some(v) => (v ? "yes" : "no"), case none => "unknown" }, case none => "absent" }
 routes nav
   home "/"
 component App
   resource box = exactGeometry("target") as shape Box
+  resource edgeOnly = exactGeometry("target") as shape EdgeBox
+  resource sidebarOnly = exactGeometry("target") as shape SidebarBox
   view
     main width="100%" height="100%"
       for page in stack(nav) key=page.id
         column position="absolute" inset=0 testId="owner" navigationKey=`${page.id}`
           column id="target" height=12 width=20
           text edge(box) testId="answer"
+          text sidebar(box) testId="sidebar"
+          text (match edgeOnly.chrome { case some(_) => "yes", case none => "no" }) testId="edgeOnly"
+          text (match sidebarOnly.chrome { case some(_) => "yes", case none => "no" }) testId="sidebarOnly"
 "#,
     );
     let sample = sample_at(402., 874.);
@@ -1025,11 +1140,17 @@ component App
         cover: 1,
         safe_area: insets(27.),
     };
-    for (edge, expected) in [
-        (0, "absent"),
-        (1, "unspecified"),
-        (3, "trailing"),
-        (2, "leading"),
+    let chrome = |edge, sidebar_available| NativeBand {
+        sidebar_available,
+        ..band(edge)
+    };
+    for (edge, sidebar, expected, availability) in [
+        (0, 0, "absent", "absent"),
+        (0, 1, "unknown", "no"),
+        (0, 2, "unknown", "yes"),
+        (1, 0, "unspecified", "unknown"),
+        (3, 2, "trailing", "yes"),
+        (2, 0, "leading", "unknown"),
     ] {
         let pass = engine.viewport_layout_pass();
         assert_eq!(
@@ -1039,15 +1160,22 @@ component App
                 None,
                 [0.; 2],
                 Default::default(),
-                &[band(edge)]
+                &[chrome(edge, sidebar)]
             ),
             Verdict::Accepted
         );
-        if edge != 0 {
+        if edge != 0 || sidebar != 0 {
             assert_eq!(engine.viewport_layout_pass(), pass);
         }
         sync_snapshot(&mut engine, &mut scene);
         assert_eq!(node_text(&mut engine, &scene, "answer"), expected);
+        assert_eq!(node_text(&mut engine, &scene, "sidebar"), availability);
+        for (id, code) in [("edgeOnly", edge), ("sidebarOnly", sidebar)] {
+            assert_eq!(
+                node_text(&mut engine, &scene, id),
+                if code == 0 { "no" } else { "yes" }
+            );
+        }
         assert_eq!(
             engine.update_controller_chain(
                 owner,
@@ -1055,13 +1183,19 @@ component App
                 None,
                 [0.; 2],
                 Default::default(),
-                &[band(edge)]
+                &[chrome(edge, sidebar)]
             ),
             Verdict::Idle
         );
     }
     for invalid in [
         vec![band(4)],
+        vec![chrome(0, 3)],
+        vec![band(0), chrome(0, 1)],
+        vec![NativeBand {
+            available: 0,
+            ..chrome(0, 2)
+        }],
         vec![band(0), band(1)],
         vec![NativeBand {
             available: 0,
@@ -1086,7 +1220,6 @@ component App
 
 #[test]
 fn mounted_view_distinguishes_readable_region_guide_and_controller_margins() {
-    use exact_engine_api::LayoutRegions;
     let plan = compile(
         r#"
 type Insets = { top: number, right: number, bottom: number, left: number }
@@ -1121,7 +1254,7 @@ component App
     sync_snapshot(&mut engine, &mut scene);
     let id = mounted(&mut engine, &scene, "mounted");
     let mut cursor = 0;
-    assert_eq!(engine.next_view_geometry(&mut cursor), Some((id, 3)));
+    assert_eq!(engine.next_view_geometry(&mut cursor), Some((id, 0b110111)));
     assert_eq!(engine.next_view_geometry(&mut cursor), None);
     let projected = node_text(&mut engine, &scene, "regions");
     assert_eq!(projected, "20 20 20");
@@ -1253,4 +1386,115 @@ component App
         );
         assert!(engine.take_revision().unwrap().is_none());
     }
+}
+
+#[test]
+fn system_scheme_and_window_edges_commit_together() {
+    let plan = compile(
+        r#"type Sample = { prefersColorScheme: string, safeAreaTop: number, prefersReducedMotion: bool }
+component App:
+  resource vp = exactViewport() as shape Sample
+  view:
+    column height="var(--exact-window-content-safe-area-inset-top, 1px)" testId="content":
+      text `${vp.prefersColorScheme}:${vp.safeAreaTop}:${vp.prefersReducedMotion}` testId="facts"
+"#,
+    );
+    let mut sample = sample_at(951., 669.);
+    let viewport = sample.viewport();
+    let mut engine = CoreEngine::new(&plan, 1, host(viewport)).unwrap();
+    sample.preferences = (1 << 17) | 1;
+    sample.keyboard_height = 75.;
+    sample.fold = duo_fold();
+    assert_eq!(engine.resize_with_sample(sample), Verdict::Accepted);
+    let mut window = WindowInsets {
+        content: Some(insets(60.)),
+        system_dark: Some(true),
+        ..Default::default()
+    };
+    sample.safe_area = insets(12.);
+    assert_eq!(
+        engine.resize_with_window_insets(viewport, sample.safe_area, window),
+        Verdict::Accepted
+    );
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(node_text(&mut engine, &scene, "facts"), "dark:12:true");
+    sample.preferences |= 16;
+    assert_eq!(engine.viewport_sample(), sample);
+    window.system_dark = Some(false);
+    let bad = WindowInsets {
+        content: Some(insets(f32::NAN)),
+        ..window
+    };
+    assert_eq!(
+        engine.resize_with_window_insets(viewport, sample.safe_area, bad),
+        Verdict::AppRefused
+    );
+    assert_eq!(engine.viewport_sample(), sample);
+    for (dark, top, expected) in [
+        (Some(false), 12., "light:12:true"),
+        (Some(true), 19., "dark:19:true"),
+        (None, 22., "dark:22:true"),
+    ] {
+        window.system_dark = dark;
+        assert_eq!(
+            engine.resize_with_window_insets(viewport, insets(top), window),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(node_text(&mut engine, &scene, "facts"), expected);
+        assert_eq!(node_frame(&mut engine, &scene, "content").3, 60.);
+        assert_eq!(
+            engine.resize_with_window_insets(viewport, insets(top), window),
+            Verdict::Idle
+        );
+        assert!(engine.take_revision().unwrap().is_none());
+    }
+}
+
+#[test]
+fn geometry_owner_size_precedes_sheet_clearance_and_window_scaling() {
+    let plan = compile(
+        r#"
+type Size = { width: number, height: number }
+type Box = { ownerSize: Size? }
+component App
+  resource box = exactGeometry("target") as shape Box
+  view
+    main width="100%" height="100%"
+      column position="absolute" inset=0 testId="owner" navigationKey="sheet"
+        column id="target" height=12 width=20
+        text (match box.ownerSize { case some(s) => `${s.width} ${s.height}`, case none => "absent" }) testId="answer"
+"#,
+    );
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(402., 874.).viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let owner = mounted(&mut engine, &scene, "owner");
+    let geometry = exact_engine_api::SheetGeometry {
+        pane: exact_engine_api::SegmentRect::new(12., 28., 288., 360.),
+        ..Default::default()
+    };
+    for width in [320., 351.5] {
+        let sample = OwnerSample {
+            width,
+            height: 400.,
+            cover: 0,
+            safe_area: insets(31.),
+        };
+        assert_eq!(
+            engine.update_sheet(owner, sample, geometry),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(
+            node_text(&mut engine, &scene, "answer"),
+            format!("{width} 400")
+        );
+    }
+    assert_eq!(engine.update_owner(owner, None), Verdict::Accepted);
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(node_text(&mut engine, &scene, "answer"), "402 874");
 }

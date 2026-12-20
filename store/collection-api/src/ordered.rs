@@ -25,7 +25,11 @@ pub type Set<K> = Map<K, ()>;
 // The web module shares the search across entry layouts. Native staging inlines its comparator.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn search(mut end: usize, compare: &dyn Fn(usize) -> Ordering) -> Result<usize, usize> {
+fn search(
+    mut end: usize,
+    #[cfg(target_arch = "wasm32")] compare: &dyn Fn(usize) -> Ordering,
+    #[cfg(not(target_arch = "wasm32"))] compare: &impl Fn(usize) -> Ordering,
+) -> Result<usize, usize> {
     let mut start = 0;
     while start < end {
         let mid = start + (end - start) / 2;
@@ -36,14 +40,6 @@ fn search(mut end: usize, compare: &dyn Fn(usize) -> Ordering) -> Result<usize, 
         }
     }
     Err(start)
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn search_slot(len: usize, compare: &dyn Fn(usize) -> Ordering) -> usize {
-    match search(len, compare) {
-        Ok(slot) | Err(slot) => slot,
-    }
 }
 
 impl<K, V> Map<K, V> {
@@ -69,7 +65,13 @@ impl<K, V> Map<K, V> {
 
     pub fn clear(&mut self) {
         self.first.clear();
+        if self.first.capacity() > LEAF_CAP {
+            self.first = Vec::new();
+        }
         self.rest.clear();
+        if self.rest.capacity() > 8 {
+            self.rest = VecDeque::new();
+        }
         self.len = 0;
     }
 
@@ -148,7 +150,7 @@ impl<K, V> Map<K, V> {
         {
             0
         } else {
-            let leaf = search_slot(self.rest.len(), &|i| {
+            let (Ok(leaf) | Err(leaf)) = search(self.rest.len(), &|i| {
                 self.rest[i].last().unwrap().0.borrow().cmp(key)
             });
             1 + leaf.min(self.rest.len() - 1)

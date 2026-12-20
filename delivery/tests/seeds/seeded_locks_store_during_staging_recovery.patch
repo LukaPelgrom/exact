@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -328,7 +328,6 @@
+@@ -375,7 +375,6 @@
              Some((transfer, Vec::new()))
          };
          let (lock, before, _) = self.lock_boot(Some(schema_version))?;
@@ -8,7 +8,7 @@
          let _fallback = if before.selection() == ActiveRelease::Staged(id) {
              if existing.is_none() {
                  return Err(Error::StaleRelease);
-@@ -337,6 +336,7 @@
+@@ -384,6 +383,7 @@
          } else {
              self.check_migration(&before, schema, schema_version)?
          };

@@ -11,6 +11,14 @@ use std::time::Instant;
 const USAGE: &str =
     "exact-apple-tool <prebuild|build> <simulator|device> [--app <name|path>] [--manifest-id] [development] [reference] [core|core-seed|tier2], prebuild host, test host, test simulator, stage device core <directory>, or launch device core <core-identifier> <core-seed-identifier>";
 
+fn unexpected(message: impl Into<String>) -> Failure {
+    Failure::usage(ids::CLI_UNEXPECTED_ARGUMENT, message)
+}
+
+fn missing(message: impl Into<String>) -> Failure {
+    Failure::usage(ids::CLI_MISSING_ARGUMENT, message)
+}
+
 enum AppTarget {
     Named(String),
     Path(String, std::path::PathBuf),
@@ -19,8 +27,7 @@ enum AppTarget {
 fn parse_app_target(raw: &str) -> Result<AppTarget> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Failure::usage(
-            ids::CLI_UNEXPECTED_ARGUMENT,
+        return Err(unexpected(
             "--app requires a non-empty app name or .contract path",
         ));
     }
@@ -36,12 +43,9 @@ fn parse_app_target(raw: &str) -> Result<AppTarget> {
         return Ok(AppTarget::Path(app_name, path.to_path_buf()));
     }
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err(Failure::usage(
-            ids::CLI_UNEXPECTED_ARGUMENT,
-            format!(
-                "invalid app name {trimmed:?}; pass an apps/<name> folder name or a .contract path"
-            ),
-        ));
+        return Err(unexpected(format!(
+            "invalid app name {trimmed:?}; pass an apps/<name> folder name or a .contract path"
+        )));
     }
     Ok(AppTarget::Named(trimmed.to_owned()))
 }
@@ -74,18 +78,13 @@ fn operation(args: &[String]) -> Result<Outcome> {
     }
     if let Some(verb @ ("pack-dev-sim" | "pack-dev-device")) = args.first().map(String::as_str) {
         let Some(out) = args.get(1) else {
-            return Err(Failure::usage(
-                ids::CLI_MISSING_ARGUMENT,
-                format!("{verb} requires an output directory: exact-apple-tool {verb} <out> [--commit <40-hex>]"),
+            return Err(missing(format!("{verb} requires an output directory: exact-apple-tool {verb} <out> [--commit <40-hex>]"),
             ));
         };
         let commit = if args.get(2).map(String::as_str) == Some("--commit") {
-            args.get(3).cloned().ok_or_else(|| {
-                Failure::usage(
-                    ids::CLI_MISSING_ARGUMENT,
-                    "--commit requires a 40-hex commit",
-                )
-            })?
+            args.get(3)
+                .cloned()
+                .ok_or_else(|| missing("--commit requires a 40-hex commit"))?
         } else {
             exact_apple_tool::run("git", &exact_apple_tool::strings(&["rev-parse", "HEAD"]))?
                 .trim()
@@ -108,46 +107,27 @@ fn operation(args: &[String]) -> Result<Outcome> {
     let simulator = match args.get(1).map(String::as_str) {
         Some("simulator") => true,
         Some("device") => false,
-        Some(other) => {
-            return Err(Failure::usage(
-                ids::CLI_UNEXPECTED_ARGUMENT,
-                format!("{other} is not a target; use {USAGE}"),
-            ))
-        }
-        None => {
-            return Err(Failure::usage(
-                ids::CLI_MISSING_ARGUMENT,
-                format!("name a target: {USAGE}"),
-            ))
-        }
+        Some(other) => return Err(unexpected(format!("{other} is not a target; use {USAGE}"))),
+        None => return Err(missing(format!("name a target: {USAGE}"))),
     };
     let verb = args.first().map(String::as_str);
     let mut app_target: Option<AppTarget> = None;
     let mut flags: Vec<&str> = Vec::new();
-    let mut i = 2;
-    while i < args.len() {
-        let arg = args[i].as_str();
+    let mut remaining = args.iter().skip(2).map(String::as_str);
+    while let Some(arg) = remaining.next() {
         if arg == "--app" {
             if verb != Some("build") {
-                return Err(Failure::usage(
-                    ids::CLI_UNEXPECTED_ARGUMENT,
-                    format!("--app is only supported with `build`; use {USAGE}"),
-                ));
+                return Err(unexpected(format!(
+                    "--app is only supported with `build`; use {USAGE}"
+                )));
             }
             if app_target.is_some() {
-                return Err(Failure::usage(
-                    ids::CLI_UNEXPECTED_ARGUMENT,
-                    "pass --app at most once",
-                ));
+                return Err(unexpected("pass --app at most once"));
             }
-            let Some(value) = args.get(i + 1) else {
-                return Err(Failure::usage(
-                    ids::CLI_MISSING_ARGUMENT,
-                    "--app requires an app name or .contract path",
-                ));
+            let Some(value) = remaining.next() else {
+                return Err(missing("--app requires an app name or .contract path"));
             };
             app_target = Some(parse_app_target(value)?);
-            i += 2;
             continue;
         }
         if ![
@@ -169,7 +149,6 @@ fn operation(args: &[String]) -> Result<Outcome> {
             ));
         }
         flags.push(arg);
-        i += 1;
     }
     if flags.contains(&"--manifest-id") {
         if verb == Some("build") && simulator && flags.len() == 2 && flags.contains(&"core") {
@@ -177,8 +156,7 @@ fn operation(args: &[String]) -> Result<Outcome> {
                 return build::outcome(&build::build_simulator_app(&name, &path)?);
             }
         }
-        return Err(Failure::usage(
-            ids::CLI_UNEXPECTED_ARGUMENT,
+        return Err(unexpected(
             "use --manifest-id with build simulator core --app <path/to/app.contract>",
         ));
     }
@@ -210,20 +188,15 @@ fn operation(args: &[String]) -> Result<Outcome> {
             // Each refuses `reference`, which builds an app with no engine.
             let product = match (named("core"), named("core-seed"), named("tier2"), app_target) {
                 (true, true, _, _) | (true, _, true, _) | (_, true, true, _) => {
-                    return Err(Failure::usage(
-                        ids::CLI_UNEXPECTED_ARGUMENT,
+                    return Err(unexpected(
                         "core, core-seed and tier2 are distinct builds; name one",
                     ))
                 }
                 (_, _, _, Some(_)) if options.reference => {
-                    return Err(Failure::usage(
-                        ids::CLI_UNEXPECTED_ARGUMENT,
-                        "--app cannot combine with reference",
-                    ))
+                    return Err(unexpected("--app cannot combine with reference"))
                 }
                 (_, _, true, Some(_)) => {
-                    return Err(Failure::usage(
-                        ids::CLI_UNEXPECTED_ARGUMENT,
+                    return Err(unexpected(
                         "tier2 builds apps/tier2-text directly; omit --app (other apps auto-promote Tier-2 when needed)",
                     ))
                 }
@@ -234,23 +207,17 @@ fn operation(args: &[String]) -> Result<Outcome> {
                 (true, false, false, Some(AppTarget::Named(name))) => {
                     build::build_app_core(options, &name)?
                 }
-                (true, false, false, Some(AppTarget::Path(name, path))) => {
-                    build::build_app_core_from(options, &name, &path)?
-                }
                 (false, true, false, Some(AppTarget::Named(name))) => {
                     build::build_app_core_seed(options, &name)?
                 }
                 (false, true, false, Some(AppTarget::Path(_, _))) => {
-                    return Err(Failure::usage(
-                        ids::CLI_UNEXPECTED_ARGUMENT,
-                        "core-seed accepts an in-tree --app <name>, not a custom path",
-                    ))
+                    return Err(unexpected("core-seed accepts an in-tree --app <name>, not a custom path"))
                 }
                 (false, false, false, Some(AppTarget::Named(name))) => {
                     build::build_app(options, &name)?
                 }
-                (false, false, false, Some(AppTarget::Path(name, path))) => {
-                    build::build_app_from(options, &name, &path)?
+                (core, false, false, Some(AppTarget::Path(name, path))) => {
+                    build::build_path(options, &name, &path, core)?
                 }
             };
             build::outcome(&product)

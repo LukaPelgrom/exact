@@ -80,7 +80,8 @@
       ],
       "linkUnit": "exact_pkg_photos_library",
       "targetRefusals": {
-        "android": "Android serves the system photo picker only; library access has no Android adapter."
+        "android": "Android serves the system photo picker only; library access has no Android adapter.",
+        "web": "The web cannot run `queryLibrary`. Use `pickMedia` to let the user choose photos or videos."
       },
       "usageDescriptions": [
         "NSPhotoLibraryUsageDescription"

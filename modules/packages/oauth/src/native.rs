@@ -614,7 +614,7 @@ impl<E: OAuthEdge> OAuthNativeHost<E> {
         let fresh = outcome.map_err(|err| map_oauth_error(err, door, coords, flight.request_id))?;
         let stored = self
             .client
-            .store_tokens(fresh, None, self.now_unix_secs)
+            .store_refreshed_tokens(fresh, self.now_unix_secs)
             .map_err(|err| map_oauth_error(err, door, coords, flight.request_id))?;
         self.last_refreshed_epoch = Some(stored.rotation_epoch);
         let value = json!({

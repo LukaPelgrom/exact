@@ -17,25 +17,27 @@ private struct MacDesign {
       return
     }
     var result: [(UInt32, CTFont)] = [(100, face(100))]
-    for step in 2...9 {
-      let weight = UInt32(step * 100)
-      let next = face(weight)
-      let name = CTFontCopyPostScriptName(next) as String
-      if CTFontCopyPostScriptName(result.last!.1) as String == name { continue }
-      // Fixed-pitch advances are constant between adjacent weights.
-      var low = family == 6 ? weight - 50 : weight - 99
-      if family != 6 {
-        var high = weight
-        while low < high {
-          let mid = (low + high) / 2
-          if CTFontCopyPostScriptName(face(mid)) as String == name {
-            high = mid
-          } else {
-            low = mid + 1
+    autoreleasepool {
+      for step in 2...9 {
+        let weight = UInt32(step * 100)
+        let next = face(weight)
+        let name = CTFontCopyPostScriptName(next) as String
+        if CTFontCopyPostScriptName(result.last!.1) as String == name { continue }
+        // Fixed-pitch advances are constant between adjacent weights.
+        var low = family == 6 ? weight - 50 : weight - 99
+        if family != 6 {
+          var high = weight
+          while low < high {
+            let mid = (low + high) / 2
+            if CTFontCopyPostScriptName(face(mid)) as String == name {
+              high = mid
+            } else {
+              low = mid + 1
+            }
           }
         }
+        result.append((low, next))
       }
-      result.append((low, next))
     }
     stops = result
   }

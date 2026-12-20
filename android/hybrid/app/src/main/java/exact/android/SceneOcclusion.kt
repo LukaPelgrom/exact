@@ -2,6 +2,9 @@ package exact.android
 
 import android.graphics.Matrix
 
+internal fun SceneState.hasOpaqueBackground(node: SceneNode, threshold: Int): Boolean =
+    (node.bgColor ushr 24) >= threshold || (EXACT_GRADIENTS_ENABLED && gradients.isOpaque(node.id))
+
 /**
  * Whether a later opaque sibling of [id] or of one of its ancestors (or an opaque node
  * within four levels of one) covers the rectangle `[l, t, r, b]` in view dp: a pushed
@@ -200,8 +203,9 @@ internal fun SceneState.coveredByLaterSiblingWithScanner(
                 parentMatrix.preScale(gt.scale, gt.scale, cur.shownWidth * 0.5f, curH * 0.5f)
             }
         }
-        if (cur.isScrollable && (cur.scrollX != 0f || cur.scrollY != 0f)) {
-            parentMatrix.preTranslate(-cur.scrollX, -cur.scrollY)
+        if (cur.isScrollable) {
+            val scrollY = shownScrollY(cur)
+            if (cur.scrollX != 0f || scrollY != 0f) parentMatrix.preTranslate(-cur.scrollX, -scrollY)
         }
     }
     return false
@@ -270,13 +274,13 @@ private fun SceneState.subtreeCovers(
     if (skipInert && !hasActiveModal) return false
     val solid = !skipInert && (!requirePointerOpaque || !n.isPointerNone) && if (strictOpaqueUnrounded) {
         n.kind != KIND_VIDEO &&
-            (n.bgColor ushr 24) == 255 &&
+            hasOpaqueBackground(n, 255) &&
             n.radiusTL <= 0f &&
             n.radiusTR <= 0f &&
             n.radiusBR <= 0f &&
             n.radiusBL <= 0f
     } else {
-        (n.bgColor ushr 24) >= OPAQUE_ALPHA_THRESHOLD
+        hasOpaqueBackground(n, OPAQUE_ALPHA_THRESHOLD)
     }
     val maxNonInertDepth = if (EXACT_NATIVE_VIEWS_ENABLED && (forAccessibility || strictOpaqueUnrounded)) {
         MAX_SCENE_DEPTH
@@ -356,8 +360,9 @@ private fun SceneState.subtreeCovers(
     ) {
         return false
     }
-    if (n.isScrollable && (n.scrollX != 0f || n.scrollY != 0f)) {
-        nodeMatrix.preTranslate(-n.scrollX, -n.scrollY)
+    if (n.isScrollable) {
+        val scrollY = shownScrollY(n)
+        if (n.scrollX != 0f || scrollY != 0f) nodeMatrix.preTranslate(-n.scrollX, -scrollY)
     }
     val nextNonInertDepth = if (skipInert) nonInertDepth else nonInertDepth + 1
     for (c in n.children) {

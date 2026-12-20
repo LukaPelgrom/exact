@@ -4,6 +4,7 @@ import UIKit
 enum SceneTable: UInt32 {
   case chrome = 1
   case chromeitem = 2
+  case node = 6
   case covered = 3
   case paint = 4
   case textcolour = 5
@@ -45,6 +46,8 @@ struct ExactSceneChrome {
   var title_weight: UInt32 = 0
   var subtitle: UInt32 = 0
 }
+
+struct ExactSceneRemoval { let table: UInt32, key: UInt64 }
 
 struct ExactSceneChromeItem {
   var node: UInt32
@@ -148,6 +151,7 @@ final class Snapshot {
     switch table {
     case .chrome: return chromes[id] as? T
     case .chromeitem: return chromeItems[id] as? T
+    case .node: return node(id) as? T
     case .covered: return covered[id] as? T
     case .textcolour: return colours[id] as? T
     case .paint: return paints[id] as? T
@@ -163,7 +167,7 @@ final class SessionView: UIView {
   var snapshot: Snapshot?
   var mountedRoots: [UInt32] = []
   func mount(
-    _ id: UInt32, ordering: Bool, tail: Bool, framing: Bool, skipOrder: Bool,
+    _ id: UInt32, ordering: Bool, tail: Bool, framing: Bool,
     lastView: inout [ObjectIdentifier: UIView], lastLayer: inout [ObjectIdentifier: CALayer]
   ) -> Bool { false }
   var viewportOutlet: UInt32? = 1
@@ -174,6 +178,12 @@ final class SessionView: UIView {
   var entriesByOutlet: [UInt32: [ExactSceneEntry]] = [:]
   var pressed: [(UInt32, UInt32)] = []
   var glassItems = Set<UInt32>()
+  var projectedSubtitles: [String?] = []
+  var projectedButton: String?
+  var projectedTint: UIColor?
+  var projectedBadge = false
+  var modal: ExactSceneEntry?
+  weak var projectedModal: UIViewController?
 
   func packedColour(_ light: UInt32, _ dark: UInt32) -> UIColor {
     light == 0x0000_ffff ? .blue : .red
@@ -184,7 +194,7 @@ final class SessionView: UIView {
   func entryGroups() -> [UInt32: [ExactSceneEntry]] { entriesByOutlet }
   func modalEntryGroups() -> [(
     group: UInt32, outlet: UInt32, presentation: Int, entries: [ExactSceneEntry]
-  )] { [] }
+  )] { modal.map { [(9, 1, 0, [$0])] } ?? [] }
   func splitColumnNav(_ outlet: UInt32, _ col: UInt32) -> UINavigationController? { nil }
   func allowZeroScrollSeed() -> Bool { false }
   func worked(_ name: String, _ id: UInt32) {}
@@ -242,6 +252,8 @@ struct ChromeBarItemsMain {
       ExactSceneEntry(visit: 2, node: 20, outlet: 1, column: 0),
     ]
 
+    snap.entries = session.entriesByOutlet[1]!
+
     // Detail route (node 20) has header (node 21) -> [leading 22, trailing 23 ("Restore"), trailing 24 (gear)]
     let headerView = UIView()
     session.views[21] = headerView
@@ -277,8 +289,6 @@ struct ChromeBarItemsMain {
     check(headerView.isHidden, "authored header view must be hidden when covered by native bar")
     check(detailVC.title == "Detail", "native title must match header heading")
 
-    checkTitles(session, nav.navigationBar, detailVC.navigationItem)
-
     // Leading item supplements Back button.
     check(
       detailVC.navigationItem.leftItemsSupplementBackButton,
@@ -287,6 +297,20 @@ struct ChromeBarItemsMain {
     check(
       leftItems.count == 1 && leftItems[0].title == "Edit",
       "expected 1 leading item 'Edit', got \(leftItems.count)")
+
+    checkTitles(session, nav.navigationBar, detailVC.navigationItem)
+
+    let sheet = UIViewController()
+    session.controllers[3] = sheet
+    session.modals.navigation[9] = UINavigationController(rootViewController: sheet)
+    session.modal = ExactSceneEntry(visit: 3, node: 30, outlet: 1, column: 0)
+    snap.entries.append(session.modal!)
+    session.applyModalChrome()
+    check(session.projectedModal === sheet, "module missed a modal route")
+    snap.entries.removeLast()
+    session.modal = nil
+    session.modals.navigation[9] = nil
+    session.controllers[3] = nil
 
     // Trailing items preserve left-to-right visual order via UIKit rightBarButtonItems reversal:
     // index 0 is rightmost (Settings gear), index 1 is to its left (Restore).
@@ -319,13 +343,16 @@ struct ChromeBarItemsMain {
     )
 
     snap.colours[24] = ExactSceneTextColour(light: 0x0000_ffff, dark: 0xff00_00ff)
-    session.refreshChromeItemTints([24])
+    snap.chromes[20]?.subtitle = 31
+    snap.subtitles[31] = "Tint"
+    session.applyNavigationChrome(changed: true, coverage: [], touched: [24, 31])
     check(
       detailVC.navigationItem.rightBarButtonItems?[0] === gear
         && gear.tintColor?.resolvedColor(with: light) == UIColor.blue,
       "foreground change missed or replaced the symbol item")
+    check(session.projectedTint == .blue, "module saw the previous tint")
     snap.colours[24] = nil
-    session.refreshChromeItemTints([24])
+    session.applyNavigationChrome(changed: false, coverage: [], touched: [24])
     check(gear.tintColor == nil, "removed foreground must restore UIKit tint")
 
     // Test identifier updates propagate live onto projected UIBarButtonItems after apply.
@@ -350,6 +377,7 @@ struct ChromeBarItemsMain {
       "ineligible target must NOT dispatch press"
     )
 
+    let pendingSettings = gear.primaryAction
     // Scoped itemRoutes update updates only the affected route's buttons without changed=true.
     snap.store.texts[(UInt64(SceneTable.chromeitem.rawValue) << 32) | 23] = "9:Restoring0:0:"
     session.applyNavigationChrome(changed: false, coverage: [], itemRoutes: [20])
@@ -357,6 +385,13 @@ struct ChromeBarItemsMain {
       detailVC.navigationItem.rightBarButtonItems?[1].title == "Restoring",
       "scoped itemRoutes update must update Restore title to Restoring"
     )
+
+    pendingSettings?.performWithSender(nil, target: nil)
+    check(
+      detailVC.navigationItem.rightBarButtonItem === gear && gear.image != nil
+        && session.pressed.count == 2 && session.pressed.last?.0 == 24,
+      "sibling edit interrupted the Settings action")
+    session.pressed.removeLast()
 
     // An outstanding action cannot acquire a new target when the same face is rebound.
     snap.blockedTargets.remove(23)
@@ -449,9 +484,16 @@ struct ChromeBarItemsMain {
     refreshChromeBadges(session, [26], [22, 25])
     check(first != nil && first != profile.image?.pngData(), "updated badge initial did not draw")
     snap.paints.removeValue(forKey: 25)
-    refreshChromeBadges(session, [25], [22])
+    snap.subtitles[31] = "No badge"
+    session.projectedSubtitles.removeAll()
+    session.applyNavigationChrome(changed: false, coverage: [], touched: [25, 31], ancestors: [22])
     check(
       profile.image == nil && profile.title == "Profile", "removed badge retained a stale image")
+    if #available(iOS 26, *) {
+      check(
+        session.projectedSubtitles == ["No badge"] && session.projectedButton == "Profile"
+          && !session.projectedBadge, "module saw a stale badge")
+    }
     if #available(iOS 26, *) {
       session.glassItems.remove(22)
       refreshChromeBadges(session, [22], [])

@@ -1,10 +1,22 @@
-//! The resident session (LLP 1172.025 A2, A7): one engine per app and worktree, the journal
+//! The resident session (LLP 1172.025 A2, A7): at most one engine per app and worktree, the journal
 //! of the external events it was given, and the work it released that is not yet answered.
 //! Clients attach over a socket, act and detach; nothing is rebuilt between them.
 //!
 //! Everything mutable a session creates lives under its directory, except its socket, and
 //! nothing is process-wide: two sessions run in one process.
 #![forbid(unsafe_code)]
+
+/// Reclaim excess heap capacity from truncated vectors at or below a quarter full.
+macro_rules! shrink {
+    ($($v:expr),+ $(,)?) => {
+        $({
+            let v = &mut $v;
+            if v.capacity() > 32 && v.len() * 4 <= v.capacity() {
+                v.shrink_to(v.len().max(16));
+            }
+        })+
+    };
+}
 
 /// A closure that takes one kind of answer out of a reply and hands back any other.
 macro_rules! pick {
@@ -58,14 +70,11 @@ use directories::{canonical_destination, ignore_session_root, socket_at, under_s
 pub use directories::{default_dir, id, socket};
 pub use hosts::Hosts;
 use startup::{app_calls, start_chosen};
-pub use startup::{start_app, start_app_verifying, start_app_with_data};
+pub use startup::{start_app, start_app_verifying, start_app_with_data, start_web};
 use test_driver::CompileMode;
-/// What serves `verify` (LLP 1172.025 A8): given the app's directory and the walk's depth and
-/// states, the receipt as a handle's verdict. It
-/// is given nothing of the session's own state, so a walk cannot move its checkpoint.
-/// `exact-session` links the walk; a session started without one refuses `verify` by name.
-pub type Verifier =
-    Arc<dyn Fn(&Path, Option<u32>, Option<u64>, Option<String>) -> api::OpenVerdict + Send + Sync>;
+/// The verifier receives only the app directory and request so the walk cannot
+/// move the session's checkpoint (LLP 1172.025 A8).
+pub type Verifier = Arc<dyn Fn(&Path, api::VerifyRequest) -> api::OpenVerdict + Send + Sync>;
 
 /// A carrier bound to one app; `Hosts::carrier` uses the shared host launch type.
 pub type Launch = Box<dyn Fn(&Path) -> Result<Box<dyn exact_session_host::Host>, String> + Send>;
@@ -74,7 +83,7 @@ pub use exact_session_api as api;
 
 use api::{send, Code, Op, Refused, Reply, Request};
 use exact_core_engine::{Compiled, CoreEngine};
-use exact_engine_api::{Arrival, Call, Calls, Engine, Event, Verdict};
+use exact_engine_api::{Arrival, Call, Calls, Engine, Event, TestClock, Verdict, ViewportSample};
 use exact_scene::{Side, Tables, TextColour};
 use exact_style::StyleRead;
 use std::collections::BTreeMap;
@@ -108,39 +117,45 @@ pub fn copy_app(from: &Path, to: &Path) -> io::Result<()> {
 /// revision and no checkpoint. The session reads a style on its own engine from it, as a
 /// host reads one from the scene it presents (LLP 1172.025 A2a).
 pub trait Resolved {
-    fn state(&self, paths: &[String]) -> Result<Vec<String>, String>;
-    fn state_schema(&self) -> Result<String, String>;
     /// Ordinary and collection-backed sessions read the same committed engine state.
-    fn read_engine(&self) -> Result<&CoreEngine, String> {
-        Err("this session cannot read the core engine".into())
+    fn read_engine(&self) -> &CoreEngine;
+    fn state(&self, paths: &[String]) -> Result<Vec<String>, String> {
+        self.read_engine().state(paths)
+    }
+    fn state_schema(&self) -> Result<String, String> {
+        self.read_engine().state_schema()
     }
     fn test_value(&self, path: &str) -> Result<api::TestValue, String> {
-        test_value::read(self.read_engine()?, path)
+        test_value::read(self.read_engine(), path)
     }
     fn test_matches(&self, path: &str, comparison: &api::TestComparison) -> Result<(), String> {
-        test_value::compare(self.read_engine()?, path, comparison)
+        test_value::compare(self.read_engine(), path, comparison)
     }
     fn test_failure(&self, work: &state::Seen) -> Result<Option<api::TestFailure>, String> {
-        Ok(test_value::failure(self.read_engine()?, work))
+        Ok(test_value::failure(self.read_engine(), work))
     }
-    fn screen(&self) -> Result<Vec<String>, String>;
+    fn screen(&self) -> Result<Vec<String>, String> {
+        self.read_engine().screen()
+    }
     fn test_focus(&self) -> Result<Option<u32>, String> {
-        Ok(self.read_engine()?.authored_focus())
+        Ok(self.read_engine().authored_focus())
     }
     /// Read a mounted drag source without initiating a gesture.
     fn drag_offer(&self, node: u32) -> Result<Vec<exact_core_engine::Offered>, String> {
-        self.read_engine()?.offered(node)
+        self.read_engine().offered(node)
     }
     /// The controls with this accessible name that a person could press now.
     fn named(&self, name: &str) -> Result<Vec<u32>, String> {
-        self.read_engine()?.named_controls(name)
+        self.read_engine().named_controls(name)
     }
     /// The scene as a whole snapshot would carry it; none before the app has a root.
-    fn resolved(&self) -> Result<Option<Tables>, String>;
+    fn resolved(&self) -> Result<Option<Tables>, String> {
+        self.read_engine().walk()
+    }
     /// How far each scrolled container's content has travelled across and down, by node.
     /// The scene holds no offset, and a hostless session has no platform to ask.
     fn scroll_offsets(&self) -> Vec<(u32, [f64; 2])> {
-        Vec::new()
+        self.read_engine().scroll_offsets()
     }
     fn style_trace(
         &mut self,
@@ -151,10 +166,15 @@ pub trait Resolved {
 
 /// An engine's app calls (LLP 1172.005 E20), which the session asks its carrier.
 pub trait Carries: Engine {
+    /// Change one host fact for an authored test.
+    fn test_preference(&mut self, name: &str, value: &str) -> Verdict;
     /// Drain the calls released since the last drain.
     fn take_calls(&mut self) -> Vec<Call<Self::Capability>>;
     /// Dispatch a development carrier's typing and report the accepting field's policy.
     fn dispatch_type(&mut self, test_id: &str, text: String) -> Result<Option<bool>, Verdict>;
+    fn test_clock(&mut self, step: TestClock) -> Result<Option<TestClock>, String>;
+    /// Commit an authored size, fold and safe area in one layout transaction.
+    fn test_viewport(&mut self, sample: ViewportSample) -> Verdict;
     /// Execute an ordinary journaled event and restore its original recording.
     fn replay_event(
         &mut self,
@@ -217,6 +237,18 @@ pub trait Carries: Engine {
 }
 
 impl Carries for CoreEngine {
+    fn test_clock(&mut self, step: TestClock) -> Result<Option<TestClock>, String> {
+        CoreEngine::test_clock(self, step)
+    }
+
+    fn test_preference(&mut self, name: &str, value: &str) -> Verdict {
+        CoreEngine::test_preference(self, name, value)
+    }
+
+    fn test_viewport(&mut self, sample: ViewportSample) -> Verdict {
+        self.resize_with_sample(sample)
+    }
+
     fn dispatch_type(&mut self, test_id: &str, text: String) -> Result<Option<bool>, Verdict> {
         self.type_from_host(test_id, text)
     }
@@ -290,24 +322,8 @@ impl Resolved for CoreEngine {
     ) -> Result<exact_style_api::StyleTrace, String> {
         StyleRead::style_trace(self, node, property)
     }
-    fn state(&self, paths: &[String]) -> Result<Vec<String>, String> {
-        CoreEngine::state(self, paths)
-    }
-    fn state_schema(&self) -> Result<String, String> {
-        CoreEngine::state_schema(self)
-    }
-    fn read_engine(&self) -> Result<&CoreEngine, String> {
-        Ok(self)
-    }
-    fn screen(&self) -> Result<Vec<String>, String> {
-        CoreEngine::screen(self)
-    }
-
-    fn resolved(&self) -> Result<Option<Tables>, String> {
-        self.walk()
-    }
-    fn scroll_offsets(&self) -> Vec<(u32, [f64; 2])> {
-        CoreEngine::scroll_offsets(self)
+    fn read_engine(&self) -> &CoreEngine {
+        self
     }
 }
 
@@ -335,11 +351,30 @@ pub fn resolved(scene: &Tables, node: u32, property: &str) -> Result<Option<Stri
     }
 }
 
+fn fnv1a(start: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(start, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// FNV-1a, continued from `from` (zero starts it).
 pub(crate) fn digest(from: u64, bytes: &[u8]) -> u64 {
     const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    let start = if from == 0 { BASIS } else { from };
-    (bytes.iter()).fold(start, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
+    fnv1a(if from == 0 { BASIS } else { from }, bytes)
+}
+
+/// FNV-1a over formatted text without allocating an intermediate `String`.
+pub(crate) fn digest_fmt(from: u64, args: std::fmt::Arguments<'_>) -> u64 {
+    struct Hasher(u64);
+    impl std::fmt::Write for Hasher {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = fnv1a(self.0, s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut hasher = Hasher(digest(from, b""));
+    std::fmt::Write::write_fmt(&mut hasher, args).expect("writing to the digest cannot fail");
+    hasher.0
 }
 
 pub enum Started {
@@ -392,13 +427,7 @@ where
 
 /// Start a private engine session for the interim host.
 #[doc(hidden)]
-pub fn embed<E, F>(dir: &Path, make: F) -> Result<Started, String>
-where
-    E: Carries + Resolved + Provenance + 'static,
-    F: Fn() -> Result<E, String> + Send + 'static,
-{
-    start_in(dir, make, Hosts::default())
-}
+pub use start as embed;
 
 /// Start a session holding the hosts `hosts` launches. Under `<app>/.exact`, it acts for
 /// `<app>` and keeps the design file its edits write so it can restore earlier checkpoints.
@@ -407,19 +436,11 @@ where
     E: Carries + Resolved + Provenance + 'static,
     F: Fn() -> Result<E, String> + Send + 'static,
 {
-    start_in(dir, make, hosts)
-}
-
-fn start_in<E, F>(dir: &Path, make: F, hosts: Hosts) -> Result<Started, String>
-where
-    E: Carries + Resolved + Provenance + 'static,
-    F: Fn() -> Result<E, String> + Send + 'static,
-{
     let app = dir
         .parent()
         .filter(|p| p.ends_with(".exact"))
         .and_then(Path::parent);
-    start_engine(app, dir, make, hosts)
+    start_for(app, dir, make, hosts)
 }
 
 /// Start with an explicit app, independently of where the session keeps its state.
@@ -433,29 +454,12 @@ where
     E: Carries + Resolved + Provenance + 'static,
     F: Fn() -> Result<E, String> + Send + 'static,
 {
-    start_engine(app, dir, make, hosts)
-}
-
-fn start_engine<E, F>(
-    app: Option<&Path>,
-    dir: &Path,
-    make: F,
-    hosts: Hosts,
-) -> Result<Started, String>
-where
-    E: Carries + Resolved + Provenance + 'static,
-    F: Fn() -> Result<E, String> + Send + 'static,
-{
     begin(app, dir, hosts, move |begun, ready| {
-        if let Err(why) = begun.prepare_dir() {
-            return drop(ready.send(Err(why)));
-        }
-        let engine = match make() {
-            Ok(engine) => engine,
-            Err(e) => return ready.send(Err(e)).unwrap_or(()),
-        };
-        let _ = ready.send(Ok(()));
-        begun.run(engine, Box::new(make), None)
+        let live = begun
+            .prepare_dir()
+            .and_then(|()| make())
+            .map(|engine| begun.live(engine, Box::new(make), None));
+        begun.started(ready, live);
     })
 }
 
@@ -488,40 +492,115 @@ impl Begun {
         .map_err(|error| format!("{}: {error}", self.dir.display()))
     }
 
-    fn run<E: Carries + Resolved + Provenance>(
-        self,
+    fn live<E: Carries + Resolved + Provenance + 'static>(
+        &self,
         engine: E,
         make: Box<dyn Fn() -> Result<E, String>>,
         carried: Option<carried::Hostless>,
-    ) {
-        let Begun {
-            app,
-            verifier,
-            test_faults,
-            compile_mode: _,
-            dir,
-            hosts,
-            inbox,
-            ending,
-            tell,
-        } = self;
-        let app = app.as_deref();
-        let board_config = (dir.join("board"), hosts.clone());
-        let hosts = hosts::Running::new(hosts, &dir, app, Some(tell));
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-        let mut state = state::State::new(engine, make, app, name.unwrap_or_default());
-        if let Some(faults) = &test_faults {
-            state.enable_test_work(faults.lock().watch_failures);
+    ) -> Live {
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        let mut state = state::State::new(engine, make, self.app.as_deref(), name.into_owned());
+        if let Some(faults) = &self.test_faults {
+            state.enable_test_work(&faults.lock());
         }
-        state.board_config = Some(board_config);
-        let closing = serve(state, (hosts, verifier), inbox, carried, test_faults);
-        drop(ending);
-        // A close leaves nothing of the session's: its hosts' directories went as each
-        // closed, and the socket with `ending`. Anything else here is not the session's.
-        if let Some((close, reply)) = closing {
-            let _ = std::fs::remove_dir(&dir);
-            close.answer(reply);
+        state.board_config = Some((self.dir.join("board"), self.hosts.clone()));
+        Box::new(Local {
+            state,
+            carried,
+            key: 0,
+        })
+    }
+
+    fn started(self, ready: Ready, local: Result<Live, String>) {
+        let _ = ready.send(local.as_ref().map(|_| ()).map_err(Clone::clone));
+        if let Ok(live) = local {
+            serve(self, Some(live), None);
         }
+    }
+}
+
+// Only engine work crosses this boundary. The first such request selects
+// ordinary or collection storage without replacing the resident or its hosts.
+type Live = Box<dyn SessionEngine>;
+type Deferred = dyn Fn(&Begun) -> Result<Live, String>;
+
+trait SessionEngine {
+    fn turns(&self) -> u64;
+    fn checkpoint(&self) -> String;
+    fn fixed(&self) -> Option<&'static str>;
+    fn handle(&mut self, op: Op) -> Result<api::Answer, Refused>;
+    fn admit_wait(&mut self, until: &api::Until) -> Result<(), Refused>;
+    fn release_data(&mut self, until: &api::Until, faults: &test_faults::Faults);
+    fn holds(&mut self, until: &api::Until) -> Result<String, String>;
+    fn wake(&mut self, msg: Msg);
+    fn settle(&mut self, faults: Option<&test_faults::Faults>) -> bool;
+    fn close_board(&mut self);
+    fn end(&mut self) -> api::Ended;
+}
+
+struct Local<E: Engine> {
+    state: state::State<E>,
+    carried: Option<carried::Hostless>,
+    key: u64,
+}
+
+impl<E: Carries + Resolved + Provenance> SessionEngine for Local<E> {
+    fn turns(&self) -> u64 {
+        self.state.turns()
+    }
+    fn checkpoint(&self) -> String {
+        self.state.checkpoint()
+    }
+    fn fixed(&self) -> Option<&'static str> {
+        self.state.engine.fixed()
+    }
+    fn handle(&mut self, op: Op) -> Result<api::Answer, Refused> {
+        self.state.handle(op)
+    }
+    fn admit_wait(&mut self, until: &api::Until) -> Result<(), Refused> {
+        match until {
+            api::Until::TestState { path, .. } => self
+                .state
+                .observe_test_value(path)
+                .map(drop)
+                .map_err(|e| Refused::new(Code::Malformed, e)),
+            api::Until::State { read, .. } => self
+                .state
+                .check_state_schema(read)
+                .map_err(|e| Refused::new(Code::Busy, e)),
+            _ => Ok(()),
+        }
+    }
+    fn release_data(&mut self, until: &api::Until, faults: &test_faults::Faults) {
+        self.state.release_data(until, faults);
+    }
+    fn holds(&mut self, until: &api::Until) -> Result<String, String> {
+        self.state.holds(until)
+    }
+    fn wake(&mut self, msg: Msg) {
+        if matches!(msg, Msg::Collected) {
+            self.state.collected();
+        } else if let Some(carried) = self.carried.as_mut() {
+            carried.begin_pump(true);
+            for ((epoch, ticket), reply) in carried.receive(Duration::ZERO) {
+                self.state.called(epoch, ticket, reply);
+            }
+            carried.arm(false);
+        }
+    }
+    fn settle(&mut self, faults: Option<&test_faults::Faults>) -> bool {
+        ask(&mut self.state, &mut self.carried, &mut self.key, faults);
+        !self.state.waiting_for_calls()
+    }
+    fn close_board(&mut self) {
+        drop(self.state.board.take());
+        if let Some((dir, _)) = &self.state.board_config {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    fn end(&mut self) -> api::Ended {
+        drop(self.carried.take());
+        self.state.engine.end()
     }
 }
 
@@ -715,12 +794,11 @@ fn connection(
         let _ = send(&mut out, &refused(0, Code::Closed, CLOSED));
         return;
     }
-    let (mut lines, mut next) = (BufReader::new(stream), 1);
+    let (mut lines, mut next, mut line) = (BufReader::new(stream), 1, String::new());
     loop {
-        let mut line = String::new();
-        match lines.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        line.clear();
+        if !matches!(lines.read_line(&mut line), Ok(1..)) {
+            return;
         }
         let (seq, op) = match serde_json::from_str::<Request>(&line) {
             Err(e) => (0, Err((Code::Malformed, format!("not a request: {e}")))),
@@ -739,19 +817,20 @@ fn connection(
                 (r.seq, Ok(r.op))
             }
         };
+        if line.capacity() > 64 * 1024 {
+            line = String::new();
+        }
         let op = op.map_err(|(code, message)| Refused { code, message });
         let (tell, told) = mpsc::channel();
         let call = Msg::Call(seq, op, tell);
-        let sent = if let Some(paint) = paint {
-            paint.send(calls, call)
-        } else {
-            calls.send(call)
+        let sent = match paint {
+            Some(p) => p.send(calls, call),
+            None => calls.send(call),
         };
-        let reply = match sent {
-            Ok(()) => told.recv().ok(),
-            Err(_) => None,
-        };
-        let reply = reply.unwrap_or_else(|| refused(seq, Code::Closed, CLOSED));
+        let reply = sent
+            .ok()
+            .and_then(|()| told.recv().ok())
+            .unwrap_or_else(|| refused(seq, Code::Closed, CLOSED));
         if send(&mut out, &reply).is_err() {
             return;
         }
@@ -794,12 +873,11 @@ fn close_connection(seq: u64, mut out: UnixStream, stream: UnixStream, calls: &m
         written,
         stream,
     };
-    let reply = if calls.send(Msg::Close(close)).is_ok() {
-        told.recv().ok()
-    } else {
-        None
-    };
-    let reply = reply.unwrap_or_else(|| refused(seq, Code::Closed, CLOSED));
+    let reply = calls
+        .send(Msg::Close(close))
+        .ok()
+        .and_then(|()| told.recv().ok())
+        .unwrap_or_else(|| refused(seq, Code::Closed, CLOSED));
     #[cfg(test)]
     if matches!(
         reply.result,
@@ -839,19 +917,37 @@ struct Held {
     tell: mpsc::Sender<Reply>,
 }
 
+fn engine_checkpoint(local: &Option<Live>) -> String {
+    local
+        .as_ref()
+        .map_or_else(|| api::checkpoint(0, digest(0, b"")), |s| s.checkpoint())
+}
+
+fn is_web(name: &str) -> bool {
+    name.split('#').next() == Some("web")
+}
+
+fn work_checkpoint(local: &Option<Live>, hosts: &hosts::Running, host: &str) -> String {
+    if is_web(host) {
+        hosts.checkpoint(host)
+    } else {
+        engine_checkpoint(local)
+    }
+}
+
 /// The session's one thread that touches the engine.
-/// Returns the reply to the request that closed it, to give once the socket is gone.
-fn serve<E: Carries + Resolved + Provenance>(
-    mut state: state::State<E>,
-    (mut hosts, verifier): (hosts::Running, Option<Verifier>),
-    inbox: mpsc::Receiver<Msg>,
-    mut carried: Option<carried::Hostless>,
-    test_faults: Option<test_faults::Faults>,
-) -> Option<(Closing, Reply)> {
+fn serve(begun: Begun, mut local: Option<Live>, demand: Option<&Deferred>) {
+    let inbox = &begun.inbox;
+    let mut hosts = hosts::Running::new(
+        begun.hosts.clone(),
+        &begun.dir,
+        begun.app.as_deref(),
+        Some(begun.tell.clone()),
+    );
+    let turns = |local: &Option<Live>| local.as_ref().map_or(0, |s| s.turns());
     let (mut waiting, mut streams, mut closing) = (Vec::<Waiting>::new(), BTreeMap::new(), None);
     let mut handles = handles::Handles::default();
     let mut held = Vec::<Held>::new();
-    let mut carrier_key = 0;
     let reply = |checkpoint: String, seq, result| Reply {
         seq,
         checkpoint,
@@ -862,10 +958,37 @@ fn serve<E: Carries + Resolved + Provenance>(
             .chain(held.iter().map(|h| h.by))
             .chain(handles.deadline())
             .min();
-        let before = (state.turns(), hosts.sent);
+        let before = (turns(&local), hosts.sent);
+        let mut response = None;
         let msg = match soonest {
             Some(by) => inbox.recv_timeout(by.saturating_duration_since(Instant::now())),
             None => inbox.recv().map_err(|_| Woke::Disconnected),
+        };
+        if let Ok(Msg::Call(seq, Ok(op), tell)) = &msg {
+            if local.is_none()
+                && handles::Handles::target(op).is_none()
+                && !matches!(op, Op::Handles | Op::WaitHandle { .. })
+            {
+                match demand.expect("deferred engine")(&begun) {
+                    Ok(engine) => local = Some(engine),
+                    Err(why) => {
+                        let error = Refused::new(
+                            Code::Engine,
+                            format!("the hostless engine refused the app: {why}"),
+                        );
+                        let _ = tell.send(reply(String::new(), *seq, Err(error)));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let checkpoint = |host: &str| work_checkpoint(&local, &hosts, host);
+        let fixed = || {
+            local
+                .as_ref()
+                .and_then(|s| s.fixed())
+                .map(|why| Refused::new(Code::EditRefused, why))
         };
         match msg {
             Ok(Msg::Opened(handle, task, verdict, finished)) => {
@@ -875,65 +998,44 @@ fn serve<E: Carries + Resolved + Provenance>(
             Ok(Msg::Verified(handle, verdict, finished)) => {
                 handles.finish(&handle, verdict, finished)
             }
-            Ok(Msg::Call(
-                seq,
-                Ok(Op::StartVerify {
-                    depth,
-                    states,
-                    merge,
-                }),
-                tell,
-            )) => {
-                let app = state.app.as_deref();
-                let verify = handles::Verify {
-                    app,
-                    dir: hosts.dir(),
-                    depth,
-                    states,
-                    merge,
-                };
-                let result = handles.verify(verifier.as_ref(), verify, hosts.owner());
-                let _ = tell.send(reply(
-                    state.checkpoint(),
-                    seq,
-                    result.map(api::Answer::Handle),
-                ));
+            Ok(Msg::Call(seq, Ok(Op::StartVerify(request)), tell)) => {
+                let result = handles
+                    .verify(
+                        begun.verifier.as_ref(),
+                        begun.app.as_deref(),
+                        hosts.dir(),
+                        request,
+                        hosts.owner(),
+                    )
+                    .map(api::Answer::Handle);
+                let _ = tell.send(reply(engine_checkpoint(&local), seq, result));
             }
             Ok(Msg::Call(seq, Ok(op), tell)) if handles.blocked(&op).is_some() => {
-                let _ = tell.send(reply(
-                    state.checkpoint(),
-                    seq,
-                    Err(handles.blocked(&op).expect("blocked")),
-                ));
+                let err = Err(handles.blocked(&op).expect("blocked"));
+                let host = handles::Handles::target(&op).expect("blocked host");
+                let _ = tell.send(reply(checkpoint(host), seq, err));
             }
             Ok(Msg::Call(seq, Ok(Op::StartOpen { host, url }), tell)) => {
+                let checkpoint = checkpoint(&host);
                 let owner = hosts.owner();
                 let result = handles
                     .start(&mut hosts, host, url, owner)
                     .map(api::Answer::Handle);
-                let _ = tell.send(reply(state.checkpoint(), seq, result));
+                let _ = tell.send(reply(checkpoint, seq, result));
             }
             Ok(Msg::Call(seq, Ok(Op::Handles), tell)) => {
-                let _ = tell.send(reply(
-                    state.checkpoint(),
-                    seq,
-                    handles.list().map(api::Answer::Handles),
-                ));
+                let result = handles.list().map(api::Answer::Handles);
+                let _ = tell.send(reply(engine_checkpoint(&local), seq, result));
             }
             Ok(Msg::Call(seq, Ok(Op::WaitHandle { handle, within_ms }), tell)) => {
-                handles.wait(seq, handle, within_ms, tell, state.checkpoint())
+                handles.wait(seq, handle, within_ms, tell, checkpoint)
             }
             Ok(Msg::Attach(id, stream)) => drop(streams.insert(id, stream)),
-            Ok(Msg::Carried) => {
-                if let Some(carried) = carried.as_mut() {
-                    carried.begin_pump(true);
-                    for ((epoch, ticket), reply) in carried.receive(Duration::ZERO) {
-                        state.called(epoch, ticket, reply);
-                    }
-                    carried.arm(false);
+            Ok(wake @ (Msg::Carried | Msg::Collected)) => {
+                if let Some(state) = local.as_mut() {
+                    state.wake(wake);
                 }
             }
-            Ok(Msg::Collected) => state.collected(),
             Ok(Msg::Hosted(name, key)) => hosts.hear(&name, &key),
             Ok(Msg::CheckHostJournal(name, index, sample, tell)) => {
                 let _ = tell.send(hosts.check_host_journal(&name, index, &sample));
@@ -955,54 +1057,72 @@ fn serve<E: Carries + Resolved + Provenance>(
                 let bound = Duration::from_millis(within_ms);
                 let by =
                     (within_ms <= api::LONGEST_WAIT_MS).then(|| Instant::now().checked_add(bound));
-                let unheld = match host.as_deref() {
-                    Some(name) => hosts.admit_wait(name, &mut until).err(),
-                    None => match &until {
-                        api::Until::TestState { path, .. } => state
-                            .observe_test_value(path)
-                            .err()
-                            .map(|e| Refused::new(Code::Malformed, e)),
-                        api::Until::State { read, .. } => state
-                            .check_state_schema(read)
-                            .err()
-                            .map(|e| Refused::new(Code::Busy, e)),
-                        _ => None,
-                    },
+                let admitted = match host.as_deref() {
+                    Some(name) => hosts.admit_wait(name, &mut until),
+                    None => local.as_mut().expect("engine wait").admit_wait(&until),
                 };
-                match by.flatten() {
-                    _ if unheld.is_some() => {
-                        let result = Err(unheld.expect("refused"));
-                        let _ = tell.send(reply(state.checkpoint(), seq, result));
+                let checkpoint = || {
+                    host.as_deref()
+                        .map_or_else(|| engine_checkpoint(&local), |h| hosts.checkpoint(h))
+                };
+                match (admitted, by.flatten()) {
+                    (Err(why), _) => {
+                        let _ = tell.send(reply(checkpoint(), seq, Err(why)));
                     }
-                    Some(by) => waiting.push(Waiting {
-                        seq,
-                        host,
-                        asked: false,
-                        until,
-                        by,
-                        tell,
-                    }),
-                    None => {
-                        let longest = api::LONGEST_WAIT_MS;
-                        let message = format!("a bound of {within_ms} ms is over {longest} ms");
-                        let refused = Err(Refused::new(Code::Malformed, message));
-                        let _ = tell.send(reply(state.checkpoint(), seq, refused));
+                    (Ok(()), Some(by)) => {
+                        if let Some(faults) = &begun.test_faults {
+                            local
+                                .as_mut()
+                                .expect("test engine")
+                                .release_data(&until, faults);
+                        }
+                        waiting.push(Waiting {
+                            seq,
+                            host,
+                            asked: false,
+                            until,
+                            by,
+                            tell,
+                        });
+                    }
+                    (_, None) => {
+                        let msg = format!(
+                            "a bound of {within_ms} ms is over {} ms",
+                            api::LONGEST_WAIT_MS
+                        );
+                        let _ = tell.send(reply(
+                            checkpoint(),
+                            seq,
+                            Err(Refused::new(Code::Malformed, msg)),
+                        ));
                     }
                 }
             }
             Ok(Msg::Edit(seq, host, record, tell, permit)) => {
-                let blocked = origin::edit_admitted(&state.engine).err();
-                let result = match blocked.or_else(|| handles.blocked_host(&host)) {
+                let result = match fixed().or_else(|| handles.blocked_host(&host)) {
                     Some(why) => Err(why),
                     None => hosts.checked_edit(&host, record, &permit),
                 };
                 let _ = tell.send(reply(hosts.checkpoint(&host), seq, result));
             }
             Ok(Msg::Call(seq, op, tell)) => {
-                let (result, host) = match op.and_then(|op| origin::admitted(&state.engine, op)) {
+                let mut refused_host = None;
+                let op = op.and_then(|op| {
+                    if let Some(why) = fixed().filter(|_| origin::writes(&op)) {
+                        refused_host = handles::Handles::target(&op)
+                            .filter(|h| is_web(h))
+                            .map(str::to_owned);
+                        return Err(why);
+                    }
+                    Ok(op)
+                });
+                let (result, host) = match op {
                     Ok(Op::Why(subject)) if subject.ends_with("/publication") => (
                         Ok(api::Answer::Why(hosts.why_build(&subject).map(Box::new))),
-                        None,
+                        subject
+                            .strip_suffix("/publication")
+                            .filter(|h| is_web(h))
+                            .map(str::to_owned),
                     ),
                     Ok(Op::Selection {
                         host: Some(host),
@@ -1023,14 +1143,10 @@ fn serve<E: Carries + Resolved + Provenance>(
                         name,
                         value,
                         range,
-                    }) => (
-                        hosts.edit_token(
-                            &host,
-                            exact_session_host::Record::SetToken { name, value, range },
-                            None,
-                        ),
-                        Some(host),
-                    ),
+                    }) => {
+                        let rec = exact_session_host::Record::SetToken { name, value, range };
+                        (hosts.edit_token(&host, rec, None), Some(host))
+                    }
                     Ok(Op::UndoHost { host, expect }) => {
                         (hosts.undo(&host, expect.as_deref()), Some(host))
                     }
@@ -1038,47 +1154,44 @@ fn serve<E: Carries + Resolved + Provenance>(
                     Ok(Op::ReopenHost { host, checkpoint }) => {
                         (hosts.reopen(&host, &checkpoint), Some(host))
                     }
-                    op => (op.and_then(|op| state.handle(op)), None),
+                    op => (
+                        op.and_then(|op| local.as_mut().expect("engine operation").handle(op)),
+                        refused_host,
+                    ),
                 };
-                ask(
-                    &mut state,
-                    &mut carried,
-                    &mut carrier_key,
-                    test_faults.as_ref(),
-                );
-                if host.is_none() && state.calling() {
-                    let by = Instant::now() + HOLD;
-                    held.push(Held {
-                        seq,
-                        result,
-                        by,
-                        tell,
-                    });
-                } else {
-                    let checkpoint = (host.as_deref())
-                        .map_or_else(|| state.checkpoint(), |h| hosts.checkpoint(h));
-                    let _ = tell.send(reply(checkpoint, seq, result));
-                }
+                response = Some((seq, result, host, tell));
             }
             Err(Woke::Timeout) => {}
             Err(Woke::Disconnected) => break,
         }
-        ask(
-            &mut state,
-            &mut carried,
-            &mut carrier_key,
-            test_faults.as_ref(),
-        );
-        let quiet = !state.calling();
+        let quiet = local
+            .as_mut()
+            .is_none_or(|s| s.settle(begun.test_faults.as_ref()));
+        if let Some((seq, result, host, tell)) = response {
+            if host.is_none() && !quiet {
+                held.push(Held {
+                    seq,
+                    result,
+                    by: Instant::now() + HOLD,
+                    tell,
+                });
+            } else {
+                let checkpoint = (host.as_deref())
+                    .map_or_else(|| engine_checkpoint(&local), |h| hosts.checkpoint(h));
+                let _ = tell.send(reply(checkpoint, seq, result));
+            }
+        }
         let now = Instant::now();
         for h in held.extract_if(.., |h| quiet || h.by <= now) {
-            let _ = h.tell.send(reply(state.checkpoint(), h.seq, h.result));
+            let _ = h
+                .tell
+                .send(reply(engine_checkpoint(&local), h.seq, h.result));
         }
-        handles.wake(&state.checkpoint());
+        handles.wake(|host| work_checkpoint(&local, &hosts, host));
         // Reading one wait can deliver a carrier reply after another wait was checked.
         let mut observed = before;
         loop {
-            let current = (state.turns(), hosts.sent);
+            let current = (turns(&local), hosts.sent);
             let moved = current != observed;
             let now = Instant::now();
             waiting.retain_mut(|w| {
@@ -1096,7 +1209,7 @@ fn serve<E: Carries + Resolved + Provenance>(
                 }
                 w.asked = true;
                 let held = match &w.host {
-                    None => match state.holds(&w.until) {
+                    None => match local.as_mut().expect("engine wait").holds(&w.until) {
                         Ok(seen) => hosts::Hold::Met(seen),
                         Err(last) => hosts::Hold::Pending(last),
                     },
@@ -1111,8 +1224,8 @@ fn serve<E: Carries + Resolved + Provenance>(
                     }
                     hosts::Hold::Pending(_) => return true,
                 };
-                let checkpoint =
-                    (w.host.as_deref()).map_or_else(|| state.checkpoint(), |h| hosts.checkpoint(h));
+                let checkpoint = (w.host.as_deref())
+                    .map_or_else(|| engine_checkpoint(&local), |h| hosts.checkpoint(h));
                 let _ = w.tell.send(reply(checkpoint, w.seq, answer));
                 false
             });
@@ -1133,27 +1246,27 @@ fn serve<E: Carries + Resolved + Provenance>(
             _ => {}
         }
     }
-    drop(state.board.take());
-    if let Some((dir, _)) = &state.board_config {
-        let _ = std::fs::remove_dir(dir);
+    if let Some(state) = &mut local {
+        state.close_board();
     }
     let ended = hosts.close();
     for w in waiting {
         let _ = w.tell.send(refused(w.seq, Code::Closed, CLOSED));
     }
     for h in held {
-        let _ = h.tell.send(reply(state.checkpoint(), h.seq, h.result));
+        let _ = h
+            .tell
+            .send(reply(engine_checkpoint(&local), h.seq, h.result));
     }
-    drop(carried);
     // Each connection reads its end and stops; a reply already given is still written.
     for stream in streams.values() {
         let _ = stream.shutdown(std::net::Shutdown::Read);
     }
     // A request arriving from here on is refused at once, and a client waiting on a
     // handle is answered `Closed`, neither left to wait out the end.
-    drop(inbox);
+    drop(begun.inbox);
     drop(handles);
-    let result = match state.engine.end() {
+    let result = match local.as_mut().map(|s| s.end()).unwrap_or_default() {
         left if left.unsaved > 0 || left.unstored_replies > 0 || left.store_close.is_some() => {
             api::Answer::Unsaved {
                 hosts: ended,
@@ -1164,10 +1277,13 @@ fn serve<E: Carries + Resolved + Provenance>(
     };
     // The checkpoint after the end: the record's last turn, which the end's deliveries to
     // the engine do not extend.
-    closing.map(|close| {
-        let reply = reply(state.checkpoint(), close.seq, Ok(result));
-        (close, reply)
-    })
+    let checkpoint = local.map(|s| s.checkpoint()).unwrap_or_default();
+    drop(begun.ending);
+    if let Some(close) = closing {
+        let _ = std::fs::remove_dir(&begun.dir);
+        let reply = reply(checkpoint, close.seq, Ok(result));
+        close.answer(reply);
+    }
 }
 
 fn carry(starts: Result<Starts, String>, tell: mpsc::Sender<Msg>) -> carried::Hostless {
@@ -1184,26 +1300,9 @@ fn ask<E: Carries + Resolved + Provenance>(
     key: &mut u64,
     faults: Option<&test_faults::Faults>,
 ) {
+    use test_faults::Release;
     loop {
-        let mut fetched = false;
-        if let Some(faults) = faults {
-            for work in state.take_test_work() {
-                let ticket = work.capability.ticket;
-                if !state.test_live(ticket) {
-                    continue;
-                }
-                if faults
-                    .lock()
-                    .deliver(&work.url, Some(&work.method), |reply| {
-                        state.test_delivery(ticket, reply)
-                    })
-                {
-                    fetched = true;
-                } else {
-                    state.release_test_work(work);
-                }
-            }
-        }
+        let fetched = faults.is_some_and(|f| state.serve_fetches(f));
         let asked = state.take_asked();
         if asked.is_empty() && !fetched {
             return;
@@ -1220,7 +1319,7 @@ fn ask<E: Carries + Resolved + Provenance>(
                         return vec![];
                     }
                     let mut table = faults.lock();
-                    if table.deliver(&asked.source, None, |reply| {
+                    if table.deliver(Release::Call(&asked.source), |reply| {
                         state.test_delivery(asked.ticket, reply)
                     }) {
                         return vec![];
@@ -1266,21 +1365,21 @@ pub fn after_close<T>(
     let (warnings, ways): (Vec<_>, Vec<_>) = cli::not_saved(&left)
         .into_iter()
         .partition(|d| d.severity == exact_diag::Severity::Warning);
-    let said = |findings: Vec<exact_diag::Diagnostic>| -> Vec<String> {
-        let each = |d: exact_diag::Diagnostic| match d.lost {
-            Some(lost) => format!("{}: {lost}", d.message),
-            None => d.message,
-        };
-        findings.into_iter().map(each).collect()
-    };
     if left.unsaved == 0 {
-        return Ok((value, said(warnings)));
+        let msgs = warnings
+            .into_iter()
+            .map(|d| match d.lost {
+                Some(lost) => format!("{}: {lost}", d.message),
+                None => d.message,
+            })
+            .collect();
+        return Ok((value, msgs));
     }
     let ways: Vec<_> = ways.into_iter().map(|d| d.message).collect();
     let edits = if left.unsaved == 1 { "edit" } else { "edits" };
-    let count = format!("{} {edits}", left.unsaved);
     Err(format!(
-        "the session closed with {count} unsaved: {}",
+        "the session closed with {} {edits} unsaved: {}",
+        left.unsaved,
         ways.join("; ")
     ))
 }
@@ -1290,15 +1389,15 @@ pub fn after_close<T>(
 /// and kept across its reopens, so no other session, of this app or another, accepts its
 /// completions (LLP 1172.025 A7).
 pub fn core_engine_for(app: &Path, dir: &Path) -> impl Fn() -> Result<CoreEngine, String> + Send {
-    core_engine_for_with(app, dir, None)
+    core_engine_for_session(app, session_identity(dir), None)
 }
 
 /// Mint a non-zero session identity for a host capture directory, kept across candidate
 /// rebuilds of that host so old capabilities remain distinguishable as stale generations.
 pub fn session_identity(dir: &Path) -> u64 {
     let dir = digest(0, dir.as_os_str().as_encoded_bytes());
-    let now = format!("{:?}", (std::process::id(), SystemTime::now()));
-    (digest(dir, now.as_bytes()) >> 1) | 1
+    let now = format_args!("{:?}", (std::process::id(), SystemTime::now()));
+    (digest_fmt(dir, now) >> 1) | 1
 }
 
 /// An engine maker whose compile and checkpoint replay run on a private capture.
@@ -1320,14 +1419,6 @@ pub fn core_engine_for_capture_session(
     core_engine_for_session(app, session, Some(host))
 }
 
-fn core_engine_for_with(
-    app: &Path,
-    dir: &Path,
-    host: Option<&'static str>,
-) -> impl Fn() -> Result<CoreEngine, String> + Send {
-    core_engine_for_session(app, session_identity(dir), host)
-}
-
 fn core_engine_for_session(
     app: &Path,
     session: u64,
@@ -1335,15 +1426,14 @@ fn core_engine_for_session(
 ) -> impl Fn() -> Result<CoreEngine, String> + Send {
     let app = app.join("app.contract");
     move || {
-        let compiled = Compiled::with_refusal(&app, |error| {
-            if let Some(host) = host {
+        let compiled = Compiled::with_refusal(&app, |error| match host {
+            Some(h) => {
                 let root = app.parent().expect("an app directory");
-                edit::compile_refusal(error, root, Some(host))
+                edit::compile_refusal(error, root, Some(h))
                     .message()
                     .to_owned()
-            } else {
-                error.to_string()
             }
+            None => error.to_string(),
         })?;
         CoreEngine::compiled(&compiled, session)
     }

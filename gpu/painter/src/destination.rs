@@ -61,9 +61,11 @@ impl CompositeOp {
     }
 }
 
+type Tile = ((u32, u32), (Rect, Vec<RowSpan>));
+
 /// The spans of one shape cut at the edges of `tile`-pixel squares, grouped
 /// by square in row order, each with the box its spans cover.
-pub(crate) fn tiles(spans: Vec<RowSpan>, tile: u32) -> Vec<((u32, u32), (Rect, Vec<RowSpan>))> {
+pub(crate) fn tiles(spans: Vec<RowSpan>, tile: u32) -> Vec<Tile> {
     let mut pieces = Vec::<((u32, u32), RowSpan)>::new();
     for s in spans {
         let mut x = s.x;
@@ -85,7 +87,7 @@ pub(crate) fn tiles(spans: Vec<RowSpan>, tile: u32) -> Vec<((u32, u32), (Rect, V
     }
     // Stable sort preserves span order within each tile square while matching BTreeMap key order.
     pieces.sort_by_key(|(key, _)| *key);
-    let mut out = Vec::<((u32, u32), (Rect, Vec<RowSpan>))>::new();
+    let mut out = Vec::<Tile>::new();
     for (key, piece) in pieces {
         match out.last_mut() {
             Some((last_key, (r, group))) if *last_key == key => {

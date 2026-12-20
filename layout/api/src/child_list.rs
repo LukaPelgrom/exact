@@ -155,24 +155,9 @@ impl Clone for ChildList {
     fn clone(&self) -> Self {
         Self(match &self.0 {
             Chunks::Empty { .. } => Chunks::Empty { hint: 0 },
-            Chunks::Inline { len, buf, .. } => Chunks::Inline {
-                len: *len,
-                held: false,
-                hint: 0,
-                arena: Weak::new(),
-                buf: *buf,
-            },
-            Chunks::One { chunk, .. } => Chunks::One {
-                held: false,
-                hint: 0,
-                chunk: chunk.clone(),
-            },
-            Chunks::Many { len, chunks, .. } => Chunks::Many {
-                held: false,
-                hint: 0,
-                len: *len,
-                chunks: chunks.clone(),
-            },
+            Chunks::Inline { len, buf, .. } => Chunks::inline_from(&buf[..usize::from(*len)]),
+            Chunks::One { chunk, .. } => Chunks::one(chunk.clone()),
+            Chunks::Many { len, chunks, .. } => Chunks::many(*len as usize, chunks.clone()),
         })
     }
 }
@@ -249,65 +234,93 @@ impl<'a> Iterator for ChildIter<'a> {
     }
 }
 
+impl Chunks {
+    fn inline_from(slice: &[PlacedChild]) -> Self {
+        let mut buf = [ZERO_PLACED; INLINE_LIST_CAP];
+        buf[..slice.len()].copy_from_slice(slice);
+        Self::Inline {
+            len: slice.len() as u8,
+            held: false,
+            hint: 0,
+            arena: Weak::new(),
+            buf,
+        }
+    }
+    fn one(chunk: Rc<Chunk>) -> Self {
+        Self::One {
+            held: false,
+            hint: 0,
+            chunk,
+        }
+    }
+    fn many(len: usize, chunks: Rc<Vec<Rc<Chunk>>>) -> Self {
+        Self::Many {
+            held: false,
+            hint: 0,
+            len: len as u32,
+            chunks,
+        }
+    }
+}
+
 impl FromIterator<PlacedChild> for ChildList {
     fn from_iter<T: IntoIterator<Item = PlacedChild>>(items: T) -> Self {
-        let mut iter = items.into_iter().peekable();
+        let mut iter = items.into_iter().fuse().peekable();
         if iter.peek().is_none() {
             return Self::default();
         }
         let mut buf = [ZERO_PLACED; INLINE_LIST_CAP];
         let mut len = 0usize;
         while len < INLINE_LIST_CAP {
-            let Some(item) = iter.next() else {
-                return Self(Chunks::Inline {
-                    len: len as u8,
-                    held: false,
-                    hint: 0,
-                    arena: Weak::new(),
-                    buf,
-                });
-            };
+            let Some(item) = iter.next() else { break };
             buf[len] = item;
             len += 1;
         }
         if iter.peek().is_none() {
-            return Self(Chunks::Inline {
-                len: len as u8,
-                held: false,
-                hint: 0,
-                arena: Weak::new(),
-                buf,
-            });
+            return Self(Chunks::inline_from(&buf[..len]));
         }
-        let mut first_vec = Vec::with_capacity(CHUNK_SIZE);
+        let lo = iter.size_hint().0.saturating_add(INLINE_LIST_CAP);
+        let mut first_vec = Vec::with_capacity(lo.clamp(INLINE_LIST_CAP + 1, CHUNK_SIZE));
         first_vec.extend_from_slice(&buf);
         first_vec.extend(iter.by_ref().take(CHUNK_SIZE - INLINE_LIST_CAP));
+        if iter.peek().is_none() && first_vec.capacity() > first_vec.len() + 4 {
+            first_vec.shrink_to_fit();
+        }
         let mut total = first_vec.len();
         let first = Rc::new(Chunk::new(first_vec));
         if iter.peek().is_none() {
-            return Self(Chunks::One {
-                held: false,
-                hint: 0,
-                chunk: first,
-            });
+            return Self(Chunks::one(first));
         }
-        let mut directory = vec![first];
+        let mut directory = Vec::with_capacity((lo.saturating_sub(1) / CHUNK_SIZE + 1).max(2));
+        directory.push(first);
         while iter.peek().is_some() {
             let next = Rc::new(Chunk::new(iter.by_ref().take(CHUNK_SIZE).collect()));
             total += next.len();
             directory.push(next);
         }
-        Self(Chunks::Many {
-            held: false,
-            hint: 0,
-            len: total as u32,
-            chunks: Rc::new(directory),
-        })
+        Self(Chunks::many(total, Rc::new(directory)))
     }
 }
 impl From<Vec<PlacedChild>> for ChildList {
-    fn from(value: Vec<PlacedChild>) -> Self {
-        value.into_iter().collect()
+    fn from(mut value: Vec<PlacedChild>) -> Self {
+        let len = value.len();
+        if len == 0 {
+            return Self::default();
+        }
+        if len <= INLINE_LIST_CAP {
+            return Self(Chunks::inline_from(&value));
+        }
+        if len <= CHUNK_SIZE {
+            if value.capacity() > len + 4 {
+                value.shrink_to_fit();
+            }
+            return Self(Chunks::one(Rc::new(Chunk::new(value))));
+        }
+        let dir = value
+            .chunks(CHUNK_SIZE)
+            .map(|slice| Rc::new(Chunk::new(slice.to_vec())))
+            .collect();
+        Self(Chunks::many(len, Rc::new(dir)))
     }
 }
 impl ChildList {
@@ -350,25 +363,9 @@ impl ChildList {
     pub fn is_empty(&self) -> bool {
         matches!(self.0, Chunks::Empty { .. })
     }
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, idx: usize) -> Option<&PlacedChild> {
-        match &self.0 {
-            Chunks::Empty { .. } => None,
-            Chunks::Inline { len, buf, .. } => {
-                if idx < *len as usize {
-                    Some(&buf[idx])
-                } else {
-                    None
-                }
-            }
-            Chunks::One { chunk, .. } => chunk.get(idx),
-            Chunks::Many { len, chunks, .. } => {
-                if idx >= *len as usize {
-                    return None;
-                }
-                chunks.get(idx / CHUNK_SIZE)?.get(idx % CHUNK_SIZE)
-            }
-        }
+        self.chunk_slice(idx / CHUNK_SIZE).get(idx % CHUNK_SIZE)
     }
     #[inline]
     pub(crate) fn inline_slice(&self) -> Option<&[PlacedChild]> {
@@ -381,22 +378,9 @@ impl ChildList {
     #[inline]
     pub(crate) fn chunk_slice(&self, chunk_idx: usize) -> &[PlacedChild] {
         match &self.0 {
-            Chunks::Empty { .. } => &[],
-            Chunks::Inline { len, buf, .. } => {
-                if chunk_idx == 0 {
-                    &buf[..*len as usize]
-                } else {
-                    &[]
-                }
-            }
-            Chunks::One { chunk, .. } => {
-                if chunk_idx == 0 {
-                    chunk.as_ref()
-                } else {
-                    &[]
-                }
-            }
             Chunks::Many { chunks, .. } => chunks.get(chunk_idx).map_or(&[], |c| c.as_ref()),
+            _ if chunk_idx == 0 => self.single_slice().unwrap(),
+            _ => &[],
         }
     }
     #[inline]
@@ -459,16 +443,31 @@ impl ChildList {
         start: usize,
         dy: exact_layout_unit::LayoutUnit,
     ) {
+        self.shift_from(
+            arena,
+            start,
+            LayoutPoint {
+                x: exact_layout_unit::LayoutUnit::ZERO,
+                y: dy,
+            },
+        );
+    }
+
+    pub(crate) fn shift_from(&mut self, arena: &FragmentArena, start: usize, delta: LayoutPoint) {
         let len = self.len();
-        if dy == exact_layout_unit::LayoutUnit::ZERO || start >= len {
+        if delta == LayoutPoint::default() || start >= len {
             return;
         }
+        let shift = |p: &mut PlacedChild| {
+            p.offset.x = p.offset.x + delta.x;
+            p.offset.y = p.offset.y + delta.y;
+        };
         self.hold(arena);
         match &mut self.0 {
             Chunks::Empty { .. } => {}
             Chunks::Inline { len: l, buf, .. } => {
                 for p in &mut buf[start..usize::from(*l)] {
-                    p.offset.y = p.offset.y + dy;
+                    shift(p);
                 }
             }
             Chunks::One { chunk, .. } => {
@@ -478,7 +477,7 @@ impl ChildList {
                     arena.disown(core::mem::replace(chunk, copy));
                 }
                 for p in &mut Rc::get_mut(chunk).expect("a list written alone").values[start..] {
-                    p.offset.y = p.offset.y + dy;
+                    shift(p);
                 }
             }
             Chunks::Many { chunks, .. } => {
@@ -496,7 +495,7 @@ impl ChildList {
                         0
                     };
                     for p in &mut Rc::get_mut(chunk).expect("a list written alone").values[lo..] {
-                        p.offset.y = p.offset.y + dy;
+                        shift(p);
                     }
                 }
             }
@@ -593,12 +592,17 @@ impl ChildList {
                 slot => {
                     let prev = core::mem::replace(slot, Chunks::Empty { hint: 0 });
                     *slot = match prev {
-                        Chunks::One { chunk: first, .. } => Chunks::Many {
-                            held: true,
-                            hint,
-                            len: len as u32,
-                            chunks: Rc::new(vec![first, chunk]),
-                        },
+                        Chunks::One { chunk: first, .. } => {
+                            let mut dir =
+                                Vec::with_capacity((hint as usize).div_ceil(CHUNK_SIZE).max(2));
+                            dir.extend([first, chunk]);
+                            Chunks::Many {
+                                held: true,
+                                hint,
+                                len: len as u32,
+                                chunks: Rc::new(dir),
+                            }
+                        }
                         _ => Chunks::One {
                             held: true,
                             hint,
@@ -766,40 +770,25 @@ impl ChildList {
         if len == 0 {
             return Self::default();
         }
-        if len <= INLINE_LIST_CAP {
-            let mut buf = [ZERO_PLACED; INLINE_LIST_CAP];
-            for (dst, at) in buf.iter_mut().zip(0..len) {
-                *dst = *self.get(at).expect("a child");
+        let chunks = if len <= INLINE_LIST_CAP {
+            Chunks::inline_from(&self.chunk_slice(0)[..len])
+        } else {
+            let (whole, rem) = (len / CHUNK_SIZE, len % CHUNK_SIZE);
+            if whole == 0 {
+                Chunks::one(Rc::new(Chunk::new(self.chunk_slice(0)[..rem].to_vec())))
+            } else if whole == 1 && rem == 0 {
+                Chunks::one(self.0.chunk_slice_all()[0].clone())
+            } else {
+                let mut dir = Vec::with_capacity(whole + usize::from(rem > 0));
+                dir.extend_from_slice(&self.0.chunk_slice_all()[..whole]);
+                if rem > 0 {
+                    dir.push(Rc::new(Chunk::new(self.chunk_slice(whole)[..rem].to_vec())));
+                }
+                Chunks::many(len, Rc::new(dir))
             }
-            let mut list = Self(Chunks::Inline {
-                len: len as u8,
-                held: false,
-                hint: 0,
-                arena: Weak::new(),
-                buf,
-            });
-            list.hold(arena);
-            return list;
-        }
-        let mut whole = self.0.chunk_slice_all()[..len / CHUNK_SIZE].to_vec();
-        let children = whole.len() * CHUNK_SIZE;
-        let chunks = match whole.len() {
-            0 => Chunks::Empty { hint: 0 },
-            1 => Chunks::One {
-                held: false,
-                hint: 0,
-                chunk: whole.pop().unwrap(),
-            },
-            _ => Chunks::Many {
-                held: false,
-                hint: 0,
-                len: children as u32,
-                chunks: Rc::new(whole),
-            },
         };
         let mut list = Self(chunks);
         list.hold(arena);
-        list.extend((children..len).map(|at| (arena, *self.get(at).expect("a child"))));
         list
     }
     fn bind(&mut self, arena: &Rc<RefCell<Storage>>) {
@@ -883,3 +872,7 @@ impl Released {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "child_list_tests.rs"]
+mod tests;

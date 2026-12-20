@@ -213,15 +213,31 @@ fn process_lstart(pid: i32) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+// Darwin can return EPERM while the last members of a group are still exiting.
 #[cfg(unix)]
-fn leader_matches(pgid: i32, token: &str, lstart: &str) -> Option<bool> {
-    let out = run_ps(&["-ww", "-o", "lstart=,args=", "-p", &pgid.to_string()])?;
+fn gone(pid: i32) -> bool {
+    let result = unsafe { libc::kill(pid, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// None means the leader's identity is unavailable. Keep the record and retry.
+#[cfg(unix)]
+fn group_matches(pgid: i32, token: &str, lstart: &str) -> Option<bool> {
+    if gone(-pgid) {
+        return Some(false);
+    }
+    // Surviving members reserve the group ID after the leader is reaped.
+    if gone(pgid) {
+        return Some(true);
+    }
+    let out = run_ps(&["-ww", "-o", "stat=,lstart=,args=", "-p", &pgid.to_string()])?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.trim();
-    if line.is_empty() {
+    let (state, line) = text.trim().split_once(char::is_whitespace)?;
+    // An exiting or zombie leader can lose its command line before it disappears.
+    if state.starts_with('Z') || state.contains('E') {
         return None;
     }
-    let start_ok = lstart.is_empty() || line.starts_with(lstart);
+    let start_ok = lstart.is_empty() || line.trim_start().starts_with(lstart);
     let token_ok = token.is_empty() || line.contains(token);
     Some(start_ok && token_ok)
 }
@@ -236,17 +252,17 @@ impl Drop for Watch {
         }
         let _ = self.watcher.wait();
         let until = Instant::now() + Duration::from_secs(5);
-        while unsafe { libc::kill(-pgid, 0) == 0 } && Instant::now() < until {
+        while !gone(-pgid) {
+            if Instant::now() >= until {
+                return;
+            }
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Retain the record if any group member survived so outer cleanup observes it.
-        if unsafe { libc::kill(-pgid, 0) } != 0 {
-            if let Some(path) = self.record.take() {
-                let _ = std::fs::remove_file(path);
-            }
+        if let Some(path) = self.record.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -265,7 +281,7 @@ fn reap_child_groups_for(directory: &Path, limit: Duration) -> Result<(), String
             .flatten()
             .filter_map(|entry| {
                 let pgid = entry.file_name().to_str()?.parse::<i32>().ok()?;
-                if pgid <= 0 {
+                if pgid <= 1 {
                     return None;
                 }
                 let path = entry.path();
@@ -276,31 +292,22 @@ fn reap_child_groups_for(directory: &Path, limit: Duration) -> Result<(), String
                 Some((pgid, path, token.to_owned(), lstart.to_owned()))
             })
             .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
         let until = Instant::now() + limit;
         loop {
             pending.retain(|(pgid, path, token, lstart)| {
-                if unsafe { libc::kill(-*pgid, 0) } != 0 {
-                    let _ = std::fs::remove_file(path);
-                    return false;
-                }
-                match leader_matches(*pgid, token, lstart) {
+                match group_matches(*pgid, token, lstart) {
                     Some(false) => {
-                        // Leader PID was reused by an unrelated process; do not signal it.
                         let _ = std::fs::remove_file(path);
-                        return false;
+                        false
                     }
-                    Some(true) | None => {
-                        if Instant::now() < until {
-                            unsafe {
-                                libc::kill(-*pgid, libc::SIGKILL);
-                            }
+                    Some(true) if Instant::now() < until => {
+                        unsafe {
+                            libc::kill(-*pgid, libc::SIGKILL);
                         }
+                        true
                     }
+                    _ => true,
                 }
-                true
             });
             if pending.is_empty() {
                 return Ok(());

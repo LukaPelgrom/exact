@@ -43,6 +43,10 @@ pub(super) const GROUPS: u32 = 3;
 /// A table of a colour attachment and a sampled texture, a buffer of every usage, a uniform
 /// layout with groups 0 and 2 and a texture layout with group 1, and the pipelines above.
 pub(super) fn scene() -> ResourceTable {
+    scene_with_vertex_slots(1)
+}
+
+fn scene_with_vertex_slots(slots: usize) -> ResourceTable {
     let texture = |usage| TextureDesc {
         size: Size {
             width: 4,
@@ -142,11 +146,14 @@ pub(super) fn scene() -> ResourceTable {
             CreateRenderPipeline(
                 at(3),
                 PipelineDesc {
-                    vertices: vec![VertexLayout {
-                        stride: 4,
-                        step: VertexStep::Vertex,
-                        attributes: vec![],
-                    }],
+                    vertices: vec![
+                        VertexLayout {
+                            stride: 4,
+                            step: VertexStep::Vertex,
+                            attributes: vec![],
+                        };
+                        slots
+                    ],
                     ..pipeline
                 },
             ),
@@ -389,4 +396,23 @@ fn a_command_that_changes_no_answer_leaves_the_next_draw_accepted() {
         bytes: vec![],
     };
     validate(&frame, &table).unwrap();
+}
+
+#[test]
+fn draws_require_every_slot_on_both_sides_of_the_vertex_mask() {
+    for slots in [63, 64, 65] {
+        let table = scene_with_vertex_slots(slots);
+        let mut commands = vec![pass(false), SetPipeline(at(3)), SetBindGroup(0, at(0))];
+        commands.extend((0..slots as u32).map(|slot| SetVertexBuffer(slot, at(0), 0, 4)));
+        commands.extend([draw(), EndRenderPass]);
+        let mut frame = Frame {
+            commands,
+            bytes: vec![],
+        };
+        validate(&frame, &table).unwrap();
+        frame.commands.remove(frame.commands.len() - 3);
+        let err = validate(&frame, &table).unwrap_err();
+        assert_eq!(err.command_index as usize, frame.commands.len() - 2);
+        assert!(err.reason.contains("missing vertex buffer"));
+    }
 }

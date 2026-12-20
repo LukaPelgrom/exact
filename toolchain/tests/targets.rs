@@ -1,7 +1,7 @@
 #[path = "support/lookup.rs"]
 mod lookup;
 use exact_toolchain::{
-    component_entry, digest, install_pinned, Component, Fetch, File, Manifest, TARGET,
+    component_entry, digest, install_pinned, pack, Component, Fetch, File, Manifest, Pack, TARGET,
 };
 use flate2::{write::GzEncoder, Compression};
 use lookup::{core_entry, core_name};
@@ -14,7 +14,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const MAC: &str = "aarch64-apple-darwin";
@@ -67,14 +67,24 @@ fn assert_lookup(output: &Output, root: &Path, hash: &str, entry: &str) {
     );
 }
 
-fn packed(root: &Path, target: &str) -> Output {
+fn core_pack(root: &Path, target: &str) -> Pack {
+    Pack {
+        directory: root.join("input"),
+        commit: "a".repeat(40),
+        target: target.into(),
+        origin: root.join("origin"),
+    }
+}
+
+fn bootstrap_pack(root: &Path, target: &str) -> Output {
+    let request = core_pack(root, target);
     let parts = root.join("parts.json");
     fs::write(&parts, "{}").unwrap();
     Command::new(BOOTSTRAP)
         .arg("pack")
-        .arg(root.join("input"))
-        .args(["a".repeat(40), target.into()])
-        .arg(root.join("origin"))
+        .arg(request.directory)
+        .args([request.commit, request.target])
+        .arg(request.origin)
         .arg("core")
         .arg(parts)
         .output()
@@ -128,7 +138,7 @@ fn native_pack_launches() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     stage(root);
-    let pack = packed(root, TARGET);
+    let pack = bootstrap_pack(root, TARGET);
     assert!(
         pack.status.success(),
         "{}",
@@ -148,16 +158,13 @@ fn linux_archive_keeps_its_bytes() {
     fs::write(&core, CORE).unwrap();
     #[cfg(unix)]
     fs::set_permissions(core, fs::Permissions::from_mode(0o755)).unwrap();
-    let pack = packed(tmp.path(), LINUX);
+    let result = pack(&core_pack(tmp.path(), LINUX));
     if cfg!(windows) {
-        assert!(!pack.status.success());
-        assert!(String::from_utf8_lossy(&pack.stderr).contains("toolchain.unsupported-host"));
+        assert_eq!(result.unwrap_err().code, "toolchain.unsupported-host");
         return;
     }
-    assert!(pack.status.success(), "{pack:?}");
-    let record: serde_json::Value = serde_json::from_slice(&pack.stdout).unwrap();
     assert_eq!(
-        record["hash"],
+        result.unwrap().hash,
         "8b8929b461ed6378ceeac000dfab349d3c708ad3e782126bf8722de89d984e1c"
     );
 }
@@ -170,16 +177,19 @@ fn seeded_foreign_target_is_named_before_core_runs() {
     let foreign = if TARGET == MAC { LINUX } else { MAC };
     let hash = archived(root, Some(foreign));
     let remedy = "run the bootstrap built for the pack's target or pin a pack built for this host";
-    let run = launch(root, &hash, &[], core_name());
-    assert!(
-        !run.status.success() && run.stdout.is_empty(),
-        "foreign core ran"
-    );
-    let refusal = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        refusal.contains(foreign) && refusal.contains(TARGET) && refusal.contains(remedy),
-        "{refusal}"
-    );
+    let assert_refused = |flags: &[&str]| {
+        let run = launch(root, &hash, flags, core_name());
+        let refusal = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.code() == Some(3)
+                && run.stdout.is_empty()
+                && refusal.contains(foreign)
+                && refusal.contains(TARGET)
+                && refusal.contains(remedy),
+            "{run:?}"
+        );
+    };
+    assert_refused(&[]);
     assert!(!root.join("cache").join(&hash).exists());
     assert!(!root.join("app/.exact").exists());
     // A copied, complete entry has the same admission rule as a fetching launch.
@@ -197,18 +207,8 @@ fn seeded_foreign_target_is_named_before_core_runs() {
         true,
     )
     .unwrap();
-    for flags in [&[][..], &["--verify"][..]] {
-        let warm = launch(root, &hash, flags, core_name());
-        let refusal = String::from_utf8_lossy(&warm.stderr);
-        assert!(
-            !warm.status.success() && warm.stdout.is_empty(),
-            "foreign cached core ran"
-        );
-        assert!(
-            refusal.contains(foreign) && refusal.contains(TARGET) && refusal.contains(remedy),
-            "{refusal}"
-        );
-    }
+    assert_refused(&[]);
+    assert_refused(&["--verify"]);
     assert!(!root.join("app/.exact").exists());
 }
 
@@ -220,10 +220,8 @@ fn warm_admission_hashes_no_payload() {
         let root = tmp.path();
         stage(root);
         fs::write(root.join("input/payload"), vec![b'x'; size]).unwrap();
-        let pack = packed(root, TARGET);
-        assert!(pack.status.success(), "{pack:?}");
-        let record: serde_json::Value = serde_json::from_slice(&pack.stdout).unwrap();
-        let hash = record["hash"].as_str().unwrap();
+        let packed = pack(&core_pack(root, TARGET)).unwrap();
+        let hash = &packed.hash;
         let cold = launch(root, hash, &[], core_name());
         assert_lookup(&cold, root, hash, core_entry());
         let started = Instant::now();
@@ -247,7 +245,7 @@ fn seeded_unknown_or_missing_target_is_named() {
     let root = tmp.path();
     stage(root);
     let unknown = "unknown-fixture-target";
-    let pack = packed(root, unknown);
+    let pack = bootstrap_pack(root, unknown);
     assert!(!pack.status.success());
     assert!(
         String::from_utf8_lossy(&pack.stderr).contains(unknown),
@@ -265,7 +263,7 @@ fn seeded_unknown_or_missing_target_is_named() {
 
 #[test]
 fn installed_managed_compiler_is_on_the_bootstrapped_path() {
-    use exact_toolchain::{pack_component, Pack, Part};
+    use exact_toolchain::{pack_component, Part};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     stage(&root);
@@ -273,12 +271,8 @@ fn installed_managed_compiler_is_on_the_bootstrapped_path() {
     let compiler = Path::new(managed).file_name().unwrap().to_str().unwrap();
     let stage = root.join("managed");
     lookup::stage(&stage.join(managed));
-    let mut request = Pack {
-        directory: stage,
-        origin: root.join("origin"),
-        target: exact_toolchain::TARGET.into(),
-        commit: "a".repeat(40),
-    };
+    let mut request = core_pack(&root, TARGET);
+    request.directory = stage;
     let rust = pack_component(&request, Component::ManagedRust, BTreeMap::new()).unwrap();
     request.directory = root.join("input");
     let pins = BTreeMap::from([(
@@ -319,9 +313,10 @@ fn real_host_bootstrap_binary_passes_payload_verification() {
     let root = tmp.path();
     fs::create_dir_all(root.join("good/bin")).unwrap();
     let real_bin = root.join("good").join(core_entry());
-    if fs::hard_link(BOOTSTRAP, &real_bin).is_err() {
-        fs::copy(BOOTSTRAP, &real_bin).unwrap();
-    }
+    // Changing the link count during another test's launch can abort exec on macOS.
+    fs::copy(BOOTSTRAP, &real_bin).unwrap();
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&real_bin).unwrap().nlink(), 1);
 
     let verify_ok = Command::new(BOOTSTRAP)
         .args(["verify-payload", "core", exact_toolchain::TARGET])
@@ -337,7 +332,7 @@ fn real_host_bootstrap_binary_passes_payload_verification() {
     let managed = root.join("managed");
     let compiler = managed.join(component_entry(Component::ManagedRust, TARGET));
     fs::create_dir_all(compiler.parent().unwrap()).unwrap();
-    fs::write(&compiler, &bytes).unwrap();
+    fs::rename(real_bin, &compiler).unwrap();
     let verify_compiler = || {
         exact_toolchain::payload::verify_directory(
             Component::ManagedRust,

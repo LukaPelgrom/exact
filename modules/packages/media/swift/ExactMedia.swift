@@ -95,7 +95,7 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
     var recordingToken: UInt64 = 0
     var holdsAudioSession: Bool = false
     var startedAtNs: UInt64 = 0
-    var tempFiles: [URL] = []
+    var tempFiles: [String: URL] = [:]
     #if canImport(AVFoundation) && !os(tvOS)
       var audioRecorder: RecorderBox?
     #endif
@@ -131,6 +131,7 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
         reason: "No local camera or microphone capture on tvOS."
       )
     #elseif canImport(AVFoundation)
+      try Task.checkCancellation()
       let fileUrl = tempDirectory.appendingPathComponent("exact-media-\(UUID().uuidString).m4a")
       let token: UInt64 = try lock.withLock { st in
         if st.destroyed {
@@ -148,7 +149,6 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
         st.recording = true
         st.recordingToken &+= 1
         st.startedAtNs = DispatchTime.now().uptimeNanoseconds
-        st.tempFiles.append(fileUrl)
         return st.recordingToken
       }
 
@@ -173,6 +173,7 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
               message: "audio recording was stopped while activating audio session"
             )
           }
+          try Task.checkCancellation()
           st.holdsAudioSession = true
           let recorder = try AVAudioRecorder(url: fileUrl, settings: Self.recorderSettings())
           let maxDurationSec = Double(Self.maxRecordingDurationMs) / 1000.0
@@ -181,6 +182,10 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
               code: "RecordStartFailed",
               message: "AVAudioRecorder failed to start"
             )
+          }
+          if Task.isCancelled {
+            recorder.stop()
+            throw CancellationError()
           }
           st.audioRecorder = RecorderBox(recorder: recorder)
         }
@@ -192,10 +197,8 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
             st.audioRecorder = nil
             let held = st.holdsAudioSession
             st.holdsAudioSession = false
-            st.tempFiles.removeAll { $0 == fileUrl }
             return held
           }
-          st.tempFiles.removeAll { $0 == fileUrl }
           return false
         }
         if (acquiredAudioSession && !lock.withLock({ $0.holdsAudioSession })) || shouldRelease {
@@ -238,11 +241,8 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
       if heldSession {
         audioSessions.release(holder: ObjectIdentifier(self))
       }
-      return Self.recordedOutput(
-        startedNs: startedNs,
-        stoppedNs: DispatchTime.now().uptimeNanoseconds,
-        file: recorder?.recorder.url
-      )
+      guard let file = recorder?.recorder.url else { throw CancellationError() }
+      return try finish(file, startedNs: startedNs, stoppedNs: DispatchTime.now().uptimeNanoseconds)
     #else
       throw ModuleCallError.declaredRefusal(
         reason: "AVFoundation is unavailable on this platform"
@@ -251,6 +251,31 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
   }
 
   #if canImport(AVFoundation) && !os(tvOS)
+    /// Publish a file only after the recorder has finalized a readable audio track.
+    func finish(_ file: URL, startedNs: UInt64, stoppedNs: UInt64) throws -> RecordingOutput {
+      let path = "app:/tmp/\(UUID().uuidString).m4a"
+      do {
+        #if os(iOS)
+          guard try AVAudioFile(forReading: file).length > 0 else {
+            throw ModuleCallError.declaredRefusal(reason: "The recording has no audio frames")
+          }
+          let lease: String? = path
+        #else
+          let lease: String? = nil
+        #endif
+        let result = Self.recordedOutput(
+          startedNs: startedNs, stoppedNs: stoppedNs, file: file, path: lease)
+        try lock.withLock { st in
+          guard !st.destroyed, !Task.isCancelled else { throw CancellationError() }
+          st.tempFiles[path] = file
+        }
+        return result
+      } catch {
+        try? FileManager.default.removeItem(at: file)
+        throw error
+      }
+    }
+
     /// The recorder's settings: AAC in an MPEG-4 audio file.
     static func recorderSettings() -> [String: Any] {
       [
@@ -265,13 +290,16 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
   /// A stopped recording's output: its length, bounded by `maxRecordingDurationMs`, and
   /// whether the file holds fragmented framing, read from its top-level boxes. A recorder
   /// writes one `moov` box when it stops, so its file is not fragmented.
-  static func recordedOutput(startedNs: UInt64, stoppedNs: UInt64, file: URL?) -> RecordingOutput {
+  static func recordedOutput(startedNs: UInt64, stoppedNs: UInt64, file: URL?, path: String? = nil)
+    -> RecordingOutput
+  {
     let elapsedNs = stoppedNs >= startedNs ? stoppedNs - startedNs : 0
     let elapsedMs = Int64(clamping: elapsedNs / 1_000_000)
     let fragmented = file.map { topLevelBoxes(of: $0).contains("moof") } ?? false
     return RecordingOutput(
       durationMs: min(Self.maxRecordingDurationMs, elapsedMs),
-      fragmentedMp4: fragmented
+      fragmentedMp4: fragmented,
+      path: path
     )
   }
 
@@ -300,6 +328,23 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
     return types
   }
 
+  private func file(_ path: String) throws -> URL {
+    try Task.checkCancellation()
+    guard let url = lock.withLock({ $0.tempFiles[path] }) else {
+      throw CocoaError(.fileReadNoSuchFile)
+    }
+    return url
+  }
+
+  @_spi(Recorder) public func readFile(_ path: String) async throws -> Data {
+    try Data(contentsOf: file(path))
+  }
+
+  @_spi(Recorder) public func removeFile(_ path: String) async throws {
+    try FileManager.default.removeItem(at: file(path))
+    lock.withLock { $0.tempFiles[path] = nil }
+  }
+
   public func destroy(sessionId _: UInt64) async {
     teardownInternal()
   }
@@ -311,7 +356,8 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
         st.recording = false
         st.recordingToken &+= 1
         let rec = st.audioRecorder
-        let files = st.tempFiles
+        var files = Array(st.tempFiles.values)
+        if let rec { files.append(rec.recorder.url) }
         let held = st.holdsAudioSession
         st.audioRecorder = nil
         st.holdsAudioSession = false
@@ -330,7 +376,7 @@ public final class ExactMediaSession: ExactMediaAudioSlice, Sendable {
         st.destroyed = true
         st.recording = false
         st.holdsAudioSession = false
-        let all = st.tempFiles
+        let all = Array(st.tempFiles.values)
         st.tempFiles.removeAll()
         return all
       }

@@ -90,14 +90,29 @@ pub struct Counted {
 /// A source name's segments as a Forma name under `prefix`: each segment
 /// that starts with a digit takes `s` (`blue-500` → `blue.s500`, D3).
 pub fn forma_name(prefix: &str, segments: &[&str]) -> String {
-    std::iter::once(prefix.to_string())
-        .chain(segments.iter().map(|s| match s.chars().next() {
-            Some(c) if c.is_ascii_digit() => format!("s{s}"),
-            _ => s.to_string(),
-        }))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut cap = prefix.len();
+    for s in segments {
+        if !s.is_empty() {
+            cap += s.len() + 2;
+        }
+    }
+    let mut out = String::with_capacity(cap);
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+    }
+    for &s in segments {
+        if s.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('.');
+        }
+        if s.as_bytes()[0].is_ascii_digit() {
+            out.push('s');
+        }
+        out.push_str(s);
+    }
+    out
 }
 
 /// Each token's source values, by its name: what is reported when the
@@ -215,41 +230,119 @@ pub fn reconcile(
 
 /// Two values the same, as written (spacing aside, but a string's own).
 fn same(a: &str, b: &str) -> bool {
-    squash(a) == squash(b)
-}
-
-/// `v` with each run of spaces outside a string one space.
-pub(crate) fn squash(v: &str) -> String {
-    let (mut out, mut quote, mut space) = (String::new(), None, false);
-    let mut chars = v.trim().chars();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                out.push(c);
-                if c == '\\' {
-                    out.extend(chars.next());
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None if c.is_whitespace() => space = true,
-            None => {
-                if std::mem::take(&mut space) {
-                    out.push(' ');
-                }
-                if c == '"' || c == '\'' {
-                    quote = Some(c);
-                }
-                out.push(c);
+    if a == b {
+        return true;
+    }
+    struct Squashed<'a> {
+        chars: std::str::Chars<'a>,
+        quote: Option<char>,
+        space: bool,
+        pending: Option<char>,
+    }
+    impl<'a> Squashed<'a> {
+        fn new(s: &'a str) -> Self {
+            Self {
+                chars: s.trim().chars(),
+                quote: None,
+                space: false,
+                pending: None,
             }
         }
     }
-    out
+    impl Iterator for Squashed<'_> {
+        type Item = char;
+        fn next(&mut self) -> Option<char> {
+            if let Some(c) = self.pending.take() {
+                return Some(c);
+            }
+            for c in self.chars.by_ref() {
+                match self.quote {
+                    Some(q) => {
+                        if c == '\\' {
+                            self.pending = self.chars.next();
+                        } else if c == q {
+                            self.quote = None;
+                        }
+                        return Some(c);
+                    }
+                    None if c.is_whitespace() => self.space = true,
+                    None => {
+                        if c == '"' || c == '\'' {
+                            self.quote = Some(c);
+                        }
+                        if std::mem::take(&mut self.space) {
+                            self.pending = Some(c);
+                            return Some(' ');
+                        }
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        }
+    }
+    Squashed::new(a).eq(Squashed::new(b))
+}
+
+struct LiteralColorNames;
+impl crate::fold::Names for LiteralColorNames {
+    fn named(&mut self, _name: &str) -> Result<crate::fold::Named, crate::fold::FoldError> {
+        Ok(crate::fold::Named::Unknown)
+    }
+}
+
+fn is_plain_hex_colour(s: &str) -> bool {
+    let b = s.as_bytes();
+    matches!(b.len(), 4 | 5 | 7 | 9) && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_pure_colour_func(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || *b.last().unwrap() != b')' {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut saw_open = false;
+    let mut prev = 0u8;
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(ch, b'\n' | b'\r' | b'"' | b'\'' | b'=') || (prev == b'/' && ch == b'/') {
+            return false;
+        }
+        if ch == b'(' {
+            depth += 1;
+            saw_open = true;
+        } else if ch == b')' {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+            if depth == 0 && idx + 1 != b.len() {
+                return false;
+            }
+        }
+        prev = ch;
+    }
+    saw_open && depth == 0
 }
 
 /// Why a colour the CSS parser reads is no Forma value yet (`none`
 /// components, say), or `None` when it folds. Each value is checked once.
 pub fn unfolded(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if is_plain_hex_colour(trimmed) {
+        return None;
+    }
+    if is_pure_colour_func(trimmed) {
+        if let Ok(items) = crate::css::parse(trimmed) {
+            if let [crate::css::Item::Func(..)] = items.as_slice() {
+                if let Ok(crate::fold::Folded::One(_) | crate::fold::Folded::Pair(..)) =
+                    crate::fold::color(&items, &mut LiteralColorNames)
+                {
+                    return None;
+                }
+            }
+        }
+    }
     thread_local! {
         static SEEN: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
             Default::default();
@@ -269,22 +362,38 @@ pub fn unfolded(value: &str) -> Option<String> {
     why
 }
 
+fn collapse_ws(value: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = value.trim();
+    let clean = !trimmed.contains("  ") && !trimmed.chars().any(|c| c != ' ' && c.is_whitespace());
+    if clean {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for (i, part) in trimmed.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// A literal colour as Forma can hold it, on one line: as written, or
 /// with each `none` component written as the zero CSS reads it as (the
 /// fold asks for the value written); `currentColor` is none.
 pub fn colour_literal(value: &str) -> Option<String> {
-    let v = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let v = collapse_ws(value);
     let parsed = exact_color::parse(&v)?;
     if matches!(parsed, exact_color::Parsed::Current) {
         return None;
     }
     if unfolded(&v).is_none() {
-        return Some(v);
+        return Some(v.into_owned());
     }
     // Each component that is `none`, any case, wherever it stands.
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    let mut zeroed = String::new();
-    let mut rest = v.as_str();
+    let mut zeroed = String::with_capacity(v.len());
+    let mut rest = v.as_ref();
     while let Some(at) = rest.to_ascii_lowercase().find("none") {
         let before = rest[..at].chars().next_back();
         let after = rest[at + 4..].chars().next();
@@ -296,7 +405,7 @@ pub fn colour_literal(value: &str) -> Option<String> {
         rest = &rest[at + 4..];
     }
     zeroed.push_str(rest);
-    (zeroed != v && unfolded(&zeroed).is_none()).then_some(zeroed)
+    (zeroed != v.as_ref() && unfolded(&zeroed).is_none()).then_some(zeroed)
 }
 
 /// The counted check: every source value mapped or reported, exactly.
@@ -466,14 +575,17 @@ impl Reading {
 
 /// `css` without `/* … */`, a comment's opener inside a string kept.
 pub(crate) fn strip_comments(css: &str) -> String {
-    stripped(css).0
+    stripped(css).0.into_owned()
 }
 
 /// [`strip_comments`], and each comment's place in what is left (the
 /// space it leaves) with the newlines it held.
-fn stripped(css: &str) -> (String, Vec<(usize, usize)>) {
+fn stripped(css: &str) -> (std::borrow::Cow<'_, str>, Vec<(usize, usize)>) {
+    if !css.contains("/*") {
+        return (std::borrow::Cow::Borrowed(css), Vec::new());
+    }
     let mut comments = Vec::new();
-    let mut out = String::new();
+    let mut out = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
     let mut quote = None;
     while let Some(c) = chars.next() {
@@ -509,36 +621,37 @@ fn stripped(css: &str) -> (String, Vec<(usize, usize)>) {
             }
         }
     }
-    (out, comments)
+    (std::borrow::Cow::Owned(out), comments)
 }
 
 /// The byte index of each top-level `{`, `}` and `;` in `text`: outside
 /// strings and parentheses (a stray `)` closes none, so every rule's body
 /// reads its marks as the whole text does).
 fn marks(text: &str) -> Vec<(usize, char)> {
-    let mut out = Vec::new();
-    let (mut quote, mut nesting, mut escaped) = (None, 0i32, false);
-    for (i, c) in text.char_indices() {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 24);
+    let (mut quote, mut nesting, mut escaped) = (0u8, 0i32, false);
+    for (i, &b) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        if let Some(q) = quote {
-            match c {
-                '\\' => escaped = true,
+        if quote != 0 {
+            match b {
+                b'\\' => escaped = true,
                 // A string a newline ends unescaped is a bad string, ended.
-                '\n' => quote = None,
-                c if c == q => quote = None,
+                b'\n' => quote = 0,
+                c if c == quote => quote = 0,
                 _ => {}
             }
             continue;
         }
-        match c {
-            '\\' => escaped = true,
-            '"' | '\'' => quote = Some(c),
-            '(' | '[' => nesting += 1,
-            ')' | ']' => nesting = (nesting - 1).max(0),
-            '{' | '}' | ';' if nesting == 0 => out.push((i, c)),
+        match b {
+            b'\\' => escaped = true,
+            b'"' | b'\'' => quote = b,
+            b'(' | b'[' => nesting += 1,
+            b')' | b']' => nesting = (nesting - 1).max(0),
+            b'{' | b'}' | b';' if nesting == 0 => out.push((i, b as char)),
             _ => {}
         }
     }
@@ -783,21 +896,27 @@ pub(crate) fn bounded(import: Result<Import, Vec<Diagnostic>>) -> Result<Import,
         .iter()
         .chain(import.offers.iter().flat_map(|o| &o.ops));
     for op in ops {
-        let values: Vec<(&str, &str)> = match op {
+        match op {
             Op::SetToken { name, value, .. }
             | Op::SetDial { name, value }
-            | Op::SetParam { name, value, .. } => vec![(name, value)],
+            | Op::SetParam { name, value, .. } => {
+                if let Some(no) = over(name, value) {
+                    return Err(no);
+                }
+            }
             Op::AddToken {
                 name, value, whens, ..
-            } => std::iter::once((name.as_str(), value.as_str()))
-                .chain(whens.iter().map(|(_, v, _)| (name.as_str(), v.as_str())))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for (name, value) in values {
-            if let Some(no) = over(name, value) {
-                return Err(no);
+            } => {
+                if let Some(no) = over(name, value) {
+                    return Err(no);
+                }
+                for (_, v, _) in whens {
+                    if let Some(no) = over(name, v) {
+                        return Err(no);
+                    }
+                }
             }
+            _ => {}
         }
     }
     Ok(import)
@@ -872,26 +991,59 @@ pub(crate) fn dtcg_doc(
     refuse: &dyn Fn(String) -> Vec<Diagnostic>,
 ) -> Result<serde_json::Value, Vec<Diagnostic>> {
     let doc = serde_json::from_str(text).map_err(|e| refuse(format!("not JSON: {e}")))?;
-    // Every string it holds (an export keeps a mode's values in its
-    // `$extensions`, beside each `$value`), and every key, which a refusal
-    // may name (a context's).
-    let mut strings = Vec::new();
-    json_strings(&doc, &mut strings);
-    source_bound(strings.into_iter().map(|v| ("the reimported file", v)))?;
-    if let Some((id, why)) = json_keys(&doc).find_map(|k| crate::css::over_bytes("a name", k)) {
-        return Err(vec![Diagnostic::new(id, why, 1, 1)]);
-    }
+    // Check string value bounds first (matching previous order), then key byte bounds,
+    // without allocating intermediate `Vec` or `Box<dyn Iterator>` per JSON node.
+    check_json_strings(&doc)?;
+    check_json_keys(&doc)?;
     Ok(doc)
 }
 
-/// Every key a JSON value's objects hold, depth first.
-fn json_keys(v: &serde_json::Value) -> Box<dyn Iterator<Item = &str> + '_> {
+fn check_json_strings(v: &serde_json::Value) -> Result<(), Vec<Diagnostic>> {
     match v {
-        serde_json::Value::Object(o) => Box::new(
-            o.iter()
-                .flat_map(|(k, v)| std::iter::once(k.as_str()).chain(json_keys(v))),
-        ),
-        serde_json::Value::Array(a) => Box::new(a.iter().flat_map(json_keys)),
-        _ => Box::new(std::iter::empty()),
+        serde_json::Value::String(s) => {
+            if let Some((id, why)) = crate::css::over_limit(s) {
+                return Err(vec![Diagnostic::new(
+                    id,
+                    format!("`the reimported file`: {why}"),
+                    1,
+                    1,
+                )]);
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(a) => {
+            for item in a {
+                check_json_strings(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(o) => {
+            for item in o.values() {
+                check_json_strings(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_json_keys(v: &serde_json::Value) -> Result<(), Vec<Diagnostic>> {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, item) in o {
+                if let Some((id, why)) = crate::css::over_bytes("a name", k) {
+                    return Err(vec![Diagnostic::new(id, why, 1, 1)]);
+                }
+                check_json_keys(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(a) => {
+            for item in a {
+                check_json_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

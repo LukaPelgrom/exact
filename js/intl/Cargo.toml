@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
+exact-num = { path = "../../num" }
 fixed_decimal = { version = "0.7", default-features = false, features = ["ryu"] }
 icu_calendar = { version = "2.3", default-features = false, features = ["serde"] }
 icu_casemap = { version = "2.3", default-features = false, features = ["serde"] }

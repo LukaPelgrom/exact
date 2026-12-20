@@ -22,7 +22,7 @@ fn chunk(page: &Value, field: usize) -> Option<&[Value]> {
     Some(items.as_slice())
 }
 
-struct View {
+pub(crate) struct View {
     flat: PageProjection,
     maximum: Option<usize>,
     value: OnceCell<Value>,
@@ -33,20 +33,23 @@ struct View {
 }
 
 impl View {
-    fn collect(&self, pages: &Value) -> Value {
+    fn committed(&self, chunks: &[Value]) -> &Value {
+        self.value.get_or_init(|| self.collect_iter(chunks.iter()))
+    }
+
+    fn collect_iter<'a>(&self, pages: impl Iterator<Item = &'a Value> + Clone) -> Value {
         #[cfg(debug_assertions)]
         self.reads.set(self.reads.get() + 1);
         self.previous.borrow_mut().take();
-        let Value::List(pages) = pages else {
-            unreachable!("page aggregate")
-        };
-        Value::list(
-            pages
-                .iter()
-                .flat_map(|page| chunk(page, self.flat.field).expect("checked page"))
-                .cloned()
-                .collect(),
-        )
+        let total: usize = pages
+            .clone()
+            .map(|page| chunk(page, self.flat.field).expect("checked page").len())
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for page in pages {
+            out.extend_from_slice(chunk(page, self.flat.field).expect("checked page"));
+        }
+        Value::list(out)
     }
 }
 
@@ -89,25 +92,29 @@ pub struct Cache {
     costs: Option<Costs>,
 }
 
+pub(crate) fn group_views(p: &Plan) -> BTreeMap<usize, BTreeMap<usize, View>> {
+    let mut grouped: BTreeMap<usize, BTreeMap<usize, View>> = BTreeMap::new();
+    for (i, row) in p.derives.iter().enumerate() {
+        let Some(flat) = page_derive(p, i) else {
+            continue;
+        };
+        grouped.entry(flat.resource).or_default().insert(
+            i,
+            View {
+                flat,
+                maximum: p.list_maximum(row.ty).map(|n| n.get() as usize),
+                value: OnceCell::new(),
+                #[cfg(debug_assertions)]
+                reads: Default::default(),
+                previous: RefCell::new(None),
+            },
+        );
+    }
+    grouped
+}
+
 impl Cache {
-    pub(crate) fn new(p: &Plan, resource: usize) -> Self {
-        let mut views = BTreeMap::new();
-        for (i, row) in p.derives.iter().enumerate() {
-            let Some(flat) = page_derive(p, i).filter(|v| v.resource == resource) else {
-                continue;
-            };
-            views.insert(
-                i,
-                View {
-                    flat,
-                    maximum: p.list_maximum(row.ty).map(|n| n.get() as usize),
-                    value: OnceCell::new(),
-                    #[cfg(debug_assertions)]
-                    reads: Default::default(),
-                    previous: RefCell::new(None),
-                },
-            );
-        }
+    pub(crate) fn new(views: BTreeMap<usize, View>) -> Self {
         Self { views, costs: None }
     }
 
@@ -127,17 +134,19 @@ impl Cache {
         let prefix = self.costs.as_ref().filter(|_| previous != 0);
         // Each projected list is a subtree of the page. Its flattened result
         // cannot exceed the aggregate's depth, node count or string bytes.
-        let mut lengths = Vec::new();
+        let fields = match page {
+            Value::Record(fields) => fields.as_slice(),
+            _ => &[],
+        };
+        let mut lengths = Vec::with_capacity(1 + fields.len());
         lengths.push(Value::Number((previous + 1) as f64));
-        if let Value::Record(fields) = page {
-            for (i, field) in fields.iter().enumerate() {
-                let old = prefix.map_or(0, |costs| costs.length(i));
-                let n = match field {
-                    Value::List(items) => old + items.len(),
-                    _ => 0,
-                };
-                lengths.push(Value::Number(n as f64));
-            }
+        for (i, field) in fields.iter().enumerate() {
+            let old = prefix.map_or(0, |costs| costs.length(i));
+            let n = match field {
+                Value::List(items) => old + items.len(),
+                _ => 0,
+            };
+            lengths.push(Value::Number(n as f64));
         }
         for view in self.views.values() {
             let flat = &view.flat;
@@ -173,7 +182,9 @@ impl Cache {
 
     pub(super) fn commit_reads(&mut self, reads: BTreeMap<usize, Value>) {
         for (derive, value) in reads {
-            let _ = self.views[&derive].value.set(value);
+            let view = self.views.get_mut(&derive).expect("projected view");
+            *view.previous.get_mut() = None;
+            let _ = view.value.set(value);
         }
     }
 
@@ -192,7 +203,10 @@ impl Cache {
 
     pub fn committed(&self, derive: usize, pages: &Value) -> Option<&Value> {
         let view = self.views.get(&derive)?;
-        Some(view.value.get_or_init(|| view.collect(pages)))
+        let Value::List(chunks) = pages else {
+            return None;
+        };
+        Some(view.committed(chunks))
     }
 }
 
@@ -206,6 +220,13 @@ pub fn resource_at(local_slots: usize, cell: usize) -> Option<usize> {
     (offset % 4 == ResourcePart::Value as usize).then_some(offset / 4)
 }
 
+/// Read the settled flattened derive without building a second list of whole pages.
+pub fn committed(book: &dyn Book, resource: usize, derive: usize) -> Option<&Value> {
+    let pages = book.resources().rows.get(resource)?.pages()?;
+    let view = pages.projection.views.get(&derive)?;
+    Some(view.committed(&pages.chunks))
+}
+
 pub(crate) fn read(
     book: &dyn Book,
     local_slots: usize,
@@ -214,11 +235,10 @@ pub(crate) fn read(
     questions: Option<&BTreeMap<usize, Question>>,
 ) -> Option<Value> {
     let resource = resource_at(local_slots, cell)?;
-    let cache = book.page_projections(resource)?;
-    let view = cache.views.get(&derive)?;
-    let question = questions.and_then(|q| q.get(&resource));
-    let pages = book.aggregate(resource, question)?;
-    if let Some(change) = question
+    let pages = book.resources().rows.get(resource)?.pages()?;
+    let view = pages.projection.views.get(&derive)?;
+    if let Some(change) = questions
+        .and_then(|q| q.get(&resource))
         .filter(|q| q.list_changed())
         .and_then(Question::page_change)
     {
@@ -227,11 +247,16 @@ pub(crate) fn read(
         return Some(
             reads
                 .entry(derive)
-                .or_insert_with(|| view.collect(pages))
+                .or_insert_with(|| match &change.delta {
+                    super::Delta::Clear => view.collect_iter(core::iter::empty()),
+                    super::Delta::Put { index, page, .. } => view
+                        .collect_iter(pages.chunks[..*index].iter().chain(core::iter::once(page))),
+                    super::Delta::Keep => unreachable!(),
+                })
                 .clone(),
         );
     }
-    cache.committed(derive, pages).cloned()
+    Some(view.committed(&pages.chunks).clone())
 }
 
 /// Only a page chain remembers prefix charges. An item-local key has the
@@ -262,8 +287,8 @@ pub fn landing<'a>(
     questions: &'a BTreeMap<usize, Question>,
     kept: Option<usize>,
 ) -> Option<Landing<'a>> {
-    let body = p.code(p.regions.get(region as usize)?.subject);
-    let mut code = instructions(body);
+    let body = p.code_at(p.regions.get(region as usize)?.subject);
+    let mut code = instructions(&body);
     let first = code.next()?.ok()?;
     let direct = code.next()?.ok()?.op == Opcode::Return && code.next().is_none();
     let (resource, field) = if direct && first.op == Opcode::LoadResource {
@@ -272,7 +297,7 @@ pub fn landing<'a>(
         let flat = if direct && first.op == Opcode::LoadDerive {
             page_derive(p, first.args[0] as usize)?
         } else {
-            page_projection(p, body)?
+            page_projection(p, &body)?
         };
         (flat.resource, Some(flat.field))
     };

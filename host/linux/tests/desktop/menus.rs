@@ -1,4 +1,5 @@
 use super::*;
+use exact_linux::{Held, Host};
 
 const SOURCE: &str = r#"component App:
   state chosen = "small"
@@ -8,11 +9,11 @@ const SOURCE: &str = r#"component App:
   action tick:
     ticks = ticks + 1
   view:
-    column:
+    column keydown=choose:
       button "Layout" popovertarget="layout" testId="open"
-      button "Tick" press=tick testId="tick"
+      button "Tick" press=tick aria-keyshortcuts="Escape" testId="tick"
       text chosen testId="selection"
-      text `Ticks ${ticks}`
+      text `Ticks ${ticks}` testId="count"
       column id="layout" popover="auto" role="menu" position="absolute":
         button role="menuitem" popovertarget="size" aria-haspopup="menu" testId="more":
           text "Sizes"
@@ -24,19 +25,56 @@ const SOURCE: &str = r#"component App:
           text "Large"
 "#;
 
+fn menu_host(source: &str, size: (u32, u32)) -> Host {
+    let plan = contract::compile(source).unwrap();
+    let mut host =
+        Host::boot_product(plan, "/", (), (), size, exact_linux_api::desktop_links()).unwrap();
+    host.frame().unwrap();
+    host
+}
+
+#[test]
+fn desktop_escape_and_back_dismiss_one_menu_per_press() {
+    let mut host = menu_host(SOURCE, (360, 280));
+    let plain = Held::default();
+    let alt = Held { alt: true, ..plain };
+    let levels = ["more", "large"].map(|id| host.find(id).unwrap());
+    for (key, held) in [
+        ("Escape", plain),
+        ("BrowserBack", plain),
+        ("ArrowLeft", alt),
+    ] {
+        for id in ["open", "more"] {
+            host.press(host.find(id).unwrap()).unwrap();
+            host.frame().unwrap();
+        }
+        for (repeat, expected) in [
+            (true, [true, true]),
+            (false, [true, false]),
+            (true, [true, false]),
+            (false, [false, false]),
+        ] {
+            host.stroke(key, held, repeat).unwrap();
+            assert_eq!(host.stale(), !repeat, "{key}");
+            let stage = host.stage();
+            let shown = levels.map(|node| stage.controls.iter().any(|c| c.node == node));
+            assert_eq!(shown, expected, "{key}, repeat={repeat}");
+            host.present(stage).unwrap();
+        }
+    }
+    assert_eq!(host.text("count").as_deref(), Some("Ticks 0"));
+    assert_eq!(host.text("selection").as_deref(), Some("small"));
+    host.stroke("Escape", plain, false).unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.text("count").as_deref(), Some("Ticks 1"));
+    assert_eq!(host.text("selection").as_deref(), Some("small"));
+    host.stroke("BrowserBack", plain, false).unwrap();
+    assert_eq!(host.text("selection").as_deref(), Some("BrowserBack"));
+}
+
 #[test]
 fn seeded_hidden_menu_items_cannot_act() {
-    let plan = contract::compile(SOURCE).unwrap();
-    let mut host: exact_linux::Host = exact_linux::Host::boot_product(
-        plan,
-        "/",
-        (),
-        (),
-        (360, 280),
-        exact_linux_api::desktop_links(),
-    )
-    .unwrap();
-    host.frame().unwrap();
+    let mut host = menu_host(SOURCE, (360, 280));
     let large = host.find("large").unwrap();
     assert!(!host.stage().controls.iter().any(|c| c.node == large));
     host.press(large).unwrap();
@@ -88,17 +126,7 @@ fn seeded_retarget_retires_the_menu_but_unrelated_state_does_not() {
             &format!("popovertarget={target}"),
             1,
         );
-        let plan = contract::compile(&source).unwrap();
-        let mut host: exact_linux::Host = exact_linux::Host::boot_product(
-            plan,
-            "/",
-            (),
-            (),
-            (140, 103),
-            exact_linux_api::desktop_links(),
-        )
-        .unwrap();
-        host.frame().unwrap();
+        let mut host = menu_host(&source, (140, 103));
         let large = host.find("large").unwrap();
         let more = host.find("more").unwrap();
         for name in ["open", "more", "tick"] {
@@ -125,7 +153,7 @@ fn seeded_retarget_retires_the_menu_but_unrelated_state_does_not() {
 
 #[test]
 fn seeded_persistent_toolbar_cannot_keep_a_menu_across_tabs() {
-    let plan=contract::compile(r#"routes nav:
+    let source = r#"routes nav:
   tab home "/"
   tab saved "/saved"
 component App:
@@ -143,17 +171,8 @@ component App:
         button "Open" popovertarget="shared" testId="open"
       column id="shared" popover="auto" role="menu" position="absolute":
         button "Dismiss" role="menuitem" popovertarget="shared" popovertargetaction="hide" testId="close"
-"#).unwrap();
-    let mut host: exact_linux::Host = exact_linux::Host::boot_product(
-        plan,
-        "/",
-        (),
-        (),
-        (390, 410),
-        exact_linux_api::desktop_links(),
-    )
-    .unwrap();
-    host.frame().unwrap();
+"#;
+    let mut host = menu_host(source, (390, 410));
     for (action, visible) in [
         ("open", true),
         ("saved", false),
@@ -185,17 +204,7 @@ fn seeded_disabled_or_ambiguous_target_must_not_dispatch() {
             "column id=(ticks == 0 ? \"layout\" : \"size\")",
         ),
     ] {
-        let plan = contract::compile(&source).unwrap();
-        let mut host: exact_linux::Host = exact_linux::Host::boot_product(
-            plan,
-            "/",
-            (),
-            (),
-            (340, 400),
-            exact_linux_api::desktop_links(),
-        )
-        .unwrap();
-        host.frame().unwrap();
+        let mut host = menu_host(&source, (340, 400));
         for id in ["open", "more", "large"] {
             host.press(host.find(id).unwrap()).unwrap();
             host.frame().unwrap();

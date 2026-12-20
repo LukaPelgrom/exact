@@ -1,4 +1,4 @@
-//! Development counters belong to one gate invocation; release builds omit them.
+//! Debug builds and unit tests count work for one gate invocation at a time.
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,15 +51,15 @@ pub(crate) struct Work {
     pub(crate) seed_replay_scans: bool,
     #[cfg(test)]
     pub(crate) seed_apple_trace_scans: bool,
-    listings: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
-    #[cfg(debug_assertions)]
+    listings: std::cell::RefCell<std::collections::BTreeMap<String, std::rc::Rc<str>>>,
+    #[cfg(any(test, debug_assertions))]
     counts: std::cell::RefCell<Counts>,
 }
 impl Work {
     pub(crate) fn add(&self, update: impl FnOnce(&mut Counts)) {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         update(&mut self.counts.borrow_mut());
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(test, debug_assertions)))]
         let _ = update;
     }
     pub(crate) fn listing(
@@ -67,13 +67,14 @@ impl Work {
         root: &std::path::Path,
         tree: &str,
         deadline: Option<std::time::Instant>,
-    ) -> Result<String, String> {
+    ) -> Result<std::rc::Rc<str>, String> {
         if let Some(listing) = self.listings.borrow().get(tree) {
-            return Ok(listing.clone());
+            return Ok(std::rc::Rc::clone(listing));
         }
         self.add(|c| c.object_id_lookups += 1);
-        let listing = self.capture(root, &["git", "ls-tree", "-r", "-z", tree], &[], deadline)?;
-        self.listings.borrow_mut().insert(tree.into(), listing.clone());
+        let listing: std::rc::Rc<str> =
+            self.capture(root, &["git", "ls-tree", "-r", "-z", tree], &[], deadline)?.into();
+        self.listings.borrow_mut().insert(tree.into(), std::rc::Rc::clone(&listing));
         Ok(listing)
     }
     pub(crate) fn capture(
@@ -100,7 +101,7 @@ impl Work {
         }
         crate::process::capture_lossy(root, args, env, deadline)
     }
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn counts(&self) -> Counts {
         self.counts.borrow().clone()
     }

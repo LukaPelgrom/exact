@@ -51,14 +51,19 @@ pub fn size(id: u16, body: BodyFont) -> Option<f32> {
 
 fn id(text: &str) -> Option<u16> {
     let name = text.trim();
+    if name
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"-exact-"))
+    {
+        return NAMES
+            .iter()
+            .position(|&(s, _)| name[7..].eq_ignore_ascii_case(s))
+            .map(|i| i as u16);
+    }
     NAMES
         .iter()
-        .position(|&(style, alias)| {
-            name.get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("-exact-"))
-                && name[7..].eq_ignore_ascii_case(style)
-                || !alias.is_empty() && name.eq_ignore_ascii_case(alias)
-        })
+        .position(|&(_, a)| !a.is_empty() && name.eq_ignore_ascii_case(a))
         .map(|i| i as u16)
 }
 impl StyleValue {
@@ -83,7 +88,7 @@ pub(super) fn valid(id: u16) -> bool {
 /// mark and a body change's visit of the marked boxes. A session without the link runs
 /// none of them.
 pub struct Named {
-    lengths: &'static [[f32; BODY_COUNT]],
+    length: Option<fn(u8, f32) -> Option<f32>>,
     start: fn(&mut ComputedStyle, Start) -> Result<(), CoreFault>,
     id: fn(&str) -> Option<u16>,
     pub(super) rem_line_height: fn(&str) -> Option<StyleValue>,
@@ -103,7 +108,7 @@ pub(crate) type Restyle = fn(
 ) -> Result<(), CoreFault>;
 /// The link every session whose links are not selected holds.
 pub const NAMED_STYLES: NamedStyles = &Named {
-    lengths: &[],
+    length: None,
     start,
     id,
     rem_line_height: literal::rem_line_height,
@@ -122,11 +127,11 @@ pub const BODY_READERS: NamedStyles = &Named {
 
 /// Products that use a body-dependent box metric share the body invalidation set.
 pub const WITH_LENGTHS: NamedStyles = &Named {
-    lengths: LENGTHS,
+    length: Some(|id, body| LENGTHS.get(usize::from(id)).map(|row| ramp(row, body))),
     ..*NAMED_STYLES
 };
 pub const LENGTHS_ONLY: NamedStyles = &Named {
-    lengths: LENGTHS,
+    length: WITH_LENGTHS.length,
     ..*BODY_READERS
 };
 
@@ -136,7 +141,7 @@ pub(super) fn valid_length(id: u8) -> bool {
 
 impl Named {
     pub fn has_length(&self, id: u8) -> bool {
-        usize::from(id) < self.lengths.len()
+        self.length.is_some() && valid_length(id)
     }
 }
 
@@ -246,21 +251,24 @@ fn restyle(
     j: &mut TxnJournal,
     driver: &mut Option<Box<dyn LayoutDriver>>,
 ) -> Result<(), CoreFault> {
-    let root_masks = if roots.len() > 1 {
+    if seam.named.as_deref().is_none_or(|h| h.pages.is_empty()) {
+        return Ok(());
+    }
+    let root_masks = (roots.len() > 1).then(|| {
         let mut masks = crate::directory::Directory::<u64>::default();
         for &root in roots {
-            let page = u64::from(root.slot / u64::BITS);
-            let bit = 1u64 << (root.slot % u64::BITS);
+            let (page, bit) = (
+                u64::from(root.slot / u64::BITS),
+                1u64 << (root.slot % u64::BITS),
+            );
             if let Some(word) = masks.get_mut(page) {
                 *word |= bit;
             } else {
                 masks.put(page, bit);
             }
         }
-        Some(masks)
-    } else {
-        None
-    };
+        masks
+    });
     let single_root = (roots.len() == 1).then(|| {
         (
             roots[0].slot / u64::BITS,
@@ -268,12 +276,11 @@ fn restyle(
         )
     });
     let mut at = 0;
-    let page = |seam: &LayoutSeam, at: usize| {
-        let held = seam.named.as_deref()?;
-        let page = *held.pages.get(at)?;
-        Some((page, held.marks[page as usize]))
-    };
-    while let Some((page, mut marked)) = page(seam, at) {
+    while let Some((page, mut marked)) = seam
+        .named
+        .as_deref()
+        .and_then(|h| h.pages.get(at).map(|&p| (p, h.marks[p as usize])))
+    {
         seam.count_named_read();
         if let Some((root_page, bit)) = single_root {
             seam.count_named_root_check();
@@ -316,11 +323,10 @@ pub struct Start {
 pub struct FontColumn(u8, Option<NamedStyles>);
 impl FontColumn {
     pub(super) fn length(self, id: u8, body: BodyFont) -> Result<f32, CoreFault> {
-        let row = self
-            .1
-            .and_then(|styles| styles.lengths.get(usize::from(id)))
-            .ok_or(CoreFault::InvalidPlan)?;
-        Ok(ramp(row, body.points()))
+        self.1
+            .and_then(|styles| styles.length)
+            .and_then(|read| read(id, body.points()))
+            .ok_or(CoreFault::InvalidPlan)
     }
 
     pub(super) fn tracks_body(self) -> bool {
@@ -364,9 +370,6 @@ impl FontColumn {
             },
         )
     }
-}
-
-impl FontColumn {
     /// The column of this index with the link a session holds, or with none.
     pub(crate) fn held(index: u8, held: Option<&Held>) -> Self {
         Self(index, held.map(Held::link))
@@ -439,13 +442,13 @@ impl BodyFont {
 /// Start a style from a named style: its size is the style's row read at the body, kept
 /// in binary32; its weight and leading are the column's, where the box declares none.
 fn start(style: &mut ComputedStyle, named: Start) -> Result<(), CoreFault> {
-    let Start {
-        column,
-        font: (id, cap),
-        shorthand,
-        own_leading,
-        body,
-    } = named;
+    let (column, (id, cap), shorthand, own_leading, body) = (
+        named.column,
+        named.font,
+        named.shorthand,
+        named.own_leading,
+        named.body,
+    );
     let row = ROWS.get(usize::from(id)).ok_or(MalformedStyle)?;
     let index = usize::from(column);
     #[cfg(any(test, exact_material_type))]
@@ -535,10 +538,9 @@ mod schema_parity_tests {
         let (w, h) = exact_schema::metrics::BUTTON_DEFAULT_SIZE;
         assert_eq!(BUTTON_SIZE, [(w * 64.) as i32, (h * 64.) as i32]);
         let mut inset = exact_kernel_style::StyleProps::default();
-        inset.border_style_top = exact_kernel_style::BorderStyle::Inset;
-        inset.border_style_right = exact_kernel_style::BorderStyle::Inset;
-        inset.border_style_bottom = exact_kernel_style::BorderStyle::Inset;
-        inset.border_style_left = exact_kernel_style::BorderStyle::Inset;
+        let style = exact_kernel_style::BorderStyle::Inset;
+        (inset.border_style_top, inset.border_style_right) = (style, style);
+        (inset.border_style_bottom, inset.border_style_left) = (style, style);
         let shades = inset
             .border_colors(exact_kernel_style::ColorValue::Role(1))
             .map(|c| match c {

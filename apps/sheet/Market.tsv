@@ -1,0 +1,10 @@
+Saturday market	Units	Price	Revenue
+Coffee	36	3.5	=B2*C2
+Tea	24	3	=B3*C3
+Croissants	18	4.25	=B4*C4
+Baguettes	12	5	=B5*C5
+Peaches	40	1.25	=B6*C6
+Flowers	9	12	=B7*C7
+Total	=SUM(B2:B7)		=SUM(D2:D7)
+Stall fee			80
+After fees			=D8-D9

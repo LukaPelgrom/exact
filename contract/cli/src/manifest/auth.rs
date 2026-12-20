@@ -13,6 +13,7 @@ pub struct AuthManifest {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub user_info_endpoint: Option<String>,
     pub client_id: String,
     pub scopes: Vec<String>,
     pub callback: String,
@@ -100,6 +101,9 @@ impl Manifest {
             web_auth(&self.json)?;
         }
         let scopes = auth.remove("scopes");
+        let parameters = auth.remove("authorizationParameters");
+        let has_resource = auth.contains_key("resource");
+        let has_user_info = auth.contains_key("userInfoEndpoint");
         let mut string = |key: &str| match auth.remove(key) {
             Some(serde_json::Value::String(text)) if !text.is_empty() => Ok(text),
             _ => Err(format!("app.json auth.{key} needs a nonempty string")),
@@ -131,7 +135,12 @@ impl Manifest {
             Ok(url)
         };
         let issuer = endpoint("issuer")?;
-        let authorization_endpoint = endpoint("authorizationEndpoint")?;
+        let mut authorization_endpoint = endpoint("authorizationEndpoint")?;
+        let resource = has_resource.then(|| endpoint("resource")).transpose()?;
+        let user_info_endpoint = has_user_info
+            .then(|| endpoint("userInfoEndpoint"))
+            .transpose()?;
+        authorization_query(&mut authorization_endpoint, resource, parameters)?;
         let token_endpoint = endpoint("tokenEndpoint")?;
         if let Some(key) = auth.keys().next() {
             return Err(format!("app.json auth has unknown key `{key}`; remove it"));
@@ -148,6 +157,7 @@ impl Manifest {
             issuer,
             authorization_endpoint,
             token_endpoint,
+            user_info_endpoint,
             client_id,
             scopes,
             callback,
@@ -156,14 +166,97 @@ impl Manifest {
     }
 }
 
-/// The web target's account sign-in, from `auth.web`: a same-origin cookie
+/// Authorize with public provider parameters. Only the resource indicator also
+/// belongs on the code and refresh grants (RFC 8707).
+fn authorization_query(
+    endpoint: &mut String,
+    resource: Option<String>,
+    parameters: Option<serde_json::Value>,
+) -> Result<(), String> {
+    use exact_data_seam::fetch_template::encode;
+    let mut names = BTreeSet::new();
+    let reserved = |name: &str| {
+        matches!(
+            name,
+            "response_type"
+                | "response_mode"
+                | "client_id"
+                | "client_secret"
+                | "client_assertion"
+                | "redirect_uri"
+                | "scope"
+                | "state"
+                | "code_challenge"
+                | "code_challenge_method"
+                | "nonce"
+                | "request"
+                | "request_uri"
+                | "code"
+                | "code_verifier"
+                | "access_token"
+                | "refresh_token"
+                | "id_token"
+                | "grant_type"
+                | "iss"
+        )
+    };
+    let query = endpoint.split_once('?').map_or("", |(_, q)| q);
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = form_decoded(name);
+        if reserved(&name) || !names.insert(name.clone()) {
+            return Err(format!("remove the reserved or repeated parameter {name:?} from auth.authorizationEndpoint"));
+        }
+        if name == "resource" && !endpoint_ok(&form_decoded(value)) {
+            return Err("use an absolute HTTPS URL for the resource indicator".into());
+        }
+    }
+    let mut append = |name: &str, value: &str| {
+        if !names.insert(name.to_string()) {
+            return Err(format!("set auth parameter {name:?} only once"));
+        }
+        endpoint.push(if endpoint.contains('?') { '&' } else { '?' });
+        endpoint.push_str(name);
+        endpoint.push('=');
+        endpoint.push_str(&encode(value));
+        Ok(())
+    };
+    if let Some(resource) = resource {
+        append("resource", &resource)?;
+    }
+    if let Some(params) = parameters {
+        let params = params
+            .as_object()
+            .ok_or("auth.authorizationParameters needs an object of strings")?;
+        for (name, value) in params {
+            if reserved(name)
+                || name == "resource"
+                || name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            {
+                return Err(format!(
+                    "remove reserved or invalid auth.authorizationParameters key {name:?}"
+                ));
+            }
+            let value = value.as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .ok_or_else(|| format!("auth.authorizationParameters.{name} needs a nonempty string without control characters"))?;
+            append(name, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The web target's account sign-in, from `auth.web`: a cookie
 /// session a backend for the page sets `HttpOnly`, so no script on the page
-/// reads a token (LLP 1172.009 E5). Each path is on the page's own origin;
+/// reads a token (LLP 1172.009 E5). All paths share one account origin.
 /// `issuer` is the configured `auth.issuer`, which keys each account's
 /// partition and is the one other origin a sign-in may continue to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct WebAuth {
+    pub origin: String,
     pub issuer: String,
     pub session: String,
     pub sign_in: String,
@@ -173,12 +266,10 @@ pub struct WebAuth {
 /// The fix for a web build of an account app without `auth.web`.
 pub const WEB_FIX: &str = "Add `auth.web` with kind `cookie-session` and same-origin `session`, `signIn` and `signOut` paths, remove the account declaration, or build for a native host";
 /// The fix for an `auth.web` path the web target refuses.
-pub const WEB_PATHS: &str =
-    "Give `auth.web` paths on the page's own origin, such as `/auth/session`";
+pub const WEB_PATHS: &str = "Give `auth.web` paths on the account origin, such as `/auth/session`";
 
 /// `auth.web` read from the manifest `json`: none when absent, or why it is
-/// refused. An endpoint on another origin, or under any scheme, is refused
-/// at build (P13): the session cookie is sent only to the page's origin.
+/// refused. All three endpoints share one cookie origin.
 pub fn web_auth(json: &serde_json::Value) -> Result<Option<WebAuth>, String> {
     let Some(web) = json.pointer("/auth/web") else {
         return Ok(None);
@@ -187,6 +278,14 @@ pub fn web_auth(json: &serde_json::Value) -> Result<Option<WebAuth>, String> {
         .as_object()
         .ok_or("app.json auth.web must be an object")?
         .clone();
+    let origin = match web.remove("origin") {
+        None => String::new(),
+        Some(serde_json::Value::String(value)) if endpoint_ok(&value)
+            && value.split_once("://").is_some_and(|(_,authority)| {
+                !authority.strip_suffix('/').unwrap_or(authority).contains(['/', '?', '%', '{', '}'])
+            }) => value.trim_end_matches('/').to_string(),
+        _ => return Err("app.json auth.web.origin needs an HTTPS origin without a path or query (HTTP only on loopback)".into()),
+    };
     let mut string = |key: &str| match web.remove(key) {
         Some(serde_json::Value::String(text)) if !text.is_empty() => Ok(text),
         _ => Err(format!("app.json auth.web.{key} needs a nonempty string")),
@@ -197,9 +296,9 @@ pub fn web_auth(json: &serde_json::Value) -> Result<Option<WebAuth>, String> {
     let mut path = |key: &str| {
         let url = string(key)?;
         if !same_origin_path(&url) {
-            return Err(format!("app.json auth.web.{key} needs a path on the page's own origin, such as `/auth/session`, without a scheme, host, `//`, `\\`, percent escape, `.` or `..` segment, or fragment"));
+            return Err(format!("app.json auth.web.{key} needs a path on the account origin, such as `/auth/session`, without a scheme, host, `//`, `\\`, percent escape, `.` or `..` segment, or fragment"));
         }
-        Ok(url)
+        Ok(format!("{origin}{url}"))
     };
     let issuer = json
         .pointer("/auth/issuer")
@@ -211,6 +310,7 @@ pub fn web_auth(json: &serde_json::Value) -> Result<Option<WebAuth>, String> {
         session: path("session")?,
         sign_in: path("signIn")?,
         sign_out: path("signOut")?,
+        origin,
     };
     if let Some(key) = web.keys().next() {
         return Err(format!(
@@ -220,7 +320,7 @@ pub fn web_auth(json: &serde_json::Value) -> Result<Option<WebAuth>, String> {
     Ok(Some(auth))
 }
 
-/// A path the browser resolves against the page's own origin and no other.
+/// A path the browser resolves against the configured origin.
 fn same_origin_path(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or_default();
     url.starts_with('/')
@@ -403,6 +503,51 @@ pub(crate) fn missing_imported_account(root: &Path, file: &File) -> Option<Compi
         .then(|| auth_required(&resource.source, resource.span))
 }
 
+// An API copies a shared header to each endpoint. Report the first refused
+// secret at each declaration, even if the header contains several placeholders.
+fn check_headers(
+    file: &File,
+    granted: impl Fn(&str) -> bool,
+    refusal: impl Fn(&str, Span) -> CompileError,
+) -> Result<(), Vec<CompileError>> {
+    let mut seen = BTreeSet::new();
+    let errors: Vec<_> = file
+        .sources
+        .iter()
+        .flat_map(contract_lower::header_secrets)
+        .filter(|(name, span)| !granted(name) && seen.insert(*span))
+        .take(crate::MAX_DIAGNOSTICS)
+        .map(|(name, span)| refusal(name, span))
+        .collect();
+    errors.is_empty().then_some(()).ok_or(errors)
+}
+
+pub(crate) fn check_unsealed_headers(
+    host: &str,
+    file: &File,
+    sources: &crate::sources::Sources,
+) -> Result<(), Vec<CompileError>> {
+    check_headers(
+        file,
+        |_| false,
+        |name, span| {
+            let message = if host == "web" {
+                format!("The web host cannot fill this app's source secret header with the kept secret `{name}`. Remove the header and use an `auth.web` cookie session with a same-origin backend that adds it.")
+            } else {
+                format!("The `{host}` host cannot fill the kept secret `{name}` for this app. Remove the header or use an account-capable host with `partition account keep-sealed` and `auth` in app.json.")
+            };
+            sources.resolve(CompileError {
+                pass: "target",
+                id: "target-secret-header".into(),
+                message,
+                span,
+                file: None,
+                related: Box::new([]),
+            })
+        },
+    )
+}
+
 pub(crate) fn check_build(
     input: &Path,
     root: &Path,
@@ -447,10 +592,12 @@ pub(crate) fn check_build(
     let implicit = auth.secret_grant();
     let implicit = grants::parse(&implicit).expect("the manifest validates the secret grant");
     let explicit = std::cell::LazyCell::new(|| crate::grants::kept_names(root));
-    let errors: Vec<_> = file.sources.iter().flat_map(contract_lower::header_secrets).filter_map(|(name, span)| {
-        let granted = valid_secret(name) && (implicit.secrets().any(|secret| secret == name)
-            || explicit.iter().any(|secret| secret == name));
-        (!granted).then(|| refusal("app-auth-source-secret", format!("Source secret `{name}` needs a valid `secret.keep {name}` grant or the name in app.json auth.secret"), span))
-    }).collect();
-    errors.is_empty().then_some(()).ok_or(errors)
+    let granted = |name: &str| {
+        valid_secret(name)
+            && (implicit.secrets().any(|secret| secret == name)
+                || explicit.iter().any(|secret| secret == name))
+    };
+    check_headers(file, granted, |name, span| {
+        refusal("app-auth-source-secret", format!("Source secret `{name}` needs a valid `secret.keep {name}` grant or the name in app.json auth.secret"), span)
+    })
 }

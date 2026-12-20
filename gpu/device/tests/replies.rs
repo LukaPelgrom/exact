@@ -82,3 +82,23 @@ fn a_recorded_picture_has_one_identified_answer() {
     );
     assert!(device.poll().is_empty());
 }
+
+#[test]
+fn readback_keeps_only_its_payload_and_framing() {
+    let reply = Reply {
+        submission: SubmissionId(1),
+        generation: 1,
+        body: ReplyBody::BufferReadback {
+            id: 5,
+            bytes: vec![7; 65_537],
+        },
+    };
+    let encoded = encode_replies(std::slice::from_ref(&reply));
+    assert!(encoded.capacity() < encoded.len() + 64);
+    let decoded = decode_replies(&encoded).unwrap();
+    assert_eq!(decoded, [reply]);
+    let ReplyBody::BufferReadback { bytes, .. } = &decoded[0].body else {
+        unreachable!()
+    };
+    assert_eq!(bytes.capacity(), bytes.len());
+}

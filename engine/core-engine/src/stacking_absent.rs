@@ -19,13 +19,25 @@ impl Inputs {
         false
     }
 
+    pub fn own_eq(self, _: Self) -> bool {
+        true
+    }
+
+    pub fn child_reads_item(_: &Reader<'_>, _: &TextNode, _: Site) -> bool {
+        false
+    }
+
     pub fn read(_: &Reader<'_>, _: &TextNode, _: Site, _: bool) -> Self {
         Self
     }
 }
 
 impl Stacking {
-    pub fn visit(&mut self, _: u32, _: Inputs) {}
+    pub fn with_capacity(_: usize) -> Self {
+        Self
+    }
+
+    pub fn visit(&mut self, _: Inputs) {}
 
     pub fn publish(self, _: &mut Tables, _: &Reader<'_>) {}
 }

@@ -6,22 +6,76 @@ Web pages need browser support for these signals; a feature flag alone does not
 establish availability. `env(viewport-segment-<left|top|width|height> <x> <y>)`
 places a box in segment `x, y`.
 
-```contract
-type Viewport = {
-  horizontalViewportSegments: number,
-}
+Start with automatic layout. The root’s `viewport-fit="auto"` is the default.
+Let the host choose card spacing by omitting `cardInset` or writing
+`cardInset="automatic"` on an inset-grouped list.
 
-component Reply
-  resource viewport = exactViewport() as shape Viewport
-  derive book = viewport.horizontalViewportSegments == 2
-  state draft = ""
-  action write(value: string)
-    draft = value
-  view
-    main width="100%" height="100%" position="relative"
-      column position="absolute" top=0 bottom=0 left=(book ? "env(viewport-segment-left 1 0)" : "max(0px, calc((100% - 480px) / 2))") width=(book ? "env(viewport-segment-width 1 0)" : "min(100%, 480px)") box-sizing="border-box" padding=16 gap=12 testId="pane"
-        text "Reply" role="heading"
-        textarea value=draft input=write aria-label="Reply" testId="reply"
+In a routed iOS app, declare `"hatches": {"arranged-panes": ["ios"]}` in
+`app.json`. Put two direct `scroll` children in a `column hatch="arranged-panes"`.
+Give each scroll view `flex=1 min-height=0 min-width=0` for the fallback layout.
+When `exactViewport().arrangementAvailable` is true (iOS 27.1 or later),
+UIKit chooses the split direction and the navigation bar’s safe-area adjustment.
+You can also write both defaults explicitly. List `pane-layout` and
+`safe-area-adjustment` in the manifest’s `data` array and set
+`data-pane-layout="automatic"` and `data-safe-area-adjustment="automatic"`
+on the column. Set `data-pane-layout="css"` to use your own layout on iOS.
+
+For a custom pane, read the current segment from the window origin. The
+window inset is `env(safe-area-inset-bottom)`. Inside a route or sheet,
+`var(--exact-safe-area-inset-bottom)` is the clearance still needed there.
+Avoid adding a window inset to content the container already protects.
+Use `env(-exact-layout-margins-inset-left)` for a system margin where
+the host reports it. Keep these expressions live as the window changes.
+
+```contract
+type Display = { devicePosture: string, horizontalViewportSegments: number, verticalViewportSegments: number }
+component Reply:
+  resource v = exactViewport() as shape Display
+  derive book = v.horizontalViewportSegments == 2
+  derive laptop = v.verticalViewportSegments == 2
+  view:
+    column viewport-fit="auto":
+      text `${v.devicePosture} ${v.horizontalViewportSegments}x${v.verticalViewportSegments}` testId="status"
+      column testId="pane" position="absolute" left=(book ? "env(viewport-segment-left 1 0)" : "0px") top=(laptop ? "env(viewport-segment-top 0 1)" : "0px") right=0 bottom=0:
+        text "Reply"
+```
+
+Save the example as `app.contract` and the test below as `app.test.contract`.
+Run `exact test` in the directory. These sizes and insets are synthetic.
+Use `resize` to change displays. Angles between 0 and 180 split the long
+axis into adjacent halves by default. Both endpoints are continuous.
+`prefer hinge "390 24"` places a 24-point gap 390 points from the top
+in portrait or the left in landscape. Rotation turns the hinge and safe
+edges with the display. Check live regions and keyboard clearance on the
+simulator.
+
+```contract-test
+test "fold":
+  size 440x680
+  prefer safe-area "19 3 12 7"
+  fold 0
+  expect text "status" == "continuous 1x1"
+  expect layout "pane" width == 440
+  resize 640x960
+  fold 130
+  expect layout "pane" top == 480
+  prefer hinge "390 24"
+  expect text "status" == "folded 1x2"
+  expect layout "pane" top == 414
+  rotate landscapeLeft
+  expect text "status" == "folded 2x1"
+  expect layout "pane" left == 414
+  rotate portraitUpsideDown
+  expect layout "pane" top == 570
+  rotate landscapeRight
+  expect layout "pane" left == 570
+  reload
+  expect layout "pane" width == 390
+  rotate portrait
+  expect layout "pane" top == 414
+  fold 180
+  expect text "status" == "continuous 1x1"
+  expect layout "pane" height == 960
 ```
 
 On a fold ([HIG](https://developer.apple.com/design/human-interface-guidelines/designing-for-iphone-duo#Dynamic-layouts),

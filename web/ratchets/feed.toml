@@ -1,18 +1,9 @@
-# The document includes the root observation script and its bound delivery at activation.
-# Live resource pages retain duplicate-key ordinals and fixed-point gate settlement.
-# Waking uses the prior gate state: -6 raw/-3 Brotli script, -6 raw/+4 Brotli document.
-# An absent initial gate state distinguishes a first evaluation from a closed gate.
-# Pages without live resources retain their ceilings and exact output bytes.
-# Standalone resource replies require a connected mount.
-# Non-transactional fetch carrier enforces redirect:'error', credentials:'omit', and 64 MiB streaming response ceiling (LLP 1241 / I020 / I026 / I027).
+# The page keeps duplicate-key ordinals and distinguishes a first request
+# from a reopened gate. Its gates read no other resources.
+# Fixed GETs carry only URLs. The connected mount check, redirect and
+# credential policy, 64 MiB streaming bound and HTTP refusal decoder apply.
 [feed]
-# A decoded record is checked to be a plain object with its own fields: document and script
-# +207 raw, +70 / +50 Brotli. The page has no control and links no control writer.
-# +444 raw for the observation and delivery code selected for this publication.
-raw = 8980
-# +170 brotli for the observation and delivery code selected for this publication.
-brotli = 2641
-# +427 script for the observation and delivery code selected for this publication.
-script = 7823
-# +171 script_brotli for the observation and delivery code selected for this publication.
-script_brotli = 2401
+raw = 8310
+brotli = 2635
+script = 7221
+script_brotli = 2380

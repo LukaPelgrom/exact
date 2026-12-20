@@ -74,10 +74,10 @@ fn clock_until_reports_the_last_value_and_leaves_later_timers_pending() {
                 result.failures,
                 ["clock until state ticks == 1 within 5: not within the bound; last seen: 0"]
             );
-            let Answer::Turns(turns) = call(client, Op::Turns(0))? else {
-                panic!("expected the clock journal");
+            let Answer::Progress(progress) = call(client, Op::Progress)? else {
+                panic!("expected the clock reading");
             };
-            assert_eq!(crate::cli::clock_time(&turns), 99.);
+            assert_eq!(progress.now_ms, 99.);
             let at = client.checkpoint();
             let clock = |arg: &str| Step::Clock {
                 arg: arg.into(),
@@ -198,7 +198,7 @@ component App:
         (
             Hosts::default(),
             None,
-            Some(case),
+            Some((case, &[])),
             None,
             CompileMode::Authored,
         ),
@@ -209,7 +209,7 @@ component App:
         panic!("expected a fresh session")
     };
     let client = Client::connect(&socket.0).unwrap();
-    open(&client, "/").unwrap();
+    open(&client, "/", false).unwrap();
     let step = contract::tests(&format!("test \"wait\"\n  clock until state {condition}\n"))
         .unwrap()
         .remove(0)
@@ -231,12 +231,12 @@ component App:
     if let Some(worker) = worker {
         worker.join().unwrap();
     }
-    let Answer::Turns(turns) = call(&client, Op::Turns(0)).unwrap() else {
-        panic!("expected the clock journal");
+    let Answer::Progress(progress) = call(&client, Op::Progress).unwrap() else {
+        panic!("expected the clock reading");
     };
     crate::close(&socket.0).unwrap();
     handle.join();
-    (crate::cli::clock_time(&turns), errors)
+    (progress.now_ms, errors)
 }
 
 const OPEN: &str = r#"some(Popover(phase="open"))"#;

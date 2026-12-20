@@ -55,6 +55,64 @@ component App:
 }
 
 #[test]
+fn authored_duo_hinge_matches_the_active_uikit_division() {
+    let mut state = State::new(make().unwrap(), Box::new(make), None, String::new());
+    state.test_work = Some(Vec::new());
+    for (width, height, hinge, expected) in [
+        (951., 669., Some([455.5, 40.]), [455.5, 40., 0., 0.]),
+        (669., 951., Some([320., 40.]), [0., 0., 320., 40.]),
+        (951., 669., None, [475.5, 0., 0., 0.]),
+        (669., 951., None, [0., 0., 475.5, 0.]),
+    ] {
+        let size = exact_engine_api::Viewport {
+            width,
+            height,
+            ..state.engine.viewport_sample().viewport()
+        };
+        let op = Op::TestViewport(size, None, true, hinge, Default::default());
+        assert_eq!(wired_verdict(&mut state, op), Verdict::Accepted);
+        let fold = state.engine.viewport_sample().fold;
+        assert_eq!(
+            [fold.hinge_x, fold.hinge_w, fold.hinge_y, fold.hinge_h],
+            expected
+        );
+    }
+}
+
+#[test]
+fn authored_duo_replays_older_square_viewports_as_columns() {
+    let mut state = State::new(make().unwrap(), Box::new(make), None, String::new());
+    state.test_work = Some(Vec::new());
+    let size = exact_engine_api::Viewport {
+        width: 600.,
+        height: 600.,
+        ..state.engine.viewport_sample().viewport()
+    };
+    let request = serde_json::json!({"test_viewport": [size, null, true, [210, 24]]});
+    let op = serde_json::from_value(request).unwrap();
+    assert_eq!(wired_verdict(&mut state, op), Verdict::Accepted);
+    let fold = state.engine.viewport_sample().fold;
+    assert_eq!((fold.cols, fold.rows, fold.hinge_x), (2, 1, 210.));
+}
+
+#[test]
+fn a_test_viewport_cannot_change_a_live_session() {
+    let mut state = State::new(make().unwrap(), Box::new(make), None, String::new());
+    let before = state.checkpoint();
+    let sample = state.engine.viewport_sample();
+    let op = Op::TestViewport(
+        sample.viewport(),
+        Some([47., 0., 34., 0.]),
+        false,
+        None,
+        Default::default(),
+    );
+    assert_eq!(wired_verdict(&mut state, op), Verdict::AppRefused);
+    assert_eq!(state.checkpoint(), before);
+    assert_eq!(state.engine.viewport_sample(), sample);
+}
+
+#[test]
 fn resize_reopens_at_its_recorded_key() {
     use exact_engine_api::Deadlines;
     let (_app, mut state) = clock_fixture(
@@ -137,4 +195,94 @@ component App:
     ));
     assert_eq!(state.engine.turns(before), recorded);
     assert_eq!(state.engine.state(&["saw".into()]).unwrap(), ["true"]);
+}
+
+#[test]
+fn a_test_preference_needs_an_authored_session_and_replays_at_its_checkpoint() {
+    let (_app, mut state) = clock_fixture(
+        "preferences",
+        r#"type Media = { prefersReducedMotion: bool }
+component App:
+  resource media = exactViewport() as shape Media
+  view:
+    text (media.prefersReducedMotion ? "Still" : "Moving")
+"#,
+    );
+    let prefer = Op::TestPreference {
+        name: "prefers-reduced-motion".into(),
+        value: "reduce".into(),
+    };
+    let initial = state.checkpoint();
+    let size = exact_engine_api::Viewport {
+        width: 640.,
+        height: 800.,
+        ..state.engine.viewport_sample().viewport()
+    };
+    for op in [
+        prefer.clone(),
+        Op::TestViewport(size, None, false, None, Default::default()),
+    ] {
+        assert_eq!(wired_verdict(&mut state, op), Verdict::AppRefused);
+    }
+    assert_eq!(state.checkpoint(), initial);
+    state.test_work = Some(Vec::new());
+    assert_eq!(wired_verdict(&mut state, prefer.clone()), Verdict::Accepted);
+    let reduced = state.checkpoint();
+    assert_ne!(reduced, initial);
+    assert_eq!(wired_verdict(&mut state, prefer), Verdict::Idle);
+    assert_eq!(state.checkpoint(), reduced);
+    for (id, text) in [(reduced, "Still"), (initial, "Moving")] {
+        assert!(matches!(
+            state.handle(Op::Reopen(id)).unwrap(),
+            Answer::Url(_)
+        ));
+        assert_eq!(state.engine.screen().unwrap(), [text]);
+    }
+}
+
+#[test]
+fn input_replies_leave_state_writes_in_the_session() {
+    use crate::api::selection::{Query, Selection, Target};
+    use crate::cli::{clock, press, scroll};
+    let source = r#"component App:
+  state count = 0
+  state payload = ""
+  action change:
+    payload = `PAYLOAD${count}`
+    count = count + 1
+  view:
+    column:
+      button "Change" press=change testId="x"
+      text `Count ${count} size ${payload.length}`
+      scroll height=60 width=200 testId="port":
+        column height=200 flex-shrink=0
+"#
+    .replace("PAYLOAD", &"x".repeat(4096));
+    let (app, mut state) = clock_fixture("input-replies", &source);
+    // A selection advances the checkpoint count without adding an engine turn.
+    assert!(matches!(
+        state.select(Query::Select(Target::TestId("x".into()))),
+        Ok(Selection::Mounted(_))
+    ));
+    for count in 1..=2 {
+        let result = cli_command(&app, &mut state, "press", "x", press);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        assert_eq!(result.result["url"], "/");
+        assert_eq!(
+            state.engine.screen().unwrap(),
+            ["Change".to_string(), format!("Count {count} size 4097")]
+        );
+    }
+    let result = cli_command(&app, &mut state, "clock", "+7", clock);
+    assert_eq!(result.result["now_ms"], 7.);
+    let result = cli_command(&app, &mut state, "scroll", "port", scroll);
+    assert_eq!(result.result["position"]["offset"], 140.);
+    let refused = cli_command(&app, &mut state, "scroll", "x", scroll);
+    assert_eq!(refused.findings[0].id, "session.refused");
+    assert_eq!(refused.result["checkpoint"], state.checkpoint());
+    let turn = state.record(&api::Range::Last).unwrap().pop().unwrap();
+    let cause = format!("turn {} ({})", turn.turn, turn.commit);
+    assert!(refused.findings[0].message.contains(&cause));
+    let result = cli_command(&app, &mut state, "clock", "+3", clock);
+    assert_eq!(result.result["now_ms"], 10.);
 }

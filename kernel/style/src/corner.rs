@@ -85,7 +85,8 @@ impl CornerShape {
 
     /// One to four corner values, expanded as `border-radius` expands.
     pub fn check(css: &str) -> Result<Self, &'static str> {
-        let mut values = Vec::new();
+        let mut values = [ROUND; 4];
+        let mut len = 0usize;
         let mut rest = css.trim();
         while !rest.is_empty() {
             let (word, after) = match rest.find('(') {
@@ -95,35 +96,45 @@ impl CornerShape {
                 }
                 _ => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
             };
-            values.push(corner(word)?);
+            let parsed = corner(word)?;
+            // Validate every word before reporting a count error.
+            if let Some(value) = values.get_mut(len) {
+                *value = parsed;
+            }
+            len += 1;
             rest = after.trim_start();
         }
-        let [tl, tr, br, bl] = match values[..] {
-            [a] => [a, a, a, a],
-            [a, b] => [a, b, a, b],
-            [a, b, c] => [a, b, c, b],
-            [a, b, c, d] => [a, b, c, d],
+        let [a, b, c, _] = values;
+        Ok(Self(match len {
+            1 => [a; 4],
+            2 => [a, b, a, b],
+            3 => [a, b, c, b],
+            4 => values,
             _ => return Err("one to four corner shapes"),
-        };
-        Ok(Self([tl, tr, br, bl]))
+        }))
     }
 
     /// Canonical CSS, also the wire form: one value when all four agree.
     pub fn css(&self) -> String {
-        let one = |c: Corner| match KEYWORDS.iter().find(|(_, v, _)| *v == c) {
-            Some((name, ..)) => (*name).to_string(),
-            None => match c {
-                Corner::Superellipse(k) => {
-                    exact_num::text!("superellipse({})", exact_num::Shortest32(k))
+        let uniform = self.0.iter().all(|&c| c == self.0[0]);
+        let corners = if uniform { &self.0[..1] } else { &self.0[..] };
+        let mut out = String::with_capacity(if uniform { 0 } else { 48 });
+        for (i, &corner) in corners.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            if let Some((name, ..)) = KEYWORDS.iter().find(|(_, v, _)| *v == corner) {
+                if uniform {
+                    return (*name).to_owned();
                 }
-                Corner::AppleContinuous => unreachable!("a keyword"),
-            },
-        };
-        let [a, b, c, d] = self.0;
-        if a == b && b == c && c == d {
-            return one(a);
+                out.push_str(name);
+            } else if let Corner::Superellipse(k) = corner {
+                exact_num::push_text!(&mut out, "superellipse({})", exact_num::Shortest32(k));
+            } else {
+                unreachable!("a keyword");
+            }
         }
-        [a, b, c, d].map(one).join(" ")
+        out
     }
 
     /// Whether every corner is `round`: the hosts' arc path applies.
@@ -144,24 +155,52 @@ fn corner(word: &str) -> Result<Corner, &'static str> {
     {
         return Ok(*c);
     }
-    let lower = word.to_ascii_lowercase();
-    let arg = lower
-        .strip_prefix("superellipse(")
-        .and_then(|a| a.strip_suffix(')'))
-        .ok_or("round, squircle, square, bevel, scoop, notch, superellipse(<number>) or -exact-continuous")?
-        .trim();
-    let k = match arg {
-        "infinity" => f32::INFINITY,
-        "-infinity" => f32::NEG_INFINITY,
+    const PREFIX: &[u8] = b"superellipse(";
+    let bytes = word.as_bytes();
+    if bytes.len() <= PREFIX.len()
+        || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        || bytes[bytes.len() - 1] != b')'
+    {
+        return Err(
+            "round, squircle, square, bevel, scoop, notch, superellipse(<number>) or -exact-continuous",
+        );
+    }
+    let arg = word[PREFIX.len()..word.len() - 1].trim();
+    let k = if arg.eq_ignore_ascii_case("infinity") {
+        f32::INFINITY
+    } else if arg.eq_ignore_ascii_case("-infinity") {
+        f32::NEG_INFINITY
+    } else {
         // Through exact-num, never `str::parse`: std's float reader (its
         // tables) would ride every web core, since every style write can
         // reach this check.
-        n => exact_num::parse_f32(n)
+        exact_num::parse_f32(arg)
             .ok()
             .filter(|k| k.is_finite())
-            .ok_or("superellipse() takes a number, infinity or -infinity")?,
+            .ok_or("superellipse() takes a number, infinity or -infinity")?
     };
     Ok(Corner::Superellipse(k))
+}
+
+const MAX_HALF_STEPS: usize = 48;
+
+fn half_steps(ra: f32, rd: f32) -> usize {
+    ((ra.max(rd) * 0.5).ceil() as usize).clamp(6, MAX_HALF_STEPS)
+}
+
+fn apple_steps(ra: f32, rd: f32) -> usize {
+    ((ra.max(rd) * 0.4).ceil() as usize).clamp(4, 24)
+}
+
+fn corner_point_count(corner: Corner, ra: f32, rd: f32) -> usize {
+    if ra <= 0.0 || rd <= 0.0 {
+        return 1;
+    }
+    match corner {
+        Corner::AppleContinuous => 1 + 3 * apple_steps(ra, rd),
+        Corner::Superellipse(k) if k == f32::INFINITY || k == f32::NEG_INFINITY => 3,
+        Corner::Superellipse(_) => 2 * half_steps(ra, rd) + 1,
+    }
 }
 
 /// A box's outline with shaped corners, in the box's coordinates: the
@@ -169,8 +208,19 @@ fn corner(word: &str) -> Result<Corner, &'static str> {
 /// clamped as CSS clamps them), top-left first, clockwise from the top edge.
 pub fn outline(rect: (f32, f32, f32, f32), radii: [(f32, f32); 4], shape: &CornerShape) -> Path {
     let (x, y, w, h) = rect;
-    let mut path = Path(Vec::with_capacity(64));
     let limit = apple_radius_limit(w, h);
+    let mut corner_radii = [(0.0f32, 0.0f32); 4];
+    let mut total = 1usize;
+    for i in 0..4 {
+        let (mut rx, mut ry) = radii[i];
+        if shape.0[i] == Corner::AppleContinuous {
+            (rx, ry) = (rx.min(limit), ry.min(limit));
+        }
+        let (ra, rd) = if i % 2 == 0 { (rx, ry) } else { (ry, rx) };
+        corner_radii[i] = (ra, rd);
+        total += corner_point_count(shape.0[i], ra, rd);
+    }
+    let mut path = Path(Vec::with_capacity(total));
     // Each corner in a local frame from its corner point: `along` runs into
     // the edge that follows it clockwise, `down` into the edge before it.
     let corners = [
@@ -180,24 +230,16 @@ pub fn outline(rect: (f32, f32, f32, f32), radii: [(f32, f32); 4], shape: &Corne
         ((x, y + h), (0.0, -1.0), (1.0, 0.0)),
     ];
     for (i, ((cx, cy), along, down)) in corners.into_iter().enumerate() {
-        let (mut rx, mut ry) = radii[i];
-        if shape.0[i] == Corner::AppleContinuous {
-            (rx, ry) = (rx.min(limit), ry.min(limit));
-        }
-        // The radius along the following edge, then along the one before:
-        // a horizontal edge follows the top-left and bottom-right corners.
-        let (ra, rd) = if i % 2 == 0 { (rx, ry) } else { (ry, rx) };
-        let at = |a: f32, d: f32| (cx + along.0 * a + down.0 * d, cy + along.1 * a + down.1 * d);
-        let mut points = Vec::new();
-        corner_points(shape.0[i], ra, rd, &mut points);
-        for (n, (a, d)) in points.into_iter().enumerate() {
-            let (px, py) = at(a, d);
-            path.0.push(if i == 0 && n == 0 {
+        let (ra, rd) = corner_radii[i];
+        corner_points(shape.0[i], ra, rd, |a, d| {
+            let px = cx + along.0 * a + down.0 * d;
+            let py = cy + along.1 * a + down.1 * d;
+            path.0.push(if path.0.is_empty() {
                 Seg::Move(px, py)
             } else {
                 Seg::Line(px, py)
             });
-        }
+        });
     }
     path.0.push(Seg::Close);
     path
@@ -231,18 +273,22 @@ pub fn inner_outline(
 
 /// One corner's points, `(a, d)`: `a` inward along the following edge, `d`
 /// inward along the preceding one; from `(0, rd)` to `(ra, 0)`.
-fn corner_points(corner: Corner, ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
+fn corner_points(corner: Corner, ra: f32, rd: f32, mut emit: impl FnMut(f32, f32)) {
     if ra <= 0.0 || rd <= 0.0 {
-        out.push((0.0, 0.0));
+        emit(0.0, 0.0);
         return;
     }
     match corner {
-        Corner::AppleContinuous => apple_points(ra, rd, out),
+        Corner::AppleContinuous => apple_points(ra, rd, emit),
         Corner::Superellipse(k) if k == f32::INFINITY => {
-            out.extend([(0.0, rd), (0.0, 0.0), (ra, 0.0)])
+            emit(0.0, rd);
+            emit(0.0, 0.0);
+            emit(ra, 0.0);
         }
         Corner::Superellipse(k) if k == f32::NEG_INFINITY => {
-            out.extend([(0.0, rd), (ra, rd), (ra, 0.0)])
+            emit(0.0, rd);
+            emit(ra, rd);
+            emit(ra, 0.0);
         }
         Corner::Superellipse(k) => {
             // X^p + Y^p = 1 about the corner box's inner point, p = 2^K, as
@@ -250,23 +296,22 @@ fn corner_points(corner: Corner, ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
             // up to the diagonal, spaced so X^p is even when p < 1 (where
             // the curve meets the edges steeply); the other is its mirror.
             let p = 2f32.powf(k);
-            let n = ((ra.max(rd) * 0.5).ceil() as usize).clamp(6, 48);
+            let n = half_steps(ra, rd);
             let diagonal = 0.5f32.powf(1.0 / p);
             let q = if p < 1.0 { 1.0 / p } else { 1.0 };
-            let half: Vec<(f32, f32)> = (0..=n)
-                .map(|i| {
-                    let x = diagonal * (i as f32 / n as f32).powf(q);
-                    let y = (1.0 - x.powf(p)).max(0.0).powf(1.0 / p);
-                    (x, y)
-                })
-                .collect();
+            let mut half = [(0.0f32, 0.0f32); MAX_HALF_STEPS + 1];
+            for (i, slot) in half[..=n].iter_mut().enumerate() {
+                let x = diagonal * (i as f32 / n as f32).powf(q);
+                let y = (1.0 - x.powf(p)).max(0.0).powf(1.0 / p);
+                *slot = (x, y);
+            }
             // From the edge before (X = 1) to the diagonal: the mirror.
-            for &(x, y) in half.iter() {
-                out.push((ra - ra * y, rd - rd * x));
+            for &(x, y) in &half[..=n] {
+                emit(ra - ra * y, rd - rd * x);
             }
             // From the diagonal to the edge after (X = 0).
-            for &(x, y) in half.iter().rev().skip(1) {
-                out.push((ra - ra * x, rd - rd * y));
+            for &(x, y) in half[..n].iter().rev() {
+                emit(ra - ra * x, rd - rd * y);
             }
         }
     }
@@ -275,7 +320,7 @@ fn corner_points(corner: Corner, ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
 /// Apple's continuous corner, three cubics, flattened. The curve reaches
 /// [`APPLE_EXTENT`] radii along each side; a box too small for that takes a
 /// smaller radius, whereas UIKit bends the curve toward a circular arc.
-fn apple_points(ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
+fn apple_points(ra: f32, rd: f32, mut emit: impl FnMut(f32, f32)) {
     // Control points in radii, `(a, d)`, from the edge before to the edge
     // after: the elements of UIKit's `UIBezierPath(roundedRect:cornerRadius:)`
     // (iOS 27.1) for a radius within [`apple_radius_limit`], which SwiftUI's
@@ -300,8 +345,8 @@ fn apple_points(ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
             (APPLE_EXTENT, 0.0),
         ],
     ];
-    let steps = ((ra.max(rd) * 0.4).ceil() as usize).clamp(4, 24);
-    out.push((0.0, rd * APPLE_EXTENT));
+    let steps = apple_steps(ra, rd);
+    emit(0.0, rd * APPLE_EXTENT);
     for [p0, p1, p2, p3] in C {
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
@@ -309,7 +354,7 @@ fn apple_points(ra: f32, rd: f32, out: &mut Vec<(f32, f32)>) {
             let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
             let a = b0 * p0.0 + b1 * p1.0 + b2 * p2.0 + b3 * p3.0;
             let d = b0 * p0.1 + b1 * p1.1 + b2 * p2.1 + b3 * p3.1;
-            out.push((a * ra, d * rd));
+            emit(a * ra, d * rd);
         }
     }
 }

@@ -1,133 +1,113 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { machine, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { test } from 'bun:test';
 
-test('architecture comparisons run executable x86 on an arm host and both wasm legs', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'game-architecture-legs-'));
-  const driver = resolve('game/scripts/architectures');
-  const script = async (name, text) => writeFile(join(dir, name), '#!/bin/sh\n' + text, { mode: 0o755 });
+const driver = 'game/scripts/architectures', x86 = 'x86_64-apple-darwin';
+const legs = [machine(), x86, 'wasm32', 'wasm32-optimized'];
+const histories = ['run', 'loaded', 'restarted'];
+
+async function fixture(body) {
+  const dir = await mkdtemp(join(tmpdir(), 'game architecture '));
+  const trace = join(dir, 'trace'), module = join(dir, 'module.wasm'), source = await readFile(driver, 'utf8');
+  const script = (name, text) => writeFile(join(dir, name), '#!/bin/sh\n' + text, { mode: 0o755 });
+  const helper = (name, text) => writeFile(join(dir, 'game/scripts', name), text);
   try {
-    await script('cargo', `case "$*" in
-      *--target*x86_64*) echo x86_64 >> "$TRACE"
+    for (const file of ['package.json', 'game/web/bun-pin.mjs', 'game/dev/line.mjs']) {
+      await mkdir(dirname(join(dir, file)), { recursive: true });
+      await copyFile(file, join(dir, file));
+    }
+    await mkdir(join(dir, 'game/scripts'));
+    await writeFile(module, 'module');
+    await script('arch', '[ "$*" = "-x86_64 /usr/bin/true" ] && [ "$FAULT" != unavailable ]\n');
+    await script('cargo', `case "$*" in *--target*x86_64*) leg=${x86};; *) leg=${machine()};; esac
+      while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+      history=$2
+      [ "$history" != write ] || exit 0
+      echo "$leg $history" >> "$TRACE"
+      if [ "$leg" = "${x86}" ]; then
         [ "$FAULT" != x86-missing ] || exit 1
-        if [ "$FAULT" = x86-changed ]; then echo '0 0x9999 0x5678'; else echo '0 0x1234 0x5678'; fi;;
-      *"run "*" -- run "*) echo '0 0x1234 0x5678';;
-    esac\n`);
-    await script('uname', 'echo arm64\n');
-    await script('arch', '[ "$*" = "-x86_64 /usr/bin/true" ]\n');
-    await script('bun', `case "$1" in
-      */artifact.mjs) printf '%s\n' "$MODULE"; exit 0;;
-      */optimizer.mjs) echo optimized >> "$TRACE"; exit 0;;
-    esac
-    case "$*" in *optimized.wasm*) leg=optimized;; *) leg=compiler;; esac
-    echo "$leg" >> "$TRACE"
-    if [ "$FAULT" = "$leg" ]; then echo "0 0x9999 0x5678"; else echo "0 0x1234 0x5678"; fi
+        [ "$FAULT" != x86-empty ] || exit 0
+      fi
+      if [ "$FAULT" = "$leg $history" ]; then echo '0 0x9999 0x5678'; else printf '0 0x1234 0x5678\\r\\n'; fi\n`);
+    await helper('artifact.mjs', 'console.log(process.env.MODULE);');
+    await helper('optimizer.mjs', 'await Bun.write(process.argv[3], "optimized");');
+    await helper('architectures.mjs', `
+      import { appendFileSync, readFileSync } from 'node:fs';
+      const leg = readFileSync(process.argv[2], 'utf8') === 'optimized' ? 'wasm32-optimized' : 'wasm32';
+      const step = leg + ' ' + (process.argv[4] ?? 'run');
+      appendFileSync(process.env.TRACE, step + '\\n');
+      console.log(process.env.FAULT === step ? '0 0x9999 0x5678' : '0 0x1234 0x5678');
     `);
-    const accept = async (fault, path = driver) => {
-      const trace = join(dir, 'trace');
-      const module = join(dir, 'module.wasm');
+    await body(async (fault = '', args = ['--histories'], mutate) => {
+      const text = mutate ? mutate(source) : source;
+      if (mutate) assert.notEqual(text, source);
+      await writeFile(join(dir, driver), text);
       await writeFile(trace, '');
-      await writeFile(module, 'module');
-      const child = Bun.spawn(['sh', path, 'fixture', 'drive'], {
+      const child = Bun.spawn([process.execPath, join(dir, driver), ...args, 'fixture', 'drive'], {
         stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TRACE: trace, FAULT: fault, MODULE: module },
       });
       const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      return { code, text: out + err, legs: (await readFile(trace, 'utf8')).trim().split('\n') };
-    };
-    const check = good => {
-      assert.equal(good.code, 0, good.text);
-      for (const leg of ['x86_64', 'compiler', 'optimized']) assert(good.legs.includes(leg), `missing ${leg} comparison`);
-    };
-    check(await accept(''));
-    const source = await readFile(driver, 'utf8');
-    const skipped = source.replace('if arch -x86_64 /usr/bin/true 2>/dev/null; then', 'if false; then');
-    assert.notEqual(skipped, source);
-    const mutant = join(dir, 'skipped-x86');
-    await writeFile(mutant, skipped);
-    const skippedReading = await accept('', mutant);
-    assert.throws(() => check(skippedReading), /missing x86_64 comparison/);
-    for (const fault of ['x86-missing', 'x86-changed']) {
-      const bad = await accept(fault);
-      assert.notEqual(bad.code, 0, `${fault} mutation was accepted`);
-    }
-    for (const fault of ['compiler', 'optimized']) {
-      const bad = await accept(fault);
-      assert.notEqual(bad.code, 0, `${fault} mutation was accepted`);
-      assert.match(bad.text, /hashes first differ/);
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('with --histories every leg runs the drive saved and loaded back and started again, and a history that differs on any leg is refused', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'game-architecture-histories-')), driver = resolve('game/scripts/architectures');
-  const script = async (name, text) => writeFile(join(dir, name), '#!/bin/sh\n' + text, { mode: 0o755 });
-  const pins = 'echo "$leg $history" >> "$TRACE"\nif [ "$FAULT" = "$leg $history" ]; then echo "0 0x9999 0x5678"; else echo "0 0x1234 0x5678"; fi\n';
-  try {
-    await script('cargo', `case "$*" in *--target*x86_64*) leg=x86_64-apple-darwin;; *) leg=arm64;; esac
-      history=$(printf '%s\\n' "$*" | sed -n 's/.* -- \\([a-z]*\\) .*/\\1/p')
-      [ "$history" != write ] || exit 0\n${pins}`);
-    await script('bun', `case "$1" in */artifact.mjs) printf '%s\\n' "$MODULE"; exit 0;; */optimizer.mjs) exit 0;; esac
-      case "$2" in *optimized.wasm) leg=wasm32-optimized;; *) leg=wasm32;; esac
-      history=\${4:-run}\n${pins}`);
-    await script('uname', 'echo arm64\n');
-    await script('arch', '[ "$*" = "-x86_64 /usr/bin/true" ]\n');
-    const legs = ['arm64', 'x86_64-apple-darwin', 'wasm32', 'wasm32-optimized'], histories = ['loaded', 'restarted'];
-    const run = async (fault, args = ['--histories'], path = driver) => {
-      const trace = join(dir, 'trace'), module = join(dir, 'module.wasm');
-      await writeFile(trace, '');
-      await writeFile(module, 'module');
-      const child = Bun.spawn(['sh', path, ...args, 'fixture', 'drive'], { stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TRACE: trace, FAULT: fault, MODULE: module } });
-      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       return { code, out, err, ran: (await readFile(trace, 'utf8')).trim().split('\n').sort() };
-    };
-    const whole = legs.flatMap(leg => ['run', ...histories].map(history => `${leg} ${history}`)).sort();
-    const check = good => {
-      assert.equal(good.code, 0, good.err);
-      assert.deepEqual(good.ran, whole);
-      assert.equal(good.out, `0 0x1234 0x5678\narchitecture-status ran-and-agreed=${legs.join(',')} did-not-run=none\nhistory-status ran-and-agreed=uninterrupted,loaded,restarted on-each-of=${legs.join(',')}\n`);
-    };
-    check(await run(''));
-    // Without the option a proof is what it was: one history a leg, and no line of histories.
-    const plain = await run('', []);
-    assert.deepEqual([plain.code, plain.ran, plain.out.includes('history-status')], [0, legs.map(leg => `${leg} run`).sort(), false]);
-    // Seeded: a loaded continuation, or a fresh start, that gives other pins on one leg.
-    for (const leg of legs) for (const history of histories) {
-      const bad = await run(`${leg} ${history}`);
-      assert.notEqual(bad.code, 0, `${history} on ${leg} was accepted`);
-      assert(bad.err.startsWith(`the ${history} history differs from the uninterrupted one on ${leg}\nuninterrupted:\n0 0x1234 0x5678\n${history}:\n0 0x9999 0x5678\n`), bad.err);
-    }
-    // Seeded: the script with its histories left out runs one a leg, which the reading above refuses.
-    const source = await readFile(driver, 'utf8'), skipped = source.replace("histories='loaded restarted'", 'histories=');
-    assert.notEqual(skipped, source);
-    await writeFile(join(dir, 'skipped-histories'), skipped);
-    const one = await run('', ['--histories'], join(dir, 'skipped-histories'));
-    assert.throws(() => check(one), /Expected values to be strictly deep-equal/);
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}
 
-test('the architecture status self-check refuses helpers changed to accept everything', async () => {
-  const original = await readFile('game/scripts/architectures', 'utf8');
-  const run = async source => {
-    const dir = await mkdtemp(join(tmpdir(), 'game-architecture-status-'));
-    const script = join(dir, 'architectures');
-    try {
-      await writeFile(script, source, { mode: 0o755 });
-      return await Bun.spawn(['sh', script, '--status-test'], { stdout: 'pipe', stderr: 'pipe' }).exited;
-    } finally { await rm(dir, { recursive: true, force: true }); }
+test('architecture comparisons require agreement from executable x86 and both Wasm legs', () => fixture(async run => {
+  const check = good => {
+    assert.equal(good.code, 0, good.err);
+    assert.deepEqual(good.ran, legs.map(leg => `${leg} run`).sort());
+    assert(!good.out.includes('history-status'));
   };
-  assert.equal(await run(original), 0);
-  for (const helper of ['status_valid', 'x86_ran', 'x86_agrees']) {
-    const seeded = original.replace(new RegExp(`${helper}\\(\\) \\{[\\s\\S]*?\\n\\}`), `${helper}() { return 0;\n}`);
-    assert.notEqual(seeded, original, `${helper} seed changes the helper`);
-    assert.notEqual(await run(seeded), 0, `${helper} accepting everything passed its self-check`);
+  check(await run('', []));
+  const skipped = await run('', [], source => source.replace('if (ran)', 'if (false)'));
+  assert.throws(() => check(skipped), /deep-equal/);
+}));
+
+test.each(['x86-missing', 'x86-empty', `${x86} run`, 'wasm32 run', 'wasm32-optimized run'])('architecture comparison refuses %s', fault => fixture(async run => {
+  const bad = await run(fault, []);
+  assert.notEqual(bad.code, 0, `${fault} mutation was accepted`);
+  if (fault.startsWith('wasm32')) assert.match(bad.err, /hashes first differ at tick 0/);
+}));
+
+test('an unavailable x86 target fails only when required', () => fixture(async run => {
+  const optional = await run('unavailable', []);
+  assert.equal(optional.code, 0, optional.err);
+  assert.match(optional.out, /did-not-run=x86_64-apple-darwin/);
+  assert.notEqual((await run('unavailable', ['--require', 'x86_64'])).code, 0);
+}));
+
+test('each history on every architecture must match the uninterrupted pins', () => fixture(async run => {
+  const whole = legs.flatMap(leg => histories.map(history => `${leg} ${history}`)).sort();
+  const check = good => {
+    assert.equal(good.code, 0, good.err);
+    assert.deepEqual(good.ran, whole);
+    assert.equal(good.out, `0 0x1234 0x5678\narchitecture-status ran-and-agreed=${legs.join(',')} did-not-run=none\nhistory-status ran-and-agreed=uninterrupted,loaded,restarted on-each-of=${legs.join(',')}\n`);
+  };
+  check(await run());
+  const one = await run('', ['--histories'], source => source.replace("['loaded', 'restarted']", '[]'));
+  assert.throws(() => check(one), /deep-equal/);
+}));
+
+test.each(legs)('changed pins in a loaded or restarted history fail on %s', leg => fixture(async run => {
+  for (const history of ['loaded', 'restarted']) {
+    const bad = await run(`${leg} ${history}`);
+    assert.notEqual(bad.code, 0, `${history} on ${leg} was accepted`);
+    assert(bad.err.startsWith(`the ${history} history differs from the uninterrupted one on ${leg}\nuninterrupted:\n0 0x1234 0x5678\n${history}:\n0 0x9999 0x5678\n`), bad.err);
   }
-});
+}));
+
+test('the architecture status self-check refuses helpers changed to accept everything', () => fixture(async run => {
+  const args = ['--status-test'];
+  assert.equal((await run('', args)).code, 0);
+  for (const helper of ['statusValid', 'x86Ran', 'x86Agrees']) {
+    const seeded = await run('', args, source => source.replace(new RegExp(`const ${helper} = .*`), `const ${helper} = () => true;`));
+    assert.notEqual(seeded.code, 0, `${helper} accepting everything passed its self-check`);
+  }
+}));
 
 test('the development architecture digest retains its unsigned high bit', async () => {
   const source = await readFile('game/fixtures/plant-life/scripts/three-architectures', 'utf8');

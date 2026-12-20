@@ -1,8 +1,15 @@
 //! Bounded mail workload for the production AppKit presenter (LLP 1252).
 pub(super) mod clipboard;
+mod dialog;
 mod load;
 mod network;
+mod placement;
+mod probe;
+mod retained;
+mod selection;
 mod store;
+mod video;
+mod zoom;
 
 use super::*;
 use exact_engine_api::Reply;
@@ -244,7 +251,7 @@ fn exercise_scroll_actions(worker: bool) {
   action paged(x: number, y: number, e: ScrollEvent)
     page = `${x}:${y}:${e.scrollLeft}:${e.scrollWidth}:${e.clientWidth}`
   view
-    column width="100%" height="100%" keydown=step
+    column width="100%" height="100%" keydown=step background-color="blue"
       text `${starts}:${count}:${moves}:${position}` testId="status"
       list id="inbox" virtualized=true listStyle="none" width=320 height=200 flex-shrink=0 box-sizing="border-box" padding-top=inset padding-bottom=(inset == 0 ? 0 : 72 - inset) scroll-padding-top=12 scroll-padding-bottom=28 estimated-item-height=40 testId="rows" reach-margin="40px" reachstart=started reachend=more(10) scroll=moved("row")
         for i in range(count + older) key=`r${i - older}`
@@ -261,6 +268,7 @@ fn exercise_scroll_actions(worker: bool) {
         text position testId="reading"
       text page testId="page"
       scroll id="strip" width=240 height=60 border-radius=12 overflow-x="auto" overflow-y="hidden" scroll=paged testId="strip" scroll-padding-right=20
+        background-color=(page == "-" ? "light-dark(#ff0000, #00ff00)" : "transparent")
         row width=720 height=40 flex-shrink=0
           text "Pages" width=540
           column id="page-end" scroll-margin-right=8 width=40 height=40
@@ -276,6 +284,7 @@ fn exercise_scroll_actions(worker: bool) {
         button "Reveal" press=reveal testId="reveal"
         button "Nudge" press=nudge testId="nudge"
       scroll width=240 height=40 flex-shrink=0 display="flex" overflow-x="auto" overflow-y="auto" flex-direction=(stage == 1 ? "column" : "row") scroll=paged testId="inset-strip"
+        background-color=(stage == 0 ? "rgba(255, 0, 0, 0.5)" : "transparent") border-radius=(stage == 0 ? 8 : 0)
         -exact-scroll-content-inset="10px 84px 10px 16px"
         column width=220 height=40 flex-shrink=0
       button "Change targets" press=advance testId="advance"
@@ -376,27 +385,6 @@ fn exercise_list_navigation(worker: bool) {
         "Navigation",
         include_str!("navigation.contract"),
         include_str!("NavigationWindow.swift"),
-    );
-}
-
-#[test]
-#[ignore = "plays and retires bundled video in a worker list"]
-fn list_video_on_appkit() {
-    exercise_list_video(true);
-}
-
-#[test]
-#[ignore = "plays and retires bundled video with the worker disabled"]
-fn list_video_on_main() {
-    exercise_list_video(false);
-}
-
-fn exercise_list_video(worker: bool) {
-    exercise_list_fixture(
-        worker,
-        "Video",
-        include_str!("video.contract"),
-        include_str!("VideoWindow.swift"),
     );
 }
 
@@ -517,6 +505,19 @@ component App:
 }
 
 #[test]
+#[ignore = "compares zoomed list clearance with the AppKit window on both delivery paths"]
+fn zoomed_navigation_scroll() {
+    for worker in [false, true] {
+        exercise_list_fixture(
+            worker,
+            "ZoomScroll",
+            include_str!("zoom-scroll.contract"),
+            include_str!("ZoomScroll.swift"),
+        );
+    }
+}
+
+#[test]
 #[ignore = "compares view, window and screen edges with AppKit"]
 fn window_content_and_screen_insets() {
     let source = r#"
@@ -528,7 +529,8 @@ fn raw(e: ChainEntry) -> number = match e.insets { case some(i) => i.top, case n
 fn entriesOf(c: Chain) -> ChainEntry[] = match c.entries { case some(list) => list, case none => [] }
 fn relationTop(c: Chain, kind: string) -> number = match entriesOf(c).filter(e => match e.relation { case some(r) => r == kind, case none => false }).at(0) { case some(e) => raw(e), case none => -2 }
 fn firstTop(c: Chain) -> number = match c.entries { case some(es) => match es.at(0) { case some(e) => raw(e), case none => -2 }, case none => -3 }
-type ScrollReading = { adjustedContentInset: Insets }
+type ScrollReading = { adjustedContentInset: Insets, frameLayoutGuide: Rect, contentLayoutGuide: Rect }
+fn describeRect(r: Rect) -> string = `${round(r.x)},${round(r.y)},${round(r.width)},${round(r.height)}`
 type ScrollBox = { scroll: ScrollReading? }
 fn describe(e: Insets) -> string = `${e.top},${e.right},${e.bottom},${e.left}`
 type Box = { available: bool, generation: number, frame: Rect? }
@@ -554,7 +556,7 @@ component App
       column id="sa-mac-content" height="var(--exact-window-content-safe-area-inset-top, 1px)" testId="content"
       column id="sa-mac-screen" height="var(--exact-screen-safe-area-inset-top, 1px)" testId="screen"
       text `${round(heightOf(content))},${round(heightOf(screen))}` testId="readout"
-      text `${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(firstTop(chain))}` testId="native"
+      text `${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(firstTop(chain))},${round(relationTop(chain, "root"))}` testId="native"
       column height="env(safe-area-inset-top)" testId="view"
       column width=100 height=80 scale=0.5 translate="10% 25%"
         column id="badge" width=40 height=20 translate="6px 4px" rotate="90deg" testId="badge"
@@ -563,6 +565,8 @@ component App
       button "Toggle" press=toggle testId="toggle"
       button "Adjust" press=adjust testId="adjust"
       text (match port.scroll { case some(s) => describe(s.adjustedContentInset), case none => "absent" }) testId="adjusted"
+      text (match port.scroll { case some(s) => describeRect(s.frameLayoutGuide), case none => "absent" }) testId="frame-guide"
+      text (match port.scroll { case some(s) => describeRect(s.contentLayoutGuide), case none => "absent" }) testId="content-guide"
       list id="measured" virtualized=true listStyle="none" width=240 height=200 estimated-item-height=40 testId="port"
         -exact-scroll-content-inset=(margins ? "12px 4px 14px 6px" : "unset")
         -exact-scroll-indicator-adjustment=(margins ? "none" : "unset")
@@ -791,6 +795,27 @@ fn list_shaped_text_on_appkit() {
     );
 }
 
+#[test]
+#[ignore = "runs the offscreen AppKit scroll position fixture on the worker"]
+fn authored_positions_on_worker() {
+    authored_positions(true);
+}
+
+#[test]
+#[ignore = "runs the offscreen AppKit scroll position fixture on the captured session"]
+fn authored_positions_on_main() {
+    authored_positions(false);
+}
+
+fn authored_positions(worker: bool) {
+    exercise_list_fixture(
+        worker,
+        "Positions",
+        include_str!("positions.contract"),
+        include_str!("PositionsWindow.swift"),
+    );
+}
+
 fn exercise_list_fixture(
     worker: bool,
     case: &str,
@@ -810,13 +835,14 @@ fn exercise_list_fixture(
         )
         .unwrap();
     }
-    if case == "Video" {
+    if case.starts_with("Video") {
         fs::create_dir(dir.join("assets")).unwrap();
         fs::write(dir.join("assets/clip.mp4"), include_bytes!("clip.mp4")).unwrap();
     }
     fs::write(
         dir.join("app.json"),
         serde_json::json!({
+            "data": if case == "Collection" { vec!["markdown-links"] } else { vec![] },
             "app":{"name":name,"id":format!("org.example.{}",name.to_lowercase())},
             "host":{"macos":{"workerEngine":worker,"window":{"keepRunning":case == "Windows", "compactToolbar":compact_toolbar}}}
         })
@@ -888,18 +914,7 @@ fn exercise_mail(ibex: bool) {
         ),
         visible,
     );
-    // Each step depends on the preceding local turn, including the app reply to Tab.
-    let probe = run_with_probe_and_script(
-        &out.join("MailBench.app/Contents/MacOS/MailBench"),
-        &home.path().join("script.json"),
-        Some("key:Tab:48;key:j:38;key:s:1;range:batch:50"),
-    );
-    assert_eq!(probe["script"]["missed"], serde_json::json!([]));
-    assert_eq!(probe["script"]["steps"], 4);
-    let texts = probe["texts"].as_array().unwrap();
-    for text in ["Updates", "Thread 50001", "later unread 50"] {
-        assert!(texts.iter().any(|value| value == text), "missing {text}");
-    }
+    probe::check_script(&out, home.path());
     let bytes = fs::read(home.path().join("report.json")).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     fs::write(
@@ -1229,7 +1244,9 @@ component Cards:
       view width=80 height=40 background-color="red" testId="slide" scale=(step == 1 ? 1 : 0.5) translate=(step == 1 ? "60px 0px" : "0px 0px") transition=(still ? "none" : "scale 350ms ease, translate 700ms linear")
       view width=60 height=40 testId="color" background-color=(step == 1 ? "blue" : "red") transition=(still ? "none" : "background-color 350ms linear")
       view width=64 height=80 testId="shade" background-color="white" background-image=(step == 1 ? "none" : "linear-gradient(to top, rgba(0,0,0,0.8) 0%, transparent 50%)")
-      text (step == 1 ? "Two lakes" : "One mountain") width=140 height=48 user-select="text" white-space="pre-line" line-height=1.294 testId="reader"
+      text (step == 1 ? "Two lakes" : visible ? "One [mountain](https://example.org/cafe\u0301)" : "One [mountain](https://example.org/caf\u00e9)")
+        markup="markdown" data-markdown-links=(swapped ? "false" : "true")
+        width=140 height=48 user-select="text" white-space="pre-line" line-height=1.294 testId="reader"
       text "A long line followed by several more words" width=80 height=64 user-select="text" line-clamp=1 text-overflow="ellipsis" pointer-events="none" testId="clamped-reader"
       button "Stop" press=stop testId="stop"
       button "Resize" press=resize testId="resize"

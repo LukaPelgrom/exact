@@ -4,6 +4,7 @@
 //! [`exact_js_intl_catalogue::IntlCatalogue`]. Zero bytes are linked unless the `intl` feature
 //! is explicitly opted into (P9).
 
+use crate::host::{borrow_vm_str, TurnCounters};
 use exact_js_api::RuntimeFault;
 use exact_js_intl_catalogue::catalogue::ResolvedNumberOptions;
 use exact_js_intl_catalogue::{
@@ -26,9 +27,9 @@ use ibex_vm::proxy::is_callable;
 use ibex_vm::shape::{PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE};
 use ibex_vm::string::{heap_string_to_rust, value_to_bool};
 use ibex_vm::{alloc_external_native_method, register_external_native, Vm, VmError};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 /// Five static prelude `HostCap` slots reserved for `globalThis.Intl` when an [`IntlProvider`]
@@ -39,6 +40,7 @@ pub(crate) const INTL_CAP_COUNT: usize = 5;
 #[derive(Clone)]
 pub struct IntlProvider {
     catalogue: Rc<RefCell<IntlCatalogue>>,
+    scratch: Rc<RefCell<String>>,
 }
 
 impl IntlProvider {
@@ -49,7 +51,26 @@ impl IntlProvider {
         })?;
         Ok(Self {
             catalogue: Rc::new(RefCell::new(catalogue)),
+            scratch: Rc::new(RefCell::new(String::with_capacity(64))),
         })
+    }
+
+    fn format_to_vm(
+        &self,
+        vm: &mut Vm,
+        write: impl FnOnce(&mut IntlCatalogue, &mut String) -> Result<(), String>,
+    ) -> Result<JsValue, JsValue> {
+        let mut buf = self.scratch.borrow_mut();
+        let result = match write(&mut self.catalogue.borrow_mut(), &mut buf) {
+            Ok(()) => ibex_seam::intern_host_string(vm, &buf)
+                .map_err(|_| vm.make_range_error("out of memory")),
+            Err(e) => Err(vm.make_range_error(&e)),
+        };
+        buf.clear();
+        if buf.capacity() > 1024 {
+            buf.shrink_to(128);
+        }
+        result
     }
 
     pub fn validate_number_options(
@@ -191,21 +212,77 @@ fn read_str(vm: &Vm, val: JsValue) -> Option<String> {
     None
 }
 
-fn read_locale_arg(vm: &Vm, args: &[JsValue]) -> String {
+enum LocaleArg {
+    Inline([u8; 32], u8),
+    Heap(String),
+}
+
+impl LocaleArg {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..*len as usize]).unwrap_or("en-US"),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+fn read_locale_arg_inline(vm: &Vm, args: &[JsValue]) -> LocaleArg {
+    let cow = read_locale_arg_cow(vm, args);
+    if cow.len() <= 32 {
+        let mut buf = [0u8; 32];
+        buf[..cow.len()].copy_from_slice(cow.as_bytes());
+        LocaleArg::Inline(buf, cow.len() as u8)
+    } else {
+        LocaleArg::Heap(cow.into_owned())
+    }
+}
+
+fn read_locale_arg_cow<'a>(vm: &'a Vm, args: &[JsValue]) -> Cow<'a, str> {
     match args.first().copied() {
-        Some(v) if v.is_string() => read_str(vm, v).unwrap_or_else(|| "en-US".into()),
+        Some(v) if v.is_string() => v
+            .as_ptr()
+            .map_or(Cow::Borrowed("en-US"), |p| borrow_vm_str(vm, p)),
         Some(v) if v.is_object() => {
             if let Some(p) = v.as_ptr() {
                 if array_len(vm, p) > 0 {
-                    if let Some(s) = read_str(vm, array_get(vm, p, 0)) {
-                        return s;
+                    let first = array_get(vm, p, 0);
+                    if let Some(sp) = first.as_ptr().filter(|_| first.is_string()) {
+                        return borrow_vm_str(vm, sp);
                     }
                 }
             }
-            "en-US".into()
+            Cow::Borrowed("en-US")
         }
-        _ => "en-US".into(),
+        _ => Cow::Borrowed("en-US"),
     }
+}
+
+fn read_locale_arg(vm: &Vm, args: &[JsValue]) -> String {
+    read_locale_arg_cow(vm, args).into_owned()
+}
+
+fn with_opt_str<T>(
+    vm: &mut Vm,
+    opts: JsValue,
+    key: &str,
+    f: impl FnOnce(Option<&str>) -> Result<T, String>,
+) -> Result<T, JsValue> {
+    if !opts.is_object() {
+        return f(None).map_err(|e| vm.make_range_error(&e));
+    }
+    let atom = vm.roots.atoms.intern(key);
+    let val = get_prop_result(vm, opts, atom, None)?;
+    if val.is_undefined() {
+        return f(None).map_err(|e| vm.make_range_error(&e));
+    }
+    let text: Cow<'_, str> = if let Some(p) = val.as_ptr().filter(|_| val.is_string()) {
+        borrow_vm_str(vm, p)
+    } else {
+        Cow::Owned(to_string_val(vm, val)?)
+    };
+    let out = f(Some(text.as_ref()));
+    drop(text);
+    out.map_err(|e| vm.make_range_error(&e))
 }
 
 fn read_opt_str(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<String>, JsValue> {
@@ -238,8 +315,8 @@ fn read_opt_bool(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<bool>, 
         false
     } else if let Some(n) = val.as_f64() {
         n != 0.0 && !n.is_nan()
-    } else if let Some(s) = read_str(vm, val) {
-        !s.is_empty()
+    } else if let Some(p) = val.as_ptr().filter(|_| val.is_string()) {
+        unsafe { ibex_vm::string::string_parts(&vm.heap, p).2 != 0 }
     } else {
         true
     };
@@ -266,14 +343,16 @@ fn read_opt_u8(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<u8>, JsVa
 
 fn read_style(vm: &mut Vm, opts: JsValue, key: &str) -> Result<Option<StyleLength>, JsValue> {
     use StyleLength::*;
-    let Some(name) = read_opt_str(vm, opts, key)? else {
-        return Ok(None);
-    };
-    let style = [Full, Long, Medium, Short]
-        .into_iter()
-        .find(|style| style.as_str() == name)
-        .ok_or_else(|| vm.make_range_error(&format!("unsupported Intl style: {name}")))?;
-    Ok(Some(style))
+    with_opt_str(vm, opts, key, |opt| {
+        let Some(name) = opt else {
+            return Ok(None);
+        };
+        [Full, Long, Medium, Short]
+            .into_iter()
+            .find(|style| style.as_str() == name)
+            .map(Some)
+            .ok_or_else(|| format!("unsupported Intl style: {name}"))
+    })
 }
 
 fn make_formatter_obj(vm: &mut Vm, method_name: &str, cb: CapCallback) -> Result<JsValue, JsValue> {
@@ -311,48 +390,50 @@ fn bind_formatter_method(
 }
 
 fn parse_number_options(vm: &mut Vm, r_opts: usize) -> Result<NumberOptions, JsValue> {
-    let notation = match read_opt_str(vm, vm.root_at(r_opts), "notation")?.as_deref() {
-        None | Some("standard") => NumberNotation::Standard,
-        Some("compact") => {
-            match read_opt_str(vm, vm.root_at(r_opts), "compactDisplay")?.as_deref() {
-                None | Some("short") => NumberNotation::CompactShort,
-                Some("long") => NumberNotation::CompactLong,
-                Some(other) => {
-                    return Err(vm.make_range_error(&format!(
-                        "unsupported NumberFormat compactDisplay: {other}"
-                    )));
-                }
-            }
-        }
-        Some(other) => {
-            return Err(vm.make_range_error(&format!("unsupported NumberFormat notation: {other}")));
-        }
+    let is_compact = with_opt_str(vm, vm.root_at(r_opts), "notation", |opt| match opt {
+        None | Some("standard") => Ok(false),
+        Some("compact") => Ok(true),
+        Some(other) => Err(format!("unsupported NumberFormat notation: {other}")),
+    })?;
+    let notation = if is_compact {
+        with_opt_str(vm, vm.root_at(r_opts), "compactDisplay", |opt| match opt {
+            None | Some("short") => Ok(NumberNotation::CompactShort),
+            Some("long") => Ok(NumberNotation::CompactLong),
+            Some(other) => Err(format!("unsupported NumberFormat compactDisplay: {other}")),
+        })?
+    } else {
+        NumberNotation::Standard
     };
-    let style_str = read_opt_str(vm, vm.root_at(r_opts), "style")?;
-    let style = match style_str.as_deref() {
-        None | Some("decimal") => NumberStyle::Decimal,
-        Some("percent") => NumberStyle::Percent,
-        Some("currency") => {
+    enum StyleKind {
+        Decimal,
+        Percent,
+        Currency,
+    }
+    let style_kind = with_opt_str(vm, vm.root_at(r_opts), "style", |opt| match opt {
+        None | Some("decimal") => Ok(StyleKind::Decimal),
+        Some("percent") => Ok(StyleKind::Percent),
+        Some("currency") => Ok(StyleKind::Currency),
+        Some(other) => Err(format!("unsupported NumberFormat style: {other}")),
+    })?;
+    let style = match style_kind {
+        StyleKind::Decimal => NumberStyle::Decimal,
+        StyleKind::Percent => NumberStyle::Percent,
+        StyleKind::Currency => {
             let code = read_opt_str(vm, vm.root_at(r_opts), "currency")?
                 .ok_or_else(|| vm.make_type_error("currency code is required"))?;
             if !(code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic())) {
                 return Err(vm.make_range_error(&format!("invalid ISO currency code: {code}")));
             }
-            let display = match read_opt_str(vm, vm.root_at(r_opts), "currencyDisplay")?.as_deref()
-            {
-                None | Some("symbol") => CurrencyDisplay::Symbol,
-                Some("narrowSymbol") => CurrencyDisplay::NarrowSymbol,
-                Some("code") => CurrencyDisplay::Code,
-                Some(other) => {
-                    return Err(vm.make_range_error(&format!(
-                        "unsupported NumberFormat currencyDisplay: {other}"
-                    )));
-                }
-            };
+            let display =
+                with_opt_str(vm, vm.root_at(r_opts), "currencyDisplay", |opt| match opt {
+                    None | Some("symbol") => Ok(CurrencyDisplay::Symbol),
+                    Some("narrowSymbol") => Ok(CurrencyDisplay::NarrowSymbol),
+                    Some("code") => Ok(CurrencyDisplay::Code),
+                    Some(other) => {
+                        Err(format!("unsupported NumberFormat currencyDisplay: {other}"))
+                    }
+                })?;
             NumberStyle::Currency { code, display }
-        }
-        Some(other) => {
-            return Err(vm.make_range_error(&format!("unsupported NumberFormat style: {other}")));
         }
     };
     let min_fraction_digits = read_opt_u8(vm, vm.root_at(r_opts), "minimumFractionDigits")?;
@@ -364,22 +445,23 @@ fn parse_number_options(vm: &mut Vm, r_opts: usize) -> Result<NumberOptions, JsV
             );
         }
     }
-    let rounding_mode = match read_opt_str(vm, vm.root_at(r_opts), "roundingMode")?.as_deref() {
-        None => RoundingMode::default(),
-        Some(name) => RoundingMode::from_name(name).ok_or_else(|| {
-            vm.make_range_error(&format!("unsupported NumberFormat roundingMode: {name}"))
-        })?,
-    };
-    let trailing_zero_display =
-        match read_opt_str(vm, vm.root_at(r_opts), "trailingZeroDisplay")?.as_deref() {
-            None | Some("auto") => TrailingZeroDisplay::Auto,
-            Some("stripIfInteger") => TrailingZeroDisplay::StripIfInteger,
-            Some(other) => {
-                return Err(vm.make_range_error(&format!(
-                    "unsupported NumberFormat trailingZeroDisplay: {other}"
-                )));
-            }
-        };
+    let rounding_mode = with_opt_str(vm, vm.root_at(r_opts), "roundingMode", |opt| match opt {
+        None => Ok(RoundingMode::default()),
+        Some(name) => RoundingMode::from_name(name)
+            .ok_or_else(|| format!("unsupported NumberFormat roundingMode: {name}")),
+    })?;
+    let trailing_zero_display = with_opt_str(
+        vm,
+        vm.root_at(r_opts),
+        "trailingZeroDisplay",
+        |opt| match opt {
+            None | Some("auto") => Ok(TrailingZeroDisplay::Auto),
+            Some("stripIfInteger") => Ok(TrailingZeroDisplay::StripIfInteger),
+            Some(other) => Err(format!(
+                "unsupported NumberFormat trailingZeroDisplay: {other}"
+            )),
+        },
+    )?;
     Ok(NumberOptions {
         style,
         notation,
@@ -609,7 +691,7 @@ fn number_options_object(
 
 fn make_number_format_ctor(provider: IntlProvider) -> CapCallback {
     Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
-        let locale = read_locale_arg(vm, args);
+        let locale = read_locale_arg_inline(vm, args);
         let opts_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
         let opts = {
             let mut scope = vm.root_scope();
@@ -620,7 +702,7 @@ fn make_number_format_ctor(provider: IntlProvider) -> CapCallback {
             provider
                 .catalogue
                 .borrow_mut()
-                .resolve_number_options(&locale, opts)
+                .resolve_number_options(locale.as_str(), opts)
                 .map_err(|e| vm.make_range_error(&e))?,
         );
         let format_prov = provider.clone();
@@ -628,11 +710,9 @@ fn make_number_format_ctor(provider: IntlProvider) -> CapCallback {
         let format = Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
             let raw = args.first().copied().unwrap_or(JsValue::UNDEFINED);
             let num = to_number(vm, raw)?;
-            let formatted = format_prov
-                .format_number(&fmt.locale, &fmt.options, num)
-                .map_err(|e| vm.make_range_error(&e))?;
-            ibex_seam::intern_host_string(vm, &formatted)
-                .map_err(|_| vm.make_range_error("out of memory"))
+            format_prov.format_to_vm(vm, |cat, buf| {
+                cat.format_number_into(&fmt.locale, &fmt.options, num, buf)
+            })
         });
         let parts_prov = provider.clone();
         let methods = Rc::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
@@ -684,11 +764,12 @@ fn parse_datetime_options(vm: &mut Vm, root: usize) -> Result<DateTimeOptions, J
     let time_zone = read_opt_str(vm, vm.root_at(root), "timeZone")?;
     let mut components = DateComponents::default();
     for key in ["weekday", "year", "month", "day"] {
-        if let Some(value) = read_opt_str(vm, vm.root_at(root), key)? {
-            components
-                .set(key, &value)
-                .map_err(|e| vm.make_range_error(&e))?;
-        }
+        with_opt_str(vm, vm.root_at(root), key, |opt| {
+            if let Some(value) = opt {
+                components.set(key, value)?;
+            }
+            Ok(())
+        })?;
     }
     let options = DateTimeOptions {
         date_style: read_style(vm, vm.root_at(root), "dateStyle")?,
@@ -727,25 +808,23 @@ fn make_datetime_format_ctor(provider: IntlProvider) -> CapCallback {
             .borrow_mut()
             .resolve_datetime_options(&locale, &opts)
             .map_err(|e| vm.make_range_error(&e))?;
+        let state = Rc::new((locale, opts, pattern, zone));
         let format_prov = provider.clone();
-        let format_locale = locale.clone();
-        let format_opts = opts.clone();
+        let fmt_state = state.clone();
         let format = Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
             let ms = datetime_argument(vm, args)?;
-            let text = format_prov
-                .format_datetime(&format_locale, &format_opts, ms)
-                .map_err(|e| vm.make_range_error(&e))?;
-            ibex_seam::intern_host_string(vm, &text)
-                .map_err(|_| vm.make_range_error("out of memory"))
+            format_prov.format_to_vm(vm, |cat, buf| {
+                cat.format_datetime_into(&fmt_state.0, &fmt_state.1, ms, buf)
+            })
         });
         let parts_prov = provider.clone();
         let methods = Rc::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
             if args.is_empty() {
-                return datetime_options_object(vm, &pattern, zone);
+                return datetime_options_object(vm, &state.2, state.3);
             }
             let ms = datetime_argument(vm, args)?;
             let parts = parts_prov
-                .format_datetime_parts(&locale, &opts, ms)
+                .format_datetime_parts(&state.0, &state.1, ms)
                 .map_err(|e| vm.make_range_error(&e))?;
             parts_array(vm, &parts)
         });
@@ -802,15 +881,11 @@ fn make_plural_rules_ctor(provider: IntlProvider) -> CapCallback {
             let mut scope = vm.root_scope();
             let h_opts = scope.root(opts_val);
             let o = scope.get(h_opts);
-            match read_opt_str(scope.vm(), o, "type")?.as_deref() {
-                Some("ordinal") => PluralKind::Ordinal,
-                None | Some("cardinal") => PluralKind::Cardinal,
-                Some(other) => {
-                    return Err(scope
-                        .vm()
-                        .make_range_error(&format!("unsupported PluralRules type: {other}")));
-                }
-            }
+            with_opt_str(scope.vm(), o, "type", |opt| match opt {
+                Some("ordinal") => Ok(PluralKind::Ordinal),
+                None | Some("cardinal") => Ok(PluralKind::Cardinal),
+                Some(other) => Err(format!("unsupported PluralRules type: {other}")),
+            })?
         };
         provider
             .validate_plural_options(&locale, kind)
@@ -943,27 +1018,19 @@ fn make_list_format_ctor(provider: IntlProvider) -> CapCallback {
             let mut scope = vm.root_scope();
             let h_opts = scope.root(opts_val);
             let o = scope.get(h_opts);
-            let kind = match read_opt_str(scope.vm(), o, "type")?.as_deref() {
-                None | Some("conjunction") => ListKind::Conjunction,
-                Some("disjunction") => ListKind::Disjunction,
-                Some("unit") => ListKind::Unit,
-                Some(other) => {
-                    return Err(scope
-                        .vm()
-                        .make_range_error(&format!("unsupported ListFormat type: {other}")));
-                }
-            };
+            let kind = with_opt_str(scope.vm(), o, "type", |opt| match opt {
+                None | Some("conjunction") => Ok(ListKind::Conjunction),
+                Some("disjunction") => Ok(ListKind::Disjunction),
+                Some("unit") => Ok(ListKind::Unit),
+                Some(other) => Err(format!("unsupported ListFormat type: {other}")),
+            })?;
             let o = scope.get(h_opts);
-            let width = match read_opt_str(scope.vm(), o, "style")?.as_deref() {
-                None | Some("long") => ListWidth::Long,
-                Some("short") => ListWidth::Short,
-                Some("narrow") => ListWidth::Narrow,
-                Some(other) => {
-                    return Err(scope
-                        .vm()
-                        .make_range_error(&format!("unsupported ListFormat style: {other}")));
-                }
-            };
+            let width = with_opt_str(scope.vm(), o, "style", |opt| match opt {
+                None | Some("long") => Ok(ListWidth::Long),
+                Some("short") => Ok(ListWidth::Short),
+                Some("narrow") => Ok(ListWidth::Narrow),
+                Some(other) => Err(format!("unsupported ListFormat style: {other}")),
+            })?;
             (kind, width)
         };
         provider
@@ -977,11 +1044,9 @@ fn make_list_format_ctor(provider: IntlProvider) -> CapCallback {
                 let list_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let owned = collect_string_list_from_iterable(vm, list_val)?;
                 let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-                let formatted = prov
-                    .format_list(&locale, kind, width, &refs)
-                    .map_err(|e| vm.make_range_error(&e))?;
-                ibex_seam::intern_host_string(vm, &formatted)
-                    .map_err(|_| vm.make_range_error("out of memory"))
+                prov.format_to_vm(vm, |cat, buf| {
+                    cat.format_list_into(&locale, kind, width, &refs, buf)
+                })
             }),
         )
     })
@@ -995,26 +1060,18 @@ fn make_relative_time_format_ctor(provider: IntlProvider) -> CapCallback {
             let mut scope = vm.root_scope();
             let h_opts = scope.root(opts_val);
             let o = scope.get(h_opts);
-            let width = match read_opt_str(scope.vm(), o, "style")?.as_deref() {
-                None | Some("long") => RelativeWidth::Long,
-                Some("short") => RelativeWidth::Short,
-                Some("narrow") => RelativeWidth::Narrow,
-                Some(other) => {
-                    return Err(scope.vm().make_range_error(&format!(
-                        "unsupported RelativeTimeFormat style: {other}"
-                    )));
-                }
-            };
+            let width = with_opt_str(scope.vm(), o, "style", |opt| match opt {
+                None | Some("long") => Ok(RelativeWidth::Long),
+                Some("short") => Ok(RelativeWidth::Short),
+                Some("narrow") => Ok(RelativeWidth::Narrow),
+                Some(other) => Err(format!("unsupported RelativeTimeFormat style: {other}")),
+            })?;
             let o = scope.get(h_opts);
-            let numeric = match read_opt_str(scope.vm(), o, "numeric")?.as_deref() {
-                None | Some("always") => RelativeNumeric::Always,
-                Some("auto") => RelativeNumeric::Auto,
-                Some(other) => {
-                    return Err(scope.vm().make_range_error(&format!(
-                        "unsupported RelativeTimeFormat numeric: {other}"
-                    )));
-                }
-            };
+            let numeric = with_opt_str(scope.vm(), o, "numeric", |opt| match opt {
+                None | Some("always") => Ok(RelativeNumeric::Always),
+                Some("auto") => Ok(RelativeNumeric::Auto),
+                Some(other) => Err(format!("unsupported RelativeTimeFormat numeric: {other}")),
+            })?;
             (width, numeric)
         };
         provider
@@ -1027,58 +1084,59 @@ fn make_relative_time_format_ctor(provider: IntlProvider) -> CapCallback {
             Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[JsValue]| {
                 let raw_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let raw_unit = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                let (value, unit_str) = {
+                let (value, unit) = {
                     let mut scope = vm.root_scope();
                     let h_unit = scope.root(raw_unit);
                     let value = to_number(scope.vm(), raw_val)?;
                     let unit_live = scope.get(h_unit);
-                    let unit_str = to_string_val(scope.vm(), unit_live)?;
-                    (value, unit_str)
+                    let unit_text: Cow<'_, str> =
+                        if let Some(p) = unit_live.as_ptr().filter(|_| unit_live.is_string()) {
+                            borrow_vm_str(scope.vm_ref(), p)
+                        } else {
+                            Cow::Owned(to_string_val(scope.vm(), unit_live)?)
+                        };
+                    let parsed = match unit_text.as_ref() {
+                        "second" | "seconds" => Ok(RelativeUnit::Second),
+                        "minute" | "minutes" => Ok(RelativeUnit::Minute),
+                        "hour" | "hours" => Ok(RelativeUnit::Hour),
+                        "day" | "days" => Ok(RelativeUnit::Day),
+                        "week" | "weeks" => Ok(RelativeUnit::Week),
+                        "month" | "months" => Ok(RelativeUnit::Month),
+                        "quarter" | "quarters" => Ok(RelativeUnit::Quarter),
+                        "year" | "years" => Ok(RelativeUnit::Year),
+                        other => Err(format!("unsupported RelativeTimeFormat unit: {other}")),
+                    };
+                    drop(unit_text);
+                    let unit = parsed.map_err(|e| scope.vm().make_range_error(&e))?;
+                    (value, unit)
                 };
-                let unit = match unit_str.as_str() {
-                    "second" | "seconds" => RelativeUnit::Second,
-                    "minute" | "minutes" => RelativeUnit::Minute,
-                    "hour" | "hours" => RelativeUnit::Hour,
-                    "day" | "days" => RelativeUnit::Day,
-                    "week" | "weeks" => RelativeUnit::Week,
-                    "month" | "months" => RelativeUnit::Month,
-                    "quarter" | "quarters" => RelativeUnit::Quarter,
-                    "year" | "years" => RelativeUnit::Year,
-                    other => {
-                        return Err(vm.make_range_error(&format!(
-                            "unsupported RelativeTimeFormat unit: {other}"
-                        )));
-                    }
-                };
-                let formatted = prov
-                    .format_relative_time(&locale, unit, width, numeric, value)
-                    .map_err(|e| vm.make_range_error(&e))?;
-                ibex_seam::intern_host_string(vm, &formatted)
-                    .map_err(|_| vm.make_range_error("out of memory"))
+                prov.format_to_vm(vm, |cat, buf| {
+                    cat.format_relative_time_into(&locale, unit, width, numeric, value, buf)
+                })
             }),
         )
     })
 }
 
-/// Build the 5 per-turn `(CapSlot, CapCallback)` pairs backing `globalThis.Intl`.
-pub(crate) fn build_intl_callbacks(
+/// Append the 5 per-turn `(CapSlot, CapCallback)` pairs backing `globalThis.Intl` directly into
+/// `out` without an intermediate `Vec`.
+pub(crate) fn push_intl_callbacks(
     provider: &IntlProvider,
     slots: &[CapSlot],
-) -> Vec<(CapSlot, CapCallback)> {
+    out: &mut Vec<(CapSlot, CapCallback)>,
+) {
     debug_assert_eq!(slots.len(), INTL_CAP_COUNT);
-    vec![
-        (slots[0], make_number_format_ctor(provider.clone())),
-        (slots[1], make_datetime_format_ctor(provider.clone())),
-        (slots[2], make_plural_rules_ctor(provider.clone())),
-        (slots[3], make_list_format_ctor(provider.clone())),
-        (slots[4], make_relative_time_format_ctor(provider.clone())),
-    ]
+    out.push((slots[0], make_number_format_ctor(provider.clone())));
+    out.push((slots[1], make_datetime_format_ctor(provider.clone())));
+    out.push((slots[2], make_plural_rules_ctor(provider.clone())));
+    out.push((slots[3], make_list_format_ctor(provider.clone())));
+    out.push((slots[4], make_relative_time_format_ctor(provider.clone())));
 }
 
 /// How [`install_intl_globals`] backs its five `HostCap` slots.
 pub(crate) enum IntlMode<'a> {
     /// Placeholders for `RealmTemplate` init probing, counted like the prelude's.
-    Probe(Arc<AtomicU64>),
+    Probe(Arc<TurnCounters>),
     /// Live `IntlProvider` callbacks for fresh `.ibc` evaluation.
     Live(&'a IntlProvider),
 }
@@ -1126,4 +1184,30 @@ pub(crate) fn install_intl_globals(
     let intl_val = scope.get(h_intl);
     scope.vm().set_global("Intl", intl_val)?;
     Ok(slots)
+}
+
+#[cfg(test)]
+#[test]
+fn large_format_results_leave_bounded_scratch_space() {
+    let blob = exact_js_intl_pack::pack_base(&exact_js_intl_pack::PackFilter {
+        locales: Some(&["en-US"]),
+        calendars: Some(&["gregory"]),
+    })
+    .unwrap();
+    let provider = IntlProvider::from_postcard(&blob).unwrap();
+    let mut vm = Vm::new(Default::default()).unwrap();
+    let item = "x".repeat(8192);
+    let text = provider
+        .format_to_vm(&mut vm, |cat, out| {
+            cat.format_list_into(
+                "en-US",
+                ListKind::Conjunction,
+                ListWidth::Long,
+                &[&item],
+                out,
+            )
+        })
+        .unwrap();
+    assert_eq!(read_str(&vm, text).unwrap(), item);
+    assert!(provider.scratch.borrow().capacity() <= 1024);
 }

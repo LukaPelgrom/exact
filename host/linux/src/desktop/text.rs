@@ -11,7 +11,7 @@ fn units(px: f32) -> i32 {
     (px * SCALE).round() as i32
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Run {
     end: u32,
     face: ParagraphFacts,
@@ -21,6 +21,17 @@ pub(super) struct Run {
 }
 
 impl Run {
+    pub(super) fn whole(mut self) -> Self {
+        self.end = u32::MAX;
+        self
+    }
+
+    pub(super) fn attributes(self) -> pango::AttrList {
+        let attrs = pango::AttrList::new();
+        self.apply(&attrs, 0);
+        attrs
+    }
+
     fn apply(&self, attrs: &pango::AttrList, from: u32) {
         let add = |mut attr: pango::Attribute| {
             attr.set_start_index(from);
@@ -105,17 +116,16 @@ pub(super) struct Measurer {
     row: f32,
 }
 
-pub(super) fn theme_row(boxes_only: bool) -> f32 {
+pub(super) fn theme_row(skip: bool) -> f32 {
     // Only text, fields and symbols use the theme's row height.
-    if boxes_only {
+    if skip {
         return 0.;
     }
     let vertical = gtk4::Orientation::Vertical;
-    let row = Button::with_label("M")
+    Button::with_label("M")
         .measure(vertical, -1)
         .0
-        .max(Entry::new().measure(vertical, -1).0);
-    row as f32
+        .max(Entry::new().measure(vertical, -1).0) as f32
 }
 
 impl Font {
@@ -317,24 +327,6 @@ impl Measurer {
     }
 }
 
-fn append(text: &mut String, raw: &str, space: u8) {
-    if matches!(space, 2 | 3) {
-        text.push_str(raw);
-        return;
-    }
-    for ch in raw.chars() {
-        if ch == '\n' && space == 4 {
-            text.push(ch);
-        } else if ch.is_ascii_whitespace() {
-            if !text.is_empty() && !text.ends_with([' ', '\n']) {
-                text.push(' ');
-            }
-        } else {
-            text.push(ch);
-        }
-    }
-}
-
 pub(super) fn runs(
     scene: &exact_scene::Snapshot,
     companion: &exact_core_engine::TerminalCompanion,
@@ -343,8 +335,9 @@ pub(super) fn runs(
     title: &mut String,
 ) -> Vec<Run> {
     let mut runs = Vec::new();
-    let mut stack = vec![(node, palette)];
-    while let Some((id, inherited)) = stack.pop() {
+    let mut first = Some((node, palette));
+    let mut stack = Vec::new();
+    while let Some((id, inherited)) = first.take().or_else(|| stack.pop()) {
         let Some(item) = scene.item(id) else { continue };
         let palette = inherited.enter(companion, id);
         stack.extend(item.children.iter().rev().map(|&id| (id, palette)));
@@ -354,18 +347,19 @@ pub(super) fn runs(
         let Some(m) = companion.nodes.get(&id) else {
             continue;
         };
-        append(title, raw, m.white_space);
+        if id == node && item.children.is_empty() && raw.len() <= 128 {
+            title.reserve(raw.len());
+            runs.reserve_exact(1);
+        }
+        exact_core_plan::presentation::append_caption(title, raw, m.white_space);
         runs.push(from_meta(
             m,
             title.len() as u32,
             palette.text_ink(scene, id),
         ));
     }
-    if !companion
-        .nodes
-        .get(&node)
-        .is_some_and(|m| matches!(m.white_space, 2 | 3))
-    {
+    let space = companion.nodes.get(&node).map(|m| m.white_space);
+    if !matches!(space, Some(2 | 3)) {
         title.truncate(title.trim_end_matches(' ').len());
     }
     runs
@@ -404,6 +398,23 @@ pub(super) fn attrs(c: &Control) -> pango::AttrList {
         attrs.insert(pango::AttrInt::new_underline(pango::Underline::Single));
     }
     attrs
+}
+
+pub(super) fn draw_caption(
+    snapshot: &gtk4::Snapshot,
+    rect: crate::Rect,
+    layout: &pango::Layout,
+    ink: &gdk::RGBA,
+) {
+    layout.set_width(rect.w.saturating_mul(pango::SCALE));
+    let (_, logical) = layout.pixel_extents();
+    // A right-to-left line already has an offset inside its layout.
+    let x = rect.x + (rect.w - logical.width()).div_euclid(2) - logical.x();
+    let y = rect.y + (rect.h - logical.height()).div_euclid(2) - logical.y();
+    snapshot.save();
+    snapshot.translate(&graphene::Point::new(x as f32, y as f32));
+    snapshot.append_layout(layout, ink);
+    snapshot.restore();
 }
 
 pub(super) fn apply(label: &Label, c: &Control) {

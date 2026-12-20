@@ -8,48 +8,45 @@
 //! lines entered in the parse as the parse would read them. Anything else
 //! (another operation, a refusal anywhere) is `None`: the caller steps them.
 
-use super::{role_key, same_conds, valid, Doc, Op};
+use super::{same_conds, valid, vocab_role_key, Doc, Op};
 use crate::syntax::{At, When};
 use crate::{Diagnostic, Vocab};
 use std::collections::{HashMap, HashSet};
 
 /// A design's tokens by exact name and by the role a name spells, each the
-/// first (as [`super::token_index`] finds them: the exact name, else the role).
-pub(super) struct Index {
-    by_name: HashMap<String, usize>,
-    by_role: HashMap<String, usize>,
+/// first (as [`super::token_index_roles`] finds them: the exact name, else the role).
+struct Index<'a> {
+    by_name: HashMap<&'a str, usize>,
+    by_role: HashMap<&'a str, usize>,
 }
 
-impl Index {
-    fn new(design: &crate::Design, roles: &[(String, bool)]) -> Index {
-        let (mut by_name, mut by_role) = (HashMap::new(), HashMap::new());
+impl<'a> Index<'a> {
+    fn new(design: &'a crate::Design, roles: &'a [crate::Role]) -> Index<'a> {
+        let mut by_name = HashMap::with_capacity(design.tokens.len());
+        let mut by_role = HashMap::new();
         for (i, t) in design.tokens.iter().enumerate() {
-            by_name.entry(t.name.value.clone()).or_insert(i);
-            if let Some(k) = role_key(roles, &t.name.value) {
+            by_name.entry(t.name.value.as_str()).or_insert(i);
+            if let Some(k) = vocab_role_key(roles, &t.name.value) {
                 by_role.entry(k).or_insert(i);
             }
         }
         Index { by_name, by_role }
     }
 
-    pub(super) fn token(
-        &self,
-        roles: &[(String, bool)],
-        name: &str,
-    ) -> Result<usize, Vec<Diagnostic>> {
+    fn token(&self, roles: &[crate::Role], name: &str) -> Result<usize, Vec<Diagnostic>> {
         self.by_name
             .get(name)
-            .or_else(|| self.by_role.get(&role_key(roles, name)?))
+            .or_else(|| self.by_role.get(vocab_role_key(roles, name)?))
             .copied()
             .ok_or_else(|| super::refuse(format!("no token `{name}`")))
     }
 }
 
 /// What an operation edits: a token (by index) or a dial (by name).
-#[derive(PartialEq, Eq, Hash, Clone)]
-enum Target {
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+enum Target<'a> {
     Token(usize),
-    Dial(String),
+    Dial(&'a str),
 }
 
 /// Many `add-token`s with no `before` (an import's tokens) with one parse:
@@ -60,14 +57,26 @@ enum Target {
 /// name taken (the caller steps that one, with stepping's words). `None`
 /// when fewer than two would be taken.
 pub(super) fn added(src: &str, ops: &[Op], vocab: &Vocab) -> Option<(String, usize)> {
+    let adds = ops
+        .iter()
+        .take_while(|op| matches!(op, Op::AddToken { before: None, .. }))
+        .count();
+    if adds < 2 {
+        return None;
+    }
+    added_refs(src, ops[..adds].iter(), vocab)
+}
+
+fn added_refs<'a>(
+    src: &str,
+    mut ops: impl ExactSizeIterator<Item = &'a Op> + Clone,
+    vocab: &Vocab,
+) -> Option<(String, usize)> {
     let design = crate::parse(src).ok()?;
-    let mut names: HashSet<&str> = design
-        .tokens
-        .iter()
-        .map(|t| t.name.value.as_str())
-        .collect();
+    let mut names: HashSet<&str> = HashSet::with_capacity(design.tokens.len() + ops.len());
+    names.extend(design.tokens.iter().map(|t| t.name.value.as_str()));
     let taken = ops
-        .iter()
+        .clone()
         .take_while(|op| match op {
             Op::AddToken {
                 name, before: None, ..
@@ -79,15 +88,12 @@ pub(super) fn added(src: &str, ops: &[Op], vocab: &Vocab) -> Option<(String, usi
         return None;
     }
     let mut doc = Doc::new(src);
-    doc.roles = vocab
-        .roles
-        .iter()
-        .map(|r| (r.name.clone(), r.system))
-        .collect();
     let indents = doc.indents(&design);
-    doc.apply(&design, &ops[0]).ok()?;
-    let mut at = doc.added_at?;
-    for op in &ops[1..taken] {
+    doc.apply(&design, &vocab.roles, ops.next()?, None).ok()?;
+    let at = doc.added_at?;
+    let cr = doc.lines.first().is_some_and(|f| f.ends_with('\r'));
+    let mut extra = Vec::with_capacity((taken - 1) * 2);
+    for op in ops.take(taken - 1) {
         let Op::AddToken {
             name,
             kind,
@@ -100,12 +106,14 @@ pub(super) fn added(src: &str, ops: &[Op], vocab: &Vocab) -> Option<(String, usi
         else {
             return None;
         };
-        for l in super::added_lines(indents, name, kind, value, meta, whens, comment) {
-            let l = doc.ended(l);
-            doc.lines.insert(at, l);
-            at += 1;
+        for mut l in super::added_lines(indents, name, kind, value, meta, whens, comment) {
+            if cr {
+                l.push('\r');
+            }
+            extra.push(l);
         }
     }
+    doc.lines.splice(at..at, extra);
     Some((doc.text(), taken))
 }
 
@@ -116,16 +124,11 @@ pub(super) fn present(src: &str, ops: &[Op], vocab: &Vocab) -> usize {
     let Ok(design) = crate::parse(src) else {
         return 0;
     };
-    let roles: Vec<(String, bool)> = vocab
-        .roles
-        .iter()
-        .map(|r| (r.name.clone(), r.system))
-        .collect();
-    let index = Index::new(&design, &roles);
+    let index = Index::new(&design, &vocab.roles);
     let dials: HashSet<&str> = design.dials.iter().map(|d| d.name.value.as_str()).collect();
     ops.iter()
         .take_while(|op| match op {
-            Op::SetToken { name, .. } => index.token(&roles, name).is_ok(),
+            Op::SetToken { name, .. } => index.token(&vocab.roles, name).is_ok(),
             Op::SetDial { name, .. } => dials.contains(name.as_str()),
             _ => false,
         })
@@ -141,29 +144,20 @@ pub(super) fn present(src: &str, ops: &[Op], vocab: &Vocab) -> usize {
 /// did to them. `None` when either kind is missing, when a value names a new
 /// token (by its name or its role), or on any refusal: the caller steps them.
 pub(super) fn mixed(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
-    let (adds, sets): (Vec<Op>, Vec<Op>) = ops
-        .iter()
-        .cloned()
-        .partition(|op| matches!(op, Op::AddToken { .. }));
+    let (adds, sets): (Vec<_>, Vec<_>) =
+        ops.iter().partition(|op| matches!(op, Op::AddToken { .. }));
     if adds.len() < 2 || sets.len() < 2 {
         return None;
     }
-    let roles: Vec<(String, bool)> = vocab
-        .roles
-        .iter()
-        .map(|r| (r.name.clone(), r.system))
-        .collect();
-    let key = |n: &str| role_key(&roles, n).unwrap_or_else(|| n.to_string());
-    let new: HashSet<String> = adds
-        .iter()
-        .filter_map(|op| match op {
-            Op::AddToken { name, .. } => Some(key(name)),
-            _ => None,
-        })
-        .collect();
-    let names_new = sets
-        .iter()
-        .any(|op| matches!(op, Op::SetToken { name, .. } if new.contains(&key(name))));
+    let mut new: HashSet<&str> = HashSet::with_capacity(adds.len());
+    for &op in &adds {
+        if let Op::AddToken { name, .. } = op {
+            new.insert(vocab_role_key(&vocab.roles, name).unwrap_or(name.as_str()));
+        }
+    }
+    let names_new = sets.iter().any(|op| {
+        matches!(op, Op::SetToken { name, .. } if new.contains(vocab_role_key(&vocab.roles, name).unwrap_or(name.as_str())))
+    });
     if names_new {
         return None;
     }
@@ -174,11 +168,11 @@ pub(super) fn mixed(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
         .any(|op| matches!(op, Op::AddToken { whens, .. } if !whens.is_empty()));
     if add_whens {
         let design = crate::parse(src).ok()?;
-        let index = Index::new(&design, &roles);
+        let index = Index::new(&design, &vocab.roles);
         let first = design.tokens.iter().position(|t| !t.whens.is_empty());
         let moves = sets.iter().any(|op| match op {
             Op::SetToken { name, when, .. } if !when.is_empty() => index
-                .token(&roles, name)
+                .token(&vocab.roles, name)
                 .is_ok_and(|i| design.tokens[i].whens.is_empty() && first.is_none_or(|f| i < f)),
             _ => false,
         });
@@ -186,11 +180,11 @@ pub(super) fn mixed(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
             return None;
         }
     }
-    let (text, taken) = added(src, &adds, vocab)?;
+    let (text, taken) = added_refs(src, adds.iter().copied(), vocab)?;
     if taken != adds.len() {
         return None;
     }
-    stepped(&text, &sets, vocab)
+    stepped_refs(&text, sets.into_iter(), vocab)
 }
 
 /// `ops` stepped on `src` with one parse, or `None` for the caller to step
@@ -203,48 +197,58 @@ pub(super) fn stepped(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
     {
         return None;
     }
-    ops.iter().try_for_each(valid).ok()?;
+    stepped_refs(src, ops.iter(), vocab)
+}
+
+fn stepped_refs<'a>(
+    src: &str,
+    ops: impl ExactSizeIterator<Item = &'a Op> + Clone,
+    vocab: &Vocab,
+) -> Option<String> {
+    ops.clone().try_for_each(valid).ok()?;
     let mut design = crate::parse(src).ok()?;
     let mut doc = Doc::new(src);
-    doc.roles = vocab
-        .roles
-        .iter()
-        .map(|r| (r.name.clone(), r.system))
-        .collect();
-    let index = Index::new(&design, &doc.roles);
     // Each target's operations, in their order; the targets bottom-up.
-    let mut groups: Vec<(Target, Vec<&Op>)> = Vec::new();
-    let mut at: HashMap<Target, usize> = HashMap::new();
-    for op in ops {
-        let target = match op {
-            Op::SetToken { name, .. } => Target::Token(index.token(&doc.roles, name).ok()?),
-            Op::SetDial { name, .. } => Target::Dial(name.clone()),
-            _ => return None,
-        };
-        let k = *at.entry(target.clone()).or_insert_with(|| {
-            groups.push((target, Vec::new()));
-            groups.len() - 1
-        });
-        groups[k].1.push(op);
-    }
-    let first_line = |t: &Target| match t {
-        Target::Token(i) => Some(design.tokens[*i].name.line),
-        Target::Dial(n) => design
-            .dials
-            .iter()
-            .find(|d| d.name.value == *n)
-            .map(|d| d.name.line),
-    };
-    let mut order: Vec<(u32, usize)> = Vec::with_capacity(groups.len());
-    for (k, (t, _)) in groups.iter().enumerate() {
-        order.push((first_line(t)?, k));
+    let mut groups: Vec<(Target<'_>, Vec<&Op>)> = Vec::new();
+    let mut order: Vec<(u32, usize)> = Vec::new();
+    {
+        let index = Index::new(&design, &vocab.roles);
+        let mut at: HashMap<Target<'_>, usize> = HashMap::with_capacity(ops.len());
+        for op in ops {
+            let target = match op {
+                Op::SetToken { name, .. } => Target::Token(index.token(&vocab.roles, name).ok()?),
+                Op::SetDial { name, .. } => Target::Dial(name.as_str()),
+                _ => return None,
+            };
+            let k = *at.entry(target).or_insert_with(|| {
+                groups.push((target, Vec::new()));
+                groups.len() - 1
+            });
+            groups[k].1.push(op);
+        }
+        order.reserve(groups.len());
+        for (k, (t, _)) in groups.iter().enumerate() {
+            let line = match t {
+                Target::Token(i) => Some(design.tokens[*i].name.line),
+                Target::Dial(n) => design
+                    .dials
+                    .iter()
+                    .find(|d| d.name.value == *n)
+                    .map(|d| d.name.line),
+            };
+            order.push((line?, k));
+        }
     }
     order.sort_by(|a, b| b.cmp(a));
-    doc.index = Some(index);
+    let mut alone = String::with_capacity(128);
     for (_, k) in order {
         let (target, group) = &groups[k];
-        for op in group {
-            doc.apply(&design, op).ok()?;
+        let resolved = match target {
+            Target::Token(i) => Some(*i),
+            Target::Dial(_) => None,
+        };
+        for &op in group {
+            doc.apply(&design, &vocab.roles, op, resolved).ok()?;
             // Stepping parses the whole text again before the next operation:
             // a line this one wrote that does not parse is refused there. The
             // lines it can write are its target's, which parse as they would
@@ -262,10 +266,17 @@ pub(super) fn stepped(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
                     ("theme", t.name.line, last + u32::from(new))
                 }
             };
-            let alone = format!(
-                "forma t\n\n{head}\n{}\n",
-                doc.lines[from as usize - 1..to as usize].join("\n")
-            );
+            alone.clear();
+            alone.push_str("forma t\n\n");
+            alone.push_str(head);
+            alone.push('\n');
+            for (idx, l) in doc.lines[from as usize - 1..to as usize].iter().enumerate() {
+                if idx > 0 {
+                    alone.push('\n');
+                }
+                alone.push_str(l);
+            }
+            alone.push('\n');
             crate::parse(&alone).ok()?;
             // A new `when` line, entered as the parse would read it: at its
             // place among the token's, the lines after it moved down one.
@@ -287,7 +298,7 @@ pub(super) fn stepped(src: &str, ops: &[Op], vocab: &Vocab) -> Option<String> {
                         w.line += 1;
                     }
                     let line = after + 1;
-                    let indent = doc.parts(line).0;
+                    let indent = doc.indent_of(line);
                     let value = At {
                         value: value.trim().to_string(),
                         line,

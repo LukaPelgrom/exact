@@ -21,5 +21,6 @@ builds = "Preparation builds the column package's dispatch, hostile and intrinsi
 exclusive = ["build-directory"]
 gate = false
 package = "exact-layout-columns"
+paths = ["layout/api/tests/support/allocations.rs"]
 
 reason = "The suite covers column dispatch, record refusals and drops, a 1,000-deep chain on a small stack, 100 mount and remove rounds, and balancing 16 and 128 columns. Preparation builds all three test executables before measurement."

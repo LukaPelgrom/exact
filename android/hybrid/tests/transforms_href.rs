@@ -122,6 +122,54 @@ component Login
         assert!(!exact_core_link::plan_uses_android_transforms(&still));
     }
 
+    #[cfg(exact_android_canvas)]
+    #[test]
+    fn seeded_canvas_rotation_returns_the_same_leaf_to_zero() {
+        let plan = contract::compile(
+            r#"component App:
+  state open = false
+  action toggle:
+    open = !open
+  view:
+    button press=toggle:
+      text "Turn" rotate=(open ? "180deg" : "0deg")
+      text "Shift" translate="8px 0px" rotate=(open ? "0 0 -1 45deg" : "none")
+"#,
+        )
+        .unwrap();
+        let mut session = Session::boot(
+            &plan.encode(),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .unwrap();
+        let delta =
+            |s: &mut Session| extract_extf(&s.take_and_acknowledge_delta().unwrap()).unwrap();
+        let initial = delta(&mut session);
+        let (button, generation) = find_button(&session, "Turn");
+        let children = &session.snapshot().item(button).unwrap().children;
+        let (turn, shift) = (children[0], children[1]);
+        let shifted = |angle| (shift, [8., 0., 0., 0., 0., angle]);
+        assert_eq!(initial.upserts, [shifted(0.)]);
+        let mut toggle = |time| {
+            let revision = session.snapshot().header.revision;
+            assert!(session.press(revision, button, generation, time));
+            let tail = delta(&mut session);
+            assert!(!tail.whole);
+            tail
+        };
+        let open = toggle(16);
+        assert_eq!(
+            open.upserts,
+            [(turn, [0., 0., 0., 0., 0., 180.]), shifted(-45.)]
+        );
+        let closed = toggle(32);
+        assert_eq!(closed.removals, [turn]);
+        assert_eq!(closed.upserts, [shifted(0.)]);
+    }
+
     #[test]
     fn translate_emits_extf_and_external_href_resolves_live_owner_state_without_exhr_mirror() {
         let plan = contract::compile(TRANSFORM_HREF_APP).expect("compile transform/href contract");

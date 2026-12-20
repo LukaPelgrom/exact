@@ -4,6 +4,7 @@
 //! linked grammar checks literals, computed values, and wire decoding.
 
 use super::{parse_css_number, parse_pixel_length};
+use exact_num::{push_text, Shortest32};
 
 /// The grammar, once linked ([`link`]).
 static LINKED: std::sync::OnceLock<Parse> = std::sync::OnceLock::new();
@@ -48,14 +49,17 @@ impl BackdropFilter {
         if self.is_none() {
             return "none".into();
         }
-        self.0
-            .iter()
-            .map(|op| match op {
-                BackdropOp::Blur(n) => format!("blur({}px)", exact_num::Shortest32(*n)),
-                BackdropOp::Saturate(n) => format!("saturate({})", exact_num::Shortest32(*n)),
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut out = String::with_capacity(self.0.len() * 16);
+        for (i, op) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            match op {
+                BackdropOp::Blur(n) => push_text!(&mut out, "blur({}px)", Shortest32(*n)),
+                BackdropOp::Saturate(n) => push_text!(&mut out, "saturate({})", Shortest32(*n)),
+            }
+        }
+        out
     }
 
     /// Structured values must carry finite, nonnegative arguments too.
@@ -82,58 +86,59 @@ fn parse(text: &str) -> Result<BackdropFilter, &'static str> {
         return Ok(BackdropFilter::default());
     }
     let (mut blur, mut saturation) = (false, false);
-    let mut operations = Vec::new();
+    let mut ops = [BackdropOp::Blur(0.0); 2];
+    let mut nops = 0usize;
     let mut rest = text;
     while !rest.is_empty() {
         let open = rest.find('(').ok_or(EXPECTED)?;
-        let name = rest[..open].to_ascii_lowercase();
+        let name = &rest[..open];
         let close = open + rest[open..].find(')').ok_or(EXPECTED)?;
         let argument = rest[open + 1..close].trim();
         rest = rest[close + 1..].trim_start();
-        match name.as_str() {
-            "blur" if blur => {
-                return Err("`backdrop-filter` takes one `blur()` in exact2 (LLP 1053.000 D1)")
+        if name.eq_ignore_ascii_case("blur") {
+            if blur {
+                return Err("`backdrop-filter` takes one `blur()` in exact2 (LLP 1053.000 D1)");
             }
-            "blur" => {
-                let sigma = if argument.is_empty() {
-                    0.0
-                } else {
-                    parse_pixel_length(argument)
-                        .ok_or("`blur()` takes a length in px (unitless zero)")?
-                };
-                if !(sigma.is_finite() && sigma >= 0.0) {
-                    return Err("`blur()` takes a nonnegative length");
-                }
-                blur = true;
-                operations.push(BackdropOp::Blur(sigma));
+            let sigma = if argument.is_empty() {
+                0.0
+            } else {
+                parse_pixel_length(argument)
+                    .ok_or("`blur()` takes a length in px (unitless zero)")?
+            };
+            if !(sigma.is_finite() && sigma >= 0.0) {
+                return Err("`blur()` takes a nonnegative length");
             }
-            "saturate" if saturation => {
-                return Err("`backdrop-filter` takes one `saturate()` in exact2 (LLP 1053.000 D1)")
+            blur = true;
+            ops[nops] = BackdropOp::Blur(sigma);
+            nops += 1;
+        } else if name.eq_ignore_ascii_case("saturate") {
+            if saturation {
+                return Err("`backdrop-filter` takes one `saturate()` in exact2 (LLP 1053.000 D1)");
             }
-            "saturate" => {
-                let amount = if argument.is_empty() {
-                    1.0
-                } else {
-                    let (n, divisor) = argument
-                        .strip_suffix('%')
-                        .map_or((argument, 1.0), |n| (n, 100.0));
-                    parse_css_number(n)
-                        .ok_or("`saturate()` takes a nonnegative number or percentage")?
-                        / divisor
-                };
-                if !(amount as f32).is_finite() || amount < 0.0 {
-                    return Err("`saturate()` takes a finite nonnegative number or percentage");
-                }
-                saturation = true;
-                operations.push(BackdropOp::Saturate(amount as f32));
+            let amount = if argument.is_empty() {
+                1.0
+            } else {
+                let (n, divisor) = argument
+                    .strip_suffix('%')
+                    .map_or((argument, 1.0), |n| (n, 100.0));
+                parse_css_number(n)
+                    .ok_or("`saturate()` takes a nonnegative number or percentage")?
+                    / divisor
+            };
+            if !(amount as f32).is_finite() || amount < 0.0 {
+                return Err("`saturate()` takes a finite nonnegative number or percentage");
             }
-            other => return Err(refused(other)),
+            saturation = true;
+            ops[nops] = BackdropOp::Saturate(amount as f32);
+            nops += 1;
+        } else {
+            return Err(refused(&name.to_ascii_lowercase()));
         }
     }
-    if operations.is_empty() {
+    if nops == 0 {
         Err(EXPECTED)
     } else {
-        Ok(BackdropFilter(operations))
+        Ok(BackdropFilter(ops[..nops].to_vec()))
     }
 }
 

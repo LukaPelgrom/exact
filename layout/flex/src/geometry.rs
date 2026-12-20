@@ -7,18 +7,22 @@ use exact_layout::*;
 pub(crate) type U = LayoutUnit;
 pub(crate) const ZERO: U = U::ZERO;
 
+#[inline]
 pub(crate) fn unit(raw: i64) -> U {
     LayoutSum::from_raw(raw).saturate_to_unit()
 }
 
+#[inline]
 pub(crate) fn vertical(w: Writing) -> bool {
     w.mode != WritingMode::HorizontalTb
 }
 
+#[inline]
 pub(crate) fn physical(axis: usize, w: Writing) -> usize {
     axis ^ usize::from(vertical(w))
 }
 
+#[inline]
 pub(crate) fn side_array(s: LayoutSides) -> [U; 4] {
     [s.top, s.right, s.bottom, s.left]
 }
@@ -45,7 +49,11 @@ impl BoxMetrics {
         container: Option<&ConstraintSpace>,
     ) -> Result<Self, UnitDiagnostic> {
         let include_gutter = container.is_some();
-        let padding = resolve_nonneg_edges(&s.padding, inline_basis, calc)?;
+        let padding = if s.padding.iter().all(|v| v.is_zero_px()) {
+            [ZERO; 4]
+        } else {
+            resolve_nonneg_edges(&s.padding, inline_basis, calc)?
+        };
         let padding_edge = if include_gutter {
             s.padding_edge_inset()
         } else {
@@ -143,6 +151,7 @@ pub(crate) struct Container {
     pub metrics: BoxMetrics,
     pub content_limits: ContentBlockLimits,
     pub inner: [Option<U>; 2],
+    block_basis: Option<U>,
     pub definite: [bool; 2],
     pub ratio_axis: Option<usize>,
     pub main: usize,
@@ -150,6 +159,7 @@ pub(crate) struct Container {
     pub flex_reverse: [bool; 2],
     pub gap: [U; 2],
     pub writing: Writing,
+    pub text_orientation: TextOrientation,
 }
 
 impl Container {
@@ -216,11 +226,14 @@ impl Container {
             FlexDirection::Column | FlexDirection::ColumnReverse
         ));
         let mut content_limits = space.content_block_limits(s);
-        if let Some(target) = space
+        // Descendants resolve percentages against the offer even when
+        // the flex container contributes the extent of its wrapped lines.
+        let offer = space
             .block_measurement_target()
-            .filter(|_| s.has_content_block_limits())
-        {
-            inner[1] = Some((target - metrics.edges[1]).max(ZERO));
+            .map(|v| (v - metrics.edges[1]).max(ZERO));
+        let block_basis = inner[1].filter(|_| definite[1]).or(offer);
+        if let Some(target) = offer.filter(|_| s.has_content_block_limits()) {
+            inner[1] = Some(target);
             definite[1] = true;
             // The line needs the definite target, but its measured extent
             // supplies the contribution for either intrinsic limit.
@@ -240,15 +253,12 @@ impl Container {
             flex_reverse[1] ^ (s.writing.mode == WritingMode::VerticalRl),
         ];
         // The style table indexes gaps by the logical axis in which space is inserted.
-        let gap = resolve_lengths(
-            s.gap,
-            [0, 1].map(|a| inner[a].filter(|_| definite[a])),
-            calc,
-        )?
-        .map(|v| v.unwrap_or(ZERO).max(ZERO));
+        let gap = resolve_lengths(s.gap, [inner[0].filter(|_| definite[0]), block_basis], calc)?
+            .map(|v| v.unwrap_or(ZERO).max(ZERO));
         Ok(Self {
             metrics,
             content_limits,
+            block_basis,
             inner,
             definite,
             ratio_axis,
@@ -257,6 +267,7 @@ impl Container {
             flex_reverse,
             gap,
             writing: s.writing,
+            text_orientation: s.text_orientation,
         })
     }
     pub fn used_inner(&self, axis: usize, content: U) -> U {
@@ -311,6 +322,7 @@ impl Container {
                 self.ratio_axis = Some(1);
             }
             self.inner[1] = Some(block);
+            self.block_basis = Some(block);
             self.definite[1] = true;
             self.gap[1] = resolve_length(style.gap[1], Some(block), calc)?
                 .unwrap_or(ZERO)
@@ -319,10 +331,10 @@ impl Container {
         Ok(())
     }
     pub fn basis(&self) -> [Option<U>; 2] {
-        [0, 1].map(|a| self.inner[a].filter(|_| self.definite[a]))
+        [self.inner[0].filter(|_| self.definite[0]), self.block_basis]
     }
     pub fn item_basis(&self) -> [Option<U>; 2] {
-        [self.inner[0], self.inner[1].filter(|_| self.definite[1])]
+        [self.inner[0], self.block_basis]
     }
     pub fn sides(&self, axis: usize) -> [usize; 2] {
         let mut sides = self.writing.axis_sides(axis);
@@ -383,6 +395,25 @@ impl Default for SourceOrder {
 }
 
 impl SourceOrder {
+    #[inline]
+    pub(crate) fn from_scratch(mut items: Vec<NodeKey>) -> Self {
+        items.clear();
+        if items.capacity() > 0 {
+            Self::Heap { items, head: 0 }
+        } else {
+            Self::default()
+        }
+    }
+    #[inline]
+    pub(crate) fn take_scratch(&mut self, max_cap: usize) -> Vec<NodeKey> {
+        match core::mem::take(self) {
+            Self::Heap { mut items, .. } if items.capacity() <= max_cap => {
+                items.clear();
+                items
+            }
+            _ => Vec::new(),
+        }
+    }
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {

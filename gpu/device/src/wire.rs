@@ -7,8 +7,21 @@ const LIVE: u32 = 1 << 31;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError(pub &'static str);
 pub(crate) struct Reader<'a>(pub &'a [u8]);
-impl Reader<'_> {
-    pub(crate) fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+impl<'a> Reader<'a> {
+    #[inline]
+    pub(crate) fn vector_len(&mut self) -> Result<usize, DecodeError> {
+        let n = usize::try_from(u64::get(self)?).map_err(|_| DecodeError("length overflow"))?;
+        if n > self.0.len() {
+            return Err(DecodeError("length exceeds input"));
+        }
+        Ok(n)
+    }
+    fn vector_capacity<T>(&self, count: usize) -> usize {
+        // Beyond 1024 items, limit speculative allocation to the remaining input bytes.
+        count.min((self.0.len() / size_of::<T>().max(1)).max(1024))
+    }
+    #[inline]
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let part = self.0.get(..n).ok_or(DecodeError("truncated field"))?;
         self.0 = &self.0[n..];
         Ok(part)
@@ -16,7 +29,21 @@ impl Reader<'_> {
 }
 pub(crate) trait Wire: Sized {
     fn put(&self, out: &mut Vec<u8>);
+    #[inline]
+    fn put_slice(slice: &[Self], out: &mut Vec<u8>) {
+        for value in slice {
+            value.put(out);
+        }
+    }
     fn get(input: &mut Reader<'_>) -> Result<Self, DecodeError>;
+    #[inline]
+    fn get_vec(r: &mut Reader<'_>, n: usize) -> Result<Vec<Self>, DecodeError> {
+        let mut out = Vec::with_capacity(r.vector_capacity::<Self>(n));
+        for _ in 0..n {
+            out.push(Self::get(r)?);
+        }
+        Ok(out)
+    }
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn examples_for(browser: bool) -> Vec<Self>;
     #[cfg(test)]
@@ -27,12 +54,20 @@ pub(crate) trait Wire: Sized {
     fn schema() -> String;
 }
 macro_rules! number {
-    ($($t:ty),*) => {$ (
+    ($($t:ty $({ $($extra:item)* })?),*) => {$(
         impl Wire for $t {
-            fn put(&self, out: &mut Vec<u8>) { out.extend(self.to_le_bytes()); }
-            fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-                Ok(Self::from_le_bytes(r.take(size_of::<Self>())?.try_into().map_err(|_| DecodeError("number"))?))
+            // Sharing the append across fields keeps the WebGPU command ring smaller.
+            #[cfg_attr(target_arch = "wasm32", inline(never))]
+            #[cfg_attr(not(target_arch = "wasm32"), inline)]
+            fn put(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
             }
+            #[inline] fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+                let (head, rest) = r.0.split_first_chunk::<{ size_of::<Self>() }>().ok_or(DecodeError("truncated field"))?;
+                r.0 = rest;
+                Ok(Self::from_le_bytes(*head))
+            }
+            $($($extra)*)?
             #[cfg(any(test, not(target_arch = "wasm32")))]
             fn examples_for(_browser: bool) -> Vec<Self> { vec![0, 1, Self::MAX] }
             #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -40,7 +75,10 @@ macro_rules! number {
         }
     )*};
 }
-number!(u8, u32, i32, u64);
+number!(u8 {
+    #[inline] fn put_slice(slice: &[Self], out: &mut Vec<u8>) { out.extend_from_slice(slice); }
+    #[inline] fn get_vec(r: &mut Reader<'_>, n: usize) -> Result<Vec<Self>, DecodeError> { Ok(r.take(n)?.to_vec()) }
+}, u32, i32, u64);
 impl Wire for bool {
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn schema() -> String {
@@ -66,18 +104,15 @@ impl<T: Wire> Wire for Vec<T> {
     fn schema() -> String {
         format!("{{\"vec\":{}}}", T::schema())
     }
+    #[inline]
     fn put(&self, out: &mut Vec<u8>) {
         (self.len() as u64).put(out);
-        for value in self {
-            value.put(out);
-        }
+        T::put_slice(self, out);
     }
+    #[inline]
     fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let n = usize::try_from(u64::get(r)?).map_err(|_| DecodeError("length overflow"))?;
-        if n > r.0.len() {
-            return Err(DecodeError("length exceeds input"));
-        }
-        (0..n).map(|_| T::get(r)).collect()
+        let n = r.vector_len()?;
+        T::get_vec(r, n)
     }
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn examples_for(_browser: bool) -> Vec<Self> {
@@ -120,11 +155,11 @@ impl<T: Wire, const N: usize> Wire for [T; N] {
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        (0..N)
-            .map(|_| T::get(r))
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .map_err(|_| DecodeError("array"))
+        let mut items: [Option<T>; N] = [const { None }; N];
+        for slot in &mut items {
+            *slot = Some(T::get(r)?);
+        }
+        Ok(std::array::from_fn(|i| items[i].take().unwrap()))
     }
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn examples_for(_browser: bool) -> Vec<Self> {
@@ -186,7 +221,6 @@ macro_rules! named_cases {
     };
 }
 macro_rules! variants {
-    (@ignore $field:ident) => { _ };
     (@web [] $entry:expr) => { Some($entry) };
     (@web [$target:literal] $entry:expr) => { None };
     (@include [] $browser:ident) => { true };
@@ -204,11 +238,11 @@ macro_rules! variants {
                     format!("[{}, {:?}, [{}]]", $tag, stringify!($variant), fields.join(","))
                 })),*].into_iter().flatten().collect::<Vec<_>>().join(","))
             }
+            #[inline]
             fn put(&self, out: &mut Vec<u8>) {
-                let tag: u32 = match self { $($(#[cfg(not(target_arch = $target))])? Self::$variant $(( $(crate::wire::variants!(@ignore $field)),* ))? $({$($key: _),*})? => $tag),* };
-                tag.put(out);
-                match self { $($(#[cfg(not(target_arch = $target))])? Self::$variant $(($($field),*))? $({$($key),*})? => { $($($field.put(out);)*)? $($($key.put(out);)*)? }),* }
+                match self { $($(#[cfg(not(target_arch = $target))])? Self::$variant $(($($field),*))? $({$($key),*})? => { ($tag as u32).put(out); $($($field.put(out);)*)? $($($key.put(out);)*)? }),* }
             }
+            #[inline]
             fn get(r: &mut crate::wire::Reader<'_>) -> Result<Self, DecodeError> {
                 match <u32 as crate::wire::Wire>::get(r)? { $($(#[cfg(not(target_arch = $target))])? $tag => Ok(Self::$variant $(( $(<$ty as crate::wire::Wire>::get(r)?),* ))? $({$($key:<$kind as crate::wire::Wire>::get(r)?),*})?)),*, _ => Err(DecodeError(stringify!($name))) }
             }
@@ -233,9 +267,22 @@ macro_rules! variants {
         }
     };
 }
+macro_rules! wire_newtype {
+    ($name:ident($inner:ty) $(, examples: $ex:expr)?) => {
+        impl crate::wire::Wire for $name {
+            #[inline] fn put(&self, out: &mut Vec<u8>) { self.0.put(out); }
+            #[inline] fn get(r: &mut crate::wire::Reader<'_>) -> Result<Self, DecodeError> { Ok(Self(<$inner as crate::wire::Wire>::get(r)?)) }
+            #[cfg(any(test, not(target_arch = "wasm32")))] fn schema() -> String { <$inner as crate::wire::Wire>::schema() }
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            fn examples_for(_b: bool) -> Vec<Self> { wire_newtype!(@ex $inner, _b $(, $ex)?) }
+        }
+    };
+    (@ex $inner:ty, $b:ident) => { <$inner as crate::wire::Wire>::examples_for($b).into_iter().map(Self).collect() };
+    (@ex $inner:ty, $b:ident, $ex:expr) => { $ex };
+}
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use {named_cases, variant_cases};
-pub(crate) use {record, variants};
+pub(crate) use {record, variants, wire_newtype};
 
 /// Encodes every bit, including floating point payloads; schema version is five.
 pub fn encode(frame: &Frame) -> Vec<u8> {
@@ -284,12 +331,15 @@ fn encode_into(
     #[cfg(all(test, debug_assertions))] excess: bool,
 ) -> usize {
     out.clear();
+    // Allow for both lengths, magic, version and checksum, plus a typical command.
+    out.reserve(32 + 32 * frame.commands.len() + frame.bytes.len());
     out.extend_from_slice(FRAME_MAGIC);
     (FRAME_VERSION | if live { LIVE } else { 0 }).put(out);
     frame.commands.put(out);
     (frame.bytes.len() as u64).put(out);
     let headers = out.len();
-    out.reserve(frame.bytes.len() + size_of::<u64>());
+    // A larger descriptor can exceed the estimate. Keep the arena from doubling.
+    out.reserve_exact(frame.bytes.len() + size_of::<u64>());
     out.extend_from_slice(&frame.bytes);
     let checked = if live { headers } else { out.len() };
     #[cfg(all(test, debug_assertions))]
@@ -309,25 +359,33 @@ fn encode_into(
     #[cfg(not(debug_assertions))]
     return checked;
 }
-/// Refuses unknown versions, tags, overflow, truncation and trailing bytes.
-pub fn decode(bytes: &[u8]) -> Result<Frame, DecodeError> {
+pub(crate) fn split_checksum(bytes: &[u8]) -> Result<(&[u8], u64), DecodeError> {
     let end = bytes
         .len()
         .checked_sub(8)
         .ok_or(DecodeError("truncated checksum"))?;
-    let mut footer = Reader(&bytes[end..]);
-    if u64::get(&mut footer)? != checksum(&bytes[..end]) {
+    Ok((&bytes[..end], u64::get(&mut Reader(&bytes[end..]))?))
+}
+/// Refuses unknown versions, tags, overflow, truncation and trailing bytes.
+pub fn decode(bytes: &[u8]) -> Result<Frame, DecodeError> {
+    let (body, want) = split_checksum(bytes)?;
+    if want != checksum(body) {
         return Err(DecodeError("checksum mismatch"));
     }
-    let mut r = Reader(&bytes[..end]);
+    let mut r = Reader(body);
     if r.take(4)? != FRAME_MAGIC || u32::get(&mut r)? != FRAME_VERSION {
         return Err(DecodeError("magic or version"));
     }
-    let frame = Frame::get(&mut r)?;
+    let commands = Vec::<Command>::get(&mut r)?;
+    let n = r.vector_len()?;
+    let arena = r.take(n)?.to_vec();
     if !r.0.is_empty() {
         return Err(DecodeError("trailing bytes"));
     }
-    Ok(frame)
+    Ok(Frame {
+        commands,
+        bytes: arena,
+    })
 }
 pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     checksum_evaluated(
@@ -363,36 +421,29 @@ impl Frame {
     /// Reads a local handoff, refusing malformed commands, lengths and headers.
     /// Payload corruption is outside this checksum; transported data uses `decode`.
     pub fn decode_live(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let end = bytes
-            .len()
-            .checked_sub(8)
-            .ok_or(DecodeError("truncated checksum"))?;
-        let mut r = Reader(&bytes[..end]);
+        let (body, want) = split_checksum(bytes)?;
+        let mut r = Reader(body);
         if r.take(4)? != FRAME_MAGIC || u32::get(&mut r)? != FRAME_VERSION | LIVE {
             return Err(DecodeError("magic or version"));
         }
         let commands = Vec::<Command>::get(&mut r)?;
         let n = usize::try_from(u64::get(&mut r)?).map_err(|_| DecodeError("length overflow"))?;
-        let headers = end - r.0.len();
-        let arena = r.take(n)?.to_vec();
+        let headers = body.len() - r.0.len();
+        let arena = r.take(n)?;
         if !r.0.is_empty() {
             return Err(DecodeError("trailing bytes"));
         }
-        if u64::get(&mut Reader(&bytes[end..]))? != checksum(&bytes[..headers]) {
+        if want != checksum(&body[..headers]) {
             return Err(DecodeError("checksum mismatch"));
         }
-        let frame = Frame {
-            commands,
-            bytes: arena,
-        };
         let check = |range| {
-            crate::validate::arena(&frame, range)
+            crate::validate::arena_slice(arena, range)
                 .map(|_| ())
                 .map_err(|_| {
                     DecodeError("byte range outside arena; append bytes before naming them")
                 })
         };
-        for command in &frame.commands {
+        for command in &commands {
             match command {
                 Command::WriteBuffer { bytes, .. }
                 | Command::WriteTexture(_, _, bytes, _, _)
@@ -400,17 +451,16 @@ impl Frame {
                 | Command::CreateShaderModule(_, bytes, _) => check(*bytes)?,
                 Command::CreateRenderPipeline(_, desc) => {
                     check(desc.vertex_entry)?;
-                    if let Some(range) = desc.fragment_entry {
-                        check(range)?;
-                    }
+                    desc.fragment_entry.map_or(Ok(()), check)?;
                 }
-                Command::CreateComputePipeline(_, desc) => {
-                    check(desc.entry)?;
-                }
+                Command::CreateComputePipeline(_, desc) => check(desc.entry)?,
                 _ => {}
             }
         }
-        Ok(frame)
+        Ok(Frame {
+            commands,
+            bytes: arena.to_vec(),
+        })
     }
 }
 
@@ -422,6 +472,47 @@ mod live_tests {
         let mut out = vec![];
         frame.encode_live(&mut out);
         out
+    }
+
+    #[test]
+    fn an_unverified_count_cannot_multiply_a_large_arena_into_commands() {
+        let arena = vec![0; 65_536];
+        let reader = Reader(&arena);
+        assert!(reader.vector_capacity::<Command>(16_384) <= 1024);
+        assert!(reader.vector_capacity::<Reply>(65_536) * size_of::<Reply>() <= arena.len());
+    }
+
+    #[test]
+    fn a_single_upload_does_not_double_the_arena() {
+        let frame = Frame {
+            commands: vec![Command::WriteBuffer {
+                buffer: Handle::new(0, 1),
+                offset: 0,
+                bytes: ByteRange {
+                    offset: 0,
+                    length: 65536,
+                },
+            }],
+            bytes: vec![0; 65536],
+        };
+        for wire in [local(&frame), encode(&frame)] {
+            assert!(
+                wire.capacity() < 2 * frame.bytes.len(),
+                "{}",
+                wire.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_recorded_arena_keeps_the_vector_length_refusal() {
+        let mut wire = encode(&Frame {
+            commands: vec![],
+            bytes: vec![7],
+        });
+        wire.truncate(wire.len() - size_of::<u64>() - 1);
+        checksum(&wire).put(&mut wire);
+        assert_eq!(decode(&wire), Err(DecodeError("length exceeds input")));
     }
 
     #[test]

@@ -188,31 +188,37 @@ fn seeded_cycle_duplicate_target_nested_scan_and_non_text_sink_refused() {
     assert_eq!(g.cell_value(1), Some(&ScalarValue::Number(1.0)));
 
     // 4. Non-text string sink refused on wire decode.
-    let bad_sink = encode_frame(
-        Profile::Sandboxed,
-        &Frame::Skeleton {
-            skeleton_id: 3,
-            version: 1,
-            cells: vec![],
-            tables: vec![],
-            calcs: vec![],
-            series: vec![],
-            nodes: vec![WireNode {
-                parent: u16::MAX,
-                kind: NodeKind::Text,
-                template_id: 0,
-                style_rule: 0,
-                attrs: vec![NodeAttr::ForbiddenStringSink("href".into())],
-                action: NodeAction::None,
-            }],
-            style_ir: vec![],
-        },
-    );
-    let mut budget = DecodeBudget::sandboxed_widget().track();
-    assert_eq!(
-        decode_x3wd(&bad_sink, &mut budget),
-        Err(WireError::NonTextStringSink)
-    );
+    let bad_sink = |attrs| {
+        encode_frame(
+            Profile::Sandboxed,
+            &Frame::Skeleton {
+                skeleton_id: 3,
+                version: 1,
+                cells: vec![],
+                tables: vec![],
+                calcs: vec![],
+                series: vec![],
+                nodes: vec![WireNode {
+                    parent: u16::MAX,
+                    kind: NodeKind::Text,
+                    template_id: 0,
+                    style_rule: 0,
+                    attrs,
+                    action: NodeAction::None,
+                }],
+                style_ir: vec![],
+            },
+        )
+    };
+    // Profile restrictions take precedence over missing graph references.
+    let sink = NodeAttr::ForbiddenStringSink("href".into());
+    for attrs in [vec![sink.clone()], vec![NodeAttr::BindingCell(0), sink]] {
+        let mut budget = DecodeBudget::sandboxed_widget().track();
+        assert_eq!(
+            decode_x3wd(&bad_sink(attrs), &mut budget),
+            Err(WireError::NonTextStringSink)
+        );
+    }
 }
 
 #[test]

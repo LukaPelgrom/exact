@@ -16,6 +16,10 @@ use std::fs;
 fn alert_fixture_selects_native_presentation() {
     let plan = contract::compile_path(&root().join("apps/apple-alerts/app.contract")).unwrap();
     assert!(exact_apple_tool::selection::alerts(&plan));
+    let nested =
+        contract::compile_path(&root().join("apple/tool/tests/alerts/nested_sheet.contract"))
+            .unwrap();
+    assert!(exact_apple_tool::selection::alerts(&nested));
 }
 #[test]
 #[ignore = "presents native alerts and sheets on a dedicated simulator"]
@@ -108,6 +112,23 @@ fn run(development: bool) -> Result<()> {
                 failures.len()
             );
         }
+        let nested = build::build_app_core_from(
+            Options {
+                simulator: true,
+                development,
+                reference: false,
+            },
+            "apple-alerts",
+            &root().join("apple/tool/tests/alerts/nested_sheet.contract"),
+        )?;
+        device.install(&nested)?;
+        let _ = fs::remove_file(device.documents(&nested)?.join("alerts.json"));
+        let pid = device.start(&nested, &["--alerts-suite", "--nested-sheet"])?;
+        let row = device.tree(&nested, "alerts.json", pid);
+        device.stop(pid)?;
+        let row = row?;
+        assert_eq!(row["failures"], serde_json::json!([]), "{row}");
+        assert_eq!(row["comparisons"], 33, "{row}");
         Ok(())
     })();
     let deleted = device.delete();
@@ -383,9 +404,9 @@ extension DialogHost {
 var reportedStacks: [[UInt32]] = []
 var queuedDialogCommands: [(UInt32, Bool)] = []
 #if DIALOG_COMMANDS
-func takeDialogCommands(_ s: UnsafeMutableRawPointer, _ ack: UnsafePointer<ExactSceneAcknowledgement>, _ ctx: UnsafeMutableRawPointer?, _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, Bool) -> Void) -> Bool {
+func takeDialogCommands(_ s: UnsafeMutableRawPointer, _ ack: UnsafePointer<ExactSceneAcknowledgement>, _ ctx: UnsafeMutableRawPointer?, _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32) -> Void) -> Bool {
     let pending = queuedDialogCommands; queuedDialogCommands.removeAll()
-    for (node, opens) in pending { recv(ctx, node, opens) }
+    for (node, opens) in pending { recv(ctx, node, opens ? 1 : 2, 0, 0, 0) }
     return true
 }
 func publishDialogStack(_ s: UnsafeMutableRawPointer, _ ptr: UnsafePointer<UInt32>?, _ count: Int) {

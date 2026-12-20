@@ -268,11 +268,6 @@ fn compare_mode(record: &Value, expected: &[Value], exact_object_ids: bool) -> C
             row["presenterFailure"] == "",
             &format!("presenter failed: {}", row["presenterFailure"]),
         )?;
-        if let Some(trace) = row["trace"].as_array() {
-            for pair in trace.chunks_exact(2) {
-                check(pair[0]["url"] == pair[1]["url"], "Back ran before didShow")?;
-            }
-        }
         let turns = row["turns"].as_array().ok_or("missing engine turns")?;
         let backs = turns
             .iter()
@@ -282,6 +277,21 @@ fn compare_mode(record: &Value, expected: &[Value], exact_object_ids: bool) -> C
             json!(backs) == oracle["backs"],
             "Back must be posted exactly once per completed pop",
         )?;
+        let trace = row["trace"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        check(trace.len() == 2 * backs, "missing Back press or post")?;
+        for pair in trace.chunks_exact(2) {
+            check(
+                pair[0]["phase"] == "pressBack" && pair[1]["phase"] == "postBack",
+                "Back post without a matching press",
+            )?;
+            check(
+                pair[0]["url"] == pair[1]["url"],
+                "Back ran before UIKit started the pop",
+            )?;
+        }
         if let Err(error) = shown_presses(row) {
             check(false, &error)?;
         }
@@ -396,6 +406,7 @@ fn notes_with(control_only: bool) -> Result<()> {
                 .unwrap_or_else(|| "pass".into())
         );
         let fragment = match seed {
+            "back-at-start" => Some("Back ran before UIKit started the pop"),
             "touching-labels" => Some("point press hits"),
             "under-bar" => Some("window frame"),
             "hidden-ancestor" => Some("UIKit accessibility differs"),

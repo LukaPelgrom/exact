@@ -6,7 +6,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 use exact_store_api::StoreKind;
 type FileNumber = u32;
 
@@ -184,10 +184,12 @@ fn native_incarnation_file(name: &str, bytes: &[u8]) -> bool {
     if name == "0" {
         return native_slots(bytes);
     }
-    name.strip_prefix('l')
-        .and_then(|number| number.parse::<u32>().ok())
-        .is_some_and(|number| alloc::format!("l{number}") == name)
-        && bytes.get(10) == Some(&LOG)
+    name.strip_prefix('l').is_some_and(|number| {
+        !number.is_empty()
+            && (number.len() == 1 || !number.starts_with('0'))
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && number.parse::<u32>().is_ok()
+    }) && bytes.get(10) == Some(&LOG)
         && native_header(bytes)
 }
 
@@ -243,32 +245,61 @@ fn sealed(bytes: &[u8]) -> Option<&[u8]> {
     (u32_at(sum, 0)? == crc(covered)).then_some(covered)
 }
 
-const TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const fn make_crc_tables(poly: u32) -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let (mut c, mut bit) = (i as u32, 0);
         while bit < 8 {
-            c = if c & 1 == 1 {
-                (c >> 1) ^ 0x82F6_3B78
-            } else {
-                c >> 1
-            };
+            c = if c & 1 == 1 { (c >> 1) ^ poly } else { c >> 1 };
             bit += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
-};
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+static CRC_TABLES: [[u32; 256]; 4] = make_crc_tables(0x82F6_3B78);
+static CRC32_TABLES: [[u32; 256]; 4] = make_crc_tables(0xEDB8_8320);
+
+fn crc_update(tables: &[[u32; 256]; 4], mut c: u32, bytes: &[u8]) -> u32 {
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        c ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        c = tables[3][(c & 0xFF) as usize]
+            ^ tables[2][((c >> 8) & 0xFF) as usize]
+            ^ tables[1][((c >> 16) & 0xFF) as usize]
+            ^ tables[0][(c >> 24) as usize];
+    }
+    for &byte in chunks.remainder() {
+        c = tables[0][usize::from(c as u8 ^ byte)] ^ (c >> 8);
+    }
+    c
+}
 
 /// CRC-32C as RFC 3720 appendix B.4 computes it: the reflected Castagnoli
 /// polynomial, all ones to begin and inverted at the end. A stored checksum is that
 /// number little-endian, which is the byte order the RFC's examples print.
 fn crc(bytes: &[u8]) -> u32 {
-    !bytes
+    !crc_update(&CRC_TABLES, !0u32, bytes)
+}
+
+/// CRC-32 (reflected 0xEDB88320) over disjoint slices.
+fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+    !parts
         .iter()
-        .fold(!0, |c, byte| TABLE[usize::from(c as u8 ^ byte)] ^ (c >> 8))
+        .fold(!0u32, |c, part| crc_update(&CRC32_TABLES, c, part))
 }
 
 /// §4: verify the common header before interpreting its format and kind.
@@ -574,17 +605,20 @@ fn entries(mut bytes: &[u8]) -> Option<Vec<Entry<'_>>> {
 }
 
 /// A part's entry whose value length has its top bit set holds a 20-byte pointer to a value
-/// kept apart (LLP 1172.026.004.002.002 §2.2): the entries of a part's block, each with
-/// whether it is one.
-fn part_entries(mut bytes: &[u8]) -> Option<Vec<(&[u8], Option<&[u8]>, bool)>> {
-    let mut entries = Vec::new();
+/// kept apart (LLP 1172.026.004.002.002 §2.2): fills `out` with the block's entries.
+fn parse_block_entries<'a>(
+    mut bytes: &'a [u8],
+    summed: bool,
+    out: &mut Vec<(&'a [u8], Option<&'a [u8]>, bool)>,
+) -> Option<()> {
+    out.clear();
     while !bytes.is_empty() {
+        let key_end = 6 + usize::from(u16_at(bytes, 0)?);
         let value = u32_at(bytes, 2)?;
-        let pointer = value != u32::MAX && value & 1 << 31 != 0;
+        let pointer = summed && value != u32::MAX && value & 1 << 31 != 0;
         if pointer && value != 1 << 31 | 20 {
             return None;
         }
-        let key_end = 6 + usize::from(u16_at(bytes, 0)?);
         let end = match (value, pointer) {
             (u32::MAX, _) => key_end,
             (_, true) => key_end + 20,
@@ -592,24 +626,52 @@ fn part_entries(mut bytes: &[u8]) -> Option<Vec<(&[u8], Option<&[u8]>, bool)>> {
         };
         let key = bytes.get(6..key_end).filter(|key| valid_key(key))?;
         let value = (value != u32::MAX).then_some(bytes.get(key_end..end)?);
-        entries.push((key, value, pointer));
+        out.push((key, value, pointer));
         bytes = bytes.get(end..)?;
     }
-    Some(entries)
+    Some(())
 }
 
 fn valid_key(key: &[u8]) -> bool {
     (1..=MAX_KEY).contains(&key.len()) && !key.starts_with(b"\0exact-store\0")
 }
 
-struct Record {
+struct Record<'a> {
     number: u64,
     flushed: u64,
     before: u32,
     sum: u32,
-    entries: Vec<u8>,
+    all: Cow<'a, [u8]>,
     end: usize,
     padding_valid: bool,
+}
+
+impl Record<'_> {
+    fn entries(&self) -> &[u8] {
+        &self.all[28..self.all.len() - 4]
+    }
+}
+
+fn gather_fixed<const N: usize>(
+    bytes: &[u8],
+    start: usize,
+    unit: usize,
+    seed: Seed,
+) -> Option<([u8; N], usize, bool)> {
+    let mut out = [0u8; N];
+    let (mut filled, mut at, mut padding_valid) = (0, start, true);
+    while filled < N {
+        if at != start && at % unit == 0 && seed != Seed::ReadsThroughContinuations {
+            let zeros = bytes.get(at..at.checked_add(8)?)?;
+            padding_valid &= zeros == [0; 8] || seed == Seed::AcceptsNonzeroContinuations;
+            at += 8;
+        }
+        let take = (unit - at % unit).min(N - filled);
+        out[filled..filled + take].copy_from_slice(bytes.get(at..at.checked_add(take)?)?);
+        filled += take;
+        at += take;
+    }
+    Some((out, at, padding_valid))
 }
 
 /// `want` bytes of a record that starts at `start`, and the offset after them.
@@ -621,10 +683,17 @@ fn gather(
     want: usize,
     unit: usize,
     seed: Seed,
-) -> Option<(Vec<u8>, usize, bool)> {
-    let (mut out, mut at, mut padding_valid) = (Vec::new(), start, true);
+) -> Option<(Cow<'_, [u8]>, usize, bool)> {
+    let end = start.checked_add(want)?;
+    if want == 0
+        || seed == Seed::ReadsThroughContinuations
+        || (start % unit).checked_add(want).is_some_and(|n| n <= unit)
+    {
+        return Some((Cow::Borrowed(bytes.get(start..end)?), end, true));
+    }
+    let (mut out, mut at, mut padding_valid) = (Vec::with_capacity(want), start, true);
     while out.len() < want {
-        if at != start && at % unit == 0 && seed != Seed::ReadsThroughContinuations {
+        if at != start && at % unit == 0 {
             let zeros = bytes.get(at..at.checked_add(8)?)?;
             padding_valid &= zeros == [0; 8] || seed == Seed::AcceptsNonzeroContinuations;
             at += 8;
@@ -633,12 +702,12 @@ fn gather(
         out.extend_from_slice(bytes.get(at..at.checked_add(take)?)?);
         at += take;
     }
-    Some((out, at, padding_valid))
+    Some((Cow::Owned(out), at, padding_valid))
 }
 
 /// §5: a record whose two lengths agree, that fits in the file, and whose checksum holds.
-fn record(bytes: &[u8], at: usize, unit: usize, seed: Seed) -> Option<Record> {
-    let (lengths, _, _) = gather(bytes, at, 8, unit, seed)?;
+fn record(bytes: &[u8], at: usize, unit: usize, seed: Seed) -> Option<Record<'_>> {
+    let (lengths, _, _) = gather_fixed::<8>(bytes, at, unit, seed)?;
     let length = u32_at(&lengths, 0)? as usize;
     if Some(!(length as u32)) != u32_at(&lengths, 4)
         || length.checked_add(32)? > bytes.len().checked_sub(at)?
@@ -648,14 +717,17 @@ fn record(bytes: &[u8], at: usize, unit: usize, seed: Seed) -> Option<Record> {
     let (all, end, padding_valid) = gather(bytes, at, length + 32, unit, seed)?;
     let covered = sealed(&all)?;
     let (number, flushed) = (u64_at(covered, 8)?, u64_at(covered, 16)?);
+    let before = u32_at(covered, 24)?;
+    let sum = u32_at(&all, covered.len())?;
+    covered.get(28..)?;
     Some(Record {
         number,
         flushed,
-        before: u32_at(covered, 24)?,
+        before,
         // "The checksum of the record before" is read as that record's own trailing
         // checksum, not a second checksum over the record with its trailer.
-        sum: u32_at(&all, covered.len())?,
-        entries: covered.get(28..)?.to_vec(),
+        sum,
+        all,
         end,
         padding_valid,
     })
@@ -725,10 +797,10 @@ fn log(
         if !chains(&record) || record.flushed >= record.number {
             return refuse(Rule::Sequence);
         }
-        if !record.padding_valid || record.entries.len() > MAX_BATCH {
+        if !record.padding_valid || record.entries().len() > MAX_BATCH {
             return refuse(Rule::Entries);
         }
-        let batch = entries(&record.entries).ok_or(Outcome::CannotRecover(Rule::Entries))?;
+        let batch = entries(record.entries()).ok_or(Outcome::CannotRecover(Rule::Entries))?;
         for (key, value) in batch {
             rows.insert(key.to_vec(), value.map(<[u8]>::to_vec));
         }
@@ -905,11 +977,36 @@ fn run(
     let bytes = files
         .get(&number)
         .ok_or(Outcome::CannotRecover(Rule::Missing))?;
+    let oldest = place + 1 == manifest.runs.len();
+    run_bytes(
+        bytes,
+        (length, sum),
+        place,
+        oldest,
+        bound,
+        rows,
+        (summed, seed),
+        pointers,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bytes(
+    bytes: &[u8],
+    (length, sum): (u64, u32),
+    place: usize,
+    oldest: bool,
+    bound: &mut u64,
+    rows: &mut Rows,
+    (summed, seed): (bool, Seed),
+    pointers: &mut Vec<Vec<u8>>,
+    interval: Option<(&[u8], &[u8])>,
+) -> Result<(), Outcome> {
     if u64::try_from(bytes.len()) != Ok(length) {
         return refuse(Rule::RunFooter);
     }
     check_header(bytes, RUN)?;
-    let oldest = place + 1 == manifest.runs.len();
     let Some((fields, deletes, last)) = footer(bytes, sum, oldest) else {
         return refuse(Rule::RunFooter);
     };
@@ -925,6 +1022,7 @@ fn run(
     let limit = BLOCK;
     #[cfg(test)]
     let limit = limit >> (4 * usize::from(seed == Seed::SmallerBlock));
+    let mut body_entries = Vec::new();
     for (first_key, at, length, stated) in blocks {
         let block = &bytes[at..at + length];
         let body = match sealed(block) {
@@ -932,26 +1030,16 @@ fn run(
             None if seed == Seed::SkipsBlockChecksum => block.get(..block.len().saturating_sub(4)),
             None => None,
         };
-        let read = |body| match summed {
-            true => part_entries(body),
-            false => Some(
-                entries(body)?
-                    .into_iter()
-                    .map(|(k, v)| (k, v, false))
-                    .collect(),
-            ),
-        };
-        let Some(body) = body.and_then(read).filter(|body| {
-            body.first().map(|(key, ..)| *key) == first_key
-                && (body.len() == 1 || block.len() <= limit)
-        }) else {
+        if body
+            .and_then(|body| parse_block_entries(body, summed, &mut body_entries))
+            .is_none()
+            || body_entries.first().map(|(key, ..)| *key) != first_key
+            || (body_entries.len() != 1 && block.len() > limit)
+        {
             return refuse(Rule::RunBlock);
-        };
+        }
         let mut filter = [0u8; 16];
-        for (key, value, pointer) in body {
-            if pointer {
-                pointers.push(key.to_vec());
-            }
+        for &(key, value, pointer) in &body_entries {
             // The index bounded the block, and so each entry, at 4 MiB. A delete is an
             // entry only of a run whose footer counts one.
             let ordered = key.len() <= max_key && greatest.is_none_or(|last| last < key);
@@ -964,9 +1052,15 @@ fn run(
                 let bit = ((hash & 0xFFFF) + i * (hash >> 16 | 1)) as usize % 128;
                 filter[bit / 8] |= 1 << (bit % 8);
             }
-            let kept = value.is_some() || seed != Seed::IgnoresRunDeletes;
-            if kept && (seed == Seed::OldestRunWins || !rows.contains_key(key)) {
-                rows.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+            let in_interval = interval.is_none_or(|(lo, hi)| lo <= key && key <= hi);
+            if in_interval {
+                if pointer {
+                    pointers.push(key.to_vec());
+                }
+                let kept = value.is_some() || seed != Seed::IgnoresRunDeletes;
+                if kept && (seed == Seed::OldestRunWins || !rows.contains_key(key)) {
+                    rows.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+                }
             }
             greatest = Some(key);
             longest = longest.max(key.len());
@@ -983,6 +1077,57 @@ fn run(
         return refuse(Rule::RunFooter);
     }
     Ok(())
+}
+
+/// Borrowed view over a native incarnation image with optional slots override and log limits.
+pub(crate) struct ImageView<'a> {
+    pub(crate) files: &'a BTreeMap<String, Vec<u8>>,
+    pub(crate) slots: Option<&'a [u8]>,
+    pub(crate) log_limits: [Option<(u32, usize)>; 2],
+}
+
+impl<'a> ImageView<'a> {
+    pub(crate) fn from_image(files: &'a BTreeMap<String, Vec<u8>>) -> Self {
+        Self {
+            files,
+            slots: None,
+            log_limits: [None; 2],
+        }
+    }
+    pub(crate) fn get(&self, name: &str) -> Option<&'a [u8]> {
+        if name == "0" {
+            if let Some(slots) = self.slots {
+                return Some(slots);
+            }
+        }
+        self.files.get(name).map(Vec::as_slice)
+    }
+    pub(crate) fn get_num(&self, prefix: u8, n: u32) -> Option<&'a [u8]> {
+        let mut buf = [0u8; 16];
+        let (mut pos, mut v) = (buf.len(), n);
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        pos -= 1;
+        buf[pos] = prefix;
+        let mut bytes = self
+            .files
+            .get(core::str::from_utf8(&buf[pos..]).ok()?)?
+            .as_slice();
+        if prefix == b'l' {
+            for (file, limit) in self.log_limits.into_iter().flatten() {
+                if file == n && limit < bytes.len() {
+                    bytes = &bytes[..limit];
+                }
+            }
+        }
+        Some(bytes)
+    }
 }
 
 mod native;

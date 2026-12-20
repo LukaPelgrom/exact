@@ -268,7 +268,7 @@ fn a_reserved_literal_matches_only_its_full_path() {
         presentation: Presentation::Column,
     });
     assert!(Routes::new(&rows).is_err());
-    let table = Routes::with_reserved_literals(&rows).unwrap();
+    let table = Routes::with_reserved_literals(&rows, []).unwrap();
     let params = [("id".to_owned(), Parameter::Text("new".to_owned()))].into();
     let refusal = table.destination("item", params).unwrap_err();
     assert_eq!(refusal.reason, Reason::UnknownRoute);
@@ -287,5 +287,5 @@ fn a_reserved_literal_matches_only_its_full_path() {
         assert_eq!(location.destination().route(), expected);
         assert_eq!(table.url(&location).unwrap(), url);
     }
-    assert!(Routes::with_reserved_literals(&[rows[1].clone(), rows[0].clone()]).is_err());
+    assert!(Routes::with_reserved_literals(&[rows[1].clone(), rows[0].clone()], []).is_err());
 }

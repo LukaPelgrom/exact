@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -631,7 +631,7 @@
+@@ -719,7 +719,7 @@
          if !older {
              boot.healthy = boot.healthy.filter(|healthy| {
                  self.release_receipt(*healthy)

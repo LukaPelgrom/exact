@@ -8,6 +8,8 @@ use crate::probe::{EditDoor, Probe, ProbeWake};
 use crate::OriginEngine;
 use exact_apple_session::identifiers::{self, Cursor, Receive};
 use exact_engine_api::{Engine, Event, Verdict, Viewport};
+#[cfg(exact_native)]
+use exact_engine_api::{ShownIdentity, ShownInputs};
 use exact_scene::{Acknowledgement, Observation, Target};
 #[cfg(any(test, feature = "timer"))]
 use std::collections::VecDeque;
@@ -20,6 +22,8 @@ pub(super) struct Presentation {
     started: Certified,
     #[cfg(feature = "startup-probe")]
     started: exact_origin_start::Started<OriginEngine, EditDoor>,
+    #[cfg(exact_native)]
+    identity: ShownIdentity,
     error: String,
     output: String,
     #[cfg(any(test, feature = "timer"))]
@@ -47,7 +51,7 @@ struct HostClock {
 /// One posted arrival, at its session-clock reading.
 #[cfg(any(test, feature = "timer"))]
 enum Arrival {
-    /// A press or text on its displayed target.
+    /// An input on its displayed target.
     Input {
         at: f64,
         target: Target,
@@ -78,7 +82,11 @@ impl Presentation {
             let answers = started.answers();
             started.with_door(|writer| EditDoor::new(writer, answers, probe_wake))
         };
+        #[cfg(exact_native)]
+        let mut started = started;
         Box::into_raw(Box::new(Self {
+            #[cfg(exact_native)]
+            identity: started.engine.0.shown_identity(),
             started,
             error: String::new(),
             output: String::new(),
@@ -236,7 +244,7 @@ impl Presentation {
         self.started.engine.0.slot(name)
     }
 
-    /// Post a press or text. A timed origin records it with its arrival for the deferred run.
+    /// A timed origin records input with its arrival for the deferred run.
     fn input(&mut self, target: Target, input: Event) -> bool {
         #[cfg(any(test, feature = "timer"))]
         if let Some(at) = self.arrival() {
@@ -249,9 +257,15 @@ impl Presentation {
     }
 
     fn post_input(&mut self, target: Target, input: Event) -> bool {
+        #[cfg(exact_native)]
+        let identity = self.identity;
         self.verdict(
             "post input against its displayed target",
             |engine| {
+                // Capturing the session retires direct posts, even for a targeted Activate.
+                #[cfg(exact_native)]
+                return engine.post_shown(identity, target.revision, target.generation, input);
+                #[cfg(not(exact_native))]
                 engine.post(Event::Shown {
                     revision: target.revision,
                     generation: target.generation,
@@ -273,12 +287,17 @@ impl Presentation {
     }
 
     fn post_scroll(&mut self, record: Observation, value: Vec<u8>) -> bool {
-        let sent = self.verdict(
-            "check the displayed scroll target",
-            |engine| engine.post(Event::Observed { record, value }),
-            &[Verdict::Queued],
-        );
-        sent && self.run()
+        let verdict = self
+            .started
+            .engine
+            .0
+            .post(Event::Observed { record, value });
+        if verdict != Verdict::Queued {
+            self.post_released();
+            self.error = format!("{verdict:?}; check the displayed scroll target");
+            return false;
+        }
+        self.run()
     }
 
     fn run(&mut self) -> bool {
@@ -355,13 +374,15 @@ fn location<'a>(url: *const u8, len: usize) -> Result<std::borrow::Cow<'a, str>,
 }
 
 entry!(exact_origin_view_open(s, url: *const u8, len: usize) -> bool {
+    s.call(|engine| super::clock::open_location(engine, &location(url, len)?)).is_some()
+});
+
+#[cfg(target_os = "macos")]
+entry!(exact_origin_view_refresh_wall_clock(s) -> bool {
     s.call(|engine| {
-        let url = location(url, len)?;
-        engine
-            .open(&url)
-            .map_err(|e| format!("unknown location {url}: {e:?}; open exact3:///"))
-    })
-    .is_some()
+        let (zone, _) = exact_apple_session::device_place();
+        super::clock::refresh_wall(engine, std::time::SystemTime::now, zone)
+    }).is_some()
 });
 
 entry!(exact_origin_view_open_wall(s, url: *const u8, len: usize) -> bool {
@@ -473,6 +494,14 @@ entry!(exact_origin_view_take(s) -> *mut c_void {
     s.call(Engine::take_revision)
         .flatten()
         .map_or(ptr::null_mut(), |revision| Box::into_raw(Box::new(revision)).cast())
+});
+
+entry!(exact_origin_view_take_delivery_check(s) -> bool {
+    s.started.engine.0.take_delivery_check()
+});
+
+entry!(exact_origin_view_delivery_checked(s, status: u8, seq: u64, staged: bool) -> bool {
+    s.verdict("check the delivery state", |engine| engine.delivery_checked(status, seq, staged), &[Verdict::Accepted])
 });
 
 entry!(exact_origin_view_take_haptics(s, context: *mut c_void, emit: exact_apple_session::HapticEmit) -> () {
@@ -618,30 +647,13 @@ entry!(exact_origin_view_acknowledge_dialogs(
     s,
     ack: *const Acknowledgement,
     context: *mut c_void,
-    receive: extern "C" fn(*mut c_void, u32, bool)
+    receive: exact_apple_session::captured_session::DialogReceiver
 ) -> bool {
-    match s.started.engine.0.acknowledge_dialogs(*ack) {
-        Ok(commands) => {
-            for cmd in commands {
-                if matches!(
-                    cmd.action,
-                    exact_engine_api::DialogAction::ShowModal
-                        | exact_engine_api::DialogAction::Close
-                ) {
-                    receive(
-                        context,
-                        cmd.target,
-                        cmd.action == exact_engine_api::DialogAction::ShowModal,
-                    );
-                }
-            }
-            true
-        }
-        Err(verdict) => {
-            s.error = format!("dialog acknowledgement {verdict:?}; acknowledge the applied revision");
-            false
-        }
-    }
+    s.call(|engine| {
+        let commands = engine.acknowledge_dialogs(*ack)
+            .map_err(|v| format!("dialog acknowledgement {v:?}; acknowledge the applied revision"))?;
+        exact_apple_session::captured_session::deliver_dialog_commands(commands, context, receive)
+    }).is_some()
 });
 
 #[cfg(exact_native)]
@@ -665,36 +677,13 @@ entry!(exact_origin_view_image_sizes(
     if n == 0 {
         return true;
     }
-    if records.is_null() || (arena.is_null() && len != 0) {
-        s.error = "image size records and source arena must be present; report the shown source".into();
-        return false;
-    }
-    let recs = slice::from_raw_parts(records, n);
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(arena, len)
-    };
-    let mut decoded = Vec::with_capacity(n);
-    for r in recs {
-        let Some(source) = bytes
-            .get(r.source_offset as usize..)
-            .and_then(|b| b.get(..r.source_count as usize))
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            s.error = "image size source is outside its UTF-8 arena; report the shown source".into();
+    let decoded = match exact_apple_session::decode_image_sizes(records, n, arena, len) {
+        Ok(sizes) => sizes,
+        Err(message) => {
+            s.error = message.into();
             return false;
-        };
-        decoded.push(exact_image_api::ImageSize {
-            session: r.session,
-            revision: r.revision,
-            node: r.node,
-            generation: r.generation,
-            width: r.width,
-            height: r.height,
-            source: source.into(),
-        });
-    }
+        }
+    };
     s.verdict(
         "report natural image sizes against an open origin session",
         |engine| engine.image_sizes(&decoded),

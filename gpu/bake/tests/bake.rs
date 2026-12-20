@@ -352,6 +352,7 @@ fn source_only_rewrite_retains_shared_arena_ranges() {
     assert_eq!(sources[0].wgsl.as_bytes(), wgsl);
     let frame = &frames[0];
     assert_eq!(frame.bytes, &wgsl[4..14]);
+    assert_eq!(frame.bytes.capacity(), frame.bytes.len());
     for (cmd, n) in frame.commands.iter().skip(1).zip([4, 10, 9, 8, 4]) {
         let Command::WriteBuffer { bytes, .. } = cmd else {
             panic!()

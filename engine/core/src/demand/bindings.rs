@@ -46,7 +46,7 @@ impl Readers {
 impl<V, B, D> Bindings<V, B, D> {
     pub fn new(sources: usize) -> Self {
         Self {
-            slots: Vec::new(),
+            slots: Vec::with_capacity(sources),
             bindings: Vec::new(),
             readers: vec![Readers::default(); sources + 1],
         }
@@ -69,9 +69,12 @@ impl<V, B, D> Bindings<V, B, D> {
         changes: &'a BTreeMap<usize, V>,
         reads: &mut BTreeSet<usize>,
     ) -> Option<&'a V> {
-        let slot = self.slots.get(id)?;
+        // A boot stages a host-supplied slot before its row exists.
+        let value = changes
+            .get(&id)
+            .or_else(|| self.slots.get(id).map(|slot| &slot.value))?;
         reads.insert(id);
-        Some(changes.get(&id).unwrap_or(&slot.value))
+        Some(value)
     }
     pub fn source(&mut self, core: &mut CoreSession, value: V) -> Result<u32, CoreFault> {
         let id = u32::try_from(self.slots.len()).map_err(|_| CoreFault::OutOfBounds)?;
@@ -161,7 +164,14 @@ impl<V> Candidate<V> {
         index: usize,
         reads: BTreeSet<usize>,
     ) {
-        for &id in reads.symmetric_difference(&graph.bindings[index].reads) {
+        let prior = self
+            .dependencies
+            .get(&index)
+            .unwrap_or(&graph.bindings[index].reads);
+        if reads == *prior {
+            return;
+        }
+        for &id in reads.symmetric_difference(prior) {
             #[cfg(all(test, debug_assertions))]
             if self.copy_seed {
                 let copy: Vec<usize> = graph.readers[id].iter().collect();
@@ -256,50 +266,5 @@ impl DependencyOrder {
 }
 
 #[cfg(all(test, debug_assertions))]
-mod tests {
-    use super::*;
-
-    /// One label switches its guard to a source `n` other labels already read.
-    fn guard_switch(n: usize, copy_seed: bool) -> (usize, Vec<Vec<usize>>) {
-        let mut graph = Bindings::<u32, (), ()>::new(2);
-        for _ in 0..n {
-            graph.subscribe(Binding {
-                body: (),
-                target: (),
-                reads: BTreeSet::from([1]),
-            });
-        }
-        let switching = graph.bindings.len();
-        graph.subscribe(Binding {
-            body: (),
-            target: (),
-            reads: BTreeSet::from([0]),
-        });
-        let mut candidate = Candidate::<u32>::default();
-        candidate.copy_seed = copy_seed;
-        candidate.subscribe(&graph, switching, BTreeSet::from([1]));
-        let staged = candidate.staged();
-        candidate.install(&mut graph);
-        (
-            staged,
-            graph.readers.iter().map(|r| r.iter().collect()).collect(),
-        )
-    }
-
-    #[test]
-    fn a_guard_switch_stages_its_own_edges_only() {
-        for n in [8, 64] {
-            let (staged, readers) = guard_switch(n, false);
-            assert_eq!(staged, 2, "one edge leaves source 0 and one joins source 1");
-            assert!(readers[0].is_empty());
-            assert_eq!(readers[1].len(), n + 1);
-            let (seeded, seeded_readers) = guard_switch(n, true);
-            assert_eq!(
-                seeded_readers, readers,
-                "the seed's subscriptions are the same"
-            );
-            assert_eq!(seeded, 2 + 1 + n, "copying the reader sets is refused");
-            assert_ne!(seeded, staged);
-        }
-    }
-}
+#[path = "bindings_tests.rs"]
+mod tests;

@@ -181,10 +181,12 @@ fn planned_unbounded(
         }
         crate::budget::spend(2 * (prefix.len() + d.path.len()) as u64)
             .map_err(|m| refuse("forma-import-source", m))?;
-        let name = std::iter::once(prefix.to_string())
-            .chain(d.path.split('.').map(segment))
-            .collect::<Vec<_>>()
-            .join(".");
+        let mut name = String::with_capacity(prefix.len() + d.path.len() + 8);
+        name.push_str(prefix);
+        for seg in d.path.split('.') {
+            name.push('.');
+            name.push_str(&segment(seg));
+        }
         match taken.get(&name) {
             Some(first) => {
                 collided.insert(d.path.clone(), first.clone());
@@ -214,22 +216,20 @@ fn planned_unbounded(
             // the other's tokens go (a token replaces a group, a group a
             // token).
             // (each path against its own dotted ancestors, not every other path)
-            let paths: BTreeMap<&str, usize> = if read.flat {
-                BTreeMap::new()
-            } else {
-                w.clone()
-            };
-            for (q, j) in &paths {
-                for (at, _) in q.match_indices('.') {
-                    match paths.get(&q[..at]) {
-                        Some(i) if j < i => {
-                            w.remove(q);
+            if !read.flat {
+                let mut remove = Vec::new();
+                for (&q, &j) in &w {
+                    for (at, _) in q.match_indices('.') {
+                        let ancestor = &q[..at];
+                        match w.get(ancestor) {
+                            Some(&i) if j < i => remove.push(q),
+                            Some(&i) if i < j => remove.push(ancestor),
+                            _ => {}
                         }
-                        Some(i) if i < j => {
-                            w.remove(&q[..at]);
-                        }
-                        _ => {}
                     }
+                }
+                for key in remove {
+                    w.remove(key);
                 }
             }
             w
@@ -251,8 +251,9 @@ fn planned_unbounded(
             types: RefCell::new(HashMap::new()),
         })
         .collect();
+    let mut visiting: BTreeSet<String> = BTreeSet::new();
     for &path in &paths {
-        let mut per = Vec::new();
+        let mut per = Vec::with_capacity(tuples.len());
         let mut failure: Option<String> = None;
         let mut first: Option<&'static str> = None;
         for ((t, w), r) in tuples.iter().zip(&winners).zip(resolvers.iter_mut()) {
@@ -280,15 +281,21 @@ fn planned_unbounded(
                 failure.get_or_insert(format!("a {one} in some modes, another kind in others"));
             }
             match kind(ty.as_deref()) {
-                Kind::Colour => match r.seen(path, &mut BTreeSet::from([path.to_string()])) {
-                    Ok(v) => per.push(v),
-                    Err(why) => {
-                        failure.get_or_insert(format!("{why} ({})", label()));
+                Kind::Colour => {
+                    visiting.clear();
+                    visiting.insert(path.to_string());
+                    match r.seen(path, &mut visiting) {
+                        Ok(v) => per.push(v),
+                        Err(why) => {
+                            failure.get_or_insert(format!("{why} ({})", label()));
+                        }
                     }
-                },
+                }
                 Kind::Other(k) => {
+                    visiting.clear();
+                    visiting.insert(path.to_string());
                     let found = r
-                        .raw(path, &mut BTreeSet::from([path.to_string()]))
+                        .raw(path, &mut visiting)
                         .and_then(|v| kinds::text(ty.as_deref().unwrap_or_default(), &v));
                     match found {
                         Ok(v) => {
@@ -351,26 +358,47 @@ fn planned_unbounded(
         }
     }
     // (each step charged: a long chain walked from every link is a square of it)
-    let reaches = |from: &str| -> Result<bool, String> {
-        let mut stack: Vec<String> = graph
-            .get(from)
-            .map_or(Vec::new(), |s| s.iter().cloned().collect());
-        let mut visited = BTreeSet::new();
-        while let Some(n) = stack.pop() {
-            crate::budget::spend(1)?;
-            if n == from {
-                return Ok(true);
-            }
-            if visited.insert(n.clone()) {
-                stack.extend(graph.get(n.as_str()).into_iter().flatten().cloned());
-            }
-        }
-        Ok(false)
-    };
     let mut cyclic: BTreeSet<&str> = BTreeSet::new();
-    for p in graph.keys().copied() {
-        if reaches(p).map_err(|m| refuse("forma-import-source", m))? {
-            cyclic.insert(p);
+    if !graph.is_empty() {
+        let mut nodes: Vec<&str> = graph.keys().copied().collect();
+        let n_keys = nodes.len();
+        let mut node_id: HashMap<&str, usize> =
+            nodes.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n_keys);
+        for targets in graph.values() {
+            let mut edges = Vec::with_capacity(targets.len());
+            for t in targets {
+                let id = if let Some(&existing) = node_id.get(t.as_str()) {
+                    existing
+                } else {
+                    let next = nodes.len();
+                    nodes.push(t.as_str());
+                    node_id.insert(t.as_str(), next);
+                    next
+                };
+                edges.push(id);
+            }
+            adj.push(edges);
+        }
+        let mut visited_gen: Vec<u32> = vec![0; nodes.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for from in 0..n_keys {
+            let gen = (from + 1) as u32;
+            stack.clear();
+            stack.extend_from_slice(&adj[from]);
+            while let Some(n) = stack.pop() {
+                crate::budget::spend(1).map_err(|m| refuse("forma-import-source", m))?;
+                if n == from {
+                    cyclic.insert(nodes[from]);
+                    break;
+                }
+                if visited_gen[n] != gen {
+                    visited_gen[n] = gen;
+                    if let Some(next) = adj.get(n) {
+                        stack.extend_from_slice(next);
+                    }
+                }
+            }
         }
     }
     for (path, per) in values.iter_mut() {
@@ -429,19 +457,25 @@ fn planned_unbounded(
                 .map(|((a, _), v)| (a.clone(), v.clone()))
                 .collect();
             let want = value_at(per, combo);
-            let holding: Vec<&(Vec<(String, String)>, String)> = whens
-                .iter()
-                .filter(|(c, _)| c.iter().all(|x| conds.contains(x)))
-                .collect();
-            let most = holding.iter().map(|(c, _)| c.len()).max();
-            let top: Vec<&String> = holding
-                .iter()
-                .filter(|(c, _)| Some(c.len()) == most)
-                .map(|(_, v)| v)
-                .collect();
-            let selected = match top.len() {
+            let mut most = 0usize;
+            let mut top_val: Option<&String> = None;
+            let mut top_count = 0usize;
+            for (c, v) in &whens {
+                if !c.iter().all(|x| conds.contains(x)) {
+                    continue;
+                }
+                let len = c.len();
+                if top_count == 0 || len > most {
+                    most = len;
+                    top_val = Some(v);
+                    top_count = 1;
+                } else if len == most {
+                    top_count += 1;
+                }
+            }
+            let selected = match top_count {
                 0 => Some(&value),
-                1 => Some(top[0]),
+                1 => top_val,
                 _ => None,
             };
             if selected != Some(&want) {

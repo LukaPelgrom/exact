@@ -29,12 +29,15 @@ impl<I: Iterator<Item = u8>> Json<I> {
             seed_input_sized_token: false,
         }
     }
-    pub fn next(&mut self) -> Result<u8, CoreFault> {
-        let b = self.input.next().ok_or(Bad)?;
+    fn count_byte(&mut self) {
         #[cfg(debug_assertions)]
         {
             self.bytes += 1;
         }
+    }
+    pub fn next(&mut self) -> Result<u8, CoreFault> {
+        let b = self.input.next().ok_or(Bad)?;
+        self.count_byte();
         Ok(b)
     }
     pub fn peek(&mut self) -> Option<u8> {
@@ -43,31 +46,19 @@ impl<I: Iterator<Item = u8>> Json<I> {
     pub fn space(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\r' | b'\n' | b'\t')) {
             self.input.next();
-            #[cfg(debug_assertions)]
-            {
-                self.bytes += 1;
-            }
+            self.count_byte();
         }
     }
     pub fn take(&mut self, b: u8) -> bool {
         self.space();
-        if self.peek() == Some(b) {
-            self.next().unwrap();
-            true
-        } else {
-            false
-        }
+        self.peek() == Some(b) && self.next().is_ok()
     }
     pub fn expect(&mut self, b: u8) -> Result<(), CoreFault> {
         self.take(b).then_some(()).ok_or(Bad)
     }
     pub fn literal(&mut self, tail: &[u8]) -> Result<(), CoreFault> {
-        for &b in tail {
-            if self.next()? != b {
-                return Err(Bad);
-            }
-        }
-        Ok(())
+        tail.iter()
+            .try_for_each(|&b| (self.next()? == b).then_some(()).ok_or(Bad))
     }
     fn token_byte(&mut self, left: &mut usize) -> Result<u8, CoreFault> {
         *left = left.checked_sub(1).ok_or(CoreFault::BudgetExceeded)?;
@@ -100,36 +91,38 @@ impl<I: Iterator<Item = u8>> Json<I> {
     /// plain ASCII as one piece, each escape and each multibyte character as its own. A
     /// failure is reported after the run before it is emitted, so `emit`'s own refusal of
     /// an earlier byte comes first, as when every character was a piece.
-    pub fn string(
+    pub fn string<F: FnMut(&str) -> Result<(), CoreFault>>(
         &mut self,
-        mut emit: impl FnMut(&str) -> Result<(), CoreFault>,
+        mut emit: F,
     ) -> Result<(), CoreFault> {
         self.expect(b'"')?;
         let mut left = self.token_limit - 1;
         let mut run = [0u8; 64];
         let mut held = 0;
-        let flush = |run: &[u8], emit: &mut dyn FnMut(&str) -> Result<(), CoreFault>| match run
-            .is_empty()
-        {
-            true => Ok(()),
-            false => emit(core::str::from_utf8(run).map_err(|_| Bad)?),
+        let flush = |emit: &mut F, run: &[u8], held: &mut usize| -> Result<(), CoreFault> {
+            if *held > 0 {
+                emit(core::str::from_utf8(&run[..*held]).map_err(|_| Bad)?)?;
+                *held = 0;
+            }
+            Ok(())
         };
         loop {
             let first = match self.token_byte(&mut left) {
                 Ok(b) => b,
-                Err(e) => return flush(&run[..held], &mut emit).and(Err(e)),
+                Err(e) => {
+                    flush(&mut emit, &run, &mut held)?;
+                    return Err(e);
+                }
             };
             if (32..=127).contains(&first) && first != b'"' && first != b'\\' {
                 run[held] = first;
                 held += 1;
                 if held == run.len() {
-                    flush(&run[..held], &mut emit)?;
-                    held = 0;
+                    flush(&mut emit, &run, &mut held)?;
                 }
                 continue;
             }
-            flush(&run[..held], &mut emit)?;
-            held = 0;
+            flush(&mut emit, &run, &mut held)?;
             let mut bytes = [0; 4];
             match first {
                 b'"' => return Ok(()),
@@ -165,7 +158,7 @@ impl<I: Iterator<Item = u8>> Json<I> {
     }
     /// Which of `names` the member name at the cursor is; a name longer than `max` is none.
     pub fn name(&mut self, names: &[&str], max: usize) -> Result<Option<usize>, CoreFault> {
-        let mut short = [0u8; 32];
+        let mut short = [0u8; 64];
         let mut name = String::new();
         let (mut len, mut fits) = (0, true);
         let result = self.string(|part| {
@@ -190,14 +183,16 @@ impl<I: Iterator<Item = u8>> Json<I> {
         } else {
             name.as_bytes()
         };
-        Ok(if fits {
-            names.iter().position(|&n| n.as_bytes() == read)
-        } else {
-            None
-        })
+        Ok(fits
+            .then(|| names.iter().position(|&n| n.as_bytes() == read))
+            .flatten())
     }
     pub fn string_bounded(&mut self, max: usize) -> Result<String, CoreFault> {
         let mut out = String::new();
+        self.string_into(max, &mut out)?;
+        Ok(out)
+    }
+    pub(crate) fn string_into(&mut self, max: usize, out: &mut String) -> Result<(), CoreFault> {
         let result = self.string(|part| {
             if part.len() > max - out.len() {
                 return Err(Bad);
@@ -208,8 +203,7 @@ impl<I: Iterator<Item = u8>> Json<I> {
         });
         #[cfg(test)]
         self.observe_token_capacity(out.capacity());
-        result?;
-        Ok(out)
+        result
     }
     fn digits(
         &mut self,
@@ -226,14 +220,14 @@ impl<I: Iterator<Item = u8>> Json<I> {
     }
     /// Scale the decimal mantissa exactly. Integers above 2^53 retain every digit.
     fn number(&mut self, typed: bool) -> Result<i64, CoreFault> {
-        let mut digits = Vec::new();
+        let mut spill = Vec::new();
         #[cfg(test)]
         if self.seed_input_sized_token {
-            digits.try_reserve_exact(self.input.size_hint().1.unwrap())?;
+            spill.try_reserve_exact(self.input.size_hint().1.unwrap())?;
         }
-        let result = self.number_with(typed, &mut digits);
+        let result = self.number_with(typed, &mut spill);
         #[cfg(test)]
-        self.observe_token_capacity(digits.capacity());
+        self.observe_token_capacity(spill.capacity());
         result
     }
     #[cfg(test)]
@@ -241,17 +235,29 @@ impl<I: Iterator<Item = u8>> Json<I> {
         // Each token buffer grows monotonically until the token ends or refuses.
         self.peak_token_capacity = self.peak_token_capacity.max(allocated);
     }
-    fn number_with(&mut self, typed: bool, digits: &mut Vec<u8>) -> Result<i64, CoreFault> {
+    fn number_with(&mut self, typed: bool, spill: &mut Vec<u8>) -> Result<i64, CoreFault> {
         let mut left = self.token_limit;
         let negative = self.peek() == Some(b'-');
         if negative {
             self.token_byte(&mut left)?;
         }
+        let mut inline = [0u8; 32];
+        let mut inline_len = 0usize;
         let mut push = |digit| {
-            if typed {
-                digits.try_reserve(1)?;
-                digits.push(digit);
+            if !typed {
+                return Ok(());
             }
+            if spill.is_empty() {
+                if inline_len < inline.len() {
+                    inline[inline_len] = digit;
+                    inline_len += 1;
+                    return Ok(());
+                }
+                spill.try_reserve(inline.len() * 2)?;
+                spill.extend_from_slice(&inline[..inline_len]);
+            }
+            spill.try_reserve(1)?;
+            spill.push(digit);
             Ok(())
         };
         if self.peek() == Some(b'0') {
@@ -285,25 +291,36 @@ impl<I: Iterator<Item = u8>> Json<I> {
                 exp = -exp;
             }
         }
-        if !typed || digits.iter().all(|&d| d == 0) {
+        if !typed {
+            return Ok(0);
+        }
+        let mut slice = if spill.is_empty() {
+            &inline[..inline_len]
+        } else {
+            spill.as_slice()
+        };
+        // Every 18-digit magnitude fits in i64, with either sign.
+        if fraction == 0 && exp == 0 && slice.len() <= 18 {
+            let n = slice.iter().fold(0i64, |n, &d| n * 10 + i64::from(d));
+            return Ok(if negative { -n } else { n });
+        }
+        if slice.iter().all(|&d| d == 0) {
             return Ok(0);
         }
         let scale = exp.saturating_sub(i64::try_from(fraction).map_err(|_| Bad)?);
-        if scale < 0 {
-            let keep = digits
-                .len()
-                .checked_sub(usize::try_from(scale.unsigned_abs()).map_err(|_| Bad)?)
-                .ok_or(Bad)?;
-            if digits[keep..].iter().any(|&d| d != 0) {
-                return Err(Bad);
-            }
-            digits.truncate(keep);
-        }
         if scale > 19 {
             return Err(Bad);
         }
+        if scale < 0 {
+            let drop = usize::try_from(scale.unsigned_abs()).map_err(|_| Bad)?;
+            let keep = slice.len().checked_sub(drop).ok_or(Bad)?;
+            if slice[keep..].iter().any(|&d| d != 0) {
+                return Err(Bad);
+            }
+            slice = &slice[..keep];
+        }
         let mut n = 0i64;
-        for d in digits
+        for d in slice
             .iter()
             .copied()
             .chain(core::iter::repeat_n(0, scale.max(0) as usize))
@@ -323,13 +340,9 @@ impl<I: Iterator<Item = u8>> Json<I> {
             WireKind::I64 => Scalar::I64(self.number(true)?),
             WireKind::Utf8 => Scalar::Utf8(self.string_bounded(max_len as usize)?),
             WireKind::Bool => {
-                if self.peek() == Some(b't') {
-                    self.literal(b"true")?;
-                    Scalar::Bool(true)
-                } else {
-                    self.literal(b"false")?;
-                    Scalar::Bool(false)
-                }
+                let t = self.peek() == Some(b't');
+                self.literal(if t { b"true" } else { b"false" })?;
+                Scalar::Bool(t)
             }
             WireKind::Null => {
                 self.literal(b"null")?;
@@ -363,9 +376,7 @@ impl<I: Iterator<Item = u8>> Json<I> {
         }
         self.space();
         match self.peek().ok_or(Bad)? {
-            b'"' => {
-                self.string(|_| Ok(()))?;
-            }
+            b'"' => self.string(|_| Ok(()))?,
             b'[' | b'{' => {
                 let object = self.next()? == b'{';
                 let close = if object { b'}' } else { b']' };

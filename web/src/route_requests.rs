@@ -1,4 +1,5 @@
 //! The request started by the document is handed to the first accepted turn.
+use crate::control_emission::pick;
 use crate::{active, mutation, plan::Plan, regions, resource::quote, resource::sources};
 use exact_core_engine::DevStyleSnapshot;
 use exact_plan::launch_set::{Launch as Term, LaunchSet};
@@ -34,7 +35,7 @@ pub(crate) fn join_constant_launch(
     census: &crate::census::Census,
 ) {
     if !page.request_head.constant
-        || page.startup_boundary
+        || page.boot.startup.is_some()
         || page.activation_module
         || census.split_regions
         || census.tx_split
@@ -148,9 +149,9 @@ pub(crate) fn document(
         {
             continue;
         }
-        let (source, fetch) = (plan.fetches.iter().enumerate())
-            .find(|(_, f)| plan.str(plan.sources[f.source.0 as usize].name) == row.source)
+        let source = sources::fetch_index(plan, &row.source)
             .ok_or("A launch row names a declared source")?;
+        let fetch = &plan.fetches[source];
         let params = &plan.sources[fetch.source.0 as usize].params;
         let kinds = || {
             params
@@ -440,13 +441,55 @@ fn launch_template(
         .collect())
 }
 
+/// Timers and action props can refresh a read without a direct press handler.
+pub(crate) fn has_refresh(plan: &Plan) -> bool {
+    !plan.resources.is_empty()
+        && plan.actions.iter().any(|action| {
+            exact_plan::bytecode::instructions(plan.code(action.body))
+                .flatten()
+                .any(|step| step.op == exact_plan::Opcode::Refresh)
+        })
+}
+
+/// A scalar route can call its source directly when no host adapter or
+/// shared dispatcher intervenes. It can also omit the refresh set when
+/// no action refreshes a read.
+pub(crate) fn scalar_reads(plan: &Plan) -> bool {
+    sources::read_only(plan)
+        && plan.resource_pages.is_empty()
+        && !sources::keyed(plan)
+        && !crate::app_data::esm::enabled(plan)
+        && !sources::platforms(plan)
+        && !plan.facts.worlds.enabled()
+        && !plan.resources.is_empty()
+        && !plan.fetches.is_empty()
+        && plan.modules.is_empty()
+        && !crate::admission::auth::declared(plan)
+        && !plan.resources.iter().any(|row| row.keep)
+}
+
+pub(crate) fn refreshable(plan: &Plan) -> bool {
+    !scalar_reads(plan) || has_refresh(plan)
+}
+
+/// Only the scalar resource gates can omit the refresh set. The fallback
+/// for a declared source without a resource still clears it on each turn.
+pub(crate) fn omit_refresh(mut runtime: String) -> Result<String, String> {
+    for site in ["forced=new Set(),", "forced=new Set();", "forced.clear();"] {
+        runtime = active::events::replace_once(&runtime, site, "")?;
+    }
+    Ok(runtime)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Transport {
     pub startup: bool,
     pub eager: bool,
     pub development: bool,
+    pub after_history: bool,
     pub keyed: bool,
     pub mutations: bool,
+    pub direct: bool,
     pub app_mutations: bool,
     pub modules: bool,
 }
@@ -516,7 +559,7 @@ pub(crate) fn startup_activation(
     cold_patch: bool,
     keep_hydration: bool,
     controls: &crate::control::Hooks,
-) {
+) -> usize {
     let (entry, show, wake, wait) = if restore_controls && !controls.ordinary {
         crate::control::admission::writer();
         (
@@ -614,6 +657,7 @@ pub(crate) fn startup_activation(
     if development {
         js.push_str("globalThis.exactSessionCold||");
     }
+    let call = js.len();
     js.push_str("!startupBoundary(activate))activate();");
     if scroll {
         js.push_str(concat!(
@@ -621,7 +665,9 @@ pub(crate) fn startup_activation(
             "startupScroll=()=>x!==scrollX||y!==scrollY||nodes.some(([n,left,top])=>n.scrollLeft!==left||n.scrollTop!==top);}",
         ));
     }
+    let suffix = js.len() - call;
     js.push_str("})();</script>");
+    suffix
 }
 
 fn startup_carrier(sender: &str, launch: bool, transport: Transport) -> String {
@@ -637,11 +683,7 @@ fn startup_carrier(sender: &str, launch: bool, transport: Transport) -> String {
         String::new()
     };
     let held = if launch { ",held" } else { "" };
-    let mutation = if transport.mutations {
-        "||entry.mutation!==undefined"
-    } else {
-        ""
-    };
+    let mutation = pick(transport.mutations, "||entry.mutation!==undefined");
     let accepts = if transport.development {
         STARTUP_ACCEPTS
     } else {
@@ -676,14 +718,12 @@ pub(crate) fn wire_transport(
     };
     let prepare = if launch {
         format!("const requestFor=(source,args)=>{{const request={factory};if(launch)request[requestArgs]=args;return request;}};")
+    } else if transport.direct {
+        String::new()
     } else {
         format!("const requestFor=(source,args)=>{factory};")
     };
-    let encode = if launch {
-        ""
-    } else {
-        "const encode=value=>encodeURIComponent(String(value)).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());"
-    };
+    let encode = pick(!launch, "const encode=value=>encodeURIComponent(String(value)).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());");
     // Only a deferred boot needs to wake on settlement before adoption.
     let mut response = if transport.eager {
         String::new()
@@ -723,6 +763,12 @@ pub(crate) fn wire_transport(
         (true, true) => format!("{TRACE_REQUEST}carry(entry);"),
         (true, false) => "carry(entry);".into(),
         (false, _) => format!("{TRACE_REQUEST}carry(capability,request,controller,forced);"),
+    };
+    // A synchronous dispatch error must settle like a rejected fetch after history commits.
+    let send = if transport.after_history {
+        format!("try{{{send}}}catch(error){{queueMicrotask(()=>complete(capability,{{kind:'Network',message:error?.message}}));}}")
+    } else {
+        send
     };
     let decode = if !transport.mutations {
         "const row=resources[entry.resource],{source,origin}=row;"

@@ -202,14 +202,14 @@ impl Easing {
     /// The CSS text: `ease-in`, `cubic-bezier(0.4,0,0.2,1)`, `steps(4,jump-end)`,
     /// `linear(0 0%,1 100%)`. Numbers print as the f32 the wire carries.
     pub fn css(&self) -> String {
-        let mut out = String::new();
         match self {
-            Easing::Linear => out.push_str("linear"),
-            Easing::Ease => out.push_str("ease"),
-            Easing::EaseIn => out.push_str("ease-in"),
-            Easing::EaseOut => out.push_str("ease-out"),
-            Easing::EaseInOut => out.push_str("ease-in-out"),
+            Easing::Linear => String::from("linear"),
+            Easing::Ease => String::from("ease"),
+            Easing::EaseIn => String::from("ease-in"),
+            Easing::EaseOut => String::from("ease-out"),
+            Easing::EaseInOut => String::from("ease-in-out"),
             Easing::CubicBezier { x1, y1, x2, y2 } => {
+                let mut out = String::with_capacity(48);
                 out.push_str("cubic-bezier(");
                 for (i, v) in [x1, y1, x2, y2].into_iter().enumerate() {
                     if i > 0 {
@@ -218,8 +218,10 @@ impl Easing {
                     css_number(&mut out, *v);
                 }
                 out.push(')');
+                out
             }
             Easing::Steps { count, position } => {
+                let mut out = String::with_capacity(24);
                 out.push_str("steps(");
                 (*count as i64).push_to(&mut out);
                 out.push_str(match position {
@@ -228,8 +230,10 @@ impl Easing {
                     StepPosition::JumpNone => ",jump-none)",
                     StepPosition::JumpBoth => ",jump-both)",
                 });
+                out
             }
             Easing::PiecewiseLinear(stops) => {
+                let mut out = String::with_capacity(8 + stops.len() * 24);
                 out.push_str("linear(");
                 for (i, s) in stops.iter().enumerate() {
                     if i > 0 {
@@ -241,9 +245,9 @@ impl Easing {
                     out.push('%');
                 }
                 out.push(')');
+                out
             }
         }
-        out
     }
 
     /// Output progress at `input` (clamped to `[0, 1]`).
@@ -366,25 +370,22 @@ fn steps(count: u16, position: StepPosition, x: f64, before: bool) -> f64 {
 /// plays the browser's: before the first stop, when the first two share an
 /// input, Chrome holds the second's output where the draft says the first's.
 fn piecewise(stops: &[LinearStop], x: f64) -> f64 {
-    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+    let Some(first) = stops.first() else {
         return x;
     };
     if stops.len() == 1 {
         return first.output;
     }
-    if let Some(at) = stops.iter().rev().find(|s| s.input == x) {
-        return at.output;
+    let idx = stops.partition_point(|s| s.input <= x);
+    if idx > 0 && stops[idx - 1].input == x {
+        return stops[idx - 1].output;
     }
-    let (a, b) = if x < first.input {
+    let (a, b) = if idx == 0 {
         (stops[0], stops[1])
-    } else if x > last.input {
+    } else if idx == stops.len() {
         (stops[stops.len() - 2], stops[stops.len() - 1])
     } else {
-        let b = stops
-            .iter()
-            .position(|s| s.input > x)
-            .expect("x is below the last stop");
-        (stops[b - 1], stops[b])
+        (stops[idx - 1], stops[idx])
     };
     if a.input == b.input {
         return b.output;

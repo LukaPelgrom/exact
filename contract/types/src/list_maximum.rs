@@ -111,7 +111,8 @@ fn length(expr: &Expr, have: Option<&Ty>, scope: &Scope, shapes: &Shapes) -> Len
                 ("concat", [a, b]) => {
                     length(a, None, scope, shapes).sum(length(b, None, scope, shapes))
                 }
-                ("map" | "sortBy", [xs, _]) => length(xs, None, scope, shapes),
+                ("map", [xs, _]) => length(xs, None, scope, shapes),
+                ("sortBy", [xs, ..]) => length(xs, have, scope, shapes),
                 ("filter", [xs, _]) => Length {
                     min: 0,
                     max: length(xs, None, scope, shapes).max,
@@ -159,13 +160,21 @@ fn length(expr: &Expr, have: Option<&Ty>, scope: &Scope, shapes: &Shapes) -> Len
 pub(super) fn fits(
     maximum: u32,
     expr: &Expr,
-    have: &Ty,
+    have: Option<&Ty>,
     scope: &Scope,
     shapes: &Shapes,
     writer: bool,
 ) -> bool {
-    let len = length(expr, Some(have), scope, shapes);
-    len.max.is_some_and(|bound| bound <= maximum)
+    let len = length(expr, have, scope, shapes);
+    // A nested call may lack a saved type. Only infer it if the expression
+    // itself supplies no upper bound.
+    let bound = match (len.max, have) {
+        (None, None) => infer(expr, scope, shapes)
+            .ok()
+            .and_then(|t| t.list_maximum()),
+        _ => len.max,
+    };
+    bound.is_some_and(|n| n <= maximum)
         || writer
             && len.min <= maximum
             && matches!(expr, Expr::Call(name, _, _)

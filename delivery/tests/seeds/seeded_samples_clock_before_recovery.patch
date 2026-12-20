@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -492,6 +492,7 @@
+@@ -580,6 +580,7 @@
          if !self.inspect_blobs(&manifest)?.is_empty() {
              return Err(Error::MissingBlobs);
          }
@@ -8,7 +8,7 @@
          let repair = before.selection() == ActiveRelease::Staged(id);
          let fallback = if repair {
              None
-@@ -515,7 +516,6 @@
+@@ -603,7 +604,6 @@
          if let Some(blobs) = Directory::open(&self.root)?.child("blobs")? {
              blobs.sync()?;
          }

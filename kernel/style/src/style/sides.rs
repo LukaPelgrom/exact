@@ -121,19 +121,20 @@ impl StyleProps {
     /// own slop as the browser clips the pseudo-element the web draws it
     /// with. A negative length a binding gave is none.
     pub fn hit_slop(&self, env: &super::Env) -> [f32; 4] {
-        let r = &self.rare;
-        let sides = [
-            r.hit_slop_top.clone(),
-            r.hit_slop_right.clone(),
-            r.hit_slop_bottom.clone(),
-            r.hit_slop_left.clone(),
-        ];
         if self.overflow_x != crate::generated::Overflow::Visible
             || self.overflow_y != crate::generated::Overflow::Visible
         {
             return [0.0; 4];
         }
-        sides.map(|d| d.at_basis(env, 0.0).max(0.0))
+        let Some(r) = self.rare.rows() else {
+            return [0.0; 4];
+        };
+        [
+            r.hit_slop_top.at_basis(env, 0.0).max(0.0),
+            r.hit_slop_right.at_basis(env, 0.0).max(0.0),
+            r.hit_slop_bottom.at_basis(env, 0.0).max(0.0),
+            r.hit_slop_left.at_basis(env, 0.0).max(0.0),
+        ]
     }
 }
 

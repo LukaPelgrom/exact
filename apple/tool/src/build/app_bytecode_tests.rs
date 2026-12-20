@@ -8,7 +8,7 @@ fn packages_the_authored_import_and_never_rescues_a_failed_edit() {
     let source = dir.join("app.contract");
     fs::write(&source, "type Status = { label: string }\ncomponent App:\n  resource reading = readStatus() as shape Status else empty()\n  view:\n    text reading.label\n").unwrap();
     let (plan, map) = contract::compile_path_mapped(&source).unwrap();
-    let resolve_here = || resolve(dir, &plan, &map, false, false, false);
+    let resolve_here = || resolve(dir, &plan, &map, false, false);
     assert!(resolve_here().is_err());
     fs::write(dir.join("app.ibc"), b"legacy").unwrap();
     assert_eq!(resolve_here().unwrap().unwrap(), b"legacy");
@@ -70,9 +70,7 @@ fn packages_the_authored_import_and_never_rescues_a_failed_edit() {
     assert!(resolve_here().is_err());
     fs::write(&source, "component App:\n  view:\n    text \"Ready\"\n").unwrap();
     let (plain, map) = contract::compile_path_mapped(&source).unwrap();
-    assert!(resolve(dir, &plain, &map, false, false, false)
-        .unwrap()
-        .is_none());
+    assert!(resolve(dir, &plain, &map, false, false).unwrap().is_none());
     super::super::delivery::stage_bundle_assets(
         product.path(),
         Some(b"{}"),
@@ -82,4 +80,65 @@ fn packages_the_authored_import_and_never_rescues_a_failed_edit() {
     )
     .unwrap();
     assert!(!product.path().join("app.ibc").exists());
+}
+
+#[test]
+fn public_settings_share_contract_values_and_reach_bytecode() {
+    if exact_js_ts_build::Tools::resolve().is_err() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let write = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+    write(
+        "app.json",
+        r#"{"app":{"id":"dev.exact.settings","name":"Settings"},"env":["EXACT_TEST_PUBLIC_API_BASE","EXACT_TEST_PUBLIC_LABEL","EXACT_TEST_PUBLIC_MISSING"]}"#,
+    );
+    write(
+        "app.contract",
+        r#"api demo:
+  url "{env:EXACT_TEST_PUBLIC_API_BASE}"
+  source ping() -> string:
+    get "/ping"
+component App:
+  resource title = readTitle() as shape string
+  view:
+    text title
+"#,
+    );
+    write(
+        ".env",
+        "EXACT_TEST_PUBLIC_API_BASE=https://api.example\nEXACT_TEST_PUBLIC_LABEL=old",
+    );
+    write("app.ts", "export { readTitle } from './title';");
+    write(
+        "title.ts",
+        r#"export function readTitle() {
+  return [
+    import.meta.env.EXACT_TEST_PUBLIC_API_BASE,
+    import.meta.env.EXACT_TEST_PUBLIC_LABEL,
+    import.meta.env.EXACT_TEST_PUBLIC_MISSING ?? "unset",
+  ].join(" ");
+}"#,
+    );
+    let (plan, map) = contract::compile_path_mapped(&dir.join("app.contract")).unwrap();
+    write(
+        ".env",
+        "EXACT_TEST_PUBLIC_API_BASE=https://changed.example\nEXACT_TEST_PUBLIC_LABEL=old",
+    );
+    for (dev, label) in [(false, "first"), (true, "second")] {
+        write(".env.local", &format!("EXACT_TEST_PUBLIC_LABEL={label}"));
+        let bytes = resolve(dir, &plan, &map, dev, false).unwrap().unwrap();
+        let mut carrier =
+            exact_js_ibex::IbexAppCarrier::from_bytes(&plan.encode(), bytes, Default::default())
+                .unwrap();
+        let reply = carrier
+            .invoke_bytes("readTitle", &Value::list(vec![]).to_bytes())
+            .unwrap()
+            .0;
+        assert_eq!(
+            Value::from_bytes(&reply).unwrap(),
+            Value::from(format!("https://api.example {label} unset"))
+        );
+    }
 }

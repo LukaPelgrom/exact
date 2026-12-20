@@ -16,7 +16,9 @@
 //! [`Walk`] looks distances up in order, so a stroke's lookups together
 //! arrive at each chord and each piece once.
 use crate::cursor::{Cursor, Held, Meter};
-use exact_gpu_painter::{Exhausted, Path, PathVerb, Point, Transform};
+#[cfg(test)]
+use exact_gpu_painter::Path;
+use exact_gpu_painter::{Allowance, Exhausted, PathVerb, Point, Transform};
 
 type P = [f32; 2];
 
@@ -195,8 +197,59 @@ impl Piece {
     }
 }
 
+/// The painter's device-space flattening tolerance, squared.
+const PAINTER_TOL_SQ: f32 = (0.0625 / 4.) * (0.0625 / 4.);
+
+/// One cut segment returned by [`Walk::segment`], keeping zero-length dots off the heap.
+pub(crate) enum Segment {
+    Empty,
+    Dot(Point),
+    Run(Vec<Point>),
+}
+
+impl Segment {
+    pub(crate) fn into_vec(self) -> Vec<Point> {
+        match self {
+            Self::Empty => vec![],
+            Self::Dot(p) => vec![p],
+            Self::Run(v) => v,
+        }
+    }
+}
+
+/// Flatten a cubic directly into `out`, matching `Path::user_contours_within`.
+fn flatten_cubic(
+    out: &mut Vec<Point>,
+    t: Transform,
+    [a, b, c, d]: [Point; 4],
+    depth: u8,
+    left: &mut Allowance,
+) -> Result<(), Exhausted> {
+    let ([tm0, tm1, tm2, tm3, ..], [dx, dy]) = (t.0, [d[0] - a[0], d[1] - a[1]]);
+    let err = |p: Point, k: f32| {
+        let [ex, ey] = [p[0] - a[0] - dx * k, p[1] - a[1] - dy * k];
+        let [vx, vy] = [tm0 * ex + tm2 * ey, tm1 * ex + tm3 * ey];
+        vx * vx + vy * vy <= PAINTER_TOL_SQ
+    };
+    if (err(b, 1. / 3.) && err(c, 2. / 3.)) || depth >= 18 {
+        left.take(1)?;
+        out.push(d);
+        return Ok(());
+    }
+    let mid = |u: Point, v: Point| [u[0] * 0.5 + v[0] * 0.5, u[1] * 0.5 + v[1] * 0.5];
+    let (ab, bc, cd) = (mid(a, b), mid(b, c), mid(c, d));
+    let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+    let m = mid(abc, bcd);
+    flatten_cubic(out, t, [a, ab, abc, m], depth + 1, left)?;
+    flatten_cubic(out, t, [m, bcd, cd, d], depth + 1, left)
+}
+
 /// The scale the browser measures and strokes at: the matrix's larger
 /// column length.
+pub(crate) fn teeny_of(t: Transform) -> f32 {
+    TEENY / scale_of(t)
+}
+
 fn scale_of(t: Transform) -> f32 {
     let [a, b, c, d, _, _] = t.0;
     let scale = length(a, b).max(length(c, d));
@@ -340,12 +393,12 @@ impl Measured {
         let before = cut.distance;
         cut.distance += d;
         if cut.distance > before {
-            let chord = Chord {
+            let c = Chord {
                 distance: cut.distance,
                 piece: cut.piece,
                 t,
             };
-            self.chords.push(chord, CHORD_POINTS, cut.meter)?;
+            self.chords.push(c, CHORD_POINTS, cut.meter)?;
         }
         Ok(())
     }
@@ -470,24 +523,26 @@ impl Walk<'_> {
         stop: f32,
         t: Transform,
         meter: &mut Meter,
-    ) -> Result<Vec<Point>, Exhausted> {
+    ) -> Result<Segment, Exhausted> {
         let (start, stop) = (start.max(0.), stop.min(self.length));
-        let mut out = vec![];
-        // Nothing where the stop is before the start, or either is not a
-        // number.
-        let ordered = start <= stop;
-        if !ordered {
-            return Ok(out);
+        if !(start <= stop) {
+            return Ok(Segment::Empty);
         }
         let Some((from, mut t0)) = self.locate(start, meter)? else {
-            return Ok(out);
+            return Ok(Segment::Empty);
         };
         let mut piece = self.piece(from.piece, meter)?;
         meter.pay(1)?;
-        out.push(self.moved(piece.at(t0)));
+        let first = self.moved(piece.at(t0));
         let Some((to, t1)) = self.locate(stop, meter)? else {
-            return Ok(out);
+            return Ok(Segment::Dot(first));
         };
+        if from.piece >= to.piece && t0 == t1 {
+            return Ok(Segment::Dot(first));
+        }
+        let mut out =
+            Vec::with_capacity((to.piece.saturating_sub(from.piece) as usize + 2).min(64));
+        out.push(first);
         let mut index = from.piece;
         loop {
             let last = index >= to.piece;
@@ -496,7 +551,11 @@ impl Walk<'_> {
                 self.add(piece, t0, end, &mut out, t, meter)?;
             }
             if last {
-                return Ok(out);
+                return Ok(if out.len() == 1 {
+                    Segment::Dot(out[0])
+                } else {
+                    Segment::Run(out)
+                });
             }
             index += 1;
             piece = self.piece(index, meter)?;
@@ -526,14 +585,16 @@ impl Walk<'_> {
         let [p0, p1, p2, p3] = piece
             .between(f64::from(t0), f64::from(t1))
             .map(|p| self.moved(p));
-        let mut curve = Path::new();
-        curve
-            .move_to(p0[0], p0[1])
-            .cubic_to(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]);
-        // One move and one curve flatten to one run of points.
-        let flat = curve.user_contours_within(t, &mut meter.left)?;
-        if let [flat] = &flat[..] {
-            out.extend_from_slice(flat.points.get(1..).unwrap_or_default());
+        let ok = |p: Point| p[0].is_finite() && p[1].is_finite();
+        // A path drops non-finite verbs. A cubic without a move starts at its first control.
+        let cubic = ok(p1) && ok(p2) && ok(p3);
+        let [a, b, c, d, e, f] = t.0;
+        if ok([a, b]) && ok([c, d]) && ok([e, f]) && (ok(p0) || cubic) {
+            meter.left.take(1)?;
+            if cubic {
+                let a = if ok(p0) { p0 } else { p1 };
+                flatten_cubic(out, t, [a, p1, p2, p3], 0, &mut meter.left)?;
+            }
         }
         if let Some(last) = out.last_mut() {
             *last = end;
@@ -546,8 +607,7 @@ impl Walk<'_> {
 /// (within 1/4096 of a unit over four times the scale, in each coordinate)
 /// is dropped as it drops it, keeping the earlier point: a dash that ends
 /// within the rounding of a vertex neither turns there nor takes the join.
-pub(crate) fn tidy(points: &mut Vec<Point>, t: Transform) {
-    let teeny = TEENY / scale_of(t);
+pub(crate) fn tidy_with(points: &mut Vec<Point>, teeny: f32) {
     points.dedup_by(|b, a| apart(*a, *b) <= teeny);
     if let [p] = points[..] {
         points.push(p);

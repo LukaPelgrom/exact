@@ -339,6 +339,39 @@ fn parity_texture_arrays_mips_and_samplers() {
     let images = assert_byte_equal_with_wgpu(&[linear]);
     assert_eq!(images[0], [128, 128, 0, 255].repeat(16));
 }
+#[cfg(debug_assertions)]
+#[test]
+fn empty_direct_draws_skip_the_native_encoder() {
+    use Command::{Draw, DrawIndexed};
+    for indexed in [true, false] {
+        let mut frame = modes::frame(SampleCount::One, false, indexed);
+        let draw = frame
+            .commands
+            .iter()
+            .position(|c| matches!(c, DrawIndexed(..) | Draw(..)))
+            .unwrap();
+        let command = |span, instances| {
+            if indexed {
+                DrawIndexed(span, 0, instances)
+            } else {
+                Draw(span, instances)
+            }
+        };
+        let span = |start, end| Span { start, end };
+        frame.commands.splice(
+            draw..draw,
+            [
+                command(span(u32::MAX, u32::MAX), span(0, 1)),
+                command(span(0, u32::MAX), span(0, 0)),
+            ],
+        );
+        let recording = bake(&[frame]);
+        let mut device = exact_gpu_metal::MetalDevice::new(Default::default()).unwrap();
+        device.register_shaders(recording.metal_variants).unwrap();
+        replay(&mut device, &recording.frames);
+        assert_eq!(device.frame_record().calls.draws, 1);
+    }
+}
 #[test]
 fn parity_indexed_and_strip_draws() {
     assert_byte_equal_with_wgpu(&[modes::frame(SampleCount::One, false, true)]);

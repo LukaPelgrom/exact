@@ -31,7 +31,9 @@ import UIKit
       }
       continue
     }
-    var regions = fields & 1 == 0 ? ExactLayoutRegions() : FoldHost.sampleRegions(of: view)
+    var regions =
+      fields & 1 == 0
+      ? ExactLayoutRegions() : FoldHost.sampleRegions(of: view, families: fields >> 2)
     let result: Int32
     if fields & 2 != 0 {
       var guide = readableGuideInsets(view)

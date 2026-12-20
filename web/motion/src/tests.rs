@@ -579,3 +579,123 @@ fn translate_springs_settle_at_the_resolved_distance() {
     assert_eq!(frames([10., 0., 5., 0.]), points);
     assert_eq!(frames([0., 0., 0., 50.]), points);
 }
+
+#[test]
+fn stack_hit_chain_and_gesture_events_match_the_wire_contract() {
+    use crate::codec::{
+        decode_hit_chain, decode_hit_chain_into, encode_program_events_with_status, status_bitmask,
+        MAX_F64_IN, STATUS_ACCEPTED, STATUS_HAS_EVENTS, STATUS_RELEASED,
+    };
+    use exact_motion::gesture::{
+        GestureCommit, GestureCommitKind, HapticCue, HapticKind, ProgramId,
+    };
+
+    let mut stack = [0u64; MAX_F64_IN];
+    assert_eq!(decode_hit_chain_into(&[], &mut stack), Some(0));
+    let raw = [0.0, 42.0, 9_007_199_254_740_991.0];
+    let len = decode_hit_chain_into(&raw, &mut stack).unwrap();
+    assert_eq!(&stack[..len], &[0, 42, 9_007_199_254_740_991]);
+    assert_eq!(
+        decode_hit_chain(&raw).unwrap(),
+        vec![0, 42, 9_007_199_254_740_991]
+    );
+    for bad in [
+        [-1.0].as_slice(),
+        &[1.5],
+        &[f64::NAN],
+        &[f64::INFINITY],
+        &[9_007_199_254_740_992.0],
+    ] {
+        assert_eq!(decode_hit_chain_into(bad, &mut stack), None);
+        assert_eq!(decode_hit_chain(bad), None);
+    }
+    let full = [1.0; MAX_F64_IN];
+    assert_eq!(decode_hit_chain_into(&full, &mut stack), Some(MAX_F64_IN));
+    assert_eq!(stack, [1; MAX_F64_IN]);
+    let too_many = [1.0; MAX_F64_IN + 1];
+    assert_eq!(decode_hit_chain_into(&too_many, &mut stack), None);
+
+    let mut out_empty = vec![99.0];
+    assert_eq!(
+        encode_program_events_with_status(&[], &mut out_empty),
+        STATUS_ACCEPTED
+    );
+    assert!(out_empty.is_empty());
+
+    let events = [
+        GestureProgramEvent::Lifecycle {
+            program_id: ProgramId(3),
+            node: 10,
+            property: Property::Translate,
+            kind: GestureEventKind::Began,
+            committed_target: None,
+            committed: false,
+            velocity: [0.0, 0.0],
+        },
+        GestureProgramEvent::Present {
+            program_id: ProgramId(3),
+            node: 10,
+            property: Property::Scale,
+            value: Value::scalar(1.25),
+        },
+        GestureProgramEvent::Haptic(HapticCue {
+            node: 10,
+            kind: HapticKind::Commit,
+        }),
+        GestureProgramEvent::Commit(GestureCommit {
+            node: 10,
+            kind: GestureCommitKind::PanRelease { vx: 5.0, vy: -7.0 },
+        }),
+        GestureProgramEvent::Lifecycle {
+            program_id: ProgramId(3),
+            node: 10,
+            property: Property::Height,
+            kind: GestureEventKind::Ended,
+            committed_target: Some(Value::new(0.0, 240.0)),
+            committed: true,
+            velocity: [1.0, 2.0],
+        },
+    ];
+    let mut fused = Vec::new();
+    let mask = encode_program_events_with_status(&events, &mut fused);
+    assert_eq!(&fused[..10], &[1., 3., 10., 0., 0., 0., 0., 0., 0., 0.]);
+    assert_eq!(&fused[10..16], &[2., 3., 10., 1., 1.25, 0.]);
+    assert_eq!(&fused[16..19], &[3., 10., 3.]);
+    assert_eq!(&fused[19..28], &[4., 10., 16., 5., -7., 0., 0., 0., 0.]);
+    assert_eq!(&fused[28..], &[1., 3., 10., 4., 2., 1., 0., 240., 1., 2.]);
+    assert_eq!(mask, status_bitmask(&events));
+    assert_eq!(mask, STATUS_ACCEPTED | STATUS_HAS_EVENTS | STATUS_RELEASED);
+}
+
+#[test]
+fn remove_clears_all_playing_properties_and_holds_for_target_node_only() {
+    let mut m = Motion::new();
+    for id in 1..=8u64 {
+        assert!(m.transitions(
+            id,
+            "translate -exact-spring(220, 22, 1), scale -exact-spring(220, 22, 1), height -exact-spring(220, 22, 1)"
+        ));
+        m.observe(id, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0], None, 0.0)
+            .unwrap();
+        m.height(id, 40.0, 0.0).unwrap();
+        m.observe(id, [50.0, 0.0, 0.0, 0.0, 1.5, 0.0, 1.0], None, 0.016)
+            .unwrap();
+        m.height(id, 120.0, 0.016).unwrap();
+    }
+    let mut out = Vec::new();
+    m.lower(0.016, &mut out).unwrap();
+    assert!(!out.is_empty());
+    let (h3, _) = m
+        .begin(3, Property::Translate, Value::ZERO, 0.02)
+        .unwrap()
+        .unwrap();
+    let (h4, _) = m
+        .begin(4, Property::Translate, Value::ZERO, 0.02)
+        .unwrap()
+        .unwrap();
+    m.remove(3);
+    assert!(!m.live(h3));
+    assert!(m.live(h4));
+    assert!(!m.playing.keys().any(|(n, _)| *n == 3));
+    assert!(m.playing.keys().any(|(n, _)| *n == 4));
+}

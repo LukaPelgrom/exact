@@ -9,7 +9,7 @@ pub fn rows_run<E: Engine>(mut e: E, n: usize, turn: usize) -> Sample {
     let mut snapshot = Snapshot::default();
     e.open("/").unwrap();
     let c = work(&mut e, "GET", "/notes");
-    accepted(e.deliver(&c, response(&body)));
+    accepted(e.deliver(&c, response_owned(body)));
     settle(&mut e, &mut snapshot);
     let mut sample = Sample::default();
     if turn == 1 {
@@ -22,16 +22,11 @@ pub fn rows_run<E: Engine>(mut e: E, n: usize, turn: usize) -> Sample {
         let c = work(&mut e, "GET", "/notes");
         settle(&mut e, &mut snapshot);
         let body = if turn == 4 {
-            serde_json::to_vec(
-                &(1..=n)
-                    .map(|id| json!({"id":id,"title":format!("Note {id}x")}))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
+            row_body(n, false, |i| (i + 1, true))
         } else {
             bodies(n, turn == 3)
         };
-        let reply = response(&body);
+        let reply = response_owned(body);
         sample.phase("list-reply", || accepted(e.deliver(&c, reply)));
     }
     present(&mut e, &mut snapshot, &mut sample);

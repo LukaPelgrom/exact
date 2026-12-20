@@ -3,28 +3,38 @@
 use crate::spec::OpSpec;
 use crate::table::{GLOBAL_FLAGS, GLOBAL_REFUSALS, HOSTS, OPERATIONS};
 
+pub(crate) fn push_joined<'a>(
+    out: &mut String,
+    prefix: &str,
+    items: impl Iterator<Item = &'a str>,
+) {
+    for (i, item) in items.enumerate() {
+        out.extend([if i > 0 { ", " } else { "" }, prefix, item]);
+    }
+}
+
 fn flag_lines(out: &mut String, flags: &[crate::spec::FlagSpec]) {
-    let width = flags.iter().map(|f| f.name.len()).max().unwrap_or(0) + 2;
+    let width = flags.iter().map(|f| f.name.len()).max().unwrap_or(0);
     for f in flags {
-        out.push_str(&format!(
-            "  {:<width$}  {}\n",
-            format!("--{}", f.name),
-            f.help
-        ));
+        out.extend(["  --", f.name]);
+        out.extend(std::iter::repeat_n(' ', width - f.name.len() + 2));
+        out.extend([f.help, "\n"]);
     }
 }
 
 /// `exact help`.
 pub fn top() -> String {
-    let mut out = String::from("exact: Exact's one command.\n\nUsage: exact <verb> [host] [target] [--flag]...\n\nVerbs:\n");
     let width = OPERATIONS.iter().map(|o| o.verb.len()).max().unwrap_or(0);
+    let mut out = String::with_capacity(OPERATIONS.len() * 72 + 640);
+    out.push_str("exact: Exact's one command.\n\nUsage: exact <verb> [host] [target] [--flag]...\n\nVerbs:\n");
     for op in OPERATIONS {
-        out.push_str(&format!("  {:<width$}  {}\n", op.verb, op.summary));
+        out.extend(["  ", op.verb]);
+        out.extend(std::iter::repeat_n(' ', width - op.verb.len() + 2));
+        out.extend([op.summary, "\n"]);
     }
-    out.push_str(&format!(
-        "\nHosts: {}. Each verb's help names the hosts it runs on.\n\nFlags, for every verb:\n",
-        HOSTS.join(", ")
-    ));
+    out.push_str("\nHosts: ");
+    push_joined(&mut out, "", HOSTS.iter().copied());
+    out.push_str(". Each verb's help names the hosts it runs on.\n\nFlags, for every verb:\n");
     flag_lines(&mut out, GLOBAL_FLAGS);
     out.push_str(
         "\nExit codes: 0 pass, 1 findings, 2 usage, 3 environment, 4 internal error.\n\
@@ -35,29 +45,28 @@ pub fn top() -> String {
 
 /// `exact help <verb>`.
 pub fn verb(op: &OpSpec) -> String {
-    let mut out = format!(
-        "exact {}: {}\n\nUsage: {}\n\n{}\n\n",
-        op.verb,
-        op.summary,
-        op.usage(),
-        op.description
-    );
-    let hosts = op.hosts.join(", ");
-    out.push_str(&match (op.hosts.is_empty(), op.engine, op.host_optional) {
-        (true, false, _) => "Hosts: none; it takes no host.\n".to_string(),
-        (true, true, _) => "Hosts: the session's engine.\n".to_string(),
-        (false, false, true) => {
-            format!("Hosts: {hosts}; optional (with none, serves the app interactively).\n")
+    let cap = op.description.len() + op.summary.len() + (op.args.len() + op.flags.len()) * 64 + 384;
+    let mut out = String::with_capacity(cap);
+    out.extend(["exact ", op.verb, ": ", op.summary, "\n\nUsage: "]);
+    op.usage_into(&mut out);
+    out.extend(["\n\n", op.description, "\n\nHosts: "]);
+    match (op.hosts.is_empty(), op.engine, op.without_host) {
+        (true, false, _) => out.push_str("none; it takes no host.\n"),
+        (true, true, _) => out.push_str("the session's engine.\n"),
+        (false, false, Some(action)) => {
+            push_joined(&mut out, "", op.hosts.iter().copied());
+            out.extend(["; optional (with none, ", action, ").\n"]);
         }
         (false, engine, _) => {
             let none = [" it needs one", " or none, for the session's engine"][engine as usize];
-            format!("Hosts: {hosts};{none}.\n")
+            push_joined(&mut out, "", op.hosts.iter().copied());
+            out.extend([";", none, ".\n"]);
         }
-    });
+    }
     match &op.target {
         Some(t) => {
             let need = if t.required { "required" } else { "optional" };
-            out.push_str(&format!("Target: <{}>, {need}. {}\n", t.name, t.help));
+            out.extend(["Target: <", t.name, ">, ", need, ". ", t.help, "\n"]);
         }
         None => out.push_str("Target: none.\n"),
     }
@@ -65,44 +74,39 @@ pub fn verb(op: &OpSpec) -> String {
         out.push_str("Arguments:\n");
         for a in op.args {
             let need = if a.required { "required" } else { "optional" };
-            let name = if a.positional {
-                format!("<{}>", a.name)
-            } else {
-                format!("--{} <{}>", a.name, a.kind.word())
-            };
-            out.push_str(&format!("  {name}  {need}. {}\n", a.help));
+            let head = if a.positional { "  <" } else { "  --" };
+            out.extend([head, a.name]);
+            if !a.positional {
+                out.extend([" <", a.kind.word()]);
+            }
+            out.extend([">  ", need, ". ", a.help, "\n"]);
         }
     }
     if !op.flags.is_empty() {
         out.push_str("Flags:\n");
         flag_lines(&mut out, op.flags);
     }
-    let globals: Vec<String> = GLOBAL_FLAGS
-        .iter()
-        .map(|f| format!("--{}", f.name))
-        .collect();
-    out.push_str(&format!("Global flags: {}.\n", globals.join(", ")));
-    let effects: Vec<&str> = op.side_effects.iter().map(|s| s.word()).collect();
-    out.push_str(&format!(
-        "Side effects: {}.\nProgress: {}. Cancellation: {}.\n",
-        if effects.is_empty() {
-            "none".to_string()
-        } else {
-            effects.join(", ")
-        },
-        op.progress.word(),
-        op.cancellation.word(),
-    ));
-    let own: Vec<&str> = op.refusals.iter().map(|id| id.name).collect();
-    if !own.is_empty() {
-        out.push_str(&format!(
-            "Refusals: {}, and the parser's.\n",
-            own.join(", ")
-        ));
+    out.push_str("Global flags: ");
+    push_joined(&mut out, "--", GLOBAL_FLAGS.iter().map(|f| f.name));
+    out.push_str(".\nSide effects: ");
+    if op.side_effects.is_empty() {
+        out.push_str("none");
     } else {
-        out.push_str("Refusals: the parser's.\n");
+        push_joined(&mut out, "", op.side_effects.iter().map(|s| s.word()));
     }
-    out.push_str("`exact explain <id>` explains a refusal.\n");
+    let (prog, cancel) = (op.progress.word(), op.cancellation.word());
+    out.extend([
+        ".\nProgress: ",
+        prog,
+        ". Cancellation: ",
+        cancel,
+        ".\nRefusals: ",
+    ]);
+    if !op.refusals.is_empty() {
+        push_joined(&mut out, "", op.refusals.iter().map(|id| id.name));
+        out.push_str(", and ");
+    }
+    out.push_str("the parser's.\n`exact explain <id>` explains a refusal.\n");
     out
 }
 

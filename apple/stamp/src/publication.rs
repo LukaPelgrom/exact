@@ -10,14 +10,19 @@ fn io(err: impl std::fmt::Display) -> StampError {
 }
 
 impl Staged {
-    pub(crate) fn new(out: &Path) -> Result<Self, StampError> {
+    pub(crate) fn new(out: &Path, _private: bool) -> Result<Self, StampError> {
         let parent = out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent).map_err(io)?;
-        tempfile::Builder::new()
-            .prefix(".exact-ios-stage-")
+        let mut temp = tempfile::Builder::new();
+        #[cfg(unix)]
+        if _private {
+            use std::os::unix::fs::PermissionsExt;
+            temp.permissions(fs::Permissions::from_mode(0o700));
+        }
+        temp.prefix(".exact-ios-stage-")
             .tempdir_in(parent)
             .map(Self)
             .map_err(io)
@@ -28,7 +33,7 @@ impl Staged {
     }
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    pub(crate) fn publish(self, out: &Path) -> Result<(), StampError> {
+    pub(crate) fn publish(self, out: &Path, product: &StampedProduct) -> Result<(), StampError> {
         use rustix::fs::{renameat_with, RenameFlags, CWD};
         let parent = self.path().parent().expect("stage is in the output parent");
         let writer = fs::File::open(parent).map_err(io)?;
@@ -45,6 +50,11 @@ impl Staged {
                         &crate::fs_confined::read_no_follow(&out.join("product.json"))?,
                     )
                     .map_err(io)?;
+                    if previous.signed != product.signed
+                        && (previous.signing_inputs.is_some() || product.signing_inputs.is_some())
+                    {
+                        return Err(io("choose separate --out directories for unsigned and signed device builds"));
+                    }
                     let bundle = previous
                         .bundle
                         .file_name()
@@ -79,7 +89,9 @@ impl Staged {
                         }
                     }
                 }
-                fs::set_permissions(self.path(), meta.permissions()).map_err(io)?;
+                if !product.signed || product.signing_inputs.is_none() {
+                    fs::set_permissions(self.path(), meta.permissions()).map_err(io)?;
+                }
                 RenameFlags::EXCHANGE
             }
             Ok(_) => return Err(io("output must be a directory")),
@@ -88,7 +100,7 @@ impl Staged {
     }
 
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    pub(crate) fn publish(self, _: &Path) -> Result<(), StampError> {
+    pub(crate) fn publish(self, _: &Path, _: &StampedProduct) -> Result<(), StampError> {
         Err(io("iOS stamping requires a Linux or Apple host"))
     }
 }

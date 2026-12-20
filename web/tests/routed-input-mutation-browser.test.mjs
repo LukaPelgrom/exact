@@ -339,3 +339,16 @@ test('history commits contiguous pages, bounds retention and restarts only by ex
     await release();
     expect(await row(2).count()).toBe(0);
   }), 45000);
+
+test('a mounted counter survives a render that does not read it', () =>
+  exercise('conditional-counter', async (page, {click}) => {
+    await page.goto('https://app.test/');
+    const value = page.getByTestId('value');
+    expect(await value.textContent()).toBe('0');
+    await click('Add');
+    expect(await value.textContent()).toBe('1');
+    await click('Step');
+    expect(await value.textContent()).toBe('hidden');
+    await click('Step');
+    expect(await value.textContent()).toBe('1');
+  }), 45000);

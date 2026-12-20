@@ -54,15 +54,6 @@ impl CoreLeaf {
 }
 
 impl crate::CoreLayoutDriver {
-    pub(crate) fn clear_reservation(&mut self, id: SlotId) {
-        if self.reservations.contains_key(&id) {
-            if self.txn_active && self.reservations_before.is_none() {
-                self.reservations_before = Some(self.reservations.clone());
-            }
-            self.reservations.remove(&id);
-        }
-    }
-
     pub(crate) fn set_leaf_reservation(
         &mut self,
         id: SlotId,
@@ -82,16 +73,12 @@ impl crate::CoreLayoutDriver {
             return Ok(());
         }
         let key = meta.leaf_key()?;
-        if self.txn_active && self.reservations_before.is_none() {
-            self.reservations_before = Some(self.reservations.clone());
-        }
-        match reservation {
-            Some(text) => {
-                self.reservations.insert(id, Rc::from(text));
-            }
-            None => {
-                self.reservations.remove(&id);
-            }
+        let old = match reservation {
+            Some(text) => self.reservations.insert(id, Rc::from(text)),
+            None => self.reservations.remove(&id),
+        };
+        if self.txn_active {
+            self.undo.push(crate::DriverUndo::Reservation(id, old));
         }
         if popup || (cfg!(exact_select_control) && meta.is_caption) {
             self.mark_button_dirty(id);

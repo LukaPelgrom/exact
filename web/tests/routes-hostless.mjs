@@ -115,7 +115,7 @@ function site(path) {
   return sites.get(path);
 }
 // `skip` names scripts the runner leaves out; only the runner's own seed passes one.
-export async function compareRoute(p,path,skip=()=>false){
+export async function compareRoute(p,path,skip=()=>false,crypto=globalThis.crypto){
   assert.ok(!p.unavailable,'reference unavailable: '+p.unavailable);
   const s=site(path),row=documentFor(s.table,p.scenario.entry),html=s.html(row.document);
   let document,root,context,x,fetches=[];
@@ -217,7 +217,10 @@ else if(import.meta.main){const input=JSON.parse(readFileSync(process.argv[2])),
   const s=site(input.site),file=p=>documentFor(s.table,p.scenario.entry).document;
   const launched=input.pages.find(p=>!p.unavailable&&!p.entry.refusal&&s.scripts(file(p),s.html(file(p))).some(launchScript));
   assert.ok(launched||input.subject!=='apps/notes','a Notes document carries a launch script');
-  if(launched){await compareRoute(launched,input.site);
+  if(launched){
+    // Repeat the first launch with only the randomness available over plain LAN HTTP.
+    const lanCrypto = {getRandomValues:crypto.getRandomValues.bind(crypto)};
+    await compareRoute(launched,input.site,undefined,lanCrypto);
     await assert.rejects(()=>compareRoute(launched,input.site,launchScript),/launchScript\.exactLaunch/);
     console.info('hostless runner seed refused: skip-launch ('+launched.name+')');}
   console.info(JSON.stringify({hostless:input.pages.length,frames,ms:performance.now()-start}));

@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { cdpBrowser, chromium } from '../../tools/browser/launch.mjs';
+import { routeScripts } from './support/route-scripts.mjs';
 import { fixtureReady } from './support/browser.mjs';
 
 const sizes = [0, 8, 64, 512];
@@ -26,7 +27,9 @@ beforeAll(async () => {
   server = Bun.serve({
     hostname: '127.0.0.1', port: 0,
     fetch(request) {
-      if (new URL(request.url).pathname === '/cold-start-rows') {
+      const path = new URL(request.url).pathname;
+      if (path.startsWith('/regions/')) return routeScripts().region(dirname(fixture), path);
+      if (path === '/cold-start-rows') {
         coldRequests++;
         return Response.json([37]);
       }
@@ -44,7 +47,7 @@ afterAll(async () => {
   if (temp && !process.env.EXACT_TOKEN_EDIT_SITE) rmSync(temp, { recursive: true, force: true });
 });
 
-async function page(size, publication, check, cold = false, { inject, mutate } = {}) {
+async function page(size, publication, check, cold = false, { inject, mutate, inspector = true } = {}) {
   const { targetId, sessionId } = await browser.page();
   const send = (method, params) => browser.cdp.send(method, params, sessionId);
   const evaluate = async expression => {
@@ -66,7 +69,7 @@ async function page(size, publication, check, cold = false, { inject, mutate } =
     await fixtureReady({ evaluate }, 'edit fixture',
       `location.href===${JSON.stringify(url)}&&document.readyState==='complete'&&!!document.querySelector('[data-testid]')`);
     if (!cold && publication.startsWith('development')) {
-      expect(await evaluate('!!document.body.sessionHost'), 'development fixture installed its session surface').toBe(true);
+      expect(await evaluate('!!document.body.sessionHost'), 'development session surface').toBe(inspector);
     }
     return await check(evaluate, send);
   } finally {
@@ -218,6 +221,20 @@ test('a changed keyed node-style record reaches its mounted readers', async () =
   }
   console.info('TOKEN_EDIT_KEYED=' + JSON.stringify(work));
   law(work);
+}, 30000);
+
+test('a missing inspector script leaves the page interactive until reload', async () => {
+  await page('keyed-512', 'development', async evaluate => {
+    expect(await evaluate(`(() => {
+      const first = document.querySelector('[data-testid=draft-0]');
+      document.querySelector('[data-testid=remove]').click();
+      return [first.isConnected, !!document.querySelector('[style*="undefined"]'), self.activationErrors];
+    })()`)).toEqual([false, false, []]);
+  }, false, {
+    inspector: false,
+    inject: 'self.activationErrors=[]; addEventListener("error", e=>activationErrors.push(e.message))',
+    mutate: html => html.replace(/src="\/regions\/[\w-]{43}\.js"/, 'src="/regions/missing.js"'),
+  });
 }, 30000);
 
 test('invalid tables and a real document reload leave the edit unapplied', async () => {

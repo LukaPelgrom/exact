@@ -23,9 +23,12 @@ struct ExactSceneChromeItem {
   var flags: UInt32 = 4
   let results: UInt32
 }
-enum Table { case chrome, chromeitem }
+struct ExactSceneControllerMargins { let minimum: UInt32 }
+enum Table { case chrome, chromeitem, controllermargins }
 final class Snapshot {
   var entries = [ExactSceneEntry()]
+  var fields: [UInt32] = [12]
+  var minimums = [UInt32: ExactSceneControllerMargins]()
   var target: UInt32 = 20
   var searchFlags: UInt32 = 4
   var generation: UInt32 = 1
@@ -34,6 +37,7 @@ final class Snapshot {
     ExactContentOwnerId(node: id, generation: generation)
   }
   func row<T>(_ id: UInt32, _ table: Table) -> T? {
+    if table == .controllermargins { return minimums[id] as? T }
     if table == .chrome { return ExactSceneChrome() as? T }
     return ExactSceneChromeItem(flags: searchFlags, results: target) as? T
   }
@@ -55,11 +59,18 @@ enum FoldHost {
   }
 }
 
-func exact_session_update_owner(
+@MainActor func exact_session_update_owner(
   _ s: UnsafeMutableRawPointer, _ id: ExactContentOwnerId, _ sample: UnsafeRawPointer?
-) -> Int32 { 0 }
+) -> Int32 {
+  precondition(sample == nil)
+  Unmanaged<SessionView>.fromOpaque(s).takeUnretainedValue().withdrawals.append(id.node)
+  return 0
+}
+
+final class SceneContent: UIView {}
 
 final class SessionView: UIView {
+  func scheduleOwnerReport(_ view: SceneContent) { preconditionFailure("unexpected route") }
   var editable = true
   var fieldValues = [UInt32: String]()
   var edits = [String]()
@@ -67,17 +78,24 @@ final class SessionView: UIView {
   var snapshot: Snapshot?
   var session: UnsafeMutableRawPointer?
   let owner = UIViewController()
+  let entryByNode: [UInt32: ExactSceneEntry] = [10: ExactSceneEntry()]
   var controllers = [UInt64: UIViewController]()
   var navigation = [UInt32: UINavigationController]()
   var views = [UInt32: UIView]()
   func hostViewController() -> UIViewController? { owner }
   var secondary: UINavigationController?
+  weak var restored: UIViewController?
+  func refreshChromeTitles(_ touched: Set<UInt32>?, restored nav: UINavigationController?) {
+    restored = nav?.topViewController
+  }
   func splitColumnNavs() -> [UINavigationController] { secondary.map { [$0] } ?? [] }
   func splitColumnNav(_ id: UInt32, _ col: UInt32) -> UINavigationController? { secondary }
   func take() {}
+  var reports = [UInt32]()
+  var withdrawals = [UInt32]()
   func reportContentOwner(
     _ view: UIView, rect: CGRect, node: UInt32, generation: UInt32, session: UnsafeMutableRawPointer
-  ) {}
+  ) { reports.append(node) }
   func layoutEntries() { layoutSearchPanes(self) }
 }
 
@@ -92,7 +110,7 @@ final class Search: UISearchController {
 typealias ExactSceneNode = ExactContentOwnerId
 enum SceneKind: UInt32 { case field = 5 }
 enum SceneFlag { static let disabled: UInt32 = 1, editable: UInt32 = 2 }
-enum SceneTable: UInt32 { case chrome, chromeitem }
+enum SceneTable: UInt32 { case node, chrome, chromeitem, controllermargins }
 extension ExactContentOwnerId {
   var flags: UInt32 { SceneFlag.editable }
   var kind: UInt32 { SceneKind.field.rawValue }
@@ -102,13 +120,14 @@ extension ExactSceneChromeItem { var header: UInt32 { 11 } }
 extension Snapshot {
   func name(_ id: UInt32) -> String { "Search" }
   func nativeTarget(_ id: UInt32) -> UInt32? { id }
-  func subtree(_ ids: [UInt32]) -> [UInt32] { [12] }
+  func subtree(_ ids: [UInt32]) -> [UInt32] { fields }
   func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool { true }
 }
 struct Revision {
   struct Removal { let table: UInt32 }
   var header: (whole: UInt32, unused: UInt32) = (1, 0)
   var removals: [Removal] = []
+  var controller_margins: [ExactSceneControllerMargins] = []
   var chrome_items: [Int] = []
   var chrome: [Int] = []
 }
@@ -211,6 +230,11 @@ func checkSearchClear() {
   prepareHeaderSearch(host, scene, Revision(), true, &touched, &gates, &geometry)
   precondition(field.delegate !== forwarder && host.views[12] !== field)
   precondition(forwarder.textFieldShouldClear?(field) == false, "retired field accepted Clear")
+  scene.fields = []
+  host.applySearchRemoval(scene)
+  precondition(
+    source.navigationItem.searchController == nil && host.views[12] == nil,
+    "a removed field retained its search controller")
 }
 
 // A detached search bar can retain its last presentation until the sidebar returns.
@@ -239,6 +263,146 @@ private final class FadingLayer: CALayer {
   }
 }
 
+@MainActor
+private final class EdgeChange {
+  static let key = unsafeBitCast(EdgeChange.self, to: UnsafeRawPointer.self)
+  let send: @MainActor () -> Void
+  init(_ send: @escaping @MainActor () -> Void) { self.send = send }
+}
+
+// Deliver the trait callback without resizing either view or forcing a layout.
+@MainActor func watchOwnerEdge(_ view: UIView, changed: @escaping @MainActor () -> Void) {
+  objc_setAssociatedObject(
+    view, EdgeChange.key, EdgeChange(changed), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+}
+
+@MainActor func arrangedParent(_ host: SessionView, _ node: UInt32) -> UIView? { host.views[node] }
+
+@MainActor private func checkPaneEdges(_ host: SessionView, _ results: UIView) {
+  let window = UIWindow(frame: host.bounds)
+  // Keep the two-column viewport when UIKit sizes the tab to fit the device.
+  host.owner.view.addSubview(host)
+  let tabs = UITabBarController()
+  window.rootViewController = tabs
+  tabs.viewControllers = [host.owner]
+  window.addSubview(tabs.view)
+  tabs.view.layoutIfNeeded()
+  let pane = arrangedPane(host)
+  host.owner.addChild(pane)
+  host.views[30] = pane.view
+  host.addSubview(pane.view)
+  pane.didMove(toParent: host.owner)
+  host.session = Unmanaged.passUnretained(host).toOpaque()
+  defer {
+    host.session = nil
+    host.views[30] = nil
+    pane.willMove(toParent: nil)
+    pane.view.removeFromSuperview()
+    pane.removeFromParent()
+    tabs.viewControllers = []
+    window.rootViewController = nil
+    host.removeFromSuperview()
+  }
+  func drain() {
+    var finished = false
+    DispatchQueue.main.async { finished = true }
+    let deadline = Date(timeIntervalSinceNow: 2)
+    while !finished && Date() < deadline {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    precondition(finished, "pane reports did not drain")
+  }
+  drain()
+  host.reports.removeAll()
+  for view in [results, pane.view!] {
+    let edge = objc_getAssociatedObject(view, EdgeChange.key) as? EdgeChange
+    edge?.send()
+    edge?.send()
+  }
+  precondition(host.reports.isEmpty, "pane reentered layout from a trait callback")
+  drain()
+  precondition(host.reports.sorted() == [20, 30], "missed or repeated pane bar edge")
+  host.reports.removeAll()
+  reportTabOwners(host, tabs)
+  reportTabOwners(host, tabs)
+  precondition(host.reports.isEmpty, "sidebar callback reentered layout")
+  drain()
+  let expected: [UInt32] = if #available(iOS 27.1, *) { [20, 30] } else { [20] }
+  precondition(host.reports.sorted() == expected, "sidebar skipped a mounted pane")
+  host.reports.removeAll()
+  reportTabOwners(host, UITabBarController())
+  drain()
+  precondition(host.reports.isEmpty, "another tab controller refreshed the panes")
+  reportSearchOwners(host)
+  reportArrangedOwners(host)
+  drain()
+  precondition(host.reports.sorted() == expected, "window refresh skipped a pane")
+  let controller = results.next as! UIViewController
+  func setMinimum(_ value: UInt32?) {
+    let setting = value.map { ExactSceneControllerMargins(minimum: $0) }
+    host.snapshot?.minimums[20] = setting
+    var revision = Revision()
+    revision.header.whole = 0
+    if let setting {
+      revision.controller_margins = [setting]
+    } else {
+      revision.removals = [.init(table: SceneTable.controllermargins.rawValue)]
+    }
+    host.reports.removeAll()
+    syncControllerMargins(host, revision, false)
+    drain()
+  }
+  setMinimum(0)
+  precondition(controller.viewRespectsSystemMinimumLayoutMargins, "unset left results opted out")
+  precondition(host.reports == [20], "changed result minimum did not refresh its owner")
+  setMinimum(1)
+  precondition(host.reports.isEmpty, "unchanged minimum resampled results")
+  setMinimum(2)
+  precondition(!controller.viewRespectsSystemMinimumLayoutMargins, "search ignored a margin edit")
+  setMinimum(nil)
+  precondition(
+    controller.viewRespectsSystemMinimumLayoutMargins, "withdrawal left results opted out")
+  setMinimum(2)
+  precondition(!controller.viewRespectsSystemMinimumLayoutMargins, "search lost its margin edit")
+
+  // Keep the old controller in the window while another view takes its slot.
+  host.reports.removeAll()
+  (objc_getAssociatedObject(pane.view!, EdgeChange.key) as? EdgeChange)?.send()
+  host.views[30] = UIView()
+  drain()
+  precondition(!host.reports.contains(30), "a replaced pane reported its old safe area")
+  host.views[30] = pane.view
+
+  let scene = host.snapshot!
+  func bind(_ target: UInt32) {
+    scene.target = target
+    var geometry = [UInt32]()
+    bindSearchPanes(host, scene, &geometry)
+  }
+  host.reports.removeAll()
+  reportSearchOwners(host)
+  bind(0)
+  bind(20)
+  // A later UIKit layout can start another batch during the drain.
+  DispatchQueue.main.async {
+    precondition(host.reports == [20], "the remount must coalesce pending measurements")
+  }
+  drain()
+  precondition(host.withdrawals.isEmpty, "a remount lost its safe area")
+  bind(0)
+  scene.generation += 1
+  drain()
+  precondition(host.withdrawals.isEmpty, "a retired generation cleared a new owner")
+  scene.generation -= 1
+  bind(20)
+  bind(0)
+  precondition(host.withdrawals.isEmpty, "withdrawal reentered layout")
+  drain()
+  precondition(host.withdrawals == [20], "retiring a live result must withdraw its safe area once")
+  bind(20)
+  drain()
+}
+
 @main
 enum Probe {
   @MainActor static func main() {
@@ -256,8 +420,15 @@ enum Probe {
       var geometry = [UInt32]()
       bindSearchPanes(host, scene, &geometry)
     }
+    scene.minimums[20] = ExactSceneControllerMargins(minimum: 2)
     bind()
     precondition(resultParent(host, 20)?.isHidden == false)
+    let resultController = resultParent(host, 20)?.next as! UIViewController
+    precondition(
+      !resultController.viewRespectsSystemMinimumLayoutMargins, "search ignored its root minimum")
+    checkPaneEdges(host, resultParent(host, 20)!)
+    precondition(
+      source.viewRespectsSystemMinimumLayoutMargins, "results changed the source minimum")
     let detail = ExactSceneEntry(node: 40, visit: 2, column: 1)
     scene.entries.append(detail)
     bind()
@@ -266,6 +437,10 @@ enum Probe {
     scene.target = 21
     bind()
     precondition(coveredSearchRoots(host) == [21], "replacement leaked through a detail")
+    precondition(
+      resultParent(host, 21)?.next === resultController
+        && resultController.viewRespectsSystemMinimumLayoutMargins,
+      "replacement inherited the old minimum")
     precondition(resultParent(host, 21)?.isHidden == true, "replacement covered a push")
     scene.generation += 1
     precondition(replacedSearchRoot(host, scene))
@@ -361,6 +536,7 @@ enum Probe {
       secondary.viewControllers == [page] && secondary.isNavigationBarHidden
         && !secondary.navigationBar.prefersLargeTitles && page.navigationItem.title == nil,
       "dismissal changed the covered page")
+    precondition(host.restored === page, "dismissal skipped the restored title")
     precondition(
       pane.parent == nil && coveredSearchRoots(host) == [21], "dismissed results were remounted")
     search.isActive = true

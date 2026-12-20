@@ -14,9 +14,7 @@ private func intervals(_ length: CGFloat, _ width: CGFloat, dotted: Bool, closed
     gap *= length / minimum
   } else if !dotted || round {
     let count = max(1, floor((length + (closed ? 0 : gap)) / (dash + gap)))
-    func space(_ n: CGFloat) -> CGFloat {
-      (length - n * dash) / max(1, closed ? n : n - 1)
-    }
+    func space(_ n: CGFloat) -> CGFloat { (length - n * dash) / max(1, closed ? n : n - 1) }
     let (a, b) = (space(count), space(count + 1))
     gap = b <= 0 || abs(a - gap) < abs(b - gap) ? a : b
     if round {
@@ -28,8 +26,14 @@ private func intervals(_ length: CGFloat, _ width: CGFloat, dotted: Bool, closed
   return gap > 0 ? [NSNumber(value: Double(dash)), NSNumber(value: Double(max(0.01, gap)))] : nil
 }
 
+private typealias BorderJoin = (outer: CGPoint, inner: CGPoint)
+private typealias BorderJoins = (BorderJoin, BorderJoin, BorderJoin, BorderJoin)
+private func joinAt(_ j: BorderJoins, _ i: Int) -> BorderJoin {
+  i == 0 ? j.0 : (i == 1 ? j.1 : (i == 2 ? j.2 : j.3))
+}
+
 private func midline(_ p: ExactScenePaint, _ size: CGSize, _ widths: [CGFloat], _ radii: Radii)
-  -> (path: CGPath, length: CGFloat, joins: [(outer: CGPoint, inner: CGPoint)])?
+  -> (path: CGPath, length: CGFloat, joins: BorderJoins)?
 {
   guard radii.contains(where: { $0.0 > 0 && $0.1 > 0 }) else { return nil }
   let (w, h) = (size.width, size.height)
@@ -53,7 +57,7 @@ private func midline(_ p: ExactScenePaint, _ size: CGSize, _ widths: [CGFloat], 
   }
   let (l, t) = (min(w, widths[3]), min(h, widths[0]))
   let (r, bottom) = (min(widths[1], w - l), min(widths[2], h - t))
-  let joins = radii.indices.map { i -> (CGPoint, CGPoint) in
+  func join(_ i: Int) -> BorderJoin {
     let (left, top) = (i == 0 || i == 3, i < 2)
     let (x, y) = (left ? l : r, top ? t : bottom)
     let (a, b) = (inner[i].0 * fit, inner[i].1 * fit)
@@ -72,14 +76,17 @@ private func midline(_ p: ExactScenePaint, _ size: CGSize, _ widths: [CGFloat], 
     if y > 0 { end = min(end, 1 + down / y) }
     return (point(-pad), point(end))
   }
-  return (roundedBoxPath(mid.minX, mid.minY, mid.width, mid.height, corners), length, joins)
+  return (
+    roundedBoxPath(mid.minX, mid.minY, mid.width, mid.height, corners), length,
+    (join(0), join(1), join(2), join(3))
+  )
 }
 
 @MainActor
 func borderPatternsHook(_ host: SessionView, _ p: ExactScenePaint) -> UInt32 {
   guard p.top > 0 || p.right > 0 || p.bottom > 0 || p.left > 0 else { return 0 }
   let row: ExactSceneBorderPattern? = host.snapshot?.row(p.node, .borderpattern)
-  return row?.styles ?? 0
+  return row?.patterns ?? 0
 }
 
 @MainActor
@@ -89,7 +96,8 @@ func borderStrokeHook(
 ) -> BorderStroke? {
   guard patterns != 0 else { return nil }
   let outline = midline(p, size, widths, radii)
-  let single = outline == nil && widths.filter { $0 > 0 }.count == 1
+  let single = outline == nil && widths.reduce(0) { $0 + ($1 > 0 ? 1 : 0) } == 1
+  var lastInterval: (length: CGFloat, width: CGFloat, dotted: Bool, pattern: [NSNumber]?)?
   return { i, edge, clip in
     let style = SceneKernelBorderStyle(rawValue: patterns >> (8 * i) & 255)
     guard style == .dashed || style == .dotted else { return }
@@ -97,61 +105,60 @@ func borderStrokeHook(
     let round = dotted && width > 3
     if outline != nil {
       let box = CGRect(origin: .zero, size: size)
-      for layer in [edge, clip] {
-        (layer.frame, layer.bounds) = (box, box)
-      }
+      (edge.frame, edge.bounds, clip.frame, clip.bounds) = (box, box, box, box)
     }
     let color = edge.fillColor
     let stroke: CAShapeLayer
     if single {
       // One divider has no adjacent sides to clip against.
       stroke = edge
-      clip.path = edge.path
-      clip.fillRule = .evenOdd
+      (clip.path, clip.fillRule) = (edge.path, .evenOdd)
     } else {
       stroke = CAShapeLayer()
       let band = CAShapeLayer()
-      for part in [stroke, band] {
-        suppressLayerActions(part)
-        part.frame = edge.bounds
-        part.bounds = edge.bounds
-        part.contentsScale = edge.contentsScale
-      }
-      band.fillRule = .evenOdd
-      band.path = edge.path
-      stroke.mask = band
-      edge.path = nil
+      let (edgeBounds, scale) = (edge.bounds, edge.contentsScale)
+      suppressLayerActions(stroke)
+      suppressLayerActions(band)
+      (stroke.frame, stroke.bounds, stroke.contentsScale) = (edgeBounds, edgeBounds, scale)
+      (band.frame, band.bounds, band.contentsScale) = (edgeBounds, edgeBounds, scale)
+      (band.fillRule, band.path, stroke.mask, edge.path) = (.evenOdd, edge.path, band, nil)
       edge.addSublayer(stroke)
     }
     let length: CGFloat
     if let outline {
       (stroke.path, length) = (outline.path, outline.length)
-      let a = outline.joins[i]
-      let b = outline.joins[(i + 1) % 4]
+      let (a, b) = (joinAt(outline.joins, i), joinAt(outline.joins, (i + 1) & 3))
       let quad = CGMutablePath()
-      quad.addLines(between: [a.outer, a.inner, b.inner, b.outer])
+      quad.move(to: a.outer)
+      quad.addLine(to: a.inner)
+      quad.addLine(to: b.inner)
+      quad.addLine(to: b.outer)
       quad.closeSubpath()
       clip.path = quad
     } else {
       let horizontal = i % 2 == 0
       length = horizontal ? size.width : size.height
-      let across = horizontal ? size.height : size.width
-      let offset = i == 0 || i == 3 ? width / 2 : across - width / 2
+      let offset =
+        i == 0 || i == 3 ? width / 2 : (horizontal ? size.height : size.width) - width / 2
       func point(_ u: CGFloat) -> CGPoint {
         horizontal ? CGPoint(x: u, y: offset) : CGPoint(x: offset, y: u)
       }
       let line = CGMutablePath()
       // Square dots start at the far edge. Centre round dots one radius from the start.
-      let start = round ? width / 2 : 0
-      let reverse = dotted && !round
+      let (start, reverse) = (round ? width / 2 : 0, dotted && !round)
       line.move(to: point(reverse ? length : start))
       line.addLine(to: point(reverse ? 0 : start + length))
       stroke.path = line
     }
-    stroke.strokeColor = color
-    stroke.fillColor = nil
-    stroke.lineWidth = width
-    stroke.lineCap = round ? .round : .butt
-    stroke.lineDashPattern = intervals(length, width, dotted: dotted, closed: outline != nil)
+    (stroke.strokeColor, stroke.fillColor, stroke.lineWidth, stroke.lineCap) = (
+      color, nil, width, round ? .round : .butt
+    )
+    if let c = lastInterval, c.length == length, c.width == width, c.dotted == dotted {
+      stroke.lineDashPattern = c.pattern
+    } else {
+      let pattern = intervals(length, width, dotted: dotted, closed: outline != nil)
+      lastInterval = (length, width, dotted, pattern)
+      stroke.lineDashPattern = pattern
+    }
   }
 }

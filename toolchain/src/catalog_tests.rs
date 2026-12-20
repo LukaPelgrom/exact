@@ -659,3 +659,33 @@ fn verified_catalog_text_handles_short_and_non_ascii_hashes_without_panicking() 
     assert!(rendered.contains("core=sha256:ééééééé"));
     assert!(rendered.contains("core=sha256:ab"));
 }
+
+#[test]
+fn overlapping_rollbacks_withdraw_each_intervening_release() {
+    use CatalogReleaseStatus::{Active, Withdrawn};
+    let target = "aarch64-apple-darwin";
+    let core = "0".repeat(64);
+    let mut heads = Vec::new();
+    let mut records = Vec::new();
+    for tag in ["a", "b", "c", "a", "b", "b", "d", "e", "d"] {
+        let commit = tag.repeat(40);
+        let record = make_commit_record(&commit, target, &core, None);
+        let sequence = heads.len() as u64 + 1;
+        heads.push(ReleaseHead {
+            sequence,
+            signed_at: 1_700_000_000 + sequence,
+            target: target.into(),
+            commit,
+            record_sha256: digest(&record),
+            core_sha256: core.clone(),
+            signature: String::new(),
+        });
+        records.push(record);
+    }
+    let rows = derive_rows(&heads, |h| Ok(records[h.sequence as usize - 1].clone())).unwrap();
+    let statuses: Vec<_> = rows.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [Active, Withdrawn, Withdrawn, Withdrawn, Active, Active, Active, Withdrawn, Active,]
+    );
+}

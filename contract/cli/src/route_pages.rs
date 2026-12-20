@@ -10,7 +10,7 @@
 
 use crate::vnext::PureAssertScope;
 use crate::CompileError;
-use contract_syntax::{File, RouteParamKindAst, Span};
+use contract_syntax::Span;
 use contract_types::Checked;
 use exact_plan::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -156,7 +156,7 @@ pub(crate) fn eval_route_pages(
                 continue;
             }
             if let Some(kind) = param_kind {
-                if let Err(msg) = validate_typed_param(raw, kind, file) {
+                if let Err(msg) = contract_types::routes::validate_typed_param(raw, kind, file) {
                     errors.push(pages_err(
                         "route-pages-param-type",
                         format!(
@@ -229,7 +229,7 @@ pub(crate) fn eval_route_pages(
         for route in &mut table.routes {
             route.allowed_values = out.get(&route.name).cloned();
         }
-        contract_types::routes::check_table(routes, &table)
+        contract_types::routes::check_table(file, &table)
             .map_err(|e| vec![CompileError::from(e)])?;
         Ok(Some(out))
     } else {
@@ -260,69 +260,6 @@ fn validate_segment(raw: &str) -> Result<(), &'static str> {
         return Err("path segment cannot be a dot segment");
     }
     Ok(())
-}
-
-fn validate_typed_param(raw: &str, kind: &RouteParamKindAst, file: &File) -> Result<(), String> {
-    match kind {
-        RouteParamKindAst::Text => Ok(()),
-        RouteParamKindAst::SafeUint => {
-            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("expected non-negative safe integer (`uint`)".into());
-            }
-            if raw.len() > 1 && raw.starts_with('0') {
-                return Err("`uint` parameter cannot have leading zeroes".into());
-            }
-            let n: u64 = raw
-                .parse()
-                .map_err(|_| "expected non-negative safe integer (`uint`)".to_string())?;
-            if n > 9_007_199_254_740_991 {
-                return Err("exceeds JavaScript safe integer maximum (`2^53 - 1`)".into());
-            }
-            Ok(())
-        }
-        RouteParamKindAst::SafeInt => {
-            let digits = raw.strip_prefix('-').unwrap_or(raw);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || raw == "-0"
-                || (digits.len() > 1 && digits.starts_with('0'))
-            {
-                return Err("expected canonical safe integer (`int`)".into());
-            }
-            let n: i64 = raw
-                .parse()
-                .map_err(|_| "expected canonical safe integer (`int`)".to_string())?;
-            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&n) {
-                return Err(
-                    "exceeds JavaScript safe integer range (`-(2^53-1)..=(2^53-1)`)".into(),
-                );
-            }
-            Ok(())
-        }
-        RouteParamKindAst::Bool => {
-            if matches!(raw, "true" | "false") {
-                Ok(())
-            } else {
-                Err("expected `true` or `false` (`bool`)".into())
-            }
-        }
-        RouteParamKindAst::Enum(ename) => {
-            let allowed: Vec<&str> = file
-                .enums
-                .iter()
-                .find(|e| e.name == *ename)
-                .map(|e| e.variants.iter().map(|v| v.name.as_str()).collect())
-                .unwrap_or_default();
-            if allowed.contains(&raw) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "not a variant of enum `{ename}` (expected one of: {})",
-                    allowed.join(", ")
-                ))
-            }
-        }
-    }
 }
 
 fn substitute_single_param(pattern: &str, encoded: &str) -> String {

@@ -105,7 +105,6 @@ unsafe fn scroll_checked<const SEED: u8>(
 ) -> bool {
     scroll_input::<SEED>(
         &mut *raw.cast::<ImageSession>(),
-        Some(dispatch_shown),
         session,
         t,
         offset,
@@ -278,6 +277,7 @@ fn older_scroll_drops_when_the_same_list_replaces_its_rows() {
 
 #[test]
 fn core_also_drops_the_middle_offset_after_rows_are_replaced() {
+    #[cfg(not(target_os = "ios"))]
     use exact_apple_inputs::entries::exact_session_scrolled;
     use exact_apple_session::{exact_session_press, exact_session_run, Session as PlainSession};
     let mut base =
@@ -327,6 +327,15 @@ fn core_also_drops_the_middle_offset_after_rows_are_replaced() {
         current.item(first.node).unwrap().node.generation,
         first.generation
     );
+    // The plain reference entry is absent from the iOS image product.
+    #[cfg(target_os = "ios")]
+    {
+        let h = snapshot.header;
+        let (record, value) =
+            exact_engine_api::scroll_observation(h.session, h.generation, first, 115., 200., false);
+        assert!(base.post(Event::Observed { record, value }) && unsafe { exact_session_run(raw) });
+    }
+    #[cfg(not(target_os = "ios"))]
     assert!(unsafe {
         exact_session_scrolled(
             raw,
@@ -854,4 +863,270 @@ component App:
     )
     .is_empty());
     assert!(unsafe { exact_images_take(host.0) }.is_null());
+}
+
+#[cfg(exact_native)]
+fn placement_host(source: &str) -> Host {
+    let plan = contract::compile(source).unwrap().encode();
+    let host = Host(
+        ImageSession::build::<true>(SESSION, || engine_for(&plan))
+            .unwrap()
+            .into_raw(),
+    );
+    unsafe { captured::both::place_lists(host.0, 0.5) };
+    host
+}
+
+#[cfg(all(exact_native, target_os = "ios"))]
+#[test]
+fn an_image_list_opens_at_the_end_and_retires_the_answered_request() {
+    let mut host = placement_host(include_str!("placement.contract"));
+    host.publish();
+    let list = host.target("feed");
+    let frame = host.session().images.producer.snapshot();
+    let h = frame.header;
+    let (row, _) = frame
+        .row::<scene::ScrollPlacement>(list.node)
+        .expect("missing opening placement");
+    assert_eq!(
+        (row.node, row.kind, row.sequence, row.input_epoch),
+        (list.node, 0, 1, 0)
+    );
+    assert!(unsafe {
+        placed(
+            host.0,
+            h.session,
+            h.generation,
+            &list,
+            1,
+            0,
+            0,
+            0.,
+            600.,
+            false,
+        )
+    });
+    host.publish();
+    let frame = host.session().images.producer.snapshot();
+    assert!(frame.row::<scene::ScrollPlacement>(list.node).is_none());
+    assert!(unsafe { exact_images_take(host.0) }.is_null());
+}
+
+#[cfg(exact_native)]
+fn placement_host_with_tab(source: &str) -> Host {
+    // Portable hosts admit the same list when it opens at the start.
+    let source = source
+        .replace(" scroll-start=\"end\"", "")
+        .replace(
+            "action append",
+            "state chosen = false\n  action choose\n    chosen = !chosen\n  action append",
+        )
+        .replace(
+            "button \"Append\"",
+            r#"button "Choose" role="tab" aria-selected=chosen press=choose testId="choose"
+      button "Append""#,
+        );
+    placement_host(&source)
+}
+
+#[cfg(exact_native)]
+fn skip_role_change(host: &mut Host) {
+    // The basic image publisher omits role state. Core advances under the same frame.
+    let choose = host.target("choose");
+    let inner = |host: &mut Host| {
+        host.session()
+            .images
+            .inner_revision(choose.revision)
+            .unwrap()
+    };
+    let before = inner(host);
+    assert!(host.press(choose));
+    assert!(unsafe { exact_images_run(host.0) });
+    assert!(unsafe { exact_images_take(host.0) }.is_null());
+    assert!(inner(host) > before);
+}
+
+#[cfg(all(exact_native, any(exact_host_appkit, target_os = "ios")))]
+#[test]
+fn an_image_list_delivers_the_reveal_bound_to_its_append_once() {
+    let source = include_str!("placement.contract")
+        .replace("list virtualized", "list id=\"feed\" virtualized")
+        .replace(
+            "count = count + 2",
+            "count = count + 2\n    scrollIntoView(\"feed\", 18, block=\"start\")",
+        );
+    let mut host = placement_host_with_tab(&source);
+    host.publish();
+    skip_role_change(&mut host);
+    let append = host.target("append");
+    assert!(host.press(append));
+    assert!(unsafe { exact_images_run(host.0) });
+    let raw = unsafe { exact_images_take(host.0) };
+    assert!(!raw.is_null());
+    let revision = unsafe { Box::from_raw(raw.cast::<Revision>()) };
+    let h = revision.header;
+    let inner = host.session().images.inner_revision(h.revision).unwrap();
+    assert_ne!(inner, h.revision);
+    let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+    let drain = |shown: Acknowledgement| unsafe {
+        acknowledge_host_commands(host.0, &shown, ptr::null_mut(), None)
+    };
+    assert_eq!(drain(ack), 0, "a frame in flight cannot deliver commands");
+    assert!(unsafe { exact_images_acknowledge(host.0, &ack) });
+    assert_eq!(
+        drain(Acknowledgement {
+            revision: inner,
+            ..ack
+        }),
+        0
+    );
+    assert_eq!(
+        drain(Acknowledgement {
+            session: h.session + 1,
+            ..ack
+        }),
+        0
+    );
+    assert_eq!(
+        drain(Acknowledgement {
+            generation: h.generation + 1,
+            ..ack
+        }),
+        0
+    );
+    assert_eq!(
+        drain(ack),
+        1,
+        "the image acknowledgement lost the row reveal"
+    );
+    assert_eq!(
+        drain(ack),
+        0,
+        "the same acknowledgement replayed the reveal"
+    );
+}
+
+#[cfg(all(exact_native, any(exact_host_appkit, target_os = "ios")))]
+#[test]
+fn an_image_list_keeps_a_reveal_when_the_image_tables_do_not_change() {
+    let source = include_str!("placement.contract")
+        .replace("list virtualized", "list id=\"feed\" virtualized")
+        .replace(
+            "count = count + 2",
+            "chosen = !chosen\n    scrollIntoView(\"feed\", 1, block=\"start\")",
+        );
+    let mut host = placement_host_with_tab(&source);
+    host.publish();
+    skip_role_change(&mut host);
+    let append = host.target("append");
+    assert!(host.press(append));
+    assert!(unsafe { exact_images_run(host.0) });
+    host.publish();
+    let h = host.session().images.producer.snapshot().header;
+    let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+    assert_eq!(
+        unsafe { acknowledge_host_commands(host.0, &ack, ptr::null_mut(), None) },
+        1
+    );
+}
+
+// UIKit answers a placement through the image publisher.
+#[cfg(all(exact_native, not(exact_host_appkit)))]
+#[test]
+fn image_placement_answers_and_gestures_follow_the_displayed_revision() {
+    let mut host = placement_host_with_tab(include_str!("placement.contract"));
+    let raw = host.0;
+
+    let snapshot = unsafe { snapshot::exact_snapshot_create() };
+    let present = |host: &mut Host| unsafe {
+        #[cfg(feature = "reports")]
+        let revision = exact_images_take_paired(host.0);
+        #[cfg(not(feature = "reports"))]
+        let revision = exact_images_take(host.0);
+        assert!(!revision.is_null(), "missing image publication");
+        assert!(snapshot::exact_snapshot_apply(snapshot, revision));
+        revision::exact_revision_release(revision);
+        let h = *snapshot::exact_snapshot_header(snapshot);
+        let ack = Acknowledgement::new(h.session, h.revision, h.generation);
+        assert!(exact_images_acknowledge(host.0, &ack));
+        let node = host.target("feed").node;
+        let item = snapshot::exact_snapshot_node(snapshot, node)
+            .as_ref()
+            .unwrap();
+        let list = Target::new(h.revision, node, item.generation);
+        let row = snapshot::exact_snapshot_row(
+            snapshot,
+            scene::Table::ScrollPlacement as u32,
+            node.into(),
+        );
+        (
+            h,
+            list,
+            row.cast::<scene::ScrollPlacement>().as_ref().copied(),
+        )
+    };
+    let (h, list, row) = present(&mut host);
+    assert!(row.is_none());
+    let shown = unsafe { exact_images_shown_identity(host.0) };
+    assert!(!shown.is_null());
+    unsafe { captured::exact_shown_identity_release(shown) };
+    skip_role_change(&mut host);
+    let notice = |target: Target| unsafe {
+        placed(
+            raw,
+            h.session,
+            h.generation,
+            &target,
+            0,
+            7,
+            0,
+            0.,
+            0.,
+            false,
+        )
+    };
+    assert!(notice(list));
+    assert!(unsafe { scroll(raw, h.session, &list, 600., 600., true) });
+    let append = host.target("append");
+    assert!(host.press(append));
+    assert!(notice(list), "rest must drain the earlier append");
+
+    let (h, list, row) = present(&mut host);
+    let row = row.expect("an append while pinned must follow the end");
+    assert_eq!((row.node, row.kind, row.input_epoch), (list.node, 0, 7));
+    assert_ne!(row.sequence, 0);
+    let answer = |target: Target| unsafe {
+        placed(
+            raw,
+            h.session,
+            h.generation,
+            &target,
+            row.sequence,
+            row.input_epoch,
+            row.run,
+            row.total.into(),
+            680.,
+            false,
+        )
+    };
+    let inner = host.session().images.inner_revision(h.revision).unwrap();
+    assert_ne!(inner, list.revision);
+    assert!(answer(Target::new(inner, list.node, list.generation)));
+    assert!(
+        unsafe { exact_images_take(host.0) }.is_null(),
+        "an unpublished image revision retired the row"
+    );
+    assert!(answer(Target::new(
+        list.revision,
+        list.node,
+        list.generation + 1
+    )));
+    assert!(
+        unsafe { exact_images_take(raw) }.is_null(),
+        "another mount retired the row"
+    );
+    assert!(answer(list));
+    assert!(present(&mut host).2.is_none(), "the answered row survived");
+    assert!(unsafe { exact_images_take(host.0) }.is_null());
+    unsafe { snapshot::exact_snapshot_free(snapshot) };
 }

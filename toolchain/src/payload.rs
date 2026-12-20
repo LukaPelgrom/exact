@@ -265,14 +265,11 @@ fn swift_metadata_matches(name: &str, bytes: &[u8], simulator: bool) -> bool {
     else {
         return false;
     };
-    let words: Vec<_> = flags.split_ascii_whitespace().collect();
-    let argument = |flag| {
-        let mut positions = words.iter().enumerate().filter(|(_, word)| **word == flag);
-        let (i, _) = positions.next()?;
-        if positions.next().is_some() {
-            return None;
-        }
-        words.get(i + 1).copied()
+    let argument = |flag: &str| {
+        let mut words = flags.split_ascii_whitespace();
+        words.find(|&word| word == flag)?;
+        let value = words.next()?;
+        (value != flag && !words.any(|word| word == flag)).then_some(value)
     };
     text.starts_with("// swift-interface-format-version: ")
         && argument("-module-name") == Some(module)
@@ -338,6 +335,29 @@ fn managed_command(rel: &str, target: &str) -> bool {
         && matches(&format!("rust/lib/rustlib/{target}/bin/{linker}"))
 }
 
+fn read_err(rel: &str, e: std::io::Error) -> Refusal {
+    bad(
+        rel,
+        format!("cannot read payload file: {e}"),
+        "check file permissions and retry packing",
+    )
+}
+
+fn read_prefix<const N: usize>(path: &Path, rel: &str) -> Result<([u8; N], usize)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| read_err(rel, e))?;
+    let (mut buf, mut filled) = ([0u8; N], 0usize);
+    while filled < N {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_err(rel, e)),
+        }
+    }
+    Ok((buf, filled))
+}
+
 fn verify_walk(
     component: Component,
     root: &Path,
@@ -354,17 +374,15 @@ fn verify_walk(
         )
     })?;
     let mut paths: Vec<_> = entries
-        .collect::<std::result::Result<Vec<_>, _>>()
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::result::Result<_, _>>()
         .map_err(|e| {
             bad(
                 &dir.display().to_string(),
                 format!("cannot list payload directory: {e}"),
                 "check directory permissions and retry packing",
             )
-        })?
-        .into_iter()
-        .map(|e| e.path())
-        .collect();
+        })?;
     paths.sort();
     for path in paths {
         let meta = fs::symlink_metadata(&path).map_err(|e| {
@@ -417,17 +435,13 @@ fn verify_walk(
                 "stage only regular files before packing",
             ));
         }
-        let bytes = fs::read(&path).map_err(|e| {
-            bad(
-                rel,
-                format!("cannot read payload file: {e}"),
-                "check file permissions and retry packing",
-            )
-        })?;
+        let read_all = || fs::read(&path).map_err(|e| read_err(rel, e));
         match component {
             Component::AndroidHost => {
-                if is_android_so_path(rel) || bytes.starts_with(b"\x7fELF") {
-                    verify_android_so(&bytes, rel)?;
+                let is_elf = is_android_so_path(rel)
+                    || matches!(read_prefix::<4>(&path, rel)?, (m, 4) if &m == b"\x7fELF");
+                if is_elf {
+                    verify_android_so(&read_all()?, rel)?;
                     checked.mobile += 1;
                 } else if !is_metadata_path(rel) {
                     return Err(bad(
@@ -439,8 +453,7 @@ fn verify_walk(
             }
             Component::IosHost => {
                 if !is_metadata_path(rel) {
-                    let is_ar = rel.ends_with(".a");
-                    verify_ios_binary(&bytes, rel, is_ar)?;
+                    verify_ios_binary(&read_all()?, rel, rel.ends_with(".a"))?;
                     checked.mobile += 1;
                 }
             }
@@ -457,9 +470,9 @@ fn verify_walk(
                     checked
                         .modules
                         .get_or_insert_default()
-                        .add(rel, &bytes, simulator)?;
+                        .add(rel, &read_all()?, simulator)?;
                 } else if rel == "apple/manifest.json" {
-                    checked.host = serde_json::from_slice(&bytes).ok();
+                    checked.host = serde_json::from_slice(&read_all()?).ok();
                 } else if rel.ends_with(".swiftmodule") || rel.ends_with(".swiftinterface") {
                     return Err(bad(
                         rel,
@@ -467,7 +480,7 @@ fn verify_walk(
                         REPACK,
                     ));
                 } else if !is_dev_host_metadata_path(rel) {
-                    verify_ios_unsigned_binary(&bytes, rel, simulator)?;
+                    verify_ios_unsigned_binary(&read_all()?, rel, simulator)?;
                     checked.mobile += 1;
                 }
             }
@@ -496,7 +509,13 @@ fn verify_walk(
                         "stage the executable with its execute bits set",
                     ));
                 }
-                if is_bin && (strict_host || windows || has_native_magic(&bytes)) {
+                if is_bin
+                    && (strict_host || windows || {
+                        let (magic, n) = read_prefix::<8>(&path, rel)?;
+                        has_native_magic(&magic[..n])
+                    })
+                {
+                    let bytes = read_all()?;
                     if windows
                         && path
                             .extension()
@@ -507,7 +526,7 @@ fn verify_walk(
                         verify_host_executable(&bytes, target, rel)?;
                     }
                 } else if component != Component::ManagedRust && is_android_so_path(rel) {
-                    verify_android_so(&bytes, rel)?;
+                    verify_android_so(&read_all()?, rel)?;
                 }
             }
             Component::Browser
@@ -635,12 +654,12 @@ fn parse_elf64_segments(
     Ok((loads, dynamic))
 }
 
-fn read_elf_dynamic_strings(
-    bytes: &[u8],
+fn read_elf_dynamic_strings<'a>(
+    bytes: &'a [u8],
     loads: &[LoadSeg],
     dyn_range: (usize, usize),
     path: &str,
-) -> Result<(Vec<String>, Vec<String>, bool)> {
+) -> Result<(Vec<&'a str>, Vec<&'a str>, bool)> {
     let fix = "relink without forbidden DT_RPATH/DT_RUNPATH or non-public libraries";
     let dyn_slice = &bytes[dyn_range.0..dyn_range.1];
     let mut strtab_vaddr: Option<u64> = None;
@@ -697,7 +716,7 @@ fn read_elf_dynamic_strings(
         .filter(|&end| end <= seg_file_end && end <= bytes.len() as u64)
         .ok_or_else(|| bad(path, "DT_STRTAB + DT_STRSZ exceeds PT_LOAD file range", fix))?;
     let strtab = &bytes[file_off as usize..str_end as usize];
-    let read_cstr = |off: u64| -> Result<String> {
+    let read_cstr = |off: u64| -> Result<&'a str> {
         let start = usize::try_from(off).map_err(|_| bad(path, "string offset overflow", fix))?;
         let tail = strtab
             .get(start..)
@@ -706,9 +725,7 @@ fn read_elf_dynamic_strings(
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| bad(path, "unterminated dynamic string", fix))?;
-        let text = std::str::from_utf8(&tail[..nul])
-            .map_err(|_| bad(path, "non-UTF-8 dynamic string", fix))?;
-        Ok(text.to_string())
+        std::str::from_utf8(&tail[..nul]).map_err(|_| bad(path, "non-UTF-8 dynamic string", fix))
     };
     let mut needed = Vec::with_capacity(needed_offs.len());
     for off in needed_offs {
@@ -740,7 +757,7 @@ pub fn verify_android_so(bytes: &[u8], path: &str) -> Result<()> {
         ));
     }
     for lib in &needed {
-        if !ANDROID_NDK_ALLOWED.contains(&lib.as_str()) {
+        if !ANDROID_NDK_ALLOWED.contains(lib) {
             return Err(bad(
                 path,
                 format!("Android shared object links disallowed DT_NEEDED '{lib}'"),
@@ -1199,4 +1216,28 @@ pub fn verify_host_executable(bytes: &[u8], target: &str, path: &str) -> Result<
         }
         Target::WindowsX64 => verify_windows_image(bytes, path, false),
     }
+}
+
+/// Check every file in an iOS signing inventory. A resource may not
+/// hide native code just by dropping its execute bit.
+pub fn unsigned_ios_file(path: &Path, code: bool) -> bool {
+    if code {
+        return fs::read(path)
+            .is_ok_and(|b| verify_ios_unsigned_binary(&b, "bundle", false).is_ok());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !path
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o111 == 0)
+        {
+            return false;
+        }
+    }
+    read_prefix::<8>(path, "bundle").is_ok_and(|(b, n)| {
+        !has_native_magic(&b[..n])
+            && !matches!(u32_be(&b, 0), Some(0xFEED_FACE | 0xCEFA_EDFE))
+            && !b.starts_with(b"#!")
+    })
 }

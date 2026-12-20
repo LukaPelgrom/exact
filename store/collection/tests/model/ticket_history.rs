@@ -24,12 +24,13 @@ fn removals_keep_the_maximum_until_the_oldest_capture_reaches_it() {
     let oldest = tickets.capture(ticket(1), span.clone()).unwrap();
     let next = tickets.capture(ticket(7), span).unwrap();
     let mut first = TicketEdits::default();
-    first.record(&tickets, 1, vec![1], 7);
-    first.record(&tickets, 1, vec![2], 9);
+    first.record(&tickets, 1, &[1], 7);
+    first.record(&tickets, 1, &[2], 5);
     first.publish(&mut tickets);
     let mut second = TicketEdits::default();
-    second.record(&tickets, 1, vec![2], 6);
-    second.record(&tickets, 1, vec![2], 8);
+    second.record(&tickets, 1, &[1], 6);
+    second.record(&tickets, 1, &[2], 9);
+    second.record(&tickets, 1, &[2], 8);
     second.publish(&mut tickets);
     assert_eq!(
         tickets.books[&1].removed,

@@ -151,6 +151,29 @@ macro_rules! entry {
     };
 }
 
+#[cfg(exact_canvas_images)]
+entry!(exact_account_view_image_sizes(v, records: *const exact_scene::NaturalImageSize, n: usize, arena: *const u8, len: usize) -> bool {
+    let sizes = match exact_apple_session::decode_image_sizes(records, n, arena, len) {
+        Ok(sizes) => sizes,
+        Err(why) => {
+            v.error = why.into();
+            return false;
+        }
+    };
+    let ok = v.verdict("report sizes for the shown image", |engine| engine.image_sizes(&sizes),
+        &[Verdict::Accepted, Verdict::Idle, Verdict::Dropped]);
+    v.prune();
+    if ok {
+        v.origin().woke();
+    }
+    ok
+});
+
+entry!(exact_account_view_development_sites(v, bytes: *const u8, len: usize) -> bool {
+    let table = if len == 0 { &[] } else { slice::from_raw_parts(bytes, len) };
+    v.call(|engine| engine.development_sites(table)).is_some()
+});
+
 entry!(exact_account_view_open(v, url: *const u8, len: usize) -> bool {
     v.call(|engine| {
         let url = read(url, len)?;
@@ -223,6 +246,15 @@ entry!(exact_account_view_take(v) -> *mut c_void {
     v.call(Engine::take_revision)
         .flatten()
         .map_or(std::ptr::null_mut(), |revision| Box::into_raw(Box::new(revision)).cast())
+});
+
+entry!(exact_account_view_take_delivery_check(v) -> bool {
+    let mount = v.mount;
+    v.origin().engine_for(mount).is_ok_and(|engine| engine.take_delivery_check())
+});
+
+entry!(exact_account_view_delivery_checked(v, status: u8, seq: u64, staged: bool) -> bool {
+    v.verdict("check the delivery state", |engine| engine.delivery_checked(status, seq, staged), &[Verdict::Accepted])
 });
 
 entry!(exact_account_view_take_haptics(v, context: *mut c_void, emit: exact_apple_session::HapticEmit) -> () {

@@ -92,6 +92,64 @@ internal class OwnerGate(threadName: String) : Executor {
     }
 }
 
+internal enum class DrainOutcome {
+    IDLE,
+    WITHHELD,
+    DELTA,
+}
+
+internal class OwnerSettleWaiter(
+    @JvmField var targetAckSeq: Long,
+    @JvmField var followUpAllowed: Boolean,
+    @JvmField val action: () -> Unit,
+)
+
+internal fun ArrayList<OwnerSettleWaiter>.takeReadyOnDelta(
+    settledFlightSeq: Long,
+    newFlightSeq: Long,
+): ArrayList<() -> Unit>? {
+    if (isEmpty() || settledFlightSeq <= 0L) return null
+    val ready = ArrayList<() -> Unit>(size)
+    var i = 0
+    while (i < size) {
+        val w = this[i]
+        if (w.targetAckSeq <= settledFlightSeq) {
+            if (w.followUpAllowed) {
+                // A cancel handler can close a dialog after acknowledgement. Wait for
+                // that publication once so unrelated updates cannot stall the callback.
+                w.targetAckSeq = newFlightSeq
+                w.followUpAllowed = false
+                i++
+            } else {
+                ready.add(w.action)
+                removeAt(i)
+            }
+        } else {
+            i++
+        }
+    }
+    return ready
+}
+
+internal fun ArrayList<OwnerSettleWaiter>.takeReadyOnNoDelta(
+    settledFlightSeq: Long,
+    idleNow: Boolean,
+): ArrayList<() -> Unit>? {
+    if (isEmpty()) return null
+    val ready = ArrayList<() -> Unit>(size)
+    var i = 0
+    while (i < size) {
+        val w = this[i]
+        if (idleNow || (settledFlightSeq > 0L && w.targetAckSeq <= settledFlightSeq)) {
+            ready.add(w.action)
+            removeAt(i)
+        } else {
+            i++
+        }
+    }
+    return ready
+}
+
 /** The handler always delivers. A pending frame may take the same results first. */
 internal class OwnerResults(private val wake: (Runnable) -> Unit) {
     @Volatile private var ready: Batch? = null
@@ -125,5 +183,31 @@ internal class OwnerResults(private val wake: (Runnable) -> Unit) {
 
     fun beforeDraw() {
         ready?.run()
+    }
+}
+
+// A withheld edit waits for the publication after the one already in flight.
+internal class FieldResults(private val destroyed: () -> Boolean) {
+    private val waiting = ArrayDeque<Result>(8)
+
+    inner class Result(
+        val targetSeq: Long,
+        private val generation: Int,
+        private val accepted: Boolean,
+        private val queued: Boolean,
+        private val onSettled: FieldSettlement,
+    ) : Runnable {
+        override fun run() {
+            if (destroyed()) return
+            if (targetSeq > 0L) waiting.addLast(this) else deliver()
+        }
+
+        fun deliver() = onSettled(generation, accepted, queued)
+    }
+
+    fun flushThrough(seq: Long) {
+        while (waiting.isNotEmpty() && waiting.first().targetSeq <= seq) {
+            waiting.removeFirst().deliver()
+        }
     }
 }

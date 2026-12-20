@@ -1,3 +1,6 @@
+#[path = "../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
 use exact_core::{
     codec::{FieldDesc, TypeDesc, WireKind},
     keyed::{KeyedEdit, RowBinding, RowSchema, Scalar},
@@ -361,5 +364,92 @@ fn skipped_tokens_validate_and_refused_ingestion_preserves_the_source() {
         assert_eq!(s.reader().get(first).unwrap().text, "old");
         assert!(s.effects().is_empty());
         assert!(s.take_revision().is_none());
+    }
+}
+
+#[test]
+fn inline_number_fast_path_and_unchanged_row_reuse_parity() {
+    const NUMS: &[FieldDesc] = &[
+        field(0, WireKind::I64, 8),
+        field(1, WireKind::Utf8, 256),
+        field(2, WireKind::Bytes, 16),
+    ];
+    let (mut s, p) = mount(NUMS);
+    let decoder = StreamingJsonDecoder::new(&["id", "title", "raw"], 128);
+    let body = br#"[
+        {"id": 123456789012345678, "title": "fast18", "raw": [0, 255]},
+        {"id": 9223372036854775807, "title": "i64max", "raw": []},
+        {"id": -9223372036854775808, "title": "i64min", "raw": [42]},
+        {"id": -0.0, "title": "neg-zero", "raw": [7]},
+        {"id": 10000000000000000000000000000000000e-33, "title": "spill-ten", "raw": [10]},
+        {"id": 1.50e2, "title": "scaled-150", "raw": [1, 2, 3]}
+    ]"#;
+    for bad in [
+        br#"[{"id": 9223372036854775808, "title": "hi", "raw": []}]"#.as_slice(),
+        br#"[{"id": -9223372036854775809, "title": "lo", "raw": []}]"#,
+        br#"[{"id": 1.25, "title": "frac", "raw": []}]"#,
+    ] {
+        assert!(decoder.decode(bad, s.collection(p).unwrap()).is_err());
+    }
+
+    let (receipt, _) = decoder.decode(body, s.collection(p).unwrap()).unwrap();
+    let expected_ids = [123_456_789_012_345_678i64, i64::MAX, i64::MIN, 0, 10, 150];
+    assert_eq!(receipt.edits.len(), expected_ids.len());
+    for (edit, &expected_id) in receipt.edits.iter().zip(&expected_ids) {
+        let KeyedEdit::Insert { fields, .. } = edit else {
+            panic!("expected Insert, got {edit:?}");
+        };
+        assert_eq!(fields[0], Scalar::I64(expected_id));
+    }
+    s.turn(|t| t.apply_keyed(receipt)).unwrap();
+    let rev = s.take_revision().unwrap();
+    s.acknowledge(rev.epoch).unwrap();
+
+    let text = std::str::from_utf8(body).unwrap();
+    let same_body = text.replace("-0.0", "0.00000000000000000000000000000000000");
+    let (same_receipt, _) = decoder
+        .decode(same_body.as_bytes(), s.collection(p).unwrap())
+        .unwrap();
+    assert!(same_receipt.edits.is_empty());
+
+    let updated = text.replace("i64max", "i64max-edited");
+    let (upd_receipt, _) = decoder
+        .decode(updated.as_bytes(), s.collection(p).unwrap())
+        .unwrap();
+    assert_eq!(upd_receipt.edits.len(), 1);
+    assert!(matches!(upd_receipt.edits[0], KeyedEdit::Update { .. }));
+}
+
+#[test]
+fn unchanged_rows_share_one_field_buffer() {
+    let (mut s, p) = mount(ROWS);
+    for (label, first, second, limit) in [
+        ("label", "", "", 1),
+        ("label", "first", "two", 2),
+        (
+            "a_field_name_longer_than_thirty_two_bytes",
+            "first",
+            "two",
+            2,
+        ),
+    ] {
+        let names = ["id", label, "count"];
+        let decoder = StreamingJsonDecoder::new(&names, 100);
+        let body = format!(
+            r#"[{{"id":1,"{label}":"{first}","count":123456789012345678}},{{"id":2,"{label}":"{second}","count":-5}}]"#
+        );
+        let decode = |s: &CoreSession| {
+            decoder
+                .decode(body.as_bytes(), s.collection(p).unwrap())
+                .unwrap()
+        };
+        let (initial, _) = decode(&s);
+        s.turn(|t| t.apply_keyed(initial)).unwrap();
+        let ((receipt, _), allocs, _, _) = allocations::measure(|| decode(&s));
+        assert!(receipt.edits.is_empty());
+        assert!(
+            allocs <= limit,
+            "{allocs} allocations on an unchanged reply"
+        );
     }
 }

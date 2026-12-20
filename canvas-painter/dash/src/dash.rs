@@ -1,7 +1,7 @@
 //! A pattern laid along a path as the browser's dash effect lays it (LLP
 //! 1187 D5): its arithmetic, its order and its comparisons.
 use crate::cursor::{Cursor, Held, Meter};
-use crate::measure::{Measured, tidy};
+use crate::measure::{Measured, Segment, teeny_of, tidy_with};
 use exact_canvas_painter::dashes::{Centreline, Pattern, Refusal, Stroke};
 use exact_gpu_painter::{Allowance, Contour, Exhausted, Point, Transform};
 
@@ -139,7 +139,10 @@ impl Dash {
         meter: &mut Meter,
     ) -> Result<Cuts, Refusal> {
         let start = self.phase(offset, meter)?;
-        let mut out = Cuts::default();
+        let mut out = Cuts {
+            teeny: teeny_of(frame.matrix),
+            ..Cuts::default()
+        };
         #[cfg(debug_assertions)]
         let before = meter.transitions();
         let rectangle = rectangle && contours.len() == 1;
@@ -200,12 +203,12 @@ impl Dash {
         let mut behind = closed;
         // The dash the last interval made, not yet a run: the held one may
         // join it.
-        let mut last: Option<Vec<Point>> = None;
+        let mut last: Option<Segment> = None;
         let (mut distance, mut interval) = (0f64, f64::from(start.left));
         while distance < length {
             meter.transition()?;
-            if let Some(points) = last.take() {
-                out.keep(points, frame);
+            if let Some(seg) = last.take() {
+                out.keep(seg, frame);
             }
             if on(index) && !behind {
                 last = Some(segment(distance, distance + interval, meter)?);
@@ -216,11 +219,17 @@ impl Dash {
             interval = f64::from(intervals.around(meter)?.copied().unwrap_or(0.));
         }
         match (last, held) {
-            (Some(mut points), Some(first)) => {
+            (Some(a), Some(Segment::Run(first))) => {
+                let mut points = a.into_vec();
                 points.extend_from_slice(first.get(1..).unwrap_or_default());
-                out.keep(points, frame);
+                let seg = match points[..] {
+                    [] => Segment::Empty,
+                    [p] => Segment::Dot(p),
+                    _ => Segment::Run(points),
+                };
+                out.keep(seg, frame);
             }
-            (Some(points), None) | (None, Some(points)) => out.keep(points, frame),
+            (Some(a), _) | (None, Some(a)) => out.keep(a, frame),
             (None, None) => {}
         }
         Ok(())
@@ -234,11 +243,9 @@ impl Dash {
             matrix: stroke.matrix,
             shift: stroke.shift,
         };
-        let cut = self.cuts(&contours, stroke.rectangle, stroke.offset, frame, meter)?;
-        Ok(Centreline {
-            runs: cut.runs,
-            dots: cut.dots,
-        })
+        let Cuts { runs, dots, .. } =
+            self.cuts(&contours, stroke.rectangle, stroke.offset, frame, meter)?;
+        Ok(Centreline { runs, dots })
     }
 }
 
@@ -246,6 +253,7 @@ impl Dash {
 struct Cuts {
     runs: Vec<Contour>,
     dots: Vec<Point>,
+    teeny: f32,
     #[cfg(debug_assertions)]
     events: usize,
 }
@@ -253,19 +261,21 @@ struct Cuts {
 impl Cuts {
     /// Keep a segment the measure gave: a run, or where it has no length
     /// the point of a cap.
-    fn keep(&mut self, mut points: Vec<Point>, frame: Frame) {
-        if let [p] = points[..] {
-            if frame.caps {
-                self.dots.push(p);
+    fn keep(&mut self, seg: Segment, frame: Frame) {
+        match seg {
+            Segment::Empty => {}
+            Segment::Dot(p) => {
+                if frame.caps {
+                    self.dots.push(p);
+                }
             }
-            return;
-        }
-        if !points.is_empty() {
-            tidy(&mut points, frame.matrix);
-            self.runs.push(Contour {
-                points,
-                closed: false,
-            });
+            Segment::Run(mut points) => {
+                tidy_with(&mut points, self.teeny);
+                self.runs.push(Contour {
+                    points,
+                    closed: false,
+                });
+            }
         }
     }
 }

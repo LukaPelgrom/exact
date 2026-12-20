@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-build = "../build.rs"
+build = "generator/build.rs"
 [lib]
 path = "../src/images.rs"
 [features]

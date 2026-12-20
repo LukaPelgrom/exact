@@ -8,6 +8,7 @@
 //! frame it presented. Every sample is at the later of the two.
 
 use super::{Engine, EngineError};
+use crate::animation::properties_in_mask;
 use crate::property::Property;
 
 impl Engine {
@@ -90,26 +91,24 @@ impl Engine {
         }
         self.start_clocks(frame, all);
         let mut started = Vec::new();
-        let nodes: Vec<u64> = if all {
-            self.animations.keys().copied().collect()
-        } else {
-            self.animating.iter().copied().collect()
-        };
-        for node in nodes {
-            let culled = self.culled.contains(&node);
-            let starts = self.animations.get(&node).is_some_and(|plays| {
-                plays.iter().any(|p| {
-                    (all || !(culled && !p.animation.end_time().is_finite()))
-                        && p.pending.is_some_and(|b| at(b).is_some())
-                })
-            });
-            if !starts {
-                continue;
+        let Self {
+            animations,
+            animating,
+            culled: culled_set,
+            clocks,
+            timelines,
+            dirty,
+            ..
+        } = self;
+        let mut start_node = |node: u64, plays: &mut [super::AnimationPlay]| {
+            let culled = culled_set.contains(&node);
+            if !plays.iter().any(|p| {
+                (all || !(culled && !p.animation.end_time().is_finite()))
+                    && p.pending.is_some_and(|b| at(b).is_some())
+            }) {
+                return;
             }
-            let clock_origin = self.clock_origin(node);
-            let Some(plays) = self.animations.get_mut(&node) else {
-                continue;
-            };
+            let clock_origin = clocks.origin(node, timelines);
             let mut any = false;
             for play in plays.iter_mut() {
                 if !all && culled && !play.animation.end_time().is_finite() {
@@ -129,17 +128,26 @@ impl Engine {
                 }
             }
             if any {
-                for play in self.animations[&node].iter() {
-                    if culled && !play.animation.end_time().is_finite() {
-                        continue;
-                    }
-                    for p in play.animation.keyframes.properties() {
-                        self.dirty.insert((node, p));
-                    }
+                let mask = super::animate::plays_mask(plays, culled);
+                for p in properties_in_mask(mask) {
+                    dirty.insert((node, p));
                 }
-                self.schedule_animations(node);
                 started.push(node);
             }
+        };
+        if all {
+            for (&node, plays) in animations.iter_mut() {
+                start_node(node, plays);
+            }
+        } else {
+            for &node in animating.iter() {
+                if let Some(plays) = animations.get_mut(&node) {
+                    start_node(node, plays);
+                }
+            }
+        }
+        for &node in &started {
+            self.schedule_animations(node);
         }
         // Values an earlier seek cached are behind the frame: sample again.
         self.advance(self.now)?;

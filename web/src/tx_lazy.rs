@@ -9,7 +9,8 @@
 //! compact synchronous capture-phase Wake-Up Door preserves 0-RTT inline delivery (zero extra
 //! HTTP requests on Safari/4G) while eliminating cold load JS execution and waking
 //! synchronously on the first user gesture (or settled pre-launched route request).
-use crate::{census::Census, plan::Plan};
+use crate::control_emission::pick;
+use crate::{census::Census, plan::Plan, resource::range_rows::plain_label};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,10 +24,149 @@ const MIN_LAZY_SCRIPT_BYTES: usize = 24_000;
 const SHARED_EXTERNAL_MIN_BYTES: usize = 48_000;
 const SHARED_EXTERNAL_MIN_DOCS: usize = 4;
 
+/// Offsets within an activation. The session and early removal are relative to
+/// the root declaration. Tail offsets count back from the end of the IIFE body,
+/// so edits to the view between the session and startup move neither anchor.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Boot {
+    pub cold: bool,
+    // Bytes after the split marker, then after its loader once the shim is installed.
+    pub split: Option<usize>,
+    pub launch: bool,
+    pub rows: crate::projection::nodes::LiveRows,
+    pub writer: crate::region_tx::Writer,
+    pub root: usize,
+    pub remove: Option<usize>,
+    pub tail_remove: Option<usize>,
+    pub session: usize,
+    pub session_len: usize,
+    // The initializer is relative to the session. Its URL read is relative to the initializer.
+    pub nav: Option<usize>,
+    pub nav_len: usize,
+    pub wrapped_shape: bool,
+    pub address: usize,
+    pub links: usize,
+    pub startup: Option<usize>,
+}
+
+impl Boot {
+    pub fn extend_tail(&mut self, len: usize) {
+        if let Some(at) = &mut self.startup {
+            *at += len;
+        }
+        if let Some(at) = &mut self.split {
+            *at += len;
+        }
+        self.extend_tail_removal(len);
+    }
+
+    pub fn extend_tail_removal(&mut self, len: usize) {
+        if let Some(at) = &mut self.tail_remove {
+            *at += len;
+        }
+    }
+
+    fn nav_span(self) -> Option<NavSpan> {
+        let expr_start = self.root + self.session + self.nav?;
+        Some(NavSpan {
+            expr_start,
+            expr_end: expr_start + self.nav_len,
+            wrapped_shape: self.wrapped_shape,
+            address: self.address,
+        })
+    }
+
+    pub fn body(self, raw: &str, external: bool) -> Option<String> {
+        fn remove(body: &mut String, at: usize, expected: &str) -> Option<()> {
+            body.get(at..)?.strip_prefix(expected)?;
+            body.replace_range(at..at + expected.len(), "");
+            Some(())
+        }
+        const REMOVE: &str = "document.currentScript.remove();";
+        let mut body = raw.to_owned();
+        if let Some(distance) = self.startup {
+            let at = raw.len().checked_sub(distance)?;
+            raw.get(at..)?.strip_prefix("!startupBoundary(activate)")?;
+            body.insert_str(at, "_s||");
+        }
+        if let Some(distance) = self.tail_remove {
+            let at = raw.len().checked_sub(distance)?;
+            remove(&mut body, at, REMOVE)?;
+        }
+        let start = self.root + self.session;
+        let end = start + self.session_len;
+        if let Some(span) = self.nav_span() {
+            let expr = raw.get(span.expr_start..span.expr_end)?;
+            expr.get(span.address..)?.strip_prefix("routeAddress()")?;
+            let replacement = if external {
+                if span.wrapped_shape {
+                    "routeShape(r._ir(initUrl))"
+                } else {
+                    "r._ir(initUrl)"
+                }
+                .into()
+            } else {
+                span.initializer(raw)
+            };
+            let restore =
+                raw.get(span.expr_end..end)?
+                    .replacen("===routeAddress()", "===initUrl", 1);
+            body.replace_range(span.expr_start..end, &(replacement + &restore));
+        } else if self.session_len != 0 {
+            let mut session = raw
+                .get(start..end)?
+                .replacen("routeURL(routeAddress(),true)", "routeURL(initUrl,true)", 1)
+                .replacen("===routeAddress()", "===initUrl", 1);
+            if self.links != 0 {
+                capture(
+                    &mut session,
+                    "currententrychange",
+                    "firstEntry",
+                    "({navigationType",
+                )?;
+            }
+            body.replace_range(start..end, &session);
+        }
+        if let Some(offset) = self.remove {
+            remove(&mut body, self.root + offset, REMOVE)?;
+        }
+        remove(
+            &mut body,
+            self.root,
+            "const r=document.currentScript.parentElement;",
+        )?;
+        Some(body)
+    }
+}
+
+// A listener installed during dispatch can miss the event that woke the session.
+fn capture(template: &mut String, event: &str, handler: &str, signature: &str) -> Option<()> {
+    let listener = format!("navigation.addEventListener('{event}',");
+    let hook = format!("{listener}{signature}");
+    let at = template.find(&hook)?;
+    template.replace_range(
+        at..at + listener.len(),
+        &format!("let {handler};{listener}{handler}="),
+    );
+    Some(())
+}
+
 struct NavSpan {
     expr_start: usize,
     expr_end: usize,
     wrapped_shape: bool,
+    address: usize,
+}
+
+impl NavSpan {
+    fn initializer(&self, raw: &str) -> String {
+        let mut expr = raw[self.expr_start..self.expr_end].to_owned();
+        expr.replace_range(
+            self.address..self.address + "routeAddress()".len(),
+            "initUrl",
+        );
+        expr
+    }
 }
 
 struct Candidate {
@@ -39,6 +179,7 @@ struct Candidate {
     raw_hash: [u8; 32],
     nav_span: Option<NavSpan>,
     is_startup: bool,
+    boot: Boot,
 }
 
 enum BuiltWrap {
@@ -68,10 +209,13 @@ pub(crate) fn maybe_wrap_documents(
     let mut candidates = Vec::new();
     let mut shared_counts: HashMap<[u8; 32], usize> = HashMap::new();
     for file in document_files {
-        let Some(bytes) = files.get(file) else {
+        let Some(&boot) = census.boots.get(file).filter(|b| b.cold) else {
             continue;
         };
-        let Ok(html) = std::str::from_utf8(bytes) else {
+        let Some(html) = files
+            .get(file)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
             continue;
         };
         // Use the same large-range cutoff, counting only this site's
@@ -80,7 +224,7 @@ pub(crate) fn maybe_wrap_documents(
             let key = format!(r#"<button data-k="n{id}""#);
             html.matches(&key).nth(47).is_some()
         });
-        let Some(cand) = analyze_document(plan, file, html, repeated) else {
+        let Some(cand) = analyze_document(plan, file, html, repeated, boot) else {
             continue;
         };
         if !cand.is_startup {
@@ -91,14 +235,8 @@ pub(crate) fn maybe_wrap_documents(
     if candidates.is_empty() {
         return;
     }
-    let kept_prefix = if !crate::web_keep::eligible_indices(plan, census).is_empty() {
-        Some(format!(
-            "exact:kept:v1:{}:",
-            crate::web_keep::plan_digest12(plan)
-        ))
-    } else {
-        None
-    };
+    let kept_prefix = (!crate::web_keep::eligible_indices(plan, census).is_empty())
+        .then(|| format!("exact:kept:v1:{}:", crate::web_keep::plan_digest12(plan)));
     let mut built: HashMap<([u8; 32], bool, bool), Option<BuiltWrap>> = HashMap::new();
     let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
     let mut emitted_external: BTreeSet<String> = BTreeSet::new();
@@ -109,29 +247,9 @@ pub(crate) fn maybe_wrap_documents(
         let external = cand.is_startup || shared;
         let html = std::str::from_utf8(files.get(&cand.file).unwrap()).unwrap();
         let raw_body = &html[cand.body_start..cand.body_end];
-        let param_nav = external && cand.nav_span.is_some();
         let key = (cand.raw_hash, cand.is_startup, external);
         let entry = built.entry(key).or_insert_with(|| {
-            let body = if let (true, Some(span)) = (param_nav, &cand.nav_span) {
-                let mut norm = String::with_capacity(raw_body.len());
-                norm.push_str(&raw_body[..span.expr_start]);
-                norm.push_str(if span.wrapped_shape {
-                    "routeShape(r._ir(initUrl))"
-                } else {
-                    "r._ir(initUrl)"
-                });
-                norm.push_str(&raw_body[span.expr_end..]);
-                std::borrow::Cow::Owned(norm)
-            } else {
-                std::borrow::Cow::Borrowed(raw_body)
-            };
-            build_wrap_payload(
-                &body,
-                cand.is_startup,
-                external,
-                kept_prefix.as_deref(),
-                plan.router.is_some(),
-            )
+            build_wrap_payload(raw_body, cand.boot, external, kept_prefix.as_deref(), plan)
         });
         let Some(payload) = entry.as_ref() else {
             continue;
@@ -143,24 +261,15 @@ pub(crate) fn maybe_wrap_documents(
                 js_bytes,
             } => {
                 let nav_init = cand.nav_span.as_ref().map(|span| {
-                    let expr = &raw_body[span.expr_start..span.expr_end];
+                    let expr = span.initializer(raw_body);
                     let inner = if span.wrapped_shape {
                         &expr["routeShape(".len()..expr.len() - 1]
                     } else {
-                        expr
+                        &expr
                     };
-                    inner.replace("routeAddress()", "initUrl")
+                    inner.to_owned()
                 });
-                let wrapped = apply_external_wrap(
-                    html,
-                    cand.script_start,
-                    cand.body_start,
-                    cand.body_end,
-                    cand.script_end,
-                    boot_path,
-                    sri,
-                    nav_init.as_deref(),
-                );
+                let wrapped = apply_external_wrap(html, &cand, boot_path, sri, nav_init.as_deref());
                 pending.push((cand.file, wrapped.into_bytes()));
                 if emitted_external.insert(boot_path.clone()) {
                     pending.push((boot_path.clone(), js_bytes.clone()));
@@ -169,15 +278,21 @@ pub(crate) fn maybe_wrap_documents(
             BuiltWrap::Inline { door_body } => {
                 let mut out = String::with_capacity(html.len() + 1024);
                 out.push_str(&html[..cand.body_start]);
+                // The cold patch adopts these buttons by position and assigns
+                // their full keys before the first input reaches the app.
+                for &id in &census.shared_buttons {
+                    let site = exact_plan::NodesId(id as u32);
+                    if plain_label(plan, site, "button").is_some_and(|l| l.fixed) {
+                        out = out.replace(&format!(r#"<button data-k="n{id}""#), "<button");
+                    }
+                }
                 out.push_str(door_body);
                 out.push_str(&html[cand.body_end..]);
                 pending.push((cand.file, out.into_bytes()));
             }
         }
     }
-    for (path, bytes) in pending {
-        files.insert(path, bytes);
-    }
+    files.extend(pending);
 }
 
 fn eligible_plan(plan: &Plan, options: &crate::Build, census: &Census) -> bool {
@@ -186,7 +301,8 @@ fn eligible_plan(plan: &Plan, options: &crate::Build, census: &Census) -> bool {
         && census.embed.is_none()
         && !census.edit_only
         && !census.split_regions
-        && !crate::routes::visit_state(plan)
+        // A sign-in or sign-out press needs a confirmed login at dispatch.
+        && !crate::admission::auth::declared(plan)
         && all_timers_cold_off(plan)
         && plan.module_events.is_empty()
         && plan.tools.is_empty()
@@ -234,51 +350,28 @@ fn all_timers_cold_off(plan: &Plan) -> bool {
     })
 }
 
-fn find_nav_init_span(raw_body: &str) -> Option<NavSpan> {
-    const PREFIX: &str = "let nav=";
-    const SUFFIX: &str = ";if(start.router";
-    let start = raw_body.find(PREFIX)?;
-    let expr_start = start + PREFIX.len();
-    let rel_end = raw_body[expr_start..].find(SUFFIX)?;
-    let expr_end = expr_start + rel_end;
-    let expr = &raw_body[expr_start..expr_end];
-    if raw_body[expr_end..].contains(PREFIX) {
-        return None;
-    }
-    let wrapped_shape = expr.starts_with("routeShape({") && expr.ends_with("})");
-    if !wrapped_shape && !(expr.starts_with('{') && expr.ends_with('}')) {
-        return None;
-    }
-    Some(NavSpan {
-        expr_start,
-        expr_end,
-        wrapped_shape,
-    })
-}
-
-fn analyze_document(plan: &Plan, file: &str, html: &str, repeated: bool) -> Option<Candidate> {
+fn analyze_document(
+    plan: &Plan,
+    file: &str,
+    html: &str,
+    repeated: bool,
+    boot: Boot,
+) -> Option<Candidate> {
     let (script_start, body_start, body_end, script_end) = find_main_iife_span(html)?;
     let raw_body = &html[body_start..body_end];
+    let is_startup = boot.startup.is_some() && boot.launch;
     if raw_body.len() < MIN_LAZY_SCRIPT_BYTES && !repeated
-        || !raw_body.contains("coldPatch=true")
-        || !raw_body.contains("const r=document.currentScript.parentElement;")
-        || html.contains("data-exact-height-target")
-        || raw_body.contains("r._focus")
-        || html.contains("data-exact-viewport")
+        || !plan.resources.is_empty() && !is_startup
     {
         return None;
     }
-    let is_startup = raw_body.contains("!startupBoundary(activate))activate();");
-    if !plan.resources.is_empty() && !(is_startup && html.contains("data-exact-route-requests")) {
-        return None;
-    }
-    let nav_span = find_nav_init_span(raw_body);
+    let nav_span = boot.nav_span();
     let mut hasher = Sha256::new();
     if let Some(span) = &nav_span {
-        hasher.update(&raw_body.as_bytes()[..span.expr_start]);
+        hasher.update(raw_body.as_bytes().get(..span.expr_start)?);
         hasher.update(b"\0EXACT_NAV_INIT\0");
         hasher.update([u8::from(span.wrapped_shape)]);
-        hasher.update(&raw_body.as_bytes()[span.expr_end..]);
+        hasher.update(raw_body.as_bytes().get(span.expr_end..)?);
     } else {
         hasher.update(raw_body.as_bytes());
     }
@@ -291,58 +384,26 @@ fn analyze_document(plan: &Plan, file: &str, html: &str, repeated: bool) -> Opti
         raw_len: raw_body.len(),
         raw_hash: hasher.finalize().into(),
         nav_span,
+        boot,
         is_startup,
     })
 }
 
 fn build_wrap_payload(
     raw_body: &str,
-    is_startup: bool,
+    boot: Boot,
     external: bool,
     kept_prefix: Option<&str>,
-    routed: bool,
+    plan: &Plan,
 ) -> Option<BuiltWrap> {
-    let mut boot_body = raw_body
-        .replacen("const r=document.currentScript.parentElement;", "", 1)
-        .replacen("document.currentScript.remove();", "", 1)
-        .replacen("routeURL(routeAddress(),true)", "routeURL(initUrl,true)", 1)
-        .replacen("===routeAddress()", "===initUrl", 1);
-    if let Some(span) = find_nav_init_span(&boot_body) {
-        let replaced =
-            boot_body[span.expr_start..span.expr_end].replace("routeAddress()", "initUrl");
-        boot_body.replace_range(span.expr_start..span.expr_end, &replaced);
-    }
-    if boot_body.contains("document.currentScript") {
-        return None;
-    }
-
-    if is_startup {
-        boot_body = boot_body.replacen(
-            "!startupBoundary(activate))activate();",
-            "_s||!startupBoundary(activate))activate();",
-            1,
-        );
-    }
-
-    let ret_tail = if boot_body.contains("function regionRunLink(")
-        && boot_body.contains("function regionEntryChange(")
-    {
+    let is_startup = boot.startup.is_some();
+    let mut boot_body = boot.body(raw_body, external)?;
+    let ret_tail = if boot.nav.is_some() {
         "return {rl:regionRunLink,ec:regionEntryChange};"
-    } else if boot_body.contains("function routeInput(") {
-        // A listener installed during dispatch can miss the event that woke the session.
-        // Give that event to the same handlers that own subsequent links and traversals.
-        for (event, handler, signature) in [
-            ("navigate", "firstLink", "event=>{"),
-            ("currententrychange", "firstEntry", "({navigationType"),
-        ] {
-            let listener = format!("navigation.addEventListener('{event}',");
-            let hook = format!("{listener}{signature}");
-            let (before, after) = boot_body.split_once(&hook)?;
-            if after.contains(&hook) {
-                return None;
-            }
-            boot_body = format!("{before}let {handler};{listener}{handler}={signature}{after}");
-        }
+    } else if boot.links != 0 {
+        let mut links = boot_body.split_off(boot_body.len() - boot.links);
+        capture(&mut links, "navigate", "firstLink", "event=>{")?;
+        boot_body.push_str(&links);
         "return {nav(e){routeCapture(e);firstLink(e);},ec:firstEntry};"
     } else {
         "return {};"
@@ -351,11 +412,10 @@ fn build_wrap_payload(
 
     // A reload or a return after eviction must restore the entry before a
     // traversal can move the browser to another record.
-    let resume = if routed {
-        "if(!aw&&(nv?nv.currentEntry?.getState()?.router:history.state?.router))wake();"
-    } else {
-        ""
-    };
+    let resume = pick(
+        plan.router.is_some(),
+        "if(!aw&&(nv?nv.currentEntry?.getState()?.router:history.state?.router))wake();",
+    );
     if external {
         let kept_wake = match kept_prefix {
             Some(prefix) if is_startup => format!(
@@ -363,31 +423,21 @@ fn build_wrap_payload(
             ),
             _ => String::new(),
         };
-        let settle_hook = if is_startup {
-            if kept_wake.is_empty() {
-                "r._eac?.abort();const eq=r._eq?.splice(0)||[];delete r._eq;delete r._eac;\
-const ed=r._ed;delete r._ed;if(ed)for(const n of ed)dirty.add(n);\
-for(const it of eq)q.push(it);if(eq.length||dirty.size)wake();\
-else r.exactLaunchScript?.exactLaunch?.onSettled?.(wake);"
-                    .to_owned()
-            } else {
-                format!(
-                    "r._eac?.abort();const eq=r._eq?.splice(0)||[];delete r._eq;delete r._eac;\
-const ed=r._ed;delete r._ed;if(ed)for(const n of ed)dirty.add(n);\
-for(const it of eq)q.push(it);{kept_wake}if(hk||eq.length||dirty.size)wake();\
-else r.exactLaunchScript?.exactLaunch?.onSettled?.(wake);"
-                )
-            }
-        } else {
+        let kept_check = if kept_wake.is_empty() { "" } else { "hk||" };
+        let on_settle = pick(
+            is_startup,
+            "else r.exactLaunchScript?.exactLaunch?.onSettled?.(wake);",
+        );
+        let settle_hook = format!(
             "r._eac?.abort();const eq=r._eq?.splice(0)||[];delete r._eq;delete r._eac;\
 const ed=r._ed;delete r._ed;if(ed)for(const n of ed)dirty.add(n);\
-for(const it of eq)q.push(it);if(eq.length||dirty.size)wake();"
-                .to_owned()
-        };
+for(const it of eq)q.push(it);{kept_wake}if({kept_check}eq.length||dirty.size)wake();{on_settle}{resume}"
+        );
         let ext_body = build_lazy_door_body(
             "const r=document.body,iu=location.pathname+location.search;",
             &boot_body,
-            &format!("{settle_hook}{resume}"),
+            &settle_hook,
+            plan,
         );
         let ext_src = format!("(()=>{{{ext_body}}})();");
         let boot_path = format!(
@@ -406,17 +456,14 @@ for(const it of eq)q.push(it);if(eq.length||dirty.size)wake();"
         "const s=document.currentScript,r=s.parentElement,iu=location.pathname+location.search;s.remove();",
         &boot_body,
         resume,
+        plan,
     );
     Some(BuiltWrap::Inline { door_body })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_external_wrap(
     html: &str,
-    script_start: usize,
-    body_start: usize,
-    body_end: usize,
-    script_end: usize,
+    cand: &Candidate,
     boot_path: &str,
     sri: &str,
     nav_init: Option<&str>,
@@ -428,33 +475,28 @@ if(!t||t.disabled||t.closest('a'))return;e.preventDefault();e.stopPropagation();
 r.addEventListener('submit',e=>{if(!e.target)return;e.preventDefault();e.stopPropagation();q.push([1,e.target,e]);},sig);\
 const mk=e=>{if(e.target?.matches?.('input,textarea,select'))d.add(e.target);};\
 r.addEventListener('input',mk,sig);r.addEventListener('change',mk,sig);";
-    let nav_extra = nav_init.map_or(0, |s| s.len() + 24);
-    let mut out = String::with_capacity(html.len() - (script_end - script_start) + 896 + nav_extra);
-    let head_prefix = &html[..body_start];
-    if let Some(head_close) = head_prefix.rfind("</head>") {
-        out.push_str(&head_prefix[..head_close]);
-        out.push_str("<link rel=\"preload\" as=\"script\" fetchpriority=\"high\" href=\"/");
-        out.push_str(boot_path);
-        out.push_str("\" integrity=\"");
-        out.push_str(sri);
-        out.push_str("\">");
-        out.push_str(&head_prefix[head_close..]);
+    use std::fmt::Write;
+    let removed = cand.script_end - cand.script_start;
+    let mut out = String::with_capacity(html.len() - removed + 920 + nav_init.map_or(0, str::len));
+    let head = &html[..cand.body_start];
+    if let Some(close) = head.rfind("</head>") {
+        out.push_str(&head[..close]);
+        write!(out, r#"<link rel="preload" as="script" fetchpriority="high" href="/{boot_path}" integrity="{sri}">"#).unwrap();
+        out.push_str(&head[close..]);
     } else {
-        out.push_str(head_prefix);
+        out.push_str(head);
     }
     out.push_str(capture_door);
     if let Some(init) = nav_init {
-        out.push_str("r._ir=initUrl=>(");
-        out.push_str(init);
-        out.push_str(");");
+        write!(out, "r._ir=initUrl=>({init});").unwrap();
     }
-    out.push_str(&html[body_end..script_end]);
-    out.push_str("<script defer src=\"/");
-    out.push_str(boot_path);
-    out.push_str("\" integrity=\"");
-    out.push_str(sri);
-    out.push_str("\"></script>");
-    out.push_str(&html[script_end..]);
+    out.push_str(&html[cand.body_end..cand.script_end]);
+    write!(
+        out,
+        r#"<script defer src="/{boot_path}" integrity="{sri}"></script>"#
+    )
+    .unwrap();
+    out.push_str(&html[cand.script_end..]);
     out
 }
 
@@ -463,13 +505,13 @@ pub(crate) fn wrap_document(
     plan: &Plan,
     html: &str,
 ) -> Option<(String, Option<(String, Vec<u8>)>)> {
-    let cand = analyze_document(plan, "", html, false)?;
+    let cand = analyze_document(plan, "", html, false, fixture_boot(html))?;
     let payload = build_wrap_payload(
         &html[cand.body_start..cand.body_end],
-        cand.is_startup,
+        cand.boot,
         cand.is_startup,
         None,
-        plan.router.is_some(),
+        plan,
     )?;
     match payload {
         BuiltWrap::External {
@@ -477,16 +519,7 @@ pub(crate) fn wrap_document(
             sri,
             js_bytes,
         } => {
-            let out = apply_external_wrap(
-                html,
-                cand.script_start,
-                cand.body_start,
-                cand.body_end,
-                cand.script_end,
-                &boot_path,
-                &sri,
-                None,
-            );
+            let out = apply_external_wrap(html, &cand, &boot_path, &sri, None);
             Some((out, Some((boot_path, js_bytes))))
         }
         BuiltWrap::Inline { door_body } => {
@@ -499,29 +532,60 @@ pub(crate) fn wrap_document(
     }
 }
 
-fn find_main_iife_span(html: &str) -> Option<(usize, usize, usize, usize)> {
-    const OPEN: &str = "<script>(()=>{";
-    const CLOSE: &str = "})();</script>";
-    let mut best: Option<(usize, usize, usize, usize)> = None;
-    let mut cursor = 0usize;
-    while let Some(rel_open) = html[cursor..].find(OPEN) {
-        let script_start = cursor + rel_open;
-        let body_start = script_start + OPEN.len();
-        let Some(rel_close) = html[body_start..].find(CLOSE) else {
-            break;
-        };
-        let body_end = body_start + rel_close;
-        let script_end = body_end + CLOSE.len();
-        if best.is_none_or(|(_, bs, be, _)| (body_end - body_start) > (be - bs)) {
-            best = Some((script_start, body_start, body_end, script_end));
-        }
-        cursor = script_end;
+#[cfg(test)]
+pub(crate) fn fixture_boot(html: &str) -> Boot {
+    let (_, start, end, _) = find_main_iife_span(html).unwrap();
+    let body = &html[start..end];
+    let root = body
+        .find("const r=document.currentScript.parentElement;")
+        .unwrap();
+    let nav = body.find("let nav=").map(|i| i + "let nav=".len());
+    Boot {
+        cold: true,
+        launch: true,
+        root,
+        remove: body
+            .find("document.currentScript.remove();")
+            .map(|i| i - root),
+        startup: body.find("!startupBoundary(").map(|i| body.len() - i),
+        nav: nav.map(|i| i - root),
+        wrapped_shape: body.contains("let nav=routeShape("),
+        address: nav.map_or(0, |i| body[i..].find("routeAddress()").unwrap()),
+        nav_len: nav.map_or(0, |i| body.find(";if(start.router").unwrap() - i),
+        session_len: if nav.is_some() { body.len() - root } else { 0 },
+        split: body
+            .find(crate::tx_wake::inline_loader())
+            .map(|at| body.len() - at - crate::tx_wake::inline_loader().len()),
+        ..Default::default()
     }
-    best
 }
 
-fn build_lazy_door_body(root_init: &str, boot_body: &str, settle_hook: &str) -> String {
+pub(crate) fn find_main_iife_span(html: &str) -> Option<(usize, usize, usize, usize)> {
+    const OPEN: &str = "<script>(()=>{";
+    const CLOSE: &str = "})();</script>";
+    let script_start = html.rfind(OPEN)?;
+    let body_start = script_start + OPEN.len();
+    let body_end = body_start + html[body_start..].find(CLOSE)?;
+    Some((script_start, body_start, body_end, body_end + CLOSE.len()))
+}
+
+fn build_lazy_door_body(
+    root_init: &str,
+    boot_body: &str,
+    settle_hook: &str,
+    plan: &Plan,
+) -> String {
+    let click = crate::active::events::replay_click(plan.takes_mouse_record());
+    let external = crate::routes::external_guard(plan, "a");
+    let warm = crate::routes::external_guard(plan, "e.target?.closest?.('a')");
+    // Window capture can install the document listener before this same key reaches it.
+    let keydown = match crate::events::root_capture(plan) {
+        true if warm.is_empty() => "on(self,'keydown',wake);".into(),
+        true => format!("on(self,'keydown',e=>{{{warm}wake();}});"),
+        false => format!("on(r,'keydown',e=>{{{warm}if(e.key==='Enter'||e.key===' '||e.key.startsWith('Arrow'))wake();}});"),
+    };
     let head = format!("{root_init}function _boot(_s,initUrl){{");
+    let native = crate::routes::NATIVE_LINK;
     let tail = format!(
         "}}let api,aw=0;const dirty=new Set(),q=[],ac=new AbortController(),sig={{capture:1,signal:ac.signal}},\
 on=(t,e,f)=>t.addEventListener(e,f,sig),\
@@ -534,11 +598,11 @@ for(const[n,v]of vs){{if(!r.contains(n))continue;\
 if(n.type==='checkbox'||n.type==='radio'){{if(n.checked!==v)n.checked=v;if(n.model!==v)ev(n,'change');}}\
 else{{if(n.value!==v)n.value=v;if(n.model!==v)ev(n,n.localName==='select'?'change':'input');}}}}\
 for(const[k,t,e]of q.splice(0)){{if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
-if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t.click();}}\
+if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t.{click};}}\
 return api;}}\
-on(r,'pointerdown',e=>{{if(e.target?.closest?.('a,'+btn+','+inp+',label'))wake();}});\
+on(r,'pointerdown',e=>{{{warm}if(e.target?.closest?.('a,'+btn+','+inp+',label'))wake();}});\
 on(r,'focusin',e=>{{if(e.target?.matches?.(inp))wake();}});\
-on(r,'keydown',e=>{{if(e.key==='Enter'||e.key===' '||e.key.startsWith('Arrow'))wake();}});\
+{keydown}\
 const mk=e=>{{const t=e.target;if(t?.matches?.(inp)){{dirty.add(t);wake();}}}};\
 on(r,'input',mk);on(r,'change',mk);\
 on(r,'click',e=>{{const t=e.target?.closest?.(btn);if(!t||t.disabled||t.closest('a'))return;e.preventDefault();e.stopPropagation();q.push([0,t,e]);wake();}});\
@@ -546,24 +610,20 @@ on(r,'submit',e=>{{if(!e.target)return;e.preventDefault();e.stopPropagation();q.
 const nv=globalThis.navigation;\
 if(nv){{\
 on(nv,'navigate',e=>{{if(aw||!r.isConnected||!e.canIntercept||e.hashChange||e.downloadRequest!==null||!/^push|replace$/.test(e.navigationType))return;\
-const a=e.sourceElement?.closest('a');if(a?.matches('[target],[download]'))return;\
-const u=new URL(e.destination.url);if(u.origin!==location.origin)return;\
+const a=e.sourceElement?.closest('a');if(a?.matches('{native}'))return;\
+const u=new URL(e.destination.url);if(u.origin!==location.origin)return;{external}\
 const b=wake();if(b.nav)return b.nav(e);if(b.rl)e.intercept({{focusReset:'manual',scroll:'manual',handler:()=>b.rl(e,u,a)}});}});\
 on(nv,'currententrychange',e=>{{if(!aw&&e.navigationType==='traverse')wake().ec?.(e);}});\
 }}else on(self,'popstate',()=>{{if(!aw)wake().ec?.({{navigationType:'traverse'}});}});\
 {settle_hook}"
     );
-    let mut out = String::with_capacity(head.len() + boot_body.len() + tail.len());
-    out.push_str(&head);
-    out.push_str(boot_body);
-    out.push_str(&tail);
-    out
+    [head.as_str(), boot_body, &tail].concat()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build, Build};
+    use crate::{build, tests::options};
 
     #[test]
     fn seeded_tx_lazy_door_wraps_large_cold_patch_and_skips_small_apps() {
@@ -634,12 +694,7 @@ component App
         )
         .unwrap();
         std::fs::write(dir.join("app.contract"), src).unwrap();
-        let built = build(&Build {
-            app: dir.clone(),
-            out: out_dir.clone(),
-            development: false,
-            fragment: None,
-        });
+        let built = build(&options(&dir, &out_dir));
         assert_eq!(built.exit_code, 0, "{:?}", built.findings);
         let html = std::fs::read_to_string(out_dir.join("index.html")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -670,6 +725,7 @@ component App
         let wired = crate::tx_patch::wire_cold_patch(
             dom.to_owned(),
             true,
+            false,
             false,
             None,
             "",
@@ -734,13 +790,8 @@ let coldPatch=true;",
         )
         .unwrap();
         let plan = Plan::new(&compiled);
-        let opts = Build {
-            app: std::path::PathBuf::from("."),
-            out: std::path::PathBuf::from("out"),
-            development: false,
-            fragment: None,
-        };
-        let census = Census::default();
+        let opts = options(".".as_ref(), "out".as_ref());
+        let mut census = Census::default();
         let pad = " ".repeat(SHARED_EXTERNAL_MIN_BYTES);
         let make_doc = |slug: &str, extra: &str| {
             let mut html = String::from("<!doctype html><html><head><title>");
@@ -772,6 +823,12 @@ if(start.router?.stack?.at(-1)?.[2]===routeAddress())nav=routeShape(start.router
             let file = format!("docs/{slug}/index.html");
             docs.insert(file.clone());
             files.insert(file, make_doc(slug, "").into_bytes());
+        }
+        for (name, bytes) in &files {
+            census.boots.insert(
+                name.clone(),
+                fixture_boot(std::str::from_utf8(bytes).unwrap()),
+            );
         }
         maybe_wrap_documents(&plan, &opts, &census, &docs, &mut files);
         let ext_files: Vec<_> = files
@@ -818,6 +875,12 @@ if(start.router?.stack?.at(-1)?.[2]===routeAddress())nav=routeShape(start.router
             small_docs.insert(file.clone());
             small_files.insert(file, make_doc(slug, "").into_bytes());
         }
+        for (name, bytes) in &small_files {
+            census.boots.insert(
+                name.clone(),
+                fixture_boot(std::str::from_utf8(bytes).unwrap()),
+            );
+        }
         maybe_wrap_documents(&plan, &opts, &census, &small_docs, &mut small_files);
         assert!(
             !small_files.keys().any(|k| k.starts_with("regions/")),
@@ -837,6 +900,12 @@ if(start.router?.stack?.at(-1)?.[2]===routeAddress())nav=routeShape(start.router
             "docs/custom/index.html".into(),
             make_doc("custom", "const uniqueMarker=1;").into_bytes(),
         );
+        for (name, bytes) in &mixed_files {
+            census.boots.insert(
+                name.clone(),
+                fixture_boot(std::str::from_utf8(bytes).unwrap()),
+            );
+        }
         maybe_wrap_documents(&plan, &opts, &census, &mixed_docs, &mut mixed_files);
         let custom_html = std::str::from_utf8(&mixed_files["docs/custom/index.html"]).unwrap();
         assert!(

@@ -9,6 +9,8 @@
 //! thread's time. The host's Swift side is `swift/AccountOriginHost.swift`; the session view
 //! reaches the shown engine through the view entries `Links.swift` names.
 
+#[cfg(feature = "app-sources")]
+mod app;
 mod carrier;
 #[cfg(target_vendor = "apple")]
 mod ffi;

@@ -1,0 +1,36 @@
+component App:
+  state rows = range(80)
+  state tall = false
+  action resize:
+    tall = !tall
+  view:
+    column:
+      button commandfor="review" command="show-modal" testId="ask":
+        text "Open"
+      dialog id="review" width="100%" height="100%" navigationDetent="medium" testId="review":
+        column width="100%" height="100%" testId="body":
+          column width=4 height="var(--exact-safe-area-inset-top, 0px)" testId="local"
+          button commandfor="review" command="close" testId="done":
+            text "Done"
+          list virtualized=true listStyle="none" width="100%" height=140 estimated-item-height=40 testId="items":
+            for i in rows key=i:
+              row height=40:
+                text `Item ${i}`
+      button commandfor="fit" command="show-modal" testId="measure":
+        text "Measure"
+      dialog id="fit" width="100%" navigationDetent="fit-content" testId="fit":
+        column width="100%" height=(tall ? 268 : 180) testId="article":
+          button commandfor="options" command="show-modal" testId="choose":
+            text "Options"
+          button press=resize testId="grow":
+            text "Change height"
+          button commandfor="fit" command="close" position="absolute" bottom=0 testId="finish":
+            text "Finish"
+      dialog id="options" width="100%" height="100%" navigationDetent="medium" testId="options":
+        button commandfor="options" command="close" testId="accept":
+          text "OK"
+      button commandfor="standard" command="show-modal" testId="present":
+        text "Open standard sheet"
+      dialog id="standard" width="100%" height="50%" testId="standard":
+        button commandfor="standard" command="close" testId="dismiss":
+          text "Close"

@@ -112,7 +112,7 @@ fn read_object(
             format!("{kind} must be a regular file within {limit} bytes"),
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(size as usize);
     let mut reader = file.take(size);
     reader.read_to_end(&mut bytes).map_err(reading)?;
     if kind != "signing key" {
@@ -183,17 +183,33 @@ pub fn read_blob(root: &File, hash: &str, size: Option<u64>) -> Result<Vec<u8>> 
     )
 }
 
+pub(crate) fn write_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
 pub fn signature_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(bytes.len() * 2);
+    write_hex(&mut out, bytes);
+    out
 }
 
 pub(crate) fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if !hex(value, N * 2) {
+    let nibble = |b| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let raw = value.as_bytes();
+    if raw.len() != N * 2 {
         return None;
     }
-    let mut bytes = [0; N];
-    for (byte, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    let mut bytes = [0u8; N];
+    for (byte, pair) in bytes.iter_mut().zip(raw.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(bytes)
 }
@@ -401,15 +417,17 @@ pub fn is_valid_semver_label(v: &str) -> bool {
         Some((a, b)) => (a, Some(b)),
         None => (without_build, None),
     };
-    let nums: Vec<&str> = core.split('.').collect();
-    if nums.len() != 3 {
-        return false;
-    }
-    if !nums.iter().all(|n| {
+    let mut parts = core.split('.');
+    let valid_num = |n: &str| {
         !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit())
             && (n.len() == 1 || !n.starts_with('0'))
-    }) {
+    };
+    if !(parts.next().is_some_and(valid_num)
+        && parts.next().is_some_and(valid_num)
+        && parts.next().is_some_and(valid_num)
+        && parts.next().is_none())
+    {
         return false;
     }
     let valid_idents = |s: &str| {

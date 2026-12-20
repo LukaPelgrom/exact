@@ -1,0 +1,92 @@
+component App:
+  state rows = range(40)
+  state draft = "a🌊éz"
+  state line = "a🌊!"
+  state password = "a🌊"
+  state result = ""
+  state selected = ""
+  state reading = ""
+  state visible = ""
+  state note = "abcde"
+  state scalar = "abcde"
+  state visits = ""
+  state reported = ""
+  state rich = "🌊![Dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=)xy"
+  state imageSelection = ""
+  state imageEdit = ""
+  state show = true
+  action selectFirst(value: string):
+    setSelectionRange("quiet", 0, 1, "backward")
+  action pick:
+    setSelectionRange("line", 1, 3, "backward")
+    focus("line")
+  action replace:
+    setRangeText("draft", "o", 1, 3, "select")
+    setSelectionRange("draft", 0, 1, "forward")
+  action report(e: InputEvent):
+    if e.selectionStart == 0 && e.selectionEnd == 1 && e.selectionDirection == "forward":
+      reported = e.value
+  action commit(value: string, e: InputEvent):
+    if value == e.value && e.selectionStart == 0 && e.selectionEnd == 0 && e.selectionDirection == "none" && e.inputType == "" && !e.isComposing:
+      visits = visits + "C"
+      note = value
+  action save(value: string):
+    visits = visits + "S"
+    scalar = value
+  action twice:
+    setRangeText("line", "x", 1, 3, "select")
+    setRangeText("line", "y", 2, 3, "select")
+  action leave:
+    visits = visits + "B"
+  action inspect:
+    visible = (rangeFrame("line", 1, 3).width > 0 ? "yes" : "no")
+  action imageSelected(e: InputEvent):
+    imageSelection = `${e.selectionStart}:${e.selectionEnd}:${e.value}`
+  action imageEdited(value: string, e: InputEvent):
+    rich = value
+    imageEdit = `${e.selectionStart}:${e.selectionEnd}`
+  action changed(e: InputEvent):
+    result = e.selectionDirection
+    if rangeFrame("line", e.selectionStart, e.selectionEnd).width > 0:
+      selected = e.value
+  action read(e: Selection):
+    reading = e.text
+  action clear:
+    removeAllRanges()
+  action toggle:
+    show = !show
+  action masked:
+    setSelectionRange("secret", 1, 99)
+    setRangeText("secret", "x")
+  view:
+    column width="100%" height="100%":
+      scroll testId="outer" width=240 height=54 aria-label="Fields":
+        column height=180 flex-shrink=0:
+          input id="line" testId="line" bind=line aria-label="Line" selectionchange=changed width=210 height=34
+      input id="quiet" testId="quiet" value="ab" input=selectFirst aria-label="Quiet" width=210 height=34
+      input id="secret" testId="secret" bind=password aria-label="Password" type="password" width=210 height=34
+      input id="note" testId="note" value=note change=commit blur=leave aria-label="Note" width=210 height=34
+      input id="scalar" testId="scalar" value=scalar change=save blur=leave aria-label="Scalar" width=210 height=34
+      if show:
+        textarea id="draft" testId="draft" bind=draft selectionchange=report aria-label="Draft" width=210 height=60
+      textarea id="rich" testId="rich" value=rich input=imageEdited selectionchange=imageSelected markup="markdown" aria-label="Rich" width=210 height=60
+      text "a🌊z" user-select="text" selectionchange=read testId="reader" width=210 height=36
+      button "Pick" press=pick testId="pick"
+      button "Replace" press=replace testId="replace"
+      button "Twice" press=twice testId="twice"
+      button "Clear" press=clear testId="clear"
+      button "Toggle" press=toggle testId="toggle"
+      button "Mask" press=masked testId="mask"
+      button "Inspect" press=inspect testId="inspect" retainFocus=true
+      text visible testId="visible"
+      text visits testId="visits"
+      text reported testId="reported"
+      text imageSelection testId="imageSelection" width=240 height=20
+      text imageEdit testId="imageEdit"
+      text result testId="result"
+      text selected testId="selected"
+      text reading testId="reading"
+      list id="messages" virtualized=true listStyle="none" width=320 height=180 estimated-item-height=40:
+        for i in rows key=i:
+          row height=40:
+            text "Message"

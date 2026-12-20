@@ -161,11 +161,21 @@ fn seeded_uncached_draw_validation_exceeds_bound() {
 
 #[cfg(debug_assertions)]
 fn check_draw_work(recheck: bool) {
-    for draws in [4, 32, 2000] {
+    for (draws, vary) in [(4, false), (32, false), (32, true), (2000, false)] {
         let mut frame = exact_gpu_ring_fixture::case(1, 15, 0);
-        frame
-            .commands
-            .extend(exact_gpu_ring_fixture::case(1, 16, draws).commands);
+        let mut ends = [6, 3].into_iter().cycle();
+        for mut command in exact_gpu_ring_fixture::case(1, 16, draws).commands {
+            if vary {
+                match &mut command {
+                    Command::SetBindGroup(_, h) => {
+                        frame.commands.push(Command::SetBindGroup(1, *h))
+                    }
+                    Command::Draw(vertices, _) => vertices.end = ends.next().unwrap(),
+                    _ => {}
+                }
+            }
+            frame.commands.push(command);
+        }
         let table = ResourceTable::new(1, Capabilities::default());
         let objects = Map::default();
         let mut checks = Checks::new(&frame, &objects, |_, _| None);

@@ -149,7 +149,10 @@ fn a_hook_that_writes_the_world_is_refused() {
     }));
     let message = refused.unwrap_err();
     let message = message.downcast_ref::<String>().unwrap();
-    assert!(message.contains("read-only"), "{message}");
+    assert!(
+        message.contains("read-only") && message.contains(std::any::type_name::<Counter>()),
+        "{message}"
+    );
 }
 
 #[test]

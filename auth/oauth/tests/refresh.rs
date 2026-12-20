@@ -436,6 +436,11 @@ fn only_invalid_grant_signs_out_and_any_other_refusal_keeps_the_token() {
         (400, b"\"invalid_grant\""),
         (400, DUPLICATE.as_bytes()),
         (400, br#"{"error":"invalid_grant","error":"invalid_grant"}"#),
+        (
+            400,
+            br#"{"error":"invalid_grant","error_description":"\ud800"}"#,
+        ),
+        (401, br#"{"error":"invalid_grant","detail":1e500}"#),
     ] {
         assert_eq!(
             TokenResponse::refusal(status, body),

@@ -1,20 +1,4 @@
-fn build_app(
-    manifest: &str,
-    source: &str,
-    development: bool,
-) -> (tempfile::TempDir, exact_op::Envelope) {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out");
-    std::fs::write(dir.path().join("app.json"), manifest).unwrap();
-    std::fs::write(dir.path().join("app.contract"), source).unwrap();
-    let res = crate::build_unmeasured(&crate::Build {
-        app: dir.path().into(),
-        out,
-        development,
-        fragment: None,
-    });
-    (dir, res)
-}
+use crate::tests::build_app;
 
 fn doc_script(dir: &std::path::Path, rel_html: &str) -> (String, String) {
     let html = std::fs::read_to_string(dir.join("out").join(rel_html)).unwrap();
@@ -258,7 +242,7 @@ fn seeded_tx_tx_wake_floor_interactive_vs_content() {
     assert!(
         crate::tx_wake::maybe_defer_boot(
             &plan,
-            true,
+            &crate::tx_lazy::fixture_boot(&pricing_html),
             &doc_interactive,
             &pricing_html,
             &integrity,
@@ -275,7 +259,7 @@ fn seeded_tx_tx_wake_floor_interactive_vs_content() {
     assert!(
         crate::tx_wake::maybe_defer_boot(
             &plan,
-            true,
+            &crate::tx_lazy::fixture_boot(&pricing_html),
             &doc_content,
             &pricing_html,
             &integrity,
@@ -292,7 +276,7 @@ fn seeded_tx_tx_wake_floor_interactive_vs_content() {
     assert!(
         crate::tx_wake::maybe_defer_boot(
             &plan,
-            true,
+            &crate::tx_lazy::fixture_boot(&large_html),
             &doc_interactive,
             &large_html,
             &integrity,
@@ -301,6 +285,26 @@ fn seeded_tx_tx_wake_floor_interactive_vs_content() {
         .unwrap()
         .is_some(),
         "interactive route >= 16 KB must still extract to tx_wake"
+    );
+
+    let keys = src
+        .replace(
+            "  view\n",
+            "  action shortcut(k: string)\n    annual = k == \"a\"\n  view\n",
+        )
+        .replace("navigate=follow", "navigate=follow keycapture=shortcut")
+        .replace(
+            "          h1 \"Pricing\"",
+            &format!("          text (\"{pad_js}\" + count.toString())"),
+        );
+    let (dir, built) = build_app(manifest, &keys, false);
+    assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+    assert!(built.result.get("regions").is_some());
+    let (pricing, _) = doc_script(dir.path(), "pricing/index.html");
+    assert!(pricing.contains(crate::events::ROOT_CAPTURE));
+    assert!(
+        !pricing.contains(WAKE_DOOR),
+        "root capture must be able to cancel the first key synchronously"
     );
 }
 
@@ -623,6 +627,7 @@ component Detail(line: Entry, previous: Entry?):
     let (_, js) = doc_script(dir.path(), "index.html");
     assert!(js.contains("function _c0(k,$p)"));
     assert!(js.contains("equal(v1[0],$p[0][0])"));
+    assert_eq!(js.matches(crate::derive::equality()).count(), 1);
     assert!(js.contains("const $p=env.at(-2);const v1=env.at(-1);"));
     // Only the inner item and index are read. Keep their offsets in the full frame.
     assert!(js.contains("{const v2=env.at(-2);const x2=env.at(-1);"));
@@ -630,6 +635,40 @@ component Detail(line: Entry, previous: Entry?):
         js.contains("String((x2+1))") || js.contains("String((x2 + 1))"),
         "the keyed child must read its named index frame"
     );
+}
+
+#[test]
+fn fixed_height_button_can_own_a_static_range_label() {
+    let base = include_str!("../tests/workloads/routes.contract");
+    let source = base.replace(
+        "      button press=open testId=\"open\"\n        text \"Open\"",
+        "      scroll height=120\n        for i in range(48) key=i\n          button press=open height=30 flex-shrink=0 testId=`row-${i}` aria-label=\"Open & read\"\n            text `Item ${i}`",
+    );
+    let label = "`Item ${i}`";
+    for (from, to, plain) in [
+        (label, label, true),
+        (label, "\"\"", false),
+        (label, "\"   \"", false),
+        (label, "`日本語 & café مرحبا 123 אבג ${i}`", false),
+        (label, "`Item ${i} (${count})`", false),
+        (label, "`Item ${i}` font-weight=700", false),
+        (label, "`Item ${i}` testId=`label-${i}`", false),
+        ("height=30", "", false),
+        ("height=30", "height=0", false),
+        ("height=30", "height=30 width=60", false),
+        ("height=30", "height=(i + 30)", false),
+    ] {
+        let page = crate::expr_tests::build(&source.replace(from, to)).unwrap();
+        let (html, script) = page.split_once("<script>").unwrap();
+        assert!(html.contains("aria-label=\"Open &amp; read\""));
+        assert!(html.contains("data-testid=\"row-47\""));
+        assert_eq!(html.contains("<button data-k=\"n4\" "), !plain);
+        assert_eq!(
+            html.contains("data-testid=\"row-47\">Item 47</button>"),
+            plain
+        );
+        assert_eq!(script.contains("key:'n5'+k"), !plain);
+    }
 }
 
 #[test]

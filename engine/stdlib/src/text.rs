@@ -26,7 +26,14 @@ pub fn is_js_space(c: char) -> bool {
 /// The web's `String.length` (and `maxlength`): UTF-16 code units.
 #[inline]
 pub fn length(text: &str) -> usize {
-    text.encode_utf16().count()
+    if text.is_ascii() {
+        return text.len();
+    }
+    let mut units = 0usize;
+    for &b in text.as_bytes() {
+        units += usize::from((b & 0xc0) != 0x80) + usize::from(b >= 0xf0);
+    }
+    units
 }
 
 /// `String.prototype.trim`: `text` without its leading and trailing [`is_js_space`].
@@ -44,6 +51,9 @@ pub fn trim(text: &str) -> &str {
 /// whole, so `"ΟΣ"` is `"ος"`: no allocation passes the bound, and the
 /// result is always `str::to_lowercase`'s.
 pub fn lowercase_bounded(text: &str, max_bytes: usize) -> Option<String> {
+    if text.is_ascii() {
+        return (text.len() <= max_bytes).then(|| text.to_ascii_lowercase());
+    }
     let mut bytes = 0usize;
     for c in text.chars() {
         bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
@@ -59,6 +69,9 @@ pub fn lowercase_bounded(text: &str, max_bytes: usize) -> Option<String> {
 /// `max_bytes` of UTF-8, counted first as [`lowercase_bounded`] counts.
 /// Uppercasing has no context rule, so each character's count is exact.
 pub fn uppercase_bounded(text: &str, max_bytes: usize) -> Option<String> {
+    if text.is_ascii() {
+        return (text.len() <= max_bytes).then(|| text.to_ascii_uppercase());
+    }
     let mut bytes = 0usize;
     for c in text.chars() {
         bytes += c.to_uppercase().map(char::len_utf8).sum::<usize>();

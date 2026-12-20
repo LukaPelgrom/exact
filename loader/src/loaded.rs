@@ -56,6 +56,10 @@ impl<E: Engine, C> Loaded<E, C> {
     pub fn retained_refused_len(&self) -> usize {
         self.refused.len()
     }
+    #[cfg(test)]
+    pub(crate) fn retained_refused_capacity(&self) -> usize {
+        self.refused.capacity()
+    }
     #[inline]
     fn total_pruned(&self) -> u64 {
         self.pruned_before + self.pruned_tail.map_or(0, |(_, n)| n)
@@ -187,7 +191,7 @@ impl<E: Engine, C: CountTurns<E>> Engine for Loaded<E, C> {
         self.pump(&mut 0);
         self.faults
             .take_aborted()
-            .iter()
+            .into_iter()
             .map(|e| e.info().ticket)
             .collect()
     }
@@ -220,12 +224,11 @@ impl<E: Engine, C: CountTurns<E>> Engine for Loaded<E, C> {
         if turns.len() > 1 || has_refused {
             turns.retain(|t| t.index >= effective_from);
         }
-        turns.extend(
-            self.refused[local_start..]
-                .iter()
-                .map(|(_, turn)| turn.clone()),
-        );
-        turns.sort_by_key(|turn| turn.index);
+        if has_refused {
+            turns.reserve(self.refused.len() - local_start);
+            turns.extend(self.refused[local_start..].iter().map(|(_, t)| t.clone()));
+            turns.sort_by_key(|t| t.index);
+        }
         turns
     }
     fn next_turn_index(&self) -> u64 {
@@ -282,8 +285,9 @@ impl<E: Engine, C: CountTurns<E>> Engine for Loaded<E, C> {
         if drop_n != 0 {
             self.refused.drain(..drop_n);
             self.forgotten_merged = max_pruned_next;
-            if self.refused.capacity() > 8 && self.refused.len() <= 2 {
-                self.refused.shrink_to(4);
+            let cap = self.refused.capacity();
+            if cap > 8 && self.refused.len() * 4 <= cap {
+                self.refused.shrink_to(self.refused.len().max(4));
             }
         }
     }

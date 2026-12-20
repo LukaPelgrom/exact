@@ -6,7 +6,14 @@ use super::{css_percent, parse_f32, parse_f64};
 /// the same error with the same text.
 fn check(s: &str) {
     match (parse_f64(s), s.parse::<f64>()) {
-        (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "f64 {s:?}: {a:e} vs std {b:e}"),
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a.to_bits(), b.to_bits(), "f64 {s:?}: {a:e} vs std {b:e}");
+            if s.bytes().any(|b| b.is_ascii_digit()) {
+                let (got, end) = super::scan_decimal(s.as_bytes()).unwrap();
+                assert_eq!(end, s.len(), "{s:?}");
+                assert_eq!(got.to_bits(), b.to_bits(), "decimal {s:?}");
+            }
+        }
         (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "f64 {s:?}"),
         (a, b) => panic!("f64 {s:?}: {a:?} vs std {b:?}"),
     }
@@ -378,5 +385,27 @@ fn css_percent_takes_css_number_syntax_above_zero() {
         "0x10%", "125px", "5e-324%",
     ] {
         assert_eq!(css_percent(text), None, "{text}");
+    }
+}
+
+#[test]
+fn decimal_prefix_ends_before_a_separator_or_incomplete_exponent() {
+    for (word, tail) in [
+        ("-0", "-1"),
+        ("+.125", ".25"),
+        ("1.", "e+"),
+        ("1.25e-2", "L"),
+        ("900719925474099.5", ","),
+    ] {
+        let (got, end) = super::scan_decimal(format!("{word}{tail}").as_bytes()).unwrap();
+        assert_eq!(end, word.len());
+        assert_eq!(
+            got.to_bits(),
+            word.parse::<f64>().unwrap().to_bits(),
+            "{word}"
+        );
+    }
+    for bad in ["", ".", "-.", "e5", "NaN", "inf", " 1"] {
+        assert_eq!(super::scan_decimal(bad.as_bytes()), None);
     }
 }

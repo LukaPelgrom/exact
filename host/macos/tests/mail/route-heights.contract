@@ -1,0 +1,44 @@
+routes nav:
+  home "/":
+    form "/form" modal detents="fit-content large":
+      options "/form/options" modal detents="50%,large"
+component App:
+  state rows = range(80)
+  state tall = false
+  state covered = false
+  action cover:
+    covered = !covered
+  action open:
+    nav = push(nav, "/form")
+  action resize:
+    tall = !tall
+  action options:
+    nav = push(nav, "/form/options")
+  action close:
+    nav = back(nav)
+  view:
+    main viewport-fit=(covered ? "cover" : "auto") navigationKey=`${top(nav).id}` navigationBack="close" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` position="absolute" inset=0:
+            button press=open testId="show":
+              text "Open"
+            list virtualized=true listStyle="none" width=240 height=200 estimated-item-height=40:
+              for i in rows key=`r${i}`:
+                row height=40:
+                  text `Message ${i}`
+        if e.name == "form":
+          column navigationKey=`${e.id}` position="absolute" left=0 top=0 width="100%" testId="form":
+            column height=(tall ? 288 : 240):
+              button press=resize testId="grow":
+                text "Change height"
+              button press=cover testId="cover":
+                text "Toggle cover"
+              button press=options testId="choose":
+                text "Options"
+              button press=close position="absolute" bottom=0 testId="finish":
+                text "Finish"
+        if e.name == "options":
+          column navigationKey=`${e.id}` position="absolute" inset=0 testId="options":
+            button press=close testId="done":
+              text "Done"

@@ -46,6 +46,31 @@ fn inline_formats_leave_block_prefixes_outside_the_markers() {
 }
 
 #[test]
+fn commands_take_the_whole_space_after_a_list_marker() {
+    for (before, command, after) in [
+        ("-   item|", Command::Newline, "-   item\n-   |"),
+        ("-\titem|", Command::Newline, "-\titem\n-\t|"),
+        ("1.  item|", Command::Newline, "1.  item\n2.  |"),
+        ("09)\titem|", Command::Newline, "09)\titem\n10)\t|"),
+        ("-  [x] done|", Command::Newline, "-  [x] done\n- [ ] |"),
+        ("-   |", Command::Newline, "|"),
+        ("-   it|em", Command::Bullet, "it|em"),
+        ("-\tit|em", Command::Bullet, "it|em"),
+        ("1.  it|em", Command::Ordered, "it|em"),
+        ("-  [ ] ta|sk", Command::Task, "ta|sk"),
+        ("> -\t   [x] do|ne", Command::Task, "> do|ne"),
+        ("-   it|em", Command::Task, "- [ ] it|em"),
+        ("-  [ ] ta|sk", Command::ToggleTask, "-  [x] ta|sk"),
+    ] {
+        assert_eq!(
+            run(before, command.clone()),
+            after,
+            "{before:?} {command:?}"
+        );
+    }
+}
+
+#[test]
 fn return_preserves_inline_constructs_across_block_breaks() {
     for (before, after) in [
         ("- **|Note:** details", "- \n- |**Note:** details"),
@@ -70,10 +95,26 @@ fn return_preserves_inline_constructs_across_block_breaks() {
         ("- **one| two**", "- **one**\n- | **two**"),
         ("- **a|bc|d**", "- **a**\n- **|d**"),
         ("1. **a|b**\n2. next", "1. **a**\n2. **|b**\n3. next"),
+        ("a **🌊|** b", "a **🌊**\n| b"),
+        ("a *|é* b", "a \n|*é* b"),
+        ("~~a|~~", "~~a~~\n|"),
+        ("[**🌊|**](u)", "[**🌊**\n|](u)"),
+        ("`a|`", "`a\n|`"),
+        ("a **X|🌊|** b", "a **X**\n| b"),
+        ("a **|🌊| X** b", "a \n| **X** b"),
+        ("[***|🌊|X***](u)", "[\n***|X***](u)"),
+        ("a **X|🌊**\n**Δ|** b", "a **X**\n| b"),
+        ("a **|🌊|** b", "a \n| b"),
+        ("***|é|***", "\n|"),
+        ("~~|x|~~", "\n|"),
+        ("**bo|l|d**", "**bo\n|d**"),
+        ("`*|x|*`", "`*\n|*`"),
         ("**bo|ld**", "**bo\n|ld**"),
     ] {
         assert_eq!(run(before, Command::Newline), after, "{before}");
     }
+    let bold = run("a |🌊\nΔ| b", Command::Bold);
+    assert_eq!(run(&bold, Command::Newline), "a \n| b");
 }
 
 #[test]
@@ -148,8 +189,34 @@ fn return_replaces_a_selection_through_an_inline_edge() {
             "\n[|cs](https://example.com)",
         ),
         ("|- **bo|ld**", "\n**|ld**"),
+        ("- *|*|bold**", "- \n- |**bold**"),
+        ("- **bold|*|*", "- **bold**\n- |"),
+        ("- **bol|d*|*", "- **bol**\n- |"),
+        ("- *|*b|old**", "- \n- **|old**"),
+        ("- 🎵 [*|*|bold**](u)", "- 🎵 \n- |[**bold**](u)"),
+        ("- [word](ex|amp|le)", "- [word](example)\n- |"),
+        ("# [Bay](tide|) *|*today**", "# [Bay](tide)\n|**today**"),
     ] {
         assert_eq!(run(before, Command::Newline), after, "{before}");
+    }
+}
+
+#[test]
+fn return_keeps_a_partially_selected_delimiter_with_its_text() {
+    for (before, command, after) in [
+        ("[a|]|(url)", Command::Paragraph, "[a](url)\n\n|"),
+        ("|`|`x``", Command::Paragraph, "\n\n|``x``"),
+        ("- ``x`|`|", Command::Newline, "- ``x``\n- |"),
+        ("*|*|a**", Command::Paragraph, "\n\n|**a**"),
+        ("- [🌱|](|url)", Command::Newline, "- [🌱](url)\n- |"),
+        ("> **a|*|*", Command::Newline, "> **a**\n> |"),
+        ("**a|*|*", Command::Newline, "**a**\n|"),
+        ("*|*|a**", Command::Newline, "\n|**a**"),
+        ("*|*a|b**", Command::Newline, "\n**|b**"),
+        ("**a|b*|*", Command::Newline, "**a**\n|"),
+        ("- [**a|**|](u)", Command::Newline, "- [**a**](u)\n- |"),
+    ] {
+        assert_eq!(run(before, command), after, "{before}");
     }
 }
 
@@ -199,6 +266,10 @@ pub(super) fn run(marked: &str, command: Command) -> String {
         start + marked[first + 1..first + 1 + r].encode_utf16().count() as u32
     });
     let edit = edit(&source, Range::new(start, end), command);
+    assert!(
+        edit.replacements.iter().all(|(r, _)| r.start <= r.end),
+        "{marked}"
+    );
     let after = edit.apply(&source);
     let units: Vec<u16> = after.encode_utf16().collect();
     let cut = |a: u32, b: u32| String::from_utf16(&units[a as usize..b as usize]).unwrap();
@@ -295,6 +366,7 @@ fn block_commands_toggle_lines() {
 
 #[test]
 fn return_continues_a_list_and_ends_it_on_an_empty_item() {
+    assert_eq!(run("-\t-\t-|", Command::Newline), "-\t-\t-\n|");
     assert_eq!(run("- one|", Command::Newline), "- one\n- |");
     assert_eq!(run("- one\n- |", Command::Newline), "- one\n|");
     assert_eq!(run("  * a|b", Command::Newline), "  * a\n  * |b");
@@ -328,6 +400,61 @@ fn return_continues_a_list_and_ends_it_on_an_empty_item() {
         "```\n    deep\n    |\n```"
     );
     assert_eq!(run("-| one", Command::Newline), "-\n| one");
+}
+
+#[test]
+fn commands_read_a_crlf_line_as_the_styler_does() {
+    for (before, command, after) in [
+        (
+            "1. one\r\n2.|\r\n3. x",
+            Command::Newline,
+            "1. one\r\n|\r\n3. x",
+        ),
+        ("- a\r\n-|\r\nb", Command::Newline, "- a\r\n|\r\nb"),
+        ("- [ ]|\r\nb", Command::ToggleTask, "- [x]|\r\nb"),
+        ("#|\r\nb", Command::Heading(1), "|\r\nb"),
+        ("~~~\r\n|\r\n~~~", Command::Newline, "~~~\r\n\n|\r\n~~~"),
+        (
+            "~~~\r\n  |\r\n~~~",
+            Command::Newline,
+            "~~~\r\n  \n  |\r\n~~~",
+        ),
+    ] {
+        assert_eq!(
+            run(before, command.clone()),
+            after,
+            "{before:?} {command:?}"
+        );
+        // The same as with LF line endings.
+        assert_eq!(
+            run(&before.replace("\r\n", "\n"), command.clone()),
+            after.replace("\r\n", "\n"),
+            "{before:?} {command:?}"
+        );
+    }
+}
+
+#[test]
+fn commands_distinguish_a_final_carriage_return_from_content() {
+    for (before, command, after) in [
+        ("- [ ]|\r\r", Command::ToggleTask, "- [ ]|\r\r"),
+        ("a\r|", Command::Bullet, "a\r- |"),
+        ("~~~\r\n-\r|", Command::Newline, "~~~\r\n-\r\n|"),
+        ("ab|c\r", Command::CodeBlock, "```\nab|c\n```\r"),
+        ("```\nab|c\n```\r", Command::CodeBlock, "ab|c\r"),
+    ] {
+        assert_eq!(
+            run(before, command.clone()),
+            after,
+            "{before:?} {command:?}"
+        );
+    }
+}
+
+#[test]
+fn return_removes_the_line_break_only_when_the_selection_includes_it() {
+    assert_eq!(run("-\r|\nnext", Command::Newline), "|\r\nnext");
+    assert_eq!(run("-|\r\n|next", Command::Newline), "|next");
 }
 
 #[test]

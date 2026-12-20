@@ -1,0 +1,12 @@
+component Notebook:
+  state body = ""
+  action write(value: string):
+    body = value
+  view:
+    scroll display="flex" flex-direction="column" width="100%" height="100%" box-sizing="border-box" padding=20 gap=12 background-color="light-dark(#f5f4ee, #1c2626)":
+      row gap=10 align-items="center" flex-shrink=0:
+        column width=6 height=26 border-radius=3 background-color="light-dark(#b65939, #ec956e)"
+        text "Notes" color="-exact-label" font-size="1.375rem" font-weight=600 height="2rem" flex=1
+        text "Markdown" color="-exact-secondary-label" font-size="0.875rem" height="1.5rem"
+      textarea value=body input=write markup="markdown" aria-label="Note" testId="body" spellcheck=true flex=1 min-height=158 placeholder="Start writing…"
+      text (body == "" ? "Use **bold** or *italic* to format text." : "Ctrl+F  Find     Ctrl+B  Bold     Ctrl+I  Italic     Ctrl+Z  Undo") color="-exact-secondary-label" font-size="0.875rem" flex-shrink=0 white-space="pre-wrap" min-height="1.5rem"

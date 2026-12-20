@@ -23,7 +23,7 @@ func isInlineLabel(_ view: UIView) -> Bool { view is InlineLabel }
 }
 
 // The paragraph paints the glyphs. Its controls own only input and accessibility.
-final class InlineControl: UIControl {
+final class InlineControl: SceneControlBase {
   weak var paragraph: InlineLabel?
   override var frame: CGRect {
     didSet {
@@ -47,6 +47,16 @@ final class InlineControl: UIControl {
 
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
     fragments.contains { $0.contains(point) }
+  }
+
+  override var accessibilityPath: UIBezierPath? {
+    get {
+      guard fragments.count > 1 else { return super.accessibilityPath }
+      let path = UIBezierPath()
+      for rect in fragments { path.append(UIBezierPath(rect: rect)) }
+      return UIAccessibility.convertToScreenCoordinates(path, in: self)
+    }
+    set { super.accessibilityPath = newValue }
   }
 
   override var accessibilityActivationPoint: CGPoint {
@@ -79,9 +89,19 @@ final class InlineLabel: TypographyLabel {
     return nil
   }
 
-  // UIKit checks the paragraph first in reading order. Leave each control's
-  // visible fragments to the control, including on separate lines.
+  // UIKit can return a child anywhere inside its frame, even outside its path.
+  @available(iOS 18.0, *)
+  override func accessibilityHitTest(_ point: CGPoint, event: UIEvent?) -> Any? {
+    guard !exclusions.isEmpty, isAccessibilityElement, bounds.contains(point) else {
+      return super.accessibilityHitTest(point, event: event)
+    }
+    if let control = hitTest(point, with: event), control.isAccessibilityElement { return control }
+    return self
+  }
+
+  // Leave each control's visible fragments out of the paragraph highlight.
   private var exclusions = [CGRect]()
+
   override var accessibilityPath: UIBezierPath? {
     get {
       guard !exclusions.isEmpty else { return super.accessibilityPath }

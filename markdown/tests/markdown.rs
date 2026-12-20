@@ -26,6 +26,8 @@ fn hidden(source: &str, reveal: Option<Range>) -> Vec<String> {
 mod autolinks;
 mod code_spans;
 mod commands;
+mod headings;
+mod lists;
 mod tables;
 mod titles;
 use commands::run;

@@ -873,6 +873,25 @@ fn held(derive: impl Fn(&Plan) -> Set, plan: &Plan) -> [usize; 2] {
     [peak - before, live - before]
 }
 
+#[test]
+fn refused_arguments_reserve_only_the_launch_budget() {
+    let peak = |n| {
+        let mut b = PlanBuilder::new(0, 1);
+        let string = b.primitive(TypeKind::String);
+        let source = b.source("get", &vec![string; n], string);
+        let origin = "https://x.example";
+        let names: Vec<_> = (0..n).map(|i| format!("p{i}")).collect();
+        let params: Vec<_> = names.iter().map(String::as_str).collect();
+        b.fetch(source, "GET", origin, origin, &params, &[], "", "", "");
+        let arg = b.constant(&Value::str("ok"));
+        b.resource("r", "get", &vec![arg; n], string, None);
+        let plan = b.finish().unwrap();
+        holds(&Set::derive(&plan), &[], &[("r", "too large a term")]).unwrap();
+        held(Set::derive, &plan)[0]
+    };
+    assert_eq!(peak(512), peak(4096));
+}
+
 /// A resource refused for its argument builds its gate's nodes once, each charged: at a
 /// 3-node gate and at 256. The seed is the gate built again for the refusal, as a copy.
 #[test]
@@ -1333,4 +1352,20 @@ fn graphql_readonly_document_refuses_unclosed_strings_and_escaped_block_string_b
     assert!(!readonly("query A { a } \"unterminated"));
     assert!(!readonly("query A { a } \"\"\"unterminated"));
     assert!(!readonly("query A { a } \"trailing-escape\\"));
+}
+
+#[test]
+fn duplicate_source_names_keep_the_first_declared_request() {
+    let mut b = PlanBuilder::new(0, 1);
+    let string = b.primitive(TypeKind::String);
+    let source = b.source("read", &[], string);
+    let origin = "https://x.example";
+    for path in ["first", "other"] {
+        let url = format!("{origin}/{path}");
+        b.fetch(source, "GET", &url, origin, &[], &[], "", "", "");
+    }
+    b.resource("r", "read", &[], string, None);
+    let plan = b.finish().unwrap();
+    let set = Set::derive(&plan);
+    assert_eq!(set.rows[0].url, "https://x.example/first");
 }

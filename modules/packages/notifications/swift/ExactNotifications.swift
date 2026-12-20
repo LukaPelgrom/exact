@@ -85,7 +85,13 @@ public func exactValidateNotificationTapUrl(
       }
     }
   }
-  guard let url = URL(string: trimmed, encodingInvalidCharacters: false),
+  let parsed: URL?
+  if #available(iOS 17, macOS 14, *) {
+    parsed = URL(string: trimmed, encodingInvalidCharacters: false)
+  } else {
+    parsed = URL(string: trimmed)
+  }
+  guard let url = parsed, url.absoluteString == trimmed,
     let scheme = url.scheme?.lowercased()
   else {
     throw ModuleCallError.invalidArgument(
@@ -153,6 +159,7 @@ private func exactHasDotSegmentTraversal(_ path: String) -> Bool {
 /// The notification center calls a session and its router make.
 public protocol ExactNotificationCenter: AnyObject, Sendable {
   var delegate: (any UNUserNotificationCenterDelegate)? { get set }
+  func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
   func add(_ request: UNNotificationRequest) async throws
   func removePendingNotificationRequests(withIdentifiers identifiers: [String])
   func removeDeliveredNotifications(withIdentifiers identifiers: [String])
@@ -514,8 +521,22 @@ public final class ExactNotificationsSession: ExactNotificationsLocalSlice, @unc
     args: ExactNotifications_ScheduleLocalArgs
   ) async throws {
     try args.validate()
+    if args.requestPermission == true {
+      guard context.sessionId == sessionId, context.generation == generation else {
+        throw ModuleCallError.staleLease(leaseId: context.requestId)
+      }
+      guard context.userActivation, context.foreground else {
+        throw ModuleCallError.grantDenied(capability: "userActivation")
+      }
+      guard let target = lock.withLock({ center }) else {
+        throw ModuleCallError.cancelled(requestId: context.requestId)
+      }
+      guard try await target.requestAuthorization(options: [.alert, .sound]) else {
+        throw ModuleCallError.custom(code: "PermissionDenied", message: "Notifications are off.")
+      }
+    }
     try await scheduleLocal(
-      ExactLocalReminder(id: args.id, title: args.title, body: ""),
+      ExactLocalReminder(id: args.id, title: args.title, body: args.body ?? ""),
       context: context
     )
   }

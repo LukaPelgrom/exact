@@ -116,13 +116,17 @@ fn clock_name(token: &str) -> Option<&str> {
     .then_some(name)
 }
 
-fn dashed(token: &str) -> Option<String> {
+fn dashed_str(token: &str) -> Option<&str> {
     let rest = token.strip_prefix("--")?;
     (!rest.is_empty()
         && rest
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-    .then(|| token.to_string())
+    .then_some(token)
+}
+
+fn dashed(token: &str) -> Option<String> {
+    dashed_str(token).map(str::to_owned)
 }
 
 impl DragTimeline {
@@ -138,15 +142,15 @@ impl DragTimeline {
         if first.eq_ignore_ascii_case("none") {
             return tokens.next().is_none().then(Self::default);
         }
-        let name = dashed(first)?;
+        let name = dashed_str(first)?;
         let axis = match tokens.next() {
             None => Axis::Y,
             Some(a) if a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("block") => Axis::Y,
             Some(a) if a.eq_ignore_ascii_case("x") || a.eq_ignore_ascii_case("inline") => Axis::X,
             Some(_) => return None,
         };
-        tokens.next().is_none().then_some(Self {
-            name: Some(name),
+        tokens.next().is_none().then(|| Self {
+            name: Some(name.to_owned()),
             axis,
         })
     }
@@ -240,12 +244,13 @@ impl TimelineScope {
         if t.eq_ignore_ascii_case("all") {
             return Some(Self::All);
         }
-        let mut names = String::new();
+        let mut names = String::with_capacity(t.len());
         for name in t.split(',') {
+            let valid = dashed_str(name.trim())?;
             if !names.is_empty() {
                 names.push_str(", ");
             }
-            names.push_str(&dashed(name.trim())?);
+            names.push_str(valid);
         }
         Some(Self::Names(names))
     }

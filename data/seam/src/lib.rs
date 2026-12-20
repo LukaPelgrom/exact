@@ -87,6 +87,15 @@ mod seeded_tests {
     }
 
     #[test]
+    fn field_str_unicode_escape_refuses_a_sign() {
+        assert_eq!(
+            encoding::field_str(r#"{"a":"\u0041"}"#, "a").as_deref(),
+            Some("A")
+        );
+        assert_eq!(encoding::field_str(r#"{"a":"\u+041"}"#, "a"), None);
+    }
+
+    #[test]
     fn seeded_unbase64_auth_duplicate_keys_and_grants_admitting_fail_closed() {
         // Strict RFC 4648 base64: reject 1-char, over-padded, mid-padding, and non-zero pad bits.
         assert_eq!(encoding::unbase64(""), Some(Vec::new()));
@@ -95,11 +104,19 @@ mod seeded_tests {
         assert_eq!(encoding::unbase64("AQ====="), None);
         assert_eq!(encoding::unbase64("AB=="), None);
         assert_eq!(encoding::unbase64("A=Q="), None);
+        let bytes = [251, 255, 255, 1, 2];
+        assert_eq!(encoding::base64(&bytes), "+///AQI=");
+        assert_eq!(encoding::unbase64("+///AQI="), Some(bytes.to_vec()));
+        assert_eq!(encoding::unbase64("AQI!"), None);
 
         // Duplicate top-level JSON keys must fail closed across encoding::after_key and auth::Session.
         let dup_json = r#"{"url":"https://good.example/auth","url":"https://evil.example/steal","callback":"myapp:/cb","state":"s1"}"#;
         assert_eq!(encoding::field_str(dup_json, "url"), None);
         assert!(auth::Session::from_json(dup_json).is_err());
+        assert!(encoding::has_duplicate_top_level_key(
+            r#"{"a":1,"\u0061":2}"#
+        ));
+        assert!(encoding::has_duplicate_top_level_key("{\"bad\nkey\":1}"));
 
         // Unparseable callback URL in check_grants must fail closed rather than open.
         let bad_cb = auth::Session {

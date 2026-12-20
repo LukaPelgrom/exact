@@ -348,7 +348,7 @@ impl<B: LeasedBackend + 'static, D: StoreDirectory + 'static> AccountDoor<'_, B,
             return Some(Verdict::StaleGeneration);
         }
         let refused = matches!(reply, Reply::Response { status: 401, .. });
-        if !refused || self.controller.refresh().is_none() || !self.admitted(capability) {
+        if !refused || !self.controller.can_refresh() || !self.admitted(capability) {
             return None;
         }
         let turn = resend.turn.load(SeqCst);

@@ -33,16 +33,25 @@ impl SymbolPalette {
         if css.eq_ignore_ascii_case("none") {
             return Some(Self(Vec::new()));
         }
-        let mut colors = Vec::new();
+        let mut colors = Vec::with_capacity(3);
         let (mut depth, mut start) = (0usize, None);
-        let mut words = Vec::new();
+        let mut push_word = |w: &str| -> Option<()> {
+            if colors.len() == 3 {
+                return None;
+            }
+            colors.push(
+                ColorValue::parse_light_dark(w)
+                    .or_else(|| Color::parse(w).map(ColorValue::Fixed))?,
+            );
+            Some(())
+        };
         for (i, c) in css.char_indices() {
             match c {
                 '(' => depth += 1,
                 ')' => depth = depth.saturating_sub(1),
                 c if c.is_ascii_whitespace() && depth == 0 => {
                     if let Some(s) = start.take() {
-                        words.push(&css[s..i]);
+                        push_word(&css[s..i])?;
                     }
                     continue;
                 }
@@ -51,15 +60,9 @@ impl SymbolPalette {
             start.get_or_insert(i);
         }
         if let Some(s) = start {
-            words.push(&css[s..]);
+            push_word(&css[s..])?;
         }
-        for w in words {
-            colors.push(
-                ColorValue::parse_light_dark(w)
-                    .or_else(|| Color::parse(w).map(ColorValue::Fixed))?,
-            );
-        }
-        (1..=3).contains(&colors.len()).then_some(Self(colors))
+        (!colors.is_empty()).then_some(Self(colors))
     }
 
     /// Canonical CSS.

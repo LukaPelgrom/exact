@@ -184,6 +184,7 @@ fn build_tx_split_browser_fixtures() {
                 "      elif top(nav).name == \"catalog\":\n",
                 "        column:\n",
                 "          h1 \"Full Catalog Route\"\n",
+                "          image \"symbol:refresh\" alt=\"Refresh\"\n",
                 "          button press=toggleSort testId=\"sort-btn\":\n",
                 "            text (sortAsc ? \"Sorted Asc\" : \"Featured Order\")\n",
                 "          for p in items key=p.handle:\n",

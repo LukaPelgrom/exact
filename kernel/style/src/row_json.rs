@@ -3,12 +3,21 @@
 use crate::{Color, ColorValue, Dimension, Edge, RowValue, StyleId};
 use std::fmt::Write as _;
 
-fn num(n: f64) -> String {
+fn write_num(n: f64, out: &mut String) {
     if !n.is_finite() {
-        return "0".into();
+        out.push('0');
+        return;
     }
     let n = if n == 0.0 { 0.0 } else { n };
-    format!("{}", exact_num::Shortest(n))
+    let _ = write!(out, "{}", exact_num::Shortest(n));
+}
+
+fn write_hex(c: Color, out: &mut String) {
+    if c.a() == 255 {
+        let _ = write!(out, "#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+    } else {
+        let _ = write!(out, "#{:02x}{:02x}{:02x}{:02x}", c.r(), c.g(), c.b(), c.a());
+    }
 }
 
 fn quote(s: &str, out: &mut String) {
@@ -36,32 +45,28 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
     {
         return out.push_str("\"none\"");
     }
-    let hex = |c: Color| -> String {
-        if c.a() == 255 {
-            format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
-        } else {
-            format!("#{:02x}{:02x}{:02x}{:02x}", c.r(), c.g(), c.b(), c.a())
-        }
-    };
     match v {
         RowValue::Dimension(Dimension::Viewport(unit, n)) => {
-            quote(&format!("{}{}", num(n as f64), unit.name()), out)
+            out.push('"');
+            write_num(n as f64, out);
+            out.push_str(unit.name());
+            out.push('"');
         }
         RowValue::Dimension(Dimension::Auto) => out.push_str("\"auto\""),
         RowValue::Dimension(Dimension::Intrinsic(size)) => quote(size.name(), out),
-        RowValue::Dimension(Dimension::Points(p)) => {
-            let _ = write!(out, "{}", num(p as f64));
+        RowValue::Dimension(Dimension::Points(p)) => write_num(p as f64, out),
+        RowValue::Dimension(Dimension::Percent(p)) => {
+            out.push('"');
+            write_num(p as f64, out);
+            out.push_str("%\"");
         }
-        RowValue::Dimension(Dimension::Percent(p)) => quote(&format!("{}%", num(p as f64)), out),
-        RowValue::Dimension(Dimension::Calc(p, plus)) => quote(
-            &format!(
-                "calc({}% {} {}px)",
-                num(p as f64),
-                if plus < 0.0 { "-" } else { "+" },
-                num(plus.abs() as f64)
-            ),
-            out,
-        ),
+        RowValue::Dimension(Dimension::Calc(p, plus)) => {
+            out.push_str("\"calc(");
+            write_num(p as f64, out);
+            out.push_str(if plus < 0.0 { "% - " } else { "% + " });
+            write_num(plus.abs() as f64, out);
+            out.push_str("px)\"");
+        }
         RowValue::Dimension(Dimension::Env(edge, offset)) => {
             let edge = match edge {
                 Edge::Top => "top",
@@ -69,41 +74,36 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
                 Edge::Bottom => "bottom",
                 Edge::Left => "left",
             };
-            let text = if offset == 0.0 {
-                format!("env(safe-area-inset-{edge})")
+            if offset == 0.0 {
+                let _ = write!(out, "\"env(safe-area-inset-{edge})\"");
             } else {
-                format!(
-                    "calc(env(safe-area-inset-{edge}) + {}px)",
-                    num(offset as f64)
-                )
-            };
-            quote(&text, out)
+                let _ = write!(out, "\"calc(env(safe-area-inset-{edge}) + ");
+                write_num(offset as f64, out);
+                out.push_str("px)\"");
+            }
         }
         RowValue::Dimension(Dimension::Region(region, edge, offset)) => {
-            let name = format!("{}{}", region.prefix(), edge.name());
-            let text = if offset == 0.0 {
-                format!("env({name})")
+            let prefix = region.prefix();
+            let edge = edge.name();
+            if offset == 0.0 {
+                let _ = write!(out, "\"env({prefix}{edge})\"");
             } else {
-                format!(
-                    "calc(env({name}) {} {}px)",
-                    if offset < 0.0 { "-" } else { "+" },
-                    num(offset.abs() as f64)
-                )
-            };
-            quote(&text, out)
+                let sign = if offset < 0.0 { '-' } else { '+' };
+                let _ = write!(out, "\"calc(env({prefix}{edge}) {sign} ");
+                write_num(offset.abs() as f64, out);
+                out.push_str("px)\"");
+            }
         }
         RowValue::Dimension(Dimension::Segment(var, x, y, offset)) => {
             let var = var.name();
-            let text = if offset == 0.0 {
-                format!("env(viewport-segment-{var} {x} {y})")
+            if offset == 0.0 {
+                let _ = write!(out, "\"env(viewport-segment-{var} {x} {y})\"");
             } else {
-                format!(
-                    "calc(env(viewport-segment-{var} {x} {y}) {} {}px)",
-                    if offset < 0.0 { "-" } else { "+" },
-                    num(offset.abs() as f64)
-                )
-            };
-            quote(&text, out)
+                let sign = if offset < 0.0 { '-' } else { '+' };
+                let _ = write!(out, "\"calc(env(viewport-segment-{var} {x} {y}) {sign} ");
+                write_num(offset.abs() as f64, out);
+                out.push_str("px)\"");
+            }
         }
         RowValue::Dimension(Dimension::Compare(c)) => {
             let mut text = String::new();
@@ -111,17 +111,25 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
             quote(&text, out)
         }
         RowValue::LineHeight(v) => match v {
-            crate::LineHeight::Number(n) => {
-                let _ = write!(out, "{}", num(n as f64));
+            crate::LineHeight::Number(n) => write_num(n as f64, out),
+            crate::LineHeight::Normal => out.push_str("\"normal\""),
+            crate::LineHeight::Length(n) => {
+                out.push('"');
+                let _ = write!(out, "{}px\"", exact_num::Shortest32(n));
             }
-            _ => quote(&v.css(), out),
         },
-        RowValue::Number(n) => {
-            let _ = write!(out, "{}", num(n));
+        RowValue::Number(n) => write_num(n, out),
+        RowValue::ColorValue(ColorValue::Fixed(c)) => {
+            out.push('"');
+            write_hex(c, out);
+            out.push('"');
         }
-        RowValue::ColorValue(ColorValue::Fixed(c)) => quote(&hex(c), out),
         RowValue::ColorValue(ColorValue::LightDark(l, d)) => {
-            quote(&format!("light-dark({}, {})", hex(l), hex(d)), out)
+            out.push_str("\"light-dark(");
+            write_hex(l, out);
+            out.push_str(", ");
+            write_hex(d, out);
+            out.push_str(")\"");
         }
         RowValue::ColorValue(ColorValue::Role(id)) => quote(
             crate::style::roles::role_of(id).map_or("transparent", |r| r.name),
@@ -142,7 +150,11 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         }
         RowValue::Enum(name) => quote(name, out),
         RowValue::Vec2(v) => {
-            let _ = write!(out, "[{},{}]", num(v.x as f64), num(v.y as f64));
+            out.push('[');
+            write_num(v.x as f64, out);
+            out.push(',');
+            write_num(v.y as f64, out);
+            out.push(']');
         }
         RowValue::ClipPath(p) => quote(&p.css(), out),
         RowValue::AspectRatio(r) => quote(&r.css(), out),
@@ -168,7 +180,7 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         RowValue::Transform(t) => quote(&t.css(), out),
         RowValue::TransformOrigin(t) => quote(&t.css(), out),
         RowValue::PaintOrder(p) => quote(&p.css(), out),
-        RowValue::Marker(m) => quote(&m.css(), out),
+        RowValue::Marker(m) => quote(&m.browser_css(), out),
         RowValue::Filter(f) => quote(&f.css(), out),
         RowValue::BackdropFilter(f) => quote(&f.css(), out),
         RowValue::Animations(a) => quote(&a.css(), out),

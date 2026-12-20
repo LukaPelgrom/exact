@@ -1,6 +1,6 @@
 --- a/delivery/src/lib.rs
 +++ b/delivery/src/lib.rs
-@@ -463,9 +463,6 @@
+@@ -458,9 +458,6 @@
              manifest.plan_format
          )));
      }

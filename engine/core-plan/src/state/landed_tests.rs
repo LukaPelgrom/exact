@@ -256,6 +256,36 @@ fn each_shape(n: usize) {
 }
 
 #[test]
+fn delivered_runs_distinguish_new_keys_from_changed_and_surviving_duplicates() {
+    let plan = compiled(&ROWS.replace("FOR", PLAIN));
+    let links = crate::delivering(DELIVERING, |program, p, region, scope, kept| {
+        let found = crate::delivered_rows(program, p, region, scope, kept, whole)?;
+        if found.len == 41 {
+            let last = found.keyed.last().unwrap().1.key.as_number().unwrap();
+            if last == 41. {
+                assert_eq!(found.runs.as_ref().unwrap().len(), 20);
+                assert_eq!(found.keyed.len(), 21);
+            } else {
+                assert!(found.runs.is_none(), "duplicate key {last}");
+            }
+        }
+        Ok(found)
+    });
+    let original = base(40);
+    for id in [41, 2, 1] {
+        let mut s = boot_plan(&plan, LINKED, links);
+        land(&mut s, &body(&original));
+        let mut rows = original.clone();
+        for (_, title) in rows.iter_mut().skip(1).step_by(2) {
+            title.push('x');
+        }
+        rows.push((id, "last".into()));
+        land(&mut s, &body(&rows));
+        assert_eq!(texts(&s), titles(&rows));
+    }
+}
+
+#[test]
 fn matching_visits_the_changed_positions_and_no_other() {
     for n in [10, 100, 1_000] {
         each_shape(n);

@@ -1,11 +1,11 @@
 //! Hostless unit and W1 seeded failure tests for `hybrid_verify` (`LLP 1224.000` D3).
 
 use crate::hybrid_verify::{
-    check_cleartext, check_platform_needed, map_world_crate, no_naga_symbols, no_wgsl_payload,
-    normalize_package, resolve_expectations, verify_hybrid_with, HybridExpectation, HybridTools,
-    HybridVerifyOptions,
+    check_cleartext, check_platform_needed, no_naga_symbols, no_wgsl_payload, resolve_expectations,
+    verify_hybrid_with, HybridExpectation, HybridTools, HybridVerifyOptions,
 };
 use crate::tests::elf;
+use crate::world_table::WorldPackage;
 use crate::{Result, PAGE, TARGET_SDK};
 use std::path::Path;
 
@@ -32,7 +32,7 @@ impl MockTools {
         self
     }
 
-    fn world(package: &str, cleartext: bool) -> Self {
+    pub(crate) fn world(package: &str, cleartext: bool) -> Self {
         Self::new(package, 33, cleartext, false)
     }
 
@@ -101,12 +101,29 @@ impl HybridTools for MockTools {
         }
     }
 
-    fn verify_shader_bundle(&self, _world: &str, _entry_name: &str, _bytes: &[u8]) -> Result<()> {
+    fn verify_shader_bundle(
+        &self,
+        _world: &WorldPackage,
+        _entry_name: &str,
+        _bytes: &[u8],
+        _assets: Option<(&str, &[u8])>,
+    ) -> Result<()> {
         if let Some(err) = &self.shader_err {
             return Err(err.clone());
         }
         Ok(())
     }
+}
+
+const PLANT_ASSETS: &[u8] = b"EXASBND1\x01data";
+
+fn plant_life_expectation() -> HybridExpectation {
+    resolve_expectations(&HybridVerifyOptions {
+        world_override: Some(Some("plant-life".into())),
+        package_override: Some("org.exact3.plant_life".into()),
+        ..Default::default()
+    })
+    .unwrap()
 }
 
 pub(crate) fn minimal_dex(class_descriptor: &str) -> Vec<u8> {
@@ -136,7 +153,7 @@ pub(crate) fn minimal_dex(class_descriptor: &str) -> Vec<u8> {
     dex
 }
 
-fn valid_shader_bundle() -> Vec<u8> {
+pub(crate) fn valid_shader_bundle() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"EXGSKEY1");
     out.extend_from_slice(&1u32.to_le_bytes()); // 1 row
@@ -234,7 +251,7 @@ pub(crate) fn minimal_plan_bytes() -> &'static [u8] {
 }
 
 #[test]
-fn hybrid_verify_accepts_valid_five_entry_plain_apk_and_eight_entry_plant_life_apk() {
+fn hybrid_verify_accepts_plain_and_asset_backed_world_apks() {
     let so = elf(PAGE);
     let dex_plain = minimal_dex("Lexact/android/ExactActivity;");
     let plain_apk = build_zip(
@@ -278,6 +295,7 @@ fn hybrid_verify_accepts_valid_five_entry_plain_apk_and_eight_entry_plant_life_a
             ("assets/app.plan", minimal_plan_bytes(), 0),
             ("assets/world.name", b"plant-life", 0),
             ("assets/plant-life.shaders", &bundle, 0),
+            ("assets/plant-life.assets", PLANT_ASSETS, 0),
             ("lib/arm64-v8a/libexact_android.so", &so, 0),
             ("lib/arm64-v8a/libexact_surface.so", &so, 0),
         ],
@@ -288,63 +306,57 @@ fn hybrid_verify_accepts_valid_five_entry_plain_apk_and_eight_entry_plant_life_a
         unstripped_surface: Some("surface.so".into()),
         ..Default::default()
     };
-    let exp_world = HybridExpectation {
-        package: "org.exact3.plant_life".into(),
-        world: Some("plant-life".into()),
-        min_sdk: 33,
-        allow_cleartext: false,
-    };
+    let exp_world = plant_life_expectation();
     let sizes_w = verify_hybrid_with(
         &world_apk,
         &opts_world,
         &exp_world,
         &MockTools::world("org.exact3.plant_life", false),
     )
-    .expect("valid 8-entry plant-life APK must pass");
+    .expect("valid 9-entry plant-life APK must pass");
     assert_eq!(sizes_w.surface_library, so.len() as u64);
-    assert_eq!(sizes_w.shaders, bundle.len() as u64);
+    assert_eq!(sizes_w.shaders, (bundle.len() + PLANT_ASSETS.len()) as u64);
 }
 
 #[test]
 fn hybrid_verify_app_json_normalizes_hyphens_and_respects_package_override() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("app.json"),
-        r#"{"app":{"id":"org.exact3.plant-life","name":"Plant Life"},"worlds":{"world":"exact-game-plant-life"}}"#,
-    )
-    .unwrap();
-    let exp = resolve_expectations(&HybridVerifyOptions {
-        app_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    })
-    .unwrap();
+    let mut manifest = serde_json::json!({
+        "app": {"id":"org.exact3.plant-life", "name":"Plant Life"},
+        "worlds": {"world":"exact-game-plant-life"}
+    });
+    let resolve = |json: &serde_json::Value, package_override| {
+        std::fs::write(dir.path().join("app.json"), json.to_string()).unwrap();
+        resolve_expectations(&HybridVerifyOptions {
+            app_dir: Some(dir.path().to_owned()),
+            package_override,
+            ..Default::default()
+        })
+    };
+    let exp = resolve(&manifest, None).unwrap();
     assert_eq!(exp.package, "org.exact3.plant_life");
-    assert_eq!(exp.world.as_deref(), Some("plant-life"));
+    assert_eq!(exp.world.as_ref().unwrap().spec.stem, "plant-life");
     assert_eq!(exp.min_sdk, 33);
 
-    // Explicit --package overrides package only, preserving app.json world detection.
-    let exp_override = resolve_expectations(&HybridVerifyOptions {
-        app_dir: Some(dir.path().to_path_buf()),
-        package_override: Some("com.custom.plant-demo".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(exp_override.package, "com.custom.plant_demo");
-    assert_eq!(exp_override.world.as_deref(), Some("plant-life"));
+    manifest["host"]["android"]["applicationId"] = "org.example.play_app".into();
+    let store = resolve(&manifest, None).unwrap();
+    assert_eq!(store.package, "org.example.play_app");
+    assert_eq!(store.world, exp.world);
 
-    assert_eq!(
-        normalize_package("org.exact3.plant-life").unwrap(),
-        "org.exact3.plant_life"
-    );
-    assert_eq!(
-        map_world_crate("exact-game-drift").unwrap().as_deref(),
-        Some("drift")
-    );
-    assert_eq!(
-        map_world_crate("exact-game-custom").unwrap(),
-        Some("custom".into())
-    );
-    assert!(map_world_crate("9bad").is_err());
+    // Explicit --package overrides package only, preserving app.json world detection.
+    let exp_override = resolve(&manifest, Some("com.custom.plant-demo".into())).unwrap();
+    assert_eq!(exp_override.package, "com.custom.plant_demo");
+    assert_eq!(exp_override.world, exp.world);
+
+    for bad in [
+        serde_json::json!({"id":"org.bad"}),
+        serde_json::json!({"applicationId":"org.bad-id"}),
+    ] {
+        manifest["host"]["android"] = bad;
+        assert!(resolve(&manifest, None)
+            .unwrap_err()
+            .contains("host.android.applicationId"));
+    }
 }
 
 #[test]
@@ -363,12 +375,7 @@ fn seeded_hybrid_verify_refuses_every_packaging_p9_and_release_violation() {
         min_sdk: 29,
         allow_cleartext: false,
     };
-    let world_exp = HybridExpectation {
-        package: "org.exact3.plant_life".into(),
-        world: Some("plant-life".into()),
-        min_sdk: 33,
-        allow_cleartext: false,
-    };
+    let world_exp = plant_life_expectation();
 
     // 1. Compressed .so (method 8) refused.
     let compressed = build_zip(
@@ -476,6 +483,7 @@ fn seeded_hybrid_verify_refuses_every_packaging_p9_and_release_violation() {
             ("assets/app.plan", minimal_plan_bytes(), 0),
             ("assets/world.name", b"plant-life", 0),
             ("assets/plant-life.shaders", &bundle, 0),
+            ("assets/plant-life.assets", PLANT_ASSETS, 0),
             ("lib/arm64-v8a/libexact_android.so", &so, 0),
             ("lib/arm64-v8a/libexact_surface.so", &wgsl_so, 0),
         ],
@@ -598,6 +606,7 @@ fn seeded_hybrid_verify_refuses_every_packaging_p9_and_release_violation() {
             ("assets/app.plan", minimal_plan_bytes(), 0),
             ("assets/world.name", b"plant-life", 0),
             ("assets/plant-life.shaders", &bundle, 0),
+            ("assets/plant-life.assets", PLANT_ASSETS, 0),
             ("lib/arm64-v8a/libexact_android.so", &so, 0),
             ("lib/arm64-v8a/libexact_surface.so", &so, 0),
         ],
@@ -605,13 +614,17 @@ fn seeded_hybrid_verify_refuses_every_packaging_p9_and_release_violation() {
     );
     let mut bad_spv_tools = MockTools::world("org.exact3.plant_life", false);
     bad_spv_tools.shader_err = Some("spirv-val rejected corrupt module".into());
-    assert!(verify_hybrid_with(
+    let error = verify_hybrid_with(
         &valid_world,
         &HybridVerifyOptions::default(),
         &world_exp,
-        &bad_spv_tools
+        &bad_spv_tools,
     )
-    .is_err());
+    .unwrap_err();
+    assert!(
+        error.contains("exact-game-plant-life") && error.contains("spirv-val"),
+        "{error}"
+    );
 
     // 10b. Compressed classes.dex refused (must be stored uncompressed).
     let deflated_dex_apk = build_zip(
@@ -704,56 +717,34 @@ fn seeded_hybrid_verify_refuses_non_world_key_and_cross_world_symbol_leaks() {
         assert!(!err.is_empty());
     }
 
-    let clean = "0000000000001000 T JNI_OnLoad\n0000000000002000 t exact_game_plant_life::contract_hud::hosted_world\n";
-    assert!(check_surface_world_isolation("plant-life", clean).is_ok());
-
-    let leaked_drift = format!("{clean}0000000000003000 t exact_game_drift::hosted_from_args\n");
-    let err = check_surface_world_isolation("plant-life", &leaked_drift).unwrap_err();
-    assert!(err.contains("exact_game_drift::"), "{err}");
-
-    let leaked_greybox =
-        format!("{clean}0000000000003100 t exact_game_greybox::hosted_from_args\n");
-    let err = check_surface_world_isolation("plant-life", &leaked_greybox).unwrap_err();
-    assert!(err.contains("exact_game_greybox::"), "{err}");
-
-    let leaked_vector_swarm =
-        format!("{clean}0000000000003150 t exact_game_vector_swarm::hosted_world\n");
-    let err = check_surface_world_isolation("plant-life", &leaked_vector_swarm).unwrap_err();
-    assert!(err.contains("exact_game_vector_swarm::"), "{err}");
-
-    let leaked_chronobounce = format!("{clean}0000000000003180 t chronobounce::hosted_world\n");
-    let err = check_surface_world_isolation("plant-life", &leaked_chronobounce).unwrap_err();
-    assert!(err.contains("chronobounce::"), "{err}");
-
     // Each of the 5 worlds admits its own symbols while refusing any of the other 4 worlds.
     let all_five = [
-        ("plant-life", "exact_game_plant_life::hosted_world"),
-        ("vector-swarm", "exact_game_vector_swarm::hosted_world"),
+        (
+            "exact-game-plant-life",
+            "exact_game_plant_life::hosted_world",
+        ),
+        (
+            "exact-game-vector-swarm",
+            "exact_game_vector_swarm::hosted_world",
+        ),
         ("chronobounce", "chronobounce::hosted_world"),
-        ("drift", "exact_game_drift::hosted_from_args"),
-        ("greybox", "exact_game_greybox::hosted_from_args"),
+        ("exact-game-drift", "exact_game_drift::hosted_from_args"),
+        ("exact-game-greybox", "exact_game_greybox::hosted_from_args"),
     ];
-    for (stem, own_sym) in all_five {
+    for (package, own_sym) in all_five {
         let ok_syms = format!("0000 T JNI_OnLoad\n0001 t {own_sym}\n");
-        assert!(
-            check_surface_world_isolation(stem, &ok_syms).is_ok(),
-            "world {stem} must accept its own symbol {own_sym}"
-        );
-        for (other_stem, other_sym) in all_five {
-            if other_stem == stem {
-                continue;
+        check_surface_world_isolation(package, &[], &ok_syms).unwrap();
+        for (other, other_sym) in all_five {
+            if other != package {
+                let mixed = format!("{ok_syms}0002 t {other_sym}\n");
+                let err = check_surface_world_isolation(package, &[], &mixed).unwrap_err();
+                assert!(err.contains(other_sym.split_once("::").unwrap().0), "{err}");
             }
-            let mixed = format!("{ok_syms}0002 t {other_sym}\n");
-            assert!(
-                check_surface_world_isolation(stem, &mixed).is_err(),
-                "world {stem} must refuse leaked symbol {other_sym} from {other_stem}"
-            );
         }
     }
-
-    let leaked_apple =
-        format!("{clean}0000000000003200 t exact_apple_world::ffi::exact_world_mount\n");
-    let err = check_surface_world_isolation("plant-life", &leaked_apple).unwrap_err();
+    let leaked_apple = "0000 T JNI_OnLoad\n0001 t exact_apple_world::ffi::exact_world_mount\n";
+    let err =
+        check_surface_world_isolation("exact-game-plant-life", &[], leaked_apple).unwrap_err();
     assert!(err.contains("exact_apple_world"), "{err}");
 }
 
@@ -974,30 +965,51 @@ fn seeded_hybrid_verify_refuses_bad_bundled_assets_empty_deflated_and_entry_over
     )
     .unwrap_err();
     assert!(err.contains("more than 16 non-image entries"), "{err}");
+}
 
-    // Seeded total ZIP entry overflow (> 512 total entries).
-    let mut too_many_total: Vec<(String, Vec<u8>, u16)> = vec![
-        ("AndroidManifest.xml".into(), b"manifest".to_vec(), 0),
-        ("resources.arsc".into(), b"res".to_vec(), 0),
-        ("classes.dex".into(), dex_plain.clone(), 0),
-        ("assets/app.plan".into(), minimal_plan_bytes().to_vec(), 0),
-        ("lib/arm64-v8a/libexact_android.so".into(), so.clone(), 0),
-    ];
-    for i in 0..508 {
-        too_many_total.push((format!("assets/app_assets/p{i}.png"), b"png".to_vec(), 0));
-    }
-    let total_refs: Vec<(&str, &[u8], u16)> = too_many_total
-        .iter()
-        .map(|(n, b, m)| (n.as_str(), b.as_slice(), *m))
+#[test]
+fn seeded_hybrid_apk_entry_limit_counts_every_file() {
+    let so = elf(PAGE);
+    let dex = minimal_dex("Lexact/android/ExactActivity;");
+    let images: Vec<_> = (0..507)
+        .map(|i| format!("assets/app_assets/a{i:03}.png"))
         .collect();
-    let err = verify_hybrid_with(
-        &build_zip(&total_refs, true),
-        &HybridVerifyOptions::default(),
-        &plain_exp,
-        &MockTools::plain("com.exact.hello", false),
-    )
-    .unwrap_err();
+    let mut entries: Vec<(&str, &[u8], u16)> = vec![
+        ("assets/app.plan.admission.json", b"{}", 0),
+        ("AndroidManifest.xml", b"manifest", 0),
+        ("resources.arsc", b"res", 0),
+        ("classes.dex", &dex, 0),
+        ("assets/app.plan", minimal_plan_bytes(), 0),
+        ("lib/arm64-v8a/libexact_android.so", &so, 0),
+    ];
+    entries.extend(images.iter().map(|name| (name.as_str(), &b"png"[..], 0)));
+    let limit = "hybrid APK has 513 entries. The limit is 512 total entries. Reduce the number of bundled files.";
+
+    // All 507 images fit until the admission file joins the unsigned APK.
+    let stage = tempfile::tempdir().unwrap();
+    let unsigned = stage.path().join("unsigned.apk");
+    std::fs::write(&unsigned, build_zip(&entries[1..], false)).unwrap();
+    crate::check_hybrid_entries(&unsigned).unwrap();
+    std::fs::write(&unsigned, build_zip(&entries, false)).unwrap();
+    assert_eq!(crate::check_hybrid_entries(&unsigned).unwrap_err(), limit);
+
+    let options = HybridVerifyOptions::default();
+    let expected = resolve_expectations(&options).unwrap();
+    let tools = MockTools::plain(&expected.package, false);
+    let verify = |apk: &[u8]| verify_hybrid_with(apk, &options, &expected, &tools);
+    verify(&build_zip(&entries[..512], true)).unwrap();
+    let mut apk = build_zip(&entries, true);
+    assert_eq!(verify(&apk).unwrap_err(), limit);
+
+    // The single-disk and total entry counts must agree before either is trusted.
+    let end = apk.len() - 22;
+    apk[end + 8..end + 10].copy_from_slice(&512u16.to_le_bytes());
+    let err = verify(&apk).unwrap_err();
     assert!(err.contains("ZIP directory is malformed"), "{err}");
+
+    // Even matching counts cannot claim more headers than fit in the directory.
+    apk[end + 8..end + 12].fill(0xff);
+    assert_eq!(verify(&apk).unwrap_err(), err);
 }
 
 #[test]

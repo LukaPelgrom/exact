@@ -7,6 +7,16 @@ mod manifest;
 
 fn main() {
     manifest::main();
+    #[cfg(feature = "sheet")]
+    script("sheet", &["tableText"], "calculate");
+    #[cfg(feature = "local-chat")]
+    plain("local-chat");
+    #[cfg(feature = "chat")]
+    script("chat", &["conversationText", "embeddedPicture"], "history");
+    #[cfg(feature = "files")]
+    plain("files");
+    #[cfg(feature = "player")]
+    plain("player");
     println!("cargo:rustc-check-cfg=cfg(exact_baked_quads)");
     println!("cargo:rerun-if-changed=src/win32/quads.hlsl");
     #[cfg(all(windows, feature = "quads"))]
@@ -17,4 +27,34 @@ fn main() {
         std::fs::write(out.join("pixel.dxbc"), pixel).expect("write the pixel shader");
         println!("cargo:rustc-cfg=exact_baked_quads");
     }
+}
+
+#[cfg(any(feature = "files", feature = "player", feature = "local-chat"))]
+fn plain(name: &str) {
+    let path = format!("../../apps/{name}/app.contract");
+    println!("cargo:rerun-if-changed={path}");
+    let source = std::fs::read_to_string(path).expect("read Contract");
+    let plan = contract::compile(&source).expect("compile Contract");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join(format!("{name}.plan")), plan.encode()).expect("write plan");
+}
+
+#[cfg(feature = "script-file")]
+fn script(name: &str, sources: &[&str], export: &str) {
+    let dir = format!("../../apps/{name}");
+    use exact_js_ts_build::{app_bytecode, BuildMode};
+    use std::{fs, path::Path};
+    println!("cargo:rerun-if-changed={dir}");
+    println!("cargo:rerun-if-env-changed=EXACT_TS_TOOLS_DIR");
+    let input = Path::new(&dir);
+    let text = fs::read_to_string(input.join("app.contract")).expect("read Contract");
+    let plan = contract::compile(&text).expect("compile Contract");
+    let native = sources.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+    let types =
+        contract::typescript_exporting(&plan, None, &native).expect("generate declarations");
+    let code =
+        app_bytecode(input, &types, &[export.into()], BuildMode::Release).expect("build app.ts");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join(format!("{name}.plan")), plan.encode()).expect("write plan");
+    fs::write(out.join(format!("{name}.ibc")), code).expect("write bytecode");
 }

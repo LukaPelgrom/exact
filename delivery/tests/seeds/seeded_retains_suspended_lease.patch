@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -428,6 +428,5 @@
+@@ -455,6 +455,5 @@
              }
              Ok(())
          })?;

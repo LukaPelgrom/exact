@@ -1348,8 +1348,9 @@ fn sample_port_edits(p: &Plan, ports: usize, seed: bool) {
         .iter()
         .position(|slot| slot.owner.is_none() && p.str(slot.name) == "label")
         .unwrap();
+    let key = forest::slot_key(held[0]);
     let entries = |s: &Session| s.windows().unwrap().index_entries(held[0], label_cell);
-    let before_entries = entries(&s);
+    let (before_entries, prior) = entries(&s);
     assert!(target(&s, ports).is_none());
     let before = s.core().table_work().read();
     let timer = std::time::Instant::now();
@@ -1357,9 +1358,9 @@ fn sample_port_edits(p: &Plan, ports: usize, seed: bool) {
     drain(&mut s);
     let after = s.core().table_work().read();
     let added = after.port_subscriber_entries - before.port_subscriber_entries;
-    let after_entries = entries(&s);
-    assert_eq!(before_entries[..2], after_entries[..2]);
-    assert_eq!(before_entries[2] == after_entries[2], !seed);
+    let (after_entries, readers) = entries(&s);
+    assert_eq!(before_entries, after_entries);
+    assert_eq!(prior.shares_leaf(&readers, key), !seed);
     eprintln!(
         "{ports} ports seed={seed}: {added} subscriber entries in {:?}",
         timer.elapsed()
@@ -1376,13 +1377,15 @@ fn sample_port_edits(p: &Plan, ports: usize, seed: bool) {
     drain(&mut s);
 
     let before = s.core().table_work().read();
-    let before_entries = entries(&s);
+    let (before_entries, prior) = entries(&s);
     let timer = std::time::Instant::now();
     s.action(ActionsId(0), &[]).unwrap();
     drain(&mut s);
     let after = s.core().table_work().read();
     let touched = after.port_registry_entries - before.port_registry_entries;
-    for (before, after) in before_entries.into_iter().zip(entries(&s)) {
+    let (after_entries, readers) = entries(&s);
+    assert_eq!(prior.shares_leaf(&readers, key), !seed);
+    for (before, after) in before_entries.into_iter().zip(after_entries) {
         assert_eq!(before == after, !seed);
     }
     eprintln!(

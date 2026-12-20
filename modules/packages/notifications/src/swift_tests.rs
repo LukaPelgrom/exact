@@ -15,7 +15,15 @@ import UserNotifications
 
 final class Center: ExactNotificationCenter, @unchecked Sendable {
   weak var delegate: (any UNUserNotificationCenterDelegate)?
-  func add(_ request: UNNotificationRequest) async throws {}
+  var permitted = false
+  var prompts = 0
+  var bodies: [String] = []
+  func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+    precondition(options.contains(.alert))
+    prompts += 1
+    return permitted
+  }
+  func add(_ request: UNNotificationRequest) async throws { bodies.append(request.content.body) }
   func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {}
   func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {}
 }
@@ -48,6 +56,21 @@ struct Probe {
     let expected = ExactNotificationTap(
       notificationId: "r1", actionId: UNNotificationDefaultActionIdentifier, tapUrl: url)
     precondition(taps.lock.withLock { taps.taps } == [expected], "taps: \(taps.taps)")
+
+    let call = CallContext(
+      sessionId: 7, generation: 1, owner: 0, requestId: 1, origin: .userGesture,
+      userActivation: true, foreground: true)
+    let note = ExactNotifications_ScheduleLocalArgs(
+      id: "r1", title: "Review", body: "Chapter 3", requestPermission: true)
+    do {
+      try await session.scheduleLocal(context: call, args: note)
+      fatalError("a denied reminder was accepted")
+    } catch ModuleCallError.custom(code: "PermissionDenied", message: _) {
+      precondition(center.bodies.isEmpty)
+    } catch { fatalError("unexpected refusal") }
+    center.permitted = true
+    try! await session.scheduleLocal(context: call, args: note)
+    precondition(center.prompts == 2 && center.bodies == ["Chapter 3"])
 
     // The last session out restores the prior delegate; its taps stop.
     await session.destroy().value

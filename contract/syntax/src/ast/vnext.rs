@@ -130,6 +130,10 @@ pub struct StmtMatchArm {
 /// Top-level and component-level Contract vNext metadata carried beside a [`crate::File`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VNextSyntax {
+    /// At least one element has width rows to fold after module resolution.
+    pub(crate) element_media: bool,
+    /// Root resource selected after merging styles and expanding fragments.
+    pub media_viewport: Option<String>,
     /// Default prop expressions keyed by `(component_name, prop_name)`.
     pub prop_defaults: BTreeMap<(String, String), Expr>,
     /// Shorthand string-vocabulary enums (`enum Sort = *"featured" | "price-asc"`).
@@ -152,6 +156,8 @@ pub struct VNextSyntax {
     pub app: Option<AppDecl>,
     /// Spans of dev-only typed holes (`?`) written in the file.
     pub holes: Vec<Span>,
+    /// Build settings read by shared `api` URLs, including groups with absolute endpoints.
+    pub api_settings: Vec<(String, Span)>,
     /// `api` endpoint aliases `(api_name, endpoint_name) -> lowered_source_name`.
     pub api_aliases: BTreeMap<(String, String), String>,
     /// Declared `source` return shapes keyed by lowered source name (for `resource` shape inference).
@@ -160,11 +166,14 @@ pub struct VNextSyntax {
     pub data_decls: Vec<DataDecl>,
     /// Evaluated static route page slugs keyed by route name (`pages=<pure-expr>`, `LLP 1235`).
     pub route_static_pages: BTreeMap<String, Vec<String>>,
+    /// Same-origin prefixes admitted after merging a web entry's source files.
+    pub external_paths: Vec<String>,
 }
 
 impl VNextSyntax {
     /// Merge another file's vNext metadata into this one.
     pub fn extend(&mut self, other: Self) {
+        self.element_media |= other.element_media;
         self.prop_defaults.extend(other.prop_defaults);
         self.enum_vocabs.extend(other.enum_vocabs);
         self.refinements.extend(other.refinements);
@@ -178,6 +187,7 @@ impl VNextSyntax {
             self.app = other.app;
         }
         self.holes.extend(other.holes);
+        self.api_settings.extend(other.api_settings);
         self.api_aliases.extend(other.api_aliases);
         self.source_shapes.extend(other.source_shapes);
         self.data_decls.extend(other.data_decls);
@@ -471,6 +481,17 @@ impl crate::File {
     /// Read-only access to Contract vNext metadata on this file.
     pub fn vnext(&self) -> Option<&VNextSyntax> {
         self.names.vnext()
+    }
+
+    /// The root viewport that answers the applied media queries.
+    pub fn media_viewport(&self) -> Option<(usize, &crate::ResourceDecl)> {
+        let name = self.vnext()?.media_viewport.as_ref()?;
+        self.components
+            .first()?
+            .resources
+            .iter()
+            .enumerate()
+            .find(|(_, r)| &r.name == name)
     }
 
     /// Compile-time assertions declared in this file.

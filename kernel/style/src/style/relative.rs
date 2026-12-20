@@ -898,6 +898,27 @@ mod tests {
         }
     }
 
+    /// CSS Text 3 §7.2: `letter-spacing` is `normal` or a length, and
+    /// `normal` adds no space, in place of a relative length set before it.
+    #[test]
+    fn letter_spacing_takes_normal_as_no_added_space() {
+        for text in ["normal", " NORMAL\n"] {
+            let mut s = StyleProps::default();
+            s.set_dynamic(StyleId::LetterSpacing, &StyleValue::Text("0.1em".into()))
+                .unwrap();
+            assert!(s.relative.get(StyleId::LetterSpacing).is_some());
+            s.set_dynamic(StyleId::LetterSpacing, &StyleValue::Text(text.into()))
+                .unwrap_or_else(|e| panic!("{text:?}: {e:?}"));
+            assert_eq!(s.letter_spacing, 0.0, "{text:?}");
+            assert!(s.relative.get(StyleId::LetterSpacing).is_none(), "{text:?}");
+        }
+        for text in ["norma", "normal 1px", "auto", "none"] {
+            let mut s = StyleProps::default();
+            let set = s.set_dynamic(StyleId::LetterSpacing, &StyleValue::Text(text.into()));
+            assert!(set.is_err(), "{text}");
+        }
+    }
+
     /// CSS 2.1 §17.6.1: `border-spacing` is a nonnegative length, in any of
     /// CSS's spellings; a row that takes only px says to write px.
     #[test]

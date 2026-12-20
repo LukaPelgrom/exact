@@ -34,34 +34,36 @@ use crate::{Design, Diagnostic};
 use std::collections::{HashMap, HashSet};
 
 /// What Forma makes of a variable by its namespace.
-enum Kind {
-    /// A colour token, by these segments under the prefix.
-    Colour(Vec<String>),
-    /// A token of another kind: the kind and the token's segments.
-    Other(&'static str, Vec<String>),
+enum Kind<'a> {
+    /// A colour token, by 1 or 2 borrowed segments under the prefix.
+    Colour(&'a str, Option<&'a str>),
+    /// A token of another kind: the kind and 1 or 2 borrowed segments.
+    Other(&'static str, &'static str, Option<&'a str>),
     /// No Forma kind: why.
     Reported(&'static str),
 }
 
-/// `red-500` → `red`, `500`; `brand` → `brand`.
-fn stepped(rest: &str) -> Vec<String> {
+/// `red-500` → `("red", Some("500"))`; `brand` → `("brand", None)`.
+fn stepped(rest: &str) -> (&str, Option<&str>) {
     match rest.rsplit_once('-') {
         Some((name, step))
-            if !name.is_empty() && step.chars().all(|c| c.is_ascii_digit()) && !step.is_empty() =>
+            if !name.is_empty() && !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            vec![name.to_string(), step.to_string()]
+            (name, Some(step))
         }
-        _ => vec![rest.to_string()],
+        _ => (rest, None),
     }
 }
 
-fn kind(var: &str) -> Kind {
-    let seg = |group: &str, rest: &str| vec![group.to_string(), rest.to_string()];
+fn kind(var: &str) -> Kind<'_> {
     // A sub-property (`--text-xs--line-height`) belongs to its base's token.
-    let base = |rest: &str| rest.split("--").next().unwrap_or(rest).to_string();
+    fn base(rest: &str) -> &str {
+        rest.split("--").next().unwrap_or(rest)
+    }
     let after = |p: &str| var.strip_prefix(p).filter(|r| !r.is_empty());
     if let Some(r) = after("--color-") {
-        return Kind::Colour(stepped(r));
+        let (a, b) = stepped(r);
+        return Kind::Colour(a, b);
     }
     for (prefix, kind, group) in [
         ("--font-weight-", "number", "weight"),
@@ -78,13 +80,13 @@ fn kind(var: &str) -> Kind {
         ("--text-", "type", "type"),
     ] {
         if let Some(r) = after(prefix) {
-            return Kind::Other(kind, seg(group, &base(r)));
+            return Kind::Other(kind, group, Some(base(r)));
         }
     }
     match var {
-        "--spacing" => return Kind::Other("length", seg("space", "base")),
-        "--radius" => return Kind::Other("length", vec!["radius".into()]),
-        "--shadow" => return Kind::Other("box-shadow", vec!["shadow".into()]),
+        "--spacing" => return Kind::Other("length", "space", Some("base")),
+        "--radius" => return Kind::Other("length", "radius", None),
+        "--shadow" => return Kind::Other("box-shadow", "shadow", None),
         _ => {}
     }
     for (prefix, why) in [
@@ -107,6 +109,32 @@ fn kind(var: &str) -> Kind {
     Kind::Reported(UNNAMED)
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() || h.len() < needle_lower.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn eq_squashed_ascii_ci(s: &str, target_lower: &str) -> bool {
+    let mut tb = target_lower.bytes();
+    for c in s.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if !c.is_ascii() {
+            return false;
+        }
+        match tb.next() {
+            Some(expected) if (c as u8).to_ascii_lowercase() == expected => {}
+            _ => return false,
+        }
+    }
+    tb.next().is_none()
+}
+
 /// A variable in none of the namespaces Forma's mapping names.
 const UNNAMED: &str = "a namespace Forma's Tailwind mapping does not name";
 
@@ -114,6 +142,9 @@ const UNNAMED: &str = "a namespace Forma's Tailwind mapping does not name";
 /// as a whole dark block (`.dark`, `[data-theme=dark]`, the dark colour
 /// scheme), as written; `None` when there is none or it is one of those.
 fn custom_variant(css: &str) -> Option<String> {
+    if !contains_ascii_ci(css, b"@custom-variant") {
+        return None;
+    }
     // The last `@custom-variant dark`, comments aside, any case and spacing.
     let text = super::strip_comments(css);
     let lower = text.to_ascii_lowercase();
@@ -183,8 +214,12 @@ fn block_of(selector: &str) -> Result<bool, String> {
     let mut dark = false;
     for word in selector.split_whitespace() {
         for part in engine::split_compound(word) {
-            let unquoted = part.replace(['"', '\''], "");
-            match unquoted.as_str() {
+            let unquoted = if part.contains(['"', '\'']) {
+                std::borrow::Cow::Owned(part.replace(['"', '\''], ""))
+            } else {
+                std::borrow::Cow::Borrowed(part)
+            };
+            match unquoted.as_ref() {
                 ".dark" | "[data-theme=dark]" => dark = true,
                 ":root" | "html" | "body" | ".light" => {}
                 _ => {
@@ -316,13 +351,8 @@ fn import_with_unbounded(
             token,
         });
     };
-    let squash = |p: &str| {
-        p.split_whitespace()
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    let dark_media = |p: &str| squash(p) == "@media(prefers-color-scheme:dark)";
-    let variant_dark = |p: &str| squash(p) == "@variantdark";
+    let dark_media = |p: &str| eq_squashed_ascii_ci(p, "@media(prefers-color-scheme:dark)");
+    let variant_dark = |p: &str| eq_squashed_ascii_ci(p, "@variantdark");
     // The theme's declarations in source order (`@theme` keys, light), and
     // the stylesheet's own blocks (`:root`, `.dark` …), each as an entry.
     let mut theme: Vec<Entry> = Vec::new();
@@ -507,10 +537,10 @@ fn import_with_unbounded(
             None,
         );
     }
-    let inline: HashSet<String> = keys
+    let inline: HashSet<&str> = keys
         .iter()
         .filter(|(_, k)| theme[*k].inline)
-        .map(|(n, _)| n.clone())
+        .map(|(n, _)| n.as_str())
         .collect();
     // The stylesheet's own blocks: a namespace "reset" is no custom property
     // CSS keeps; a single `initial` makes the variable invalid on its side
@@ -521,7 +551,7 @@ fn import_with_unbounded(
     for (k, e) in own.iter().enumerate() {
         if e.name.ends_with("-*") {
             own_gone[k] = Some("a namespace reset outside `@theme`, which CSS drops".into());
-        } else if inline.contains(&e.name) {
+        } else if inline.contains(e.name.as_str()) {
             own_gone[k] = Some(
                 "an `inline` theme key: its utilities read its value, not this redefinition".into(),
             );
@@ -534,41 +564,43 @@ fn import_with_unbounded(
     // backing variables and redefinitions, to the end of the chain (the
     // inline key's own token stays).
     let own_names: HashSet<&str> = own.iter().map(|e| e.name.as_str()).collect();
-    let first: HashSet<String> = inline
+    let first: HashSet<&str> = inline
         .iter()
-        .filter(|n| own_names.contains(n.as_str()))
-        .cloned()
+        .copied()
+        .filter(|n| own_names.contains(n))
         .collect();
     // Who reads each variable, then everything that reads a shadowed one,
     // each found once.
-    let mut readers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in keys.iter().map(|(_, k)| &theme[*k]).chain(own.iter()) {
-        if let Some(r) = engine::reference(&e.value) {
-            readers.entry(r).or_default().push(&e.name);
+    let mut shadowed: HashSet<&str> = first.clone();
+    if !first.is_empty() {
+        let mut readers: HashMap<&str, Vec<&str>> = HashMap::new();
+        for e in keys.iter().map(|(_, k)| &theme[*k]).chain(own.iter()) {
+            if let Some(r) = engine::reference(&e.value) {
+                readers.entry(r).or_default().push(e.name.as_str());
+            }
         }
-    }
-    let mut shadowed: HashSet<String> = first.clone();
-    let mut next: Vec<String> = first.iter().cloned().collect();
-    while let Some(n) = next.pop() {
-        for &reader in readers.get(n.as_str()).into_iter().flatten() {
-            if shadowed.insert(reader.to_string()) {
-                next.push(reader.to_string());
+        let mut next: Vec<&str> = first.iter().copied().collect();
+        while let Some(n) = next.pop() {
+            for &reader in readers.get(n).into_iter().flatten() {
+                if shadowed.insert(reader) {
+                    next.push(reader);
+                }
             }
         }
     }
-    let tainted = |name: &String| shadowed.contains(name) && !first.contains(name);
-    let dark_set: HashSet<String> = own
+    let tainted = |name: &str| shadowed.contains(name) && !first.contains(name);
+    let dark_set: HashSet<&str> = own
         .iter()
         .enumerate()
         .filter(|(k, e)| e.dark && own_gone[*k].is_none())
-        .map(|(_, e)| e.name.clone())
+        .map(|(_, e)| e.name.as_str())
         .collect();
-    let both = |name: &String, dark: bool| match (dark, dark_set.contains(name)) {
+    let both = |name: &str, dark: bool| match (dark, dark_set.contains(name)) {
         (true, _) => vec![(None, true)],
         (false, true) => vec![(None, false)],
         (false, false) => vec![(None, false), (None, true)],
     };
-    let mut decls = Vec::new();
+    let mut decls = Vec::with_capacity(keys.len() + own.len());
     let mut others: Vec<Other> = Vec::new();
     let mut redefined: Vec<(String, String)> = Vec::new();
     let at_theme = first_theme.unwrap_or(0);
@@ -583,7 +615,7 @@ fn import_with_unbounded(
             // A theme key is the root's, read on both sides: its references
             // resolve where each side reads them, and a dark redefinition
             // later takes the dark side.
-            Kind::Colour(_) => decls.push((
+            Kind::Colour(..) => decls.push((
                 (e.rank, at_theme),
                 (
                     e.block.clone(),
@@ -602,14 +634,17 @@ fn import_with_unbounded(
                     both(&e.name, false),
                 ),
             )),
-            Kind::Other(kind, segs) => {
-                let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            Kind::Other(kind, group, sub) => {
+                let token = match sub {
+                    Some(s) => forma_name(prefix, &[group, s]),
+                    None => forma_name(prefix, &[group]),
+                };
                 others.push(Other {
                     block: e.block.clone(),
                     name: e.name.clone(),
                     value: e.value.clone(),
                     kind,
-                    token: forma_name(prefix, &refs),
+                    token,
                 });
             }
             Kind::Reported(why) => report(
@@ -622,7 +657,7 @@ fn import_with_unbounded(
             ),
         }
     }
-    let theme_keys: HashSet<&String> = keys.iter().map(|(n, _)| n).collect();
+    let theme_keys: HashSet<&str> = keys.iter().map(|(n, _)| n.as_str()).collect();
     for (k, e) in own.iter().enumerate() {
         if tainted(&e.name) {
             let r = engine::reference(&e.value).unwrap_or_default();
@@ -641,8 +676,8 @@ fn import_with_unbounded(
             );
             continue;
         }
-        let backing = matches!(kind(&e.name), Kind::Colour(_) | Kind::Reported(UNNAMED));
-        if theme_keys.contains(&e.name) && !backing {
+        let backing = matches!(kind(&e.name), Kind::Colour(..) | Kind::Reported(UNNAMED));
+        if theme_keys.contains(e.name.as_str()) && !backing {
             report(
                 &mut unmapped,
                 &e.block,
@@ -667,14 +702,11 @@ fn import_with_unbounded(
     // Tailwind emits its theme on :root. Later declarations win only among equal selectors.
     decls.sort_by_key(|(priority, _)| *priority);
     let decls: Vec<Decl> = decls.into_iter().map(|(_, d)| d).collect();
-    let keyset: HashSet<String> = keys.iter().map(|(n, _)| n.clone()).collect();
     let named = engine::name(&decls, |var| match kind(var) {
         // A colour the theme declares is a token; any other variable backs
         // one.
-        Kind::Colour(segs) if keyset.contains(var) => {
-            let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-            Some(forma_name(prefix, &refs))
-        }
+        Kind::Colour(a, Some(b)) if theme_keys.contains(var) => Some(forma_name(prefix, &[a, b])),
+        Kind::Colour(a, None) if theme_keys.contains(var) => Some(forma_name(prefix, &[a])),
         _ => None,
     });
     let (tokens, fates) = engine::assemble(&decls, &named, &[], &super::colour_literal);
@@ -865,10 +897,13 @@ struct Other {
 fn other_kinds(
     others: &[Other],
     colours: &std::collections::BTreeMap<String, String>,
-    (redefined, shadowed): (&[(String, String)], &HashSet<String>),
+    (redefined, shadowed): (&[(String, String)], &HashSet<&str>),
     (design, vocab): (&Design, &crate::Vocab),
     (tokens, unmapped, sources): super::Written<'_>,
 ) -> usize {
+    if others.is_empty() {
+        return 0;
+    }
     use super::kinds;
     let report = |unmapped: &mut Vec<Unmapped>, o: &Other, why: String| {
         unmapped.push(Unmapped {
@@ -879,27 +914,29 @@ fn other_kinds(
             token: Some(o.token.clone()),
         });
     };
-    // `--text-xs--line-height` → `--text-xs`, `line-height`.
-    let split = |name: &str| match name[2..].split_once("--") {
-        Some((base, sub)) => (format!("--{base}"), Some(sub.to_string())),
-        None => (name.to_string(), None),
-    };
+    // `--text-xs--line-height` → (`--text-xs`, Some(`line-height`)).
+    fn split(name: &str) -> (&str, Option<&str>) {
+        match name[2..].find("--") {
+            Some(idx) => (&name[..2 + idx], Some(&name[2 + idx + 2..])),
+            None => (name, None),
+        }
+    }
     // Each token: its kind, its value, and the keys it carries.
     let mut made: Vec<(&'static str, Vec<&Other>)> = Vec::new();
     let start = tokens.len();
     // Each token's key, in the theme's order: a second key to one token is
     // reported.
-    let mut owners: Vec<(&str, String)> = Vec::new();
-    let colour_names: HashSet<String> = tokens[..start].iter().map(|t| t.name.clone()).collect();
+    let mut owners: Vec<(&str, &str)> = Vec::new();
+    let colour_names: HashSet<&str> = tokens[..start].iter().map(|t| t.name.as_str()).collect();
     let mut owner_of: HashMap<&str, usize> = HashMap::new();
     for o in others {
         let (base, _) = split(&o.name);
-        if colour_names.contains(&o.token) {
+        if colour_names.contains(o.token.as_str()) {
             report(unmapped, o, format!("its name is a colour's ({})", o.token));
             continue;
         }
         match owner_of.get(o.token.as_str()).map(|&k| &owners[k]) {
-            Some((_, b)) if *b != base => {
+            Some(&(_, b)) if b != base => {
                 report(unmapped, o, format!("its token is `{b}`'s ({})", o.token));
             }
             Some(_) => {}
@@ -916,12 +953,12 @@ fn other_kinds(
         redefinitions.entry(n.as_str()).or_insert(b);
     }
     let redefined_at = |var: &str| redefinitions.get(var).copied();
-    let mut by_name: HashMap<&str, &Other> = HashMap::new();
+    let mut by_name: HashMap<&str, &Other> = HashMap::with_capacity(others.len());
     for o in others {
         by_name.entry(o.name.as_str()).or_insert(o);
     }
     // Each token's keys (by its token and its base), in the theme's order.
-    let mut keys_of: HashMap<(&str, String), Vec<&Other>> = HashMap::new();
+    let mut keys_of: HashMap<(&str, &str), Vec<&Other>> = HashMap::new();
     for o in others {
         keys_of
             .entry((o.token.as_str(), split(&o.name).0))
@@ -929,30 +966,30 @@ fn other_kinds(
             .push(o);
     }
     let memo = Memo::default();
-    let base_of: std::collections::BTreeMap<String, &str> = owners
+    let base_of: HashMap<&str, &str> = owners
         .iter()
-        .filter(|(_, base)| redefined_at(base).is_none())
-        .map(|(token, base)| (base.clone(), *token))
+        .filter(|&&(_, base)| redefined_at(base).is_none())
+        .map(|&(token, base)| (base, token))
         .collect();
     // What a key holds: one that owns its token, or a sub-property of one.
     let value_of = |var: &str| match redefined_at(var) {
         Some(block) => Err(format!("`{var}` is redefined in `{block}`")),
         None => by_name
             .get(var)
-            .filter(|_| base_of.contains_key(&split(var).0))
+            .filter(|_| base_of.contains_key(split(var).0))
             .map(|o| o.value.trim().to_string())
-            .ok_or(format!("`{var}` makes no token of another kind")),
+            .ok_or_else(|| format!("`{var}` makes no token of another kind")),
     };
-    let made_colours: HashSet<String> = tokens.iter().map(|t| t.name.clone()).collect();
     let token_of = |var: &str| {
         colours
             .get(var)
-            .filter(|n| made_colours.contains(*n))
+            .filter(|n| colour_names.contains(n.as_str()))
             .cloned()
-            .or_else(|| base_of.get(var).map(|t| t.to_string()))
+            .or_else(|| base_of.get(var).map(|t| (*t).to_string()))
     };
+    let mut new_tokens: Vec<crate::import::Mapped> = Vec::with_capacity(owners.len());
     for (token, base) in owners {
-        let keys: Vec<&Other> = keys_of.remove(&(token, base.clone())).unwrap_or_default();
+        let keys: Vec<&Other> = keys_of.remove(&(token, base)).unwrap_or_default();
         let Some(head) = keys.iter().find(|o| o.name == base) else {
             for o in &keys {
                 report(
@@ -976,16 +1013,18 @@ fn other_kinds(
         }
         // A key whose value reads an `inline` key the stylesheet redefines
         // (or what follows one), anywhere in it, follows that redefinition.
-        if let Some((name, r)) = keys.iter().find_map(|o| {
-            kinds::vars_in(&o.value)
-                .into_iter()
-                .find(|v| shadowed.contains(v))
-                .map(|r| (&o.name, r))
-        }) {
-            for o in &keys {
-                report(unmapped, o, format!("`{name}` reads `{r}`, which follows an `inline` key the stylesheet redefines, which its token cannot follow"));
+        if !shadowed.is_empty() {
+            if let Some((name, r)) = keys.iter().find_map(|o| {
+                kinds::vars_in(&o.value)
+                    .into_iter()
+                    .find(|v| shadowed.contains(v.as_str()))
+                    .map(|r| (&o.name, r))
+            }) {
+                for o in &keys {
+                    report(unmapped, o, format!("`{name}` reads `{r}`, which follows an `inline` key the stylesheet redefines, which its token cannot follow"));
+                }
+                continue;
             }
-            continue;
         }
         let mut carried = vec![*head];
         // A type's size naming another type key is that key's size alone,
@@ -1000,7 +1039,7 @@ fn other_kinds(
         if head.kind == "type" {
             let (mut weight, mut leading) = (None, None);
             for o in keys.iter().filter(|o| o.name != base) {
-                match split(&o.name).1.as_deref() {
+                match split(&o.name).1 {
                     // A leading and a weight are written out, their `var()`s
                     // as what the keys hold: a type value's weight is a
                     // number, and its leading one word.
@@ -1034,7 +1073,8 @@ fn other_kinds(
                     .map_or(String::new(), |w| format!("{w} "));
                 out.push_str(&size);
                 if let Some(l) = leading.transpose()? {
-                    out.push_str(&format!("/{l}"));
+                    out.push('/');
+                    out.push_str(&l);
                 }
                 // Its size, weight and leading each under the cap, and so the
                 // whole value.
@@ -1058,7 +1098,7 @@ fn other_kinds(
         }
         match value {
             Ok(value) => {
-                tokens.push(crate::import::Mapped {
+                new_tokens.push(crate::import::Mapped {
                     name: token.to_string(),
                     value,
                     whens: Vec::new(),
@@ -1073,6 +1113,8 @@ fn other_kinds(
             }
         }
     }
+    drop(colour_names);
+    tokens.extend(new_tokens);
     let why = kinds::unfolded(tokens, &[], design, vocab);
     let mut mapped = 0;
     let mut gone = Vec::new();

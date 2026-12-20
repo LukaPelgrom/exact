@@ -7,7 +7,7 @@
 //! section is `## Properties`, that section is one table of
 //! `Id | Statement | Check | Status`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use exact_diag::Range;
@@ -83,7 +83,11 @@ impl Pattern {
     /// Whether this pattern lies strictly inside the directory `path`.
     pub fn within(&self, path: &str) -> bool {
         let inner = self.text.trim_end_matches('/');
-        inner != path && (path.is_empty() || inner.starts_with(&format!("{path}/")))
+        inner != path
+            && (path.is_empty()
+                || inner
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/')))
     }
 }
 
@@ -121,7 +125,8 @@ impl Record {
     /// Reads every document in `<root>/llp/`. A file whose name does not
     /// begin with a digit (such as `AGENTS.md`) is not a document.
     pub fn read(root: &Path) -> std::io::Result<Record> {
-        let mut names: Vec<String> = std::fs::read_dir(root.join("llp"))?
+        let llp_dir = root.join("llp");
+        let mut names: Vec<String> = std::fs::read_dir(&llp_dir)?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -130,21 +135,23 @@ impl Record {
         names.sort();
         let mut files = Vec::with_capacity(names.len());
         for name in names {
-            let text = std::fs::read(root.join("llp").join(&name))?;
-            files.push((
-                format!("llp/{name}"),
-                String::from_utf8_lossy(&text).into_owned(),
-            ));
+            let text = String::from_utf8(std::fs::read(llp_dir.join(&name))?)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            files.push((format!("llp/{name}"), text));
         }
         Ok(Record::parse(&files))
     }
 
     /// Parses documents given as `(repository-relative path, text)`.
     pub fn parse(files: &[(String, String)]) -> Record {
-        let mut record = Record::default();
+        let mut record = Record {
+            documents: Vec::with_capacity(files.len()),
+            ..Record::default()
+        };
+        let mut lines_buf = Vec::new();
         for (file, text) in files {
             let mut problems = Vec::new();
-            if let Some(doc) = parse_document(file, text, &mut problems) {
+            if let Some(doc) = parse_document(file, text, &mut lines_buf, &mut problems) {
                 if let Some(&first) = record.by_number.get(&doc.number) {
                     let other = &record.documents[first].file;
                     problems.push(problem(
@@ -212,17 +219,22 @@ impl Record {
                         )
                     }
                 };
-                let line = line_of(text(&doc.file), &format!("**{label}:**"));
-                found.push(problem(&doc.file, text(&doc.file), line, message));
+                let doc_text = text(&doc.file);
+                let line = header_line_of(doc_text, label);
+                found.push(problem(&doc.file, doc_text, line, message));
             }
         }
         self.problems.extend(found);
     }
 }
 
-fn line_of(text: &str, needle: &str) -> usize {
+fn header_line_of(text: &str, label: &str) -> usize {
     text.lines()
-        .position(|l| l.starts_with(needle))
+        .position(|l| {
+            l.strip_prefix("**")
+                .and_then(|r| r.strip_prefix(label))
+                .is_some_and(|r| r.starts_with(":**"))
+        })
         .map_or(1, |i| i + 1)
 }
 
@@ -258,7 +270,12 @@ fn is_slug(s: &str) -> bool {
         })
 }
 
-fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option<Document> {
+fn parse_document<'a>(
+    file: &str,
+    text: &'a str,
+    lines: &mut Vec<&'a str>,
+    problems: &mut Vec<Problem>,
+) -> Option<Document> {
     let name = file.rsplit('/').next().unwrap_or(file);
     let at = |problems: &mut Vec<Problem>, line: usize, message: String| {
         problems.push(problem(file, text, line, message));
@@ -278,7 +295,8 @@ fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option
         );
         return None;
     };
-    let lines: Vec<&str> = text.lines().collect();
+    lines.clear();
+    lines.extend(text.lines());
     let title = lines
         .first()
         .and_then(|l| l.strip_prefix("# LLP "))
@@ -304,7 +322,7 @@ fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option
         superseded_by: Vec::new(),
         properties: Vec::new(),
     };
-    let mut seen = BTreeSet::new();
+    let mut seen = [false; LABELS.len()];
     let mut i = 1;
     while i < lines.len() && !lines[i].starts_with("## ") {
         let line = lines[i];
@@ -324,7 +342,7 @@ fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option
             );
             continue;
         };
-        if !LABELS.contains(&label) {
+        let Some(label_idx) = LABELS.iter().position(|&l| l == label) else {
             at(
                 problems,
                 i,
@@ -334,8 +352,8 @@ fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option
                 ),
             );
             continue;
-        }
-        if !seen.insert(label) {
+        };
+        if std::mem::replace(&mut seen[label_idx], true) {
             at(problems, i, format!("`**{label}:**` appears twice"));
             continue;
         }
@@ -346,25 +364,26 @@ fn parse_document(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option
                 doc.stub = value.starts_with("Stub");
             }
             "Governs" => doc.governs = parse_governs(value, i, &mut |m| at(problems, i, m)),
-            "Supersedes" | "Superseded by" => {
-                let numbers = parse_numbers(value, label, &mut |m| at(problems, i, m));
-                if label == "Supersedes" {
-                    doc.supersedes = numbers;
-                } else {
-                    doc.superseded_by = numbers;
-                }
+            "Supersedes" => {
+                doc.supersedes = parse_numbers(value, label, &mut |m| at(problems, i, m))
+            }
+            "Superseded by" => {
+                doc.superseded_by = parse_numbers(value, label, &mut |m| at(problems, i, m))
             }
             _ => {}
         }
     }
-    for need in ["Type", "Status"] {
-        if !seen.contains(need) {
+    for (&need, present) in LABELS.iter().zip(seen) {
+        if matches!(need, "Type" | "Status") && !present {
             at(problems, 2, format!("the header has no `**{need}:**` line"));
         }
     }
-    if i < lines.len() && lines[i].trim_end() == "## Properties" {
+    if lines
+        .get(i)
+        .is_some_and(|l| l.trim_end() == "## Properties")
+    {
         doc.properties =
-            parse_properties(&lines, i + 1, number, &mut |line, m| at(problems, line, m));
+            parse_properties(lines, i + 1, number, &mut |line, m| at(problems, line, m));
     }
     for (j, line) in lines.iter().enumerate().skip(i + 1) {
         if line.trim_end() == "## Properties" {
@@ -438,37 +457,44 @@ fn parse_numbers(value: &str, label: &str, report: &mut dyn FnMut(String)) -> Ve
     out
 }
 
-/// The cells of a table row `| a | b |`, or `None` when it is not one.
-fn cells(line: &str) -> Option<Vec<&str>> {
+/// Up to 4 cells of a table row `| a | b |`, with the total cell count.
+fn cells(line: &str) -> Option<([&str; 4], usize)> {
     let inner = line.trim().strip_prefix('|')?.strip_suffix('|')?;
-    Some(inner.split('|').map(str::trim).collect())
+    let (mut out, mut n) = ([""; 4], 0usize);
+    for part in inner.split('|') {
+        if n < 4 {
+            out[n] = part.trim();
+        }
+        n += 1;
+    }
+    Some((out, n))
 }
 
 fn parse_properties(
     lines: &[&str],
-    from: usize,
+    mut i: usize,
     number: &str,
     report: &mut dyn FnMut(usize, String),
 ) -> Vec<Property> {
-    let mut i = from;
     while i < lines.len() && lines[i].trim().is_empty() {
         i += 1;
     }
-    let header = lines.get(i).and_then(|l| cells(l));
-    if header.as_deref() != Some(&["Id", "Statement", "Check", "Status"][..]) {
+    if lines.get(i).and_then(|l| cells(l)) != Some((["Id", "Statement", "Check", "Status"], 4)) {
         report(
             i + 1,
             "the table's header must be `| Id | Statement | Check | Status |`".into(),
         );
         return Vec::new();
     }
-    let rule = lines.get(i + 1).and_then(|l| cells(l));
-    let is_rule = rule.as_ref().is_some_and(|c| {
-        c.len() == 4
-            && c.iter()
-                .all(|s| !s.is_empty() && s.chars().all(|ch| ch == '-' || ch == ':'))
-    });
-    if !is_rule {
+    if !lines
+        .get(i + 1)
+        .and_then(|l| cells(l))
+        .is_some_and(|(c, n)| {
+            n == 4
+                && c.iter()
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b == b'-' || b == b':'))
+        })
+    {
         report(
             i + 2,
             "the header must be followed by `|---|---|---|---|`".into(),
@@ -479,28 +505,24 @@ fn parse_properties(
     i += 2;
     while i < lines.len() && lines[i].trim_start().starts_with('|') {
         let line = i + 1;
-        let row = cells(lines[i]).unwrap_or_default();
+        let (row, cell_count) = cells(lines[i]).unwrap_or(([""; 4], 0));
         i += 1;
-        if row.len() != 4 {
+        if cell_count != 4 {
             report(
                 line,
-                format!("a row has 4 cells, not {}; a cell holds no `|`", row.len()),
+                format!("a row has 4 cells, not {cell_count}; a cell holds no `|`"),
             );
             continue;
         }
-        let id = row[0].strip_prefix('`').and_then(|s| s.strip_suffix('`'));
-        let id = id.filter(|id| {
-            id.split_once('/')
-                .is_some_and(|(n, slug)| n == number && is_slug(slug))
-        });
-        let Some(id) = id else {
-            report(
-                line,
-                format!(
-                    "{} is not a backticked id `{number}/<slug>`, its slug in lowercase, digits and `-`",
-                    row[0]
-                ),
-            );
+        let Some(id) = row[0]
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .filter(|id| {
+                id.split_once('/')
+                    .is_some_and(|(n, slug)| n == number && is_slug(slug))
+            })
+        else {
+            report(line, format!("{} is not a backticked id `{number}/<slug>`, its slug in lowercase, digits and `-`", row[0]));
             continue;
         };
         if out.iter().any(|p| p.id == id) {
@@ -544,8 +566,8 @@ fn parse_properties(
             continue;
         }
         out.push(Property {
-            id: id.to_string(),
-            statement: row[1].to_string(),
+            id: id.into(),
+            statement: row[1].into(),
             check,
             status,
             line,

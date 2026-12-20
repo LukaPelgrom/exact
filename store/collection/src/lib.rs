@@ -28,7 +28,9 @@ use std::{
     cell::{Cell, RefCell},
     ops::Deref,
 };
-use storage::{head_key, primary_key, read_head, read_primary, state_key};
+use storage::{
+    head_key, head_key_bytes, primary_key, read_head, read_primary, state_key, state_key_bytes,
+};
 use tickets::Tickets;
 
 /// One serialized owner of a partition's store handle. Native callers use an exclusive handle.
@@ -62,9 +64,7 @@ impl<S: Store> PartitionGrant<'_, '_, S> {
         collection: CollectionId,
         span: Span,
     ) -> Result<Ticket, Refusal> {
-        if self.engine.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.engine.check_authority()?;
         let (descriptor, source) = self.engine.collection_source(collection)?;
         if bound.is_some_and(|bound| bound != source) {
             return Err(Refusal::WrongSource);
@@ -123,9 +123,7 @@ pub struct SourceGrant<E> {
 
 impl<'schema, S: Store, E: Deref<Target = Engine<'schema, S>>> SourceGrant<E> {
     fn check_batch(&self, input: &Batch) -> Result<(), Refusal> {
-        if self.engine.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.engine.check_authority()?;
         (input.source == self.source)
             .then_some(())
             .ok_or(Refusal::WrongSource)
@@ -167,9 +165,7 @@ impl<'schema, S: Store, E: Deref<Target = Engine<'schema, S>>> SourceGrant<E> {
     }
 
     fn check_read(&self) -> Result<(), Refusal> {
-        if self.engine.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.engine.check_authority()?;
         self.engine.check_source(self.source)
     }
 }
@@ -412,20 +408,34 @@ impl<'a, S: Store> Engine<'a, S> {
         self.tickets.borrow_mut().clear();
     }
 
+    pub(crate) fn check_authority(&self) -> Result<(), Refusal> {
+        (!self.uncertain.get())
+            .then_some(())
+            .ok_or(Refusal::LostAuthority)
+    }
+
+    fn flat_collection(
+        &self,
+        id: CollectionId,
+    ) -> Result<&exact_collection_api::Collection<'_>, Refusal> {
+        if self.origin.is_some() {
+            return Err(Refusal::WrongCollection);
+        }
+        self.check_authority()?;
+        self.schema
+            .collection(id)
+            .map_err(|_| Refusal::WrongCollection)
+    }
+
     /// Reads the committed head, tokens and whether the handle's image survives a power cut.
     /// A successful strict commit by any source sets the durability answer.
     /// An applied relaxed commit, a failed commit or a lost commit reply clears it.
     /// If fenced, reopen with a new engine before resuming.
     pub fn resume(&self, source: SourceId) -> Result<Resume, Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         self.check_source(source)?;
-        let records = self.fence(
-            self.store
-                .get_many(&[&head_key(source), &state_key(source)])
-                .map_err(store_refusal),
-        )?;
+        let (head, state) = (head_key_bytes(source), state_key_bytes(source));
+        let records = self.fence(self.store.get_many(&[&head, &state]).map_err(store_refusal))?;
         let [head, state] = records.try_into().map_err(|_| Refusal::DamagedStore)?;
         if head.is_none() && state.is_some() {
             return Err(Refusal::DamagedStore);
@@ -438,20 +448,9 @@ impl<'a, S: Store> Engine<'a, S> {
     }
 
     pub fn lookup(&self, collection: CollectionId, key: &[Value]) -> Result<Option<Row>, Refusal> {
-        if self.origin.is_some() {
-            return Err(Refusal::WrongCollection);
-        }
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
-        let collection = self
-            .schema
-            .collection(collection)
-            .map_err(|_| Refusal::WrongCollection)?;
-        let key = primary_key(collection, key)?;
-        Ok(self
-            .fence(self.lookup_record(collection, &key))?
-            .map(|record| record.body))
+        let col = self.flat_collection(collection)?;
+        let key = primary_key(col, key)?;
+        Ok(self.fence(self.lookup_record(col, &key))?.map(|r| r.body))
     }
 
     fn lookup_record(
@@ -460,7 +459,10 @@ impl<'a, S: Store> Engine<'a, S> {
         key: &[u8],
     ) -> Result<Option<storage::PrimaryRecord>, Refusal> {
         let record = match storage::marker(collection) {
-            None => read_primary(collection, key, self.store.get(key).map_err(store_refusal)?)?,
+            None => {
+                let raw = self.store.get(key).map_err(store_refusal)?;
+                read_primary(collection, key, raw.as_deref())?
+            }
             Some(mark) => {
                 let values = (mark.rows)(collection, &[key], &self.store)?;
                 storage::read_row(collection, key, &mut values.into_iter())?
@@ -481,20 +483,11 @@ impl<'a, S: Store> Engine<'a, S> {
         cut: &Cut,
         before: bool,
     ) -> Result<Coverage, Refusal> {
-        if self.origin.is_some() {
-            return Err(Refusal::WrongCollection);
-        }
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
-        let collection = self
-            .schema
-            .collection(collection)
-            .map_err(|_| Refusal::WrongCollection)?;
+        let col = self.flat_collection(collection)?;
         self.fence(coverage::at_cut(
             &self.store,
             &self.jobs,
-            collection,
+            col,
             prefix,
             cut,
             before,
@@ -503,9 +496,7 @@ impl<'a, S: Store> Engine<'a, S> {
 
     /// Commits local point edits strictly without advancing any source.
     pub fn apply_local(&mut self, local: &[Delta]) -> Result<(), Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         if local.is_empty() {
             return Ok(());
         }
@@ -523,9 +514,7 @@ impl<'a, S: Store> Engine<'a, S> {
 
     /// Evicts a span without advancing its source.
     pub fn mark_hole(&mut self, collection: CollectionId, span: &Span) -> Result<(), Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         let (descriptor, _) = self.collection_source(collection)?;
         let mut marks = coverage::Marks::default();
         let keys = coverage::SpanKeys::new(descriptor, span)?;
@@ -553,9 +542,7 @@ impl<'a, S: Store> Engine<'a, S> {
 
     /// Runs at most one store slice between applies. True means more is owed.
     pub fn maintain(&mut self) -> Result<bool, Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         if self.maintenance_owed {
             let result = self.store.maintain().map_err(store_refusal);
             self.maintenance_owed = self.fence(result)?;
@@ -587,39 +574,39 @@ impl<'a, S: Store> Engine<'a, S> {
         if self.origin.is_some() {
             return Err(Refusal::WrongCollection);
         }
-        let source = self
+        let src = self
             .schema
             .sources
             .iter()
-            .find(|source| source.collections.contains(&id))
+            .find(|s| s.collections.contains(&id))
             .ok_or(Refusal::WrongCollection)?
             .id;
-        self.schema
+        let col = self
+            .schema
             .collection(id)
-            .map(|collection| (collection, source))
-            .map_err(|_| Refusal::WrongCollection)
+            .map_err(|_| Refusal::WrongCollection)?;
+        Ok((col, src))
     }
 
     fn check_source(&self, source: SourceId) -> Result<(), Refusal> {
-        if self.origin.is_some() {
+        if self.origin.is_some() || !self.schema.sources.iter().any(|r| r.id == source) {
             return Err(Refusal::WrongSource);
         }
-        self.schema
-            .sources
-            .iter()
-            .any(|row| row.id == source)
-            .then_some(())
-            .ok_or(Refusal::WrongSource)
+        Ok(())
     }
 
     fn head(&self, source: SourceId) -> Result<u64, Refusal> {
-        read_head(self.fence(self.store.get(&head_key(source)).map_err(store_refusal))?)
+        read_head(
+            self.fence(
+                self.store
+                    .get(&head_key_bytes(source))
+                    .map_err(store_refusal),
+            )?,
+        )
     }
 
     fn delivery_head(&self, source: SourceId) -> Result<u64, Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         self.check_source(source)?;
         self.head(source)
     }
@@ -684,13 +671,14 @@ impl<'a, S: Store> Engine<'a, S> {
         )?;
         stage_extra(&mut writes)?;
         let batch = writes.finish(staged.has_hole)?;
+        let ack = Ack {
+            counts: staged.counts,
+            seq: successor,
+            durability: input.durability.clone(),
+        };
         Ok(Prepared::Commit(
             batch,
-            Ack {
-                counts: staged.counts,
-                seq: successor,
-                durability: input.durability.clone(),
-            },
+            ack,
             staged.marks.into_jobs(),
             staged.ticket_edits,
         ))

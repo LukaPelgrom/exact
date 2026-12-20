@@ -1,13 +1,10 @@
 //! Pure `#![no_std]` plan bytecode instruction decoding, extent limits,
 //! and shared JS-target lowering tables (LLP 1230 D2).
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 
-use crate::bytes::Reader;
+use crate::bytes::{Reader, SmallSet, SmallStack};
 pub use crate::is_literal;
 pub use crate::strings::MAX_STRING;
 use crate::{Opcode, Operand, Plan, ResourcesId, Stdlib, TypeKind, TypesId};
@@ -54,14 +51,25 @@ pub fn decode(r: &mut Reader<'_>) -> Result<Instruction, DecodeError> {
     let op = Opcode::from_wire(r.u8().map_err(malformed)?).ok_or(DecodeError { pc })?;
     let mut args = [0; 3];
     let mut number = 0.0;
-    for (i, operand) in op.operands().iter().enumerate() {
-        match operand {
-            Operand::U8 | Operand::Enum(_) => args[i] = r.u8().map_err(malformed)? as u64,
-            Operand::U16 => args[i] = r.u16().map_err(malformed)? as u64,
-            Operand::U32 | Operand::Str | Operand::Idx(_) => {
-                args[i] = r.u32().map_err(malformed)? as u64
+    match op.operands() {
+        &[] => {}
+        &[Operand::U8 | Operand::Enum(_)] => args[0] = r.u8().map_err(malformed)? as u64,
+        &[Operand::U16] => args[0] = r.u16().map_err(malformed)? as u64,
+        &[Operand::U32 | Operand::Str | Operand::Idx(_)] => {
+            args[0] = r.u32().map_err(malformed)? as u64;
+        }
+        &[Operand::F64] => number = r.f64().map_err(malformed)?,
+        operands => {
+            for (i, operand) in operands.iter().enumerate() {
+                match operand {
+                    Operand::U8 | Operand::Enum(_) => args[i] = r.u8().map_err(malformed)? as u64,
+                    Operand::U16 => args[i] = r.u16().map_err(malformed)? as u64,
+                    Operand::U32 | Operand::Str | Operand::Idx(_) => {
+                        args[i] = r.u32().map_err(malformed)? as u64
+                    }
+                    Operand::F64 => number = r.f64().map_err(malformed)?,
+                }
             }
-            Operand::F64 => number = r.f64().map_err(malformed)?,
         }
     }
     Ok(Instruction {
@@ -82,6 +90,26 @@ pub fn instructions(code: &[u8]) -> impl Iterator<Item = Result<Instruction, Dec
             return None;
         }
         let next = decode(&mut r);
+        failed = next.is_err();
+        Some(next)
+    })
+}
+
+/// Every instruction of an owned [`crate::CodeSlice`] in order without
+/// materializing a paged bytecode pool.
+pub fn instructions_of<'a>(
+    code: crate::CodeSlice<'a>,
+) -> impl Iterator<Item = Result<Instruction, DecodeError>> + 'a {
+    let mut pos = 0usize;
+    let mut failed = false;
+    core::iter::from_fn(move || {
+        let slice = code.as_slice();
+        if failed || pos >= slice.len() {
+            return None;
+        }
+        let mut r = Reader::at(slice, pos);
+        let next = decode(&mut r);
+        pos = r.position();
         failed = next.is_err();
         Some(next)
     })
@@ -139,7 +167,7 @@ pub fn page_derive(p: &Plan, index: usize) -> Option<PageProjection> {
     if row.unsettled || row.owner.is_some() {
         return None;
     }
-    let view = page_projection(p, p.code(row.body))?;
+    let view = page_projection(p, &p.code_at(row.body))?;
     let result = p.type_(row.ty);
     (result.kind == TypeKind::List && result.elem == Some(view.item)).then_some(view)
 }
@@ -150,24 +178,27 @@ pub fn transitive_instructions<'a>(
     plan: &'a Plan,
     code: &'a [u8],
 ) -> impl Iterator<Item = Result<Instruction, DecodeError>> + 'a {
-    let mut bodies = vec![code];
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    while let Some(body) = bodies.pop() {
-        for i in instructions(body) {
-            if let Ok(i) = &i {
-                if i.op == Opcode::LoadDerive {
-                    if let Some(row) = plan.unsettled_body(i.args[0] as u32) {
-                        if seen.insert(i.args[0]) {
-                            bodies.push(plan.code(row.body));
-                        }
+    let mut bodies = SmallStack::<crate::Code, 8>::default();
+    let mut seen = SmallSet::<u32, 8>::default();
+    let mut current = instructions_of(crate::CodeSlice::borrowed(code));
+
+    core::iter::from_fn(move || loop {
+        let Some(next) = current.next() else {
+            current = instructions_of(plan.code_at(bodies.pop()?));
+            continue;
+        };
+        if let Ok(ins) = &next {
+            if ins.op == Opcode::LoadDerive {
+                let id = ins.args[0] as u32;
+                if let Some(row) = plan.unsettled_body(id) {
+                    if seen.insert(id) {
+                        bodies.push(row.body);
                     }
                 }
             }
-            out.push(i);
         }
-    }
-    out.into_iter()
+        return Some(next);
+    })
 }
 
 /// Assemble the canonical page identity or name the invalid input field (LLP 1262).
@@ -178,21 +209,35 @@ pub fn page_query_key(
     resource: crate::ResourcesId,
     next: crate::Code,
 ) -> Result<crate::asm::Asm, &'static str> {
+    page_query_key_in(plan, &mut plan.code.reader(), resource, next)
+}
+
+pub(crate) fn page_query_key_in(
+    plan: &Plan,
+    reader: &mut crate::code_pool::CodeReader<'_>,
+    resource: crate::ResourcesId,
+    next: crate::Code,
+) -> Result<crate::asm::Asm, &'static str> {
     use crate::asm::{Arg, Asm};
     use Opcode::*;
+
+    let mut seen = SmallSet::<(u8, u32), 8>::default();
+    let mut seen_total = 0u32;
+    let mut checked = SmallSet::<u32, 8>::default();
+    let mut bodies = SmallStack::<(crate::Code, bool), 8>::default();
 
     let row = plan.resource(resource);
     let args = row.args.iter().map(|id| ("args", plan.arg(id).expr, 1));
     let gate = row.gate.iter().map(|id| ("gate", plan.arg(id).expr, 0));
     let mut key = Asm::new();
-    let mut seen = BTreeSet::new();
-    let mut checked = BTreeSet::new();
     for (field, code, params) in args.chain(gate).chain([("next_expr", next, 2)]) {
         // Derives have no page parameters. Only their values enter the key.
-        let mut bodies = vec![(code, true)];
+        bodies.push((code, true));
         while let Option::Some((body, direct)) = bodies.pop() {
-            for step in instructions(plan.code(body)) {
-                let step = step.map_err(|_| field)?;
+            let bytes = reader.get(body).ok_or(field)?;
+            let mut r = Reader::new(&bytes);
+            while !r.is_empty() {
+                let step = decode(&mut r).map_err(|_| field)?;
                 let index = step.args[0] as u32;
                 match step.op {
                     LoadParam if !direct || index >= params => return Err(field),
@@ -204,7 +249,7 @@ pub fn page_query_key(
                         continue;
                     }
                     LoadItem | LoadIndex | LoadBound | NativeProps | StoreSlot | Send | Command
-                    | Refresh | MoreResource | RetryResource => return Err(field),
+                    | CallActionProp | Refresh | MoreResource | RetryResource => return Err(field),
                     LoadSlot => {
                         if plan.slots.get(index as usize).ok_or(field)?.owner.is_some() {
                             return Err(field);
@@ -226,12 +271,13 @@ pub fn page_query_key(
                     _ => continue,
                 }
                 if direct && seen.insert((step.op as u8, index)) {
+                    seen_total += 1;
                     key.op(step.op, &[Arg::Idx(index)]);
                 }
             }
         }
     }
-    key.list(seen.len() as u32);
+    key.list(seen_total);
     Ok(key)
 }
 

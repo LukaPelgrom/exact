@@ -1,7 +1,7 @@
 //! Derive artifacts from Cargo's JSON; unrecognized commands remain declared shell commands.
 use super::deadlines::{PhaseError, HELPER_LIMIT};
 use crate::process::{capture, command_output, program, run_until, Output};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -145,34 +145,29 @@ fn parse(text: &str) -> Option<Cargo> {
     let build_only = !matches!(words[1].as_str(), "test" | "run")
         || words.iter().any(|w| matches!(w.as_str(), "--no-run" | "--doc"));
     // Positional filters belong to libtest, not the compilation request.
-    let mut i = 2;
-    let mut args = args;
-    let mut filters = 0;
-    let mut manifest = None;
+    let (mut i, mut args, mut filters, mut manifest) = (2, args, 0, None);
     while i < words.len() {
-        let manifest_value = if words[i] == "--manifest-path" {
+        let mv = if words[i] == "--manifest-path" {
             Some((words.get(i + 1)?.clone(), 2))
         } else {
             words[i].strip_prefix("--manifest-path=").map(|v| (v.to_owned(), 1))
         };
-        if let Some((path, count)) = manifest_value {
+        if let Some((path, count)) = mv {
             if manifest.is_some() || path.is_empty() || path.starts_with('-') {
                 return None;
             }
-            let argument = format!("--manifest-path={path}");
-            words.splice(i..i + count, [argument]);
+            words.splice(i..i + count, [format!("--manifest-path={path}")]);
             manifest = Some(path);
             i += 1;
         } else if CARGO_VALUE_FLAGS.contains(&words[i].as_str()) {
             i += 2;
         } else if words[i].starts_with('-') {
             i += 1;
-        } else {
-            if words[1] != "test" || filters != 0 {
-                return None;
-            }
+        } else if words[1] == "test" && filters == 0 {
             filters += 1;
             args.insert(0, words.remove(i));
+        } else {
+            return None;
         }
     }
     let run = words[1] == "run";
@@ -186,20 +181,25 @@ fn parse(text: &str) -> Option<Cargo> {
     Some(Cargo { words, env, args, build_only, run, manifest })
 }
 
+fn plan_command(text: &str, workspace: Option<&Path>) -> Option<Cargo> {
+    parse(text).filter(|c| {
+        c.manifest.is_some() == workspace.is_some() && (workspace.is_none() || c.workspace_test())
+    })
+}
+
 /// Opaque rows retain their shell command and require shared ownership.
 pub(crate) fn undeclared(unit: &crate::units::Unit) -> bool {
     if unit.warm {
         return false;
     }
+    let check = plan_command(&unit.check, unit.workspaces.check.as_deref());
+    let opaque = unit.workspaces.mismatched || check.is_none();
     match &unit.builds {
-        Some(reason) => {
-            reason.trim().is_empty() || unit.exclusive.is_empty() && check_key(unit).is_none()
-        }
+        Some(reason) => reason.trim().is_empty() || unit.exclusive.is_empty() && opaque,
         None => {
-            check_key(unit).is_none()
+            opaque
                 || unit.prepare.is_some() && unit.workspaces.shell_prepare.is_none()
-                || unit.workspaces.check.is_none()
-                    && parse(&unit.check).is_some_and(|c| c.words[1] == "build")
+                || unit.workspaces.check.is_none() && check.is_some_and(|c| c.words[1] == "build")
         }
     }
 }
@@ -209,9 +209,10 @@ pub(crate) fn undeclared(unit: &crate::units::Unit) -> bool {
 pub(crate) fn shared_writer(unit: &crate::units::Unit) -> bool {
     unit.builds.is_some()
         && !unit.exclusive.is_empty()
-        && (check_key(unit).is_none()
+        && (unit.workspaces.mismatched
+            || plan_command(&unit.check, unit.workspaces.check.as_deref()).is_none()
             || unit.prepare.is_some()
-            || unit.build_prepare.as_ref().is_some_and(|p| Plan::key(p, None).is_none()))
+            || unit.build_prepare.as_ref().is_some_and(|p| plan_command(p, None).is_none()))
 }
 
 pub(crate) fn check_key(unit: &crate::units::Unit) -> Option<String> {
@@ -237,43 +238,66 @@ pub(super) fn guard_declared(unit: &crate::units::Unit) -> bool {
 
 /// Cargo package options share their spelling between receipt and doctest selection.
 pub(crate) fn option_values<'a>(words: &[&'a str], flag: &str, short: &str) -> Vec<&'a str> {
+    let inline = !short.starts_with("--");
     words
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| {
-            if *w == flag || *w == short {
+        .filter_map(|(i, &w)| {
+            if w == flag || w == short {
                 words.get(i + 1).copied()
+            } else if let Some(v) = w.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                Some(v)
             } else {
-                w.strip_prefix(&format!("{flag}=")).or_else(|| {
-                    (!short.starts_with("--"))
-                        .then(|| w.strip_prefix(short))
-                        .flatten()
-                        .map(|v| v.strip_prefix('=').unwrap_or(v))
-                        .filter(|v| !v.is_empty())
-                })
+                inline
+                    .then(|| w.strip_prefix(short))
+                    .flatten()
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
+                    .filter(|v| !v.is_empty())
             }
         })
         .collect()
 }
 
+fn glob_matches(mut pattern: &str, mut text: &str) -> bool {
+    let mut star = None;
+    while let Some(ch) = text.chars().next() {
+        if let Some(rest) = pattern.strip_prefix('*') {
+            pattern = rest;
+            star = Some((pattern, text));
+        } else if let Some(rest) = pattern.strip_prefix('?').or_else(|| pattern.strip_prefix(ch)) {
+            pattern = rest;
+            text = &text[ch.len_utf8()..];
+        } else if let Some((suffix, matched)) = star {
+            pattern = suffix;
+            text = &matched[matched.chars().next().unwrap().len_utf8()..];
+            star = Some((pattern, text));
+        } else {
+            return false;
+        }
+    }
+    pattern.trim_matches('*').is_empty()
+}
+
 fn has_target_selector(words: &[String]) -> bool {
-    let selectors = [
-        "--lib",
-        "--test",
-        "--tests",
-        "--bin",
-        "--bins",
-        "--example",
-        "--examples",
-        "--bench",
-        "--benches",
-        "--all-targets",
-    ];
-    words.iter().any(|w| selectors.contains(&w.split('=').next().unwrap()))
+    words.iter().any(|w| {
+        matches!(
+            w.split('=').next().unwrap(),
+            "--lib"
+                | "--test"
+                | "--tests"
+                | "--bin"
+                | "--bins"
+                | "--example"
+                | "--examples"
+                | "--bench"
+                | "--benches"
+                | "--all-targets"
+        )
+    })
 }
 
 impl Plan {
-    fn cargo(root: &Path, target: Option<&Path>) -> Command {
+    fn cargo(root: &Path, target: Option<&Path>, env: &Env) -> Command {
         let mut command = if let Some(target) = target {
             let mut command = Command::new("sh");
             let script = format!(
@@ -287,17 +311,16 @@ impl Plan {
         } else {
             Command::new("cargo")
         };
-        command.current_dir(root);
+        // Cargo gives encoded flags precedence over a unit's explicit RUSTFLAGS.
+        if env.contains_key("RUSTFLAGS") {
+            command.env_remove("CARGO_ENCODED_RUSTFLAGS");
+        }
+        command.current_dir(root).envs(env);
         command
     }
 
     pub fn key(text: &str, workspace: Option<&Path>) -> Option<String> {
-        let cargo = parse(text)?;
-        if cargo.manifest.is_some() != workspace.is_some()
-            || workspace.is_some() && !cargo.workspace_test()
-        {
-            return None;
-        }
+        let cargo = plan_command(text, workspace)?;
         let docs = cargo.words[1] == "test" && !has_target_selector(&cargo.words);
         let args = if docs || cargo.words[1] == "clippy" { cargo.args } else { vec![] };
         serde_json::to_string(&(workspace, cargo.words, cargo.env, args)).ok()
@@ -325,11 +348,8 @@ impl Plan {
         {
             return Err("artifact-workspace: use a tracked manifest in another workspace".into());
         }
-        let mut command = Self::cargo(root, target);
-        command
-            .arg(if cargo.run { "build" } else { &cargo.words[1] })
-            .args(&cargo.words[2..])
-            .envs(&cargo.env);
+        let mut command = Self::cargo(root, target, &cargo.env);
+        command.arg(if cargo.run { "build" } else { &cargo.words[1] }).args(&cargo.words[2..]);
         if cargo.words[1] == "test" && !cargo.build_only {
             command.arg("--no-run");
         }
@@ -370,42 +390,35 @@ impl Plan {
         } else {
             "workspace_default_members"
         };
-        let selected = |p: &serde_json::Value| {
-            let name = p["name"].as_str().unwrap_or("");
-            !excluded.contains(&name)
-                && if named.is_empty() {
-                    metadata[defaults].as_array().is_some_and(|ids| ids.contains(&p["id"]))
-                } else {
-                    named.iter().any(|spec| {
-                        let pattern = spec.split('@').next().unwrap();
-                        regex::Regex::new(&format!(
-                            "^{}$",
-                            regex::escape(pattern).replace("\\*", ".*").replace("\\?", ".")
-                        ))
-                        .unwrap()
-                        .is_match(name)
-                            || p["id"] == *spec
-                    })
-                }
-        };
-        let packages: Vec<_> =
-            metadata["packages"].as_array().unwrap().iter().filter(|p| selected(p)).collect();
+        let packages: Vec<_> = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| {
+                let name = p["name"].as_str().unwrap_or("");
+                !excluded.contains(&name)
+                    && if named.is_empty() {
+                        metadata[defaults].as_array().is_some_and(|ids| ids.contains(&p["id"]))
+                    } else {
+                        named.iter().any(|s| {
+                            glob_matches(s.split('@').next().unwrap(), name) || p["id"] == *s
+                        })
+                    }
+            })
+            .collect();
         if packages.is_empty() {
             return Err(format!("artifact-package-selection: no package resolves from {named:?} excluding {excluded:?}; use an existing workspace package name with -p").into());
         }
-        let has_doctests = packages.iter().any(|p| {
-            p["targets"].as_array().unwrap().iter().any(|t| {
+        let has_doctests =
+            packages.iter().flat_map(|p| p["targets"].as_array().unwrap()).any(|t| {
                 t["doctest"] == true
                     && t["kind"].as_array().is_some_and(|k| {
-                        k.iter().any(|kind| {
-                            matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro"))
-                        })
+                        k.iter().any(|v| matches!(v.as_str(), Some("lib" | "rlib" | "proc-macro")))
                     })
-            })
-        });
+            });
         if !cargo.run && !cargo.build_only && !has_target_selector(&cargo.words) && has_doctests {
-            let mut docs = Self::cargo(root, target);
-            docs.envs(&cargo.env).args(&cargo.words[1..]).arg("--doc");
+            let mut docs = Self::cargo(root, target, &cargo.env);
+            docs.args(&cargo.words[1..]).arg("--doc");
             if !cargo.args.is_empty() {
                 docs.arg("--").args(&cargo.args);
             }
@@ -413,41 +426,53 @@ impl Plan {
             result.build_cpu += docs.cpu_ms;
             result.documentation = Some(docs);
         }
-        let toolchain = match cargo
+        let toolchain = if let Some(t) = cargo
             .env
             .get("RUSTUP_TOOLCHAIN")
             .cloned()
             .or_else(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
         {
-            Some(toolchain) => toolchain,
-            None => capture_before(root, &["rustup", "show", "active-toolchain"], deadline)?
+            t
+        } else {
+            capture_before(root, &["rustup", "show", "active-toolchain"], deadline)?
                 .split_whitespace()
                 .next()
                 .ok_or(
                     "artifact-toolchain: select the pinned Rust toolchain with rustup and retry",
                 )?
-                .to_string(),
+                .to_string()
         };
+        let pkg_by_id: HashMap<&str, &serde_json::Value> = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(|id| (id, p)))
+            .collect();
+        let lib_env_base: [(&str, Vec<PathBuf>); 2] =
+            ["LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"].map(|k| {
+                (k, std::env::split_paths(&std::env::var_os(k).unwrap_or_default()).collect())
+            });
         let mut binaries = Env::new();
-        for line in output.log.lines() {
+        for line in output
+            .log
+            .lines()
+            .filter(|l| l.trim_start().starts_with('{') && l.contains("\"compiler-artifact\""))
+        {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { continue };
             if value["reason"] != "compiler-artifact" {
                 continue;
             }
             let Some(exe) = value["executable"].as_str() else { continue };
-            if value["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|v| v == "bin"))
-                && !value["profile"]["test"].as_bool().unwrap_or(false)
-            {
+            let target_kinds = value["target"]["kind"].as_array();
+            let is_bin = target_kinds.is_some_and(|k| k.iter().any(|v| v == "bin"));
+            let is_test = value["profile"]["test"].as_bool().unwrap_or(false);
+            if is_bin && !is_test {
                 binaries.insert(
                     format!("CARGO_BIN_EXE_{}", value["target"]["name"].as_str().unwrap()),
                     exe.into(),
                 );
             }
-            let selected = if cargo.run {
-                value["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|v| v == "bin"))
-            } else {
-                value["profile"]["test"].as_bool().unwrap_or(false)
-            };
+            let selected = if cargo.run { is_bin } else { is_test };
             if !selected || cargo.build_only {
                 continue;
             }
@@ -455,74 +480,56 @@ impl Plan {
                 value["manifest_path"].as_str().ok_or("artifact has no manifest_path")?,
             );
             let cwd = manifest.parent().unwrap().to_path_buf();
-            let package = metadata["packages"]
+            let package = value["package_id"]
+                .as_str()
+                .and_then(|id| pkg_by_id.get(id).copied())
+                .ok_or("artifact package is absent from metadata")?;
+            let mut env = cargo.env.clone();
+            let version = package["version"].as_str().unwrap();
+            let authors = package["authors"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|p| p["id"] == value["package_id"])
-                .ok_or("artifact package is absent from metadata")?;
-            let mut env = cargo.env.clone();
-            env.insert("RUSTUP_TOOLCHAIN".into(), toolchain.clone());
-            for key in [
-                "name",
-                "version",
-                "description",
-                "homepage",
-                "repository",
-                "license",
-                "license_file",
-                "rust_version",
-                "readme",
-            ] {
-                env.insert(
-                    format!("CARGO_PKG_{}", key.to_uppercase()),
-                    package[key].as_str().unwrap_or("").into(),
-                );
-            }
-            env.insert(
-                "CARGO_PKG_AUTHORS".into(),
-                package["authors"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|a| a.as_str())
-                    .collect::<Vec<_>>()
-                    .join(":"),
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(":");
+            let pkg_str = |k: &str| package[k].as_str().unwrap_or("").into();
+            env.extend([
+                ("RUSTUP_TOOLCHAIN".into(), toolchain.clone()),
+                ("CARGO_PKG_NAME".into(), pkg_str("name")),
+                ("CARGO_PKG_VERSION".into(), pkg_str("version")),
+                ("CARGO_PKG_DESCRIPTION".into(), pkg_str("description")),
+                ("CARGO_PKG_HOMEPAGE".into(), pkg_str("homepage")),
+                ("CARGO_PKG_REPOSITORY".into(), pkg_str("repository")),
+                ("CARGO_PKG_LICENSE".into(), pkg_str("license")),
+                ("CARGO_PKG_LICENSE_FILE".into(), pkg_str("license_file")),
+                ("CARGO_PKG_RUST_VERSION".into(), pkg_str("rust_version")),
+                ("CARGO_PKG_README".into(), pkg_str("readme")),
+                ("CARGO_PKG_AUTHORS".into(), authors),
+                (
+                    "CARGO_PKG_VERSION_PRE".into(),
+                    version.split_once('-').map_or("", |(_, p)| p).into(),
+                ),
+                ("CARGO_MANIFEST_DIR".into(), cwd.to_string_lossy().into()),
+                ("CARGO_MANIFEST_PATH".into(), manifest.to_string_lossy().into()),
+                (
+                    "CARGO_CRATE_NAME".into(),
+                    value["target"]["name"].as_str().unwrap().replace('-', "_"),
+                ),
+            ]);
+            env.extend(
+                ["CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH"]
+                    .into_iter()
+                    .zip(version.split(['.', '-']))
+                    .map(|(k, v)| (k.into(), v.into())),
             );
-            for (key, v) in ["MAJOR", "MINOR", "PATCH"]
-                .into_iter()
-                .zip(package["version"].as_str().unwrap().split(['.', '-']))
-            {
-                env.insert(format!("CARGO_PKG_VERSION_{key}"), v.into());
+            let exe_parent = Path::new(exe).parent().unwrap();
+            for (key, base) in &lib_env_base {
+                let paths = std::iter::once(exe_parent).chain(base.iter().map(PathBuf::as_path));
+                let joined = std::env::join_paths(paths).map_err(|e| e.to_string())?;
+                env.insert((*key).into(), joined.to_string_lossy().into());
             }
-            env.insert(
-                "CARGO_PKG_VERSION_PRE".into(),
-                package["version"]
-                    .as_str()
-                    .unwrap()
-                    .split_once('-')
-                    .map_or("", |(_, pre)| pre)
-                    .into(),
-            );
-            env.insert("CARGO_MANIFEST_DIR".into(), cwd.to_string_lossy().into());
-            env.insert("CARGO_MANIFEST_PATH".into(), manifest.to_string_lossy().into());
-            env.insert(
-                "CARGO_CRATE_NAME".into(),
-                value["target"]["name"].as_str().unwrap().replace('-', "_"),
-            );
-            let original = Path::new(exe);
-            for key in ["LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
-                let mut paths = vec![original.parent().unwrap().to_path_buf()];
-                paths.extend(std::env::split_paths(&std::env::var_os(key).unwrap_or_default()));
-                env.insert(
-                    key.into(),
-                    std::env::join_paths(paths)
-                        .map_err(|e| e.to_string())?
-                        .to_string_lossy()
-                        .into(),
-                );
-            }
-            let snapshot = tempfile::NamedTempFile::new_in(original.parent().unwrap())
+            let snapshot = tempfile::NamedTempFile::new_in(exe_parent)
                 .map_err(|e| e.to_string())?
                 .into_temp_path();
             std::fs::copy(exe, &snapshot).map_err(|e| e.to_string())?;
@@ -531,23 +538,29 @@ impl Plan {
             let header = if cargo.run {
                 String::new()
             } else {
-                let source = value["target"]["src_path"].as_str().map(Path::new);
-                let source = source.map(|s| s.strip_prefix(&cwd).unwrap_or(s).display());
-                let kind = value["target"]["kind"].as_array();
-                let integration =
-                    kind.is_some_and(|k| k.iter().any(|v| v == "test" || v == "bench"));
-                let unit = if integration { "" } else { "unittests " };
+                let src = Path::new(
+                    value["target"]["src_path"].as_str().ok_or("artifact has no src_path")?,
+                );
+                let unit = if target_kinds
+                    .is_some_and(|k| k.iter().any(|v| v == "test" || v == "bench"))
+                {
+                    ""
+                } else {
+                    "unittests "
+                };
                 format!(
                     "     Running {unit}{} ({exe})\n",
-                    source.ok_or("artifact has no src_path")?
+                    src.strip_prefix(&cwd).unwrap_or(src).display()
                 )
             };
             result.runs.push((path, if cargo.run { root.into() } else { cwd }, env, header));
         }
-        result.binaries = binaries.clone();
-        for (_, _, env, _) in &mut result.runs {
-            env.extend(binaries.clone());
+        if !binaries.is_empty() {
+            for (_, _, env, _) in &mut result.runs {
+                env.extend(binaries.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
         }
+        result.binaries = binaries;
         if result.runs.is_empty() && cargo.run && !cargo.build_only {
             return Err("artifact-build: Cargo emitted no test executables; declare builds for this command".into());
         }
@@ -559,14 +572,7 @@ impl Plan {
         deadline: Instant,
         threads: usize,
     ) -> Result<Output, String> {
-        let mut total = Output {
-            success: true,
-            timed_out: false,
-            code: Some(0),
-            log: String::new(),
-            elapsed_ms: 0,
-            cpu_ms: 0,
-        };
+        let mut total = Output { success: true, code: Some(0), ..Output::default() };
         for (path, cwd, env, header) in &self.runs {
             let mut command = Command::new(path);
             command.current_dir(cwd).envs(env).args(&self.args);
@@ -1151,18 +1157,16 @@ exec {} "$@"
             quote(&directory.path().join("target").to_string_lossy()),
             quote(real.trim()),
         );
-        let cargo = directory.path().join("cargo");
-        std::fs::write(&cargo, script).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
+        let write_exec = |path: &Path, body: &str| -> Result<(), String> {
+            std::fs::write(path, body).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
-        }
+            Ok(())
+        };
+        write_exec(&directory.path().join("cargo"), &script)?;
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let xcrun = directory.path().join("xcrun");
             let path = quote(inherited_path.to_str().ok_or("PATH is not UTF-8")?);
             let script = format!(
                 r#"#!/bin/sh
@@ -1180,15 +1184,13 @@ export PATH={path}
 exec xcrun "$@"
 "#
             );
-            std::fs::write(&xcrun, script)
-                .and_then(|()| {
-                    std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755))
-                })
-                .map_err(|e| e.to_string())?;
+            write_exec(&directory.path().join("xcrun"), &script)?;
         }
-        let mut paths = vec![directory.path().to_path_buf()];
-        paths.extend(std::env::split_paths(&inherited_path));
-        let path = std::env::join_paths(paths).map_err(|e| e.to_string())?;
+        let path = std::env::join_paths(
+            std::iter::once(directory.path().to_path_buf())
+                .chain(std::env::split_paths(&inherited_path)),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             directory,
             path,
@@ -1261,38 +1263,32 @@ exec xcrun "$@"
         }
         if self.target.is_none() && std::env::var_os("EXACT_HOURLY_PRIVATE_TARGET").is_some() {
             command.env_remove("CARGO_TARGET_DIR").env_remove("EXACT_HOURLY_PRIVATE_TARGET");
-        } else if let Some(target) = self.shared_target() {
-            command.env("EXACT_HOURLY_SHARED_TARGET", target);
+        } else if self.shared_build_directory && self.target.is_none() {
+            if let Some(target) = self.inherited_target.as_deref() {
+                command.env("EXACT_HOURLY_SHARED_TARGET", target);
+            }
         }
-        command.env("EXACT_HOURLY_NATIVE_CACHE", u8::from(self.native_cache).to_string());
-        command.env("EXACT_HOURLY_DEVICE_RECIPE", u8::from(self.device_recipe).to_string());
-        command.env("EXACT_HOURLY_CARRIER_CACHE", u8::from(self.carrier_cache).to_string());
-        command.env(
-            "EXACT_HOURLY_SHARED_BUILD_DIRECTORY",
-            u8::from(self.shared_build_directory).to_string(),
-        );
-        command.env("EXACT_HOURLY_PREBUILT", self.prebuilt.join(" "));
-        command.env("EXACT_HOURLY_PUBLISHES", self.publishes.as_deref().unwrap_or(""));
-        command.env("EXACT_HOURLY_SIMULATOR", if self.simulator { "1" } else { "0" });
-        command.env("EXACT_HOURLY_SWIFT_CACHE", self.directory.path().join("swift-cache"));
-        command.env("EXACT_HOURLY_PRODUCTS", self.directory.path().join("products"));
-        command.env("EXACT_HOURLY_SHARED_PRODUCTS", self.shared_products.join(" "));
-        command.env_remove("EXACT_TEST_TOOLS");
-        command.envs(self.tools.as_ref().map(|tools| ("EXACT_TEST_TOOLS", tools)));
-        if let Some(target) = &self.target {
-            command.env("CARGO_TARGET_DIR", target).env("EXACT_HOURLY_PRIVATE_TARGET", target);
-        }
+        let flag = |b: bool| if b { "1" } else { "0" };
         command
+            .env("EXACT_HOURLY_NATIVE_CACHE", flag(self.native_cache))
+            .env("EXACT_HOURLY_DEVICE_RECIPE", flag(self.device_recipe))
+            .env("EXACT_HOURLY_CARRIER_CACHE", flag(self.carrier_cache))
+            .env("EXACT_HOURLY_SHARED_BUILD_DIRECTORY", flag(self.shared_build_directory))
+            .env("EXACT_HOURLY_PREBUILT", self.prebuilt.join(" "))
+            .env("EXACT_HOURLY_PUBLISHES", self.publishes.as_deref().unwrap_or(""))
+            .env("EXACT_HOURLY_SIMULATOR", flag(self.simulator))
+            .env("EXACT_HOURLY_SWIFT_CACHE", self.directory.path().join("swift-cache"))
+            .env("EXACT_HOURLY_PRODUCTS", self.directory.path().join("products"))
+            .env("EXACT_HOURLY_SHARED_PRODUCTS", self.shared_products.join(" "))
+            .env_remove("EXACT_TEST_TOOLS")
+            .envs(self.tools.as_ref().map(|tools| ("EXACT_TEST_TOOLS", tools)))
             .env("RUST_TEST_THREADS", self.test_threads.to_string())
             .env("PATH", &self.path)
             .env("CARGO", self.directory.path().join("cargo"))
-            .env("EXACT_HOURLY_BUILD_DECLARED", if self.declared { "1" } else { "0" });
-    }
-    /// The target directory a shared build-directory row inherits, where Cargo and the tools
-    /// that read Cargo's metadata publish the device wrapper snapshot.
-    fn shared_target(&self) -> Option<&std::ffi::OsStr> {
-        let shared = self.shared_build_directory && self.target.is_none();
-        self.inherited_target.as_deref().filter(|_| shared)
+            .env("EXACT_HOURLY_BUILD_DECLARED", flag(self.declared));
+        if let Some(target) = &self.target {
+            command.env("CARGO_TARGET_DIR", target).env("EXACT_HOURLY_PRIVATE_TARGET", target);
+        }
     }
     pub fn directory(&self) -> &Path {
         self.directory.path()

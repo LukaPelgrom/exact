@@ -280,6 +280,9 @@ fn compatibility_digest(sources: Sources<'_>) -> String {
     let Sources { receipts, gate, units, lock, evidence, process } = sources;
     digest(
         [
+            (receipts, "\nfn feed("),
+            (receipts, "\nimpl CargoManifestCache {"),
+            (units, "\nfn parse_inherited_keys("),
             (receipts, "\nfn key_hash("),
             (receipts, "\n    pub(crate) fn load_with("),
             (receipts, "\nconst CONTROL_PATHS:"),
@@ -358,6 +361,10 @@ fn receipt_compatibility_is_guarded() {
     let receipts = |from: &str, to: &str| RECEIPTS.replace(from, to);
     let gate = |from: &str, to: &str| GATE.replace(from, to);
     let changed = [
+        (UNITS.replace("name.ends_with(\"dependencies\")", "name == \"dependencies\""), "units"),
+        (receipts("hash.update(bytes);", "hash.update([]);"), "receipts"),
+        (receipts("ws.remove(\"exclude\")", "ws.remove(\"members\")"), "receipts"),
+        (receipts("self.members.contains", "self.excluded.contains"), "receipts"),
         (receipts("[GATE_VERSION, command", "[command, GATE_VERSION"), "receipts"),
         (
             receipts(

@@ -1063,15 +1063,16 @@ fn controlled_field_answer_identity() -> Result<()> {
 }
 
 pub(super) fn field_answer_identity(device: &mut Simulator) -> Result<()> {
-    let source = source_with(
-        include_str!("field_lifetime.contract"),
-        "field-answers",
-        "",
-        false,
-        false,
-    );
     let mut failures = Vec::new();
     for development in [true, false] {
+        // Exercise both the direct resize and the coalesced viewport path.
+        let source = source_with(
+            include_str!("field_lifetime.contract"),
+            "field-answers",
+            "",
+            !development,
+            false,
+        );
         let product = build::build_app_from(
             Options {
                 simulator: true,
@@ -1081,25 +1082,51 @@ pub(super) fn field_answer_identity(device: &mut Simulator) -> Result<()> {
             "phase-field-lifetime",
             &source,
         )?;
+        let fit = [
+            json!({"keyboard-fit":"show"}),
+            json!({"keyboard-fit":"read"}),
+            json!({"keyboard-fit":"hide"}),
+            json!({"keyboard-fit":"read"}),
+            json!({"keyboard-fit":"show","snap-field":"yes"}),
+            json!({"keyboard-fit":"read"}),
+        ];
+        let motion = walk_capturing(device, &product, "/", &fit, "", |_| false)?;
+        for (i, direction) in [(0, -1.0), (2, 1.0), (4, -1.0)] {
+            let sample = |row: usize, key: &str| motion["walk"][row][key].as_f64().expect(key);
+            let (from, to, shown) = (
+                sample(i, "startY"),
+                sample(i, "endY"),
+                sample(i + 1, "shownY"),
+            );
+            eprintln!("field travel {i} development={development}: {from} -> {to} via {shown}");
+            assert!(direction * (to - from) > 150.0);
+            let expected = if i == 4 { to } else { (from + to) / 2.0 };
+            assert!(
+                (shown - expected).abs() < 1.0,
+                "editor missed the keyboard transition"
+            );
+        }
         let steps = [
-            json!({"focus":"Edit", "edits":"mixed,mixedx", "buffer-before-ack":"mixedxq"}),
+            // Let focus settle so the pending acknowledgement belongs to the edits.
+            json!({"focus":"Edit"}),
+            json!({"edits":"mixed,mixedx", "buffer-before-ack":"mixedxq"}),
             json!({"press":"Submit"}),
             json!({"edits":"Draft earlier,Draft later", "press":"Earlier"}),
         ];
         let record = walk_capturing(device, &product, "/", &steps, "", |_| false)?;
         let states = record["walk"].as_array().unwrap();
-        if states[0]["ackBeforeBuffer"] != true
-            || states[0]["textBeforeBuffer"] != "mixedx"
-            || states[0]["modelBeforeBuffer"] != "Model: MIXED"
-            || states[1]["edit"]["text"] != "mixedx"
-            || !shown_label(&states[1], "Model: mixedx")
+        if states[1]["ackBeforeBuffer"] != true
+            || states[1]["textBeforeBuffer"] != "mixedx"
+            || states[1]["modelBeforeBuffer"] != "Model: MIXED"
+            || states[2]["edit"]["text"] != "mixedx"
+            || !shown_label(&states[2], "Model: mixedx")
         {
             failures.push(format!(
                 "development={development}: the older answer must leave the newer post visible, then replace the undelivered suffix: {record}"
             ));
         }
-        if states[3]["edit"]["text"] != "Draft earlier"
-            || !shown_label(&states[3], "Model: Draft earlier")
+        if states[4]["edit"]["text"] != "Draft earlier"
+            || !shown_label(&states[4], "Model: Draft earlier")
         {
             failures.push(format!(
                 "development={development}: a program write equal to an older delivered text must reach the editor: {record}"

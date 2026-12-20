@@ -5,7 +5,9 @@
 //! `Done`-delimited cold checkpoints, stage-then-commit atomicity, and offline `keep` snapshot
 //! caching (`LLP 1210.000`, `LLP 1219.001`, `LLP 1222.000`, `LLP 1222.001`).
 
-use crate::scene_project::{build_remote_nodes, commit_projected_scene, ProjectedScene};
+use crate::scene_project::{
+    build_remote_nodes, commit_projected_scene, visit_remote_nodes, ProjectedScene,
+};
 use exact_core::sub_arena::{SubArenaId, SubArenaProfile, SubArenaQuota, SubArenaTable};
 use exact_core::{CoreSession, SlotId};
 use exact_engine_wire::DecodeBudget;
@@ -288,15 +290,15 @@ impl RemoteRegion {
         let frames = dec.push(stream_bytes)?;
         dec.finish()?;
 
-        // Stage the entire finite stream before mutating `self` or committing `CoreSession`,
-        // so a bad `Done` or later frame never partially commits a replacement skeleton (`P13`).
+        // Stage the entire finite stream lazily before mutating `self` or committing `CoreSession`,
+        // avoiding cloning existing skeleton buffers when the stream supplies a replacement Skeleton (`P13`).
         let mut has_skeleton = self.has_skeleton;
         let mut skeleton_id = self.skeleton_id;
         let mut skeleton_version = self.skeleton_version;
-        let mut skeleton_bytes = self.skeleton_bytes.clone();
-        let mut nodes = self.nodes.clone();
-        let mut style_presets = self.style_presets.clone();
-        let mut slot_values = self.slot_values.clone();
+        let mut skeleton_bytes: Option<Vec<u8>> = None;
+        let mut nodes: Option<Vec<WireNode>> = None;
+        let mut style_presets: Option<StylePresetTable> = None;
+        let mut slot_values: Option<BTreeMap<u16, ScalarValue>> = None;
         let mut last_seq = self.last_seq;
         let mut scene_dirty = false;
 
@@ -326,10 +328,10 @@ impl RemoteRegion {
                     has_skeleton = true;
                     skeleton_id = skel_id;
                     skeleton_version = version;
-                    skeleton_bytes = raw;
-                    nodes = next_nodes;
-                    style_presets = next_presets;
-                    slot_values.clear();
+                    skeleton_bytes = Some(raw);
+                    nodes = Some(next_nodes);
+                    style_presets = Some(next_presets);
+                    slot_values = Some(BTreeMap::new());
                     last_seq = 0;
                     scene_dirty = true;
                 }
@@ -347,18 +349,19 @@ impl RemoteRegion {
                     if seq <= last_seq {
                         continue;
                     }
+                    let active_nodes = nodes.as_deref().unwrap_or(&self.nodes);
                     for (slot_idx, _) in &patches {
-                        validate_patchable_slot(&nodes, *slot_idx)?;
-                    }
-                    let mut changed = false;
-                    for (slot_idx, val) in patches {
-                        if slot_values.get(&slot_idx) != Some(&val) {
-                            changed = true;
-                        }
-                        slot_values.insert(slot_idx, val);
+                        validate_patchable_slot(active_nodes, *slot_idx)?;
                     }
                     last_seq = seq;
-                    if changed {
+                    let active_slots = slot_values.as_ref().unwrap_or(&self.slot_values);
+                    if patches
+                        .iter()
+                        .any(|(idx, val)| active_slots.get(idx) != Some(val))
+                    {
+                        slot_values
+                            .get_or_insert_with(|| self.slot_values.clone())
+                            .extend(patches);
                         scene_dirty = true;
                     }
                 }
@@ -381,29 +384,40 @@ impl RemoteRegion {
             return Ok(self.visible_texts());
         }
         let rev = next_rev();
+        let active_nodes = nodes.as_deref().unwrap_or(&self.nodes);
+        let active_slots = slot_values.as_ref().unwrap_or(&self.slot_values);
+        let active_presets = style_presets.as_ref().unwrap_or(&self.style_presets);
         let (next_islands, next_degraded) = reconcile_islands_pure(
             &self.islands,
             &self.registered_components,
-            &nodes,
-            &slot_values,
+            active_nodes,
+            active_slots,
         );
         let (slots, projected) = self.stage_commit_projection(
             session,
             arenas,
             skeleton_id,
             rev,
-            &nodes,
-            &slot_values,
-            &style_presets,
+            active_nodes,
+            active_slots,
+            active_presets,
         )?;
         let texts = projected.visible_texts();
         self.has_skeleton = has_skeleton;
         self.skeleton_id = skeleton_id;
         self.skeleton_version = skeleton_version;
-        self.skeleton_bytes = skeleton_bytes;
-        self.nodes = nodes;
-        self.style_presets = style_presets;
-        self.slot_values = slot_values;
+        if let Some(sb) = skeleton_bytes {
+            self.skeleton_bytes = sb;
+        }
+        if let Some(n) = nodes {
+            self.nodes = n;
+        }
+        if let Some(sp) = style_presets {
+            self.style_presets = sp;
+        }
+        if let Some(sv) = slot_values {
+            self.slot_values = sv;
+        }
         self.last_seq = last_seq;
         self.islands = next_islands;
         self.degraded_islands = next_degraded;
@@ -625,18 +639,15 @@ impl RemoteRegion {
         for (slot_idx, _) in &patches {
             validate_patchable_slot(&self.nodes, *slot_idx)?;
         }
-        let mut next_slot_values = self.slot_values.clone();
-        let mut changed = false;
-        for (slot_idx, val) in patches {
-            if next_slot_values.get(&slot_idx) != Some(&val) {
-                changed = true;
-            }
-            next_slot_values.insert(slot_idx, val);
-        }
-        if !changed {
+        if patches
+            .iter()
+            .all(|(idx, val)| self.slot_values.get(idx) == Some(val))
+        {
             self.last_seq = seq;
             return Ok((self.visible_texts(), true));
         }
+        let mut next_slot_values = self.slot_values.clone();
+        next_slot_values.extend(patches);
         let rev = next_rev();
         let (next_islands, next_degraded) = reconcile_islands_pure(
             &self.islands,
@@ -862,20 +873,15 @@ impl RemoteRegion {
     }
 
     pub fn visible_texts(&self) -> Vec<String> {
-        let projected = build_remote_nodes(
+        let mut out = Vec::with_capacity(self.nodes.len());
+        visit_remote_nodes(
             &self.nodes,
             &self.registered_components,
             &self.slot_values,
             &self.style_presets,
+            |node| node.append_visible_texts(&mut out),
         );
-        ProjectedScene {
-            arena_id: self.arena_id,
-            profile: "first_party",
-            skeleton_id: self.skeleton_id,
-            revision: self.revision,
-            nodes: projected,
-        }
-        .visible_texts()
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -960,23 +966,27 @@ fn reconcile_islands_pure(
             {
                 if registered_components.contains(component_id) {
                     let key = (component_id.clone(), slot_name.clone());
-                    let mut inst =
-                        existing
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_else(|| ClientIslandInstance {
-                                component_id: component_id.clone(),
-                                slot_name: slot_name.clone(),
-                                local_state: BTreeMap::new(),
-                                remote_children_texts: Vec::new(),
-                            });
-                    inst.remote_children_texts = nodes
+                    let local_state = existing
+                        .get(&key)
+                        .map(|prev| prev.local_state.clone())
+                        .unwrap_or_default();
+                    let remote_children_texts = nodes[idx + 1..]
                         .iter()
                         .enumerate()
                         .filter(|(_, child)| child.parent == idx as u16)
-                        .filter_map(|(ci, child)| node_display_text(ci, child, slot_values))
+                        .filter_map(|(offset, child)| {
+                            node_display_text(idx + 1 + offset, child, slot_values)
+                        })
                         .collect();
-                    next_islands.insert(key, inst);
+                    next_islands.insert(
+                        key,
+                        ClientIslandInstance {
+                            component_id: component_id.clone(),
+                            slot_name: slot_name.clone(),
+                            local_state,
+                            remote_children_texts,
+                        },
+                    );
                 } else {
                     degraded_islands.push(component_id.clone());
                 }

@@ -537,6 +537,29 @@ fn a_local_binding_does_not_propagate_an_unrelated_derive_refusal() {
 }
 
 #[test]
+fn a_state_initializer_cycle_spares_its_readers_and_independent_states() {
+    let file = contract_syntax::parse(
+        "component App
+  state copy = later
+  state later = 8
+  state reader = a
+  state a = b
+  state b = a + later
+  view
+    text \"ok\"
+",
+    )
+    .unwrap();
+    let errors = crate::check_all(&file, false, |_| false, None)
+        .err()
+        .unwrap();
+    let [error] = errors.as_slice() else {
+        panic!("expected one cycle, got {errors:?}");
+    };
+    assert_eq!((error.id, error.span.line), ("type-initializer-scope", 5));
+}
+
+#[test]
 fn incomplete_derive_cycles_are_reported_only_for_their_members() {
     for (declarations, mut expected) in [
         (
@@ -706,6 +729,37 @@ component App:
             }
         }
     }
+}
+
+#[test]
+fn a_select_checks_its_event_even_when_the_handler_is_a_prop() {
+    let source = r#"component Region:
+  props:
+    setRegion: action(string)
+  view:
+    select value="us" select=setRegion aria-label="Region":
+      option "US" value="us"
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let mut sink = Sink::default();
+    crate::component::check_component(&file.components[0], &Types::default(), None, &mut sink);
+    let [error] = sink.errors.as_slice() else {
+        panic!("expected one event refusal, got {:?}", sink.errors);
+    };
+    assert_eq!(error.id, "type-handler-event");
+    assert_eq!((error.span.line, error.span.col), (5, 23));
+    assert!(error.message.contains("change=handler"));
+}
+
+#[test]
+fn a_view_without_local_actions_reuses_its_declaration_scope() {
+    let source = "component Row\n  props\n    name: string\n  view\n    text name\n";
+    let file = contract_syntax::parse(source).unwrap();
+    let mut sink = Sink::default();
+    crate::component::SCOPE_BUILDS.with(|count| count.set(0));
+    crate::component::check_component(&file.components[0], &Types::default(), None, &mut sink);
+    assert!(sink.errors.is_empty(), "{:?}", sink.errors);
+    assert_eq!(crate::component::SCOPE_BUILDS.with(|count| count.get()), 1);
 }
 
 #[test]

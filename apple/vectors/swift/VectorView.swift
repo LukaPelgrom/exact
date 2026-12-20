@@ -122,7 +122,8 @@ public final class VectorView: UIView {
     if bounds.size != .zero {
       let t = newRecord.viewBoxTransform(bounds.size)
       root.setAffineTransform(t)
-      if let grad = gradientLayer, let firstShape = layers.compactMap({ $0 as? CAShapeLayer }).first
+      if let grad = gradientLayer,
+        let firstShape = layers.first(where: { $0 is CAShapeLayer }) as? CAShapeLayer
       {
         grad.frame = bounds
         if let mask = grad.mask as? CAShapeLayer {
@@ -152,27 +153,15 @@ public final class VectorView: UIView {
       shape.path = s.path
       shape.fillRule = s.evenOdd ? .evenOdd : .nonZero
       shape.lineWidth = s.width
-      switch s.cap {
-      case .round: shape.lineCap = .round
-      case .square: shape.lineCap = .square
-      default: shape.lineCap = .butt
-      }
-      switch s.join {
-      case .round: shape.lineJoin = .round
-      case .bevel: shape.lineJoin = .bevel
-      default: shape.lineJoin = .miter
-      }
+      shape.lineCap = s.cap == .round ? .round : (s.cap == .square ? .square : .butt)
+      shape.lineJoin = s.join == .round ? .round : (s.join == .bevel ? .bevel : .miter)
       shape.miterLimit = s.miter
       #if VECTOR_SEEDS
         if Self.seed == "butt" { shape.lineCap = .butt }
         if Self.seed == "nonzero" { shape.fillRule = .nonZero }
       #endif
     }
-    if let t = node.transform {
-      l.setAffineTransform(t)
-    } else {
-      l.setAffineTransform(.identity)
-    }
+    l.setAffineTransform(node.transform ?? .identity)
     l.opacity = node.opacity
   }
 
@@ -217,7 +206,9 @@ public final class VectorView: UIView {
     case 6:
       let opacity = value.isFinite ? min(1, max(0, value)) : 0
       record.nodes[node].shape?.strokeOpacity = opacity
-      layer.strokeColor = color(shape.stroke, opacity)
+      let trait = traitCollection
+      layer.strokeColor = color(
+        shape.stroke, opacity, trait: trait, dark: trait.userInterfaceStyle == .dark)
     default: break
     }
   }
@@ -282,9 +273,9 @@ public final class VectorView: UIView {
     CATransaction.commit()
   }
 
-  private func color(_ p: VectorPaint, _ alpha: CGFloat) -> CGColor? {
-    let trait = traitCollection
-    let dark = trait.userInterfaceStyle == .dark
+  private func color(
+    _ p: VectorPaint, _ alpha: CGFloat, trait: UITraitCollection, dark: Bool
+  ) -> CGColor? {
     var c: UIColor?
     switch p {
     case .none: return nil
@@ -302,15 +293,16 @@ public final class VectorView: UIView {
         blue: CGFloat((v >> 8) & 0xff) / 255, alpha: CGFloat(v & 0xff) / 255 * alpha)
     case .row(let i): c = rowColors[i]
     }
-    return c?.resolvedColor(with: trait).withAlphaComponent(
-      (c?.resolvedColor(with: trait).cgColor.alpha ?? 1) * alpha
-    ).cgColor
+    guard let resolved = c?.resolvedColor(with: trait).cgColor else { return nil }
+    return alpha == 1 ? resolved : resolved.copy(alpha: resolved.alpha * alpha)
   }
 
   private func repaint() {
     #if VECTOR_SEEDS
       paintPasses += 1
     #endif
+    let trait = traitCollection
+    let dark = trait.userInterfaceStyle == .dark
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     for (node, l) in zip(record.nodes, layers) {
@@ -318,8 +310,8 @@ public final class VectorView: UIView {
       #if VECTOR_SEEDS
         layerWrites += 1
       #endif
-      shape.fillColor = color(s.fill, s.fillOpacity)
-      shape.strokeColor = color(s.stroke, s.strokeOpacity)
+      shape.fillColor = color(s.fill, s.fillOpacity, trait: trait, dark: dark)
+      shape.strokeColor = color(s.stroke, s.strokeOpacity, trait: trait, dark: dark)
       #if VECTOR_SEEDS
         if Self.seed == "fill" && s.fill == .none { shape.fillColor = textColor.cgColor }
       #endif
@@ -340,7 +332,7 @@ public final class VectorView: UIView {
     gradientLayer?.removeFromSuperlayer()
     gradientLayer = nil
     if let top = gradientTop, let bottom = gradientBottom,
-      let firstShape = layers.compactMap({ $0 as? CAShapeLayer }).first
+      let firstShape = layers.first(where: { $0 is CAShapeLayer }) as? CAShapeLayer
     {
       let grad = CAGradientLayer()
       grad.frame = bounds
@@ -384,10 +376,10 @@ public final class VectorView: UIView {
       return
     }
     let loc = gesture.location(in: self)
-    let inv = record.viewBoxTransform(bounds.size).inverted()
-    let userX = loc.applying(inv).x
+    let transform = record.viewBoxTransform(bounds.size)
+    let userX = loc.applying(transform.inverted()).x
     guard let target = ChartScrubTarget.nearest(scrubTargets, atX: userX) else { return }
-    let vx = CGPoint(x: target.x, y: target.y).applying(record.viewBoxTransform(bounds.size)).x
+    let vx = CGPoint(x: target.x, y: target.y).applying(transform).x
     let p = CGMutablePath()
     p.move(to: CGPoint(x: vx, y: 0))
     p.addLine(to: CGPoint(x: vx, y: bounds.height))

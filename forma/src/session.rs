@@ -136,7 +136,7 @@ impl Retention {
         // Index once and expand each folded spelling once, even when many
         // spellings reach the same role (LLP 1121 stage 12 B1).
         let mut by_lower: std::collections::HashMap<String, Vec<&crate::Token>> =
-            std::collections::HashMap::new();
+            std::collections::HashMap::with_capacity(design.tokens.len() + design.icons.len());
         for t in design.tokens.iter().chain(&design.icons) {
             by_lower
                 .entry(t.name.value.to_ascii_lowercase())
@@ -252,35 +252,43 @@ pub fn plan(
         // A profile's colour (`color(--…)`) the compiler resolves itself, and
         // folds the rest around it: an edit to a design with one either side
         // is the build's (live editing of those waits).
-        structure |= [text.as_str(), edited.text.as_str()].iter().any(|t| {
-            crate::parse(t).map_or(true, |d| {
-                d.tokens.iter().any(|t| {
-                    std::iter::once(&t.value.value)
-                        .chain(t.whens.iter().map(|w| &w.value.value))
-                        .any(|v| v.to_ascii_lowercase().contains("color(--"))
-                })
-            })
-        });
+        if !structure {
+            structure |= [text.as_str(), edited.text.as_str()].iter().any(|t| {
+                contains_ascii_icase(t, "color(--")
+                    && crate::parse(t).map_or(true, |d| {
+                        d.tokens.iter().any(|tok| {
+                            std::iter::once(&tok.value.value)
+                                .chain(tok.whens.iter().map(|w| &w.value.value))
+                                .any(|v| contains_ascii_icase(v, "color(--"))
+                        })
+                    })
+            });
+        }
         // A role override's value is live (LLP 1121 stage 5): each build
         // sets its session's overrides from the batch and re-presents them.
         // Gaining or losing one moves the shape.
         let tokens = changed_tokens(before.as_ref(), after.as_ref());
         // A motion token is written into its rows at build (D3, D13): a
         // change to one, or to what it folds from, rebuilds.
-        let motions = |f: &Option<Folding>| -> std::collections::HashSet<String> {
-            f.iter()
-                .flat_map(|f| &f.tokens)
-                .filter(|c| matches!(c.kind, crate::Kind::Duration | crate::Kind::Easing))
-                .map(|c| c.name.clone())
-                .collect()
-        };
-        let (was, is) = (motions(&before), motions(&after));
-        structure |= tokens.iter().any(|t| was.contains(t) || is.contains(t));
-        let changed_set: std::collections::HashSet<&String> = tokens.iter().collect();
-        if *path == synthetic.file {
+        if !structure && !tokens.is_empty() {
+            fn motions(f: &Option<Folding>) -> std::collections::HashSet<&str> {
+                f.iter()
+                    .flat_map(|f| &f.tokens)
+                    .filter(|c| matches!(c.kind, crate::Kind::Duration | crate::Kind::Easing))
+                    .map(|c| c.name.as_str())
+                    .collect()
+            }
+            let (was, is) = (motions(&before), motions(&after));
+            structure |= tokens
+                .iter()
+                .any(|t| was.contains(t.as_str()) || is.contains(t.as_str()));
+        }
+        if *path == synthetic.file && !tokens.is_empty() {
+            let changed_set: std::collections::HashSet<&str> =
+                tokens.iter().map(String::as_str).collect();
             if let Some(f) = &after {
                 for (c, declared) in f.tokens.iter().zip(&f.design.tokens) {
-                    if !changed_set.contains(&c.name) {
+                    if !changed_set.contains(c.name.as_str()) {
                         continue;
                     }
                     let name = match c
@@ -295,14 +303,17 @@ pub fn plan(
                 }
             }
         }
-        let mut folded = std::collections::HashMap::new();
-        for c in after.iter().flat_map(|f| f.tokens.iter().rev()) {
-            folded.insert(c.name.as_str(), c);
+        let has_synth = tokens.iter().any(|t| t.starts_with('~'));
+        let mut folded_map = std::collections::HashMap::new();
+        if has_synth {
+            for c in after.iter().flat_map(|f| f.tokens.iter().rev()) {
+                folded_map.insert(c.name.as_str(), c);
+            }
         }
         for t in tokens {
             match t.strip_prefix('~').and_then(|i| i.parse::<usize>().ok()) {
                 Some(i) => {
-                    let values = folded
+                    let values = folded_map
                         .get(t.as_str())
                         .map(|c| c.values.iter().filter_map(|v| v.color().cloned()).collect())
                         .unwrap_or_default();
@@ -311,18 +322,20 @@ pub fn plan(
                 None => changed.push((path.clone(), t)),
             }
         }
-        structure |= match (&before, &after) {
-            (Some(b), Some(a)) => {
-                let retention = if *path == synthetic.file {
-                    synthetic.retention
-                } else {
-                    None
-                };
-                shape(b, retention, vocab) != shape(a, retention, vocab)
-            }
-            _ => true,
-        };
-        diff.push_str(&file_diff(path, text, &edited.text));
+        if !structure {
+            structure |= match (&before, &after) {
+                (Some(b), Some(a)) => {
+                    let retention = if *path == synthetic.file {
+                        synthetic.retention
+                    } else {
+                        None
+                    };
+                    shape(b, retention, vocab) != shape(a, retention, vocab)
+                }
+                _ => true,
+            };
+        }
+        push_file_diff(&mut diff, path, text, &edited.text);
         out.push((path.clone(), edited.text, edited.inverse));
     }
     for path in ops.iter().map(|(p, _)| p) {
@@ -384,6 +397,9 @@ fn foldable(
     };
     // The params fold with the design, each in its `params` line's place.
     let design = crate::params::laid(&design, params);
+    if exprs.is_empty() {
+        return (crate::check_design(design, vocab).ok(), Vec::new());
+    }
     let mut kept: Vec<usize> = (0..exprs.len()).collect();
     loop {
         let mut checked = design.clone();
@@ -422,37 +438,47 @@ fn foldable(
 /// A synthetic token's line, past any file's (as the compiler numbers it).
 const SYNTHETIC: u32 = 1 << 30;
 
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// The tokens whose values differ between two folds, or that one has and
 /// the other lacks.
 fn changed_tokens(before: Option<&Folding>, after: Option<&Folding>) -> Vec<String> {
     use std::collections::HashMap;
-    let values = |f: Option<&Folding>| -> Vec<(String, Vec<crate::Value>)> {
-        f.map(|f| {
-            f.tokens
-                .iter()
-                .map(|t| (t.name.clone(), t.values.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
-    };
-    let (a, b) = (values(before), values(after));
+    let a = before.map_or(&[][..], |f| f.tokens.as_slice());
+    let b = after.map_or(&[][..], |f| f.tokens.as_slice());
     // By name, the first of each (linear: the checker bound's sweep).
-    fn by_name(l: &[(String, Vec<crate::Value>)]) -> HashMap<&str, &Vec<crate::Value>> {
-        l.iter().rev().map(|(n, v)| (n.as_str(), v)).collect()
+    let mut in_a: HashMap<&str, &[crate::Value]> = HashMap::with_capacity(a.len());
+    for t in a.iter().rev() {
+        in_a.insert(t.name.as_str(), t.values.as_slice());
     }
-    let (in_a, in_b) = (by_name(&a), by_name(&b));
+    let mut in_b: HashMap<&str, &[crate::Value]> = HashMap::with_capacity(b.len());
+    for t in b.iter().rev() {
+        in_b.insert(t.name.as_str(), t.values.as_slice());
+    }
     let mut out = Vec::new();
-    for (name, v) in &a {
-        if in_b.get(name.as_str()).is_none_or(|w| *w != v) {
-            out.push(name.clone());
+    for t in a {
+        if in_b
+            .get(t.name.as_str())
+            .is_none_or(|&w| w != t.values.as_slice())
+        {
+            out.push(t.name.clone());
         }
     }
-    for (name, _) in &b {
-        if !in_a.contains_key(name.as_str()) {
-            out.push(name.clone());
+    for t in b {
+        if !in_a.contains_key(t.name.as_str()) {
+            out.push(t.name.clone());
         }
     }
     out
+}
+
+fn eq_bare_role(a: &str, b: &str) -> bool {
+    crate::exact_role(a)
+        .unwrap_or(a)
+        .eq_ignore_ascii_case(crate::exact_role(b).unwrap_or(b))
 }
 
 /// What decides live or rebuild, the plan's retained shape: the axes with
@@ -462,29 +488,26 @@ fn changed_tokens(before: Option<&Folding>, after: Option<&Folding>) -> Vec<Stri
 /// the web draws in the accent, and any value the structure carries whole
 /// (one naming a custom property); not another value.
 fn shape(f: &Folding, retention: Option<&Retention>, vocab: &Vocab) -> String {
+    use std::fmt::Write as _;
     let retention = retention.map(|r| {
         let mut current = r.clone();
         current.retain_native_params(&f.design);
         current
     });
     let retention = retention.as_ref();
-    let mut s = String::new();
+    let mut s = String::with_capacity(f.tokens.len() * 64 + 128);
     // An icon's sources are the plan's table and the asset set (D10).
     for i in &f.icons {
-        s.push_str(&format!(
-            "icon {} {:?} {:?} {:?}\n",
-            i.name, i.sf, i.material, i.svg
-        ));
+        let _ = writeln!(s, "icon {} {:?} {:?} {:?}", i.name, i.sf, i.material, i.svg);
     }
     for a in &f.design.axes {
-        s.push_str(&format!(
-            "axis {} {:?} {}\n",
-            a.name.value, a.values, a.under_dark
-        ));
+        let _ = writeln!(s, "axis {} {:?} {}", a.name.value, a.values, a.under_dark);
     }
     for d in &f.design.dials {
-        s.push_str(&format!("dial {} {}\n", d.name.value, d.kind.name()));
+        let _ = writeln!(s, "dial {} {}", d.name.value, d.kind.name());
     }
+    let mut accent = Vec::new();
+    let mut whole = Vec::new();
     // A token's kind as folded: written or inferred (a value that turns a
     // length into a colour moves which rows may name it).
     for (t, declared) in f.tokens.iter().zip(&f.design.tokens) {
@@ -497,59 +520,71 @@ fn shape(f: &Folding, retention: Option<&Retention>, vocab: &Vocab) -> String {
         if !kept {
             continue;
         }
-        let varies = t.values.windows(2).any(|w| w[0].css() != w[1].css());
+        let varies = t
+            .values
+            .windows(2)
+            .any(|w| w[0] != w[1] && w[0].css() != w[1].css());
         // Each tuple's: whether its value is a role the web draws in the
         // accent (the JS target writes those tuples apart, `--exact-accent`),
         // and a value the plan's structure carries whole (one naming a custom
         // property, `(--`, as a platform colour's `var(--…)` does).
-        let accent: Vec<bool> = t
-            .values
-            .iter()
-            .map(|v| match v {
+        accent.clear();
+        for v in &t.values {
+            let is_accent = match v {
                 crate::Value::Color(crate::Folded::Host(crate::Host::Role(row))) => {
-                    vocab.roles.iter().any(|r| {
-                        let spelled = if r.system {
-                            r.name.clone()
-                        } else {
-                            format!("-exact-{}", r.name)
-                        };
-                        r.accent && spelled.eq_ignore_ascii_case(row)
-                    })
+                    vocab.roles.iter().any(|r| r.accent && r.matches_row(row))
                 }
                 _ => false,
-            })
-            .collect();
+            };
+            accent.push(is_accent);
+        }
         // And a type token's longhands and family, a family token's stack (stage 6 C): a font
         // a plan has not declared is a build's, and the rows a type token writes are lowered.
-        let whole: Vec<String> = t
-            .values
-            .iter()
-            .filter_map(|v| match v {
-                crate::Value::Type(t) => Some(format!("{:?} {:?}", t.longhands(), t.family)),
-                crate::Value::Family(f) => Some(f.clone()),
-                v => Some(v.css()).filter(|c| c.contains("(--")),
-            })
-            .collect();
-        s.push_str(&format!(
-            "token {name} {} {:?} {} {varies} {accent:?} {whole:?}\n",
+        whole.clear();
+        for v in &t.values {
+            match v {
+                crate::Value::Type(t) => whole.push(format!("{:?} {:?}", t.longhands(), t.family)),
+                crate::Value::Family(f) => whole.push(f.clone()),
+                crate::Value::Color(crate::Folded::Host(crate::Host::Platform(p, _)))
+                    if p.contains("(--") =>
+                {
+                    whole.push(p.clone())
+                }
+                crate::Value::Color(crate::Folded::Host(crate::Host::Role(r)))
+                    if r.contains("(--") =>
+                {
+                    whole.push(r.clone())
+                }
+                crate::Value::Length(crate::Length::Named(n)) if n.contains("(--") => {
+                    whole.push(n.clone())
+                }
+                crate::Value::Easing(e) if e.contains("(--") => whole.push(e.clone()),
+                crate::Value::Shadow(_) | crate::Value::Length(crate::Length::Base(_)) => {
+                    let c = v.css();
+                    if c.contains("(--") {
+                        whole.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = writeln!(
+            s,
+            "token {name} {} {:?} {} {varies} {accent:?} {whole:?}",
             t.kind.name(),
             t.role,
             t.fixed
-        ));
+        );
         // A token a colour keyframe names, its value folded into the plan:
         // by its name, or a role it overrides by any spelling of the role
         // (`label`, `-exact-label`, `CanvasText` in any case).
-        let bare = |w: &str| {
-            let w = w.to_ascii_lowercase();
-            w.strip_prefix("-exact-").map_or(w.clone(), str::to_string)
-        };
         if retention.is_some_and(|r| {
             r.folded
                 .iter()
-                .any(|w| w == name || t.role.as_ref().is_some_and(|role| bare(w) == bare(role)))
+                .any(|w| w == name || t.role.as_ref().is_some_and(|role| eq_bare_role(w, role)))
         }) {
             let values: Vec<String> = t.values.iter().map(crate::Value::css).collect();
-            s.push_str(&format!("folded {name} {values:?}\n"));
+            let _ = writeln!(s, "folded {name} {values:?}");
         }
     }
     s
@@ -559,6 +594,13 @@ fn shape(f: &Folding, retention: Option<&Retention>, vocab: &Vocab) -> String {
 /// the path, with each side's start and count; a last line with no newline
 /// is marked so.
 pub(crate) fn file_diff(path: &str, a: &str, b: &str) -> String {
+    let mut out = String::new();
+    push_file_diff(&mut out, path, a, b);
+    out
+}
+
+fn push_file_diff(out: &mut String, path: &str, a: &str, b: &str) {
+    use std::fmt::Write as _;
     let (x, y): (Vec<&str>, Vec<&str>) = (
         a.split_inclusive('\n').collect(),
         b.split_inclusive('\n').collect(),
@@ -573,8 +615,9 @@ pub(crate) fn file_diff(path: &str, a: &str, b: &str) -> String {
     let (old, new) = (&x[start..x.len() - end], &y[start..y.len() - end]);
     // An empty side starts at the line before it (unified diff's rule).
     let at = |n: usize| if n == 0 { start } else { start + 1 };
-    let mut out = format!(
-        "--- {path}\n+++ {path}\n@@ -{},{} +{},{} @@\n",
+    let _ = writeln!(
+        out,
+        "--- {path}\n+++ {path}\n@@ -{},{} +{},{} @@",
         at(old.len()),
         old.len(),
         at(new.len()),
@@ -583,10 +626,17 @@ pub(crate) fn file_diff(path: &str, a: &str, b: &str) -> String {
     for (sign, lines) in [('-', old), ('+', new)] {
         for l in lines {
             match l.strip_suffix('\n') {
-                Some(l) => out.push_str(&format!("{sign}{l}\n")),
-                None => out.push_str(&format!("{sign}{l}\n\\ No newline at end of file\n")),
+                Some(l) => {
+                    out.push(sign);
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                None => {
+                    out.push(sign);
+                    out.push_str(l);
+                    out.push_str("\n\\ No newline at end of file\n");
+                }
             }
         }
     }
-    out
 }

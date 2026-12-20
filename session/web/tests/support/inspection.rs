@@ -201,7 +201,11 @@ fn inspection_development_bytes_and_printed_positions() {
         let mut reader = serde_json::Deserializer::from_str(&html[value..]).into_iter::<Value>();
         let sites = reader.next().unwrap().unwrap();
         let end = value + reader.byte_offset();
-        for site in sites.as_array().unwrap() {
+        // Notes stores its shared token ranges after the element sites.
+        let (links, elements) = sites.as_array().unwrap().split_last().unwrap();
+        assert!(links["tokens"]["note.ink"].is_array());
+        assert!(!elements.is_empty());
+        for site in elements {
             let offset = site["site"]["source"]["start"].as_u64().unwrap() as usize;
             let prefix = &source[..offset];
             assert_eq!(
@@ -215,10 +219,10 @@ fn inspection_development_bytes_and_printed_positions() {
         }
         // Count precisely the new table, element attributes and lookup in this publication.
         let mut before = format!("{}{}", &html[..start], &html[end..]);
-        let method = before.find("  inspect(id){").unwrap();
-        let next = before[method..].find("  open:hostOpen,").unwrap() + method;
+        let method = before.find("inspect(id){").unwrap();
+        let next = before[method..].find("open:hostOpen,").unwrap() + method;
         before.replace_range(method..next, "");
-        for id in (0..sites.as_array().unwrap().len()).rev() {
+        for id in (0..elements.len()).rev() {
             before = before.replace(&format!(",'data-site':{id}"), "");
         }
         let added = html.len() - before.len();
@@ -298,13 +302,18 @@ fn mounted_keys_follow_emitted_frames_and_refuse_missing_or_reversed_keys() {
 fn shared_component_inspection_reads_the_mounted_caller_and_repeat_keys() {
     let app = tempfile::tempdir().unwrap();
     let source = r#"use Card from "./card.contract"
+routes nav:
+  home "/" render=build
+  other "/other" render=build
 component App:
   view:
     column:
       text "Edit" testId="edit" opacity=1
       Card(label="one")
       Card(label="two")
+      if top(nav).name == "other":
 "#;
+    let source = source.to_owned() + &"        text \"Other\"\n".repeat(800);
     let card = r#"component Card:
   props:
     label: string
@@ -320,7 +329,7 @@ component Head:
     text name testId=name role="heading" aria-level=2
 "#;
     std::fs::write(app.path().join("card.contract"), card).unwrap();
-    std::fs::write(app.path().join("app.contract"), source).unwrap();
+    std::fs::write(app.path().join("app.contract"), &source).unwrap();
     std::fs::write(
         app.path().join("app.json"),
         r#"{"name":"Calls","app":{"id":"dev.exact.calls","name":"Calls"}}"#,
@@ -328,7 +337,11 @@ component Head:
     .unwrap();
     let mut running = Running::app("", app.path());
     running.host.send(Record::Open("/".into())).result.unwrap();
-    let mut current = source.to_string();
+    assert_eq!(
+        running.probe("performance.getEntriesByType('resource').filter(e=>new URL(e.name).pathname.startsWith('/regions/')).length"),
+        1
+    );
+    let mut current = source.clone();
     for id in ["one", "two"] {
         let Answered::Inspected { site, file } = running
             .host

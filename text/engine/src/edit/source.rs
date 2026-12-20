@@ -14,6 +14,18 @@ struct Piece {
 pub(super) struct StyledSource {
     pieces: Vec<Piece>,
 }
+fn push_piece(out: &mut Vec<Piece>, p: Piece) {
+    if p.marker.is_none() {
+        if let Some(last) = out
+            .last_mut()
+            .filter(|l| l.marker.is_none() && l.style == p.style && l.source.end == p.source.start)
+        {
+            last.source.end = p.source.end;
+            return;
+        }
+    }
+    out.push(p);
+}
 impl StyledSource {
     pub fn new(source: &str, items: &Items) -> Self {
         let mut pieces = vec![];
@@ -22,14 +34,14 @@ impl StyledSource {
                 // Derived again from the markers around it.
                 continue;
             }
-            let original = source
+            let orig = source
                 .get(item.source.clone())
                 .expect("item outside UTF-8 source");
             let marker = match item.kind {
                 ItemKind::InlineBoxStart { .. }
                 | ItemKind::InlineBoxEnd { .. }
                 | ItemKind::AtomicInline { .. } => Some(item.kind.clone()),
-                _ if original == &items.text()[item.bytes.clone()] => None,
+                _ if orig == &items.text()[item.bytes.clone()] => None,
                 ItemKind::Text => panic!("text item differs from source"),
                 _ => Some(item.kind.clone()),
             };
@@ -37,15 +49,15 @@ impl StyledSource {
                 source: item.source.clone(),
                 style: item.style,
                 marker,
-            })
+            });
         }
         Self { pieces }
     }
     pub fn apply(&mut self, e: &EditReceipt) {
         let finish = e.range.start + e.new_text.len();
         let delta = finish as isize - e.range.end as isize;
-        let mut before = vec![];
-        let mut after = vec![];
+        let mut before = Vec::with_capacity(self.pieces.len() + 2);
+        let mut after = Vec::new();
         let mut inherited = None;
         let split = self.insertion_split(e);
         for (j, mut p) in self.pieces.drain(..).enumerate() {
@@ -56,7 +68,7 @@ impl StyledSource {
                         p.source = finish..finish;
                         after.push(p);
                     } else {
-                        before.push(p);
+                        push_piece(&mut before, p);
                     }
                     continue;
                 }
@@ -67,7 +79,7 @@ impl StyledSource {
                     && matches!(p.marker, Some(ItemKind::InlineBoxEnd { .. })))
             {
                 inherited = Some(p.style);
-                before.push(p);
+                push_piece(&mut before, p);
                 continue;
             }
             if r.start >= e.range.end {
@@ -85,7 +97,7 @@ impl StyledSource {
                 if r.start < e.range.start {
                     let mut left = p.clone();
                     left.source.end = e.range.start;
-                    before.push(left)
+                    push_piece(&mut before, left);
                 }
                 if r.end > e.range.end {
                     p.source = finish..shifted(r.end, delta);
@@ -103,13 +115,19 @@ impl StyledSource {
             inherited = Some(style);
         }
         if !e.new_text.is_empty() {
-            before.push(Piece {
-                source: e.range.start..finish,
-                style: inherited.unwrap_or(0),
-                marker: None,
-            })
+            let style = inherited.unwrap_or(0);
+            push_piece(
+                &mut before,
+                Piece {
+                    source: e.range.start..finish,
+                    style,
+                    marker: None,
+                },
+            );
         }
-        before.append(&mut after);
+        for piece in after {
+            push_piece(&mut before, piece);
+        }
         self.pieces = before;
     }
     /// Where an insertion lands among the box edges at its offset: at the
@@ -142,11 +160,7 @@ impl StyledSource {
                 (best, cut) = (depth, first + j + 1);
             }
         }
-        let style = if cut > first {
-            Some(self.pieces[cut - 1].style)
-        } else {
-            Some(self.pieces[first].style)
-        };
+        let style = Some(self.pieces[if cut > first { cut - 1 } else { first }].style);
         Some((first, cut, end, style))
     }
     pub fn window(&self, result: &mut Items, source: &str, range: Range<usize>) {

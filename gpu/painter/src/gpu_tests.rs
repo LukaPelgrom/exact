@@ -4,6 +4,14 @@ mod build;
 use build::Build;
 use exact_gpu_device::{Capabilities, Recorder};
 
+#[test]
+fn each_blend_uses_the_first_matching_pipeline() {
+    for (i, blend) in BLENDS.iter().enumerate() {
+        let first = BLENDS.iter().position(|b| b == blend).unwrap();
+        assert_eq!(crate::resources::pipeline(i as u32), first as u32);
+    }
+}
+
 struct Delayed(Recorder, bool, usize);
 impl Device for Delayed {
     fn compiles_source(&self) -> bool {
@@ -52,12 +60,15 @@ fn step_after_refused_creation(leave_trimming: bool) -> Result<Progress, String>
     );
     let replay = |draws: &PaintList| Replay::new(Handle::new(1, 1), Handle::new(1, 1), 4, 4, draws);
     assert_eq!(p.step(&mut d, &mut replay(&draws)), Ok(Progress::Submitted));
+    assert!(p.step_frame.bytes.capacity() > 0);
     assert_eq!(p.trim_step(&mut d), Ok(Progress::Pending));
     d.1 = false;
     assert_eq!(p.trim_step(&mut d), Ok(Progress::Complete));
     assert_eq!(d.2, 1);
     assert!(d.0.frames().is_empty());
     assert_eq!(p.charged_bytes(), 0);
+    assert_eq!(p.step_frame.bytes.capacity(), 0);
+    assert_eq!(p.step_frame.commands.capacity(), 0);
     p.trimming |= leave_trimming;
     p.step(&mut d, &mut replay(&PaintList::default()))
 }
@@ -96,10 +107,7 @@ fn shading_law(sizes: [u32; 2]) {
             let mut replay = Replay::new(Handle::new(1, 1), Handle::new(1, 1), n, n, &list);
             let (mut instances, mut chunks) = (0, 0);
             while !replay.batches.is_empty() {
-                let mut frame = Frame {
-                    commands: vec![],
-                    bytes: vec![],
-                };
+                let mut frame = empty_frame();
                 let r = Resources {
                     base: 16,
                     generation: 1,
@@ -468,10 +476,7 @@ fn encoded(list: &PaintList, n: u32) -> Vec<Frame> {
     let planned = replay.copies;
     let mut frames = vec![];
     while !replay.batches.is_empty() {
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let r = Resources {
             base: 16,
             generation: 1,
@@ -679,10 +684,7 @@ fn constant_law(sizes: [u32; 2]) {
                 .collect(),
         );
         let mut replay = Replay::new(Handle::new(1, 1), Handle::new(1, 1), n, n, &list);
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let r = Resources {
             base: 16,
             generation: 1,
@@ -952,10 +954,7 @@ fn warm_glyph_cache_hits_do_not_split_submissions_while_cold_glyphs_respect_uplo
     let mut frames = Vec::new();
     let mut sub = 1u64;
     while !replay.batches.is_empty() {
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let mut enc = EncodeState {
             frame: &mut frame,
             r,
@@ -1008,10 +1007,7 @@ fn warm_glyph_cache_hits_do_not_split_submissions_while_cold_glyphs_respect_uplo
     );
     let mut warm_frames = Vec::new();
     while !warm_replay.batches.is_empty() {
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let mut enc = EncodeState {
             frame: &mut frame,
             r,
@@ -1063,10 +1059,7 @@ fn warm_glyph_cache_hits_do_not_split_submissions_while_cold_glyphs_respect_uplo
     let mut cold_frames = Vec::new();
     let mut cold_sub = 1u64;
     while !cold_replay.batches.is_empty() {
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let mut enc = EncodeState {
             frame: &mut frame,
             r,
@@ -1150,10 +1143,7 @@ fn glyph_and_blur_consumption_is_linear_across_busy_retries_and_multi_submission
         let mut submissions = 0usize;
         let mut drawn = 0u32;
         while !replay.batches.is_empty() {
-            let mut frame = Frame {
-                commands: vec![],
-                bytes: vec![],
-            };
+            let mut frame = empty_frame();
             let mut enc = EncodeState {
                 frame: &mut frame,
                 r,
@@ -1213,10 +1203,7 @@ fn glyph_and_blur_consumption_is_linear_across_busy_retries_and_multi_submission
         let mut subs = 0usize;
         let mut sub = 1u64;
         while !replay.batches.is_empty() {
-            let mut frame = Frame {
-                commands: vec![],
-                bytes: vec![],
-            };
+            let mut frame = empty_frame();
             let mut enc = EncodeState {
                 frame: &mut frame,
                 r,
@@ -1294,10 +1281,7 @@ fn solid_spans_following_cold_glyphs_flush_before_atlas_capacity_underflows() {
     let mut submissions = 0usize;
     let mut total_instances = 0u32;
     while !replay.batches.is_empty() {
-        let mut frame = Frame {
-            commands: vec![],
-            bytes: vec![],
-        };
+        let mut frame = empty_frame();
         let mut enc = EncodeState {
             frame: &mut frame,
             r,
@@ -1354,10 +1338,7 @@ fn embedded_rebind_preserves_in_flight_glyph_atlas_and_matches_reply_submissions
         &list1,
         &mut rast,
     );
-    let mut frame1 = Frame {
-        commands: vec![],
-        bytes: vec![],
-    };
+    let mut frame1 = empty_frame();
     let (p1, id1) = painter
         .encode_step(1, &mut replay1, &mut frame1)
         .expect("encode glyph 1");
@@ -1399,10 +1380,7 @@ fn embedded_rebind_preserves_in_flight_glyph_atlas_and_matches_reply_submissions
         &list2,
         &mut rast,
     );
-    let mut frame2 = Frame {
-        commands: vec![],
-        bytes: vec![],
-    };
+    let mut frame2 = empty_frame();
     let (p2, id2) = painter
         .encode_step(1, &mut replay2, &mut frame2)
         .expect("pending while shelf pinned");
@@ -1428,10 +1406,7 @@ fn embedded_rebind_preserves_in_flight_glyph_atlas_and_matches_reply_submissions
         },
     );
     let mut solid_replay = Replay::new(Handle::new(1, 1), Handle::new(1, 1), 64, 64, &solid_list);
-    let mut frame_solid = Frame {
-        commands: vec![],
-        bytes: vec![],
-    };
+    let mut frame_solid = empty_frame();
     let (ps, ids) = painter
         .encode_step(1, &mut solid_replay, &mut frame_solid)
         .expect("encode solid into slot 1");

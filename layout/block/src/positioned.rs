@@ -47,6 +47,44 @@ fn abspos_alignment_shift(
 }
 
 impl PositionedBox {
+    /// The answer belongs to this position until its final layout is placed.
+    pub fn waiting(slot: &Option<Box<Self>>) -> bool {
+        slot.as_ref().is_some_and(|p| p.started)
+    }
+
+    pub fn install(self, slot: &mut Option<Box<Self>>) {
+        match slot {
+            Some(old) => **old = self,
+            None => *slot = Some(Box::new(self)),
+        }
+    }
+
+    pub fn containing_block(
+        entry: OutOfFlow,
+        parent: &BoxStyle,
+        b: LayoutSides,
+        size: LayoutSize,
+    ) -> (PositioningContainer, LayoutSides) {
+        if let Some(cb) = entry.containing_block {
+            return (cb, LayoutSides::default());
+        }
+        let cl = parent.absolute_clearance;
+        let padding_box = LayoutRect {
+            x: b.left + cl.left,
+            y: b.top + cl.top,
+            width: (size.width - b.left - b.right - cl.left - cl.right).max(Z),
+            height: (size.height - b.top - b.bottom - cl.top - cl.bottom).max(Z),
+        };
+        let writing = parent.writing;
+        (
+            PositioningContainer {
+                padding_box,
+                writing,
+            },
+            cl,
+        )
+    }
+
     pub fn new(
         entry: OutOfFlow,
         solver: Solver,
@@ -72,32 +110,16 @@ impl PositionedBox {
         let inline = usize::from(s.writing.mode != WritingMode::HorizontalTb);
         let basis = [bounds[inline], bounds[1 - inline]];
         let calc = tree.calc_table();
-        let mut insets = resolve_lengths(
-            s.inset,
+        let insets = s.positioned_insets(
+            rect,
             [
-                Some(rect.height),
-                Some(rect.width),
-                Some(rect.height),
-                Some(rect.width),
-            ],
-            calc,
-        )?;
-        let credit = s.inset_credit;
-        if credit != 0 {
-            let cl = [
                 clearance.top,
                 clearance.right,
                 clearance.bottom,
                 clearance.left,
-            ];
-            for i in 0..4 {
-                if (credit & (1 << i)) != 0 && cl[i] > Z {
-                    if let Some(v) = insets[i].as_mut() {
-                        *v = (*v - cl[i]).max(Z);
-                    }
-                }
-            }
-        }
+            ],
+            calc,
+        )?;
         let cb_inline = usize::from(containing.writing.mode.is_vertical());
         let margins = s.positioned_margins(bounds[cb_inline], basis[0], calc)?;
         let margin = physical_sides(margins.placement.map(Option::unwrap_or_default));
@@ -182,37 +204,22 @@ impl PositionedBox {
         let [start, end] = SIDES[axis];
         match (self.insets[start], self.insets[end]) {
             (Some(lo), Some(hi)) => {
-                let reverse = self.containing.writing.reversed_physical_axes()[axis];
-                // If the insets cross, retain the containing block's start inset.
-                let lo = if reverse { lo.min(bound - hi) } else { lo };
-                let spare = (bound - lo - hi).max(Z) - extent - ms - me;
-                let block =
-                    axis == usize::from(self.containing.writing.mode == WritingMode::HorizontalTb);
+                let writing = self.containing.writing;
+                let reverse = writing.reversed_physical_axes()[axis];
+                let (lo, available) = inset_modified_axis(bound, lo, hi, reverse);
+                let spare = available - extent - ms - me;
+                let inline = usize::from(writing.mode != WritingMode::HorizontalTb);
                 let shift = match (style.margin[start], style.margin[end]) {
-                    (LengthValue::Auto, LengthValue::Auto) if block || spare >= Z => {
-                        U::from_raw(spare.raw() / 2)
+                    (LengthValue::Auto, LengthValue::Auto) if axis != inline || spare >= Z => {
+                        abspos_margin_share(spare, style.writing.reversed_physical_axes()[axis])
                     }
                     (LengthValue::Auto, LengthValue::Auto) if !reverse => Z,
                     (LengthValue::Auto, _) => spare,
                     (_, LengthValue::Auto) => Z,
                     _ => {
-                        let cb_inline =
-                            usize::from(self.containing.writing.mode != WritingMode::HorizontalTb);
-                        let cb_logical_axis = axis ^ cb_inline;
-                        let align = abspos_self_alignment(style, cb_logical_axis);
-                        if let Some(aligned) = abspos_alignment_shift(
-                            align,
-                            axis,
-                            spare,
-                            self.containing.writing,
-                            style.writing,
-                        ) {
-                            aligned
-                        } else if reverse {
-                            spare
-                        } else {
-                            Z
-                        }
+                        let align = abspos_self_alignment(style, axis ^ inline);
+                        abspos_alignment_shift(align, axis, spare, writing, style.writing)
+                            .unwrap_or(if reverse { spare } else { Z })
                     }
                 };
                 origin + lo + ms + shift
@@ -231,6 +238,7 @@ impl PositionedBox {
         if self.started {
             let answer = ctx.child.unwrap().unwrap();
             if let Some(id) = self.fit.accept(answer, style) {
+                self.started = false;
                 let size = ctx.arena.with(id, |f| f.size);
                 return PositionedStep::Place(
                     id,

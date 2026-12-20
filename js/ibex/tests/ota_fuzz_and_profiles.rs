@@ -77,6 +77,15 @@ fn seeded_mismatched_ibc_profile_refused_before_execution() {
         !matches!(err2, RuntimeFault::InvalidBytecode { .. }),
         "module must pass profile verification when PROFILE_INTL is enabled; got {err2:?}"
     );
+    assert_eq!(intl_engine.template_captures(), 1);
+    let mut narrowed = intl_engine.with_runtime_profile(RuntimeProfile::CORE);
+    let err = narrowed
+        .call_stateless(&intl_mod, "run", &[], None)
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeFault::InvalidBytecode { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]

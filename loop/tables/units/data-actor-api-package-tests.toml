@@ -6,3 +6,4 @@ readings_ms = [237, 241, 243, 247, 236]
 gate = true
 
 package = "exact-data-actor-api"
+paths = ["layout/api/tests/support/allocations.rs"]

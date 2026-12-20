@@ -44,8 +44,9 @@ fn radial_paints_the_latest_circle_and_no_color_outside_the_cone() {
     };
     // Pixel centres (0.5, 0.5) and (0.5, 2.5) at paint points (1, 0) and (1, 2).
     let inverse = Matrix::new(1., 0., 0., 1., 0.5, -0.5);
-    assert_eq!(radial.offset(inverse, 0, 0), Some(0.5));
-    assert_eq!(radial.offset(inverse, 0, 2), None);
+    let prepared = PreparedKind::new(radial, inverse);
+    assert_eq!(prepared.offset(0, 0), Some(0.5));
+    assert_eq!(prepared.offset(0, 2), None);
 }
 
 #[test]

@@ -32,7 +32,7 @@ exact-gpu-painter = { workspace = true, optional = true }
 pangocairo = { version = "0.21", optional = true }
 exact-game-hosted.workspace = true
 exact-gpu-device.workspace = true
-exact-gpu-vulkan = { path = "../../../gpu/vulkan" }
+exact-gpu-vulkan = { path = "../../../gpu/vulkan", features = ["readback-reuse"] }
 
 [dev-dependencies]
 serde_json = "1"

@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+exact-grants = { path = "../../grants" }
 exact-plan = { path = "../../plan" }
 contract-syntax = { path = "../../contract/syntax" }
 serde = { version = "1", features = ["derive"] }

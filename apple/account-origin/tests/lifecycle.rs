@@ -551,6 +551,66 @@ fn seeded_prewarm_reading_keychain_is_caught() {
 }
 
 #[test]
+fn account_development_sites_belong_to_the_shown_mount() {
+    use exact_apple_account_origin::{
+        exact_account_view_development_sites, exact_account_view_error, exact_account_view_free,
+    };
+    use exact_engine_api::{Answered, Engine, Question};
+
+    let world = World::local();
+    let mut host = signed_out_cold(&world);
+    let table = |plan: &exact_plan::Plan| {
+        world
+            .app
+            .map
+            .development_table(&plan.encode(), &world.app.directory)
+            .unwrap()
+    };
+    let sites = table(host.engine().engine().plan());
+    let wrong = table(world.app.plan.plan());
+    let location = |host: &mut Host, id: &str| {
+        let Ok(Answered::Node(Some(node))) =
+            host.engine().sync(Question::Find { test_id: id.into() })
+        else {
+            panic!("missing {id}");
+        };
+        Question::Site { node }
+    };
+    // SAFETY: each view is exclusive and freed before its origin. The buffers live through each call.
+    unsafe {
+        let install = |view, table: &[u8]| {
+            exact_account_view_development_sites(view, table.as_ptr(), table.len())
+        };
+        let view = AccountOrigin::view((&mut host.origin).into());
+        assert!(!install(view, &wrong));
+        let mut len = 0;
+        let error = exact_account_view_error(view, &mut len);
+        let error = std::str::from_utf8(std::slice::from_raw_parts(error, len)).unwrap();
+        assert!(error.contains("plan digest mismatch"), "{error}");
+        assert!(install(view, &sites));
+        let sign_in = location(&mut host, "sign-in");
+        let Ok(Answered::Site(site)) = host.engine().sync(sign_in) else {
+            panic!("missing sign-in site");
+        };
+        let span = site.source.start as usize..site.source.end as usize;
+        assert!(source(world.port, true)[span].contains("Sign in"));
+
+        host.sign_in("acct-a");
+        assert!(!install(view, &sites));
+        exact_account_view_free(view);
+        let sign_out = location(&mut host, "sign-out");
+        assert!(host.engine().sync(sign_out.clone()).is_err());
+        let next = AccountOrigin::view((&mut host.origin).into());
+        assert!(install(next, &sites));
+        exact_account_view_free(next);
+        assert!(matches!(
+            host.engine().sync(sign_out),
+            Ok(Answered::Site(_))
+        ));
+    }
+}
+
+#[test]
 fn every_change_of_login_shows_a_new_mount_and_a_retired_one_is_refused() {
     let world = World::new();
     let mut host = world.launch(Startup::Active);
@@ -1279,4 +1339,41 @@ fn notes_release_edits_survive_relaunch_in_the_right_account() {
     offline.settle();
     offline.press("save");
     assert_eq!(offline.notes(), ["offline edit"]);
+}
+
+#[cfg(feature = "app-sources")]
+#[test]
+fn app_source_globals_are_local_to_the_login() {
+    use exact_plan::Value;
+    let mut world = World::local();
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = std::fs::read_to_string(root().join("apps/notes/release/app.json"))
+        .unwrap()
+        .replace("127.0.0.1:8787", &format!("127.0.0.1:{}", world.port));
+    std::fs::write(dir.path().join("app.json"), manifest).unwrap();
+    let source = source(world.port, true)
+        .replace("  resource account =", "  resource greeting = welcome() as shape number else empty()\n  resource account =")
+        .replace("    column gap=8:", "    column gap=8:\n      text greeting.toString()\n      image \"symbol:sf/star.fill\" width=40 height=40 aria-label=\"Star\"");
+    let path = dir.path().join("app.contract");
+    std::fs::write(&path, source).unwrap();
+    world.app = contract::compile_path_collection_mapped(&path).unwrap();
+    let ibc = exact_js_ibex_compile::compile_module(
+        "app.ts",
+        "let count = 0; export function welcome() { count += 1; return count; }",
+    )
+    .unwrap();
+    let mut host = world.begin_with_script(Some(ibc.bytes));
+    host.settle();
+    let check = |host: &mut Host| {
+        assert_eq!(host.engine().resource("greeting"), Some(&Value::Number(1.)));
+    };
+    check(&mut host);
+    host.sign_in(ACCOUNTS[0]);
+    assert_eq!(host.account().1, ACCOUNTS[0]);
+    check(&mut host);
+    host.press("sign-out");
+    check(&mut host);
+    host.sign_in(ACCOUNTS[1]);
+    assert_eq!(host.account().1, ACCOUNTS[1]);
+    check(&mut host);
 }

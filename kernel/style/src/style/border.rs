@@ -162,15 +162,20 @@ fn inset_shade(c: Color, shadowed: bool) -> Color {
 /// `color_utils::GetRelativeLuminance4f`: WCAG's, over sRGB linearised
 /// with the 0.04045 threshold.
 fn relative_luminance(c: Color) -> f32 {
-    let linear = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.040_45 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    static SRGB_LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.0;
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let lut = &*SRGB_LINEAR;
+    0.2126 * lut[usize::from(c.r())]
+        + 0.7152 * lut[usize::from(c.g())]
+        + 0.0722 * lut[usize::from(c.b())]
 }
 
 /// Chrome's `Color::Dark()`.

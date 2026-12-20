@@ -1,7 +1,7 @@
 //! The UIKit catalogue holds plan-site drawings followed, only when needed,
 //! by named Forma templates. All shapes use the same vector record format.
+use exact_core_plan::icons::icon_of;
 use exact_plan::Plan;
-use exact_plan_kernel_helpers::bridge::icon_of;
 use exact_schema::{Icon, NodeType};
 use std::collections::BTreeMap;
 

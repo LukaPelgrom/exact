@@ -98,7 +98,9 @@ def snapshot(root):
 def update_schema():
     ops = json.loads(passed(command(BINS / "exact", "ops", "update", "--json")))
     row, = ops["result"]["operations"]
-    return row["output_schema"]["properties"]["result"]["anyOf"][1]
+    variants = row["output_schema"]["properties"]["result"]["anyOf"][1]["oneOf"]
+    pin, = (schema for schema in variants if "status" in schema["required"])
+    return pin
 
 
 def update_result(output, schema, old=False):

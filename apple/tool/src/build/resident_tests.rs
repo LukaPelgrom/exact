@@ -40,7 +40,6 @@ fn resident_preflight_admits_canvas_with_explicit_no_material_and_refuses_active
             &dir,
             |_| Ok(()),
             None,
-            None,
         );
         let message = stamp.err().unwrap().to_string();
         assert!(

@@ -1,48 +1,17 @@
-# Recipe: keep a desktop feed and release it before suspension
+# Recipe: stop a live feed when its reader closes
 
-Gate the resource on execution eligibility, so hiding a desktop window keeps
-its socket while a host's freeze transition releases it in the same commit.
+On the **web**, gate a resource with `when`. For a one-way feed,
+[declare server-sent events](../../../../web/DATA.md#follow-a-declared-stream).
+Closing the gate aborts the request and discards later events. Refresh
+to reconnect after the stream ends (LLP 1016.000 D1–D3).
 
-```contract
-type Page = {
-  frozen: bool,
-}
+For a [trusted browser source](../../../../web/DATA.md#trusted-browser-sources)
+that returns a `ReadableStream`, close the underlying connection in the
+stream's `cancel()` method. Check that closing the gate releases the
+connection and reopening it creates a new one. If the service uses
+[single-use tickets](socket-ticket.md), request another ticket.
 
-component App
-  resource page = exactPage() as shape Page
-  resource feed = events() when !page.frozen as shape string else empty()
-  view
-    text feed testId="feed"
-```
-
-```ts
-import type { Answer } from './app.contract.d.ts';
-
-export const grants = 'net.websocket wss://feed.example.com';
-export const answer: Answer = (source) => {
-  if (source !== 'events') throw new Error('Unknown source: ' + source);
-  return fetch('wss://feed.example.com/events', {
-    exactStream: (event) => event.type === 'message' ? String(event.data) : event.type,
-  });
-};
-```
-
-Replace the endpoint and grant with your service's. Closing the gate lets the
-stream go; the host cancels its request and closes the socket. No cleanup task
-has to finish. The last answer stays visible, and reopening the gate asks again
-and opens a fresh socket. Resources default to kept answers; add `transient`
-for sensitive feed data.
-
-On macOS, Linux and Windows desktops `frozen` stays false even with a hidden window.
-Android sets it when the Activity stops without a promoted foreground-service
-claim, or when the last such claim ends while hidden; a started Activity clears
-it. iOS and tvOS set it in the background unless active audio with the background
-audio mode keeps execution eligible. A configured playback category alone grants
-nothing; ending playback while hidden freezes the page. A signed-phone run remains owed.
-On the web it follows Page Lifecycle `freeze`/`resume` where fired, else false.
-A browser promises nothing after hidden: save as changes happen and handle
-reconnection; no lifecycle notification guarantees a final send will finish.
-
-Drive the transition with `prefer frozen true`, then `prefer frozen false`.
-`prefer visibility-state hidden` alone should keep the stream open. This checks
-the plan's policy; qualify the host's timing on a device before relying on it.
+**iOS, Android, macOS and Linux** refuse `event_streams`. The Exact 2
+`fetch` option `exactStream` cannot open a socket in an Exact 3 named
+TypeScript source. WebSocket actors are planned for web, iOS and Android
+(LLP 1209.001 D3).

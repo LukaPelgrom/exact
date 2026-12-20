@@ -2,7 +2,7 @@
 Boot fails only legitimately.
 
 Boot initializes the root slots (each in the scope of the slots before it,
-`rootScope`), starts the timers (each interval a literal), settles (the
+`rootScope`), starts the timers, settles (the
 derives and resources read no lifted slot, `settleScope`, so not the late
 slots that still hold `()`), initializes the late slots (each against the
 settled values and the late slots before it, `lateScope`) and renders. Each
@@ -215,7 +215,10 @@ theorem startTimers_good {p : Program} (hp : WellTyped p) (slots : List (String 
   refine mapM_goodW fun t ht => ?_
   split
   · simp [pure, Except.pure, GoodW]
-  · obtain ⟨b, hb⟩ := hp.taskLiterals t ht
+  next hliteral =>
+    split
+    · simp [pure, Except.pure, GoodW]
+    obtain ⟨b, hb⟩ := hp.taskLiterals t ht hliteral
     rw [hb, show fuel = (fuel - 1) + 1 from rfl]
     simp [eval, Value.asNum, bind, Except.bind, pure, Except.pure, GoodW]
 
@@ -350,11 +353,7 @@ theorem boot_sound {p : Program} (hp : WellTyped p) (o : Oracle) : OutcomeOK (bo
   next slots hls =>
   rw [hls] at hl
   obtain ⟨hs, hkeys⟩ := hl
-  have htimers : TimersOK p timers := by
-    intro tm htm
-    obtain ⟨t, htk, ha, hg, hk⟩ := startTimers_tasks ht tm htm
-    refine ⟨by rw [ha]; exact hp.taskActions t htk, ?_⟩
-    rw [hg, hk]; exact hp.taskGates t htk
+  have htimers := TimersOK.start hp ht
   -- The gate step at boot (LLP 1092 D8): a key that is no key refuses it.
   split
   · next e he =>

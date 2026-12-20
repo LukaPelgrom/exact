@@ -2,23 +2,44 @@ fn pct(n: number) -> string = `${round(n)}%`
 component App:
   state size = 25
   state delta = 0
+  state gap = 5
+  state span = 1
+  state columns = 3
   action invalid:
     size = -1
   action overflow:
     size = size / 0
   action invalidPercent:
     delta = -50
+  action invalidGap:
+    gap = -1
+  action invalidSpan:
+    span = -1
+  action noColumns:
+    columns = 0
+  action collapse:
+    span = 0
   action recover:
     size = 75
+    span = 1.5
+    columns = 2
   view:
     column width=200 height=(size == 25 ? "20px" : pct(size)) testId="root":
       button "Invalid" press=invalid
       button "Overflow" press=overflow
       button "Invalid percentage" press=invalidPercent
+      button "Invalid gap" press=invalidGap
+      button "Invalid span" press=invalidSpan
+      button "No columns" press=noColumns
+      button "Collapse" press=collapse
       button "Recover" press=recover
       view width=size height=10 testId="box"
       view width=pct(size + delta) height=10 testId="percent"
+      view width=`calc(${size}px + 25px)` height=10 testId="calc"
+      view width=`calc(100% - ${size}px - ${gap}px - env(-exact-layout-margins-inset-left))` height=10 testId="remaining"
       view width=(size == 25 ? "25%" : "75%") height=10 testId="choice"
+      view width=`calc(${span} * (100% - ${gap}px) / ${columns} + ${gap}px)` height=10 testId="columns"
+      view width=`calc(${size}% - 2px)` height=10 testId="slider"
       Meter(amount=size)
       Meter(amount=50)
 

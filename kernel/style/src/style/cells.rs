@@ -59,18 +59,19 @@ impl Dimension {
     /// ([`space`]); a percentage or a `calc()` with one is as it is.
     #[doc(hidden)]
     pub fn spaced(&self, env: &Env, cell: f32) -> Dimension {
-        match (env.cell_spaces, self.resolve(env)) {
+        if !env.cell_spaces {
+            return self.clone();
+        }
+        match self.resolve(env) {
             // (A calc() whose percentage is 0 is points on every basis.)
-            (true, Dimension::Points(v)) => Dimension::Points(space(v, cell)),
-            (true, Dimension::Calc(0.0, v)) => Dimension::Points(space(v, cell)),
+            Dimension::Points(v) => Dimension::Points(space(v, cell)),
+            Dimension::Calc(0.0, v) => Dimension::Points(space(v, cell)),
             // A tree whose percentages count for nothing (`0%`), the same on
             // any basis, is points too.
-            (true, Dimension::Compare(c)) => {
-                match (c.value(env, Some(0.0)), c.value(env, Some(1e4))) {
-                    (Some(a), Some(b)) if a == b => Dimension::Points(space(a, cell)),
-                    _ => self.clone(),
-                }
-            }
+            Dimension::Compare(c) => match (c.value(env, Some(0.0)), c.value(env, Some(1e4))) {
+                (Some(a), Some(b)) if a == b => Dimension::Points(space(a, cell)),
+                _ => self.clone(),
+            },
             _ => self.clone(),
         }
     }
@@ -78,18 +79,16 @@ impl Dimension {
 
 /// `<number>ch` or `<number>lh` in pixels, or `None` when the text is neither.
 pub fn parse(text: &str) -> Option<f32> {
-    let t = text.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
-    let suffix = t.get(t.len().saturating_sub(2)..)?;
-    let scale = if suffix.eq_ignore_ascii_case("ch") {
+    let text = text.trim_ascii();
+    let (number, unit) = text.split_at_checked(text.len().checked_sub(2)?)?;
+    let scale = if unit.eq_ignore_ascii_case("ch") {
         COLUMN
-    } else if suffix.eq_ignore_ascii_case("lh") {
+    } else if unit.eq_ignore_ascii_case("lh") {
         ROW
     } else {
         return None;
     };
-    let number = &t[..t.len() - 2];
-    let n = super::parse_pixel_length(&format!("{number}px"))?;
-    (!number.is_empty() && n.is_finite()).then_some(n * scale)
+    Some(super::parse_css_f32(number)? * scale)
 }
 
 /// The row's value in pixels when `value` is in cells, refused where the row

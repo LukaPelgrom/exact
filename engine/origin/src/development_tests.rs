@@ -8,6 +8,7 @@ use super::*;
 use exact_collection_api::origin::OriginInterim;
 use exact_collection_door::OriginPort;
 use exact_core_engine::Compiled;
+use std::path::Path;
 
 const APP: &str = "dev.exact.notes";
 pub(super) const NOTES: &str = r#"type Note = {
@@ -49,6 +50,31 @@ pub(super) fn compiled_from(source: &str) -> (tempfile::TempDir, contract::Compi
     std::fs::write(dir.path().join("app.contract"), source).unwrap();
     let app = contract::compile_path_collection_mapped(&dir.path().join("app.contract"));
     (dir, app.unwrap())
+}
+
+#[test]
+fn paged_collection_window_loads_the_new_slot_after_the_original_code() {
+    let (_dir, app) = compiled();
+    let opened = CollectionPlan::decode_flat(&app.envelope, Admission::Open).unwrap();
+    let mut plan = opened.plan().clone();
+    plan.code_mut().resize(65_537, Opcode::Return as u8);
+    let bytes = CollectionPlan::encode(&plan, std::slice::from_ref(opened.declaration())).unwrap();
+    let opened = CollectionPlan::decode_flat(&bytes, Admission::Open).unwrap();
+    let original = opened.plan();
+    assert!(original.is_code_paged());
+    let mut inner = original.clone();
+    let declaration = opened.declaration();
+    let window = feed_window(&mut inner, declaration).unwrap();
+    let subject = inner.region(declaration.region).subject;
+    assert_eq!(subject.offset as usize, original.code_len());
+    let mut load = vec![Opcode::LoadSlot as u8];
+    load.extend(window.0.to_le_bytes());
+    load.push(Opcode::Return as u8);
+    assert_eq!(inner.code_at(subject), load);
+    assert_eq!(inner.code_len(), original.code_len() + load.len());
+    assert_eq!(Plan::decode(&inner.encode()).unwrap(), inner);
+    assert_eq!(original, &plan);
+    assert!(!original.is_code_materialized());
 }
 
 /// An engine opened from `app` with its map, as the development package's
@@ -459,3 +485,28 @@ fn an_entry_that_skips_the_publish_is_refused() {
 
 #[path = "reply_tests.rs"]
 mod reply_tests;
+
+#[test]
+fn running_plan_opens_the_compiled_account_envelope() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contract/tests/fixtures/account/app.contract");
+    let compiled = contract::compile_path_collection_mapped(&fixture).unwrap();
+    let plan = Collecting::running_plan(&compiled.envelope).unwrap();
+    assert_eq!(plan.app_id, compiled.plan.plan().app_id);
+    assert!(plan
+        .resources
+        .iter()
+        .any(|r| plan.str(r.source) == "exactAccount"));
+    let inner = compiled.plan.plan();
+    let declaration = compiled.plan.declaration();
+    assert_eq!(plan.slots.len(), inner.slots.len() + 1);
+    let window = plan.slots.last().unwrap();
+    assert_eq!(plan.str(window.name), declaration.name);
+    let region = declaration.region.0 as usize;
+    assert_eq!(window.init, inner.regions[region].subject);
+    let (subject, _) = plan.read_code_at(plan.regions[region].subject);
+    let mut expected = vec![Opcode::LoadSlot as u8];
+    expected.extend((inner.slots.len() as u32).to_le_bytes());
+    expected.push(Opcode::Return as u8);
+    assert_eq!(subject, expected);
+}

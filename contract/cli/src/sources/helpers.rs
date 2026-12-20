@@ -92,14 +92,13 @@ pub(super) fn unknown(u: &UseDecl, n: &UseName, from: &Scope) -> CompileError {
     )
 }
 
-/// A `use` refused because the source it names is unreadable: that source's public name,
-/// apart from the importing line the refusal is reported at.
+/// Keep the unreadable file's public name alongside the declaration that refers to it.
 pub(crate) fn unreadable_target(mut error: CompileError, target: Option<String>) -> CompileError {
     if let Some(target) = target {
         error.related = Box::new([crate::RelatedLocation {
             span: Span::at(1, 1, 1, error.span.source_id),
             file: Some(target.into()),
-            note: "the source this `use` names is unreadable".into(),
+            note: "the referenced file is unreadable".into(),
         }]);
     }
     error

@@ -118,14 +118,23 @@ function roleLines(name, keys) {
   ];
 }
 
-function makeRoot({ version = 1, root = [R1], targets = [K1], timestamp = [S1], signers = [R1] } = {}) {
+function makeRoot({
+  version = 1,
+  root = [R1],
+  targets = [K1],
+  timestamp = [S1],
+  signers = [R1],
+  domain = DOMAIN,
+  channel = CHANNEL,
+  expiresAt = T0 + 90 * 86_400,
+} = {}) {
   const payload = [
     'exact-trust-v1:root',
-    `domain ${DOMAIN}`,
-    `channel ${CHANNEL}`,
+    `domain ${domain}`,
+    `channel ${channel}`,
     `version ${version}`,
     `issued_at ${T0}`,
-    `expires_at ${T0 + 90 * 86_400}`,
+    `expires_at ${expiresAt}`,
     'freshness automated:86400',
     'max_targets_validity 86400',
     ...roleLines('root', root),
@@ -878,6 +887,194 @@ test('a page kept in the back-forward cache keeps its pin through another tab\'s
   // A page that is discarded releases its pin.
   await win.fire('pagehide', { persisted: false });
   expect(stored(storage).pins['tab-cached']).toBeUndefined();
+});
+
+test('a static origin repeats its root chain, and a client resumes after the root it accepted', async () => {
+  const root2 = makeRoot({ version: 2, targets: [K2] });
+  const root3 = makeRoot({ version: 3, targets: [K1] });
+  const storage = memoryStorage();
+  const first = makeRelease({ seq: 2, targetsKey: K2, rootChain: [root2] });
+  expect((await tab(storage, 'tab-1').applySignedBundle(first)).sequence).toBe(2);
+  // The next page load fetches the same document, and a later release extends its chain.
+  expect((await tab(storage, 'tab-2').applySignedBundle(first)).sequence).toBe(2);
+  const next = makeRelease({ seq: 3, rootChain: [root2, root3] });
+  expect((await tab(storage, 'tab-2').applySignedBundle(next)).sequence).toBe(3);
+  expect((await tab(storage, 'tab-3').applySignedBundle(next)).sequence).toBe(3);
+  expect(stored(storage).rootVersion).toBe(3);
+
+  // An entry before the stored root is skipped unverified, and an unknown root at its version is not.
+  const other2 = makeRoot({ version: 2, targets: [K2], signers: [K1] });
+  const behind = makeRelease({ seq: 4, rootChain: [other2, root3] });
+  expect((await tab(storage, 'tab-3').applySignedBundle(behind)).sequence).toBe(4);
+  expect(stored(storage).rootText).toBe(root3);
+  const other3 = makeRoot({ version: 3, targets: [K2] });
+  await expect(
+    tab(storage, 'tab-3').applySignedBundle(makeRelease({ seq: 4, targetsKey: K2, rootChain: [root2, other3] })),
+  ).rejects.toThrow(/root version jump/);
+  await expect(
+    tab(storage, 'tab-3').applySignedBundle(makeRelease({ seq: 4, rootChain: Array(17).fill(root3) })),
+  ).rejects.toThrow(/root chain exceeds maximum steps/);
+
+  // A publication can start at the stored root even when the embedded root is two versions older.
+  const resumed = makeRelease({ seq: 4, rootChain: [root3] });
+  expect((await tab(storage, 'tab-4').applySignedBundle(resumed)).sequence).toBe(4);
+
+  // A build that embeds a later root meets the same published chain.
+  const bootstrap = bootstrapFor({ root_version: 2, root_text: root2 });
+  const upgraded = memoryStorage();
+  expect((await tab(upgraded, 'tab-1', { bootstrap }).applySignedBundle(first)).sequence).toBe(2);
+  expect((await tab(upgraded, 'tab-1', { bootstrap }).applySignedBundle(next)).sequence).toBe(3);
+  expect((await tab(upgraded, 'tab-2', { bootstrap }).applySignedBundle(next)).sequence).toBe(3);
+});
+
+const INTRUDER = signer(9);
+
+// One entry of a published chain, by name: `garbage`, or a version and how the entry differs
+// from the root its publisher signed. Root 3 expires five seconds after NOW.
+function chainEntry(name) {
+  if (name === 'garbage') return name;
+  const version = parseInt(name, 10);
+  const kind = name.slice(String(version).length);
+  const change = {
+    e: { expiresAt: NOW + 200 }, // signed again with another expiry
+    d: { domain: 'other.test' },
+    c: { channel: 'beta' },
+    f: { signers: [INTRUDER] }, // signed by no root key
+    s: { root: [INTRUDER], signers: [INTRUDER] }, // names a new key and carries its signature alone
+    u: { root: [INTRUDER] }, // names a new key and lacks its signature
+  }[kind];
+  const text = makeRoot({ version, ...(version === 3 && { expiresAt: NOW + 5 }), ...change });
+  if (kind === 'b') return text.replace(/.\n$/, (end) => (end[0] === '0' ? '1' : '0') + '\n');
+  if (kind === 'n') return `${text}\n`;
+  if (kind === 'o') return text + ' '.repeat(8_192);
+  if (kind === 't') return text.slice(0, text.length / 2);
+  return text;
+}
+const chainOf = (names) => names.split(' ').filter(Boolean).map(chainEntry);
+const versions = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i).join(' ');
+
+// Chains every install holding root 3 refuses, with root 3 kept.
+const REFUSED_HOLDING_3 = [
+  ['garbage 3 4', 'missing signature separator'],
+  ['2o 3 4', 'envelope exceeds 8192 bytes'],
+  ['2t 3 4', 'missing signature separator'],
+  ['2d 3 4', 'root version jump'],
+  ['2c 3 4', 'root version jump'],
+  ['1 3 4', 'root version jump'],
+  ['2 2 3 4', 'root version jump'],
+  ['3 2 3 4', 'root version jump'],
+  ['2 3 3 4', 'root version jump'],
+  ['3e 4', 'root version jump'],
+  ['3b 4', 'root version jump'],
+  ['3n 4', 'malformed signature line'],
+  ['2 3e 4', 'root version jump'],
+  ['2 3b 4', 'root version jump'],
+  ['2 3n 4', 'root version jump'],
+  ['2 3t 4', 'root version jump'],
+  ['2 3 4t', 'missing signature separator'],
+  ['2', 'root version jump'],
+  ['5', 'root version jump'],
+  ['3 5', 'root version jump'],
+  ['3 4s', 'root-old: signature threshold not met'],
+  ['3 4u', 'root-new: signature threshold not met'],
+  ['2 3 4s', 'root-old: signature threshold not met'],
+  ['2 3 4u', 'root-new: signature threshold not met'],
+  ['2s 3 4s', 'root-old: signature threshold not met'],
+  ['2 3 4d', 'root owner mismatch'],
+  [versions(3, 19), 'root chain exceeds maximum steps'],
+  [versions(2, 18), 'root chain exceeds maximum steps'],
+  ['3', 'root: metadata expired', 'late'],
+  ['2 3', 'root: metadata expired', 'late'],
+  ['2f 3', 'root: metadata expired', 'late'],
+  ['2 3 4s', 'root-old: signature threshold not met', 'late'],
+  ['2 3 4u', 'root-new: signature threshold not met', 'late'],
+  ['2 3', 'host clock unavailable', 'no clock'],
+];
+
+// [install, chain, outcome, root held afterwards, condition]. An install is the root its build
+// embeds, then after `:` a chain it has accepted, then after `|` the root a newer build embeds.
+const PUBLISHED_CHAINS = [
+  ['3', '3', 'ok', 3],
+  ['3', '3 4', 'ok', 4],
+  ['3', '2 3', 'ok', 3],
+  ['3', '2 3 4', 'ok', 4],
+  ['3', '1 2 3 4', 'ok', 4],
+  ['3', '4', 'ok', 4],
+  ['3', '2f 3 4', 'ok', 4],
+  ['3', versions(2, 17), 'ok', 17],
+  ['3', '2 3 4', 'ok', 4, 'late'],
+  ['1: 2 3', '3', 'ok', 3],
+  ['1: 2 3', '3 4', 'ok', 4],
+  ['1: 2 3', '2 3 4', 'ok', 4],
+  ['1: 2 3', '1 2 3 4', 'ok', 4],
+  ['1: 2 3', '2f 3 4', 'ok', 4],
+  ['1: 2 3', '4', 'ok', 4],
+  ['1: 2 3', '2 3 4', 'ok', 4, 'late'],
+  ['1: 2 3', '2f 3 4', 'ok', 4, 'late'],
+  ['1: 2 3 4', '3 4 5', 'ok', 5],
+  ['1: 2 3 4', '3 4', 'ok', 4],
+  ['2: 3', '1 2 3 4', 'ok', 4],
+  ['2: 3', '2f 3 4', 'ok', 4],
+  ['1: 2 | 3', '2 3 4', 'ok', 4],
+  ...['3', '1: 2 3', '2: 3'].flatMap((install) =>
+    REFUSED_HOLDING_3.map(([chain, outcome, condition]) => [install, chain, outcome, 3, condition]),
+  ),
+  // A later step fails after root 4 is authenticated, and root 4 is kept (LLP 1172.014 E5).
+  ['3', '3 4 5s', 'root-old: signature threshold not met', 4],
+  ['1: 2 3', '2 3 4 5s', 'root-old: signature threshold not met', 4],
+  // The build's own root is the stale store's replacement, and no other root 3 stands for it.
+  ['1: 2 | 3', '2 3e 4', 'root version jump', 3],
+  ['1', '2f 3 4', 'root-old: signature threshold not met', 1],
+  ['1', '3 4 5', 'root version jump', 1],
+  ['1: 2', '4 5', 'root version jump', 2],
+  ['1: 2 3 4', '2 3', 'root version jump', 4],
+  [`1: ${versions(2, 16)}`, versions(1, 17), 'root chain exceeds maximum steps', 16],
+  ['1: 2 3', '2 3', 'clock rolled back below persisted time floor', 3, 'early'],
+  ['1: 2 3', '2 3', 'targets: sequence rollback refused', 3, 'replay'],
+  ['1: 2 3', '2 3', 'targets: conflicting metadata at equal sequence', 3, 'conflict'],
+];
+
+test('one published root chain serves every install that holds one of its roots', async () => {
+  const failures = [];
+  // Serves `chain` to `install` and returns the outcome, the root held and the stored state.
+  const serve = async (install, chain, condition) => {
+    const [embedded, accepted = '', upgraded] = install.split(/[:|]/).map((part) => part.trim());
+    const storage = memoryStorage();
+    const at = { late: NOW + 5, early: NOW - 1_400, 'no clock': 0 }[condition] ?? NOW;
+    const client = (version, nowSec = () => NOW) =>
+      tab(storage, 'tab-1', {
+        bootstrap: bootstrapFor({ root_version: Number(version), root_text: chainEntry(version) }),
+        nowSec,
+      });
+    if (accepted) await client(embedded).applySignedBundle(makeRelease({ seq: 2, rootChain: chainOf(accepted) }));
+    const before = storage.getItem(storageKey(DOMAIN, CHANNEL));
+    const release = makeRelease({
+      seq: { replay: 1, conflict: 2 }[condition] ?? 3,
+      payloads: { 'app.html': condition ?? '' },
+      rootChain: chainOf(chain),
+    });
+    const outcome = await client(upgraded ?? embedded, () => at)
+      .applySignedBundle(release)
+      .then(() => 'ok', (error) => error.message);
+    const after = storage.getItem(storageKey(DOMAIN, CHANNEL));
+    const holds = Math.max(JSON.parse(after)?.rootVersion ?? 0, Number(upgraded ?? embedded));
+    return { outcome, holds, unchanged: after === before, after };
+  };
+  for (const [install, chain, outcome, holds, condition] of PUBLISHED_CHAINS) {
+    const held = Math.max(...install.split(/\D+/).map(Number));
+    const got = await serve(install, chain, condition);
+    const matches = outcome === 'ok' ? got.outcome === 'ok' : got.outcome.includes(outcome);
+    let fault = matches && got.holds === holds ? '' : `got ${got.outcome} holding root ${got.holds}`;
+    if (!fault && outcome !== 'ok' && holds === held && !got.unchanged) fault = 'the refusal changed stored trust';
+    // Entries up to the held root add nothing: the chain without them leaves the same state.
+    const rest = chain.split(' ').filter((name) => parseInt(name, 10) > held).join(' ');
+    if (!fault && outcome === 'ok' && rest !== chain && (await serve(install, rest, condition)).after !== got.after) {
+      fault = 'the skipped entries changed stored state';
+    }
+    const served = `${install} served [${chain}] ${condition ?? ''}`.trimEnd();
+    if (fault) failures.push(`${served}: expected ${outcome} holding root ${holds}; ${fault}`);
+  }
+  expect(failures).toEqual([]);
 });
 
 test('the timestamp floor resets only when the timestamp keys share none with its epoch', async () => {

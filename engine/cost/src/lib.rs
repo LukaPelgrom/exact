@@ -4,21 +4,24 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use std::time::Instant;
 
+fn font_metrics(chars: usize, bytes: usize, size: f32, width: f32) -> Metrics {
+    let natural = chars as f32 * size * 0.5;
+    let lines = if width > 0. {
+        (natural / width).ceil().max(1.)
+    } else {
+        bytes.max(1) as f32
+    };
+    Metrics {
+        width: natural.min(width),
+        height: size * lines,
+        baseline: size * 0.8,
+    }
+}
 /// The cost fixtures' host font, shared by both engine drives.
 pub struct Font;
 impl Platform for Font {
     fn measure(&self, text: &str, size: f32, width: f32) -> Metrics {
-        let natural = text.chars().count() as f32 * size * 0.5;
-        let lines = if width > 0. {
-            (natural / width).ceil().max(1.)
-        } else {
-            text.len().max(1) as f32
-        };
-        Metrics {
-            width: natural.min(width),
-            height: size * lines,
-            baseline: size * 0.8,
-        }
+        font_metrics(text.chars().count(), text.len(), size, width)
     }
 }
 impl exact_scene::text::StyledPlatform for Font {
@@ -28,8 +31,10 @@ impl exact_scene::text::StyledPlatform for Font {
             exact_scene::text::AxisOffer::MinContent => 0.,
             exact_scene::text::AxisOffer::MaxContent => f32::INFINITY,
         };
-        let text: String = r.runs.iter().map(|run| run.text.as_ref()).collect();
-        Platform::measure(self, &text, r.runs[0].style.font_size, width)
+        let (chars, bytes) = r.runs.iter().fold((0usize, 0usize), |(c, b), run| {
+            (c + run.text.chars().count(), b + run.text.len())
+        });
+        font_metrics(chars, bytes, r.runs[0].style.font_size, width)
     }
 }
 
@@ -68,21 +73,21 @@ impl Sample {
         v
     }
 }
-fn accepted(v: Verdict) {
+pub fn accepted(v: Verdict) {
     assert_eq!(v, Verdict::Accepted);
 }
-fn find<E: Engine>(e: &mut E, id: &str) -> u32 {
+pub fn find<E: Engine>(e: &mut E, id: &str) -> u32 {
     match e.sync(Question::Find { test_id: id.into() }).unwrap() {
         Answered::Node(Some(n)) => n,
         v => panic!("missing {id}: {v:?}"),
     }
 }
-fn event<E: Engine>(e: &mut E, v: Event) {
+pub fn event<E: Engine>(e: &mut E, v: Event) {
     assert_eq!(e.post(v), Verdict::Queued);
     accepted(e.run());
     assert_eq!(e.run(), Verdict::Idle);
 }
-fn work<E: Engine>(e: &mut E, method: &str, suffix: &str) -> E::Capability {
+pub fn work<E: Engine>(e: &mut E, method: &str, suffix: &str) -> E::Capability {
     let mut w = e.take_work();
     assert_eq!(w.len(), 1, "expected one {method} {suffix}: {w:?}");
     let w = w.pop().unwrap();
@@ -90,12 +95,15 @@ fn work<E: Engine>(e: &mut E, method: &str, suffix: &str) -> E::Capability {
     assert!(w.url.ends_with(suffix), "{}", w.url);
     w.capability
 }
-fn response(body: &[u8]) -> Reply {
+pub fn response_owned(body: Vec<u8>) -> Reply {
     Reply::Response {
         status: 200,
         headers: vec![],
-        body: body.to_vec(),
+        body,
     }
+}
+pub fn response(body: &[u8]) -> Reply {
+    response_owned(body.to_vec())
 }
 fn present<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
     for _ in 0..64 {
@@ -107,35 +115,37 @@ fn present<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
     }
     panic!("publication never settles; bound the fill");
 }
+/// Node identities a revision affects: node records, side rows keyed by node, and node removals.
+pub fn changed(r: &exact_scene::Revision) -> usize {
+    let mut ids = Vec::with_capacity(r.nodes.len() + r.removals.len());
+    ids.extend(r.nodes.iter().map(|n| n.node));
+    struct Changed<'a>(&'a exact_scene::Revision, &'a mut Vec<u32>);
+    impl exact_scene::Visit for Changed<'_> {
+        fn side<R: exact_scene::Side>(&mut self) {
+            if R::BY_NODE {
+                self.1
+                    .extend(R::rows(self.0).iter().map(|r| r.key() as u32));
+            }
+        }
+    }
+    exact_scene::each_side(&mut Changed(r, &mut ids));
+    let node = exact_scene::Table::Node as u32;
+    ids.extend(
+        r.removals
+            .iter()
+            .filter(|r| r.table == node)
+            .map(|r| r.key as u32),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
 fn batch<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
     let r = sample.phase("layout+scene", || e.take_revision().unwrap());
     let before = sample.changed;
     if let Some(r) = r {
         sample.bytes += r.size();
-        // Node identities affected by node records, side rows or removals; geometry-only
-        // node records alone would miss a text-only delta.
-        let mut ids = std::collections::BTreeSet::new();
-        ids.extend(r.nodes.iter().map(|n| n.node));
-        struct Changed<'a>(
-            &'a exact_scene::Revision,
-            &'a mut std::collections::BTreeSet<u32>,
-        );
-        impl exact_scene::Visit for Changed<'_> {
-            fn side<R: exact_scene::Side>(&mut self) {
-                if R::BY_NODE {
-                    self.1
-                        .extend(R::rows(self.0).iter().map(|r| r.key() as u32));
-                }
-            }
-        }
-        exact_scene::each_side(&mut Changed(&r, &mut ids));
-        ids.extend(
-            r.removals
-                .iter()
-                .filter(|r| r.table == exact_scene::Table::Node as u32)
-                .map(|r| r.key as u32),
-        );
-        sample.changed += ids.len();
+        sample.changed += changed(&r);
         sample.revisions += 1;
         snapshot.apply(&r).unwrap();
         sample.publications.push(sample.changed - before);
@@ -156,9 +166,9 @@ fn batch<E: Engine>(e: &mut E, snapshot: &mut Snapshot, sample: &mut Sample) {
 fn settle<E: Engine>(e: &mut E, s: &mut Snapshot) {
     present(e, s, &mut Sample::default());
 }
-fn press<E: Engine>(e: &mut E, id: &str) {
-    let n = find(e, id);
-    event(e, Event::Press { node: n });
+pub fn press<E: Engine>(e: &mut E, id: &str) {
+    let node = find(e, id);
+    event(e, Event::Press { node });
 }
 fn listed<E: Engine>(e: &mut E, s: &mut Snapshot, body: &[u8]) {
     e.open("/").unwrap();
@@ -172,16 +182,28 @@ fn detail<E: Engine>(e: &mut E, s: &mut Snapshot) {
     accepted(e.deliver(&c, response(br#"{"id":1,"title":"Note 1"}"#)));
     settle(e, s);
 }
-fn bodies(n: usize, changed: bool) -> Vec<u8> {
-    serde_json::to_vec(
-        &(1..=n)
-            .map(|id| {
-                json!({"id":id,
-        "title":format!("Note {id}{}", if changed && id == 1 { "x" } else { "" })})
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap()
+/// Encode the measured reply in row order. Equal replies reverse the two fields.
+pub fn row_body(n: usize, reverse: bool, row: impl Fn(usize) -> (usize, bool)) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(2 + n * 32);
+    out.push(b'[');
+    for i in 0..n {
+        if i > 0 {
+            out.push(b',');
+        }
+        let (id, changed) = row(i);
+        let x = if changed { "x" } else { "" };
+        if reverse {
+            write!(out, r#"{{"title":"Note {id}{x}","id":{id}}}"#).unwrap();
+        } else {
+            write!(out, r#"{{"id":{id},"title":"Note {id}{x}"}}"#).unwrap();
+        }
+    }
+    out.push(b']');
+    out
+}
+pub fn bodies(n: usize, changed: bool) -> Vec<u8> {
+    row_body(n, false, |i| (i + 1, changed && i == 0))
 }
 pub fn run<E: Engine>(e: E, n: usize, turn: usize) -> Sample {
     run_with(e, n, turn, false)
@@ -349,6 +371,19 @@ pub fn summary(v: &[Sample]) -> Value {
 mod resident;
 mod rows;
 pub use rows::{rows_plan, rows_run};
+
+/// The row fixture used by both plan admission and window measurements.
+pub fn wide_source(virtualized: bool) -> String {
+    let rows = include_str!("../fixtures/rows.contract");
+    if !virtualized {
+        return rows.to_owned();
+    }
+    let column = "      column:\n        for";
+    assert_eq!(rows.matches(column).count(), 1);
+    let list = "      list testId=\"window\" virtualized=true height=96 estimated-item-height=32 scrollTop=offset:\n        for";
+    rows.replace(column, list)
+}
+
 pub fn ceiling(count: u64, limit: u64) -> Result<(), String> {
     if count > limit {
         Err(format!("{count} exceeds {limit}; reduce instructions"))

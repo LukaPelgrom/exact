@@ -395,3 +395,36 @@ fn seeded_nested_wheel_retargets_each_turn_at_the_inner_limit() {
     }
     assert_eq!(offset(&host, "inner"), 60.);
 }
+
+#[test]
+fn wheel_and_pan_chain_to_ancestors_not_overlapping_siblings() {
+    let page = r#"component App
+  view
+    scroll testId="page" width=160 height=100
+      box position="relative" height=140
+        scroll testId="list" position="absolute" width=160 height=100
+          text "Books" height=240
+        scroll testId="panel" position="absolute" left=60 width=100 height=100
+          text "Shelves" height=140
+"#;
+    let mut host = support::boot(page, (160, 100));
+    let offsets = |h: &Host| ["panel", "list", "page"].map(|id| offset(h, id));
+    for expected in [[20., 0., 0.], [40., 0., 0.], [40., 0., 20.]] {
+        let more = std::iter::from_fn(|| panic!("read past overlapping ports"));
+        host.wheel_series(80., 50., 20., more).unwrap();
+        host.frame().unwrap();
+        assert_eq!(offsets(&host), expected);
+    }
+    finger(&mut host, (80., 50.), &[(80., 40.), (80., 20.)]);
+    assert_eq!(offsets(&host), [40., 0., 40.]);
+
+    // At both limits a pan can still reverse on the panel.
+    host.wheel(80., 50., 10.).unwrap();
+    host.frame().unwrap();
+    assert_eq!(offsets(&host), [40., 0., 40.]);
+    finger(&mut host, (80., 50.), &[(80., 40.), (80., 30.), (20., 40.)]);
+    assert_eq!(offsets(&host), [30., 0., 40.]);
+    host.wheel(20., 50., 10.).unwrap();
+    host.frame().unwrap();
+    assert_eq!(offsets(&host), [30., 10., 40.]);
+}

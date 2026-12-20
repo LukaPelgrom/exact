@@ -100,6 +100,26 @@ fn canonical_control_size(value: &mut Expr) {
     }
 }
 
+// Inlining leaves a typed `none` where an optional prop was omitted. Emit
+// the literal fallback alone for `??` and for a match that clears the row.
+// Keep the original attribute for validation and source locations.
+fn style_fallback(value: &Expr) -> Option<&Expr> {
+    let Expr::Match {
+        subject,
+        var,
+        some,
+        none,
+        ..
+    } = value
+    else {
+        return None;
+    };
+    let absent = matches!(&**subject, Expr::Typed(e, ..) if matches!(**e, Expr::None(_)));
+    let identity = matches!(&**some, Expr::Ident(name, _) if name == var);
+    let clear = matches!(**some, Expr::None(_));
+    (absent && (identity || clear) && matches!(**none, Expr::Str(..))).then_some(none)
+}
+
 impl Lowerer<'_> {
     fn encode_drag_list(
         &mut self,
@@ -507,16 +527,7 @@ impl Lowerer<'_> {
                     if self.family_token(a, scope, locals, bindings)? {
                         return Ok(());
                     }
-                    let stacks = self.family_stacks(&a.value)?;
-                    let (code, ty) = self.typed_code(&stacks, scope, locals)?;
-                    // Validated literal choices contain stack ids or string clears.
-                    let literal = Self::literal_family_arms(&a.value);
-                    if ty != Ty::String
-                        && !(literal && matches!(ty, Ty::Number | Ty::Unknown))
-                        && !matches!(ty, Ty::Option(ref inner) if **inner == Ty::String)
-                    {
-                        return err("lower-attr-type", "`font-family` needs a string", a.span);
-                    }
+                    let code = self.family_code(a, scope, locals)?;
                     bindings.push(style_row(StyleId::FontFamily, code, a.written));
                     return Ok(());
                 }
@@ -564,8 +575,15 @@ impl Lowerer<'_> {
                     )?;
                     self.typed_code(&wire_value, scope, locals)?.0
                 } else {
+                    // Preserve a shared derive when it already supplies the whole binding.
+                    let value = match style_fallback(&a.value) {
+                        Some(fallback) if self.shared_expression(&a.value, scope)?.is_none() => {
+                            fallback
+                        }
+                        _ => values::style_binding(&a.value),
+                    };
                     let (code, ty) =
-                        self.typed_value(&a.value, scope, locals, syntax == StyleSyntax::Motion)?;
+                        self.typed_value(value, scope, locals, syntax == StyleSyntax::Motion)?;
                     self.check_style(a, rows, &ty, font, scope)?;
                     code
                 };
@@ -642,7 +660,7 @@ impl Lowerer<'_> {
                 }
                 // @ref LLP 1125 D8 — `midiinputs=[…]` as the prop carries it, joined by newlines.
                 if prop == exact_kernel_style::PropId::MidiInputs
-                    && matches!(&ty, Ty::List(t) | Ty::BoundedList(t, _) if matches!(**t, Ty::String | Ty::Unknown))
+                    && matches!(&ty, Ty::List(t) | Ty::BoundedList(t, _) if t.is_string() || **t == Ty::Unknown)
                 {
                     asm.str(self.b.str("\n"));
                     asm.call(exact_plan::Stdlib::Join);

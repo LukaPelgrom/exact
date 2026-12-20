@@ -9,6 +9,7 @@ component App:
     samples = samples + 1
   action read:
     bounds = frame("pane").width.toString() + "/" + measure("pane").height.toString()
+    focus("pane")
   action grow:
     wide = true
   action hide:
@@ -22,5 +23,5 @@ component App:
       text bounds testId="bounds"
       text samples.toString() testId="samples"
       if shown:
-        column id="pane" resize=resized width=(wide ? 240 : 120) height=40 scale=0.5:
+        column id="pane" tabindex=-1 aria-hidden=wide resize=resized width=(wide ? 240 : 120) height=40 scale=0.5:
           view height=(wide ? 96 : 80) min-height=(wide ? 96 : 80)

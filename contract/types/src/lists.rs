@@ -21,6 +21,9 @@ pub(super) fn literal(
     for (i, x) in items.iter().enumerate() {
         let t = infer_item(i, x)?;
         crate::held::value(&t, x, "a list")?;
+        if item == t {
+            continue;
+        }
         item = match item.unify(&t) {
             Some(u) => u,
             None => {

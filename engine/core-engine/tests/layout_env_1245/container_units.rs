@@ -476,3 +476,125 @@ component App
         }
     }
 }
+
+#[test]
+fn logical_insets_follow_the_reader_across_local_window_and_display_spaces() {
+    use exact_engine_api::{InsetViewport, WindowInsets};
+    let plan = compile(
+        r#"
+component App
+  state rtl = false
+  action flip
+    rtl = !rtl
+  view
+    main viewport-fit="cover" width="100%" height="100%"
+      column direction=(rtl ? "rtl" : "ltr") margin-left=8 margin-right=6 height=240
+        column height=40 padding-top="var(--exact-safe-area-inset-start)" padding-bottom="var(--exact-safe-area-inset-end, 90px)" box-sizing="border-box"
+          column testId="local" flex=1
+        column width="var(--exact-window-content-safe-area-inset-start, 11px)" height="var(--exact-screen-safe-area-inset-end, 12px)" testId="window"
+        column direction="rtl" width="var(--exact-window-content-safe-area-inset-end, 13px)" height="var(--exact-screen-safe-area-inset-start, 14px)" testId="override"
+      button press=flip testId="flip" "Flip"
+"#,
+    );
+    let viewport = sample_at(800., 600.).viewport();
+    let sides = |left, right| SafeAreaInsets {
+        left,
+        right,
+        ..Default::default()
+    };
+    let mut engine = CoreEngine::new(&plan, 1, host(viewport)).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let mut rtl = false;
+    for measured in [false, true, false] {
+        let window = WindowInsets {
+            content: measured.then(|| sides(0., 43.5)),
+            screen: measured.then(|| sides(19., 26.)),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.resize_with_window_insets(viewport, sides(23., 10.), window),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        for _ in 0..2 {
+            let frame = |e: &mut CoreEngine, id| node_frame(e, &scene, id);
+            let (_, y, _, h) = frame(&mut engine, "local");
+            assert_eq!((y, h), (if rtl { 4. } else { 15. }, 21.));
+            let (_, _, w, h) = frame(&mut engine, "window");
+            assert_eq!(
+                (w, h),
+                if !measured {
+                    (11., 12.)
+                } else if rtl {
+                    (43.5, 19.)
+                } else {
+                    (0., 26.)
+                }
+            );
+            let (_, _, w, h) = frame(&mut engine, "override");
+            assert_eq!((w, h), if measured { (0., 26.) } else { (13., 14.) });
+            let node = node_id(&mut engine, "flip");
+            engine.post(exact_engine_api::Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(&mut engine, &mut scene);
+            rtl = !rtl;
+        }
+        assert_eq!(
+            engine.resize_with_window_insets(viewport, sides(23., 10.), window),
+            Verdict::Idle
+        );
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn moving_edge_keeps_the_controller_and_scroll_reader_while_the_policy_changes() {
+    use exact_engine_api::Event;
+    use exact_scene::{Chrome, NativeViewData};
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/duo-lab/app.contract");
+    let plan = contract::compile_path(&path).unwrap();
+    let mut engine = grouped::uikit(&plan, host(sample_at(466., 678.).viewport()));
+    engine.open("/safe-areas/moving-edge").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let route = mounted(&mut engine, &scene, "moving-edge-root");
+    let list = mounted(&mut engine, &scene, "moving-edge-scroll");
+    for (button, behavior, adjustment) in [
+        (None, "never", "enabled"),
+        (Some("moving-edge-minimize"), "on-scroll-down", "enabled"),
+        (Some("moving-edge-adjust"), "on-scroll-down", "disabled"),
+        (Some("moving-edge-minimize"), "never", "disabled"),
+        (Some("moving-edge-adjust"), "never", "enabled"),
+    ] {
+        if let Some(name) = button {
+            let node = node_id(&mut engine, name);
+            engine.post(Event::Press { node });
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(&mut engine, &mut scene);
+        }
+        assert_eq!(mounted(&mut engine, &scene, "moving-edge-root"), route);
+        assert_eq!(mounted(&mut engine, &scene, "moving-edge-scroll"), list);
+        let chrome = scene.row::<Chrome>(route.node).unwrap().0;
+        assert_eq!((chrome.large, chrome.scroll), (1, list.node));
+        let data = scene
+            .row::<NativeViewData>(route.node)
+            .unwrap()
+            .1
+            .strip_prefix("navigation-bar\0")
+            .unwrap();
+        for (key, value) in [
+            ("bar-minimization", behavior),
+            ("safe-area-adjustment", adjustment),
+        ] {
+            assert_eq!(
+                exact_core_eval::native_props::string_property(data, key).as_deref(),
+                Some(value)
+            );
+        }
+        assert!(scene.row::<NativeViewData>(list.node).is_none());
+    }
+}

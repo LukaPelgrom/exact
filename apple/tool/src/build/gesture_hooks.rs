@@ -1,5 +1,7 @@
 //! Gesture commit selection and C declarations for the Apple bridge.
 
+use super::SwiftSource;
+
 /// C header declarations for the opt-in hybrid gesture bridge (`exact-apple-session --features gestures`).
 pub const GESTURE_BRIDGE_C_HEADER: &str = "\
 typedef void (*ExactGestureCommitEmit)(void *, uint64_t, uint32_t, const uint8_t *, size_t);\n\
@@ -66,11 +68,7 @@ pub(super) fn emit_face(out: &mut String, transform: bool) {
     }
 "#,
     );
-    if transform {
-        out.push_str(
-            "    if row.target_depth == 0, row.style_mask & 7 != 0 {\n      TransformHost.attached(to: self)?.release(id)\n    }\n",
-        );
-    }
+    out.when(transform, "    if row.target_depth == 0, row.style_mask & 7 != 0 {\n      TransformHost.attached(to: self)?.release(id)\n    }\n");
     out.push_str(
         r#"    let dsl = stringBytes { exact_snapshot_side_text(s.raw, SceneTable.gesture.rawValue, UInt64(id), $0) }
     ExactGestureBridge.sync(view, in: self, row: row, dsl: dsl)
@@ -84,11 +82,7 @@ pub(super) fn emit_shadow(out: &mut String, hooks: &super::SwiftHooks) {
         return;
     }
     out.push_str("@MainActor @inline(__always) func syncGestureShadow(_ host: GestureSessionHost, _ node: UInt64, _ transform: CATransform3D) {\n");
-    if hooks.box_shadow {
-        out.push_str(
-            "  guard let id = UInt32(exactly: node) else { return }\n  host.sessionView?.syncBoxShadowTransform(id, transform)\n",
-        );
-    }
+    out.when(hooks.box_shadow, "  guard let id = UInt32(exactly: node) else { return }\n  host.sessionView?.syncBoxShadowTransform(id, transform)\n");
     out.push_str("}\n");
 }
 

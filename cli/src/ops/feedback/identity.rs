@@ -54,37 +54,31 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn mint_uuid_v4() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut b = [0u8; 16];
     let _ = getrandom::fill(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex_encode(&b[0..4]),
-        hex_encode(&b[4..6]),
-        hex_encode(&b[6..8]),
-        hex_encode(&b[8..10]),
-        hex_encode(&b[10..16])
-    )
+    (b[6], b[8]) = ((b[6] & 0x0f) | 0x40, (b[8] & 0x3f) | 0x80);
+    let (mut out, mut pos) = ([b'-'; 36], 0);
+    for (i, &byte) in b.iter().enumerate() {
+        pos += usize::from(matches!(i, 4 | 6 | 8 | 10));
+        (out[pos], out[pos + 1]) = (HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]);
+        pos += 2;
+    }
+    String::from_utf8(out.to_vec()).expect("ascii uuid")
+}
+
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    env::var(name)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn config_root_dir() -> PathBuf {
-    if let Ok(d) = env::var("EXACT3_FEEDBACK_CONFIG_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg);
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".config");
-        }
-    }
-    env::temp_dir().join("exact3-config")
+    non_empty_env("EXACT3_FEEDBACK_CONFIG_DIR")
+        .or_else(|| non_empty_env("XDG_CONFIG_HOME"))
+        .or_else(|| non_empty_env("HOME").map(|h| h.join(".config")))
+        .unwrap_or_else(|| env::temp_dir().join("exact3-config"))
 }
 
 pub fn consent_config_path() -> PathBuf {
@@ -96,15 +90,12 @@ pub fn salt_file_path() -> PathBuf {
 }
 
 pub fn is_globally_disabled() -> bool {
-    env::var("EXACT3_FEEDBACK")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "never"
-            )
-        })
-        .unwrap_or(false)
+    env::var("EXACT3_FEEDBACK").is_ok_and(|v| {
+        let t = v.trim();
+        ["0", "false", "off", "never"]
+            .iter()
+            .any(|w| t.eq_ignore_ascii_case(w))
+    })
 }
 
 pub fn is_ephemeral_env() -> bool {
@@ -135,38 +126,25 @@ fn is_marked(key: &str) -> bool {
     })
 }
 
-pub fn git_common_dir(project_dir: &Path) -> Option<PathBuf> {
+fn git_rev_parse(project_dir: &Path, flag: &str) -> Option<PathBuf> {
     let out = Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
+        .args(["rev-parse", flag])
         .current_dir(project_dir)
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(raw))
-    }
+    let raw = out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())?;
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+pub fn git_common_dir(project_dir: &Path) -> Option<PathBuf> {
+    git_rev_parse(project_dir, "--git-common-dir")
 }
 
 pub fn git_toplevel(project_dir: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(project_dir)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(raw))
-    }
+    git_rev_parse(project_dir, "--show-toplevel")
 }
 
 pub fn canonical_project_key(project_dir: &Path) -> String {
@@ -187,6 +165,22 @@ pub fn canonical_project_key(project_dir: &Path) -> String {
         .into_owned()
 }
 
+fn write_new_salt(path: &Path) -> Result<String, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create salt dir: {e}"))?;
+    }
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| format!("getrandom failed: {e}"))?;
+    let hex = hex_encode(&raw);
+    fs::write(path, hex.as_bytes()).map_err(|e| format!("write salt: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(hex)
+}
+
 pub fn load_or_create_machine_salt() -> Result<Vec<u8>, String> {
     let path = salt_file_path();
     if let Ok(bytes) = fs::read(&path) {
@@ -194,46 +188,20 @@ pub fn load_or_create_machine_salt() -> Result<Vec<u8>, String> {
             return Ok(bytes);
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create salt dir: {e}"))?;
-    }
-    let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).map_err(|e| format!("getrandom failed: {e}"))?;
-    let hex = hex_encode(&raw);
-    fs::write(&path, hex.as_bytes()).map_err(|e| format!("write salt: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(hex.into_bytes())
+    write_new_salt(&path).map(String::into_bytes)
 }
 
 pub fn reset_machine_salt() -> Result<String, String> {
-    let path = salt_file_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create salt dir: {e}"))?;
-    }
-    let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).map_err(|e| format!("getrandom failed: {e}"))?;
-    let hex = hex_encode(&raw);
-    fs::write(&path, hex.as_bytes()).map_err(|e| format!("write salt: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(hex[..12].to_owned())
+    write_new_salt(&salt_file_path()).map(|hex| hex[..12].to_owned())
 }
 
-pub fn compute_workspace_id(project_dir: &Path) -> String {
+pub fn compute_workspace_id_for(key: &str) -> String {
     let salt = load_or_create_machine_salt().unwrap_or_else(|_| b"fallback-salt".to_vec());
-    let key = canonical_project_key(project_dir);
-    let mut preimage = Vec::with_capacity(salt.len() + 1 + key.len());
-    preimage.extend_from_slice(&salt);
-    preimage.push(b'|');
-    preimage.extend_from_slice(key.as_bytes());
-    sha256_hex(&preimage)[..12].to_owned()
+    let mut hasher = Sha256::new();
+    hasher.update(&salt);
+    hasher.update(b"|");
+    hasher.update(key.as_bytes());
+    hex_encode(&hasher.finalize()[..6])
 }
 
 pub fn load_config() -> FeedbackConfigFile {
@@ -258,17 +226,26 @@ pub fn save_config(cfg: &FeedbackConfigFile) -> Result<(), String> {
     Ok(())
 }
 
+fn disabled_consent() -> ProjectConsent {
+    ProjectConsent {
+        mode: ConsentMode::Never,
+        include_surface: false,
+        cohort_project_id: None,
+    }
+}
+
 pub fn effective_consent(project_dir: &Path) -> ProjectConsent {
     if is_globally_disabled() {
-        return ProjectConsent {
-            mode: ConsentMode::Never,
-            include_surface: false,
-            cohort_project_id: None,
-        };
+        return disabled_consent();
     }
-    let cfg = load_config();
-    let key = canonical_project_key(project_dir);
-    if let Some(pc) = cfg.projects.get(&key) {
+    effective_consent_for(&load_config(), &canonical_project_key(project_dir))
+}
+
+pub fn effective_consent_for(cfg: &FeedbackConfigFile, key: &str) -> ProjectConsent {
+    if is_globally_disabled() {
+        return disabled_consent();
+    }
+    if let Some(pc) = cfg.projects.get(key) {
         return pc.clone();
     }
     if let Some(wild) = cfg.projects.get("*") {

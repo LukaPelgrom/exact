@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -962,7 +962,7 @@
+@@ -1050,7 +1050,7 @@
          let active = boot.active.filter(|_| boot.stable);
          for release in active.iter().chain(&boot.healthy) {
              if reads_both(release.schema, current, candidate.writes) {

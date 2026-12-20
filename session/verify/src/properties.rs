@@ -6,12 +6,12 @@
 //!    (`Evidence::Checked(Validation::frame())`).
 //! 2. `always` / `after` `expect <expr>` -> attempts binary64 linear certification via
 //!    `contract-certify` + `contract-certify-validator` (`Evidence::Checked(Validation::linear_cert())`).
-//! 3. Uncertified expressions fall back to dynamic evaluation over every reached walk state
-//!    (including `old(slot)` on `after "<action>"`), replaying counterexamples in a fresh session
-//!    before reporting `Outcome::False`.
+//! 3. The walk checks uncertified `always` expressions once per state and `after` expressions
+//!    on each matching input, including those merged into a known state. A fresh session
+//!    replays each counterexample before the verifier reports `Outcome::False`.
 use crate::api::{Claim, Counterexample, Evidence, Outcome, Validation};
 use crate::facts::Replay;
-use crate::walk::{Input, Seen, Walk};
+use crate::walk::{Input, Walk};
 use contract_analyze::{check_locality, compute_footprints, expr_read_slots, Locality};
 use contract_certify::{certify_property, CertVerdict};
 use contract_syntax::{
@@ -40,6 +40,17 @@ pub fn read_sidecar(app: &Path) -> Result<Vec<PropertyDecl>, String> {
         .collect())
 }
 
+pub fn declarations<'a>(
+    file: &'a File,
+    expanded: &'a Expanded,
+    sidecar: &'a [PropertyDecl],
+) -> impl Iterator<Item = (&'a Component, &'a PropertyDecl)> {
+    std::iter::once(&expanded.root)
+        .chain(&file.components)
+        .flat_map(|comp| comp.properties.iter().map(move |p| (comp, p)))
+        .chain(sidecar.iter().map(|p| (&expanded.root, p)))
+}
+
 /// Evaluate inline component properties and sidecar properties against `walk`.
 pub fn check_all(
     file: &File,
@@ -49,24 +60,15 @@ pub fn check_all(
     replay: Replay,
 ) -> Vec<Claim<String>> {
     let footprints = compute_footprints(file, expanded);
-    let mut claims = Vec::new();
     let mut seen_names = BTreeSet::new();
+    declarations(file, expanded, sidecar)
+        .filter(|(comp, prop)| seen_names.insert((&comp.name, &prop.name)))
+        .map(|(comp, prop)| check_one(file, expanded, comp, prop, &footprints, walk, replay))
+        .collect()
+}
 
-    for comp in std::iter::once(&expanded.root).chain(file.components.iter()) {
-        for prop in &comp.properties {
-            let key = format!("{}::{}", comp.name, prop.name);
-            if seen_names.insert(key) {
-                claims.push(check_one(file, expanded, comp, prop, &footprints, walk, replay));
-            }
-        }
-    }
-    for prop in sidecar {
-        let key = format!("{}::{}", expanded.root.name, prop.name);
-        if seen_names.insert(key) {
-            claims.push(check_one(file, expanded, &expanded.root, prop, &footprints, walk, replay));
-        }
-    }
-    claims
+fn unknown(prop: &PropertyDecl, obligation: String, detail: &str) -> Claim<String> {
+    Claim::authored(prop.name.clone(), Outcome::Unknown { obligation }, detail.into())
 }
 
 fn check_one(
@@ -79,82 +81,66 @@ fn check_one(
     replay: Replay,
 ) -> Claim<String> {
     let all_frame = prop.lines.iter().all(|l| matches!(l.form, PropertyForm::OnlyWrites(_)));
-    let caps = BTreeSet::new();
 
-    match certify_property(file, expanded, comp, prop, &caps) {
+    match certify_property(file, expanded, comp, prop, &BTreeSet::new()) {
         CertVerdict::Checked { certificates, .. }
             if certificates.iter().all(|c| contract_certify_validator::validate(c).is_ok()) =>
         {
+            let count = certificates.len();
             let mut assumes = Vec::new();
             let (validation, detail) = if all_frame {
                 assumes.push("static call-graph EffectFootprint closure (LLP 1196 D3a)".into());
                 (
                     Validation::frame(),
-                    format!(
-                        "statically certified frame property across {} certificate(s)",
-                        certificates.len()
-                    ),
+                    format!("statically certified frame property across {count} certificate(s)"),
                 )
             } else {
                 assumes.push(
                     "binary64 safe-integer linear certificate validated by contract-certify-validator (LLP 1196 D3b)"
                         .into(),
                 );
-                if let Some(loc) = locality_note(comp, prop, footprints) {
-                    assumes.push(loc);
-                }
+                assumes.extend(locality_note(comp, prop, footprints));
                 (
                     Validation::linear_cert(),
                     format!(
-                        "inductively certified over all reachable inputs ({} certificate(s))",
-                        certificates.len()
+                        "inductively certified over all reachable inputs ({count} certificate(s))"
                     ),
                 )
             };
-            return Claim::authored(
+            Claim::authored(
                 prop.name.clone(),
                 Outcome::Held { evidence: Evidence::Checked(validation) },
                 detail,
             )
-            .assuming(&assumes);
+            .assuming(&assumes)
         }
+        CertVerdict::Checked { .. } => unknown(
+            prop,
+            "certificate failed independent contract-certify-validator check".into(),
+            "internal validator mismatch",
+        ),
         CertVerdict::Unknown { reason, .. } if all_frame => {
-            return Claim::authored(
-                prop.name.clone(),
-                Outcome::Unknown { obligation: reason },
-                "static write-frame property could not be certified".into(),
-            );
+            unknown(prop, reason, "static write-frame property could not be certified")
         }
-        CertVerdict::Checked { .. } => {
-            return Claim::authored(
-                prop.name.clone(),
-                Outcome::Unknown {
-                    obligation: "certificate failed independent contract-certify-validator check"
-                        .into(),
-                },
-                "internal validator mismatch".into(),
-            );
-        }
-        CertVerdict::Unknown { reason: cert_reason, .. } => {
-            // Fall back to dynamic evaluation over every reached state in `walk`.
-            let exprs: Vec<&Expr> = prop
-                .lines
-                .iter()
-                .filter_map(|l| match &l.form {
-                    PropertyForm::Expr(e) => Some(e),
-                    _ => None,
-                })
-                .collect();
-            if exprs.len() != prop.lines.len() || exprs.is_empty() {
-                return Claim::authored(
-                    prop.name.clone(),
-                    Outcome::Unknown { obligation: cert_reason },
-                    "property requires static certification or unsupported form".into(),
+        CertVerdict::Unknown { reason, .. } => {
+            let exprs: Vec<_> = expressions(prop).collect();
+            if exprs.is_empty() || exprs.len() != prop.lines.len() {
+                return unknown(
+                    prop,
+                    reason,
+                    "property requires static certification or unsupported form",
                 );
             }
-            eval_over_walk(comp, prop, &exprs, footprints, walk, replay, &cert_reason)
+            eval_over_walk(comp, prop, &exprs, footprints, walk, replay, &reason)
         }
     }
+}
+
+fn expressions(prop: &PropertyDecl) -> impl Iterator<Item = &Expr> {
+    prop.lines.iter().filter_map(|l| match &l.form {
+        PropertyForm::Expr(e) => Some(e),
+        _ => None,
+    })
 }
 
 fn locality_note(
@@ -162,12 +148,7 @@ fn locality_note(
     prop: &PropertyDecl,
     footprints: &contract_analyze::ProgramFootprints,
 ) -> Option<String> {
-    let mut reads = BTreeSet::new();
-    for line in &prop.lines {
-        if let PropertyForm::Expr(e) = &line.form {
-            reads.extend(expr_read_slots(comp, e));
-        }
-    }
+    let reads = expressions(prop).flat_map(|expr| expr_read_slots(comp, expr)).collect();
     match check_locality(footprints, &reads) {
         Locality::ComponentLocal { component } => {
             Some(format!("component-local: `{component}` (closed under host props and actions)"))
@@ -185,58 +166,56 @@ fn eval_over_walk(
     replay: Replay,
     cert_reason: &str,
 ) -> Claim<String> {
-    let mut assumes = Vec::new();
-    if let Some(loc) = locality_note(comp, prop, footprints) {
-        assumes.push(loc);
-    }
-
-    let targets: Vec<&Seen> = match &prop.kind {
-        PropertyKind::Always => walk.states.iter().collect(),
-        PropertyKind::After(act) => {
-            walk.states.iter().filter(|s| s.action.as_deref() == Some(act.as_str())).collect()
-        }
-        PropertyKind::Clock => {
-            walk.states.iter().filter(|s| matches!(s.path.last(), Some(Input::Timer(_)))).collect()
-        }
+    let assumes: Vec<_> = locality_note(comp, prop, footprints).into_iter().collect();
+    let targets: Vec<_> = match prop.kind {
+        PropertyKind::Always => walk.states.iter().map(|s| (s, None)).collect(),
+        PropertyKind::After(_) | PropertyKind::Clock => walk
+            .arrivals
+            .iter()
+            .filter(|a| a.triggers(&prop.kind))
+            .map(|a| (&walk.states[a.to], Some(a)))
+            .collect(),
         _ => {
-            return Claim::authored(
-                prop.name.clone(),
-                Outcome::Unknown { obligation: cert_reason.into() },
-                "property kind is not evaluated dynamically by hostless walk".into(),
-            );
+            return unknown(
+                prop,
+                cert_reason.into(),
+                "property kind is not evaluated dynamically by hostless walk",
+            )
         }
     };
-
     if targets.is_empty() {
-        return Claim::authored(
-            prop.name.clone(),
-            Outcome::Unknown {
-                obligation: format!(
-                    "reach the property's triggering transition or certify statically ({cert_reason})"
-                ),
-            },
-            "no reached state triggered this property".into(),
+        return unknown(
+            prop,
+            format!(
+                "reach the property's triggering transition or certify statically ({cert_reason})"
+            ),
+            "no reached state triggered this property",
         );
     }
-
-    for state in &targets {
+    for &(state, arrival) in &targets {
         let cur = slot_env(comp, &state.writes);
-        let old = state.parent.map(|p| slot_env(comp, &walk.states[p].writes));
+        let old = arrival.map(|a| slot_env(comp, &walk.states[a.parent].writes));
         for expr in exprs {
             match eval_expr(expr, comp, &cur, old.as_ref(), 0) {
                 Ok(Val::Bool(true)) => {}
                 Ok(Val::Bool(false)) => {
-                    let path = &state.path;
+                    let (path, key) = if let Some(a) = arrival {
+                        let mut path = walk.states[a.parent].path.clone();
+                        path.push(a.input.clone());
+                        (path, a.key)
+                    } else {
+                        (state.path.clone(), state.observed.key)
+                    };
                     let counterexample =
                         Counterexample { inputs: path.iter().map(Input::to_string).collect() };
                     let detail = format!(
                         "property violated at `{}` (state values: {})",
-                        crate::facts::joined(path),
+                        crate::facts::joined(&path),
                         format_env(&cur)
                     );
-                    return match replay(path, false).and_then(|r| {
-                        counterexample.replayed(state.observed.key, r.key, r.checkpoint, r.inputs)
-                    }) {
+                    return match replay(&path, false)
+                        .and_then(|r| counterexample.replayed(key, r.key, r.checkpoint, r.inputs))
+                    {
                         Ok(replayed) => Claim::authored(
                             prop.name.clone(),
                             Outcome::False {
@@ -246,45 +225,35 @@ fn eval_over_walk(
                             detail,
                         )
                         .assuming(&assumes),
-                        Err(why) => Claim::authored(
-                            prop.name.clone(),
-                            Outcome::Unknown {
-                                obligation: format!("a counterexample that replays ({why})"),
-                            },
-                            detail,
-                        ),
+                        Err(why) => {
+                            unknown(prop, format!("a counterexample that replays ({why})"), &detail)
+                        }
                     };
                 }
                 Ok(other) => {
-                    return Claim::authored(
-                        prop.name.clone(),
-                        Outcome::Unknown {
-                            obligation: format!(
-                                "boolean property expression (evaluated to {other:?})"
-                            ),
-                        },
-                        "property did not evaluate to a boolean".into(),
-                    );
+                    return unknown(
+                        prop,
+                        format!("boolean property expression (evaluated to {other:?})"),
+                        "property did not evaluate to a boolean",
+                    )
                 }
                 Err(why) => {
-                    return Claim::authored(
-                        prop.name.clone(),
-                        Outcome::Unknown {
-                            obligation: format!(
-                                "evaluate property expression ({why}); static certifier: {cert_reason}"
-                            ),
-                        },
-                        "property expression could not be evaluated on walk state".into(),
-                    );
+                    return unknown(
+                        prop,
+                        format!(
+                            "evaluate property expression ({why}); static certifier: {cert_reason}"
+                        ),
+                        "property expression could not be evaluated on walk state",
+                    )
                 }
             }
         }
     }
-
+    let unit = if prop.kind == PropertyKind::Always { "reached state(s)" } else { "transition(s)" };
     Claim::authored(
         prop.name.clone(),
         Outcome::Held { evidence: Evidence::of(walk.walked.clone()) },
-        format!("held across {} reached state(s)", targets.len()),
+        format!("held across {} {unit}", targets.len()),
     )
     .assuming(&assumes)
 }

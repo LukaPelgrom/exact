@@ -13,18 +13,23 @@ pub(crate) const READOUT_BAR_SEEDS: &[(&str, &str, &str)] = &[
         "refreshChromeBadges must preserve passive readout hidesSharedBackground",
     ),
     (
-        "let spec = isReadout ? \"0:0:\\(label.utf8.count):\\(label)\" : rawSpec",
-        "let spec = rawSpec",
+        "spec: readout ? decodeChromeItemSpec(raw).2 : raw",
+        "spec: raw",
+        "passive status must keep its name without a button action",
+    ),
+    (
+        "spec: readout ? decodeChromeItemSpec(raw).2 : raw",
+        "spec: readout ? decodeChromeItemSpec(raw).2 + decodeChromeItemSpec(raw).0 : raw",
         "live text update on status readout must not rebuild UIBarButtonItem",
     ),
     (
-        "for id in Array(itemsByNode.keys) where retained?.contains(id) == false || !isLiveNode(id) {",
-        "for id in Array(itemsByNode.keys) where !isLiveNode(id) {",
+        "itemsByNode = itemsByNode.filter { id, item in",
+        "itemsByNode = itemsByNode.filter { id, item in if item.customView != nil { return true }",
         "pruning dead controller must evict readout ownership",
     ),
     (
-        "      return keep\n    }\n    let retained: Set<UInt32>? =",
-        "      if !keep { for item in entry.signature.leading + entry.signature.trailing { itemsByNode.removeValue(forKey: item.id) } }\n      return keep\n    }\n    let retained: Set<UInt32>? =",
+        "e.controller != nil && routes[key] == e.signature.route",
+        "if routes[key] != e.signature.route { for item in e.signature.leading + e.signature.trailing { itemsByNode[item.id] = nil } }; return e.controller != nil && routes[key] == e.signature.route",
         "pruning dead controller must preserve replacement controller readout ownership",
     ),
 ];
@@ -43,6 +48,8 @@ pub(crate) fn run_seeds(
 ) {
     for &(from, to, failure) in seeds.iter().chain(READOUT_BAR_SEEDS.iter()) {
         if (from == "touched.contains(title.subtitle)"
+            || from.starts_with("(touched != nil")
+            || from.starts_with("projectNativeNavigationItem")
             || from == "guard item.customView == nil else { return }")
             && !stdout.contains("CHROME_NATIVE_SUBTITLE")
         {

@@ -14,7 +14,101 @@
 use super::BOXES;
 use crate::LowerError;
 use contract_syntax::{Attr, Expr, Node, Span, StyleDecl};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+
+/// Style lookup table built once per view walk when a file declares enough styles
+/// that linear scanning would dominate.
+pub(super) enum StyleIndex<'a> {
+    Slice(&'a [StyleDecl]),
+    Map(HashMap<&'a str, &'a [Attr]>),
+}
+
+impl<'a> StyleIndex<'a> {
+    pub(super) fn new(styles: &'a [StyleDecl]) -> Self {
+        if styles.len() < 8 {
+            return Self::Slice(styles);
+        }
+        let mut map = HashMap::with_capacity(styles.len());
+        for style in styles {
+            map.entry(style.name.as_str())
+                .or_insert(style.attrs.as_slice());
+        }
+        Self::Map(map)
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<&'a [Attr]> {
+        match self {
+            Self::Slice(styles) => styles
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.attrs.as_slice()),
+            Self::Map(map) => map.get(name).copied(),
+        }
+    }
+}
+
+/// Borrowed view over an element's effective attributes, avoiding per-element `Vec`
+/// allocations when an element writes no `class` attribute.
+#[derive(Clone, Copy)]
+enum AttrSlice<'a> {
+    Direct(&'a [Attr]),
+    Refs(&'a [&'a Attr]),
+}
+
+impl<'a> AttrSlice<'a> {
+    #[inline]
+    fn find_last(self, matches: impl Fn(&Attr) -> bool) -> Option<&'a Attr> {
+        match self {
+            Self::Direct(slice) => slice.iter().rev().find(|a| matches(a)),
+            Self::Refs(refs) => refs.iter().rev().copied().find(|a| matches(a)),
+        }
+    }
+
+    fn last(self, name: &str) -> Option<&'a Attr> {
+        self.find_last(|a| a.name == name)
+    }
+
+    #[inline]
+    fn for_each(self, f: impl FnMut(&'a Attr)) {
+        match self {
+            Self::Direct(slice) => slice.iter().for_each(f),
+            Self::Refs(refs) => refs.iter().copied().for_each(f),
+        }
+    }
+}
+
+/// Resolved effective attributes without allocating when `attrs` has no `class`.
+enum ResolvedAttrs<'a> {
+    Plain(&'a [Attr]),
+    Merged(Vec<&'a Attr>),
+}
+
+impl<'a> ResolvedAttrs<'a> {
+    #[inline]
+    fn as_slice(&self) -> AttrSlice<'_> {
+        match self {
+            Self::Plain(slice) => AttrSlice::Direct(slice),
+            Self::Merged(refs) => AttrSlice::Refs(refs),
+        }
+    }
+}
+
+fn resolve_attrs<'a>(attrs: &'a [Attr], styles: &StyleIndex<'a>) -> Option<ResolvedAttrs<'a>> {
+    if !attrs.iter().any(|a| a.name == "class") {
+        return Some(ResolvedAttrs::Plain(attrs));
+    }
+    let mut all: Vec<&Attr> = Vec::with_capacity(attrs.len() + 4);
+    for class in attrs.iter().filter(|a| a.name == "class") {
+        let Expr::Ident(name, _) = &class.value else {
+            return None;
+        };
+        all.extend(styles.get(name)?);
+    }
+    all.extend(attrs.iter().filter(|a| a.name != "class"));
+    Some(ResolvedAttrs::Merged(all))
+}
 
 /// How the containing box lays out the children the walk gives it.
 #[derive(Clone, Copy, PartialEq)]
@@ -36,15 +130,10 @@ fn container(tag: &str) -> bool {
 /// which win by coming last. `None` when the class is a choice or names no
 /// style the file declares, which the walk cannot see through.
 pub(super) fn rows<'a>(attrs: &'a [Attr], styles: &'a [StyleDecl]) -> Option<Vec<&'a Attr>> {
-    let mut all: Vec<&Attr> = Vec::new();
-    for class in attrs.iter().filter(|a| a.name == "class") {
-        let Expr::Ident(name, _) = &class.value else {
-            return None;
-        };
-        all.extend(&styles.iter().find(|s| &s.name == name)?.attrs);
+    match resolve_attrs(attrs, &StyleIndex::Slice(styles))? {
+        ResolvedAttrs::Plain(attrs) => Some(attrs.iter().collect()),
+        ResolvedAttrs::Merged(rows) => Some(rows),
     }
-    all.extend(attrs.iter().filter(|a| a.name != "class"));
-    Some(all)
 }
 
 /// The last row named `name` among `rows`.
@@ -55,11 +144,11 @@ pub(super) fn last<'a>(rows: &[&'a Attr], name: &str) -> Option<&'a Attr> {
 /// How a parent lays out its children: from its tag, and a `display` or
 /// `flex-direction` it writes. A `list`'s sections are the grouped list's,
 /// whose rows lowering places itself.
-fn parent_of(tag: &str, rows: &[&Attr], in_list: bool) -> Parent {
+fn parent_of(tag: &str, rows: AttrSlice<'_>, in_list: bool) -> Parent {
     if !container(tag) || (tag == "section" && in_list) {
         return Parent::Other;
     }
-    let text = |name: &str| match last(rows, name) {
+    let text = |name: &str| match rows.last(name) {
         Some(Attr {
             value: Expr::Str(v, _),
             ..
@@ -117,17 +206,24 @@ fn length(token: &str) -> Is {
 
 /// A border's width: a length, drawn only with a line style beside it
 /// (`1px solid …`); `none` or no style draws nothing.
-fn border(tokens: &[&str]) -> Is {
-    if tokens.iter().any(|t| matches!(*t, "none" | "hidden")) {
-        return Is::Nothing;
-    }
-    let styled = tokens.iter().any(|t| {
-        matches!(
-            *t,
+fn border(value: &str) -> Is {
+    let mut first = None;
+    let mut styled = false;
+    for t in value.split_whitespace() {
+        if first.is_none() {
+            first = Some(t);
+        }
+        if matches!(t, "none" | "hidden") {
+            return Is::Nothing;
+        }
+        if matches!(
+            t,
             "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge"
-        )
-    });
-    match tokens.first().map(|t| length(t)) {
+        ) {
+            styled = true;
+        }
+    }
+    match first.map(length) {
         Some(Is::Some) if styled => Is::Some,
         Some(Is::Nothing) | None => Is::Nothing,
         _ if styled => Is::Unknown,
@@ -135,29 +231,85 @@ fn border(tokens: &[&str]) -> Is {
     }
 }
 
-/// Whether the rows write a horizontal padding or border that is certainly
+/// Whether the written rows have a horizontal padding or border that is certainly
 /// more than nothing, in the order they are written: a later `padding-left=0`
 /// takes back an earlier `padding=24`. A side written with a value this does
 /// not read stays unknown, which is not certain.
-fn inset(rows: &[&Attr]) -> bool {
+fn inset_written(rows: AttrSlice<'_>) -> bool {
     // Left padding, right padding, left border, right border.
     let mut sides = [Is::Nothing; 4];
-    for a in rows {
-        let tokens: Vec<&str> = match &a.value {
+    rows.for_each(|a| {
+        if !a.written {
+            return;
+        }
+        let name = a.name.as_str();
+        if !matches!(
+            name,
+            "padding"
+                | "padding-inline"
+                | "padding-left"
+                | "padding-inline-start"
+                | "padding-right"
+                | "padding-inline-end"
+                | "border"
+                | "border-inline"
+                | "border-left"
+                | "border-right"
+        ) {
+            return;
+        }
+        match &a.value {
             Expr::Number(n, _) => {
                 let is = if *n > 0.0 { Is::Some } else { Is::Nothing };
-                match a.name.as_str() {
+                match name {
                     "padding" | "padding-inline" => sides[..2].fill(is),
                     "padding-left" | "padding-inline-start" => sides[0] = is,
                     "padding-right" | "padding-inline-end" => sides[1] = is,
                     _ => {}
                 }
-                continue;
             }
-            Expr::Str(v, _) => v.split_whitespace().collect(),
+            Expr::Str(v, _) => {
+                match name {
+                    "border" | "border-inline" => {
+                        sides[2..].fill(border(v));
+                        return;
+                    }
+                    "border-left" => {
+                        sides[2] = border(v);
+                        return;
+                    }
+                    "border-right" => {
+                        sides[3] = border(v);
+                        return;
+                    }
+                    _ => {}
+                }
+                let mut toks = [""; 4];
+                let mut count = 0usize;
+                for t in v.split_whitespace() {
+                    if count < 4 {
+                        toks[count] = t;
+                    }
+                    count += 1;
+                }
+                match (name, count) {
+                    // `padding: all`, `v h`, `t h b`, `t r b l`.
+                    ("padding", 1) => sides[..2].fill(length(toks[0])),
+                    ("padding", 2 | 3) => sides[..2].fill(length(toks[1])),
+                    ("padding", 4) => (sides[1], sides[0]) = (length(toks[1]), length(toks[3])),
+                    ("padding", _) => sides[..2].fill(Is::Unknown),
+                    ("padding-inline", 1) => sides[..2].fill(length(toks[0])),
+                    ("padding-inline", 2) => {
+                        (sides[0], sides[1]) = (length(toks[0]), length(toks[1]))
+                    }
+                    ("padding-left" | "padding-inline-start", 1) => sides[0] = length(toks[0]),
+                    ("padding-right" | "padding-inline-end", 1) => sides[1] = length(toks[0]),
+                    _ => {}
+                }
+            }
             _ => {
                 // A computed value: unknown for every side the row names.
-                match a.name.as_str() {
+                match name {
                     "padding" | "padding-inline" => sides[..2].fill(Is::Unknown),
                     "padding-left" | "padding-inline-start" => sides[0] = Is::Unknown,
                     "padding-right" | "padding-inline-end" => sides[1] = Is::Unknown,
@@ -166,31 +318,14 @@ fn inset(rows: &[&Attr]) -> bool {
                     "border-right" => sides[3] = Is::Unknown,
                     _ => {}
                 }
-                continue;
             }
-        };
-        let at = |i: usize| tokens.get(i).map_or(Is::Unknown, |t| length(t));
-        match (a.name.as_str(), tokens.len()) {
-            // `padding: all`, `v h`, `t h b`, `t r b l`.
-            ("padding", 1) => sides[..2].fill(at(0)),
-            ("padding", 2 | 3) => sides[..2].fill(at(1)),
-            ("padding", 4) => (sides[1], sides[0]) = (at(1), at(3)),
-            ("padding", _) => sides[..2].fill(Is::Unknown),
-            ("padding-inline", 1) => sides[..2].fill(at(0)),
-            ("padding-inline", 2) => (sides[0], sides[1]) = (at(0), at(1)),
-            ("padding-left" | "padding-inline-start", 1) => sides[0] = at(0),
-            ("padding-right" | "padding-inline-end", 1) => sides[1] = at(0),
-            ("border" | "border-inline", _) => sides[2..].fill(border(&tokens)),
-            ("border-left", _) => sides[2] = border(&tokens),
-            ("border-right", _) => sides[3] = border(&tokens),
-            _ => {}
         }
-    }
+    });
     sides.contains(&Is::Some)
 }
 
 /// `lower-width-padding` over the whole view.
-pub(super) fn width_padding(view: &[Node], styles: &[StyleDecl], out: &mut Vec<LowerError>) {
+pub(super) fn width_padding(view: &[Node], styles: &StyleIndex<'_>, out: &mut Vec<LowerError>) {
     let mut seen = BTreeSet::new();
     walk(view, Parent::Fills, false, styles, &mut seen, out);
 }
@@ -199,7 +334,7 @@ fn walk(
     nodes: &[Node],
     parent: Parent,
     in_list: bool,
-    styles: &[StyleDecl],
+    styles: &StyleIndex<'_>,
     seen: &mut BTreeSet<(u32, u32, u32, u32)>,
     out: &mut Vec<LowerError>,
 ) {
@@ -212,16 +347,17 @@ fn walk(
                 span,
                 ..
             } => {
-                let Some(all) = rows(attrs, styles) else {
+                let Some(resolved) = resolve_attrs(attrs, styles) else {
                     walk(children, Parent::Other, in_list, styles, seen, out);
                     continue;
                 };
-                if parent == Parent::Fills && container(tag) && wide(&all) {
+                let all = resolved.as_slice();
+                if parent == Parent::Fills && container(tag) && wide(all) {
                     flag(*span, seen, out);
                 }
                 walk(
                     children,
-                    parent_of(tag, &all, in_list),
+                    parent_of(tag, all, in_list),
                     in_list || tag == "list",
                     styles,
                     seen,
@@ -242,13 +378,15 @@ fn walk(
 /// parent's content, with padding or a border on top. What the compiler
 /// added to an element is not the author's: only the written rows say the
 /// width and the insets.
-fn wide(rows: &[&Attr]) -> bool {
-    let written: Vec<&Attr> = rows.iter().copied().filter(|a| a.written).collect();
+fn wide(rows: AttrSlice<'_>) -> bool {
     let full = matches!(
-        last(&written, "width"),
+        rows.find_last(|a| a.written && a.name == "width"),
         Some(Attr { value: Expr::Str(v, _), .. }) if v.trim().strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok()) == Some(100.0)
     );
-    let flowing = match last(rows, "position") {
+    if !full || rows.last("box-sizing").is_some() {
+        return false;
+    }
+    let flowing = match rows.last("position") {
         None => true,
         Some(Attr {
             value: Expr::Str(v, _),
@@ -258,13 +396,13 @@ fn wide(rows: &[&Attr]) -> bool {
     };
     // A `box-sizing` written either way is the author's own word; a box
     // placed out of the flow is not of its parent's content.
-    full && last(rows, "box-sizing").is_none() && flowing && shown(rows) && inset(&written)
+    flowing && shown(rows) && inset_written(rows)
 }
 
 /// `display="none"` shows nothing to overflow.
-fn shown(rows: &[&Attr]) -> bool {
+fn shown(rows: AttrSlice<'_>) -> bool {
     !matches!(
-        last(rows, "display"),
+        rows.last("display"),
         Some(Attr { value: Expr::Str(v, _), .. }) if v == "none"
     )
 }
@@ -284,7 +422,7 @@ fn flag(span: Span, seen: &mut BTreeSet<(u32, u32, u32, u32)>, out: &mut Vec<Low
 /// @ref LLP 1116.011 D2.4 — role text grows with accessibility sizes; px widths do not.
 pub(super) fn text_px_width(
     view: &[Node],
-    styles: &[StyleDecl],
+    styles: &StyleIndex<'_>,
     lowered: &super::TextStyles,
     out: &mut Vec<LowerError>,
 ) {
@@ -311,13 +449,13 @@ fn scaling_font(
         return default;
     };
     let value = if attr.name == "font" {
-        crate::shorthands::component(&attr.value, "font", 1).ok()?
+        Cow::Owned(crate::shorthands::component(&attr.value, "font", 1).ok()?)
     } else {
-        attr.value.clone()
+        Cow::Borrowed(&attr.value)
     };
-    match value {
+    match value.as_ref() {
         Expr::Number(..) => Some(false),
-        Expr::Str(ref s, _) => {
+        Expr::Str(s, _) => {
             use exact_kernel_style::style::{
                 relative::{parse, Unit},
                 StyleValue,
@@ -325,7 +463,7 @@ fn scaling_font(
             if StyleValue::text_unsets(s, exact_kernel_style::StyleId::FontSize) {
                 return inherited;
             }
-            if absolute_length(&value).is_some() {
+            if absolute_length(value.as_ref()).is_some() {
                 return Some(false);
             }
             match parse(s) {
@@ -345,10 +483,26 @@ fn absolute_length(value: &Expr) -> Option<f64> {
     use exact_kernel_style::style::Dimension;
     match value {
         Expr::Number(n, _) if n.is_finite() => Some(*n),
-        Expr::Str(s, _) => match Dimension::parse_calc(&format!("calc({s})")) {
-            Some(Dimension::Points(n)) if n.is_finite() => Some(f64::from(n)),
-            _ => None,
-        },
+        Expr::Str(s, _) => {
+            let token = s.trim_matches([' ', '\t', '\n', '\r', '\x0c']);
+            if let Some(n) = token
+                .strip_suffix("px")
+                .or_else(|| token.strip_suffix("PX"))
+                .and_then(exact_num::css_f64)
+            {
+                return Some(f64::from(exact_kernel_style::style::calc::narrow(n)));
+            }
+            if token
+                .strip_suffix('%')
+                .is_some_and(exact_num::is_css_number)
+            {
+                return None;
+            }
+            match Dimension::parse_calc(&format!("calc({s})")) {
+                Some(Dimension::Points(n)) if n.is_finite() => Some(f64::from(n)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -365,28 +519,32 @@ fn fixed_bound(value: &Expr, font: Option<&Attr>) -> Option<f64> {
         Some((Unit::Em, n)) => {
             let font = font?;
             let size = if font.name == "font" {
-                crate::shorthands::component(&font.value, "font", 1).ok()?
+                Cow::Owned(crate::shorthands::component(&font.value, "font", 1).ok()?)
             } else {
-                font.value.clone()
+                Cow::Borrowed(&font.value)
             };
-            Some(f64::from(n) * absolute_length(&size)?)
+            Some(f64::from(n) * absolute_length(size.as_ref())?)
         }
         _ => None,
     }
 }
 
+#[inline]
 fn literal_word(attr: &Attr, words: &[&str]) -> bool {
-    matches!(&attr.value, Expr::Str(s, _) if words.contains(&s.trim().to_ascii_lowercase().as_str()))
+    matches!(&attr.value, Expr::Str(s, _) if {
+        let trimmed = s.trim();
+        words.iter().any(|w| trimmed.eq_ignore_ascii_case(w))
+    })
 }
 
 /// Unknown positioning may hoist text to a different containing block.
-fn in_flow(rows: &[&Attr]) -> bool {
-    last(rows, "position")
+fn in_flow(rows: AttrSlice<'_>) -> bool {
+    rows.last("position")
         .is_none_or(|a| literal_word(a, &["static", "relative", "sticky", "initial", "unset"]))
 }
 
-fn known_display(rows: &[&Attr]) -> bool {
-    last(rows, "display")
+fn known_display(rows: AttrSlice<'_>) -> bool {
+    rows.last("display")
         .is_none_or(|a| literal_word(a, &["block", "flex", "grid", "initial", "unset"]))
 }
 
@@ -397,56 +555,67 @@ pub(crate) fn horizontal_flex(
     rows: &[Attr],
 ) -> Option<bool> {
     use exact_kernel_style::StyleId;
-    let word =
-        |name: &str, id: StyleId, initial: &str| match rows.iter().rev().find(|a| a.name == name) {
+    let word = |name: &str, id: StyleId, initial: &'static str| -> Option<&str> {
+        match rows.iter().rev().find(|a| a.name == name) {
             Some(Attr {
                 value: Expr::Str(s, _),
                 ..
-            }) => Some(s.trim().to_ascii_lowercase()),
+            }) => Some(s.trim()),
             Some(_) => None,
             None => Some(
                 defaults
                     .iter()
                     .find(|(row, _)| *row == id)
-                    .map_or(initial, |(_, value)| *value)
-                    .to_string(),
+                    .map_or(initial, |(_, value)| *value),
             ),
-        };
-    match word("display", StyleId::Display, "block")?.as_str() {
-        "block" | "grid" | "initial" | "unset" => Some(false),
-        "flex" => match word("flex-direction", StyleId::FlexDirection, "row")?.as_str() {
-            "row" | "row-reverse" | "initial" | "unset" => Some(true),
-            "column" | "column-reverse" => Some(false),
-            _ => None,
-        },
-        _ => None,
+        }
+    };
+    let display = word("display", StyleId::Display, "block")?;
+    if display.eq_ignore_ascii_case("block")
+        || display.eq_ignore_ascii_case("grid")
+        || display.eq_ignore_ascii_case("initial")
+        || display.eq_ignore_ascii_case("unset")
+    {
+        return Some(false);
     }
+    if display.eq_ignore_ascii_case("flex") {
+        let dir = word("flex-direction", StyleId::FlexDirection, "row")?;
+        if dir.eq_ignore_ascii_case("row")
+            || dir.eq_ignore_ascii_case("row-reverse")
+            || dir.eq_ignore_ascii_case("initial")
+            || dir.eq_ignore_ascii_case("unset")
+        {
+            return Some(true);
+        }
+        if dir.eq_ignore_ascii_case("column") || dir.eq_ignore_ascii_case("column-reverse") {
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// A row item can shrink from its width, but cannot grow past it with a
 /// zero grow and auto basis. Shorthands replace both earlier longhands.
-fn flex_keeps_width(rows: &[&Attr]) -> bool {
+fn flex_keeps_width(rows: AttrSlice<'_>) -> bool {
     let (mut grow, mut auto_basis) = (Some(0.0), Some(true));
-    for attr in rows {
-        match attr.name.as_str() {
-            "flex" => match crate::values::flex_longhands(&attr.value) {
-                Some((n, _, basis)) => {
-                    grow = Some(n);
-                    auto_basis = Some(basis.trim().eq_ignore_ascii_case("auto"));
-                }
-                None => (grow, auto_basis) = (None, None),
-            },
-            "flex-grow" => {
-                grow = if literal_word(attr, &["initial", "unset"]) {
-                    Some(0.0)
-                } else {
-                    crate::values::numeric_literal(&attr.value)
-                };
+    rows.for_each(|attr| match attr.name.as_str() {
+        "flex" => match crate::values::flex_longhands(&attr.value) {
+            Some((n, _, basis)) => {
+                grow = Some(n);
+                auto_basis = Some(basis.trim().eq_ignore_ascii_case("auto"));
             }
-            "flex-basis" => auto_basis = Some(literal_word(attr, &["auto", "initial", "unset"])),
-            _ => {}
+            None => (grow, auto_basis) = (None, None),
+        },
+        "flex-grow" => {
+            grow = if literal_word(attr, &["initial", "unset"]) {
+                Some(0.0)
+            } else {
+                crate::values::numeric_literal(&attr.value)
+            };
         }
-    }
+        "flex-basis" => auto_basis = Some(literal_word(attr, &["auto", "initial", "unset"])),
+        _ => {}
+    });
     grow == Some(0.0) && auto_basis == Some(true)
 }
 
@@ -454,16 +623,18 @@ fn flex_keeps_width(rows: &[&Attr]) -> bool {
 /// max-width before min-width, so an unknown minimum can lift either cap.
 /// https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
 fn proven_width<'a>(
-    rows: &[&'a Attr],
+    rows: AttrSlice<'a>,
     font: Option<&Attr>,
     horizontal_flex: Option<bool>,
 ) -> Option<&'a Attr> {
-    let absolute = last(rows, "position").is_some_and(|a| literal_word(a, &["absolute"]));
+    let absolute = rows
+        .last("position")
+        .is_some_and(|a| literal_word(a, &["absolute"]));
     if !known_display(rows) || !(in_flow(rows) || absolute) {
         return None;
     }
     let fixed = |name: &str| {
-        let attr = last(rows, name)?;
+        let attr = rows.last(name)?;
         let n = fixed_bound(&attr.value, font).filter(|n| n.is_finite() && *n >= 0.0)?;
         attr.written.then_some((n, attr))
     };
@@ -477,7 +648,7 @@ fn proven_width<'a>(
         (w, m) => w.or(m),
     }?;
     // The automatic minimum cannot exceed a definite maximum or preferred width.
-    if let Some(minimum) = last(rows, "min-width").filter(|a| {
+    if let Some(minimum) = rows.last("min-width").filter(|a| {
         !literal_word(a, &["auto"])
             && !matches!(&a.value, Expr::Str(s, _) if exact_kernel_style::style::StyleValue::text_unsets(s, exact_kernel_style::StyleId::MinWidth))
     }) {
@@ -501,7 +672,7 @@ fn text_widths(
     nodes: &[Node],
     inherited: Option<bool>,
     context: TextContext,
-    styles: &[StyleDecl],
+    styles: &StyleIndex<'_>,
     lowered: &super::TextStyles,
     seen: &mut BTreeSet<(u32, u32, u32, u32)>,
     out: &mut Vec<LowerError>,
@@ -526,22 +697,30 @@ fn text_widths(
                 {
                     continue;
                 }
-                let resolved = rows(attrs, styles);
+                let resolved = resolve_attrs(attrs, styles);
                 let known_class = resolved.is_some();
-                let all = resolved
-                    .unwrap_or_else(|| attrs.iter().filter(|a| a.name != "class").collect());
+                let fallback: Vec<&Attr>;
+                let all = match &resolved {
+                    Some(r) => r.as_slice(),
+                    None => {
+                        fallback = attrs.iter().filter(|a| a.name != "class").collect();
+                        AttrSlice::Refs(&fallback)
+                    }
+                };
                 let effective = lowered.get(&(*span, *instance, tag.clone()));
-                let layout: Vec<_> = match effective {
-                    Some(Some(style)) => style.layout.iter().collect(),
-                    _ => all.clone(),
+                let layout = match effective {
+                    Some(Some(style)) => AttrSlice::Direct(&style.layout),
+                    _ => all,
                 };
                 if matches!(effective, Some(None))
-                    || last(&layout, "display").is_some_and(|a| literal_word(a, &["none"]))
+                    || layout
+                        .last("display")
+                        .is_some_and(|a| literal_word(a, &["none"]))
                 {
                     continue;
                 }
                 let heading = tag == "text"
-                    && matches!(last(&all, "role").map(|a| &a.value), Some(Expr::Str(v, _)) if v == "heading");
+                    && matches!(all.last("role").map(|a| &a.value), Some(Expr::Str(v, _)) if v == "heading");
                 let field = matches!(tag.as_str(), "input" | "textarea")
                     && contract_syntax::input_control(tag, attrs).is_none();
                 let base = if (tag == "button" || field) && !context.web_only {
@@ -562,11 +741,7 @@ fn text_widths(
                 };
                 let font_row = match effective {
                     Some(Some(style)) => style.font.as_ref(),
-                    _ => all
-                        .iter()
-                        .rev()
-                        .find(|a| matches!(a.name.as_str(), "font" | "font-size"))
-                        .copied(),
+                    _ => all.find_last(|a| matches!(a.name.as_str(), "font" | "font-size")),
                 };
                 let font = if matches!(effective, Some(None)) {
                     None
@@ -585,7 +760,7 @@ fn text_widths(
                 }
                 let text = positional
                     .first()
-                    .or_else(|| last(&all, "text").map(|a| &a.value));
+                    .or_else(|| all.last("text").map(|a| &a.value));
                 let text_scales = if tag == "text" && text.is_some() {
                     font == Some(true) && !matches!(text, Some(Expr::Str(s, _)) if s.is_empty())
                 } else {
@@ -594,7 +769,7 @@ fn text_widths(
                 let parent_axis = effective
                     .and_then(|style| style.as_ref())
                     .and_then(|style| style.parent_horizontal_flex);
-                if let Some(bound) = proven_width(&layout, font_row, parent_axis) {
+                if let Some(bound) = proven_width(layout, font_row, parent_axis) {
                     if text_scales
                         && known_class
                         && !(tag == "text" && context.inline)
@@ -609,10 +784,10 @@ fn text_widths(
                 }
                 text_scales
                     && known_class
-                    && known_display(&layout)
-                    && in_flow(&layout)
+                    && known_display(layout)
+                    && in_flow(layout)
                     && tag != "dialog"
-                    && last(&layout, "popover").is_none()
+                    && layout.last("popover").is_none()
             }
             Node::Use { children, .. } => text_widths(
                 children,

@@ -22,10 +22,29 @@ fn exact_schema_declares_scale_measured_markdown_as_keyed_input() {
 }
 
 #[test]
-fn core_plan_keys_the_clipboard_identity_it_compiles() {
-    assert!(
-        declared_sources("exact-core-plan").contains(&"modules/packages/clipboard/src/identity.rs")
-    );
+fn both_scene_archives_key_the_shared_generator() {
+    for package in ["exact-scene", "exact-scene-images"] {
+        assert!(
+            declared_sources(package).contains(&"scene/images/generator"),
+            "{package}"
+        );
+    }
+}
+
+#[test]
+fn archives_key_shared_modules_outside_their_source_directories() {
+    for (package, source) in [
+        (
+            "exact-core-plan",
+            "modules/packages/clipboard/src/identity.rs",
+        ),
+        ("exact-apple-session", "apple/inset_readers.rs"),
+    ] {
+        assert!(
+            declared_sources(package).contains(&source),
+            "{package}: {source}"
+        );
+    }
 }
 
 #[test]
@@ -58,15 +77,24 @@ fn dispatched_test_loader_prefix_leaves_explicit_overrides_keyed() {
 }
 
 #[test]
-fn release_metadata_refuses_resolution_overrides() {
+fn catalogue_refuses_resolution_overrides_in_cargo_files() {
     let release = include_str!("../../../../toolchain/device/release.toml");
-    let tool_roots = [Path::new(""), Path::new("")];
-    assert_eq!(config_bypass(release.as_bytes(), tool_roots, true), None);
+    let roots = [Path::new(""); 2];
+    assert_eq!(config_bypass(release.as_bytes(), roots, true, None), None);
     let seed = format!("paths = [\"alternate\"]\n{release}");
     assert_eq!(
-        config_bypass(seed.as_bytes(), tool_roots, true),
+        config_bypass(seed.as_bytes(), roots, true, None),
         Some("release configuration may change Cargo metadata")
     );
+
+    let config = b"[resolver]\nlockfile-path = '/app/Cargo.lock'";
+    let inherited = |lock| config_bypass(config, roots, false, lock);
+    assert_eq!(
+        inherited(Some(Path::new("/other/Cargo.lock"))),
+        Some("external Cargo lockfile")
+    );
+    assert_eq!(inherited(Some(Path::new("/app/Cargo.lock"))), None);
+    assert_eq!(inherited(None), None);
 }
 
 #[test]
@@ -142,7 +170,7 @@ fn metadata_follows_recipe_override_and_classifies_its_local_source() {
     )
     .unwrap();
     assert_eq!(
-        config_bypass(&fs::read(&config).unwrap(), [Path::new(""); 2], false),
+        config_bypass(&fs::read(&config).unwrap(), [Path::new(""); 2], false, None),
         Some("Cargo configuration overrides dependency paths")
     );
     let mut recipe = lock_fixture(&manifest);
@@ -948,4 +976,85 @@ fn catalogue_snapshot_tracks_both_a_symlink_and_its_target() {
     std::os::unix::fs::symlink(&target, &replacement).unwrap();
     fs::rename(replacement, &link).unwrap();
     assert!(same_target.verify().is_err());
+}
+
+#[test]
+fn scope_sources_digest_is_order_independent_and_respects_exclusions_and_exact_roots() {
+    let roots = BTreeSet::from([
+        PathBuf::from("crates/a"),
+        PathBuf::from("apple"),
+        PathBuf::from("apple/link_table.rs"),
+    ]);
+    let owners = BTreeSet::from([PathBuf::from("crates/a"), PathBuf::from("apple")]);
+    let scope = roots.clone();
+
+    let ordered = "crates/a/src/lib.rs\0crates/a/src/helper.rs\0crates/a/src/helper_tests.rs\0crates/a/tests/it.rs\0apple/src/lib.rs\0apple/link_table.rs\0apple/swift/Other.swift\0";
+    let shuffled_dup = "apple/link_table.rs\0crates/a/src/helper.rs\0crates/a/src/lib.rs\0crates/a/src/lib.rs\0apple/src/lib.rs\0apple/swift/Ignored.swift\0";
+    assert_eq!(
+        scope_sources(ordered, &roots, &owners, &scope),
+        scope_sources(shuffled_dup, &roots, &owners, &scope),
+    );
+
+    let with_test = format!("{ordered}crates/a/benches/perf.rs\0crates/a/src/new_tests.rs\0");
+    assert_eq!(
+        scope_sources(ordered, &roots, &owners, &scope),
+        scope_sources(&with_test, &roots, &owners, &scope),
+    );
+    let with_real = format!("{ordered}crates/a/src/extra.rs\0");
+    assert_ne!(
+        scope_sources(ordered, &roots, &owners, &scope),
+        scope_sources(&with_real, &roots, &owners, &scope),
+    );
+}
+
+#[test]
+fn locked_packages_skips_dev_only_edges_and_refuses_duplicate_identities() {
+    let ws = Path::new("/tmp/ws");
+    let lock = b"version = 4\n\
+[[package]]\nname = \"used_crate\"\nversion = \"0.1.0\"\n\
+[[package]]\nname = \"unused_crate\"\nversion = \"0.2.0\"\nsource = \"registry+https://example.com\"\n";
+    let mut metadata = Metadata {
+        packages: vec![Package {
+            id: "used_crate 0.1.0".into(),
+            name: "used_crate".into(),
+            version: "0.1.0".into(),
+            source: None,
+            manifest_path: ws.join("used_crate/Cargo.toml"),
+            targets: Vec::new(),
+        }],
+        resolve: Resolve {
+            nodes: vec![Node {
+                id: "used_crate 0.1.0".into(),
+                deps: Vec::new(),
+                features: vec!["b".into(), "a".into(), "a".into()],
+            }],
+        },
+        workspace_members: BTreeSet::from(["used_crate 0.1.0".into()]),
+    };
+    let used = BTreeSet::from(["used_crate 0.1.0"]);
+    let (_, hashes) = locked_packages(ws, lock, &metadata, &used).unwrap();
+    assert_eq!(hashes.len(), 1);
+    metadata.resolve.nodes[0].deps.push(Dependency {
+        name: "unused_crate".into(),
+        pkg: "unused_crate 0.2.0".into(),
+        dep_kinds: vec![Kind {
+            kind: Some("dev".into()),
+            target: None,
+        }],
+    });
+    let (_, with_dev) = locked_packages(ws, lock, &metadata, &used).unwrap();
+    assert_eq!(hashes, with_dev);
+    metadata.resolve.nodes[0].deps[0].dep_kinds[0].kind = None;
+    assert!(locked_packages(ws, lock, &metadata, &used)
+        .unwrap_err()
+        .to_string()
+        .contains("lacks an identity"));
+
+    let dup_lock = b"version = 4\n\
+[[package]]\nname = \"used_crate\"\nversion = \"0.1.0\"\n\
+[[package]]\nname = \"used_crate\"\nversion = \"0.1.0\"\n";
+    assert!(locked_packages(ws, dup_lock, &metadata, &used)
+        .unwrap_err()
+        .to_string()
+        .contains("repeats a package identity"));
 }

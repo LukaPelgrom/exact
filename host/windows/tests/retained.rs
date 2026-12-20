@@ -1,7 +1,7 @@
 //! Failure boundaries for the optional Win32 tally presenter (LLP 1197 D4).
 #[path = "../src/win32/retained.rs"]
 mod retained;
-use exact_windows::Animation;
+use exact_windows::{Animation, Sources};
 use retained::{pitch, submit};
 use std::cell::Cell;
 

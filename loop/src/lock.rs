@@ -1,6 +1,6 @@
 //! Lock changes select the reverse dependency closure in both resolutions.
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Deserialize)]
 struct Lock {
@@ -26,8 +26,10 @@ pub(crate) fn graph(text: &str) -> Option<Graph> {
     let lock = toml::from_str::<Lock>(text).ok().filter(|lock| matches!(lock.version, 3 | 4))?;
     let mut rows = BTreeMap::new();
     for row in lock.package {
-        let source = row.source.as_ref().map_or(String::new(), |s| format!(" ({s})"));
-        let key = format!("{} {}{source}", row.name, row.version);
+        let key = match &row.source {
+            Some(s) => format!("{} {} ({s})", row.name, row.version),
+            None => format!("{} {}", row.name, row.version),
+        };
         if rows.insert(key, row).is_some() {
             return None;
         }
@@ -35,7 +37,7 @@ pub(crate) fn graph(text: &str) -> Option<Graph> {
     // Sorted indices preserve the receipt order for both packages and dependencies.
     let keys: Vec<_> = rows.keys().map(String::as_str).collect();
     // A lock reference may stop at any space, provided it identifies one row.
-    let mut references = BTreeMap::new();
+    let mut references = HashMap::with_capacity(keys.len() * 2);
     for (index, &key) in keys.iter().enumerate() {
         for end in key.match_indices(' ').map(|(end, _)| end).chain([key.len()]) {
             references.entry(&key[..end]).and_modify(|slot| *slot = None).or_insert(Some(index));
@@ -60,17 +62,25 @@ pub(crate) fn projection(text: &str, names: &BTreeSet<&str>) -> Option<String> {
 }
 
 pub(crate) fn project(graph: &Graph, names: &BTreeSet<&str>) -> Option<String> {
-    let mut selected = vec![None; graph.rows.len()];
-    let mut pending = Vec::new();
+    let (mut selected, mut pending, mut bytes) = (vec![false; graph.rows.len()], Vec::new(), 2);
     for roots in names.iter().filter_map(|name| graph.roots.get(*name)) {
         pending.extend_from_slice(roots);
     }
     while let Some(index) = pending.pop() {
-        if selected[index].is_none() {
-            selected[index] = Some(graph.rows[index].as_str());
+        if !std::mem::replace(&mut selected[index], true) {
+            bytes += graph.rows[index].len() + 2;
             pending.extend_from_slice(&graph.edges[index]);
         }
     }
-    let rows: Vec<_> = selected.into_iter().flatten().collect();
-    Some(format!("[{}]", rows.join(", ")))
+    let mut out = String::with_capacity(bytes);
+    out.push('[');
+    for row in selected.into_iter().zip(&graph.rows).filter_map(|(ok, r)| ok.then_some(r.as_str()))
+    {
+        if out.len() > 1 {
+            out.push_str(", ");
+        }
+        out.push_str(row);
+    }
+    out.push(']');
+    Some(out)
 }

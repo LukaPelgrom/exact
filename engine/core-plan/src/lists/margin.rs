@@ -1,7 +1,5 @@
 //! The authored distances before and after a list’s scroll port.
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use alloc::vec::Vec;
 /// One side of a `reach-margin`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Length {

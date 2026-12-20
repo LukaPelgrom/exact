@@ -230,3 +230,31 @@ fn a_poll_of_a_lookup_takes_one_charge_whatever_its_budget() {
     };
     assert_eq!((polls(1), polls(u32::MAX)), (4, 4));
 }
+
+#[test]
+fn shape_paragraph_from_matches_char_by_char_push_hash_and_eq() {
+    let cases = [
+        "",
+        "a",
+        "Plain ASCII paragraph with punctuation: -123, a/b, 100%!",
+        &"The quick brown fox jumps over the lazy dog. ".repeat(64),
+        "Mixed café naïve 日本語 한국어 🚀\r\n\t",
+    ];
+    for text in cases {
+        let mut pushed = ShapeParagraph::with_capacity(text.len());
+        for ch in text.chars() {
+            pushed.push(ch);
+        }
+        let from_str = ShapeParagraph::from(text);
+        let from_string = ShapeParagraph::from(text.to_owned());
+        assert_eq!(from_str.hash(), pushed.hash(), "str hash for {text:?}");
+        assert_eq!(
+            from_string.hash(),
+            pushed.hash(),
+            "String hash for {text:?}"
+        );
+        assert_eq!(from_str, pushed);
+        assert_eq!(from_string, pushed);
+        assert_eq!(from_str.as_str(), text);
+    }
+}

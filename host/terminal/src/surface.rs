@@ -273,11 +273,11 @@ impl SurfaceStore {
     /// Ensure a surface slot exists for `id` and return its current geometry.
     pub fn register(&self, id: &str) -> SurfaceGeometry {
         let mut slots = self.slots.lock().unwrap();
-        let existed = slots.contains_key(id);
-        let geom = slots.entry(id.to_string()).or_default().geometry;
-        if !existed {
-            self.layout_dirty.store(true, Ordering::Release);
+        if let Some(slot) = slots.get(id) {
+            return slot.geometry;
         }
+        let geom = slots.entry(id.to_string()).or_default().geometry;
+        self.layout_dirty.store(true, Ordering::Release);
         geom
     }
 
@@ -310,7 +310,11 @@ impl SurfaceStore {
         expected_mount_gen: Option<u64>,
     ) -> PresentAck {
         let mut slots = self.slots.lock().unwrap();
-        let slot = slots.entry(id.to_string()).or_default();
+        let slot = if let Some(slot) = slots.get_mut(id) {
+            slot
+        } else {
+            slots.entry(id.to_string()).or_default()
+        };
         if let Some(expected) = expected_mount_gen {
             if expected != slot.geometry.mount_gen {
                 return PresentAck {
@@ -347,12 +351,10 @@ impl SurfaceStore {
         }
     }
 
-    /// Reconcile settled layout geometry `(id, node_id, inner_cols, inner_rows)` for all
-    /// currently mounted elements. Returns `(id, new_geometry)` for every registered
-    /// surface whose geometry, visibility, or `mount_gen` changed.
-    pub fn sync_layout(
+    fn reconcile_layout(
         &self,
         mounted: &[(String, u32, usize, usize)],
+        preserve_on_rebind: bool,
     ) -> Vec<(String, SurfaceGeometry)> {
         let mut slots = self.slots.lock().unwrap();
         if slots.is_empty() {
@@ -368,11 +370,11 @@ impl SurfaceStore {
             match by_id.get(id.as_str()).copied() {
                 Some((nid, cols, rows)) => {
                     let visible = cols > 0 && rows > 0;
-                    let remounted = slot.node_id != Some(nid) || !slot.geometry.visible && visible;
-                    let next_mount = if remounted && visible {
-                        // Drop any stale frame only when replacing a *prior* mounted node
-                        // (preserve frames presented during module init before first layout).
-                        if slot.node_id.is_some() && slot.node_id != Some(nid) {
+                    let newly_shown = !slot.geometry.visible && visible;
+                    let replaced = !preserve_on_rebind && slot.node_id != Some(nid);
+                    let next_mount = if (newly_shown || replaced) && visible {
+                        // Drop stale frames only when replacing a prior mounted node (not during init/reload).
+                        if replaced && slot.node_id.is_some() {
                             slot.frame = None;
                             slot.presented_gen = slot.submitted_gen;
                         }
@@ -392,86 +394,43 @@ impl SurfaceStore {
                         changed.push((id.clone(), next));
                     }
                 }
-                None => {
-                    if slot.geometry.visible || slot.node_id.is_some() {
-                        slot.node_id = None;
-                        slot.frame = None;
-                        slot.presented_gen = slot.submitted_gen;
-                        let next = SurfaceGeometry {
-                            cols: 0,
-                            rows: 0,
-                            visible: false,
-                            mount_gen: slot.geometry.mount_gen.wrapping_add(1),
-                        };
-                        slot.geometry = next;
-                        changed.push((id.clone(), next));
-                    }
+                None if slot.geometry.visible || slot.node_id.is_some() => {
+                    slot.node_id = None;
+                    slot.frame = None;
+                    slot.presented_gen = slot.submitted_gen;
+                    let next = SurfaceGeometry {
+                        cols: 0,
+                        rows: 0,
+                        visible: false,
+                        mount_gen: slot.geometry.mount_gen.wrapping_add(1),
+                    };
+                    slot.geometry = next;
+                    changed.push((id.clone(), next));
                 }
+                None => {}
             }
         }
         changed
     }
 
+    /// Reconcile settled layout geometry `(id, node_id, inner_cols, inner_rows)` for all
+    /// currently mounted elements. Returns `(id, new_geometry)` for every registered
+    /// surface whose geometry, visibility, or `mount_gen` changed.
+    pub fn sync_layout(
+        &self,
+        mounted: &[(String, u32, usize, usize)],
+    ) -> Vec<(String, SurfaceGeometry)> {
+        self.reconcile_layout(mounted, false)
+    }
+
     /// Rebind surface `node_id`s after a live Contract `Plan` reload (LLP 1211.003 D3).
-    ///
-    /// Unlike [`Self::sync_layout`], a surface that stays mounted and visible across a plan
-    /// swap keeps its retained `frame` and `mount_gen` intact even though the new `CoreEngine`
-    /// minted a fresh scene `u32` node ID. Surfaces genuinely removed by the new plan are
-    /// cleared and unmounted normally.
+    /// A surviving visible surface keeps its frame and mount generation even
+    /// when the new engine assigns a different node ID. Removed surfaces unmount.
     pub fn rebind_after_reload(
         &self,
         mounted: &[(String, u32, usize, usize)],
     ) -> Vec<(String, SurfaceGeometry)> {
-        let mut slots = self.slots.lock().unwrap();
-        if slots.is_empty() {
-            return Vec::new();
-        }
-        let by_id: HashMap<&str, (u32, usize, usize)> = mounted
-            .iter()
-            .map(|(id, nid, cols, rows)| (id.as_str(), (*nid, *cols, *rows)))
-            .collect();
-
-        let mut changed = Vec::new();
-        for (id, slot) in slots.iter_mut() {
-            match by_id.get(id.as_str()).copied() {
-                Some((nid, cols, rows)) => {
-                    let visible = cols > 0 && rows > 0;
-                    let newly_shown = !slot.geometry.visible && visible;
-                    let next_mount = if newly_shown {
-                        slot.geometry.mount_gen.wrapping_add(1)
-                    } else {
-                        slot.geometry.mount_gen
-                    };
-                    slot.node_id = Some(nid);
-                    let next = SurfaceGeometry {
-                        cols,
-                        rows,
-                        visible,
-                        mount_gen: next_mount,
-                    };
-                    if next != slot.geometry {
-                        slot.geometry = next;
-                        changed.push((id.clone(), next));
-                    }
-                }
-                None => {
-                    if slot.geometry.visible || slot.node_id.is_some() {
-                        slot.node_id = None;
-                        slot.frame = None;
-                        slot.presented_gen = slot.submitted_gen;
-                        let next = SurfaceGeometry {
-                            cols: 0,
-                            rows: 0,
-                            visible: false,
-                            mount_gen: slot.geometry.mount_gen.wrapping_add(1),
-                        };
-                        slot.geometry = next;
-                        changed.push((id.clone(), next));
-                    }
-                }
-            }
-        }
-        changed
+        self.reconcile_layout(mounted, true)
     }
 
     /// Record that the host flushed the latest frame to the terminal, advancing

@@ -4,7 +4,7 @@
 use super::*;
 
 /// Why an account's directory refuses an installation envelope: its rows have no account.
-const INSTALLATION: &str =
+pub(super) const INSTALLATION: &str =
     "it declares no account partition, and an account's directory holds only an account's collection";
 
 /// One account's origin directory, `<base>/Accounts/<account_key>/Origin`
@@ -43,61 +43,7 @@ where
     E: Collection,
     S::Checked: 'static,
 {
-    let path = account.0;
-    let refused = |name: &str, why| StartRefused {
-        name: name.into(),
-        path: path.clone(),
-        why,
-    };
-    let name = plan.declaration().name.clone();
-    let app_id = plan.plan().app_id.clone();
-    if app_id.is_empty() {
-        return Err(refused(&name, Why::NoAppId));
-    }
-    if plan.account_partition().is_none() {
-        return Err(refused(&name, Why::Envelope(INSTALLATION.into())));
-    }
-    let ProductLinks {
-        collection,
-        writer: origin_links,
-    } = links;
-    if plan.projected_order().is_some() != origin_links.is_some() {
-        return Err(refused(&name, Why::product_links(&name)));
-    }
-    let selection = collection
-        .select(plan)
-        .map_err(|_| refused(&name, Why::product_links(&name)))?;
-    let schema =
-        catalog(selection.borrow(), &app_id).map_err(|e| refused(&name, Why::Catalog(e)))?;
-    let (send, reports) = mpsc::channel();
-    let answers = send.clone();
-    let launch = Start {
-        directory,
-        path: path.clone(),
-        schema,
-        origin_links,
-        app_id: app_id.clone(),
-        name: name.clone(),
-    };
-    // A report the owner no longer receives goes back to the worker, which drops it
-    // outside its inbox's lock.
-    let reply = move |report| send.send(report).map_err(|error| error.0);
-    let worker = Worker::start_reporting(launch, reply, wake);
-    let worker = worker.map_err(|why| refused(&name, Why::Store(why)))?;
-    Ok(Starting {
-        phase: Some(Phase::Launching(Box::new(move |launched| {
-            open(launched, selection)
-        }))),
-        writer: Writer {
-            worker: Some(worker),
-            joins: false,
-        },
-        reports,
-        answers,
-        name,
-        path,
-        app_id,
-        silent,
-        since: Instant::now(),
-    })
+    start_partition::<true, _, _, _, _>(
+        plan, links, account.0, directory, catalog, silent, wake, open,
+    )
 }

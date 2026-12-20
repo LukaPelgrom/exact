@@ -612,7 +612,12 @@ fn check_world_sprites_msaa_pixel_art_and_recovery() {
             let px_after = render_once(&mut recovered, &mut r, &sim, &v, 31, true);
             assert!(
                 near(px_at(&px_after, 128, 16, 14), RED, 30),
-                "HUD after rebuild"
+                "HUD rectangle after rebuild"
+            );
+            let sprite = px_at(&px_after, 128, 114, 14);
+            assert!(
+                near(sprite, GREEN, 30),
+                "expected green HUD atlas cell after rebuild, got {sprite:?}"
             );
         }
     }

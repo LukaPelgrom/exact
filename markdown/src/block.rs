@@ -58,7 +58,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    fn new(kind: BlockKind, range: B) -> Self {
+    pub(crate) fn new(kind: BlockKind, range: B) -> Self {
         Self {
             kind,
             group: range.clone(),
@@ -98,95 +98,142 @@ pub(crate) struct ListMarker {
     pub content: usize,
 }
 
-/// Leading `>` markers: their count, their ranges, and where the rest begins.
-pub(crate) fn quote_prefix(line: &str) -> (u8, Vec<B>, usize) {
+pub(crate) fn scan_quotes(line: &str, mut marker: impl FnMut(B)) -> (u8, usize) {
     let b = line.as_bytes();
-    let (mut depth, mut markers, mut i) = (0u8, Vec::new(), 0);
+    let (mut depth, mut i) = (0u8, 0);
     loop {
         let mut j = i;
         while j < b.len() && b[j] == b' ' && j - i < 3 {
             j += 1;
         }
         if j >= b.len() || b[j] != b'>' || depth == u8::MAX {
-            return (depth, markers, i);
+            return (depth, i);
         }
         let mut end = j + 1;
         if end < b.len() && b[end] == b' ' {
             end += 1;
         }
-        markers.push(j..end);
+        marker(j..end);
         depth += 1;
         i = end;
     }
 }
 
-/// `#` to `######` and the spaces after, as (level, marker length).
+/// `#` to `######` and the spaces or tabs after, as (level, marker length).
+/// CommonMark 0.31.2 §4.2: up to three spaces of indent come first, inside the
+/// marker.
 pub(crate) fn heading(s: &str) -> Option<(u8, usize)> {
-    let level = s.bytes().take_while(|&c| c == b'#').count();
+    let indent = s.bytes().take(4).take_while(|&c| c == b' ').count();
+    let level = (indent <= 3).then(|| s[indent..].bytes().take_while(|&c| c == b'#').count())?;
     if !(1..=6).contains(&level) {
         return None;
     }
-    let rest = &s[level..];
-    if rest.is_empty() {
-        return Some((level as u8, level));
-    }
-    let spaces = rest.bytes().take_while(|&c| c == b' ').count();
-    (spaces > 0).then_some((level as u8, level + spaces))
+    let rest = &s[indent + level..];
+    let spaces = rest
+        .bytes()
+        .take_while(|&c| matches!(c, b' ' | b'\t'))
+        .count();
+    (rest.is_empty() || spaces > 0).then_some((level as u8, indent + level + spaces))
 }
 
-fn rule(s: &str) -> bool {
-    let t = s.trim();
-    let Some(first) = t.chars().next() else {
-        return false;
-    };
-    matches!(first, '-' | '*' | '_')
-        && t.chars().all(|c| c == first || c == ' ')
-        && t.chars().filter(|&c| c == first).count() >= 3
+pub(crate) fn rule(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    matches!(b.first(), Some(&c @ (b'-' | b'*' | b'_'))
+        if b.iter().all(|&x| x == c || matches!(x, b' ' | b'\t'))
+            && b.iter().filter(|&&x| x == c).count() >= 3)
+}
+
+fn after_quotes(line: &str) -> (usize, &str) {
+    let (_, offset) = scan_quotes(line, |_| {});
+    (offset, &line[offset..])
+}
+
+/// Whether a line ends a paragraph outside fenced code, including
+/// a line containing only quote prefixes and whitespace.
+pub fn is_blank_line(line: &str) -> bool {
+    let (_, rest) = after_quotes(line);
+    rest.trim().is_empty()
 }
 
 /// Whether a single source line starts a list item outside tables
 /// and fenced code. Pass the line without its line ending.
 pub fn starts_list_item(line: &str) -> bool {
-    let (_, _, offset) = quote_prefix(line);
-    let rest = &line[offset..];
-    !rule(rest) && list_marker(rest).is_some()
+    let (offset, rest) = after_quotes(line);
+    !rule(rest) && list_marker(rest, offset).is_some()
+}
+
+/// Whether a marker starts a fresh block outside tables and fenced code.
+/// Pass a single line without its line ending.
+pub fn starts_marked_block(line: &str) -> bool {
+    let (offset, rest) = after_quotes(line);
+    heading(rest).is_some()
+        || rule(rest)
+        || footnote_def(rest).is_some()
+        || list_marker(rest, offset).is_some()
 }
 
 #[test]
-fn seeded_list_starts_agree_with_block_parsing() {
+fn seeded_marked_starts_agree_with_block_parsing() {
     for prefix in ["", "  ", "\t", "> ", " > > "] {
         for body in [
+            "",
+            " \t\u{2003}",
+            "\u{200b}",
             "- ",
             "+ [ ] todo",
             "* [X] done",
             "* * *",
             "- - -",
+            "\u{2003}---",
+            "\u{000c}***",
             "-\tno",
             "1. item",
             "123456789) a",
             "1234567890) b",
             "1.b",
             "## title",
+            "#nospace",
+            "######",
+            "####### title",
+            "---",
+            "--",
             "[^note]: text",
+            "[^two words]: text",
             "plain",
         ] {
             let line = format!("{prefix}{body}");
-            let list = scan(&line).first().is_some_and(|b| {
+            let blocks = scan(&line);
+            assert_eq!(is_blank_line(&line), blocks.is_empty(), "{line:?}");
+            let list = blocks.first().is_some_and(|b| {
                 matches!(
                     b.kind,
                     BlockKind::Bullet | BlockKind::Ordered | BlockKind::Task(_)
                 )
             });
             assert_eq!(starts_list_item(&line), list, "{line:?}");
+            let marked = blocks.first().is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    BlockKind::Heading(_) | BlockKind::Rule | BlockKind::FootnoteDef
+                )
+            });
+            assert_eq!(starts_marked_block(&line), list || marked, "{line:?}");
         }
     }
 }
 
-pub(crate) fn list_marker(s: &str) -> Option<ListMarker> {
+/// Tab stops count from the start of the line, including any quote prefix.
+pub(crate) fn list_marker(s: &str, quote_columns: usize) -> Option<ListMarker> {
     let b = s.as_bytes();
-    let (mut i, mut columns) = (0, 0);
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        columns += if b[i] == b'\t' { 2 } else { 1 };
+    let advance = |column: usize, c: u8| match c {
+        b'\t' => (column / 4 + 1) * 4,
+        _ => column + 1,
+    };
+    let (mut i, mut indent) = (0, 0);
+    let mut column = quote_columns;
+    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+        indent += if b[i] == b'\t' { 2 } else { 1 };
+        column = advance(column, b[i]);
         i += 1;
     }
     let start = i;
@@ -204,12 +251,24 @@ pub(crate) fn list_marker(s: &str) -> Option<ListMarker> {
         i += 1;
     }
     let symbol = start..i;
-    if i < b.len() && b[i] != b' ' {
+    if i < b.len() && !matches!(b[i], b' ' | b'\t') {
         return None;
     }
-    let content = (i + 1).min(b.len());
+    // CommonMark 0.31.2 §5.2 allows up to four columns after the symbol.
+    // For wider gaps, leave all but the first space or tab in the source text.
+    column += symbol.len();
+    let after = column;
+    let mut content = i;
+    while content < b.len() && matches!(b[content], b' ' | b'\t') {
+        column = advance(column, b[content]);
+        if column - after > 4 {
+            content = i + 1;
+            break;
+        }
+        content += 1;
+    }
     let mut marker = ListMarker {
-        columns,
+        columns: indent,
         symbol,
         task: None,
         number,
@@ -223,12 +282,117 @@ pub(crate) fn list_marker(s: &str) -> Option<ListMarker> {
     {
         let mark = rest.as_bytes()[1];
         let after = rest.as_bytes().get(3);
-        if matches!(mark, b' ' | b'x' | b'X') && matches!(after, None | Some(b' ')) {
+        if matches!(mark, b' ' | b'x' | b'X') && matches!(after, None | Some(b' ' | b'\t')) {
             marker.task = Some((content..content + 3, mark != b' '));
             marker.content = (content + 4).min(b.len());
         }
     }
     Some(marker)
+}
+
+/// Whether any line could open a fence outside a table or code block.
+pub fn has_fence_marker(source: &str) -> bool {
+    (source.contains("```") || source.contains("~~~"))
+        && source.lines().any(|line| fence(line).is_some())
+}
+
+/// Whether a line continues an existing table. Even an escaped pipe
+/// keeps the line in the table. The cell pass handles escapes.
+pub fn continues_table(line: &str) -> bool {
+    line.contains('|')
+}
+
+/// Whether a line could separate a table header from its rows.
+pub fn has_table_rule(source: &str) -> bool {
+    source.contains('|') && source.lines().any(table_rule)
+}
+
+/// The context an editor needs to style a hard line in the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLine {
+    /// A line that can need other lines for inline styling.
+    Text,
+    /// A blank separator outside code.
+    Blank,
+    /// An opening code fence.
+    OpenFence,
+    /// A line between fences, including an empty one.
+    Code,
+    /// A closing code fence.
+    CloseFence,
+    /// The alignment line belongs with its table header.
+    TableRule,
+    /// A data row. Each cell has its own inline scope.
+    TableRow,
+}
+
+/// Classify lines without scanning inline markup. Include the empty
+/// line after a final newline. A table can consume apparent fences.
+pub fn source_lines(source: &str) -> impl Iterator<Item = SourceLine> + '_ {
+    use SourceLine::*;
+
+    let blocks = if has_fence_marker(source) || has_table_rule(source) {
+        scan(source)
+    } else {
+        Vec::new()
+    };
+    let mut blocks = blocks.into_iter().peekable();
+    let mut inside = false;
+    let mut offset = 0;
+    source.split('\n').map(move |line| {
+        let start = offset;
+        offset += line.len() + 1;
+        while blocks.peek().is_some_and(|b| b.range.end < start) {
+            blocks.next();
+        }
+        if let Some(block) = blocks.peek() {
+            match block.kind {
+                BlockKind::Fence if block.range.start == start => {
+                    inside = !inside;
+                    return if inside { OpenFence } else { CloseFence };
+                }
+                BlockKind::Table if start >= block.content[1].start => {
+                    return if start == block.content[1].start {
+                        TableRule
+                    } else {
+                        TableRow
+                    };
+                }
+                _ => {}
+            }
+        }
+        if inside {
+            Code
+        } else if is_blank_line(line) {
+            Blank
+        } else {
+            Text
+        }
+    })
+}
+
+#[test]
+fn seeded_table_rows_and_code_are_not_fences() {
+    for line in ["    ~~~", "> ~~~", "```a`b", "## ```code```"] {
+        assert!(!has_fence_marker(line), "{line}");
+    }
+    let table = "City | Visits\r\n--- | ---\r\n~~~ | 東京\r\n";
+    assert!(has_fence_marker(table));
+    let code = "   ````rust\r\n```\r\n~~~\r\n````more\r\n";
+    let source = format!("{table}{code}  `````");
+    use SourceLine::*;
+    assert_eq!(
+        source_lines(&source).collect::<Vec<_>>(),
+        [Text, TableRule, TableRow, OpenFence, Code, Code, Code, CloseFence]
+    );
+    assert_eq!(
+        source_lines("~~~\n\n").collect::<Vec<_>>(),
+        [OpenFence, Code, Code]
+    );
+    assert_eq!(
+        source_lines("--- | ---\n").collect::<Vec<_>>(),
+        [Text, Blank]
+    );
 }
 
 /// An opening or closing fence: (character, length, info string).
@@ -248,20 +412,22 @@ fn fence(s: &str) -> Option<(u8, usize, &str)> {
 
 /// `[^label]: ` as (label, marker length).
 pub(crate) fn footnote_def(s: &str) -> Option<(&str, usize)> {
-    let rest = s.strip_prefix("[^")?;
-    let close = rest.find(']')?;
-    let label = &rest[..close];
+    let (label, rest) = s.strip_prefix("[^")?.split_once(']')?;
+    let after = rest.strip_prefix(':')?;
     if label.is_empty() || label.contains(char::is_whitespace) {
         return None;
     }
-    let after = rest[close + 1..].strip_prefix(':')?;
-    let spaces = after.bytes().take_while(|&c| c == b' ').count();
-    Some((label, 2 + close + 2 + spaces))
+    Some((
+        label,
+        4 + label.len() + after.bytes().take_while(|&c| c == b' ').count(),
+    ))
 }
 
 fn table_rule(s: &str) -> bool {
-    let t = s.trim();
-    t.contains('-') && t.contains('|') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+    let b = s.trim().as_bytes();
+    b.contains(&b'-')
+        && b.contains(&b'|')
+        && b.iter().all(|x| matches!(x, b'-' | b'|' | b':' | b' '))
 }
 
 struct Line<'a> {
@@ -270,105 +436,141 @@ struct Line<'a> {
 }
 
 pub(crate) fn scan(source: &str) -> Vec<Block> {
-    let mut lines = Vec::new();
+    scan_with_selection(source, None)
+}
+
+pub(crate) fn scan_with_selection(source: &str, mut selection: Option<&B>) -> Vec<Block> {
+    let mut lines = Vec::with_capacity((source.len() / 64).clamp(4, 256));
     let mut at = 0;
     for raw in source.split_inclusive('\n') {
         let text = raw.strip_suffix('\n').unwrap_or(raw);
-        lines.push(Line {
-            start: at,
-            text: text.strip_suffix('\r').unwrap_or(text),
-        });
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if let Some(sel) = selection {
+            // An empty line ends both a paragraph and the list Return may
+            // renumber. Once a fence could be open, keep the remaining lines.
+            match text.as_bytes() {
+                [] if at > sel.end => break,
+                [] if at < sel.start => lines.clear(),
+                [b' ' | b'`' | b'~', ..] if fence(text).is_some() => selection = None,
+                _ => {}
+            }
+        }
+        lines.push(Line { start: at, text });
         at += raw.len();
     }
+    blocks(source, &lines)
+}
 
-    let mut blocks: Vec<Block> = Vec::new();
+fn blocks(source: &str, lines: &[Line]) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::with_capacity((lines.len() / 3).clamp(4, 256));
     let mut open = false; // whether the last block takes continuation lines
     let mut i = 0;
     while i < lines.len() {
         let Line { start, text } = lines[i];
         let end = start + text.len();
-        let (quote, quote_markers, offset) = quote_prefix(text);
+        let (quote, offset) = match text.as_bytes().first() {
+            Some(b' ' | b'>') => scan_quotes(text, |_| {}),
+            _ => (0, 0),
+        };
         let rest = &text[offset..];
         let base = start + offset;
-        if rest.trim().is_empty() {
+        // A rule accepts any leading whitespace. Each parser still sees the full line.
+        let Some(&first) = rest.trim_start().as_bytes().first() else {
             open = false;
             i += 1;
             continue;
-        }
-        let mut block = Block::new(BlockKind::Body, start..end);
-        block.quote = quote;
-        block.markers.extend(
-            quote_markers
-                .into_iter()
-                .map(|m| (start + m.start..start + m.end, MarkerKind::Hide)),
+        };
+        let maybe_marked = matches!(
+            first,
+            b'`' | b'~' | b'#' | b'-' | b'*' | b'_' | b'+' | b'[' | b'0'..=b'9'
         );
-
-        if quote == 0 {
+        if quote == 0 && maybe_marked {
             if let Some((ch, len, info)) = fence(rest) {
-                i = fenced(&lines, i, (ch, len, info), &mut blocks);
+                i = fenced(lines, i, (ch, len, info), &mut blocks);
                 open = false;
                 continue;
             }
         }
-        if let Some((level, marker)) = heading(rest) {
+        let mut block = Block::new(BlockKind::Body, start..end);
+        block.quote = quote;
+        let push_quotes = |markers: &mut Vec<(B, MarkerKind)>| {
+            if quote > 0 {
+                scan_quotes(text, |m| {
+                    markers.push((start + m.start..start + m.end, MarkerKind::Hide));
+                });
+            }
+        };
+        let put_marker = |markers: &mut Vec<(B, MarkerKind)>, item: (B, MarkerKind)| {
+            push_quotes(markers);
+            if markers.is_empty() {
+                *markers = vec![item];
+            } else {
+                markers.push(item);
+            }
+        };
+        if let Some((level, marker)) = maybe_marked.then(|| heading(rest)).flatten() {
             block.kind = BlockKind::Heading(level);
-            block.markers.push((base..base + marker, MarkerKind::Hide));
-            block.content.push(base + marker..end);
+            put_marker(&mut block.markers, (base..base + marker, MarkerKind::Hide));
+            block.content = vec![base + marker..end];
             open = false;
-        } else if rule(rest) {
+        } else if maybe_marked && rule(rest) {
             block.kind = BlockKind::Rule;
-            block.markers.push((base..end, MarkerKind::Rule));
+            put_marker(&mut block.markers, (base..end, MarkerKind::Rule));
             open = false;
-        } else if let Some((label, marker)) = footnote_def(rest) {
+        } else if let Some((label, marker)) = maybe_marked.then(|| footnote_def(rest)).flatten() {
             block.kind = BlockKind::FootnoteDef;
-            block.markers.push((
+            let item = (
                 base..base + marker,
                 MarkerKind::FootnoteLabel(label.to_string()),
-            ));
+            );
+            put_marker(&mut block.markers, item);
             block.content.push(base + marker..end);
             open = true;
-        } else if let Some(m) = list_marker(rest) {
+        } else if let Some(m) = maybe_marked.then(|| list_marker(rest, offset)).flatten() {
             block.depth = (m.columns / 2).min(u8::MAX as usize) as u8;
             match (&m.task, m.number) {
                 (Some((task, checked)), _) => {
+                    push_quotes(&mut block.markers);
                     block.kind = BlockKind::Task(*checked);
-                    block
-                        .markers
-                        .push((base + m.symbol.start..base + task.start, MarkerKind::Hide));
-                    block.markers.push((
-                        base + task.start..base + task.end,
-                        MarkerKind::TaskBox(*checked),
-                    ));
+                    let pair = [
+                        (base + m.symbol.start..base + task.start, MarkerKind::Hide),
+                        (
+                            base + task.start..base + task.end,
+                            MarkerKind::TaskBox(*checked),
+                        ),
+                    ];
+                    if block.markers.is_empty() {
+                        block.markers = pair.into();
+                    } else {
+                        block.markers.extend(pair);
+                    }
                 }
-                (None, Some(_)) => {
-                    block.kind = BlockKind::Ordered;
-                    block.markers.push((
-                        base + m.symbol.start..base + m.symbol.end,
-                        MarkerKind::Ordered,
-                    ));
-                }
-                (None, None) => {
-                    block.kind = BlockKind::Bullet;
-                    block.markers.push((
-                        base + m.symbol.start..base + m.symbol.end,
-                        MarkerKind::Bullet,
-                    ));
+                (None, num) => {
+                    let (kind, mk) = if num.is_some() {
+                        (BlockKind::Ordered, MarkerKind::Ordered)
+                    } else {
+                        (BlockKind::Bullet, MarkerKind::Bullet)
+                    };
+                    block.kind = kind;
+                    put_marker(
+                        &mut block.markers,
+                        (base + m.symbol.start..base + m.symbol.end, mk),
+                    );
                 }
             }
             block.content.push(base + m.content..end);
             open = true;
-        } else if rest.contains('|')
+        } else if quote == 0
             && lines.get(i + 1).is_some_and(|next| table_rule(next.text))
-            && quote == 0
+            && rest.contains('|')
         {
             block.kind = BlockKind::Table;
-            let mut last = i + 1;
-            while lines
-                .get(last + 1)
-                .is_some_and(|l| l.text.contains('|') && !l.text.trim().is_empty())
-            {
-                last += 1;
-            }
+            let last = i
+                + 1
+                + lines[i + 2..]
+                    .iter()
+                    .take_while(|l| continues_table(l.text))
+                    .count();
             block.range = start..lines[last].start + lines[last].text.len();
             block.group = block.range.clone();
             block.content = lines[i..=last]
@@ -387,12 +589,13 @@ pub(crate) fn scan(source: &str) -> Vec<Block> {
             {
                 previous.range.end = end;
                 previous.group.end = end;
-                previous.markers.append(&mut block.markers);
+                push_quotes(&mut previous.markers);
                 let indent = rest.len() - rest.trim_start().len();
                 previous.content.push(base + indent..end);
                 i += 1;
                 continue;
             }
+            push_quotes(&mut block.markers);
             block.content.push(base..end);
             open = true;
         }
@@ -402,8 +605,7 @@ pub(crate) fn scan(source: &str) -> Vec<Block> {
 
     for block in &mut blocks {
         if block.kind == BlockKind::Body && block.quote == 0 && block.content.len() == 1 {
-            let text = &source[block.content[0].clone()];
-            if let Some(kind) = segment::kind(text) {
+            if let Some(kind) = segment::kind(&source[block.content[0].clone()]) {
                 block.kind = kind;
             }
         }
@@ -420,24 +622,16 @@ fn fenced(
     blocks: &mut Vec<Block>,
 ) -> usize {
     let open = &lines[i];
-    let mut close = None;
-    let mut j = i + 1;
-    while j < lines.len() {
-        if fence(lines[j].text).is_some_and(|(c, l, info)| c == ch && l >= len && info.is_empty()) {
-            close = Some(j);
-            break;
-        }
-        j += 1;
-    }
+    let close = (i + 1..lines.len()).find(|&j| {
+        fence(lines[j].text).is_some_and(|(c, l, info)| c == ch && l >= len && info.is_empty())
+    });
     let last = close.unwrap_or(lines.len() - 1);
     let group = open.start..lines[last].start + lines[last].text.len();
     let body_end = close.unwrap_or(lines.len());
 
     let mut opening = Block::new(BlockKind::Fence, open.start..open.start + open.text.len());
     opening.lang = info.to_string();
-    opening
-        .markers
-        .push((opening.range.clone(), MarkerKind::Hide));
+    opening.markers = vec![(opening.range.clone(), MarkerKind::Hide)];
     opening.group = group.clone();
     blocks.push(opening);
     if body_end > i + 1 {
@@ -455,9 +649,7 @@ fn fenced(
             BlockKind::Fence,
             lines[c].start..lines[c].start + lines[c].text.len(),
         );
-        closing
-            .markers
-            .push((closing.range.clone(), MarkerKind::Hide));
+        closing.markers = vec![(closing.range.clone(), MarkerKind::Hide)];
         closing.group = group;
         blocks.push(closing);
     }

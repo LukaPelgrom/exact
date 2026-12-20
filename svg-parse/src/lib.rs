@@ -28,7 +28,7 @@ mod tests {
         let p = parse_d_whole("M0 0 L10 0 L10 10 Z").expect("valid path");
         assert_eq!(p.0.len(), 4);
         assert_eq!(
-            parse_points("0,0 10,5 20,0"),
+            parse_points(" 0,0 10,5 20,0"),
             vec![(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)]
         );
 

@@ -45,25 +45,29 @@ impl StyledPlatform for ContextStyledMeasure {
 
 impl ContextStyledMeasure {
     fn request(&self, r: &exact_scene::text::Measurement<'_>, single_line: bool) -> Metrics {
-        let (runs, paragraph, arena, width) =
-            exact_apple_session::styled_measurement(r, single_line);
-        let mut result = Metrics {
-            width: f32::NAN,
-            height: f32::NAN,
-            baseline: f32::NAN,
-        };
-        unsafe {
-            (self.measure)(
-                self.ctx,
-                runs.as_ptr(),
-                runs.len(),
-                &paragraph,
-                arena.as_ptr(),
-                arena.len(),
-                width,
-                &mut result,
-            )
-        };
-        result
+        exact_apple_session::with_styled_measurement(
+            r,
+            single_line,
+            |runs, paragraph, arena, width| {
+                let mut result = Metrics {
+                    width: f32::NAN,
+                    height: f32::NAN,
+                    baseline: f32::NAN,
+                };
+                unsafe {
+                    (self.measure)(
+                        self.ctx,
+                        runs.as_ptr(),
+                        runs.len(),
+                        paragraph,
+                        arena.as_ptr(),
+                        arena.len(),
+                        width,
+                        &mut result,
+                    )
+                };
+                result
+            },
+        )
     }
 }

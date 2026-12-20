@@ -8,10 +8,10 @@
     "development": {
       "delta": {
         "document": {
-          "bytes": 5158
+          "bytes": 5096
         },
         "script": {
-          "bytes": 4216
+          "bytes": 4154
         },
         "style": {
           "bytes": 897
@@ -22,12 +22,12 @@
     "release": {
       "delta": {
         "document": {
-          "bytes": 4707,
-          "brotli": 1151
+          "bytes": 4645,
+          "brotli": 1138
         },
         "script": {
-          "bytes": 3765,
-          "brotli": 909
+          "bytes": 3703,
+          "brotli": 872
         },
         "style": {
           "bytes": 719,

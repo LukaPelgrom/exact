@@ -19,19 +19,21 @@ pub struct Selection {
     pub unavailable: String,
 }
 
-fn block_formats(kind: &BlockKind, quote: u8) -> Vec<String> {
-    let mut out = match kind {
-        BlockKind::Heading(n) => vec![format!("heading{n}")],
-        BlockKind::Bullet => vec!["bullet".into()],
-        BlockKind::Ordered => vec!["ordered".into()],
-        BlockKind::Task(_) => vec!["task".into()],
-        BlockKind::Code | BlockKind::Fence => vec!["codeblock".into()],
-        _ => vec![],
-    };
-    if quote > 0 {
-        out.push("quote".into());
+pub(crate) const UNAVAILABLE_IN_CODE: &str =
+    "bold italic code strike link heading bullet ordered task quote footnote figure toggleTask";
+
+fn block_kind_name(kind: &BlockKind) -> Option<&'static str> {
+    const H: [&str; 6] = [
+        "heading1", "heading2", "heading3", "heading4", "heading5", "heading6",
+    ];
+    match kind {
+        BlockKind::Heading(n @ 1..=6) => Some(H[*n as usize - 1]),
+        BlockKind::Bullet => Some("bullet"),
+        BlockKind::Ordered => Some("ordered"),
+        BlockKind::Task(_) => Some("task"),
+        BlockKind::Code | BlockKind::Fence => Some("codeblock"),
+        _ => None,
     }
-    out
 }
 
 type Sample<'a> = (u8, &'a str, &'a Block);
@@ -40,9 +42,10 @@ pub(crate) fn samples<'a>(source: &str, sel: &B, a: &'a Analysis) -> Vec<Sample<
     let mut samples = Vec::new();
     let mut spans = a.spans.iter().peekable();
     let mut hidden = a.hidden.iter().peekable();
-    for b in &a.blocks {
-        if b.range.start > sel.end || b.range.end < sel.start {
-            continue;
+    let first_block = a.blocks.partition_point(|b| b.range.end < sel.start);
+    for b in &a.blocks[first_block..] {
+        if b.range.start > sel.end {
+            break;
         }
         if sel.is_empty() {
             let mut flags = 0;
@@ -102,15 +105,20 @@ pub fn selection(source: &str, selection: Range) -> Selection {
     let Some(&(mut flags, mut link, first)) = samples.first() else {
         return Selection::default();
     };
-    let mut blocks = block_formats(&first.kind, first.quote);
+    let mut block_name = block_kind_name(&first.kind);
+    let mut quoted = first.quote > 0;
     let mut mixed = false;
     let mut fenced = false;
     let relevant = BOLD | ITALIC | CODE | STRIKE | LINK;
     for (style, target, block) in samples {
         if block.kind != first.kind || block.quote != first.quote {
-            let names = block_formats(&block.kind, block.quote);
-            mixed |= blocks != names;
-            blocks.retain(|b| names.contains(b));
+            let name = block_kind_name(&block.kind);
+            let q = block.quote > 0;
+            mixed |= block_name != name || quoted != q;
+            if block_name != name {
+                block_name = None;
+            }
+            quoted &= q;
         }
         fenced |= matches!(block.kind, BlockKind::Code | BlockKind::Fence);
         mixed |= (flags ^ style) & relevant != 0 || target != link;
@@ -119,24 +127,29 @@ pub fn selection(source: &str, selection: Range) -> Selection {
             link = "";
         }
     }
-    let mut formats: Vec<String> = [
-        (BOLD, "bold"),
-        (ITALIC, "italic"),
-        (CODE, "code"),
-        (STRIKE, "strike"),
-        (LINK, "link"),
-    ]
-    .into_iter()
-    .filter(|(bit, _)| flags & bit != 0)
-    .map(|(_, name)| name.into())
-    .collect();
-    formats.extend(blocks);
+    let mut formats = String::new();
+    for (on, tok) in [
+        (flags & BOLD != 0, "bold"),
+        (flags & ITALIC != 0, "italic"),
+        (flags & CODE != 0, "code"),
+        (flags & STRIKE != 0, "strike"),
+        (flags & LINK != 0, "link"),
+        (block_name.is_some(), block_name.unwrap_or("")),
+        (quoted, "quote"),
+    ] {
+        if on {
+            if !formats.is_empty() {
+                formats.push(' ');
+            }
+            formats.push_str(tok);
+        }
+    }
     Selection {
-        formats: formats.join(" "),
+        formats,
         mixed,
         link: link.into(),
         unavailable: if fenced {
-            "bold italic code strike link heading bullet ordered task quote footnote figure toggleTask".into()
+            UNAVAILABLE_IN_CODE.into()
         } else {
             String::new()
         },

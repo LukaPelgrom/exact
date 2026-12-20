@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -588,21 +588,15 @@
+@@ -621,21 +621,15 @@
          schema_version: u32,
      ) -> Result<Option<QuarantinedRelease>> {
          let release = boot.active.ok_or(Error::BootStage)?.id;

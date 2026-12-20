@@ -192,7 +192,11 @@ fn node_location(site: exact_plan::NodesId, map: &contract::SourceMap, app: &Pat
 }
 
 fn authored_name(name: &str) -> String {
-    name.split_once('#').map_or(name, |(name, _)| name).into()
+    // A leading # belongs to a synthetic slot such as #locale.
+    name.split_once('#')
+        .filter(|(base, _)| !base.is_empty())
+        .map_or(name, |(base, _)| base)
+        .into()
 }
 
 fn persist_tainted_slots(plan: &Plan) -> BTreeSet<u32> {
@@ -224,47 +228,20 @@ fn persist_tainted_slots(plan: &Plan) -> BTreeSet<u32> {
     tainted
 }
 
-fn first_resource_read(plan: &Plan, code: exact_plan::Code) -> Option<u32> {
-    crate::active::walk(plan, vec![code])
-        .into_iter()
-        .find_map(|i| {
-            matches!(
-                i.op,
-                Opcode::LoadResource
-                    | Opcode::PendingResource
-                    | Opcode::FailedResource
-                    | Opcode::FailureResource
-                    | Opcode::CurrentResource
-                    | Opcode::HasMoreResource
-                    | Opcode::CappedResource
-                    | Opcode::PendingMoreResource
-                    | Opcode::FailedMoreResource
-                    | Opcode::FailureMoreResource
-            )
-            .then_some(i.args[0] as u32)
-        })
-}
-
-fn first_mutation_read(plan: &Plan, code: exact_plan::Code) -> Option<u32> {
-    crate::active::walk(plan, vec![code])
-        .into_iter()
-        .find_map(|i| {
-            matches!(
-                i.op,
-                Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation
-            )
-            .then_some(i.args[0] as u32)
-        })
-}
-
 fn expr_may_change_post_boot(
     plan: &Plan,
     code: exact_plan::Code,
     persisted: &BTreeSet<u32>,
     written: &BTreeSet<u32>,
 ) -> bool {
-    first_resource_read(plan, code).is_some()
-        || first_mutation_read(plan, code).is_some()
+    #[cfg(test)]
+    plan.facts
+        .publication_work
+        .native_route_timer_checks
+        .update(|n| n + 1);
+    crate::active::walk(plan, vec![code])
+        .iter()
+        .any(|i| crate::active::reads_request_state(i.op))
         || crate::url_inputs::reads(plan, code, false).is_some()
         || crate::active::access(plan, code, Opcode::LoadSlot)
             .into_iter()
@@ -279,60 +256,117 @@ fn expr_may_change_post_boot(
             })
 }
 
-fn post_boot_written_slots(
-    plan: &Plan,
-    visible_sites: &BTreeSet<exact_plan::NodesId>,
-    persisted: &BTreeSet<u32>,
-) -> BTreeSet<u32> {
-    let mut actions = BTreeSet::new();
-    for &site in visible_sites {
-        for id in plan.node(site).handlers.iter() {
-            let h = plan.handler(id);
-            if h.event != EventKind::Navigate {
-                actions.insert(h.action.0);
-            }
-        }
-    }
-    actions.extend(plan.module_events.iter().map(|e| e.action.0));
-    actions.extend(plan.tools.iter().map(|t| t.action.0));
-    actions.extend(plan.sequences.iter().filter_map(|s| s.ended).map(|a| a.0));
+#[derive(Clone, Default)]
+struct Written {
+    actions: BTreeSet<u32>,
+    slots: BTreeSet<u32>,
+    mutations: BTreeSet<u32>,
+}
 
-    let mut written = BTreeSet::new();
-    let mut sent_mutations = BTreeSet::new();
+/// Route-invariant inputs of `prove`, computed once per plan.
+pub(crate) struct Invariants {
+    persisted: BTreeSet<u32>,
+    boot: Written,
+    persist_refusal: Option<Reason>,
+}
+
+/// Extend `written` with the actions in `pending`, the mutations they send and
+/// the timers that can then fire, until nothing new is reached.
+fn extend_written(
+    plan: &Plan,
+    persisted: &BTreeSet<u32>,
+    mut written: Written,
+    pending: impl IntoIterator<Item = u32>,
+) -> Written {
+    let mut pending: Vec<u32> = pending
+        .into_iter()
+        .filter(|&id| written.actions.insert(id))
+        .collect();
     loop {
-        let before = (actions.len(), written.len(), sent_mutations.len());
-        let current_actions: Vec<u32> = actions.iter().copied().collect();
-        for aid in current_actions {
+        while let Some(aid) = pending.pop() {
+            #[cfg(test)]
+            plan.facts
+                .publication_work
+                .native_route_actions
+                .update(|n| n + 1);
             let action = &plan.actions[aid as usize];
             for w in action.writes.iter() {
-                written.insert(plan.write(w).slot.0);
+                written.slots.insert(plan.write(w).slot.0);
             }
             for ins in crate::active::walk(plan, vec![action.body]) {
-                if ins.op == Opcode::Send {
-                    let mid = ins.args[0] as u32;
-                    if sent_mutations.insert(mid) {
-                        let m = &plan.mutations[mid as usize];
-                        written.insert(m.slot.0);
-                        if let Some(then) = m.then {
-                            actions.insert(then.0);
-                        }
-                    }
+                if ins.op != Opcode::Send {
+                    continue;
+                }
+                let mid = ins.args[0] as u32;
+                if !written.mutations.insert(mid) {
+                    continue;
+                }
+                let mutation = &plan.mutations[mid as usize];
+                written.slots.insert(mutation.slot.0);
+                if let Some(then) = mutation.then.filter(|a| written.actions.insert(a.0)) {
+                    pending.push(then.0);
                 }
             }
         }
-        for t in &plan.timers {
-            if t.gate.len == 0
-                || expr_may_change_post_boot(plan, t.gate, persisted, &written)
-                || (t.change && expr_may_change_post_boot(plan, t.key, persisted, &written))
+        for t in plan.timers.iter() {
+            if !written.actions.contains(&t.action.0)
+                && (t.gate.len == 0
+                    || expr_may_change_post_boot(plan, t.gate, persisted, &written.slots)
+                    || (t.change
+                        && expr_may_change_post_boot(plan, t.key, persisted, &written.slots)))
             {
-                actions.insert(t.action.0);
+                written.actions.insert(t.action.0);
+                pending.push(t.action.0);
             }
         }
-        if (actions.len(), written.len(), sent_mutations.len()) == before {
-            break;
+        if pending.is_empty() {
+            return written;
         }
     }
-    written
+}
+
+fn invariants<'a>(plan: &'a Plan) -> &'a Invariants {
+    plan.facts.view.native_route.get_or_init(|| {
+        #[cfg(test)]
+        plan.facts
+            .publication_work
+            .native_route_invariants
+            .update(|n| n + 1);
+        let persisted = persist_tainted_slots(plan);
+        let boot_actions = plan
+            .module_events
+            .iter()
+            .map(|e| e.action.0)
+            .chain(plan.tools.iter().map(|t| t.action.0))
+            .chain(plan.sequences.iter().filter_map(|s| s.ended).map(|a| a.0));
+        let mut written = Written::default();
+        if let Some(locale) = plan.locale.filter(|_| crate::texts::enabled(plan)) {
+            written.slots.insert(locale.0);
+        }
+        let boot = extend_written(plan, &persisted, written, boot_actions);
+        let resources = plan
+            .resources
+            .iter()
+            .flat_map(|row| crate::active::resource_inputs(plan, row));
+        let timers = plan.timers.indices().flat_map(|i| plan.timer_inputs(i));
+        let persist_refusal = (!persisted.is_empty())
+            .then(|| {
+                resources
+                    .chain(timers)
+                    .flat_map(|code| crate::active::access(plan, code, Opcode::LoadSlot))
+                    .find(|id| persisted.contains(id))
+            })
+            .flatten()
+            .map(|slot| Reason::Slot {
+                slot: authored_name(plan.str(plan.slots[slot as usize].name)),
+                why: SlotReason::Persist,
+            });
+        Invariants {
+            persisted,
+            boot,
+            persist_refusal,
+        }
+    })
 }
 
 fn check_expr_reason(
@@ -356,14 +390,16 @@ fn check_expr_reason_inner(
     location: Option<NodeLocation>,
     visiting: &mut BTreeSet<u32>,
 ) -> Option<Reason> {
-    if let Some(resource) = first_resource_read(plan, code) {
+    // A resource refusal takes precedence even if a mutation is read first.
+    let reads = crate::active::walk(plan, vec![code]);
+    if let Some(i) = reads.iter().find(|i| crate::active::reads_resource(i.op)) {
         return Some(Reason::Resource {
-            resource: authored_name(plan.str(plan.resources[resource as usize].name)),
+            resource: authored_name(plan.str(plan.resources[i.args[0] as usize].name)),
         });
     }
-    if let Some(mutation) = first_mutation_read(plan, code) {
+    if let Some(i) = reads.iter().find(|i| crate::active::reads_mutation(i.op)) {
         return Some(Reason::Mutation {
-            mutation: authored_name(plan.str(plan.mutations[mutation as usize].name)),
+            mutation: authored_name(plan.str(plan.mutations[i.args[0] as usize].name)),
         });
     }
     for slot in crate::active::access(plan, code, Opcode::LoadSlot)
@@ -426,7 +462,7 @@ fn check_expr_reason_inner(
 
 fn active_timer_task(plan: &Plan, snap: &DevStyleSnapshot) -> Option<Option<String>> {
     let mut best: Option<(f64, String)> = None;
-    for timer in &plan.timers {
+    for timer in plan.timers.iter() {
         if timer.change {
             continue;
         }
@@ -529,46 +565,24 @@ pub(crate) fn prove(
             why: "route redirect",
         });
     }
-    let persisted = persist_tainted_slots(plan);
-    let boot_written = post_boot_written_slots(plan, &BTreeSet::new(), &persisted);
+    let Invariants {
+        persisted,
+        boot,
+        persist_refusal,
+    } = invariants(plan);
     for guard in plan
         .route_guards
         .iter()
         .filter(|g| g.route.0 as usize == selected_route)
     {
         if let Some(reason) =
-            check_expr_reason(plan, guard.predicate, None, &persisted, &boot_written, None)
+            check_expr_reason(plan, guard.predicate, None, persisted, &boot.slots, None)
         {
             return Proof::Refused(reason);
         }
     }
-    if !persisted.is_empty() {
-        for r in &plan.resources {
-            for code in crate::active::resource_inputs(plan, r) {
-                if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
-                    .into_iter()
-                    .find(|id| persisted.contains(id))
-                {
-                    return Proof::Refused(Reason::Slot {
-                        slot: authored_name(plan.str(plan.slots[slot as usize].name)),
-                        why: SlotReason::Persist,
-                    });
-                }
-            }
-        }
-        for t in &plan.timers {
-            for code in [t.gate, t.key] {
-                if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
-                    .into_iter()
-                    .find(|id| persisted.contains(id))
-                {
-                    return Proof::Refused(Reason::Slot {
-                        slot: authored_name(plan.str(plan.slots[slot as usize].name)),
-                        why: SlotReason::Persist,
-                    });
-                }
-            }
-        }
+    if let Some(reason) = persist_refusal {
+        return Proof::Refused(reason.clone());
     }
     let owned_runner;
     let runner = match booted {
@@ -617,19 +631,30 @@ pub(crate) fn prove(
             active_arms.insert(arm);
         }
     }
-    let written = post_boot_written_slots(plan, &visible_sites, &persisted);
+    let mut handlers = visible_sites
+        .iter()
+        .flat_map(|&site| plan.node(site).handlers.iter())
+        .map(|id| plan.handler(id))
+        .filter(|h| h.event != EventKind::Navigate && !boot.actions.contains(&h.action.0))
+        .map(|h| h.action.0)
+        .peekable();
+    let extended = handlers
+        .peek()
+        .is_some()
+        .then(|| extend_written(plan, persisted, boot.clone(), handlers).slots);
+    let written = extended.as_ref().unwrap_or(&boot.slots);
     for id in visible_nodes {
         let site = runner.view_site(id).unwrap();
         let row = plan.node(site);
         let node = runner.view_node(id).unwrap();
-        let arm = crate::projection::enclosing_arm(plan, site);
+        let arm = row.arm;
         for binding in row.bindings.iter().map(|b| plan.binding(b)) {
             if let Some(reason) = check_expr_reason(
                 plan,
                 binding.expr,
                 arm,
-                &persisted,
-                &written,
+                persisted,
+                written,
                 Some(node_location(site, map, app)),
             ) {
                 return Proof::Refused(reason);
@@ -649,11 +674,8 @@ pub(crate) fn prove(
                 });
             }
         }
-        if let Some(href) = node.props.str(PropId::Href) {
-            let target = href.split('#').next().unwrap();
-            if target.starts_with('/') && !target.starts_with("//") {
-                targets.insert(target.to_string());
-            }
+        if let Some(target) = crate::routes::local_target(plan, node.props.str(PropId::Href)) {
+            targets.insert(target.to_string());
         }
     }
     for region in &plan.regions {
@@ -663,10 +685,10 @@ pub(crate) fn prove(
             && region.arm.is_none_or(|arm| active_arms.contains(&arm))
         {
             let location = region.parent.map(|site| node_location(site, map, app));
-            let arm = crate::projection::enclosing_region_arm(plan, region);
+            let arm = region.arm;
             for code in [region.subject, region.key] {
                 if let Some(reason) =
-                    check_expr_reason(plan, code, arm, &persisted, &written, location.clone())
+                    check_expr_reason(plan, code, arm, persisted, written, location.clone())
                 {
                     return Proof::Refused(reason);
                 }

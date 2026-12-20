@@ -2,23 +2,18 @@
 //! (ECMA-262 Number::toString), which the runner's `toString`, template
 //! interpolation and the compiler's constant folding all print.
 //!
-//! The digits are the shortest that read back as the value, as [`Shortest`]
+//! The digits are the shortest that read back as the value, as [`crate::Shortest`]
 //! finds them. Of two equally near shortest forms ECMA-262 takes the one
 //! whose last digit is even, where core's printer may take the other
 //! (`1469358899709795.25` prints `…795.2` in JavaScript, `…795.3` in Rust);
-//! that choice is made here, exactly. Found by the Lean semantics'
-//! differential run (semantics/README.md).
+//! that choice is made directly during shortest-digit selection.
 
-use crate::{parse_f64, Exponent, Fixed};
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use crate::text::{ascii, push_zeros, shortest_f64_even};
+use alloc::string::String;
 
 /// [`push_js`] into a new string.
 pub fn js(n: f64) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(25);
     push_js(n, &mut out);
     out
 }
@@ -37,29 +32,13 @@ pub fn push_js(n: f64, out: &mut String) {
         out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
         return;
     }
-    // The common case without the formatter: an app's numbers are shown on
-    // boot. Fewer than 16 digits cannot be one of a tie.
-    if (1e-6..1e21).contains(&n.abs()) {
-        let start = out.len();
-        crate::push_text!(out, "{}", crate::Shortest(n));
-        if out[start..].bytes().filter(u8::is_ascii_digit).count() < 16 {
-            return;
-        }
-        out.truncate(start);
-    }
-    let scientific = Exponent(n.abs()).to_string();
-    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
-    let exponent: i32 = exponent.parse().expect("decimal exponent");
-    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() >= 16 {
-        if let Some(even) = even_of_tie(n.abs(), &digits, exponent) {
-            digits = even;
-        }
-    }
     if n < 0.0 {
         out.push('-');
     }
-    layout(&digits, exponent, out);
+    let (raw_digits, exp) = shortest_f64_even(n.abs().to_bits());
+    let mut buf = [0u8; 20];
+    let digits = ascii(raw_digits, &mut buf);
+    layout(digits, exp - 1, out);
 }
 
 /// ECMA-262's layout of `digits × 10^(exponent − len + 1)`.
@@ -68,14 +47,14 @@ fn layout(digits: &str, exponent: i32, out: &mut String) {
     let point = exponent + 1;
     if k <= point && point <= 21 {
         out.push_str(digits);
-        out.extend(core::iter::repeat_n('0', (point - k) as usize));
+        push_zeros(out, (point - k) as usize);
     } else if 0 < point && point <= 21 {
         out.push_str(&digits[..point as usize]);
         out.push('.');
         out.push_str(&digits[point as usize..]);
     } else if -6 < point && point <= 0 {
         out.push_str("0.");
-        out.extend(core::iter::repeat_n('0', (-point) as usize));
+        push_zeros(out, (-point) as usize);
         out.push_str(digits);
     } else {
         out.push_str(&digits[..1]);
@@ -85,74 +64,9 @@ fn layout(digits: &str, exponent: i32, out: &mut String) {
         }
         out.push('e');
         out.push(if exponent < 0 { '-' } else { '+' });
-        out.push_str(&exponent.unsigned_abs().to_string());
+        let mut ebuf = [0u8; 20];
+        out.push_str(ascii(u64::from(exponent.unsigned_abs()), &mut ebuf));
     }
-}
-
-/// `digits` plus `delta` (±1) at its last place, when the length holds.
-fn step(digits: &str, up: bool) -> Option<String> {
-    let mut d: Vec<u8> = digits.bytes().collect();
-    let mut i = d.len();
-    loop {
-        if i == 0 {
-            return None;
-        }
-        i -= 1;
-        match (up, d[i]) {
-            (true, b'9') => d[i] = b'0',
-            (true, c) => {
-                d[i] = c + 1;
-                break;
-            }
-            (false, b'0') => d[i] = b'9',
-            (false, c) => {
-                d[i] = c - 1;
-                break;
-            }
-        }
-    }
-    (d[0] != b'0').then(|| String::from_utf8(d).expect("ascii"))
-}
-
-/// The exact decimal value of a positive double as (significant digits
-/// without trailing zeros, exponent of the first).
-fn exact(v: f64) -> (String, i32) {
-    // 1074 fractional digits hold every double exactly.
-    let text = Fixed(v, 1100).to_string();
-    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
-    let int = int.trim_start_matches('0');
-    if int.is_empty() {
-        let lead = frac.len() - frac.trim_start_matches('0').len();
-        let digits = frac.trim_start_matches('0').trim_end_matches('0');
-        (digits.to_string(), -(lead as i32) - 1)
-    } else {
-        let all = format!("{int}{frac}");
-        (all.trim_end_matches('0').to_string(), int.len() as i32 - 1)
-    }
-}
-
-/// The even shortest form, when `digits` (odd) and a neighbour of the same
-/// length both read back as `v` and `v` lies exactly halfway between them.
-fn even_of_tie(v: f64, digits: &str, exponent: i32) -> Option<String> {
-    if digits.as_bytes()[digits.len() - 1].is_multiple_of(2) {
-        return None;
-    }
-    for up in [false, true] {
-        let Some(other) = step(digits, up) else {
-            continue;
-        };
-        let text = format!("{}.{}e{exponent}", &other[..1], &other[1..]);
-        if parse_f64(&text) != Ok(v) {
-            continue;
-        }
-        // The midpoint: the lower of the two followed by a 5.
-        let lower = if up { digits } else { &other };
-        let mid = format!("{lower}5");
-        if exact(v) == (mid, exponent) {
-            return Some(other);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -190,5 +104,83 @@ mod tests {
         ] {
             assert_eq!(js(f64::from_bits(bits)), text);
         }
+    }
+
+    #[test]
+    fn javascript_numbers_roundtrip_across_ranges() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut samples = alloc::vec![
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            5e-324,
+            1e-308,
+            1e-6,
+            9.999999999999999e-7,
+            1e20,
+            9.999999999999999e20,
+            1e21,
+            (1u64 << 53) as f64,
+            ((1u64 << 53) + 2) as f64,
+        ];
+        // Powers of two and their immediate neighbours.
+        for exp in -1074i32..=1023 {
+            let v = if exp < -1022 {
+                f64::from_bits(1u64 << (exp + 1074))
+            } else {
+                f64::from_bits(((exp + 1023) as u64) << 52)
+            };
+            samples.push(v);
+            if v.to_bits() > 1 {
+                samples.push(f64::from_bits(v.to_bits() - 1));
+            }
+            if v.to_bits() < f64::MAX.to_bits() {
+                samples.push(f64::from_bits(v.to_bits() + 1));
+            }
+        }
+        // Sample short runs near powers of two at several decimal scales.
+        for e in -20i32..=55 {
+            let base = if e >= 0 {
+                (1u64 << 52) as f64 * (1u64 << (e.min(50) as u32)) as f64
+            } else {
+                1.0 / (1u64 << ((-e) as u32)) as f64
+            };
+            let b = base.to_bits();
+            for off in 0..8u64 {
+                let candidate = f64::from_bits(b.wrapping_add(off * 17));
+                if candidate.is_finite() {
+                    samples.push(candidate);
+                }
+            }
+        }
+        for _ in 0..2000 {
+            let v = f64::from_bits(next());
+            if v.is_finite() {
+                samples.push(v);
+            }
+        }
+        crate::tests::par(&samples, |&v| {
+            let s = js(v);
+            let parsed = s
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("failed on {v:e} -> {s}: {e}"));
+            assert_eq!(crate::parse_f64(&s).unwrap().to_bits(), parsed.to_bits());
+            if v == 0.0 {
+                assert_eq!(s, "0");
+            } else {
+                assert_eq!(
+                    parsed.to_bits(),
+                    v.to_bits(),
+                    "roundtrip mismatch for {v:e}: {s}"
+                );
+                assert!(!s.ends_with(".0"), "spurious trailing .0 for {v:e}: {s}");
+            }
+        });
     }
 }

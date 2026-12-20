@@ -30,6 +30,7 @@ fn compact_intrinsic_key_round_trips_all_solvers_and_extremes() {
                         epoch: Epoch(42),
                         env: EnvRevision(7),
                         percent_basis: [b0, b1],
+                        orthogonal_flow: b1.is_some(),
                         stretch_fit: [None; 2],
                         definite_block: db,
                         ignore_preferred_inline_size: b0.is_some(),
@@ -219,4 +220,74 @@ fn check_rollback_slots(stretch_fit: [Option<LayoutUnit>; 2]) {
     drop(cache);
     arena.release_queue().drain(usize::MAX);
     assert_eq!(arena.fragment_count(), 0);
+}
+
+#[test]
+fn evict_epochs_releases_empty_overflow_and_intrinsic_boxes() {
+    let arena = FragmentArena::default();
+    let mut cache = NodeCache::new(&arena, NodeKey::default());
+    for i in 0..4 {
+        let space = arena.intern_space(
+            &ConstraintSpace {
+                available: [
+                    Available::Definite(LayoutUnit::from_raw(100 + i)),
+                    Available::MaxContent,
+                ],
+                ..Default::default()
+            },
+            &SubtreeDeps::default(),
+        );
+        let id = arena.insert(Fragment {
+            key: (space, Epoch(1)),
+            ..Default::default()
+        });
+        cache.store(crate::Solver::Block, CacheKind::Layout, id);
+        cache.store(crate::Solver::Block, CacheKind::Measure, id);
+        arena.release(id);
+        arena.release_space(space);
+    }
+    for i in 0..3 {
+        cache.store_intrinsic(
+            crate::Solver::Flex,
+            IntrinsicInput {
+                epoch: Epoch(1),
+                definite_block: Some(LayoutUnit::from_raw(50 + i)),
+                ..Default::default()
+            },
+            MinMaxSizes::default(),
+        );
+    }
+    assert!(cache.overflow.as_deref().is_some_and(|o| o.full.is_some()));
+    assert!(cache
+        .intrinsics
+        .as_deref()
+        .is_some_and(|i| i.overflow.is_some()));
+
+    cache.evict_older_epochs(Epoch(2));
+    assert!(
+        cache.overflow.is_none(),
+        "empty overflow box must be dropped"
+    );
+    assert!(
+        cache.intrinsics.is_none(),
+        "empty intrinsic box must be dropped"
+    );
+    drop(cache);
+    arena.release_queue().drain(usize::MAX);
+    assert_eq!(arena.fragment_count(), 0);
+}
+
+#[test]
+fn draining_the_last_release_frees_an_oversized_queue() {
+    let mut pending = Pending::default();
+    for i in 0..=QUEUED {
+        pending.push_back(Release::Fragment(FragmentId(i as u32)));
+    }
+    for i in 0..=QUEUED {
+        let Some(Release::Fragment(id)) = pending.pop_front() else {
+            panic!("missing release {i}");
+        };
+        assert_eq!(id, FragmentId(i as u32));
+    }
+    assert!(pending.first.capacity() <= 256);
 }

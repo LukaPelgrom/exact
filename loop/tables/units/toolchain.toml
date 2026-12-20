@@ -1,5 +1,3 @@
-# The rise from 164 buys the concurrent-install checks: two threads and two bootstrap
-# processes installing one pin, live and crashed stages, and 32 trees created at once.
 check = "cargo test -p exact-toolchain"
 measured_ms = 615
 budget_ms = 1300
@@ -11,4 +9,4 @@ package = "exact-toolchain"
 
 paths = ["toolchain"]
 
-reason = "Archive hashes, full manifests, cache reuse and retained refusal seeds use a real loopback origin; packaging and the empty-machine reading are hourly."
+reason = "The gate checks archives, cache reuse, concurrent installs and refusal seeds. It tests one crash image and one injected failure for each origin transition. The full matrix runs hourly."

@@ -87,7 +87,7 @@ impl Engine {
         let now = self.sample_time();
         let running = self.slots.get(&key).and_then(Slot::running).cloned();
         let current = match &running {
-            Some(r) => Arc::new(track.from.lerp(&track.target, r.sample(now).value.x)),
+            Some(r) => Arc::new(track.from.lerp(&track.target, r.sample_value(now).0.x)),
             None => track.target.clone(),
         };
         let declaration = self
@@ -144,7 +144,7 @@ impl Engine {
         if curve.pending.is_some() {
             self.pending.insert(key);
         }
-        let presented = curve.sample(now).value;
+        let presented = curve.sample_value(now).0;
         self.keep(
             key,
             Slot {

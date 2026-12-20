@@ -1,5 +1,8 @@
 use exact_layout::*;
 
+#[path = "support/allocations.rs"]
+mod allocations;
+
 struct Parent {
     stage: u8,
 }
@@ -311,4 +314,44 @@ fn dropped_jobs_transfer_their_references_to_the_host_until_its_last_poll() {
     held[0].0.release(held[0].1);
     while held[0].0.release_queue().drain(32) != 0 {}
     assert_eq!(held[0].0.fragment_count(), 0);
+}
+
+#[test]
+fn isolated_replay_keeps_intrinsic_measure_and_layout_answers_in_order() {
+    let (mut job, root, child) = setup();
+    let roots = [(root, ConstraintSpace::default(), Solver::Flex)];
+    let revalidate = |job: &mut LayoutJob| {
+        let slices = LayoutCheckpoints::default();
+        let mut task = job.txn_revalidate_roots(&roots, &slices);
+        loop {
+            if let std::task::Poll::Ready(result) = slices.poll(task.as_mut(), &mut Budget::new(1))
+            {
+                return result.unwrap();
+            }
+        }
+    };
+    job.begin_txn();
+    job.txn_set_text(child, "peach".into());
+    assert_eq!(revalidate(&mut job).full_roots, 1);
+    while !job.commit_txn(&mut Budget::new(1)) {}
+    let before = job.state_text();
+    job.begin_txn();
+    job.txn_set_text(child, "melon".into());
+    assert_eq!(revalidate(&mut job).short_circuits, 1);
+    let mut warm_allocations = 0;
+    for text in ["apple", "grape", "lemon"] {
+        job.txn_set_text(child, text.into());
+        let (out, count, ..) = allocations::measure(|| revalidate(&mut job));
+        warm_allocations += count;
+        assert_eq!(
+            (out.nodes_revalidated, out.short_circuits, out.full_roots),
+            (1, 1, 0)
+        );
+    }
+    assert!(
+        warm_allocations <= 17,
+        "{warm_allocations} allocations in three warm replays"
+    );
+    while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+    assert_eq!(job.state_text(), before);
 }

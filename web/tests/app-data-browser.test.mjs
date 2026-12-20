@@ -154,6 +154,70 @@ test('the published page calls a local TypeScript helper through a Contract reso
   }
 }, 60000);
 
+test('a nested press during commit preserves the outer TypeScript answer', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-nested-read-'));
+  const browser = await suiteBrowser();
+  try {
+    copyFileSync('apps/hello/app.json', join(app, 'app.json'));
+    writeFileSync(join(app, 'app.ts'), 'export async function read(query: string) { return query + " received" }');
+    writeFileSync(join(app, 'app.contract'), `component App:
+  state query = "a"
+  state tick = 0
+  resource answer = read(query) as shape string else empty()
+  action ask:
+    query = query + "b"
+  action bump:
+    tick = tick + 1
+  view:
+    column:
+      text answer testId="answer"
+      text \`\${tick}\` testId="tick"
+      text query testId="query"
+      button press=ask testId="ask":
+        text "Ask"
+      button press=bump testId="bump":
+        text "Bump"
+`);
+    const page = await publishedPage(app, join(app, 'site'), browser);
+    await page.getByText('a received', {exact: true}).waitFor();
+    const results = await page.evaluate(async () => {
+      const get = id => document.querySelector('[data-testid="' + id + '"]');
+      let refused = 0;
+      const outcomes = [];
+      for (const refuse of [false, true]) {
+        // A synchronous host callback enters a second turn before the first releases its read.
+        Object.defineProperty(get('query'), 'textContent', {
+          configurable: true,
+          set(value) {
+            delete this.textContent;
+            this.textContent = value;
+            if (refuse) Object.defineProperty(get('tick'), 'textContent', {
+              configurable: true,
+              set() {
+                delete this.textContent;
+                refused++;
+                throw Error('refuse nested patch');
+              },
+            });
+            get('bump').click();
+          },
+        });
+        get('ask').click();
+        await new Promise(requestAnimationFrame);
+        outcomes.push(['query', 'tick', 'answer'].map(id => get(id).textContent));
+      }
+      return {outcomes, refused};
+    });
+    expect(results).toEqual({
+      outcomes: [['ab', '1', 'ab received'], ['abb', '1', 'abb received']],
+      refused: 1,
+    });
+  } finally {
+    await browser.close();
+    rmSync(app, {recursive: true, force: true});
+  }
+}, 30000);
+
 test('app source families settle in key order and discard retired answers', async () => {
   const app = mkdtempSync(join(tmpdir(), 'exact-keyed-app-'));
   const site = join(app, 'site');
@@ -492,7 +556,7 @@ component App:
     const page = await browser.newPage();
     await page.goto(server.url.href);
     await page.getByText('original').waitFor();
-    for (const answer of ['error', 'shape', 'updated']) {
+    for (const answer of ['offline', 'shape', 'updated']) {
       await page.getByRole('button', { name: 'Save' }).click();
       await page.getByText(answer, { exact: true }).waitFor();
       expect(await page.getByTestId('saves').textContent()).toBe(answer === 'updated' ? '1' : '0');
@@ -520,7 +584,8 @@ component App:
         } finally { release.resolve(); }
         await view.getByTestId(dependent).filter({hasText:failed}).waitFor({timeout:2000});
         await view.getByRole('button', {name:'Save'}).click();
-        await view.getByText('error', {exact:true}).waitFor();
+        const code = independent === 'package' ? 'offline' : 'error';
+        await view.getByText(code, {exact:true}).waitFor();
         if (independent === 'package') {
           for (const expected of ['shape', 'updated']) {
             await view.getByRole('button', {name:'Save'}).click();
@@ -585,6 +650,7 @@ export async function countLetters(text: string) {
     delete env.TEST_LETTER;
     const page = await publishedPage(app, site, browser, env);
     const answer = page.getByTestId('answer');
+    expect(readFileSync(join(site, 'exact-app-modules/index.mjs'), 'utf8')).not.toContain('indexedDB');
     await answer.filter({ hasText: /^6$/ }).waitFor();
     await page.getByRole('button', { name: 'Again' }).click();
     await answer.filter({ hasText: /^7$/ }).waitFor();
@@ -729,6 +795,7 @@ test('a hidden file picker sends typed metadata and saves via its app host', asy
       await page.getByRole('button', { name: 'Attach' }).click();
       await (await chooser).setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('memo') });
     }
+    expect(readFileSync(join(site, 'index.html'), 'utf8').includes('dataTransfer')).toBe(false);
     await pick('retired.txt');
     const toggle = page.getByRole('button', { name: 'Toggle picker' });
     await toggle.click();
@@ -740,6 +807,94 @@ test('a hidden file picker sends typed metadata and saves via its app host', asy
     await page.getByText('memo.txt text/plain').waitFor();
     await page.waitForFunction(() => window.saved);
     expect(await page.evaluate(() => window.saved)).toEqual([['picked', 'memo.txt']]);
+  } finally {
+    await browser?.close();
+    rmSync(app, { recursive: true, force: true });
+  }
+}, 30000);
+
+test('a file drop reaches only the nearest mounted receiver when the picker loads', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-drop-'));
+  const site = join(app, 'site');
+  let browser;
+  try {
+    mkdirSync(join(app, 'modules/web'), { recursive: true });
+    writeFileSync(join(app, 'modules/web/index.mjs'), `await new Promise(resolve => window.enablePicker = resolve);
+    export function implementation() {
+      const files = new Map();
+      window.picked = [];
+      return {
+        pickFiles: list => Array.from(list, f => {
+          const path = 'doc:/' + (files.size + 1);
+          files.set(path, f);
+          window.picked.push(f.name);
+          return { path, name: f.name, type: f.type, size: f.size };
+        }),
+        saveFile: (path, name) => (window.saved ??= []).push([files.get(path).name, files.get(path).size, name]),
+      }
+    }`);
+    writeFileSync(join(app, 'app.json'), JSON.stringify({ app: { id: 'dev.example.drop', name: 'Drop' }, modules: ['app-sources'] }));
+    writeFileSync(join(app, 'app.contract'), `component App:
+  state result = ""
+  state shown = true
+  action toggle:
+    shown = !shown
+  action got(zone: string, e: DragEvent):
+    let detail = zone + " " + e.files.join(",") + " " + e.types.join(",") + " " + e.offsetX.toString() + "," + e.offsetY.toString()
+    result = detail + " " + e.clientX.toString() + "," + e.clientY.toString() + (e.shiftKey && !e.ctrlKey && e.altKey && !e.metaKey ? " shift-alt" : "")
+    match first(e.files)
+      case some(p)
+        saveFile("files", p, "copy.txt")
+      case none
+  view:
+    column:
+      button "Toggle" height=44 press=toggle
+      if shown:
+        column padding=10 drop=got("outer"):
+          column width=200 height=200 testId="zone" drop=got("inner")
+      text result testId="result"
+`);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, site, browser);
+    const zone = page.getByTestId('zone');
+    const client = await page.context().newCDPSession(page);
+    async function drop(names) {
+      const box = await zone.boundingBox();
+      const x = box.x + 20, y = box.y + 30;
+      const files = names.map(name => join(app, name));
+      for (const path of files) writeFileSync(path, 'memo');
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await client.send('Input.dispatchDragEvent', {
+          type, x, y, modifiers: 9, data: { items: [], files, dragOperationsMask: 1 },
+        });
+      }
+      return [x, y];
+    }
+    await drop(['retired.txt']);
+    const toggle = page.getByRole('button', { name: 'Toggle' });
+    await toggle.click();
+    await zone.waitFor({ state: 'detached' });
+    await toggle.click();
+    await zone.evaluate(node => {
+      for (const type of ['dragover', 'drop']) {
+        node.addEventListener(type, e => { window[type] = e.defaultPrevented; }, { once: true });
+      }
+    });
+    const point = await drop(['memo.txt', 'second.txt']);
+    expect(await page.evaluate(() => [window.dragover, window.drop])).toEqual([true, true]);
+    await page.waitForFunction(() => typeof window.enablePicker === 'function');
+    await page.evaluate(() => window.enablePicker());
+    await page.waitForFunction(() => window.saved);
+    expect(await page.evaluate(() => [window.picked, window.saved])).toEqual([
+      ['memo.txt', 'second.txt'], [['memo.txt', 4, 'copy.txt']],
+    ]);
+    expect(await page.getByTestId('result').textContent()).toBe(`inner doc:/1,doc:/2 Files 20,30 ${point} shift-alt`);
+    expect(await zone.evaluate(node => {
+      const transfer = new DataTransfer();
+      transfer.setData('text/plain', 'a native text edit');
+      return ['dragover', 'drop'].map(type =>
+        node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })));
+    })).toEqual([true, true]);
   } finally {
     await browser?.close();
     rmSync(app, { recursive: true, force: true });
@@ -1033,6 +1188,128 @@ test('the visible row survives scrolling past virtual list padding', async () =>
         return document.elementFromPoint(left + 10, top + 10)?.closest('[role=listitem]')?.textContent === String(i);
       }, index);
     }
+  } finally {
+    await browser?.close();
+    rmSync(app, {recursive: true, force: true});
+  }
+}, 30000);
+
+test('named sources keep bytes and concurrent queue appends through a reload', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-offline-'));
+  const site = join(app, 'site');
+  let browser;
+  try {
+    writeFileSync(join(app, 'app.json'), JSON.stringify({
+      app: { id: 'org.exact.fixture.files', name: 'Notes' },
+      modules: ['app-sources'],
+    }));
+    writeFileSync(join(app, 'app.contract'), `component App:
+  resource answer = offline() as shape string
+  view:
+    text answer testId="answer"
+`);
+    writeFileSync(join(app, 'app.ts'), "export { offline } from './offline.ts'");
+    writeFileSync(join(app, 'offline.ts'), `
+export async function offline() {
+  const { fs } = import.meta.storage
+  const { data, cache } = fs.directories
+  const image = cache + '/attachment'
+  const queue = data + '/queue'
+  const first = !(await fs.readdir(cache)).includes('attachment')
+  if (first) {
+    const bytes = new Uint8Array(80002)
+    bytes[1] = 11
+    const writing = fs.atomicWriteFile(image, bytes.subarray(1, 80001))
+    bytes[1] = 77
+    await writing
+    await fs.writeFile(queue, new Uint8Array([1]))
+    await Promise.all([2, 3].map(n => fs.appendFile(queue, new Uint8Array([n]))))
+  }
+  const saved = new Uint8Array(await fs.readFile(image))
+  const jobs = new Uint8Array(await fs.readFile(queue))
+  try {
+    await fs.writeFile(data + '/../outside', jobs)
+    return 'bad path accepted'
+  } catch {}
+  if (!first) {
+    await fs.rm(image)
+    if ((await fs.readdir(cache)).length !== 0) return 'delete failed'
+  }
+  return [first, saved.length, saved[0], jobs.sort().join('')].join(':')
+}`);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, site, browser);
+    await page.getByTestId('answer').filter({ hasText: /^true:80000:11:123$/ }).waitFor();
+    await page.reload();
+    await page.getByTestId('answer').filter({ hasText: /^false:80000:11:123$/ }).waitFor();
+    // Reuse the same browser origin and tab with a different app identity.
+    writeFileSync(join(app, 'app.json'), JSON.stringify({
+      app: { id: 'org.exact.fixture.other', name: 'Other' },
+      modules: ['app-sources'],
+    }));
+    writeFileSync(join(app, 'offline.ts'), `
+export async function offline() {
+  const { fs } = import.meta.storage
+  return (await fs.readdir(fs.directories.data)).length ? 'wrong app' : 'empty'
+}`);
+    rmSync(site, { recursive: true });
+    const build = Bun.spawnSync([webPublisher(process.env.EXACT_BIN), '--static-web', 'build', app, '--out', site]);
+    expect(build.exitCode, build.stdout.toString() + build.stderr.toString()).toBe(0);
+    await page.reload();
+    await page.getByTestId('answer').filter({ hasText: /^empty$/ }).waitFor();
+  } finally {
+    await browser?.close();
+    rmSync(app, { recursive: true, force: true });
+  }
+}, 30000);
+
+test('a pull at the scroll origin refreshes once and waits for the app to finish', async () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-refresh-'));
+  let browser;
+  try {
+    copyFileSync('apps/hello/app.json', join(app, 'app.json'));
+    writeFileSync(join(app, 'app.contract'), `component App:
+  state busy = false
+  state count = 0
+  action reload:
+    count = count + 1
+    busy = true
+  action done:
+    busy = false
+  view:
+    column:
+      scroll refresh=reload refreshing=busy height=200:
+        text \`Refresh \${count}\` height=500
+      button "Done" press=done
+`);
+    browser = await suiteBrowser();
+    const page = await publishedPage(app, join(app, 'site'), browser);
+    const list = page.locator('[data-exact-refreshing]');
+    const pull = (dy, options = {}) => list.evaluate((el, {dy, dx = 0, y = 0, cancel = false}) => {
+      el.scrollTop = y;
+      if (el.scrollTop !== y) throw Error('fixture does not scroll');
+      const target = el.firstElementChild;
+      function send(name, x, y) {
+        const touch = new Touch({identifier: 2, target, clientX: x, clientY: y});
+        const touches = name === 'touchstart' || name === 'touchmove' ? [touch] : [];
+        target.dispatchEvent(new TouchEvent(name, {bubbles: true, cancelable: true, touches, changedTouches: [touch]}));
+      }
+      send('touchstart', 20, 20);
+      send('touchmove', 20 + dx, 20 + dy);
+      send(cancel ? 'touchcancel' : 'touchend', 20 + dx, 20 + dy);
+    }, {dy, ...options});
+    await pull(100, {y: 50});
+    await pull(100, {dx: 140});
+    await pull(20);
+    await pull(100, {cancel: true});
+    expect(await list.textContent()).toBe('Refresh 0');
+    await pull(100);
+    await pull(100);
+    expect(await list.textContent()).toBe('Refresh 1');
+    expect(await list.getAttribute('data-exact-refreshing')).toBe('true');
+    await page.getByText('Done').click();
+    await pull(100);
+    expect(await list.textContent()).toBe('Refresh 2');
   } finally {
     await browser?.close();
     rmSync(app, {recursive: true, force: true});

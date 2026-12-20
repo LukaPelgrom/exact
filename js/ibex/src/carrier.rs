@@ -8,14 +8,15 @@
 use crate::{verify_ibc_bytes, CachedEntry, IbexEngine};
 use exact_engine_api::{Call, CallFailure, CallFailureKind, Reply};
 use exact_js_api::{BytecodeFormat, CallSignature, CompiledModule, EngineConfig, RuntimeFault};
-use exact_js_value::PlanShapes;
+use exact_js_value::{PlanShapes, Shape};
 use exact_plan::{Plan, TypesId};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-mod local;
+pub(crate) mod local;
 pub use local::{LocalCall, LocalRequest};
 
 struct SourceSpec {
@@ -23,16 +24,20 @@ struct SourceSpec {
     signature: CallSignature,
 }
 
+type LocalAllowedMap = BTreeMap<String, (Option<Shape>, Shape)>;
+
 /// Session-owned precompiled `.ibc` carrier answering typed [`Plan`] app calls.
 pub struct IbexAppCarrier {
     plan: Plan,
-    bytecode: CompiledModule,
+    pub(crate) bytecode: Rc<CompiledModule>,
     sources: BTreeMap<String, SourceSpec>,
     engine: IbexEngine,
     /// What local calls keep of the module between them: its realm template, or the decision
     /// to evaluate it for each call. `engine` keeps its own, because a local call's realm has
     /// the turn host's capability slot and a synchronous call's has none.
     local_cache: Cell<Option<CachedEntry>>,
+    local_allowed: OnceCell<Rc<LocalAllowedMap>>,
+    local_shell: OnceCell<Rc<RefCell<Option<ibex_vm::Vm>>>>,
     retire_replacements: usize,
 }
 
@@ -90,10 +95,12 @@ impl IbexAppCarrier {
         };
         Ok(Self {
             plan,
-            bytecode,
+            bytecode: Rc::new(bytecode),
             sources,
             engine,
             local_cache: Cell::new(None),
+            local_allowed: OnceCell::new(),
+            local_shell: OnceCell::new(),
             retire_replacements: 0,
         })
     }
@@ -139,12 +146,30 @@ impl IbexAppCarrier {
     /// replace, so what they kept of the module is dropped.
     pub fn engine_mut(&mut self) -> &mut IbexEngine {
         self.local_cache.set(None);
+        // Pending calls have weak references to the old pool. They may finish
+        // after the replacement engine has captured a different template.
+        self.local_shell.take();
         &mut self.engine
+    }
+
+    /// Release idle VM shells held by this carrier while keeping cached `RealmTemplate`s warm.
+    pub fn release_idle_vm(&mut self) -> bool {
+        let released_main = self.engine.release_idle_vm();
+        let released_local = self
+            .local_shell
+            .get()
+            .is_some_and(|slot| slot.borrow_mut().take().is_some());
+        released_main || released_local
     }
 
     /// Names of declared app sources served by this carrier.
     pub fn source_names(&self) -> impl Iterator<Item = &str> {
         self.sources.keys().map(String::as_str)
+    }
+
+    /// Access the decoded plan governing this carrier.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     /// Execute one app source call from canonical encoded `exact_plan::Value::List` bytes.
@@ -167,7 +192,7 @@ impl IbexAppCarrier {
         }
         // A shape failure reaches the session door as an invalid plan value so it spends the ticket.
         let outcome = self.engine.exec_rooted(
-            &self.bytecode,
+            crate::ModuleRef::Carrier(&self.bytecode),
             source_name,
             crate::ArgsInput::ValidatedBytes(args_bytes),
             Some(&source.signature),
@@ -260,5 +285,68 @@ impl Drop for IbexCarrierWorker {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_js_api::{CallSignature, JsEngine};
+    use exact_js_value::Shape;
+    use exact_plan::{builder::PlanBuilder, TypeKind, Value};
+
+    #[test]
+    fn carrier_bound_cache_isolates_foreign_stateless_calls() {
+        let mod_a = ibex_compile::compile_module_with_exports(
+            "export function ping() { return 11; }",
+            &ibex_compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let mod_b = ibex_compile::compile_module_with_exports(
+            "export function ping() { return 22; }",
+            &ibex_compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let mut pb = PlanBuilder::new(0, 0);
+        let num = pb.primitive(TypeKind::Number);
+        pb.source("ping", &[], num);
+        let plan = pb.finish().unwrap();
+        let mut carrier =
+            IbexAppCarrier::from_plan(plan.clone(), mod_a, EngineConfig::default()).unwrap();
+        let empty = Value::list(Vec::new()).to_bytes();
+        let (r1, _) = carrier.invoke_bytes("ping", &empty).unwrap();
+        assert!(carrier.release_idle_vm());
+        assert_eq!(carrier.invoke_bytes("ping", &empty).unwrap().0, r1);
+        assert_eq!(carrier.engine().template_captures(), 1);
+        let sig = CallSignature {
+            args: vec![],
+            result: Some(Shape::Number),
+        };
+        let foreign_mod = exact_js_api::CompiledModule {
+            name: "b.js".into(),
+            format: exact_js_api::BytecodeFormat::Ibex,
+            bytes: mod_b,
+        };
+        let foreign = carrier
+            .engine_mut()
+            .call_stateless_bytes(&foreign_mod, "ping", &empty, Some(&sig))
+            .unwrap();
+        let (r2, _) = carrier.invoke_bytes("ping", &empty).unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!(r1, Value::Number(11.0).to_bytes());
+        assert_eq!(foreign.value_bytes, Value::Number(22.0).to_bytes());
+
+        let mut other =
+            IbexAppCarrier::from_plan(plan, foreign_mod.bytes, EngineConfig::default()).unwrap();
+        assert_eq!(
+            other.invoke_bytes("ping", &empty).unwrap().0,
+            foreign.value_bytes
+        );
+        std::mem::swap(carrier.engine_mut(), other.engine_mut());
+        assert_eq!(carrier.invoke_bytes("ping", &empty).unwrap().0, r1);
+        assert_eq!(
+            other.invoke_bytes("ping", &empty).unwrap().0,
+            foreign.value_bytes
+        );
     }
 }

@@ -15,6 +15,10 @@ mod indexed;
 mod line_clamp;
 #[path = "support/line_height.rs"]
 mod line_height;
+#[path = "support/live_font.rs"]
+mod live_font;
+#[path = "support/width.rs"]
+mod width;
 
 const VIEWPORT: Viewport = Viewport {
     width: 390.,
@@ -161,6 +165,10 @@ fn fractional_percent_meter_beside_conditional_width_loop_works_in_generated_pro
         assert!((width - expected).abs() <= 1. / 64., "{button}: {width}");
     }
 }
+
+#[cfg(exact_native)]
+#[path = "support/text_selection.rs"]
+mod text_selection;
 
 #[test]
 fn route_text_colour_tracks_the_selected_tab() {
@@ -1104,6 +1112,9 @@ fn delivered_tab_descriptions_keep_their_indent() {
     );
 }
 
+#[path = "support/outline.rs"]
+mod outline;
+
 #[test]
 fn each_selected_entry_agrees_and_its_absence_refuses_at_admission() {
     let mut failures = vec![];
@@ -1200,10 +1211,16 @@ fn each_selected_entry_agrees_and_its_absence_refuses_at_admission() {
             compare(&mut bits, &mut failures);
         }};
     }
+    pair!(
+        "outline",
+        outline::ROW,
+        "style.outline_style",
+        "regions.arm-bindings"
+    );
     pair!("columns", CARRIED, "prop.disabled");
     pair!("schedule", SCHEDULED, "send.schedule-unlinked");
-    pair!("state", STATEFUL, "evaluator.unlinked");
-    pair!("styles", STYLED, "style.unlinked");
+    pair!("state", STATEFUL, "evaluator.unlinked", "layout.text-root");
+    pair!("styles", STYLED, "style.unlinked", "layout.text-root");
     pair!("binding", BOUND_STYLE, "style-binding.computed");
     pair!("root-font", ROOT_FONT, "command.setRootFontSize");
     pair!("paint", MOUNTED_STYLE, "paint.unlinked");
@@ -1226,6 +1243,7 @@ fn each_selected_entry_agrees_and_its_absence_refuses_at_admission() {
     assert_eq!(
         bits,
         u32::from(u8::MAX)
+            | outline::ROW
             | HIDDEN_TEXT
             | ROOT_FONT
             | LISTS

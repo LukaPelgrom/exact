@@ -2,7 +2,7 @@ check = "cargo test -p exact-apple-tool --test account_origin -- --ignored --noc
 measured_ms = 120000
 budget_ms = 600000
 
-builds = "Builds the account-origin unit's Rust archive through the device recipe's wrapper snapshot in the row's own compiler directory, and links the account fixture and Hello as Simulator release apps under private names."
+builds = "Builds the account-origin unit's Rust archive through the device recipe's wrapper snapshot in the row's own compiler directory, and links the account fixture for development and release and Hello for release under private Simulator names."
 
 prebuilt = ["cache:apple-simulator"]
 exclusive = ["cache:apple-account-origin"]
@@ -16,4 +16,4 @@ paths = ["apple/account-origin", "apple/auth", "apple/tool/src/build/account_ori
 
 requires = ["xcrun --sdk iphonesimulator --show-sdk-path"]
 
-reason = "Links the account fixture, whose plan declares an account partition and whose manifest signs in, and Hello, for the iOS Simulator: the linker refuses any duplicate or unresolved symbol; the account app takes its origin from the account-origin archive alone, with neither the origin nor the sign-in archive beside it, and its live symbols hold the account origin's and account view's entries and no origin view entry; Hello takes no account-origin archive and holds none of its symbols (P9)."
+reason = "The Simulator link rejects duplicate or unresolved symbols. The account fixture takes its origin from the account-origin archive alone and links only its own view entries. The development build must publish Info.plist and hello.sites and link the account view’s site installer. Hello takes no account-origin archive and holds none of its symbols (P9)."

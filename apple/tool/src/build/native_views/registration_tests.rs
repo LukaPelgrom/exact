@@ -87,7 +87,15 @@ extension ExactSDKHost: ModuleServiceLifetime {}
     }
     let url = appProtocolRoute("orders://42", recipients:1)
     precondition(url == "/" + CommandLine.arguments[1] + "/orders%3A%2F%2F42")
-    AppModuleHost.detach(from: owner)
+    var activeModules = 0
+    manager.forEachModule { _ in activeModules += 1 }
+    precondition(activeModules == CommandLine.arguments.count - 2)
+    var visits = 0
+    manager.forEachModule { _ in
+      visits += 1
+      AppModuleHost.detach(from: owner)
+    }
+    precondition(visits == 1 && AppModuleHost.attached(to: owner) == nil)
     print("linked")
   }
 }
@@ -129,7 +137,7 @@ fn seeded_relink_adds_and_removes_providers_against_the_same_host_object() {
             sdk: &sdk,
             sdk_name: "macosx",
             triple,
-            clipboard: false,
+            has_exact_modules: false,
         };
         let mut sources = vec![];
         let links = providers.attach_development(&ctx, &mut sources).unwrap();
@@ -193,7 +201,7 @@ fn clipboard_writer_keeps_providers_private_to_registration() {
         sdk: &sdk,
         sdk_name: "macosx",
         triple: "arm64-apple-macos14",
-        clipboard: true,
+        has_exact_modules: true,
     };
     let mut args = vec![];
     let mut link = vec![];
@@ -270,7 +278,7 @@ fn seeded_installed_provider_cannot_import_a_removed_sibling() {
         sdk: &sdk,
         sdk_name: "macosx",
         triple: "arm64-apple-macos14",
-        clipboard: false,
+        has_exact_modules: false,
     };
     let mut template = packages(dir, &["one"], "template");
     template.routes.clear();
@@ -339,4 +347,18 @@ fn seeded_installed_provider_cannot_import_a_removed_sibling() {
             "linked"
         );
     }
+    // With only the built-in writer left, the host still calls the app's route mapper.
+    let empty = packages(dir, &[], "clipboard");
+    let out = dir.join("clipboard");
+    let ctx = Build {
+        out: &out,
+        resources: &out,
+        has_exact_modules: true,
+        ..ctx
+    };
+    let links = empty.attach_installed(&ctx, &public).unwrap();
+    assert_eq!(
+        links,
+        [out.join("ExactRegistration.o").display().to_string()]
+    );
 }

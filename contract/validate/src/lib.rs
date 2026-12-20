@@ -424,7 +424,11 @@ fn eval_ast_expr(arena: &mut DagArena, ctx: &AstCtx<'_>, expr: &Expr) -> Result<
                     TemplatePart::Text(s) => arena.mk(DagNode::Str(s.clone())),
                     TemplatePart::Expr(e) => {
                         let v = eval_ast_expr(arena, ctx, e)?;
-                        arena.mk(DagNode::StdlibCall(Stdlib::ToString as u8, vec![v]))
+                        if ctx.is_str(arena, v) {
+                            v
+                        } else {
+                            arena.mk(DagNode::StdlibCall(Stdlib::ToString as u8, vec![v]))
+                        }
                     }
                 };
                 acc = Some(acc.map_or(piece, |prev| arena.mk(DagNode::Concat(prev, piece))));

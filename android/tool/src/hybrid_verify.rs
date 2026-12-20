@@ -11,15 +11,16 @@
 
 mod jni;
 use crate::build::linked_symbols;
-use crate::game::{self, GAME_MANIFEST, PLATFORM};
+use crate::game::{self, PLATFORM};
 use crate::sdk::{run, Sdk};
-use crate::verify::{
-    self, directory_in_range, elf, entry, half, launchable, native_extraction, signature,
+use crate::verify::{self, elf, entry, half, launchable, native_extraction, signature};
+use crate::world_table::{
+    parse_worlds_value, resolve_world, world_stem, Baker, WorldPackage, WorldSpec,
 };
-use crate::world_table::parse_app_worlds;
 use crate::{Result, TARGET_SDK};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 const HYBRID_LIB: &str = "lib/arm64-v8a/libexact_android.so";
@@ -37,6 +38,7 @@ const BUNDLED_ASSET_PREFIX: &str = "assets/app_assets/";
 const HYBRID_MAX_CORE_ENTRIES: usize = 16;
 /// Maximum total ZIP entries in a hybrid APK, including resources and assets.
 const HYBRID_MAX_ENTRIES: usize = 512;
+const INVALID_ZIP: &str = "hybrid APK ZIP directory is malformed; rebuild the APK";
 const BUNDLED_IMAGE_EXTS: [&str; 8] = [
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif",
 ];
@@ -72,46 +74,13 @@ const HYBRID_ACTIVITY: &str = "exact.android.ExactActivity";
 const HYBRID_MIN_SDK: u32 = 29;
 const WORLD_MIN_SDK: u32 = 33;
 
-struct BuiltInWorld {
-    stem: &'static str,
-    crate_package: &'static str,
-    symbol_prefix: &'static str,
-    uses_world_bake_example: bool,
-}
-
-/// Single authoritative table of all in-tree embedded Android worlds (`P11`, `P15`), shared
-/// between shader-bundle verification and cross-world symbol-isolation checks.
-const BUILT_IN_WORLDS: [BuiltInWorld; 5] = [
-    BuiltInWorld {
-        stem: "plant-life",
-        crate_package: "exact-game-plant-life",
-        symbol_prefix: "exact_game_plant_life::",
-        uses_world_bake_example: true,
-    },
-    BuiltInWorld {
-        stem: "vector-swarm",
-        crate_package: "exact-game-vector-swarm",
-        symbol_prefix: "exact_game_vector_swarm::",
-        uses_world_bake_example: true,
-    },
-    BuiltInWorld {
-        stem: "chronobounce",
-        crate_package: "chronobounce",
-        symbol_prefix: "chronobounce::",
-        uses_world_bake_example: true,
-    },
-    BuiltInWorld {
-        stem: "drift",
-        crate_package: "exact-game-drift",
-        symbol_prefix: "exact_game_drift::",
-        uses_world_bake_example: false,
-    },
-    BuiltInWorld {
-        stem: "greybox",
-        crate_package: "exact-game-greybox",
-        symbol_prefix: "exact_game_greybox::",
-        uses_world_bake_example: false,
-    },
+// In-tree worlds whose symbols reveal a second world in the surface library.
+const BUILT_IN_WORLDS: [&str; 5] = [
+    "exact-game-plant-life",
+    "exact-game-vector-swarm",
+    "chronobounce",
+    "exact-game-drift",
+    "exact-game-greybox",
 ];
 
 /// Options for [`verify_hybrid_apk`].
@@ -146,7 +115,7 @@ pub struct HybridSizes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HybridExpectation {
     pub package: String,
-    pub world: Option<String>,
+    pub world: Option<WorldPackage>,
     pub min_sdk: u32,
     pub allow_cleartext: bool,
 }
@@ -158,16 +127,13 @@ pub(crate) trait HybridTools {
     fn exported(&self, entry_name: &str, library: &[u8]) -> Result<String>;
     fn dynamic_symbols(&self, entry_name: &str, library: &[u8]) -> Result<String>;
     fn unstripped_symbols(&self, label: &str, path: &Path) -> Result<String>;
-    fn verify_shader_bundle(&self, world: &str, entry_name: &str, bytes: &[u8]) -> Result<()>;
-    fn verify_shader_bundle_with_assets(
+    fn verify_shader_bundle(
         &self,
-        world: &str,
+        world: &WorldPackage,
         entry_name: &str,
         bytes: &[u8],
-        _assets: Option<(&str, &[u8])>,
-    ) -> Result<()> {
-        self.verify_shader_bundle(world, entry_name, bytes)
-    }
+        assets: Option<(&str, &[u8])>,
+    ) -> Result<()>;
 }
 
 struct LiveTools<'a> {
@@ -227,13 +193,9 @@ impl HybridTools for LiveTools<'_> {
         linked_symbols(self.sdk, path)
     }
 
-    fn verify_shader_bundle(&self, world: &str, entry_name: &str, bytes: &[u8]) -> Result<()> {
-        self.verify_shader_bundle_with_assets(world, entry_name, bytes, None)
-    }
-
-    fn verify_shader_bundle_with_assets(
+    fn verify_shader_bundle(
         &self,
-        world: &str,
+        world: &WorldPackage,
         entry_name: &str,
         bytes: &[u8],
         assets: Option<(&str, &[u8])>,
@@ -242,43 +204,15 @@ impl HybridTools for LiveTools<'_> {
             .workspace
             .ok_or("world verification needs a source checkout")?;
         let path = self.extract(entry_name, bytes)?;
-        if let Some(spec) = BUILT_IN_WORLDS
-            .iter()
-            .find(|spec| spec.stem == world && spec.uses_world_bake_example)
-        {
-            let pkg = spec.crate_package;
-            let assets_path = match assets {
-                Some((aname, abytes)) => Some(self.extract(aname, abytes)?),
-                None => None,
-            };
-            let mut cmd = crate::build::cargo(workspace, self.sdk);
-            cmd.current_dir(workspace)
-                .args([
-                    "run",
-                    "--offline",
-                    "--locked",
-                    "--manifest-path",
-                    GAME_MANIFEST,
-                    "-p",
-                    pkg,
-                    "--example",
-                    "bake_shaders",
-                    "--",
-                    "--verify",
-                    "vulkan",
-                ])
-                .arg(&path);
-            if let Some(apath) = &assets_path {
-                cmd.arg("--assets").arg(apath);
-            }
-            run(
-                &mut cmd,
-                &format!("verify {world} Vulkan shader bundle and SPIR-V modules"),
-            )?;
-            Ok(())
-        } else {
-            game::verify_bundles_with(workspace, self.sdk, &[path])
+        if world.baker == Baker::Standalone {
+            return game::verify_bundles_with(workspace, self.sdk, &[path]);
         }
+        let assets = assets
+            .map(|(name, bytes)| self.extract(name, bytes))
+            .transpose()?;
+        let mut cmd = crate::build::cargo(workspace, self.sdk);
+        world.verify_command(&mut cmd, &path, assets.as_deref());
+        run(&mut cmd, "verify Vulkan shader bundle and SPIR-V modules").map(drop)
     }
 }
 
@@ -296,22 +230,21 @@ pub(crate) fn normalize_package(raw: &str) -> Result<String> {
     Ok(folded)
 }
 
-/// Map a declared `worlds.world` crate name to its canonical Android world/shader stem.
-#[cfg(test)]
-pub(crate) fn map_world_crate(crate_name: &str) -> Result<Option<String>> {
-    let trimmed = crate_name.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(crate::world_table::world_stem(trimmed)?))
+fn valid_package(id: &str) -> bool {
+    id.contains('.')
+        && id.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
 }
 
 /// Derive expected package ID and expected world non-circularly from `<app-dir>/app.json`,
 /// applying explicit `--package` override to package only without altering world detection.
 /// Uses the canonical fail-closed single-`"world"` parser (`LLP 1225.001` D2).
 pub(crate) fn resolve_expectations(options: &HybridVerifyOptions) -> Result<HybridExpectation> {
-    let mut app_pkg: Option<String> = None;
-    let mut app_world: Option<String> = None;
+    let mut package = "org.exact.app".to_owned();
+    let mut app_world = None;
     if let Some(app_dir) = &options.app_dir {
         if !app_dir.is_dir() {
             return Err(format!(
@@ -332,27 +265,41 @@ pub(crate) fn resolve_expectations(options: &HybridVerifyOptions) -> Result<Hybr
                 .map_err(|e| format!("read {}: {e}", app_json.display()))?;
             let value: serde_json::Value = serde_json::from_str(&text)
                 .map_err(|e| format!("parse {}: {e}", app_json.display()))?;
-            let id = value
-                .get("app")
-                .and_then(|a| a.get("id"))
-                .and_then(|v| v.as_str())
-                .or_else(|| value.get("id").and_then(|v| v.as_str()));
-            if let Some(id) = id {
-                app_pkg = Some(normalize_package(id)?);
+            let android = &value["host"]["android"];
+            if android.get("id").is_some() {
+                return Err("use host.android.applicationId instead of host.android.id".into());
             }
-            if let Some(spec) = parse_app_worlds(app_dir)? {
-                app_world = Some(spec.stem);
+            if let Some(id) = android.get("applicationId") {
+                package = id
+                    .as_str()
+                    .filter(|s| valid_package(s))
+                    .ok_or("invalid host.android.applicationId")?
+                    .to_owned();
+            } else if let Some(id) = value["app"]["id"].as_str().or(value["id"].as_str()) {
+                package = normalize_package(id)?;
             }
+            app_world = parse_worlds_value(&value)?;
         }
     }
-    let package = match &options.package_override {
-        Some(raw) => normalize_package(raw)?,
-        None => app_pkg.unwrap_or_else(|| "org.exact.app".into()),
-    };
+    if let Some(raw) = &options.package_override {
+        package = normalize_package(raw)?;
+    }
     let world = match &options.world_override {
-        Some(explicit) => explicit.clone(),
-        None => app_world,
-    };
+        Some(None) => None,
+        Some(Some(stem)) if app_world.as_ref().map(|w| &w.stem) != Some(stem) => {
+            let package = BUILT_IN_WORLDS
+                .into_iter()
+                .find(|name| world_stem(name).is_ok_and(|s| s == *stem))
+                .ok_or_else(|| format!("declare world {stem:?} in app.json and pass --app-dir"))?;
+            Some(WorldSpec {
+                package: package.to_owned(),
+                stem: stem.clone(),
+            })
+        }
+        _ => app_world,
+    }
+    .map(|spec| resolve_world(&crate::workspace()?, options.app_dir.as_deref(), spec))
+    .transpose()?;
     let min_sdk = if world.is_some() {
         WORLD_MIN_SDK
     } else {
@@ -378,18 +325,28 @@ const SURFACE_DEV_GUARDS: [&str; 5] = [
 
 /// Verify that an app-specific `libexact_surface.so` does not leak unrelated in-tree
 /// worlds or `exact_apple_world` (LLP 1225.001 D1/D2).
-pub(crate) fn check_surface_world_isolation(expected_world: &str, symbols: &str) -> Result<()> {
+pub(crate) fn check_surface_world_isolation(
+    package: &str,
+    dependencies: &[String],
+    symbols: &str,
+) -> Result<()> {
     if symbols.contains("exact_apple_world::") {
         return Err(
             "libexact_surface.so leaked exact_apple_world symbols into an Android build (LLP 1225.001 D1)"
                 .into(),
         );
     }
-    for spec in &BUILT_IN_WORLDS {
-        if spec.stem != expected_world && symbols.contains(spec.symbol_prefix) {
+    // A wrapper can re-export one directly linked world's hosted_world.
+    let mut can_wrap = !BUILT_IN_WORLDS.contains(&package);
+    for name in BUILT_IN_WORLDS {
+        let prefix = format!("{}::", name.replace('-', "_"));
+        if name != package && symbols.contains(&prefix) {
+            if can_wrap && dependencies.iter().any(|dep| dep == name) {
+                can_wrap = false;
+                continue;
+            }
             return Err(format!(
-                "libexact_surface.so for world {expected_world:?} leaked unrelated world symbol prefix {} (violates P9 per-app world table isolation, LLP 1225.001 D2)",
-                spec.symbol_prefix
+                "libexact_surface.so for {package} leaked unrelated world symbol prefix {prefix} (LLP 1225.001 D2)"
             ));
         }
     }
@@ -668,39 +625,36 @@ fn valid_bundled_asset_rel(name: &str) -> Option<&str> {
     Some(rel)
 }
 
-fn is_bundled_image_asset(name: &str) -> bool {
+fn is_bundled_asset(name: &str, extensions: &[&str]) -> bool {
     let Some(rel) = valid_bundled_asset_rel(name) else {
         return false;
     };
     let lower = rel.to_ascii_lowercase();
-    BUNDLED_IMAGE_EXTS.iter().any(|ext| lower.ends_with(ext))
+    extensions.iter().any(|ext| lower.ends_with(ext))
 }
 
-fn is_bundled_video_asset(name: &str) -> bool {
-    let Some(rel) = valid_bundled_asset_rel(name) else {
-        return false;
-    };
-    let lower = rel.to_ascii_lowercase();
-    BUNDLED_VIDEO_EXTS.iter().any(|ext| lower.ends_with(ext))
+/// Check the assembled APK before alignment and signing without reading the payload.
+pub fn check_hybrid_entries(apk: &Path) -> Result<()> {
+    let file = fs::File::open(apk).map_err(|e| format!("open APK {}: {e}", apk.display()))?;
+    hybrid_directory(file).map(drop)
 }
 
-fn is_bundled_font_asset(name: &str) -> bool {
-    let Some(rel) = valid_bundled_asset_rel(name) else {
-        return false;
-    };
-    let lower = rel.to_ascii_lowercase();
-    BUNDLED_FONT_EXTS.iter().any(|ext| lower.ends_with(ext))
+fn hybrid_directory(apk: impl Read + Seek) -> Result<(usize, usize, usize)> {
+    let (end, offset, count) = verify::zip_directory(apk)
+        .filter(|&(_, _, count)| count >= 4)
+        .ok_or(INVALID_ZIP)?;
+    if count > HYBRID_MAX_ENTRIES {
+        return Err(format!(
+            "hybrid APK has {count} entries. The limit is {HYBRID_MAX_ENTRIES} total entries. Reduce the number of bundled files."
+        ));
+    }
+    Ok((end, offset, count))
 }
 
 /// Verify a hybrid or embedded-world APK end to end using live SDK tools.
 pub fn verify_hybrid_apk(options: &HybridVerifyOptions) -> Result<HybridSizes> {
     let expected = resolve_expectations(options)?;
-    let workspace = expected
-        .world
-        .is_some()
-        .then(crate::workspace)
-        .transpose()?;
-    let sdk = Sdk::for_verification(workspace.as_deref())?;
+    let (sdk, workspace) = crate::hybrid_sdk(expected.world.is_some())?;
     let bytes = fs::read(&options.apk)
         .map_err(|e| format!("read staged APK {}: {e}", options.apk.display()))?;
     let scratch = tempfile::tempdir().map_err(|e| format!("create verify scratch dir: {e}"))?;
@@ -728,12 +682,12 @@ pub(crate) fn verify_hybrid_with(
         check_dynamic_colour_symbols(options.expect_dynamic_colours, &symbols)?;
         unstripped_android_symbols = Some(symbols);
     }
-    if let Some(world) = expected.world.as_deref() {
+    if let Some(world) = &expected.world {
         if let Some(unstripped_surface) = &options.unstripped_surface {
             let symbols = tools.unstripped_symbols(SURFACE_LIB, unstripped_surface)?;
             no_surface_driver_symbols(&symbols)?;
             no_naga_symbols(&symbols)?;
-            check_surface_world_isolation(world, &symbols)?;
+            check_surface_world_isolation(&world.spec.package, &world.dependencies, &symbols)?;
         }
     } else if options.unstripped_surface.is_some() {
         return Err(
@@ -742,9 +696,7 @@ pub(crate) fn verify_hybrid_with(
     }
 
     // Stage 2: staged signed APK ZIP/ELF/DEX/shader/manifest/signature verification.
-    let invalid = "hybrid APK ZIP directory is malformed; rebuild the APK";
-    let (directory, mut index, count) =
-        directory_in_range(bytes, 4, HYBRID_MAX_ENTRIES).ok_or(invalid)?;
+    let (directory, mut index, count) = hybrid_directory(Cursor::new(bytes))?;
     let block = signature(bytes, index)
         .ok_or("hybrid APK signature block is missing or malformed; sign with apksigner")?;
     let payload_end = index - block;
@@ -774,24 +726,24 @@ pub(crate) fn verify_hybrid_with(
     let expected_shader_path = expected
         .world
         .as_ref()
-        .map(|w| format!("assets/{w}.shaders"));
+        .map(|w| format!("assets/{}.shaders", w.spec.stem));
     let expected_asset_path = expected
         .world
         .as_ref()
-        .map(|w| format!("assets/{w}.assets"));
+        .map(|w| format!("assets/{}.assets", w.spec.stem));
 
     for _ in 0..count {
         let central = bytes
             .get(index..directory)
             .filter(|row| row.len() >= 46 && row.starts_with(b"PK\x01\x02"))
-            .ok_or(invalid)?;
+            .ok_or(INVALID_ZIP)?;
         if half(central, 8) & 8 != 0 {
             return Err(
                 "hybrid APK ZIP data descriptors are unsupported; rebuild with the SDK pipeline"
                     .into(),
             );
         }
-        let (item, length) = entry(bytes, payload_end, central).ok_or(invalid)?;
+        let (item, length) = entry(bytes, payload_end, central).ok_or(INVALID_ZIP)?;
         index += length;
         if !seen.insert(item.name) {
             return Err(format!("duplicate hybrid APK entry {}", item.name));
@@ -819,28 +771,12 @@ pub(crate) fn verify_hybrid_with(
                 continue;
             }
             HYBRID_PLAN => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{HYBRID_PLAN} must be stored uncompressed (aapt2 -0 .plan)"
-                    ));
-                }
-                if item.data.is_empty() {
-                    return Err("assets/app.plan is empty".into());
-                }
-                plan_bytes = Some(item.data);
+                plan_bytes = Some(item.stored_asset("aapt2 -0 .plan")?);
                 sizes.plan += len;
             }
             HYBRID_ADMISSION => sizes.plan += len,
             HYBRID_VECTORS => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{HYBRID_VECTORS} must be stored uncompressed (aapt2 -0 .bin)"
-                    ));
-                }
-                if item.data.is_empty() || item.uncompressed_len == 0 {
-                    return Err(format!("{HYBRID_VECTORS} is empty"));
-                }
-                vectors_bytes = Some(item.data);
+                vectors_bytes = Some(item.stored_asset("aapt2 -0 .bin")?);
                 sizes.resources += len;
             }
             MODULES => {
@@ -853,25 +789,14 @@ pub(crate) fn verify_hybrid_with(
                 sizes.plan += len;
             }
             HYBRID_IBC => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{HYBRID_IBC} must be stored uncompressed (aapt2 -0 .ibc)"
-                    ));
-                }
-                if item.data.is_empty() || item.uncompressed_len == 0 {
-                    return Err(format!("{HYBRID_IBC} is empty"));
-                }
-                exact_js_ibex::verify_ibc_bytes(item.data)
+                let ibc = item.stored_asset("aapt2 -0 .ibc")?;
+                exact_js_ibex::verify_ibc_bytes(ibc)
                     .map_err(|e| format!("{HYBRID_IBC} verification failed: {e}"))?;
-                ibc_bytes = Some(item.data);
+                ibc_bytes = Some(ibc);
                 sizes.plan += len;
             }
             HYBRID_LAUNCH_EXLS => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{HYBRID_LAUNCH_EXLS} must be stored uncompressed (aapt2 -0 .exls)"
-                    ));
-                }
+                item.require_stored("aapt2 -0 .exls")?;
                 if item.data.is_empty() {
                     return Err(format!("{HYBRID_LAUNCH_EXLS} is empty (violates P9)"));
                 }
@@ -879,15 +804,8 @@ pub(crate) fn verify_hybrid_with(
                 sizes.plan += len;
             }
             HYBRID_FONT_STACKS => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{HYBRID_FONT_STACKS} must be stored uncompressed (aapt2 -0 .json)"
-                    ));
-                }
-                if item.data.is_empty() || item.uncompressed_len == 0 {
-                    return Err(format!("{HYBRID_FONT_STACKS} is empty"));
-                }
-                let parsed: serde_json::Value = serde_json::from_slice(item.data)
+                let stacks = item.stored_asset("aapt2 -0 .json")?;
+                let parsed: serde_json::Value = serde_json::from_slice(stacks)
                     .map_err(|e| format!("{HYBRID_FONT_STACKS} is not valid JSON: {e}"))?;
                 if !parsed.is_object() {
                     return Err(format!("{HYBRID_FONT_STACKS} must be a JSON object"));
@@ -903,16 +821,12 @@ pub(crate) fn verify_hybrid_with(
                 sizes.plan += len;
             }
             name if dex_entry_index(name).is_some() => {
-                if item.method != 0 {
-                    return Err(format!("{name} must be stored uncompressed (zip -0)"));
-                }
+                item.require_stored("zip -0")?;
                 sizes.dex += len;
                 dex_entries.push((dex_entry_index(name).unwrap(), item.data));
             }
             HYBRID_LIB => {
-                if item.method != 0 {
-                    return Err(format!("{HYBRID_LIB} must be stored uncompressed (zip -0)"));
-                }
+                item.require_stored("zip -0")?;
                 elf(item.data)?;
                 sizes.android_library = len;
                 android_lib = Some(item.data);
@@ -923,11 +837,7 @@ pub(crate) fn verify_hybrid_with(
                         "non-world APK leaked {SURFACE_LIB} (violates P9 zero-world isolation)"
                     ));
                 }
-                if item.method != 0 {
-                    return Err(format!(
-                        "{SURFACE_LIB} must be stored uncompressed (zip -0)"
-                    ));
-                }
+                item.require_stored("zip -0")?;
                 elf(item.data)?;
                 no_wgsl_payload(item.data)?;
                 sizes.surface_library = len;
@@ -946,11 +856,7 @@ pub(crate) fn verify_hybrid_with(
                 world_name_bytes = Some(item.data);
             }
             name if expected_shader_path.as_deref() == Some(name) => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{name} must be stored uncompressed (aapt2 -0 .shaders)"
-                    ));
-                }
+                item.require_stored("aapt2 -0 .shaders")?;
                 sizes.shaders += len;
                 shader_entry = Some((name, item.data));
             }
@@ -961,11 +867,7 @@ pub(crate) fn verify_hybrid_with(
                 ));
             }
             name if expected_asset_path.as_deref() == Some(name) => {
-                if item.method != 0 {
-                    return Err(format!(
-                        "{name} must be stored uncompressed (aapt2 -0 .assets)"
-                    ));
-                }
+                item.require_stored("aapt2 -0 .assets")?;
                 sizes.shaders += len;
                 asset_entry = Some((name, item.data));
             }
@@ -975,14 +877,14 @@ pub(crate) fn verify_hybrid_with(
                     expected_asset_path
                 ));
             }
-            name if is_bundled_image_asset(name) => {
+            name if is_bundled_asset(name, &BUNDLED_IMAGE_EXTS) => {
                 if item.data.is_empty() || item.uncompressed_len == 0 {
                     return Err(format!("bundled image asset {name} is empty"));
                 }
                 sizes.resources += len;
                 continue;
             }
-            name if is_bundled_video_asset(name) => {
+            name if is_bundled_asset(name, &BUNDLED_VIDEO_EXTS) => {
                 if item.method != 0 {
                     return Err(format!(
                         "bundled video asset {name} must be stored uncompressed (aapt2 -0 .mp4 -0 .m4v)"
@@ -1005,7 +907,7 @@ pub(crate) fn verify_hybrid_with(
                 sizes.resources += len;
                 continue;
             }
-            name if is_bundled_font_asset(name) => {
+            name if is_bundled_asset(name, &BUNDLED_FONT_EXTS) => {
                 if item.method != 0 {
                     return Err(format!(
                         "bundled font asset {name} must be stored uncompressed (aapt2 -0 .ttf -0 .otf)"
@@ -1042,7 +944,7 @@ pub(crate) fn verify_hybrid_with(
         }
     }
     if index != directory {
-        return Err(invalid.into());
+        return Err(INVALID_ZIP.into());
     }
     if !seen.contains("AndroidManifest.xml")
         || !seen.contains("resources.arsc")
@@ -1154,8 +1056,8 @@ pub(crate) fn verify_hybrid_with(
                     "plan declares inline <svg> but {HYBRID_VECTORS} is missing"
                 ));
             };
-            let baked =
-                exact_vector::bake(plan).map_err(|e| format!("bake vectors check failed: {e}"))?;
+            let baked = exact_vector::bake_android(plan)
+                .map_err(|e| format!("bake vectors check failed: {e}"))?;
             if vb != baked.as_slice() {
                 return Err(format!(
                     "{HYBRID_VECTORS} does not match canonical bake of {HYBRID_PLAN}"
@@ -1383,7 +1285,9 @@ pub(crate) fn verify_hybrid_with(
         }
     }
 
-    if let Some(world) = &expected.world {
+    if let Some(source) = &expected.world {
+        let world = &source.spec.stem;
+        let package = &source.spec.package;
         let surf =
             surface_lib.ok_or_else(|| format!("world app {world:?} is missing {SURFACE_LIB}"))?;
         let surf_dyn = tools.needed(SURFACE_LIB, surf)?;
@@ -1398,13 +1302,20 @@ pub(crate) fn verify_hybrid_with(
                 "{WORLD_NAME_ASSET} contains {actual_world:?}, expected {world:?}"
             ));
         }
-        let (shader_name, shader_bytes) = shader_entry
-            .ok_or_else(|| format!("world app {world:?} is missing assets/{world}.shaders"))?;
-        game::shader_bundle(shader_name, shader_bytes)?;
+        let (shader_name, shader_bytes) =
+            shader_entry.ok_or_else(|| format!("{package} is missing assets/{world}.shaders"))?;
+        game::shader_bundle(shader_name, shader_bytes).map_err(|e| format!("{package}: {e}"))?;
+        if (source.baker == Baker::Assets) != asset_entry.is_some() {
+            return Err(format!(
+                "{package}: assets/{world}.assets must match [package.metadata.exact.world].assets"
+            ));
+        }
         if let Some((asset_name, asset_bytes)) = asset_entry {
             game::asset_bundle(asset_name, asset_bytes)?;
         }
-        tools.verify_shader_bundle_with_assets(world, shader_name, shader_bytes, asset_entry)?;
+        tools
+            .verify_shader_bundle(source, shader_name, shader_bytes, asset_entry)
+            .map_err(|e| format!("{package}: {e}"))?;
         if !has_world_surface_class {
             return Err(format!(
                 "world app {world:?} DEX is missing {WORLD_SURFACE_CLASS}"
@@ -1441,7 +1352,7 @@ pub(crate) fn verify_hybrid_with(
         + sizes.plan
         + sizes.shaders
         + sizes.signature;
-    sizes.zip_overhead = sizes.apk.checked_sub(accounted).ok_or(invalid)?;
+    sizes.zip_overhead = sizes.apk.checked_sub(accounted).ok_or(INVALID_ZIP)?;
     Ok(sizes)
 }
 

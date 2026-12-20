@@ -170,7 +170,12 @@
     precondition(finishedReorderScroll(&scrolling, next: nil) == 11)
     precondition(finishedReorderScroll(&scrolling, next: nil) == nil)
     let handle = UIView()
-    let inner = UIScrollView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+    final class InsetList: UIScrollView {
+      var edges = UIEdgeInsets.zero { didSet { safeAreaInsetsDidChange() } }
+      override var safeAreaInsets: UIEdgeInsets { edges }
+    }
+    let inner = InsetList(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+    inner.contentInsetAdjustmentBehavior = .always
     handle.addSubview(inner)
     var down = CGPoint(x: 0, y: 30)
     precondition(sheetCanBegin(down, at: handle, within: handle))
@@ -181,6 +186,35 @@
     precondition(sheetScroll(at: inner, within: handle) === inner)
     precondition(sheetScroll(at: inner, within: inner) === inner)
     precondition(sheetCanBegin(down, at: inner, within: handle))
+    let pixel = 1 / max(1, inner.traitCollection.displayScale)
+    let up = CGPoint(x: 0, y: -30)
+    let left = CGPoint(x: -30, y: 0)
+    // A list one pixel below its adjusted top still owns a downward pull.
+    inner.contentOffset.y = -inner.adjustedContentInset.top + pixel
+    precondition(
+      !sheetCanBegin(down, at: inner, within: handle), "the sheet stole the last pixel")
+    inner.contentOffset.y = -inner.adjustedContentInset.top
+    // The insets alone can make an otherwise fitting list or strip scroll.
+    inner.contentSize = CGSize(width: 160, height: 72)
+    inner.edges.right = pixel
+    precondition(gestureScrollAxes(inner) == 1, "lost horizontal inset travel")
+    precondition(!layoutPanCanBegin(left, at: inner, within: handle))
+    precondition(sheetCanBegin(up, at: inner, within: handle))
+    inner.edges = UIEdgeInsets(top: 0, left: 0, bottom: pixel, right: 0)
+    precondition(gestureScrollAxes(inner) == 2, "lost vertical inset travel")
+    precondition(!sheetCanBegin(up, at: inner, within: handle))
+    precondition(layoutPanCanBegin(left, at: inner, within: handle))
+    precondition(sheetCanBegin(down, at: inner, within: handle))
+    inner.edges.bottom = pixel / 4
+    precondition(gestureScrollAxes(inner) == 0, "rounding noise took the pan")
+    inner.edges = .zero
+    inner.alwaysBounceVertical = true
+    precondition(gestureScrollAxes(inner) == 2)
+    inner.bounces = false
+    precondition(gestureScrollAxes(inner) == 0)
+    inner.alwaysBounceVertical = false
+    inner.bounces = true
+    inner.contentSize.height = 92
     let outer = UIScrollView(frame: inner.frame)
     outer.contentSize = CGSize(width: 160, height: 300)
     outer.contentInset.top = 12

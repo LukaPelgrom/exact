@@ -8,9 +8,19 @@
 use crate::Ty;
 use contract_syntax::Expr;
 
-/// Every DOM/host event handler attribute recognized across `contract-types`,
-/// `contract-analyze`, and `contract-lower` (`LLP 1223.002` D4, `P15`).
-pub const HANDLERS: [&str; 94] = [
+macro_rules! handlers {
+    ($($name:literal),+ $(,)?) => {
+        /// The events shared by type checking, analysis and lowering (LLP 1223.002 D4).
+        pub const HANDLERS: [&str; [$($name),+].len()] = [$($name),+];
+
+        #[inline]
+        fn is_handler_name(name: &str) -> bool {
+            matches!(name, $($name)|+)
+        }
+    };
+}
+
+handlers! {
     "press",
     "change",
     "input",
@@ -149,14 +159,15 @@ pub const HANDLERS: [&str; 94] = [
     // `resize`, whose string is CSS's property ([`is_handler`]).
     "resize",
     "intersect",
-];
+}
 
 /// Whether `name=value` is a handler: one of [`HANDLERS`], except `resize`
 /// with anything but an action (an `Ident` or a `Call`, never valid CSS
 /// there), which is CSS's `resize` property, and `capture` with anything
 /// but an action, which is a file input's attribute (refused by lowering).
+#[inline]
 pub fn is_handler(name: &str, value: &Expr) -> bool {
-    HANDLERS.contains(&name)
+    is_handler_name(name)
         && (!matches!(name, "resize" | "capture")
             || matches!(value, Expr::Ident(..) | Expr::Call(..)))
 }

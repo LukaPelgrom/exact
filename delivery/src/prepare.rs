@@ -61,7 +61,7 @@ fn evolution(dir: &Directory, m: &BundleManifest) -> Result<EvolutionManifest> {
         .assets
         .get("evolution.json")
         .ok_or_else(|| Error::MissingAsset("evolution.json".into()))?;
-    let bytes = bounded(open(dir, &encode_hex(blob.sha256))?)?;
+    let bytes = bounded(crate::digest_hex::with_hex(blob.sha256, |n| open(dir, n))?)?;
     verify_blob(&bytes[..], *blob)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -195,7 +195,10 @@ fn linux_package(dir: &Directory, manifest: &BundleManifest) -> Result<Vec<u8>> 
         return Err(Error::Envelope("oversized Linux package".into()));
     }
     let mut bytes = Vec::new();
-    transfer_blob(open(dir, &encode_hex(blob.sha256))?, *blob, &mut bytes)?;
+    let len = blob.bytes as usize;
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    let file = crate::digest_hex::with_hex(blob.sha256, |n| open(dir, n))?;
+    transfer_blob(file, *blob, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -298,15 +301,12 @@ pub fn compare_with_linux(
 
     let base = sha256_bytes(&raw);
     let digest = sha256_bytes(manifest_bytes);
-    let comparison = encode_hex(sha256_bytes(
-        &[
-            &base[..],
-            &id.sequence.to_be_bytes(),
-            &id.manifest_sha256,
-            &digest,
-        ]
-        .concat(),
-    ));
+    let mut comp = [0u8; 104];
+    comp[..32].copy_from_slice(&base);
+    comp[32..40].copy_from_slice(&id.sequence.to_be_bytes());
+    comp[40..72].copy_from_slice(&id.manifest_sha256);
+    comp[72..104].copy_from_slice(&digest);
+    let comparison = encode_hex(sha256_bytes(&comp));
     let mut files = vec![];
     if let Some((expected, out)) = stage {
         if expected != comparison {

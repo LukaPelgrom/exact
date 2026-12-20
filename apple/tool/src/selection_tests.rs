@@ -1171,6 +1171,10 @@ fn text_styles_link_for_authored_text_styles_and_headings() {
     for (body, expected) in [
         ("text \"Hello\"", false),
         ("h1 \"Title\"", false),
+        (
+            "dialog id=\"sheet\"\n      header\n        text \"Title\" role=\"heading\"",
+            true,
+        ),
         ("h1 \"Title\" font-weight=600", true),
         ("text \"Medium\" font-weight=500", true),
         ("text \"Centered\" text-align=\"center\"", true),
@@ -1217,8 +1221,6 @@ fn an_accessibility_role_or_state_selects_its_presenter_and_hello_and_notes_sele
         let source = format!("component C\n  state on = false\n  view\n    column\n{body}");
         contract::compile(&source).unwrap()
     };
-    // Seeds: a core role and a relation it does not carry are no use; a role in a condition and
-    // a state each are.
     assert!(!accessibility(&view(
         "      button aria-label=\"Go\"\n        text \"Go\"\n"
     )));
@@ -1226,6 +1228,8 @@ fn an_accessibility_role_or_state_selects_its_presenter_and_hello_and_notes_sele
         "      button aria-controls=\"x\" aria-label=\"Go\"\n        text \"Go\"\n"
     )));
     for body in [
+        "      text \"Guide\" href=\"https://example.com/\"\n",
+        "      text\n        text \"Guide\" href=\"/guide\"\n",
         "      row role=(on ? \"tablist\" : \"list\")\n",
         "      button aria-selected=on aria-label=\"Go\"\n        text \"Go\"\n",
         "      button role=\"switch\" aria-label=\"Enabled\"\n        text \"Enabled\"\n",
@@ -1464,6 +1468,8 @@ fn check_prompt_fields(select: impl Fn(&exact_plan::Plan) -> bool) {
 
 #[path = "image_hit_selection_tests.rs"]
 mod image_hit;
+#[path = "outline_selection_tests.rs"]
+mod outline;
 #[path = "registry_selection_tests.rs"]
 mod registry;
 #[path = "suspension_selection_tests.rs"]

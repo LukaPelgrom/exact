@@ -1,3 +1,5 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Notes
 
 Start in [release](release/app.contract) for the signed-in Notes app. A user
@@ -14,10 +16,12 @@ edits the same row after an offline restart and checks a second account.
 cargo test -p exact-apple-account-origin --test lifecycle notes_release_edits
 ```
 
-The iOS account host admits this app. Android and the static web publisher
-still lack the collection connection. A cold detail URL can show the list
-and ask the user to select the note again. Opening an arbitrary row by key
-on launch and syncing edits to a service remain open.
+The iOS account host admits this app. The macOS account host admits it in
+one window, and macOS sign-in is unverified for distribution. The Linux
+desktop host also runs it. Android and the static web publisher still lack
+the collection connection. A cold detail URL can show the list and ask the
+user to select the note again. Opening an arbitrary row by key on launch
+and syncing edits to a service remain open.
 
 ## Test inputs
 

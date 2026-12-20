@@ -30,16 +30,13 @@ pub struct Readings {
     pub reclaim: Vec<(usize, usize)>,
 }
 
-pub const PAGE: usize = 8;
-
-pub fn readings(order: Order, seed: Seed, n: u64) -> Result<Readings, String> {
+fn readings(order: Order, seed: Seed, n: u64, p: usize) -> Result<Readings, String> {
     let store = Log::new(order, seed);
     let mut pages = attach(order, store.clone());
-    load(&mut pages, 1, &pages_of(0..n)).unwrap();
+    load(&mut pages, 1, &paged(0..n, p, "w")).unwrap();
     // Half the old rows stay, in a new order; half are new.
-    let second = pages_of((n / 2..n + n / 2).rev());
+    let second = paged((n / 2..n + n / 2).rev(), p, "w");
     let last = second.len() as u32;
-    let p = PAGE;
     let mut readings = Readings {
         first: 0,
         staging: 0,
@@ -87,15 +84,12 @@ pub fn readings(order: Order, seed: Seed, n: u64) -> Result<Readings, String> {
     Ok(readings)
 }
 
-fn pages_of(keys: impl IntoIterator<Item = u64>) -> Vec<Vec<exact_collection_api::Row>> {
-    paged(keys, PAGE, "w")
-}
-
 #[test]
 fn reload_work_is_bounded_by_its_rows() {
     for order in ORDERS {
-        let small = readings(order, Seed::None, 32).unwrap();
-        let large = readings(order, Seed::None, 256).unwrap();
+        readings(order, Seed::None, 4, 1).unwrap();
+        let small = readings(order, Seed::None, 32, 8).unwrap();
+        let large = readings(order, Seed::None, 256, 8).unwrap();
         println!("{order:?}: 32 rows {small:?}");
         println!("{order:?}: 256 rows {large:?}");
         // No page's work grows with the load it replaces.
@@ -111,14 +105,14 @@ fn reload_work_is_bounded_by_its_rows() {
 #[test]
 fn seeded_staging_pages_that_scan_the_served_rows_are_refused() {
     for order in ORDERS {
-        let failure = readings(order, Seed::ScanServed, 256).unwrap_err();
+        let failure = readings(order, Seed::ScanServed, 256, 8).unwrap_err();
         assert!(
             failure.starts_with("page one 1 work") && failure.ends_with("at 256 rows"),
             "{failure}"
         );
         println!("{order:?}: {failure}");
         // The scan is refused at page two as well, where no mark is staged.
-        let small = readings(order, Seed::ScanServed, 32).unwrap_err();
+        let small = readings(order, Seed::ScanServed, 32, 8).unwrap_err();
         println!("{order:?}: {small}");
     }
 }

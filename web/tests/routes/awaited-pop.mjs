@@ -688,8 +688,8 @@ export function awaitedPopTests(test,run,mode,helpers,deadline) {
     'a late receipt does not undo the accepted route'));
   check('adverse receipt seed host',receipt('host'),mutation('record=null;if(navigationType',
     'if(navigationType)record=null;if(navigationType','host record changes invalidate the stamp'));
-  check('adverse receipt seed link',receipt('link'),mutation('function stamp(url,push){',
-    "function stamp(url,push){if(traversing==='link')return;",'routed link ends the outstanding request'));
+  check('adverse receipt seed link',receipt('link'),mutation('function stamp(url,push,received){',
+    "$&if(traversing==='link')return;",'routed link ends the outstanding request'));
   const burst = size => page=>popHistoryWork(page,size,mode);
   check('awaited pop seed extra requests',burst(16),mutation('if(!pending)routePop(target);',
     'if(target)routePop(pending?navigation.entries()[historyEntry().index-1]:target);',

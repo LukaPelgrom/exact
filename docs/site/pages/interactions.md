@@ -164,7 +164,9 @@ component Chapters:
 
 ### Pull to refresh
 
-`refresh` on a `list` or a `scroll` calls an action when the person pulls down, and `refreshing` shows the spinner while it is true. Only iOS draws pull to refresh. The web, macOS and Linux refuse it, and Android accepts it but draws nothing yet.
+On iOS, macOS and the web, set `refresh=reload` on a `list` or `scroll` to run `reload` when someone pulls down from the top and releases. Use a trackpad on macOS or a touch screen on the web. Set `refreshing` to `true` while the request runs and clear it on success or failure.
+
+Android has no pull-to-refresh control. Both `exact check android` and `exact build android` reject either attribute, even `refreshing=false`. For a screen shared with Android or Linux, omit both attributes and use a button such as `button "Refresh" press=reload`.
 
 ## Long and grouped lists
 
@@ -207,6 +209,29 @@ component Groceries:
 - iOS, macOS and Android draw swipe to delete. The web and Linux refuse it.
 - The web refuses a `list` with a `for` that is not virtualized.
 
+### Card insets
+
+A list with `listStyle="inset-grouped"` leaves space on both sides of each rounded card. By default, the platform chooses that space. On iOS it can change when the controller reports its margins.
+
+Use `cardInset` to fix the space inside the list. In this two-column meal editor, the list already has 16-point margins. With `cardInset=0`, the first card starts 16 points from the left edge of the panel, even before the controller reports.
+
+```contract
+component Meal:
+  view:
+    row width="100%" height="100%":
+      list listStyle="inset-grouped" cardInset=0 flex=1 min-width=1 margin-left=16 margin-right=16:
+        section:
+          header:
+            text "Amount"
+          row:
+            text "One serving"
+      column flex=1 min-width=1:
+        text "Nutrition per serving"
+        text "Protein 12 g"
+```
+
+Write a nonnegative number literal. With `cardInset=8`, the card starts 24 points from the panel edge. Headers and footers add the platform’s row inset to the card inset on each side. Padding on a header or footer overrides that side’s default. The list still respects safe areas. The `"grouped"` style keeps its platform margins.
+
 ## Drag and drop
 
 A `link` with `draggable=true` and a `dataTransfer` is a drag source. An element with `dropAccept` and a `drop` action is a drop target. iOS, macOS and Linux carry drags from source to target. The web refuses them, and Android accepts them but does not start a drag yet.
@@ -232,6 +257,41 @@ Declare the gesture on the element that handles it. For a left swipe, use `gestu
 
 See [Motion and gestures](motion.md#gestures) for the gesture clauses, their defaults and examples of drag handles.
 
+### Track one hold
+
+On the web, Exact sends `pointerdown`, `pointermove` and `pointerup` only for the primary pointer. With two fingers down, lifting the first ends the hold. The second finger doesn't take over. Contract's `PointerEvent` has no `isPrimary` field, and both touches can report `button == 0`.
+
+Bind all three handlers on the same control for pointer capture on the web. The control keeps receiving moves and the release even if the pointer leaves its bounds. Save `e.pointerId` on `pointerdown` and handle only the moves and release that match it.
+
+Use `pointerup` to clear the hold and `press` to activate the button. A tap sends `pointerup` followed by `press`. If the browser interrupts a captured touch, the button gets `pointerup` without `press`. In both cases, `e.buttons` is zero on `pointerup`.
+
+On macOS, the same pattern works with the mouse. If the window loses focus during a hold, the button gets one `pointerup` and no `press`.
+
+```contract
+component Talk:
+  state held: number? = none
+  state status = "Ready"
+  action start(e: PointerEvent):
+    if held == none:
+      held = some(e.pointerId)
+      status = "Holding"
+  action move(e: PointerEvent):
+    if held == some(e.pointerId):
+      status = `Holding at x = ${e.offsetX}`
+  action finish(e: PointerEvent):
+    if held == some(e.pointerId):
+      held = none
+      status = "Ready"
+  action openChat:
+    status = "Chat open"
+  view:
+    column:
+      button "Talk" pointerdown=start pointermove=move pointerup=finish press=openChat
+      text status
+```
+
 ## Haptics
 
-The `haptic(kind)` action plays a haptic on iOS. `kind` is `"selection"`, `"success"`, `"warning"`, `"error"` or an impact such as `"impact-light"`. The web refuses it, and the other hosts accept it and play nothing.
+Call `haptic(kind)` in an action to request feedback after the action commits. Use `"selection"`, an impact such as `"impact-light"`, or an outcome such as `"success"`, `"warning"` or `"error"`.
+
+On iOS the command plays a haptic. On the web it uses `navigator.vibrate` when available. Selection and impacts request one pulse, success and warning request two, and error requests three. The browser and device decide whether to vibrate.

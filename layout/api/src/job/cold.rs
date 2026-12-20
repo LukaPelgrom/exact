@@ -328,44 +328,7 @@ impl<'a> ColdContext<'a> {
     /// configured, or unlinked solvers).
     #[inline]
     pub fn has_builtin(&mut self, solver: Solver) -> bool {
-        if !self.registry.is_default() {
-            return false;
-        }
-        let Some(slot) = Work::pool_slot(solver) else {
-            return false;
-        };
-        let state = self.builtin[slot];
-        if state != 0 {
-            return state == 2;
-        }
-        self.probe_builtin(solver, slot)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn probe_builtin(&mut self, solver: Solver, slot: usize) -> bool {
-        if let Some(f) = self.pool[slot].last() {
-            let ok = f.allows_cold_inline_dispatch();
-            self.builtin[slot] = if ok { 2 } else { 1 };
-            return ok;
-        }
-        let q = Question {
-            solver,
-            node: NodeKey::default(),
-            kind: QuestionKind::Layout(ConstraintSpace::default()),
-        };
-        let ok = match self.registry.frame_non_leaf(&q) {
-            Ok(mut f) => {
-                let allowed = f.allows_cold_inline_dispatch();
-                if allowed && self.pool[slot].len() < MAX_POOLED_FRAMES && f.prepare_for_pool() {
-                    self.pool[slot].push(f);
-                }
-                allowed
-            }
-            Err(_) => false,
-        };
-        self.builtin[slot] = if ok { 2 } else { 1 };
-        ok
+        check_builtin(self.registry, self.pool, self.builtin, solver)
     }
 
     /// True iff default measured leaves are registered with no configured
@@ -443,35 +406,66 @@ pub(crate) enum InlineOutcome {
     Fallback(Option<Box<dyn SolverFrame>>),
 }
 
+#[inline]
+fn check_builtin(
+    registry: &SolverRegistry,
+    pool: &mut [Vec<Box<dyn SolverFrame>>; 3],
+    builtin: &mut [u8; 3],
+    solver: Solver,
+) -> bool {
+    if !registry.is_default() {
+        return false;
+    }
+    let Some(slot) = Work::pool_slot(solver) else {
+        return false;
+    };
+    if builtin[slot] != 0 {
+        return builtin[slot] == 2;
+    }
+    probe_builtin(registry, pool, builtin, solver, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn probe_builtin(
+    registry: &SolverRegistry,
+    pool: &mut [Vec<Box<dyn SolverFrame>>; 3],
+    builtin: &mut [u8; 3],
+    solver: Solver,
+    slot: usize,
+) -> bool {
+    let ok = if let Some(f) = pool[slot].last() {
+        f.allows_cold_inline_dispatch()
+    } else {
+        let q = Question {
+            solver,
+            node: NodeKey::default(),
+            kind: QuestionKind::Layout(ConstraintSpace::default()),
+        };
+        match registry.frame_non_leaf(&q) {
+            Ok(mut f) => {
+                let allowed = f.allows_cold_inline_dispatch();
+                if allowed && pool[slot].len() < MAX_POOLED_FRAMES && f.prepare_for_pool() {
+                    pool[slot].push(f);
+                }
+                allowed
+            }
+            Err(_) => false,
+        }
+    };
+    builtin[slot] = if ok { 2 } else { 1 };
+    ok
+}
+
 impl<T: LayoutTree> LayoutJob<T> {
     #[inline]
     pub(crate) fn has_builtin_solver(&self, work: &mut Work, solver: Solver) -> bool {
-        if !self.registry.is_default() {
-            return false;
-        }
-        let Some(slot) = Work::pool_slot(solver) else {
-            return false;
-        };
-        let state = work.builtin_solvers[slot];
-        if state != 0 {
-            return state == 2;
-        }
-        let mut dummy = Pages::default();
-        let mut dummy_marks = NodeMarks::default();
-        let mut cold = ColdContext::new(
-            &mut dummy,
-            None,
-            &mut dummy_marks,
+        check_builtin(
+            &self.registry,
             &mut work.frame_pool,
             &mut work.builtin_solvers,
-            &self.registry,
-            None,
-            None,
-            false,
-            None,
-            None,
-        );
-        cold.has_builtin(solver)
+            solver,
+        )
     }
 
     #[inline(never)]
@@ -494,8 +488,9 @@ impl<T: LayoutTree> LayoutJob<T> {
         let mut last_parent: Option<(NodeKey, Epoch)> = None;
         for rec in records.drain(..) {
             drained_q = drained_q.saturating_add(1);
+            let info = self.tree.node_info(rec.child);
             #[cfg(debug_assertions)]
-            if self.tree.has_measured_leaf(rec.child) {
+            if info.has_leaf {
                 drained_leaf = drained_leaf.saturating_add(1);
             }
             if rec.child_run.is_some() {
@@ -512,24 +507,39 @@ impl<T: LayoutTree> LayoutJob<T> {
                     ep
                 }
             };
-            let child_epoch = self.tree.epoch(rec.child);
             let caller = Some((rec.parent, rec.parent_solver, parent_epoch, rec.parent_run));
-            if let Some(sizes) = rec.intrinsic_sizes {
-                let space = self.state.arena.space(rec.space);
-                let mut inp = IntrinsicInput {
-                    writing: self.tree.style(rec.child).writing,
+            let space = (rec.intrinsic_sizes.is_some() || rec.measure_unconstrained_block)
+                .then(|| self.state.arena.space(rec.space));
+            let intrinsic_input = rec.intrinsic_sizes.map(|sizes| {
+                let space = space.unwrap();
+                let inp = IntrinsicInput {
+                    writing: info.style.writing,
                     env: space.env,
                     percent_basis: space.percent_basis,
-                    epoch: child_epoch,
+                    orthogonal_flow: space.orthogonal_flow,
+                    epoch: info.epoch,
                     ..Default::default()
-                };
-                inp = inp.normalize_for(
+                }
+                .normalize_for(
                     rec.child_solver,
-                    self.tree.deps(rec.child),
-                    self.tree.hints(rec.child),
-                    self.tree.style(rec.child),
-                    self.tree.has_measured_leaf(rec.child),
+                    info.deps,
+                    info.hints,
+                    info.style,
+                    info.has_leaf,
                 );
+                (inp, sizes)
+            });
+            let measure_space = rec.measure_unconstrained_block.then(|| {
+                let mut msp = space.unwrap();
+                msp.fixed[1] = None;
+                msp.available[1] = Available::MaxContent;
+                msp.ignore_own_size[1] = true;
+                self.state
+                    .arena
+                    .intern_space_for(&msp, info.deps, info.hints)
+            });
+            let child_epoch = info.epoch;
+            if let Some((inp, sizes)) = intrinsic_input {
                 self.record_observation_inner(
                     caller,
                     rec.child,
@@ -540,16 +550,7 @@ impl<T: LayoutTree> LayoutJob<T> {
                     rec.ineligible,
                 );
             }
-            if rec.measure_unconstrained_block {
-                let mut msp = self.state.arena.space(rec.space);
-                msp.fixed[1] = None;
-                msp.available[1] = Available::MaxContent;
-                msp.ignore_own_size[1] = true;
-                let ms_id = self.state.arena.intern_space_for(
-                    &msp,
-                    self.tree.deps(rec.child),
-                    self.tree.hints(rec.child),
-                );
+            if let Some(ms_id) = measure_space {
                 self.record_observation_inner(
                     caller,
                     rec.child,
@@ -609,20 +610,18 @@ impl<T: LayoutTree> LayoutJob<T> {
             CacheInput::Box(_, s, e) => Some((s, e)),
             _ => None,
         };
-        let bookmark_matches = match input {
-            CacheInput::Box(CacheKind::Layout, space, _) => self
-                .state
-                .bookmarks
-                .get(&q.node)
-                .is_some_and(|b| self.state.arena.with(b.fragment, |f| f.key.0) == space),
-            _ => false,
-        };
         let record_tx_cold = work.record_observations
-            && matches!(input, CacheInput::Box(CacheKind::Layout, ..))
             && budget.remaining > 1
-            && (!bookmark_matches
-                || (q.solver == Solver::Grid && self.tree.style(q.node).display.is_grid_lanes()))
-            && !self.state.patched_live.contains_key(&q.node);
+            && match input {
+                CacheInput::Box(CacheKind::Layout, space, _) => {
+                    !self.state.patched_live.contains_key(&q.node)
+                        && (!self.state.bookmarks.get(&q.node).is_some_and(|b| {
+                            self.state.arena.with(b.fragment, |f| f.key.0) == space
+                        }) || (q.solver == Solver::Grid
+                            && self.tree.style(q.node).display.is_grid_lanes()))
+                }
+                _ => false,
+            };
         let prev_for_node = if record_tx_cold {
             self.state
                 .caches

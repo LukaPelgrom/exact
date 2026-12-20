@@ -10,6 +10,7 @@
 
 use crate::gradient::ColorText;
 use crate::style::{Color, ColorValue};
+use std::fmt::Write as _;
 
 pub mod filter;
 pub mod length;
@@ -21,6 +22,40 @@ pub use length::{Length, Viewport};
 pub use path::{parse_d, parse_d_motion, parse_d_whole, parse_points, Path, Seg};
 pub use shape::{circle, dash_scale, ellipse, geometry, view_box, view_box_transform, ViewBox};
 pub use transform::{Affine, TransformList, TransformOrigin};
+
+/// CSS needs a single URL token. The wire reader takes the fragment literally.
+fn url_text(id: &str, mode: ColorText) -> String {
+    let mut out = String::with_capacity(6 + id.len());
+    write_url_text(&mut out, id, mode);
+    out
+}
+
+fn write_url_text(out: &mut String, id: &str, mode: ColorText) {
+    out.push_str("url(#");
+    match mode {
+        ColorText::Wire => out.push_str(id),
+        ColorText::Css => {
+            let mut chunk_start = 0;
+            for (i, b) in id.bytes().enumerate() {
+                let hex = match b {
+                    b'\0'..=b' ' | b'\x7F' => true,
+                    b'(' | b')' | b'"' | b'\'' | b'\\' => false,
+                    _ => continue,
+                };
+                out.push_str(&id[chunk_start..i]);
+                if hex {
+                    let _ = write!(out, "\\{b:x} ");
+                } else {
+                    out.push('\\');
+                    out.push(b as char);
+                }
+                chunk_start = i + 1;
+            }
+            out.push_str(&id[chunk_start..]);
+        }
+    }
+    out.push(')');
+}
 
 /// SVG paint (`fill`, `stroke`, `stop-color`): `none`, `currentcolor`, a
 /// colour, or a paint server `url(#id)` with an optional fallback (LLP
@@ -114,18 +149,35 @@ impl Paint {
             Paint::None => "none".into(),
             Paint::CurrentColor => "currentcolor".into(),
             Paint::Color(c) => {
-                let mut out = String::new();
+                let cap = if matches!(c, ColorValue::Fixed(_)) {
+                    9
+                } else {
+                    36
+                };
+                let mut out = String::with_capacity(cap);
                 crate::gradient::color_text(&mut out, *c, mode);
                 out
             }
             Paint::Url(id, fallback) => {
-                let tail = match fallback {
-                    PaintFallback::Default => String::new(),
-                    PaintFallback::None => " none".into(),
-                    PaintFallback::CurrentColor => " currentcolor".into(),
-                    PaintFallback::Color(c) => format!(" {}", Paint::Color(*c).text(mode)),
+                let extra = match fallback {
+                    PaintFallback::Default => 0,
+                    PaintFallback::None => 5,
+                    PaintFallback::CurrentColor => 13,
+                    PaintFallback::Color(ColorValue::Fixed(_)) => 10,
+                    PaintFallback::Color(_) => 37,
                 };
-                format!("url(#{id}){tail}")
+                let mut out = String::with_capacity(6 + id.len() + extra);
+                write_url_text(&mut out, id, mode);
+                match fallback {
+                    PaintFallback::Default => {}
+                    PaintFallback::None => out.push_str(" none"),
+                    PaintFallback::CurrentColor => out.push_str(" currentcolor"),
+                    PaintFallback::Color(c) => {
+                        out.push(' ');
+                        crate::gradient::color_text(&mut out, *c, mode);
+                    }
+                }
+                out
             }
         }
     }
@@ -170,28 +222,37 @@ impl PaintOrder {
         if t.eq_ignore_ascii_case("normal") {
             return Some(PaintOrder::default());
         }
-        let mut order: Vec<u8> = Vec::new();
+        let mut order = [0u8; 3];
+        let mut len = 0usize;
+        let mut seen = 0u8;
         for w in t.split_whitespace() {
-            let v = match w.to_ascii_lowercase().as_str() {
-                "fill" => 0,
-                "stroke" => 1,
-                "markers" => 2,
-                _ => return None,
+            let v = if w.eq_ignore_ascii_case("fill") {
+                0
+            } else if w.eq_ignore_ascii_case("stroke") {
+                1
+            } else if w.eq_ignore_ascii_case("markers") {
+                2
+            } else {
+                return None;
             };
-            if order.contains(&v) {
+            let bit = 1u8 << v;
+            if (seen & bit) != 0 {
                 return None;
             }
-            order.push(v);
+            seen |= bit;
+            order[len] = v;
+            len += 1;
         }
-        if order.is_empty() {
+        if len == 0 {
             return None;
         }
-        for v in 0..3 {
-            if !order.contains(&v) {
-                order.push(v);
+        for v in 0..3u8 {
+            if (seen & (1u8 << v)) == 0 {
+                order[len] = v;
+                len += 1;
             }
         }
-        Some(PaintOrder([order[0], order[1], order[2]]))
+        Some(PaintOrder(order))
     }
 
     /// The value as CSS reads it.
@@ -199,11 +260,14 @@ impl PaintOrder {
         if *self == PaintOrder::default() {
             return "normal".into();
         }
-        self.0
-            .iter()
-            .map(|v| ["fill", "stroke", "markers"][*v as usize])
-            .collect::<Vec<_>>()
-            .join(" ")
+        const NAMES: [&str; 3] = ["fill", "stroke", "markers"];
+        let mut out = String::with_capacity(20);
+        out.push_str(NAMES[self.0[0] as usize]);
+        out.push(' ');
+        out.push_str(NAMES[self.0[1] as usize]);
+        out.push(' ');
+        out.push_str(NAMES[self.0[2] as usize]);
+        out
     }
 }
 
@@ -228,10 +292,19 @@ impl MarkerRef {
         Some(MarkerRef(Some(id.into())))
     }
 
-    /// The value as CSS reads it.
+    /// The generated codec calls this method and reads the id back literally.
     pub fn css(&self) -> String {
+        self.text(ColorText::Wire)
+    }
+
+    /// The escaped value for stylesheets and style inspection.
+    pub fn browser_css(&self) -> String {
+        self.text(ColorText::Css)
+    }
+
+    fn text(&self, mode: ColorText) -> String {
         match &self.0 {
-            Some(id) => format!("url(#{id})"),
+            Some(id) => url_text(id, mode),
             None => "none".into(),
         }
     }
@@ -259,19 +332,34 @@ impl DashArray {
         if t.eq_ignore_ascii_case("none") {
             return Some(DashArray::default());
         }
-        let mut out = Vec::new();
-        for part in t
-            .split(|c: char| c == ',' || c.is_ascii_whitespace())
-            .filter(|p| !p.is_empty())
-        {
+        let mut buf = [0.0f32; Self::MAX];
+        let mut len = 0usize;
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if len == Self::MAX {
+                return None;
+            }
+            let part = &t[start..i];
             let n = part.strip_suffix("px").unwrap_or(part);
             let v = exact_num::parse_f64(n).ok()? as f32;
             if !v.is_finite() || v < 0.0 {
                 return None;
             }
-            out.push(v);
+            buf[len] = v;
+            len += 1;
         }
-        (!out.is_empty() && out.len() <= Self::MAX).then_some(DashArray(out))
+        (len > 0).then(|| DashArray(buf[..len].to_vec()))
     }
 
     /// The value as CSS reads it.
@@ -279,12 +367,14 @@ impl DashArray {
         if self.0.is_empty() {
             return "none".into();
         }
-        let parts: Vec<String> = self
-            .0
-            .iter()
-            .map(|v| exact_num::Shortest(*v as f64).to_string())
-            .collect();
-        parts.join(" ")
+        let mut out = String::with_capacity(self.0.len() * 6);
+        for (i, &v) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "{}", exact_num::Shortest(v as f64));
+        }
+        out
     }
 
     /// The pattern a painter draws: the list repeated to even length, each
@@ -294,10 +384,65 @@ impl DashArray {
         if self.0.iter().sum::<f32>() <= 0.0 {
             return Vec::new();
         }
-        let mut out: Vec<f32> = self.0.iter().map(|v| v * scale).collect();
-        if out.len() % 2 == 1 {
+        let len = self.0.len();
+        let cap = if len % 2 == 1 { len * 2 } else { len };
+        let mut out = Vec::with_capacity(cap);
+        out.extend(self.0.iter().map(|v| v * scale));
+        if len % 2 == 1 {
             out.extend_from_within(..);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paint_server_fragment_stays_one_css_url() {
+        for id in ["paint", "soft shade", "a(b", "it's"] {
+            let paint = Paint::parse(&format!("url(\"#{id}\") none")).unwrap();
+            let css = paint.css();
+            let mut input = cssparser::ParserInput::new(&css);
+            let mut parser = cssparser::Parser::new(&mut input);
+            let url = parser.expect_url().unwrap();
+            assert_eq!(&*url, format!("#{id}"));
+            parser.expect_ident_matching("none").unwrap();
+            assert!(parser.is_exhausted());
+            assert_eq!(paint.wire(), format!("url(#{id}) none"));
+        }
+    }
+
+    #[test]
+    fn paint_server_escapes_match_css_url_tokens() {
+        use cssparser::{ToCss, Token};
+        for byte in 0..=127u8 {
+            let id = format!("é{}tail", char::from(byte));
+            let expected = Token::UnquotedUrl(format!("#{id}").into()).to_css_string();
+            assert_eq!(url_text(&id, ColorText::Css), expected);
+        }
+    }
+
+    #[test]
+    fn marker_css_escapes_the_id_only_for_the_browser() {
+        use crate::wire::codec::{Reader, Writer};
+        use crate::{StyleId, StyleProps, StyleValue};
+
+        let mut style = StyleProps::default();
+        style
+            .set_dynamic(
+                StyleId::MarkerEnd,
+                &StyleValue::Text("url('#arrow head')".into()),
+            )
+            .unwrap();
+        let mut bytes = Writer::new();
+        style.encode_patch(&mut bytes);
+        let decoded = StyleProps::decode_patch(&mut Reader::new(bytes.as_slice())).unwrap();
+        assert_eq!(decoded.marker_end.url(), Some("arrow head"));
+        let mut json = String::new();
+        let row = StyleId::MarkerEnd;
+        crate::row_json::row_json(row, decoded.get(row), &mut json);
+        assert_eq!(json, r#""url(#arrow\\20 head)""#);
     }
 }

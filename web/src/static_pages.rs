@@ -19,7 +19,7 @@ pub(crate) fn valid_root(root: &str) -> bool {
 
 /// Format the `308` escaped-path redirect row for a literal route pattern.
 pub(crate) fn literal_escape_redirect_row(pattern: &str, document: &str) -> serde_json::Value {
-    let escaped = pattern
+    let escaped = exact_location::decode_url(pattern, false)
         .bytes()
         .map(|b| {
             if b == b'/' {

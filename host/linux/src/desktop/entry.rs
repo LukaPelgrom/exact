@@ -63,6 +63,23 @@ impl<B: AsRef<[u8]>> Package<B> {
 }
 
 impl Package {
+    // Keep one decoder for verification and launch, including threaded preparation.
+    #[inline(never)]
+    fn read<const MOTION: bool>(
+        bytes: &[u8],
+        provider: api::Provider,
+        dev: bool,
+        entry: &LaunchUrl,
+    ) -> Result<(api::App, exact_plan::Plan), String> {
+        const DATA: bool = cfg!(any(feature = "reads", feature = "local"));
+        let (app, plan) = api::open_window::<MOTION, DATA>(bytes)?;
+        if provider != app.provider(&plan) || (dev && !app.dev) {
+            return Err("wrong Linux host or launch mode".into());
+        }
+        entry.check(&plan)?;
+        Ok((app, plan))
+    }
+
     pub(super) fn open<const MOTION: bool>(
         self,
         provider: api::Provider,
@@ -70,15 +87,7 @@ impl Package {
         entry: &LaunchUrl,
     ) -> Result<(api::App, exact_plan::Plan), String> {
         self.prepare(
-            |bytes| {
-                const DATA: bool = cfg!(any(feature = "reads", feature = "local"));
-                let (app, plan) = api::open_window::<MOTION, DATA>(bytes)?;
-                if provider != app.provider(&plan) || (dev && !app.dev) {
-                    return Err("wrong Linux host or launch mode".into());
-                }
-                entry.check(&plan)?;
-                Ok((app, plan))
-            },
+            |bytes| Self::read::<MOTION>(bytes, provider, dev, entry),
             || {
                 gtk4::init().map_err(|e| e.to_string())?;
                 // The first widget would otherwise wait for GTK to load the theme.
@@ -95,7 +104,11 @@ impl Package {
         read: impl Fn(&[u8]) -> Result<T, String> + Sync,
         init: impl FnOnce() -> Result<(), String>,
     ) -> Result<T, String> {
-        if self.0.len() < 1024 * 1024 {
+        // Compressed galleries can be small on disk. PNG signatures only
+        // guide scheduling. A stray match cannot bypass package validation.
+        let mut images = self.0.windows(8).filter(|w| *w == b"\x89PNG\r\n\x1a\n");
+        let size = self.0.len();
+        if size < 128 * 1024 || (size < 1024 * 1024 && images.nth(1).is_none()) {
             return self.decode(read);
         }
         std::thread::scope(|scope| {
@@ -108,12 +121,6 @@ impl Package {
             display.map(|()| app)
         })
     }
-}
-
-pub(super) fn package(
-    provider: api::Provider,
-) -> Result<Option<(Package, bool, LaunchUrl)>, String> {
-    package_for::<false>(provider)
 }
 
 pub(super) fn package_for<const MOTION: bool>(
@@ -130,51 +137,35 @@ pub(super) fn package_for<const MOTION: bool>(
         .map_err(|e| e.to_string())?
         .with_file_name("app.exact");
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    #[cfg(feature = "origin")]
-    if provider.base() == api::Provider::Origin && args.len() == 1 && args[0] == "--verify" {
-        super::origin::decode(&bytes, provider)?;
+    if args.len() == 1 && args[0] == "--verify" {
+        #[cfg(feature = "queries")]
+        let queries =
+            || api::live::decode(&bytes, &path.with_file_name(api::live::FILE), provider).map(drop);
+        match provider {
+            #[cfg(feature = "origin")]
+            p if p.base() == api::Provider::Origin => super::origin::decode(&bytes, p).map(drop)?,
+            #[cfg(feature = "activities")]
+            api::Provider::Activities => api::activity::decode(&bytes).map(drop)?,
+            #[cfg(feature = "activity-queries")]
+            api::Provider::ActivityQueries => {
+                api::activity::decode_queries(&bytes, &path.with_file_name(api::live::FILE))
+                    .map(drop)?
+            }
+            #[cfg(feature = "facts")]
+            p if p.is_facts() => api::delivery::decode_for(&bytes, p).map(drop)?,
+            #[cfg(feature = "queries")]
+            api::Provider::Queries => queries()?,
+            #[cfg(feature = "query-clock")]
+            api::Provider::TimedQueries => queries()?,
+            #[cfg(feature = "script")]
+            p if matches!(p.base(), api::Provider::Script | api::Provider::Documents) => {
+                api::script::decode_window::<MOTION>(&bytes, p).map(drop)?
+            }
+            #[cfg(feature = "providers")]
+            api::Provider::Providers => return Ok(Some((Package(bytes), false, entry))),
+            _ => Package::read::<MOTION>(&bytes, provider, false, &entry).map(drop)?,
+        }
         return Ok(None);
-    }
-    #[cfg(feature = "activities")]
-    if provider == api::Provider::Activities && args.len() == 1 && args[0] == "--verify" {
-        api::activity::decode(&bytes)?;
-        return Ok(None);
-    }
-    #[cfg(feature = "activity-queries")]
-    if provider == api::Provider::ActivityQueries && args.len() == 1 && args[0] == "--verify" {
-        api::activity::decode_queries(&bytes, &path.with_file_name(api::live::FILE))?;
-        return Ok(None);
-    }
-    #[cfg(feature = "facts")]
-    if provider.is_facts() && args.len() == 1 && args[0] == "--verify" {
-        api::delivery::decode_for(&bytes, provider)?;
-        return Ok(None);
-    }
-    #[cfg(feature = "queries")]
-    let queries = match provider {
-        api::Provider::Queries => true,
-        #[cfg(feature = "query-clock")]
-        api::Provider::TimedQueries => true,
-        _ => false,
-    };
-    #[cfg(feature = "queries")]
-    if queries && args.len() == 1 && args[0] == "--verify" {
-        api::live::decode(&bytes, &path.with_file_name(api::live::FILE), provider)?;
-        return Ok(None);
-    }
-    #[cfg(feature = "script")]
-    if matches!(
-        provider.base(),
-        api::Provider::Script | api::Provider::Documents
-    ) && args.len() == 1
-        && args[0] == "--verify"
-    {
-        api::script::decode_window::<MOTION>(&bytes, provider)?;
-        return Ok(None);
-    }
-    #[cfg(feature = "providers")]
-    if provider == api::Provider::Providers && args.len() == 1 && args[0] == "--verify" {
-        return Ok(Some((Package(bytes), false, entry)));
     }
     if !args.is_empty() && !dev {
         return Err("unexpected Linux host arguments".into());

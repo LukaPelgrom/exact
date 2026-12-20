@@ -1,9 +1,8 @@
 //! Synchronous viewport resources observe the destination record at the host's sample.
 use super::{Plan, TypeKind, TypesId, Value};
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use alloc::vec::Vec;
 use exact_core::layout_seam::{LayoutEnv, SegmentRect, ViewportFold};
+use exact_plan::Items;
 
 /// Complete host viewport sample observed synchronously by `exactViewport()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,33 +59,48 @@ impl Sample {
 
 pub type Project = fn(&Plan, TypesId, &Sample) -> Option<Value>;
 
-pub(super) struct Samples {
-    pub rows: Vec<usize>,
-    pub sample: Sample,
-    pub project: Project,
+pub(crate) fn collect_record<const N: usize>(
+    fields: exact_plan::FieldsRange,
+    mut build: impl FnMut(exact_plan::FieldsId) -> Option<Value>,
+) -> Option<Value> {
+    let count = fields.len as usize;
+    if count <= N {
+        let mut stack = [const { Value::Unit }; N];
+        for (slot, index) in stack.iter_mut().zip(fields.iter()) {
+            *slot = build(index)?;
+        }
+        return Some(Value::Record(Items::from(&stack[..count])));
+    }
+    let mut out = Vec::with_capacity(count);
+    for index in fields.iter() {
+        out.push(build(index)?);
+    }
+    Some(Value::record(out))
+}
+
+pub(super) fn project_record<const N: usize>(
+    plan: &Plan,
+    ty: TypesId,
+    mut read: impl FnMut(&str, TypesId) -> Option<Value>,
+) -> Option<Value> {
+    let record = plan.type_(ty);
+    let members = (record.kind == TypeKind::Record).then_some(record.fields)?;
+    collect_record::<N>(members, |index| {
+        let field = plan.field(index);
+        read(plan.str(field.name), field.ty).filter(|v| v.conforms(plan, field.ty))
+    })
 }
 
 fn project_segment(plan: &Plan, ty: TypesId, seg: SegmentRect) -> Option<Value> {
-    let record = plan.type_(ty);
-    if record.kind != TypeKind::Record {
-        return None;
-    }
-    let fields = record
-        .fields
-        .iter()
-        .map(|index| {
-            let field = plan.field(index);
-            let value = match plan.str(field.name) {
-                "x" => Value::Number(f64::from(seg.x)),
-                "y" => Value::Number(f64::from(seg.y)),
-                "width" => Value::Number(f64::from(seg.width)),
-                "height" => Value::Number(f64::from(seg.height)),
-                _ => return None,
-            };
-            value.conforms(plan, field.ty).then_some(value)
+    project_record::<4>(plan, ty, |name, _| {
+        Some(match name {
+            "x" => Value::Number(f64::from(seg.x)),
+            "y" => Value::Number(f64::from(seg.y)),
+            "width" => Value::Number(f64::from(seg.width)),
+            "height" => Value::Number(f64::from(seg.height)),
+            _ => return None,
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Value::record(fields))
+    })
 }
 
 fn project_segments(plan: &Plan, list_ty: TypesId, fold: &ViewportFold) -> Option<Value> {
@@ -95,11 +109,15 @@ fn project_segments(plan: &Plan, list_ty: TypesId, fold: &ViewportFold) -> Optio
         return None;
     }
     let elem = list.elem?;
-    let mut items = Vec::with_capacity(usize::from(fold.segment_count));
-    for &seg in fold.active_segments() {
-        items.push(project_segment(plan, elem, seg)?);
+    let active = fold.active_segments();
+    if plan.list_length_violation(list_ty, active.len()).is_some() {
+        return None;
     }
-    Some(Value::list(items))
+    let mut stack = [const { Value::Unit }; 4];
+    for (slot, &seg) in stack.iter_mut().zip(active.iter()) {
+        *slot = project_segment(plan, elem, seg)?;
+    }
+    Some(Value::List(Items::from(&stack[..active.len()])))
 }
 
 pub fn project(plan: &Plan, ty: TypesId, sample: &Sample) -> Option<Value> {
@@ -115,60 +133,53 @@ pub fn project(plan: &Plan, ty: TypesId, sample: &Sample) -> Option<Value> {
     } else {
         "continuous"
     };
-    let fields = record
-        .fields
-        .iter()
-        .map(|index| {
-            let field = plan.field(index);
-            let value = match plan.str(field.name) {
-                "width" => Value::Number(width.into()),
-                "height" => Value::Number(height.into()),
-                "devicePixelRatio" => Value::NONE,
-                "keyboardHeight" => Value::Number(f64::from(sample.keyboard_height)),
-                "safeAreaTop" => Value::Number(f64::from(safe_top)),
-                "safeAreaRight" => Value::Number(f64::from(safe_right)),
-                "safeAreaBottom" => Value::Number(f64::from(safe_bottom)),
-                "safeAreaLeft" => Value::Number(f64::from(safe_left)),
-                // Same wire bits as plan analysis's Preferences, without linking
-                // the compiler's viewport analysis into a generated product.
-                "screenReader" => {
-                    Value::str(["unknown", "off", "unknown", "on"][(prefs >> 17) & 3])
-                }
-                "prefersReducedMotion" => Value::Bool(prefs & 1 != 0),
-                "prefersReducedTransparency" => Value::Bool(prefs & 2 != 0),
-                "prefersContrast" => {
-                    Value::str(["no-preference", "more", "less", "custom"][(prefs >> 2) & 3])
-                }
-                "prefersColorScheme" => Value::str(if prefs & 16 != 0 { "dark" } else { "light" }),
-                "colorGamut" => Value::str("srgb"),
-                "dynamicRange" => Value::str("standard"),
-                "displayMode" => Value::str(if cfg!(target_os = "ios") {
-                    "standalone"
-                } else {
-                    "browser"
-                }),
-                "arrangementAvailable" => Value::Bool(sample.preferences & (1 << 31) != 0),
-                "devicePosture" => Value::str(posture),
-                "horizontalViewportSegments" => Value::Number(f64::from(sample.fold.cols.max(1))),
-                "verticalViewportSegments" => Value::Number(f64::from(sample.fold.rows.max(1))),
-                "pointer" => Value::str("fine"),
-                "hover" => Value::str("hover"),
-                "update" => Value::str("fast"),
-                "accessibilityTextSize" => {
-                    if plan.type_(field.ty).kind == TypeKind::Bool {
-                        Value::Bool(sample.ios_accessibility_text_size.unwrap_or(false))
-                    } else if plan.type_(field.ty).kind == TypeKind::Number {
-                        Value::Number(1.0)
-                    } else {
-                        Value::str("normal")
-                    }
-                }
-                "gpuTier" => Value::str("unknown"),
-                "segments" => project_segments(plan, field.ty, &sample.fold)?,
-                _ => return None,
-            };
-            value.conforms(plan, field.ty).then_some(value)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Value::record(fields))
+    let display = if cfg!(target_os = "ios") {
+        "standalone"
+    } else {
+        "browser"
+    };
+    collect_record::<26>(record.fields, |index| {
+        let field = plan.field(index);
+        let name = plan.str(field.name);
+        if name == "segments" {
+            return project_segments(plan, field.ty, &sample.fold);
+        }
+        let value = match name {
+            "width" => Value::Number(width.into()),
+            "height" => Value::Number(height.into()),
+            "devicePixelRatio" => Value::NONE,
+            "keyboardHeight" => Value::Number(f64::from(sample.keyboard_height)),
+            "safeAreaTop" => Value::Number(f64::from(safe_top)),
+            "safeAreaRight" => Value::Number(f64::from(safe_right)),
+            "safeAreaBottom" => Value::Number(f64::from(safe_bottom)),
+            "safeAreaLeft" => Value::Number(f64::from(safe_left)),
+            // Same wire bits as plan analysis's Preferences, without linking
+            // the compiler's viewport analysis into a generated product.
+            "screenReader" => Value::str(["unknown", "off", "unknown", "on"][(prefs >> 17) & 3]),
+            "prefersReducedMotion" => Value::Bool(prefs & 1 != 0),
+            "prefersReducedTransparency" => Value::Bool(prefs & 2 != 0),
+            "prefersContrast" => {
+                Value::str(["no-preference", "more", "less", "custom"][(prefs >> 2) & 3])
+            }
+            "prefersColorScheme" => Value::str(if prefs & 16 != 0 { "dark" } else { "light" }),
+            "colorGamut" => Value::str("srgb"),
+            "dynamicRange" => Value::str("standard"),
+            "displayMode" => Value::str(display),
+            "arrangementAvailable" => Value::Bool(sample.preferences & (1 << 31) != 0),
+            "devicePosture" => Value::str(posture),
+            "horizontalViewportSegments" => Value::Number(f64::from(sample.fold.cols.max(1))),
+            "verticalViewportSegments" => Value::Number(f64::from(sample.fold.rows.max(1))),
+            "pointer" => Value::str("fine"),
+            "hover" => Value::str("hover"),
+            "update" => Value::str("fast"),
+            "accessibilityTextSize" => match plan.type_(field.ty).kind {
+                TypeKind::Bool => Value::Bool(sample.ios_accessibility_text_size.unwrap_or(false)),
+                TypeKind::Number => Value::Number(1.0),
+                _ => Value::str("normal"),
+            },
+            "gpuTier" => Value::str("unknown"),
+            _ => return None,
+        };
+        value.conforms(plan, field.ty).then_some(value)
+    })
 }

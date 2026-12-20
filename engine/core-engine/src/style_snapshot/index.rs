@@ -1,26 +1,53 @@
-//! Immutable per-plan index shared across route/document snapshot projections (`LLP 1243.001` D3).
+//! Per-plan index shared across route/document snapshot projections (`LLP 1243.001` D3).
 //!
-//! Pre-sorts parent/arm children adjacency lists, indexes owned slots, caches decoded
-//! `exact-core-eval` `Step` sequences per `Code` slice, and builds a string-field
-//! lookup index for immutable static-data `List<Record>` derives.
+//! [`IndexTables`] pre-sorts parent/arm children adjacency lists, indexes owned slots and
+//! finds string-field lookups in immutable static-data `List<Record>` derives. Nothing
+//! writes them once built, so every thread of a publication reads one. A [`PlanIndex`]
+//! over them caches decoded `exact-core-eval` `Step` sequences per `Code` slice, the
+//! lookup groups and the constant derives its own evaluations compute.
 
+use exact_core::keyed::schedule::{PackedSite, Site};
 use exact_core_eval::Step;
 use exact_plan::bytecode::{instructions, Instruction};
 use exact_plan::{
-    ArmsId, Code, ComponentSlotsId, ComponentUsesId, NodesId, Opcode, Plan, RegionKind, RegionsId,
-    SlotsId, Stdlib, Value,
+    ArmsId, Code, NodesId, Opcode, Plan, RegionKind, RegionsId, SlotsId, Stdlib, Value,
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
-pub(super) enum ChildItem {
-    Node(NodesId),
-    Region(RegionsId),
-    Use(ComponentUsesId),
-    Slot(ComponentSlotsId),
+/// Flat CSR storage for sorted child lists per parent node or arm.
+pub(super) struct ChildLists {
+    offsets: Box<[u32]>,
+    items: Box<[PackedSite]>,
+}
+
+impl ChildLists {
+    fn from_entries(count: usize, mut entries: Vec<(u32, u32, PackedSite)>) -> Self {
+        entries.sort_unstable_by_key(|&(owner, order, _)| (owner, order));
+        let mut offsets = vec![0u32; count + 1];
+        for &(owner, _, _) in &entries {
+            offsets[owner as usize + 1] += 1;
+        }
+        for i in 1..=count {
+            offsets[i] += offsets[i - 1];
+        }
+        let items = entries.into_iter().map(|(_, _, item)| item).collect();
+        Self {
+            offsets: offsets.into_boxed_slice(),
+            items,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, idx: usize) -> &[PackedSite] {
+        if idx + 1 >= self.offsets.len() {
+            return &[];
+        }
+        &self.items[self.offsets[idx] as usize..self.offsets[idx + 1] as usize]
+    }
 }
 
 /// Equality lookup in an immutable list of records.
@@ -29,45 +56,107 @@ pub(super) struct Lookup {
     pub(super) list_derive_id: u32,
     field_idx: u32,
     first: bool,
-    pub(super) key_steps: Rc<[Step]>,
+    pub(super) key_steps: Arc<[Step]>,
 }
 
-/// Shared immutable index over one compiled [`Plan`] for O(1) snapshot traversal and evaluation.
-pub struct PlanIndex {
+#[inline]
+pub(super) fn eval_literal(plan: &Plan, code: Code) -> Option<Value> {
+    let raw = (1..=10).contains(&code.len).then(|| plan.code_at(code))?;
+    let [op, rest @ .., ret] = &*raw else {
+        return None;
+    };
+    if *ret != Opcode::Return as u8 {
+        return None;
+    }
+    match (*op, rest) {
+        (o, &[]) if o == Opcode::Unit as u8 => Some(Value::Unit),
+        (o, &[]) if o == Opcode::None as u8 => Some(Value::NONE),
+        (o, &[b]) if o == Opcode::Bool as u8 && b <= 1 => Some(Value::Bool(b != 0)),
+        (o, &[a, b, c, d]) if o == Opcode::Str as u8 => plan
+            .strings
+            .get(u32::from_le_bytes([a, b, c, d]) as usize)
+            .map(Value::str),
+        (o, &[b0, b1, b2, b3, b4, b5, b6, b7]) if o == Opcode::Number as u8 => {
+            Some(Value::Number(f64::from_le_bytes([
+                b0, b1, b2, b3, b4, b5, b6, b7,
+            ])))
+        }
+        _ => None,
+    }
+}
+
+/// The immutable part of a [`PlanIndex`], built once per plan and shared across threads.
+pub struct IndexTables {
     pub(super) plan: Arc<Plan>,
-    pub(super) root_children: Vec<ChildItem>,
-    pub(super) children_by_parent: Vec<Vec<ChildItem>>,
-    pub(super) children_by_arm: Vec<Vec<ChildItem>>,
-    pub(super) each_by_parent: Vec<Option<RegionsId>>,
-    pub(super) slots_by_owner: HashMap<ArmsId, Vec<SlotsId>>,
-    pub(super) derives: Vec<Option<Rc<[Step]>>>,
-    pub(super) steps_by_code: HashMap<(u32, u32), Rc<[Step]>>,
+    pub(super) root_children: Box<[PackedSite]>,
+    pub(super) children_by_parent: ChildLists,
+    pub(super) children_by_arm: ChildLists,
+    pub(super) each_by_parent: HashMap<NodesId, RegionsId>,
+    pub(super) slots_by_owner: HashMap<ArmsId, Box<[SlotsId]>>,
     /// Immutable root derives (read no slots, resources, mutations, frames, or clock).
-    pub(super) is_const_derive: Vec<bool>,
-    /// Precomputed constant root derive values (populated lazily on first eval).
-    pub(super) const_derives: RefCell<Vec<Option<Value>>>,
+    pub(super) is_const_derive: Box<[bool]>,
     /// Equality lookups keyed by `(code.offset, code.len)`.
     pub(super) lookups: HashMap<(u32, u32), Lookup>,
-    /// Source positions in each group keep duplicates in declaration order.
-    groups: RefCell<HashMap<(u32, u32), Option<HashMap<String, Vec<usize>>>>>,
+}
+
+/// Index over one compiled [`Plan`] for O(1) snapshot traversal and evaluation.
+pub struct PlanIndex {
+    tables: Arc<IndexTables>,
+    derives: Box<[OnceCell<Option<Rc<[Step]>>>]>,
+    steps_by_code: RefCell<HashMap<(u32, u32), Rc<[Step]>>>,
+    /// Precomputed constant root derive values (populated lazily on first eval).
+    pub(super) const_derives: RefCell<Vec<Option<Value>>>,
+    pub(super) groups: RefCell<HashMap<(u32, u32), Option<HashMap<String, Vec<usize>>>>>,
+}
+
+impl Deref for PlanIndex {
+    type Target = IndexTables;
+    fn deref(&self) -> &IndexTables {
+        &self.tables
+    }
 }
 
 impl PlanIndex {
     pub fn new(plan: Arc<Plan>) -> Self {
-        let mut root_items: Vec<(u32, ChildItem)> = Vec::new();
-        let mut by_parent: Vec<Vec<(u32, ChildItem)>> = vec![Vec::new(); plan.nodes.len()];
-        let mut by_arm: Vec<Vec<(u32, ChildItem)>> = vec![Vec::new(); plan.arms.len()];
-        let mut each_by_parent: Vec<Option<RegionsId>> = vec![None; plan.nodes.len()];
+        Self::sharing(Arc::new(IndexTables::new(plan)))
+    }
 
-        for (i, n) in plan.nodes.iter().enumerate() {
-            let item = (n.order, ChildItem::Node(NodesId(i as u32)));
-            if let Some(p) = n.parent {
-                by_parent[p.0 as usize].push(item);
-            } else if let Some(a) = n.arm {
-                by_arm[a.0 as usize].push(item);
+    /// An index with its own evaluation caches over tables another index built.
+    pub fn sharing(tables: Arc<IndexTables>) -> Self {
+        let n = tables.plan.derives.len();
+        let has_const = tables.is_const_derive.iter().any(|&c| c);
+        Self {
+            derives: (0..n).map(|_| OnceCell::new()).collect(),
+            steps_by_code: RefCell::new(HashMap::new()),
+            const_derives: RefCell::new(if has_const { vec![None; n] } else { Vec::new() }),
+            groups: RefCell::new(HashMap::new()),
+            tables,
+        }
+    }
+
+    pub fn tables(&self) -> &Arc<IndexTables> {
+        &self.tables
+    }
+}
+
+impl IndexTables {
+    fn new(plan: Arc<Plan>) -> Self {
+        let mut root_items = Vec::new();
+        let mut parent_entries = Vec::with_capacity(plan.nodes.len());
+        let mut arm_entries = Vec::new();
+        let mut each_by_parent = HashMap::new();
+        let mut push = |parent: Option<NodesId>, arm: Option<ArmsId>, order: u32, item| {
+            let item = PackedSite::new(item).expect("Format 7 limits table indices to 24 bits");
+            if let Some(p) = parent {
+                parent_entries.push((p.0, order, item));
+            } else if let Some(a) = arm {
+                arm_entries.push((a.0, order, item));
             } else {
-                root_items.push(item);
+                root_items.push((order, item));
             }
+        };
+        for (i, n) in plan.nodes.iter().enumerate() {
+            push(n.parent, n.arm, n.order, Site::Node(i as u32));
         }
         for (i, r) in plan.regions.iter().enumerate() {
             let rid = RegionsId(i as u32);
@@ -76,93 +165,35 @@ impl PlanIndex {
             }
             if r.kind == RegionKind::Each {
                 if let Some(p) = r.parent {
-                    if each_by_parent[p.0 as usize].is_none() {
-                        each_by_parent[p.0 as usize] = Some(rid);
-                    }
+                    each_by_parent.entry(p).or_insert(rid);
                 }
             }
-            let item = (r.order, ChildItem::Region(rid));
-            if let Some(p) = r.parent {
-                by_parent[p.0 as usize].push(item);
-            } else if let Some(a) = r.arm {
-                by_arm[a.0 as usize].push(item);
-            } else {
-                root_items.push(item);
-            }
+            push(r.parent, r.arm, r.order, Site::Branch(rid.0));
         }
         for (i, u) in plan.component_uses.iter().enumerate() {
-            let item = (u.order, ChildItem::Use(ComponentUsesId(i as u32)));
-            if let Some(p) = u.parent {
-                by_parent[p.0 as usize].push(item);
-            } else if let Some(a) = u.arm {
-                by_arm[a.0 as usize].push(item);
-            } else {
-                root_items.push(item);
-            }
+            push(u.parent, u.arm, u.order, Site::Use(i as u32));
         }
         for (i, sl) in plan.component_slots.iter().enumerate() {
-            let item = (sl.order, ChildItem::Slot(ComponentSlotsId(i as u32)));
-            if let Some(p) = sl.parent {
-                by_parent[p.0 as usize].push(item);
-            } else if let Some(a) = sl.arm {
-                by_arm[a.0 as usize].push(item);
-            } else {
-                root_items.push(item);
-            }
+            push(sl.parent, sl.arm, sl.order, Site::Slot(i as u32));
         }
-
-        let finish = |mut items: Vec<(u32, ChildItem)>| -> Vec<ChildItem> {
-            items.sort_by_key(|(order, _)| *order);
-            items.into_iter().map(|(_, item)| item).collect()
-        };
-        let root_children = finish(root_items);
-        let children_by_parent = by_parent.into_iter().map(finish).collect();
-        let children_by_arm = by_arm.into_iter().map(finish).collect();
+        root_items.sort_unstable_by_key(|&(order, _)| order);
+        let root_children = root_items.into_iter().map(|(_, item)| item).collect();
+        let children_by_parent = ChildLists::from_entries(plan.nodes.len(), parent_entries);
+        let children_by_arm = ChildLists::from_entries(plan.arms.len(), arm_entries);
 
         let mut slots_by_owner: HashMap<ArmsId, Vec<SlotsId>> = HashMap::new();
         for (i, s) in plan.slots.iter().enumerate() {
-            if let Some(owner) = s.owner {
-                if s.init.len > 0 {
-                    slots_by_owner
-                        .entry(owner)
-                        .or_default()
-                        .push(SlotsId(i as u32));
-                }
+            if let Some(owner) = s.owner.filter(|_| s.init.len > 0) {
+                slots_by_owner
+                    .entry(owner)
+                    .or_default()
+                    .push(SlotsId(i as u32));
             }
         }
-
-        let mut steps_by_code: HashMap<(u32, u32), Rc<[Step]>> = HashMap::new();
-        let mut cache_code = |code: Code| -> Option<Rc<[Step]>> {
-            if code.len == 0 {
-                return None;
-            }
-            let key = (code.offset, code.len);
-            if let Some(existing) = steps_by_code.get(&key) {
-                return Some(existing.clone());
-            }
-            let lowered: Rc<[Step]> = exact_core_eval::lower(plan.code(code)).ok()?.into();
-            steps_by_code.insert(key, lowered.clone());
-            Some(lowered)
-        };
-
-        let derives: Vec<Option<Rc<[Step]>>> = plan
-            .derives
-            .iter()
-            .map(|row| cache_code(row.body))
+        let slots_by_owner = slots_by_owner
+            .into_iter()
+            .map(|(k, v)| (k, v.into_boxed_slice()))
             .collect();
-        for s in &plan.slots {
-            cache_code(s.init);
-        }
-        for r in &plan.regions {
-            cache_code(r.subject);
-            cache_code(r.key);
-        }
-        for b in plan.bindings.iter() {
-            cache_code(b.expr);
-        }
-        for a in &plan.args {
-            cache_code(a.expr);
-        }
 
         let n = plan.derives.len();
         let mut is_const_derive = vec![false; n];
@@ -170,18 +201,23 @@ impl PlanIndex {
         for i in 0..n {
             compute_const_derive(&plan, i, &mut is_const_derive, &mut visit_state);
         }
-        let lookups = plan
-            .derives
-            .iter()
-            .map(|d| d.body)
-            .chain(plan.bindings.iter().map(|b| b.expr))
-            .chain(plan.regions.iter().map(|r| r.subject))
-            .filter_map(|code| {
-                let query = detect_lookup(&plan, code, &is_const_derive)?;
-                Some(((code.offset, code.len), query))
-            })
-            .collect();
-        let const_derives = RefCell::new(vec![None; n]);
+        let has_const = is_const_derive.iter().any(|&c| c);
+        let lookups = if has_const {
+            plan.derives
+                .iter()
+                .map(|d| d.body)
+                .chain(plan.bindings.iter().map(|b| b.expr))
+                .chain(plan.regions.iter().map(|r| r.subject))
+                .filter_map(|c| {
+                    Some((
+                        (c.offset, c.len),
+                        detect_lookup(&plan, c, &is_const_derive)?,
+                    ))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         Self {
             plan,
             root_children,
@@ -189,34 +225,42 @@ impl PlanIndex {
             children_by_arm,
             each_by_parent,
             slots_by_owner,
-            derives,
-            steps_by_code,
-            is_const_derive,
-            const_derives,
+            is_const_derive: is_const_derive.into_boxed_slice(),
             lookups,
-            groups: RefCell::new(HashMap::new()),
         }
     }
 
-    pub(super) fn children(&self, parent: Option<NodesId>, arm: Option<ArmsId>) -> &[ChildItem] {
+    #[inline]
+    pub(super) fn children(&self, parent: Option<NodesId>, arm: Option<ArmsId>) -> &[PackedSite] {
         if let Some(p) = parent {
-            self.children_by_parent
-                .get(p.0 as usize)
-                .map_or(&[], Vec::as_slice)
+            self.children_by_parent.get(p.0 as usize)
         } else if let Some(a) = arm {
-            self.children_by_arm
-                .get(a.0 as usize)
-                .map_or(&[], Vec::as_slice)
+            self.children_by_arm.get(a.0 as usize)
         } else {
             &self.root_children
         }
     }
+}
+
+impl PlanIndex {
+    pub(super) fn derive_steps(&self, idx: usize) -> Option<Rc<[Step]>> {
+        self.derives
+            .get(idx)?
+            .get_or_init(|| {
+                let code = self.plan.derives.get(idx)?.body;
+                (code.len > 0).then(|| self.steps(code).ok()).flatten()
+            })
+            .clone()
+    }
 
     pub(super) fn steps(&self, code: Code) -> Result<Rc<[Step]>, String> {
-        if let Some(steps) = self.steps_by_code.get(&(code.offset, code.len)) {
+        let key = (code.offset, code.len);
+        if let Some(steps) = self.steps_by_code.borrow().get(&key) {
             return Ok(steps.clone());
         }
-        Ok(exact_core_eval::lower(self.plan.code(code))?.into())
+        let lowered: Rc<[Step]> = exact_core_eval::lower(&self.plan.code_at(code))?.into();
+        self.steps_by_code.borrow_mut().insert(key, lowered.clone());
+        Ok(lowered)
     }
 
     /// Both first-match and grouped lookups share the same ordered index (LLP 1243.001 D3).
@@ -237,7 +281,11 @@ impl PlanIndex {
                         return None;
                     };
                     let name = fields.get(query.field_idx as usize)?.as_str()?;
-                    map.entry(name.to_owned()).or_default().push(i);
+                    if let Some(bucket) = map.get_mut(name) {
+                        bucket.push(i);
+                    } else {
+                        map.insert(name.to_owned(), vec![i]);
+                    }
                 }
                 Some(map)
             });
@@ -254,63 +302,41 @@ impl PlanIndex {
 }
 
 fn compute_const_derive(plan: &Plan, id: usize, memo: &mut [bool], state: &mut [u8]) -> bool {
-    if state[id] == 2 {
-        return memo[id];
-    }
-    if state[id] == 1 {
-        return false;
+    use Opcode as Op;
+    if state[id] != 0 {
+        return state[id] == 2 && memo[id];
     }
     state[id] = 1;
     let d = &plan.derives[id];
-    if d.owner.is_some() {
-        memo[id] = false;
-        state[id] = 2;
-        return false;
-    }
-    let mut is_const = true;
-    for op in instructions(plan.code(d.body)) {
-        let Ok(inst) = op else {
-            is_const = false;
-            break;
-        };
-        match inst.op {
-            Opcode::LoadSlot
-            | Opcode::LoadResource
-            | Opcode::PendingResource
-            | Opcode::FailedResource
-            | Opcode::FailureResource
-            | Opcode::CurrentResource
-            | Opcode::HasMoreResource
-            | Opcode::CappedResource
-            | Opcode::PendingMoreResource
-            | Opcode::FailedMoreResource
-            | Opcode::FailureMoreResource
-            | Opcode::PendingMutation
-            | Opcode::FailedMutation
-            | Opcode::FailureMutation
-            | Opcode::LoadItem
-            | Opcode::LoadIndex
-            | Opcode::LoadBound
-            | Opcode::LoadParam
-            | Opcode::Command
-            | Opcode::NativeProps => {
-                is_const = false;
-                break;
-            }
-            Opcode::Call if inst.args[0] as u32 == Stdlib::PerformanceNow as u32 => {
-                is_const = false;
-                break;
-            }
-            Opcode::LoadDerive => {
-                let child = inst.args[0] as usize;
-                if child >= memo.len() || !compute_const_derive(plan, child, memo, state) {
-                    is_const = false;
-                    break;
+    let is_const = d.owner.is_none()
+        && instructions(&plan.code_at(d.body)).all(|op| {
+            op.is_ok_and(|inst| match inst.op {
+                Op::LoadSlot | Op::LoadItem | Op::LoadIndex | Op::LoadBound | Op::LoadParam => {
+                    false
                 }
-            }
-            _ => {}
-        }
-    }
+                Op::LoadResource
+                | Op::PendingResource
+                | Op::FailedResource
+                | Op::FailureResource
+                | Op::CurrentResource => false,
+                Op::HasMoreResource
+                | Op::CappedResource
+                | Op::PendingMoreResource
+                | Op::FailedMoreResource
+                | Op::FailureMoreResource => false,
+                Op::PendingMutation
+                | Op::FailedMutation
+                | Op::FailureMutation
+                | Op::Command
+                | Op::NativeProps => false,
+                Op::Call => inst.args[0] as u32 != Stdlib::PerformanceNow as u32,
+                Op::LoadDerive => {
+                    let child = inst.args[0] as usize;
+                    child < memo.len() && compute_const_derive(plan, child, memo, state)
+                }
+                _ => true,
+            })
+        });
     memo[id] = is_const;
     state[id] = 2;
     is_const
@@ -318,34 +344,38 @@ fn compute_const_derive(plan: &Plan, id: usize, memo: &mut [bool], state: &mut [
 
 /// Recognize an equality filter with an optional First on its result.
 fn detect_lookup(plan: &Plan, code: Code, is_const_derive: &[bool]) -> Option<Lookup> {
-    let raw = plan.code(code);
+    if code.len < 6 {
+        return None;
+    }
+    let raw = plan.code_at(code);
+    if raw.first() != Some(&(Opcode::LoadDerive as u8)) {
+        return None;
+    }
     // Only a load followed by a filter can be a lookup. Leave literal data in the plan.
-    let mut body = instructions(raw);
-    let load = body.next()?.ok()?;
-    if load.op != Opcode::LoadDerive {
-        return None;
-    }
+    let mut body = instructions(&raw);
+    let load = body.next()?.ok().filter(|i| i.op == Opcode::LoadDerive)?;
     let list_derive_id = load.args[0] as u32;
-    let filter = body.next()?.ok()?;
-    if filter.op != Opcode::Filter || !*is_const_derive.get(list_derive_id as usize)? {
-        return None;
-    }
+    let filter = body.next()?.ok().filter(|i| {
+        i.op == Opcode::Filter
+            && *is_const_derive
+                .get(list_derive_id as usize)
+                .unwrap_or(&false)
+    })?;
     let ops = body.collect::<Result<Vec<_>, _>>().ok()?;
-    let end = ops.iter().position(|op| op.pc == filter.args[0] as usize)?;
-    let (predicate, tail) = ops.split_at(end);
-    let first = match without_return(tail) {
+    let (predicate, tail) =
+        ops.split_at(ops.iter().position(|op| op.pc == filter.args[0] as usize)?);
+    fn strip_ret(s: &[Instruction]) -> &[Instruction] {
+        match s {
+            [b @ .., last] if last.op == Opcode::Return => b,
+            _ => s,
+        }
+    }
+    let first = match strip_ret(tail) {
         [] if !tail.is_empty() => false,
         [call] if call.op == Opcode::Call && call.args[0] == Stdlib::First as u64 => true,
         _ => return None,
     };
-    fn without_return(ops: &[Instruction]) -> &[Instruction] {
-        match ops {
-            [body @ .., last] if last.op == Opcode::Return => body,
-            _ => ops,
-        }
-    }
-    let predicate = without_return(predicate);
-    let (eq, operands) = predicate.split_last()?;
+    let (eq, operands) = strip_ret(predicate).split_last()?;
     if eq.op != Opcode::Eq {
         return None;
     }
@@ -357,67 +387,23 @@ fn detect_lookup(plan: &Plan, code: Code, is_const_derive: &[bool]) -> Option<Lo
         [key @ .., local, field] if item_field(local, field) => (field, key, local.pc),
         _ => return None,
     };
-    let field_idx = field.args[0] as u32;
     let start_pc = key_slice.first()?.pc;
     // A grouped lookup needs a row key that consumes no nested list fuel.
+    use Opcode as Op;
     if !key_slice.iter().all(|i| match i.op {
-        Opcode::LoadItem | Opcode::Field => true,
-        Opcode::LoadLocal
-        | Opcode::BindLocal
-        | Opcode::DropLocal
-        | Opcode::Jump
-        | Opcode::JumpIfFalse
-        | Opcode::JumpIfNone
-        | Opcode::Map
-        | Opcode::Filter
-        | Opcode::Return => false,
+        Op::LoadItem | Op::Field => true,
+        Op::LoadLocal | Op::BindLocal | Op::DropLocal | Op::Return => false,
+        Op::Jump | Op::JumpIfFalse | Op::JumpIfNone | Op::Map | Op::Filter => false,
         _ => first,
     }) {
         return None;
     }
     let mut key_bytes = raw[start_pc..end_pc].to_vec();
     key_bytes.push(Opcode::Return as u8);
-    let key_steps: Rc<[Step]> = exact_core_eval::lower(&key_bytes).ok()?.into();
     Some(Lookup {
         first,
         list_derive_id,
-        field_idx,
-        key_steps,
+        field_idx: field.args[0] as u32,
+        key_steps: exact_core_eval::lower(&key_bytes).ok()?.into(),
     })
-}
-
-#[test]
-fn blog_lookup_uses_the_article_slug() {
-    let path = std::path::Path::new("../../apps/web-fixture/static-blog/app.contract");
-    let (plan, _) = contract::compile_path_mapped(path).unwrap();
-    let index = Rc::new(PlanIndex::new(Arc::new(plan)));
-    let view =
-        super::project_static_snapshot_indexed(&index, "/articles/layout-solvers", None, &[])
-            .unwrap();
-    assert!(view.journal().next().is_none());
-    assert!(index.groups.borrow().values().any(|rows| {
-        rows.as_ref()
-            .is_some_and(|m| m.contains_key("layout-solvers"))
-    }));
-}
-
-#[test]
-fn filtering_by_outer_key_keeps_equal_rows_in_source_order() {
-    let source = r#"type Ticket = {
-  id: number,
-  team: string,
-}
-component App:
-  derive tickets = range(3).map(i => Ticket(id=i, team=`team-${i % 2}`))
-  view:
-    column:
-      for team in ["team-0", "missing"] key=team:
-        for t in tickets.filter(t => t.team == team) key=t.id:
-          text t.team testId=`ticket-${t.id}`
-"#;
-    let index = Rc::new(PlanIndex::new(Arc::new(contract::compile(source).unwrap())));
-    let view = super::project_static_snapshot_indexed(&index, "/", None, &[]).unwrap();
-    assert!(!index.groups.borrow().is_empty());
-    let tickets = ["ticket-0", "ticket-2"].map(|id| view.find_views_by_test_id(id)[0]);
-    assert_eq!(view.view_node(view.roots()[0]).unwrap().children(), tickets);
 }

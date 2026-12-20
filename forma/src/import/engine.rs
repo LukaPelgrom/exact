@@ -115,19 +115,44 @@ pub fn reference(value: &str) -> Option<&str> {
         .filter(|n| n.starts_with("--") && !n.contains(','))
 }
 
+/// Borrowed lookup key `(theme, dark, var)` avoiding per-lookup `Target`/`String` clones.
+type TargetRef<'a> = (Option<&'a str>, bool);
+type Key<'a> = (TargetRef<'a>, &'a str);
+
+fn target_ref(t: &Target) -> TargetRef<'_> {
+    (t.0.as_deref(), t.1)
+}
+
 /// Where a block reads a variable it does not set, nearest first, as CSS
 /// does: a dark theme block from the theme, then the default dark side.
-fn chain(at: &Target) -> Vec<Target> {
+fn chain<'a>(at: TargetRef<'a>) -> ([TargetRef<'a>; 4], usize) {
     match at {
-        (Some(t), true) => vec![
-            (Some(t.clone()), true),
-            (Some(t.clone()), false),
-            (None, true),
-            (None, false),
-        ],
-        (Some(t), false) => vec![(Some(t.clone()), false), (None, false)],
-        (None, true) => vec![(None, true), (None, false)],
-        (None, false) => vec![(None, false)],
+        (Some(t), true) => (
+            [
+                (Some(t), true),
+                (Some(t), false),
+                (None, true),
+                (None, false),
+            ],
+            4,
+        ),
+        (Some(t), false) => (
+            [
+                (Some(t), false),
+                (None, false),
+                (None, false),
+                (None, false),
+            ],
+            2,
+        ),
+        (None, true) => (
+            [(None, true), (None, false), (None, false), (None, false)],
+            2,
+        ),
+        (None, false) => (
+            [(None, false), (None, false), (None, false), (None, false)],
+            1,
+        ),
     }
 }
 
@@ -201,45 +226,49 @@ fn cyclic(graph: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
 /// sees.
 struct Read<'a> {
     decls: &'a [Decl],
-    winners: BTreeMap<(Target, String), usize>,
+    winners: BTreeMap<Key<'a>, usize>,
     names: &'a Names,
     literal: &'a dyn Fn(&str) -> Option<String>,
     /// Each variable's colour as a block sees it, once found, and how many
     /// links down its chain the colour is.
-    memo: std::cell::RefCell<Memo>,
+    memo: std::cell::RefCell<Memo<'a>>,
 }
 
 /// [`Read::seen`]'s answers by block and variable.
-type Memo = HashMap<(Target, String), (Option<(String, String)>, usize)>;
+type Memo<'a> = HashMap<Key<'a>, (Option<(String, String)>, usize)>;
 
 /// How many references a colour may be followed through, as the DTCG
 /// importer allows: past it, the variable makes no token.
 const LINKS: usize = 256;
 
-impl Read<'_> {
+impl<'a> Read<'a> {
     /// A colour as a block sees `var`: the winner nearest it, never through
     /// a cycle. As written (a reference a token's name) and resolved, and
     /// how many links down the chain it is. The chain is followed once, each
     /// variable on it remembered (a walk cut past `LINKS` remembers only its
     /// start), so a long chain costs its length, however many read it.
-    fn seen(&self, at: &Target, var: &str) -> (Option<(String, String)>, usize) {
+    fn seen(&self, at: TargetRef<'a>, var: &'a str) -> (Option<(String, String)>, usize) {
+        if let Some(m) = self.memo.borrow().get(&(at, var)) {
+            return m.clone();
+        }
         // The chain from `var`: each variable and the one its value names.
-        let mut path: Vec<(String, Option<String>)> = Vec::new();
-        let mut on: HashSet<String> = HashSet::new();
-        let mut x = var.to_string();
+        let mut path: Vec<(&'a str, Option<&'a str>)> = Vec::new();
+        let mut on: HashSet<&'a str> = HashSet::new();
+        let mut x = var;
+        let (chain_arr, chain_len) = chain(at);
+        let chain_slice = &chain_arr[..chain_len];
         let (mut found, mut links) = loop {
-            if let Some(m) = self.memo.borrow().get(&(at.clone(), x.clone())) {
-                break m.clone();
+            if !path.is_empty() {
+                if let Some(m) = self.memo.borrow().get(&(at, x)) {
+                    break m.clone();
+                }
             }
-            on.insert(x.clone());
-            let Some(k) = chain(at)
-                .iter()
-                .find_map(|c| self.winners.get(&(c.clone(), x.clone())))
-            else {
+            on.insert(x);
+            let Some(&k) = chain_slice.iter().find_map(|&c| self.winners.get(&(c, x))) else {
                 path.push((x, None));
                 break (None, 0);
             };
-            let value = &self.decls[*k].2;
+            let value = &self.decls[k].2;
             if let Some(c) = (self.literal)(value) {
                 path.push((x, None));
                 break (Some((c.clone(), c)), 0);
@@ -248,19 +277,17 @@ impl Read<'_> {
                 !on.contains(*r)
                     && (self.names.aux.contains(*r) || self.names.names.contains_key(*r))
             });
-            let Some(r) = r.map(str::to_string) else {
+            let Some(r) = r else {
                 path.push((x, None));
                 break (None, 0);
             };
-            path.push((x, Some(r.clone())));
+            path.push((x, Some(r)));
             // Past `LINKS` references the walk stops: every block's walk
             // costs at most that. Only `var` is remembered as past them (each
             // later variable on the walk may have a shorter chain of its
             // own); a walk that reaches it later is past them too, at once.
             if path.len() > LINKS {
-                self.memo
-                    .borrow_mut()
-                    .insert((at.clone(), var.to_string()), (None, usize::MAX));
+                self.memo.borrow_mut().insert((at, var), (None, usize::MAX));
                 return (None, usize::MAX);
             }
             x = r;
@@ -269,13 +296,13 @@ impl Read<'_> {
         let mut memo = self.memo.borrow_mut();
         for (v, r) in path.into_iter().rev() {
             if let Some(r) = r {
-                found = found.map(|(_, resolved)| match self.names.aux.contains(&r) {
+                found = found.map(|(_, resolved)| match self.names.aux.contains(r) {
                     true => (resolved.clone(), resolved),
-                    false => (self.names.names[&r].clone(), resolved),
+                    false => (self.names.names[r].clone(), resolved),
                 });
                 links = links.saturating_add(1);
             }
-            memo.insert((at.clone(), v), (found.clone(), links));
+            memo.insert((at, v), (found.clone(), links));
         }
         (found, links)
     }
@@ -289,13 +316,13 @@ pub fn assemble(
     themes: &[String],
     literal: &dyn Fn(&str) -> Option<String>,
 ) -> (Vec<Mapped>, Vec<Fate>) {
-    let mut winners: BTreeMap<(Target, String), usize> = BTreeMap::new();
+    let mut winners: BTreeMap<Key<'_>, usize> = BTreeMap::new();
     for (k, (_, var, _, targets)) in decls.iter().enumerate() {
         if names.collided.contains_key(var) {
             continue;
         }
         for t in targets {
-            winners.insert((t.clone(), var.clone()), k);
+            winners.insert((target_ref(t), var.as_str()), k);
         }
     }
     let read = Read {
@@ -307,21 +334,23 @@ pub fn assemble(
     };
     // Each block's own colour for each variable, where its winner is one:
     // as written, resolved, and the variable a reference names.
-    let mut sides: BTreeMap<(Target, String), (String, String, Option<String>)> = BTreeMap::new();
+    let mut sides: BTreeMap<Key<'_>, (String, String, Option<&str>)> = BTreeMap::new();
     // A variable a block sees past `LINKS` references.
-    let mut deep: BTreeSet<(Target, String)> = BTreeSet::new();
-    for ((t, var), k) in &read.winners {
-        let value = &decls[*k].2;
+    let mut deep: HashSet<Key<'_>> = HashSet::new();
+    for (&(t, var), &k) in &read.winners {
+        let value = &decls[k].2;
         let (colour, links) = read.seen(t, var);
         if links > LINKS {
-            deep.insert((t.clone(), var.clone()));
+            deep.insert((t, var));
             continue;
         }
         if let Some((written, resolved)) = colour {
-            let named = reference(value)
-                .filter(|r| literal(value).is_none() && names.names.contains_key(*r))
-                .map(str::to_string);
-            sides.insert((t.clone(), var.clone()), (written, resolved, named));
+            let named = if links > 0 {
+                reference(value).filter(|r| names.names.contains_key(*r))
+            } else {
+                None
+            };
+            sides.insert((t, var), (written, resolved, named));
         }
     }
     // A reference round a cycle of tokens (each side fine alone, the
@@ -331,46 +360,55 @@ pub fn assemble(
     let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ((_, var), (_, _, r)) in &sides {
         if let Some(r) = r {
-            graph.entry(var.clone()).or_default().insert(r.clone());
+            graph
+                .entry((*var).to_string())
+                .or_default()
+                .insert((*r).to_string());
         }
     }
-    let cyclic = cyclic(&graph);
-    for ((_, var), entry) in sides.iter_mut() {
-        if entry.2.is_some() && cyclic.contains(var) {
-            *entry = (entry.1.clone(), entry.1.clone(), None);
+    if !graph.is_empty() {
+        let cyclic = cyclic(&graph);
+        if !cyclic.is_empty() {
+            for ((_, var), entry) in sides.iter_mut() {
+                if entry.2.is_some() && cyclic.contains(*var) {
+                    *entry = (entry.1.clone(), entry.1.clone(), None);
+                }
+            }
         }
     }
     // A block with a winner that is no colour there: its variable makes no
     // token, rather than one side wearing another's colour.
-    let mut failed: BTreeMap<String, Target> = BTreeMap::new();
-    for (t, var) in read.winners.keys() {
-        if !sides.contains_key(&(t.clone(), var.clone())) && names.names.contains_key(var) {
-            failed.entry(var.clone()).or_insert_with(|| t.clone());
+    let mut failed: BTreeMap<&str, TargetRef<'_>> = BTreeMap::new();
+    for &(t, var) in read.winners.keys() {
+        if !sides.contains_key(&(t, var)) && names.names.contains_key(var) {
+            failed.entry(var).or_insert(t);
         }
     }
     // A value that names a dropped token makes no token either, to the end
     // of the chain: a step down it at a time, each step's in the blocks'
     // order, each variable by the first block it fails in.
-    let mut named_by: HashMap<&str, Vec<&(Target, String)>> = HashMap::new();
-    for (key, (_, _, r)) in &sides {
-        if let Some(r) = r {
-            named_by.entry(r.as_str()).or_default().push(key);
+    if !failed.is_empty() {
+        let mut named_by: HashMap<&str, Vec<Key<'_>>> = HashMap::new();
+        for (&key, (_, _, r)) in &sides {
+            if let Some(r) = r {
+                named_by.entry(r).or_default().push(key);
+            }
         }
-    }
-    let mut step: Vec<String> = failed.keys().cloned().collect();
-    while !step.is_empty() {
-        let mut more: Vec<&(Target, String)> = step
-            .iter()
-            .flat_map(|r| named_by.get(r.as_str()).into_iter().flatten().copied())
-            .filter(|(_, var)| !failed.contains_key(var))
-            .collect();
-        more.sort();
-        more.dedup();
-        step.clear();
-        for (t, var) in more {
-            if !failed.contains_key(var) {
-                failed.insert(var.clone(), t.clone());
-                step.push(var.clone());
+        let mut step: Vec<&str> = failed.keys().copied().collect();
+        while !step.is_empty() {
+            let mut more: Vec<Key<'_>> = step
+                .iter()
+                .flat_map(|r| named_by.get(r).into_iter().flatten().copied())
+                .filter(|(_, var)| !failed.contains_key(var))
+                .collect();
+            more.sort();
+            more.dedup();
+            step.clear();
+            for (t, var) in more {
+                if !failed.contains_key(var) {
+                    failed.insert(var, t);
+                    step.push(var);
+                }
             }
         }
     }
@@ -384,23 +422,29 @@ pub fn assemble(
             if names.aux.contains(var) {
                 return Fate::Aux;
             }
-            let won: Vec<&Target> = targets
-                .iter()
-                .filter(|t| read.winners.get(&((*t).clone(), var.clone())) == Some(&k))
-                .collect();
-            if won.is_empty() {
+            let v = var.as_str();
+            let mut any_won = false;
+            let mut any_deep = false;
+            let mut any_side = false;
+            for t in targets {
+                let key = (target_ref(t), v);
+                if read.winners.get(&key) == Some(&k) {
+                    any_won = true;
+                    if deep.contains(&key) {
+                        any_deep = true;
+                    }
+                    if sides.contains_key(&key) {
+                        any_side = true;
+                    }
+                }
+            }
+            if !any_won {
                 Fate::Superseded
-            } else if won
-                .iter()
-                .any(|t| deep.contains(&((*t).clone(), var.clone())))
-            {
+            } else if any_deep {
                 Fate::Deep
-            } else if won
-                .iter()
-                .any(|t| sides.contains_key(&((*t).clone(), var.clone())))
-            {
-                match failed.get(var) {
-                    Some(t) => Fate::Unresolved(t.clone()),
+            } else if any_side {
+                match failed.get(v) {
+                    Some(&(th, dark)) => Fate::Unresolved((th.map(str::to_string), dark)),
                     None => Fate::Mapped,
                 }
             } else {
@@ -408,32 +452,37 @@ pub fn assemble(
             }
         })
         .collect();
-    let pair = |l: Option<&String>, d: Option<&String>| match (l, d) {
-        (Some(l), Some(d)) if l == d => Some(l.clone()),
+    let pair = |l: Option<&str>, d: Option<&str>| match (l, d) {
+        (Some(l), Some(d)) if l == d => Some(l.to_string()),
         (Some(l), Some(d)) => Some(format!("light-dark({l}, {d})")),
-        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (Some(x), None) | (None, Some(x)) => Some(x.to_string()),
         (None, None) => None,
     };
-    let mut tokens = Vec::new();
-    for var in names.order.iter().filter(|v| !failed.contains_key(*v)) {
-        let get = |theme: &Option<String>, dark: bool| {
+    let mut tokens = Vec::with_capacity(names.order.len());
+    for var in names
+        .order
+        .iter()
+        .filter(|v| !failed.contains_key(v.as_str()))
+    {
+        let v = var.as_str();
+        let get = |theme, dark| {
             sides
-                .get(&((theme.clone(), dark), var.clone()))
-                .map(|(written, _, _)| written)
+                .get(&((theme, dark), v))
+                .map(|(written, _, _)| written.as_str())
         };
         let mut whens = Vec::new();
         for t in themes {
-            let theme = Some(t.clone());
-            if get(&theme, false).is_none() && get(&theme, true).is_none() {
+            let theme = Some(t.as_str());
+            if get(theme, false).is_none() && get(theme, true).is_none() {
                 continue;
             }
             // A theme's missing side reads as CSS does: its dark side the
             // theme's light, then the default's dark; its light the default's.
             let value = pair(
-                get(&theme, false).or_else(|| get(&None, false)),
-                get(&theme, true)
-                    .or_else(|| get(&theme, false))
-                    .or_else(|| get(&None, true)),
+                get(theme, false).or_else(|| get(None, false)),
+                get(theme, true)
+                    .or_else(|| get(theme, false))
+                    .or_else(|| get(None, true)),
             );
             if let Some(v) = value {
                 whens.push((vec![("theme".to_string(), t.clone())], v));
@@ -441,7 +490,7 @@ pub fn assemble(
         }
         // A variable only a theme sets takes that theme's value as its
         // default; a `when` equal to the default is none.
-        let default = pair(get(&None, false), get(&None, true));
+        let default = pair(get(None, false), get(None, true));
         let Some(value) = default.or_else(|| whens.first().map(|(_, v)| v.clone())) else {
             continue;
         };
@@ -517,28 +566,23 @@ fn split_top(list: &str) -> Vec<&str> {
 
 /// A compound selector's simple selectors: `.dark.theme-x` → `.dark`,
 /// `.theme-x`; `[data-theme=x].dark` → `[data-theme=x]`, `.dark`.
-pub fn split_compound(w: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut depth) = (0, 0);
-    for (i, c) in w.char_indices() {
+pub fn split_compound(w: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    let ends = w.char_indices().filter_map(move |(i, c)| {
+        let boundary = depth == 0 && i > 0 && matches!(c, '[' | '.' | ':');
         match c {
-            '[' | '(' => {
-                if depth == 0 && c == '[' && i > start {
-                    out.push(&w[start..i]);
-                    start = i;
-                }
-                depth += 1;
-            }
+            '[' | '(' => depth += 1,
             ']' | ')' => depth -= 1,
-            '.' | ':' if depth == 0 && i > start => {
-                out.push(&w[start..i]);
-                start = i;
-            }
             _ => {}
         }
-    }
-    out.push(&w[start..]);
-    out
+        boundary.then_some(i)
+    });
+    let mut start = 0;
+    ends.chain(std::iter::once(w.len())).map(move |end| {
+        let part = &w[start..end];
+        start = end;
+        part
+    })
 }
 
 #[cfg(test)]
@@ -575,7 +619,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .flat_map(|(k, (_, var, _, targets))| {
-                    targets.iter().map(move |at| ((at.clone(), var.clone()), k))
+                    targets
+                        .iter()
+                        .map(move |at| ((target_ref(at), var.as_str()), k))
                 })
                 .collect(),
             decls: &decls,
@@ -583,21 +629,23 @@ mod tests {
             literal: &literal,
             memo: Default::default(),
         };
+        let target_lo = format!("--color-c{}", n - 256);
+        let target_hi = format!("--color-c{n}");
         for dark in [false, true] {
             let at = (None, dark);
             visits.set(0);
-            assert_eq!(read.seen(&at, "--color-c0"), (None, usize::MAX));
+            assert_eq!(read.seen(at, "--color-c0"), (None, usize::MAX));
             assert_eq!(visits.get(), 257);
-            assert_eq!(read.seen(&at, "--color-c0"), (None, usize::MAX));
+            assert_eq!(read.seen(at, "--color-c0"), (None, usize::MAX));
             assert_eq!(visits.get(), 257, "the refusal is memoized");
 
             visits.set(0);
-            let (colour, links) = read.seen(&at, &format!("--color-c{}", n - 256));
+            let (colour, links) = read.seen(at, &target_lo);
             assert!(colour.is_some());
             assert_eq!(links, 256);
             assert_eq!(visits.get(), 257, "256 aliases and their literal");
             visits.set(0);
-            assert!(read.seen(&at, &format!("--color-c{n}")).0.is_some());
+            assert!(read.seen(at, &target_hi).0.is_some());
             assert_eq!(visits.get(), 0, "the resolved tail is memoized");
         }
     }

@@ -1,0 +1,6 @@
+routes nav:
+  home "/"
+component App:
+  view:
+    main navigationKey=`${top(nav).id}`:
+      text "Home"

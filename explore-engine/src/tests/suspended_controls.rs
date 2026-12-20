@@ -98,14 +98,13 @@ impl<'a> Run<'a> {
             assert!(allowed, "{:?} {refused}", self.app);
         }
         let model = self.model.step(command.clone()).verdict;
-        let before = self.engine.observe();
         let mut witness = self.engine.model.step(command.clone());
         self.engine.dropped = false;
         self.engine.problems.clear();
         self.engine.host.as_mut().unwrap().effects = Effects::default();
         let driven = self
             .engine
-            .drive(&command, &before, &witness)
+            .drive(&command, &witness)
             .map(|driven| driven.verdict());
         if let Ok(verdict) = driven {
             witness.verdict = verdict;
@@ -123,7 +122,7 @@ impl<'a> Run<'a> {
             }
         }
         self.collect();
-        self.engine.project_collected(&mut witness, &before, None);
+        self.engine.project_collected(&mut witness, None);
         let record = witness.records.last_mut().expect("witness record");
         record.verdict = witness.verdict;
         self.engine.records.push(record.clone());

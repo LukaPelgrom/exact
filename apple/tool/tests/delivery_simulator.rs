@@ -1,17 +1,12 @@
-//! Signed delivery end to end on the iOS Simulator (LLP 1172.014 E1, E3, E4, E5; P9). The test
-//! builds Hello with a `delivery.json` naming a loopback origin of its own, installs the real
-//! bundle on a Simulator it creates and deletes, and launches it once per process with the
-//! host's real clocks, its URL session and its 30-second stability window. Each launch is read
-//! from outside the app: the tree the Simulator build writes after its first frames, the store's
-//! boot record under `Application Support/ExactDelivery`, the requests the origin answered and
-//! the app's own output. The journey: the embedded release runs, finds no update at its check
-//! after first pixel and outlives its stability window; the next launch stages sequence 2; the
-//! one after runs sequence 2 by digest and is blessed; a forged targets signature and a validly
-//! signed sequence 1 are refused while sequence 2 stays; a sequence 3 whose plan does not decode
-//! fails before first pixel on two launches, and the third runs sequence 2 again, with sequence
-//! 3's release in the quarantine and refused when it is offered again. Plain Hello's bundle is
-//! the delivered one's less its two delivery resources, its executable and its signature, and
-//! its link map takes no delivery archive and holds no delivery symbol.
+//! Signed delivery on the iOS Simulator (LLP 1172.014 E1, E3, E4, E5 and P9).
+//! Hello checks a loopback origin after first pixel and runs through its 30-second
+//! stability window. Each launch uses a fresh process. The test reads the rendered
+//! tree, the boot record, the origin's requests and the app's log.
+//!
+//! Sequence 2 replaces the embedded release and survives a forged signature and a
+//! signed rollback. When sequence 3 fails to decode, that same launch must show
+//! sequence 2 and refuse another offer of sequence 3 without fetching its bytes.
+//! The bundle and link map checks keep delivery out of plain Hello.
 #[allow(dead_code)]
 #[path = "account_origin/link.rs"]
 mod link;
@@ -299,25 +294,53 @@ fn delivered_hello(app: &Path, root_text: &str, origin: &str, time_floor: u64) -
     for name in ["app.contract", "app.json"] {
         fs::copy(hello.join(name), app.join(name)).unwrap();
     }
+    write_bootstrap(app, root_text, origin, time_floor);
+    build::build_app_from(OPTIONS, "delivery-hello", &app.join("app.contract"))
+        .unwrap_or_else(|e| panic!("delivered Hello: {e}"))
+}
+
+fn write_bootstrap(app: &Path, root_text: &str, origin: &str, time_floor: u64) {
     let bootstrap = json!({
         "domain": DOMAIN, "channel": CHANNEL, "origin": origin, "root_version": 1,
         "root_text": root_text, "time_floor": time_floor, "target": TARGET,
         "runtime_abi": 1, "plan_format": 1, "schema_version": 1,
     });
     fs::write(app.join("delivery.json"), bootstrap.to_string()).unwrap();
-    build::build_app_from(OPTIONS, "delivery-hello", &app.join("app.contract"))
-        .unwrap_or_else(|e| panic!("delivered Hello: {e}"))
 }
 
 /// One launch: its PID, the tree it wrote and the files its standard output and error go to.
 struct Launch {
     pid: i32,
     tree: Value,
+    tree_path: PathBuf,
     stdout: PathBuf,
     stderr: PathBuf,
 }
 
 impl Launch {
+    fn press(&self) {
+        fs::write(self.tree_path.with_extension("press"), []).unwrap();
+    }
+
+    fn screen(&self, expected: &str) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let tree: Value = serde_json::from_slice(&fs::read(&self.tree_path).unwrap()).unwrap();
+            let mut texts = Vec::new();
+            collect_texts(&tree["sessions"], &mut texts);
+            if texts.iter().any(|t| t == expected) {
+                eprintln!("Presented {texts:?}");
+                return texts;
+            }
+            assert!(
+                Instant::now() < until,
+                "waiting for {expected}, saw {texts:?}\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn texts(&self) -> Vec<String> {
         let mut texts = Vec::new();
         collect_texts(&self.tree["sessions"], &mut texts);
@@ -348,6 +371,39 @@ fn collect_texts(value: &Value, out: &mut Vec<String>) {
         }
         Value::Array(items) => items.iter().for_each(|v| collect_texts(v, out)),
         _ => {}
+    }
+}
+
+#[test]
+#[ignore = "builds and launches both iOS flavors on a Simulator"]
+fn delivery_production_matches_the_installed_binary_without_an_updater() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("app.contract");
+    fs::write(
+        &source,
+        r#"type Delivery = { production: bool }
+component App:
+  resource d = exactDelivery() as shape Delivery
+  view:
+    text (d.production ? "Release" : "Development")
+"#,
+    )
+    .unwrap();
+    let mut device = Simulator::fresh_named("i4843-delivery-flavor").unwrap();
+    for (development, label) in [(true, "Development"), (false, "Release")] {
+        let options = Options {
+            development,
+            ..OPTIONS
+        };
+        let app = build::build_app_core_from(options, "delivery-flavor", &source).unwrap();
+        device.install(&app).unwrap();
+        let (tree, pid) = device
+            .launch(&app, &format!("delivery-{label}.json"), &[])
+            .unwrap();
+        device.stop(pid).unwrap();
+        let mut texts = Vec::new();
+        collect_texts(&tree["sessions"], &mut texts);
+        assert_eq!(texts, [label], "{tree}");
     }
 }
 
@@ -407,6 +463,7 @@ impl Journey {
         Launch {
             pid,
             tree,
+            tree_path: documents.join(name),
             stdout,
             stderr,
         }
@@ -420,18 +477,6 @@ impl Journey {
             assert!(Instant::now() < until, "PID {} did not end", launch.pid);
             thread::sleep(Duration::from_millis(50));
         }
-    }
-
-    /// Rewrites the boot record's open attempt as closed, at the record's fixed length.
-    fn forget_attempt(&self) {
-        let path = self.store().join("record.json");
-        let bytes = fs::read(&path).unwrap();
-        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
-        record["p"]["stage"] = json!("Closed");
-        let mut rewritten = serde_json::to_vec(&record).unwrap();
-        assert!(rewritten.len() <= bytes.len());
-        rewritten.resize(bytes.len(), b' ');
-        fs::write(&path, rewritten).unwrap();
     }
 
     /// Milliseconds from `since` to the boot record's last write.
@@ -546,10 +591,8 @@ fn dead_origin(app: Product, dir: &Path) -> Product {
     serde_json::from_value(product).unwrap()
 }
 
-/// Each seed fails the journey at the step that asserts what it breaks. A bundle whose origin
-/// nobody serves never asks the test's origin for an update; a store that loses each failed launch's open
-/// attempt (the record rewritten between launches, as a store that drops crash evidence would
-/// leave it) keeps running sequence 3. Each runs as a child of this binary.
+/// A dead origin prevents the embedded release from checking for updates.
+/// A valid sequence 3 runs in place of the expected fallback.
 #[test]
 #[ignore = "runs the Simulator journey once per seed; the hourly row runs it"]
 fn seeded_simulator_journeys_are_refused() {
@@ -559,10 +602,7 @@ fn seeded_simulator_journeys_are_refused() {
             "dead-origin",
             "the embedded release checks for an update after first pixel",
         ),
-        (
-            "uncounted-failures",
-            "the third launch runs sequence 2 again: ",
-        ),
+        ("valid-plan", "the first launch recovers sequence 2"),
     ] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -586,7 +626,7 @@ fn seeded_simulator_journeys_are_refused() {
 }
 
 #[test]
-#[ignore = "builds two Simulator apps and runs seven launches; the hourly row runs it"]
+#[ignore = "builds two Simulator apps and runs six launches; the hourly row runs it"]
 fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -596,7 +636,13 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     let keys = Keys::new();
     let v2 = keys.release(2, base + 20, &plan("Hello sequence 2"));
     let v1 = keys.release(1, base + 30, &plan("Hello sequence 1"));
-    let v3 = keys.release(3, base + 40, b"a plan that does not decode");
+    let seed = std::env::var(SEED).unwrap_or_default();
+    let candidate = if seed == "valid-plan" {
+        plan("Hello sequence 3")
+    } else {
+        b"a plan that does not decode".to_vec()
+    };
+    let v3 = keys.release(3, base + 40, &candidate);
     let forged = keys
         .release(4, base + 50, &plan("Hello forged"))
         .forged(&keys, 4, base + 50);
@@ -612,9 +658,7 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     let evidence = exact_apple_tool::root().join("target/skelios/evidence/delivery-simulator");
     fs::create_dir_all(&evidence).unwrap();
 
-    // P9: plain Hello's bundle is the delivered app's less its two delivery resources, with
-    // only the executable and the signature over the bundle differing, and the executable's
-    // link map takes no delivery archive and holds no delivery symbol.
+    // Check what delivery adds to the bundle and what the linker keeps (P9).
     let hello = build::build_app(OPTIONS, "hello").unwrap();
     for (name, product) in [("plain Hello", &hello), ("delivered Hello", &app)] {
         eprintln!(
@@ -635,24 +679,25 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
         delivered_files.keys().collect::<Vec<_>>(),
         "plain Hello's bundle holds the delivered app's files less its delivery resources"
     );
-    // The delivered app is built under a private name, so its bundle identifier differs and
-    // nothing else in its Info.plist may.
-    let plist = |bundle: &Path, identifier: &str| {
+    let plist = |product: &Product, scheme: &str| {
         let out = Command::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(bundle.join("Info.plist"))
+            .args(["-convert", "json", "-o", "-"])
+            .arg(product.bundle.join("Info.plist"))
             .output()
             .unwrap();
         assert!(out.status.success());
-        let xml = String::from_utf8(out.stdout).unwrap();
-        let identifier = format!("<string>{identifier}</string>");
-        assert_eq!(xml.matches(&identifier).count(), 1, "{xml}");
-        xml.replacen(&identifier, "<string>IDENTIFIER</string>", 1)
+        let mut plist: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plist["CFBundleIdentifier"].take(), product.identifier);
+        assert_eq!(
+            plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"][0].take(),
+            scheme
+        );
+        plist
     };
     assert_eq!(
-        plist(&hello.bundle, &hello.identifier),
-        plist(&app.bundle, &app.identifier),
-        "the Info.plists differ only by the bundle identifier"
+        plist(&hello, "exact3-hello-release"),
+        plist(&app, "exact3-delivery-hello-release"),
+        "only the bundle identifier and its URL scheme may differ"
     );
     let executable = hello.executable.file_name().unwrap().to_str().unwrap();
     let differing: Vec<&str> = plain_files
@@ -667,6 +712,16 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     );
     // The release executable is stripped; its link map says what it took and holds live.
     let (plain, delivered) = (link::link_map(&hello), link::link_map(&app));
+    for symbol in [
+        "take_delivery_check",
+        "delivery_checked",
+        "drainDeliveryChecks",
+    ] {
+        assert!(
+            link::live(&plain, symbol).is_empty(),
+            "plain Hello links {symbol}"
+        );
+    }
     let carried = delivery_carried(&hello.bundle, &plain);
     assert!(carried.is_empty(), "plain Hello carries {carried:?}");
     let carried = delivery_carried(&app.bundle, &delivered);
@@ -680,7 +735,6 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     );
 
     // A seed of the bundle applies after the link maps beside it are read.
-    let seed = std::env::var(SEED).unwrap_or_default();
     let seeded_bundle = tempfile::tempdir().unwrap();
     let app = match seed.as_str() {
         "dead-origin" => dead_origin(app, seeded_bundle.path()),
@@ -796,35 +850,15 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     eprintln!("reading: sequence 3 fetched, staged and activated in {activated} ms");
     journey.stop(&fourth);
 
-    eprintln!("6. sequence 3's plan does not decode: two launches fail before first pixel");
-    for _ in 0..2 {
-        let failed = journey.launch();
-        assert!(failed.texts().is_empty(), "{}", failed.tree);
-        assert!(
-            !failed.refusal().is_empty(),
-            "the session is refused: {}",
-            failed.tree
-        );
-        let record = journey.record();
-        assert_eq!(sequence(&record["a"]), Some(3), "{record}");
-        assert!(
-            record["p"]["stage"].get("PreFirstPixel").is_some(),
-            "the attempt stays armed: {record}"
-        );
-        journey.stop(&failed);
-        if seed == "uncounted-failures" {
-            journey.forget_attempt();
-        }
-    }
-
-    eprintln!("7. the third launch runs sequence 2 again, is blessed and refuses sequence 3");
+    eprintln!("6. the first launch recovers sequence 2 and refuses sequence 3 on its next check");
     // Sequence 3 stays on offer, so the recovered launch's check offers it again.
     origin.serve(v3.json());
     let recovered = journey.launch();
     assert_eq!(
         recovered.texts(),
         ["Hello sequence 2"],
-        "the third launch runs sequence 2 again: {}",
+        "the first launch recovers sequence 2, refusal {:?}, tree {}",
+        recovered.refusal(),
         recovered.tree
     );
     let record = journey.until("sequence 2 blessed again", 45, |r| {
@@ -842,7 +876,7 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
         entry,
         json!({
             "release": {"sequence": 3, "manifest_sha256": v3.manifest_sha},
-            "reason": "abnormal-exits",
+            "reason": "session-creation",
         }),
         "the quarantine names sequence 3's release"
     );
@@ -867,4 +901,129 @@ fn simulator_hello_stages_refuses_and_rolls_back_signed_releases() {
     );
     journey.stop(&recovered);
     eprintln!("record after the journey: {record}");
+}
+
+#[test]
+#[ignore = "links a signed app and presses Check Now on the Simulator"]
+fn simulator_manual_delivery_check() {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let keys = Keys::new();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("app.contract");
+    let screen = |title: &str| {
+        format!(
+            r#"type Delivery = {{ checkStatus: string, staged: bool, seq: number, production: bool }}
+component App:
+  resource delivery = exactDelivery() as shape Delivery
+  state taps = 0
+  action check:
+    taps = taps + 1
+    deliveryCheck()
+  view:
+    column padding=32 gap=16:
+      text "{title}"
+      text (delivery.production ? "Production" : "Development")
+      text `Release ${{delivery.seq}}`
+      text `Check ${{delivery.checkStatus}} after ${{taps}}`
+      if delivery.staged:
+        text "Ready on next launch"
+      button "Check Now" aria-label="Check Now" press=check
+"#
+        )
+    };
+    fs::write(&source, screen("Successor")).unwrap();
+    let successor = contract::compile_path(&source).unwrap().encode();
+    let release = keys.release(2, base + 20, &successor);
+    let forged = keys
+        .release(3, base + 30, &plan("Forged"))
+        .forged(&keys, 3, base + 30);
+    let origin = Origin::start(BTreeMap::from([release.blob.clone()]));
+    write_bootstrap(
+        dir.path(),
+        &keys.root(base),
+        &format!("http://127.0.0.1:{}/metadata.json", origin.port),
+        base,
+    );
+    fs::write(&source, screen("Embedded")).unwrap();
+    let app = build::build_app_core_from(OPTIONS, "scene-admission", &source).unwrap();
+    let device = Simulator::fresh_named("i4843-manual-delivery").unwrap();
+    device.install(&app).unwrap();
+    let mut journey = Journey {
+        device,
+        app,
+        evidence: dir.path().to_owned(),
+        launches: 0,
+    };
+
+    let first = journey.launch();
+    first.screen("Check current after 0");
+    assert_eq!(origin.requests(), ["/metadata.json"]);
+
+    origin.serve(release.json());
+    // Hold the reply until both taps have reached the Contract action.
+    let pending = origin.metadata.lock().unwrap();
+    first.press();
+    first.screen("Check checking after 1");
+    first.press();
+    first.screen("Check checking after 2");
+    drop(pending);
+    let selected = first.screen("Check selected after 2");
+    for text in [
+        "Embedded",
+        "Production",
+        "Release 0",
+        "Ready on next launch",
+    ] {
+        assert!(selected.iter().any(|t| t == text), "{selected:?}");
+    }
+    assert_eq!(
+        origin.requests(),
+        ["/metadata.json", &format!("/blobs/{}", release.blob.0)]
+    );
+    assert_eq!(sequence(&journey.record()["a"]), Some(2));
+
+    origin.serve(forged);
+    first.press();
+    let failed = first.screen("Check failed after 3");
+    assert!(failed.iter().any(|t| t == "Ready on next launch"));
+    let errors = simctl(&[
+        "spawn",
+        &journey.device.id,
+        "log",
+        "show",
+        "--style",
+        "compact",
+        "--last",
+        "1m",
+        "--predicate",
+        &format!(
+            "processIdentifier == {} AND eventMessage CONTAINS 'ExactDelivery error'",
+            first.pid
+        ),
+    ])
+    .unwrap();
+    eprintln!("{errors}");
+    assert!(errors.contains("InsufficientSignatures"), "{errors}");
+    assert_eq!(origin.requests(), ["/metadata.json"]);
+    assert_eq!(sequence(&journey.record()["a"]), Some(2));
+    journey.stop(&first);
+
+    origin.serve(release.json());
+    let pending = origin.metadata.lock().unwrap();
+    let next = journey.launch();
+    next.screen("Check checking after 0");
+    next.press();
+    next.screen("Check checking after 1");
+    drop(pending);
+    let running = next.screen("Check current after 1");
+    assert!(running.iter().any(|t| t == "Successor"));
+    assert!(running.iter().any(|t| t == "Release 2"));
+    assert!(running.iter().any(|t| t == "Production"));
+    assert!(!running.iter().any(|t| t == "Ready on next launch"));
+    assert_eq!(origin.requests(), ["/metadata.json"]);
+    journey.stop(&next);
 }

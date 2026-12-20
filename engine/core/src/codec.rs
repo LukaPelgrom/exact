@@ -1,7 +1,7 @@
 //! Little-endian descriptor records. Offsets are relative to the payload.
 //! The 12-byte header and each 12-byte directory entry keep word fields aligned.
 use crate::CoreFault::{self, MalformedRecord};
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableDesc {
@@ -11,10 +11,113 @@ pub struct TableDesc {
     pub row_align: u16,
 }
 
+const INLINE_KEY: usize = 22;
+#[derive(Clone, Debug)]
+enum KeyBytes {
+    Inline(u8, [u8; INLINE_KEY]),
+    Heap(Box<[u8]>),
+}
+impl KeyBytes {
+    const EMPTY: Self = Self::Inline(0, [0; INLINE_KEY]);
+    fn from_slice(key: &[u8]) -> Result<Self, CoreFault> {
+        if key.len() <= INLINE_KEY {
+            let mut buf = [0u8; INLINE_KEY];
+            buf[..key.len()].copy_from_slice(key);
+            return Ok(Self::Inline(key.len() as u8, buf));
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(key.len())?;
+        v.extend_from_slice(key);
+        Ok(Self::Heap(v.into_boxed_slice()))
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(len, b) => &b[..usize::from(*len)],
+            Self::Heap(b) => b,
+        }
+    }
+}
+const _: () = assert!(core::mem::size_of::<KeyBytes>() <= 24);
+
 #[derive(Clone, Debug)]
 struct Entry {
-    key: Vec<u8>,
+    key: KeyBytes,
     value: usize,
+}
+#[derive(Clone, Debug)]
+enum Bucket {
+    One(Entry),
+    Many(Vec<Entry>),
+}
+const _: () = assert!(core::mem::size_of::<Bucket>() <= 32);
+impl Bucket {
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Self::One(e) => core::slice::from_ref(e),
+            Self::Many(v) => v,
+        }
+    }
+    fn entries_mut(&mut self) -> &mut [Entry] {
+        match self {
+            Self::One(e) => core::slice::from_mut(e),
+            Self::Many(v) => v,
+        }
+    }
+    fn push(&mut self, entry: Entry) -> Result<(), CoreFault> {
+        match self {
+            Self::One(existing) => {
+                let mut v = Vec::new();
+                v.try_reserve_exact(2)?;
+                let empty = Entry {
+                    key: KeyBytes::EMPTY,
+                    value: 0,
+                };
+                v.push(core::mem::replace(existing, empty));
+                v.push(entry);
+                *self = Self::Many(v);
+            }
+            Self::Many(v) => {
+                v.try_reserve(1)?;
+                v.push(entry);
+            }
+        }
+        Ok(())
+    }
+    fn remove_at(&mut self, i: usize) -> (usize, bool) {
+        match self {
+            Self::One(e) => (e.value, true),
+            Self::Many(v) => {
+                let value = v.swap_remove(i).value;
+                if v.len() == 1 {
+                    *self = Self::One(v.pop().unwrap());
+                }
+                (value, false)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Work(#[cfg(debug_assertions)] core::cell::Cell<u64>);
+impl Work {
+    fn get(&self) -> u64 {
+        #[cfg(debug_assertions)]
+        return self.0.get();
+        #[cfg(not(debug_assertions))]
+        0
+    }
+    fn add(&self, _n: u64) {
+        #[cfg(debug_assertions)]
+        self.0.set(self.0.get() + _n);
+    }
+    #[inline]
+    fn find(&self, entries: &[Entry], key: &[u8]) -> Option<usize> {
+        entries.iter().position(|e| {
+            self.add(1);
+            e.key.as_slice() == key
+        })
+    }
 }
 
 /// A bounded-depth hash directory grows one collision bucket at a time.
@@ -23,9 +126,8 @@ pub struct KeyedIndex {
     seed: u64,
     #[cfg(test)]
     forced_hash: Option<u64>,
-    #[cfg(debug_assertions)]
-    work: core::cell::Cell<u64>,
-    buckets: crate::directory::Directory<Vec<Entry>>,
+    work: Work,
+    buckets: crate::directory::Directory<Bucket>,
 }
 impl KeyedIndex {
     pub fn new(session_seed: u64) -> Self {
@@ -33,29 +135,20 @@ impl KeyedIndex {
             seed: session_seed,
             #[cfg(test)]
             forced_hash: None,
-            #[cfg(debug_assertions)]
-            work: Default::default(),
+            work: Work::default(),
             buckets: Default::default(),
         }
     }
     /// Hashed bytes, directory requests and collision probes.
     pub fn operations(&self) -> u64 {
-        #[cfg(debug_assertions)]
-        {
-            self.work.get()
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            0
-        }
+        self.work.get()
     }
     fn hash(&self, key: &[u8]) -> u64 {
         #[cfg(test)]
         if let Some(hash) = self.forced_hash {
             return hash;
         }
-        #[cfg(debug_assertions)]
-        self.work.set(self.work.get() + 1 + key.len() as u64);
+        self.work.add(1 + key.len() as u64);
         fn mix(mut x: u64) -> u64 {
             x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
             x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -70,91 +163,109 @@ impl KeyedIndex {
         hash
     }
     pub fn lookup(&self, key: &[u8]) -> Option<usize> {
-        self.buckets
-            .get(self.hash(key))?
-            .iter()
-            .find(|e| {
-                #[cfg(debug_assertions)]
-                self.work.set(self.work.get() + 1);
-                e.key == key
-            })
-            .map(|e| e.value)
+        let entries = self.buckets.get(self.hash(key))?.entries();
+        Some(entries[self.work.find(entries, key)?].value)
     }
     pub fn insert(&mut self, key: &[u8], value: usize) -> Result<(), CoreFault> {
-        self.insert_hashed(self.hash(key), key, value)
+        self.upsert(key, value, false)
     }
-    fn insert_hashed(&mut self, hash: u64, key: &[u8], value: usize) -> Result<(), CoreFault> {
-        let mut owned = Vec::new();
-        owned.try_reserve_exact(key.len())?;
-        owned.extend_from_slice(key);
+    pub(crate) fn increment(&mut self, key: &[u8]) -> Result<(), CoreFault> {
+        self.upsert(key, 1, true)
+    }
+    fn upsert(&mut self, key: &[u8], value: usize, add: bool) -> Result<(), CoreFault> {
+        let hash = self.hash(key);
         if let Some(bucket) = self.buckets.get_mut(hash) {
-            if bucket.iter().any(|e| {
-                #[cfg(debug_assertions)]
-                self.work.set(self.work.get() + 1);
-                e.key == key
-            }) {
-                return Err(MalformedRecord);
+            if let Some(i) = self.work.find(bucket.entries(), key) {
+                if !add {
+                    return Err(MalformedRecord);
+                }
+                bucket.entries_mut()[i].value += value;
+                return Ok(());
             }
-            bucket.try_reserve(1)?;
-            bucket.push(Entry { key: owned, value });
+            bucket.push(Entry {
+                key: KeyBytes::from_slice(key)?,
+                value,
+            })
         } else {
-            self.buckets
-                .put(hash, alloc::vec![Entry { key: owned, value }]);
+            let entry = Entry {
+                key: KeyBytes::from_slice(key)?,
+                value,
+            };
+            self.buckets.put(hash, Bucket::One(entry));
+            Ok(())
         }
-        Ok(())
     }
     pub fn erase(&mut self, key: &[u8]) -> Option<usize> {
         let hash = self.hash(key);
         let bucket = self.buckets.get_mut(hash)?;
-        let i = bucket.iter().position(|e| {
-            #[cfg(debug_assertions)]
-            self.work.set(self.work.get() + 1);
-            e.key == key
-        })?;
-        let entry = bucket.swap_remove(i);
-        if bucket.is_empty() {
-            self.buckets.remove(hash)
+        let i = self.work.find(bucket.entries(), key)?;
+        let (value, empty) = bucket.remove_at(i);
+        if empty {
+            self.buckets.remove(hash);
         }
-        Some(entry.value)
+        Some(value)
     }
-    pub(crate) fn value_mut(&mut self, key: &[u8]) -> Option<&mut usize> {
-        self.buckets
-            .get_mut(self.hash(key))?
-            .iter_mut()
-            .find(|e| {
-                #[cfg(debug_assertions)]
-                self.work.set(self.work.get() + 1);
-                e.key == key
-            })
-            .map(|e| &mut e.value)
+    pub(crate) fn decrement(&mut self, key: &[u8]) {
+        let hash = self.hash(key);
+        let bucket = self.buckets.get_mut(hash).expect("live source key");
+        let i = self
+            .work
+            .find(bucket.entries(), key)
+            .expect("live source key");
+        let slot = &mut bucket.entries_mut()[i].value;
+        *slot -= 1;
+        if *slot == 0 && bucket.remove_at(i).1 {
+            self.buckets.remove(hash);
+        }
     }
 }
 
-struct Row {
+struct Slab {
     bytes: Vec<u8>,
-    offset: usize,
+    base: usize,
+    occupied: u64,
 }
 pub struct ByteTable {
     desc: TableDesc,
+    stride: usize,
+    page_shift: u8,
     index: KeyedIndex,
-    rows: Vec<Option<Row>>,
+    slabs: Vec<Option<Slab>>,
     free: Vec<usize>,
+    next_slot: usize,
 }
 impl ByteTable {
     pub fn new(desc: TableDesc, session_seed: u64) -> Result<Self, CoreFault> {
         if desc.key_size == 0 || desc.row_size == 0 || !desc.row_align.is_power_of_two() {
             return Err(MalformedRecord);
         }
+        let align = usize::from(desc.row_align);
+        let stride = (usize::from(desc.row_size) + align - 1) & !(align - 1);
+        // Fit up to 64 aligned rows in 4 KiB. A larger row gets a slab of its own.
+        let page_shift = 12usize
+            .saturating_sub(stride.next_power_of_two().trailing_zeros() as usize)
+            .min(6) as u8;
         Ok(Self {
             desc,
+            stride,
+            page_shift,
             index: KeyedIndex::new(session_seed),
-            rows: Vec::new(),
+            slabs: Vec::new(),
             free: Vec::new(),
+            next_slot: 0,
         })
     }
+    fn address(&self, i: usize) -> (usize, usize) {
+        (i >> self.page_shift, i & ((1usize << self.page_shift) - 1))
+    }
+    fn range(&self, slab: &Slab, slot: usize) -> core::ops::Range<usize> {
+        let start = slab.base + slot * self.stride;
+        start..start + usize::from(self.desc.row_size)
+    }
     pub fn lookup(&self, key: &[u8]) -> Option<&[u8]> {
-        let row = self.rows[self.index.lookup(key)?].as_ref()?;
-        Some(&row.bytes[row.offset..row.offset + usize::from(self.desc.row_size)])
+        let (p, slot) = self.address(self.index.lookup(key)?);
+        let slab = self.slabs.get(p)?.as_ref()?;
+        (slab.occupied & (1u64 << slot) != 0).then(|| &slab.bytes[self.range(slab, slot)])
     }
     pub fn insert(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), CoreFault> {
         if key.len() != usize::from(self.desc.key_size)
@@ -162,49 +273,88 @@ impl ByteTable {
         {
             return Err(MalformedRecord);
         }
-        let align = usize::from(self.desc.row_align);
-        let size = bytes.len() + align - 1;
-        let mut storage = Vec::new();
-        storage.try_reserve_exact(size)?;
-        storage.resize(size, 0);
-        let offset = storage.as_ptr().align_offset(align);
-        storage[offset..offset + bytes.len()].copy_from_slice(bytes);
-        let row = Some(Row {
-            bytes: storage,
-            offset,
-        });
-        if let Some(&i) = self.free.last() {
-            self.index.insert(key, i)?;
-            self.free.pop();
-            self.rows[i] = row;
-        } else {
-            self.rows.try_reserve(1)?;
-            self.index.insert(key, self.rows.len())?;
-            self.rows.push(row);
+        let i = self.free.last().copied().unwrap_or(self.next_slot);
+        let (p, slot) = self.address(i);
+        if p >= self.slabs.len() {
+            self.slabs.try_reserve(p + 1 - self.slabs.len())?;
+            self.slabs.resize_with(p + 1, || None);
         }
+        let created = self.slabs[p].is_none();
+        if created {
+            let align = usize::from(self.desc.row_align);
+            let size = (1usize << self.page_shift) * self.stride + align - 1;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(size)?;
+            buf.resize(size, 0);
+            let base = buf.as_ptr().align_offset(align);
+            self.slabs[p] = Some(Slab {
+                bytes: buf,
+                base,
+                occupied: 0,
+            });
+        }
+        if let Err(err) = self.index.insert(key, i) {
+            if created {
+                self.slabs[p] = None;
+            }
+            return Err(err);
+        }
+        if self.free.pop().is_none() {
+            self.next_slot += 1;
+        }
+        let range = self.range(self.slabs[p].as_ref().unwrap(), slot);
+        let slab = self.slabs[p].as_mut().unwrap();
+        slab.bytes[range].copy_from_slice(bytes);
+        slab.occupied |= 1u64 << slot;
         Ok(())
     }
     pub fn update(&mut self, key: &[u8], bytes: &[u8]) -> Result<(), CoreFault> {
         if bytes.len() != usize::from(self.desc.row_size) {
             return Err(MalformedRecord);
         }
-        let i = self.index.lookup(key).ok_or(MalformedRecord)?;
-        let row = self.rows[i].as_mut().ok_or(MalformedRecord)?;
-        row.bytes[row.offset..row.offset + bytes.len()].copy_from_slice(bytes);
+        let (p, slot) = self.address(self.index.lookup(key).ok_or(MalformedRecord)?);
+        let slab = self
+            .slabs
+            .get_mut(p)
+            .and_then(Option::as_mut)
+            .filter(|s| s.occupied & (1u64 << slot) != 0)
+            .ok_or(MalformedRecord)?;
+        let start = slab.base + slot * self.stride;
+        slab.bytes[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
     pub fn erase(&mut self, key: &[u8]) -> Result<(), CoreFault> {
-        self.free.try_reserve(1)?;
+        let live = self.next_slot - self.free.len();
+        if live > 1 {
+            self.free.try_reserve(1)?;
+        }
         let i = self.index.erase(key).ok_or(MalformedRecord)?;
-        self.rows[i] = None;
+        if live == 1 {
+            self.slabs = Vec::new();
+            self.free = Vec::new();
+            self.next_slot = 0;
+            return Ok(());
+        }
+        let (p, slot) = self.address(i);
+        let slab = self.slabs[p].as_mut().unwrap();
+        slab.occupied &= !(1u64 << slot);
+        if slab.occupied == 0 {
+            self.slabs[p] = None;
+            while self.slabs.last().is_some_and(Option::is_none) {
+                self.slabs.pop();
+            }
+            if self.slabs.capacity() > 8 && self.slabs.len() * 4 <= self.slabs.capacity() {
+                self.slabs.shrink_to_fit();
+            }
+        }
         self.free.push(i);
         Ok(())
     }
     pub fn copy(&self, key: &[u8], dest: &mut [u8]) -> Result<(), CoreFault> {
-        let row = self.lookup(key).ok_or(MalformedRecord)?;
-        if dest.len() != row.len() {
-            return Err(MalformedRecord);
-        }
+        let row = self
+            .lookup(key)
+            .filter(|r| r.len() == dest.len())
+            .ok_or(MalformedRecord)?;
         dest.copy_from_slice(row);
         Ok(())
     }
@@ -317,13 +467,9 @@ pub struct BinaryCodec {
 impl BinaryCodec {
     pub fn fields_decoded(&self) -> u64 {
         #[cfg(debug_assertions)]
-        {
-            self.fields_decoded
-        }
+        return self.fields_decoded;
         #[cfg(not(debug_assertions))]
-        {
-            0
-        }
+        0
     }
     pub fn encode(&self, desc: &TypeDesc, values: &[FieldValue<'_>]) -> Result<Vec<u8>, CoreFault> {
         let start = prefix(desc)?;
@@ -356,17 +502,20 @@ impl BinaryCodec {
         }
         Ok(out)
     }
-    pub fn validate<'a>(desc: &TypeDesc, bytes: &'a [u8]) -> Result<RecordView<'a>, CoreFault> {
+    #[inline]
+    fn parse<'a>(
+        desc: &TypeDesc,
+        bytes: &'a [u8],
+        scratch: &mut [FieldValue<'a>],
+    ) -> Result<RecordView<'a>, CoreFault> {
         let start = prefix(desc)?;
         let (header, body) = bytes.split_at_checked(start).ok_or(MalformedRecord)?;
+        let body_len = u32::try_from(body.len()).map_err(|_| MalformedRecord)?;
         if header[..2] != desc.tag.to_le_bytes()
             || header[2..4] != desc.version.to_le_bytes()
             || header[4..6] != (desc.fields.len() as u16).to_le_bytes()
             || header[6..8] != [0, 0]
-            || header[8..12]
-                != u32::try_from(body.len())
-                    .map_err(|_| MalformedRecord)?
-                    .to_le_bytes()
+            || header[8..12] != body_len.to_le_bytes()
             || header[12 + 12 * desc.fields.len()..]
                 .iter()
                 .any(|&b| b != 0)
@@ -374,8 +523,8 @@ impl BinaryCodec {
             return Err(MalformedRecord);
         }
         let mut end = 0;
-        let entries = header[12..].chunks_exact(12).zip(desc.fields);
-        for (e, f) in entries.clone() {
+        let directory = &header[12..12 + 12 * desc.fields.len()];
+        for (i, (e, f)) in directory.chunks_exact(12).zip(desc.fields).enumerate() {
             if e[..2] != f.id.to_le_bytes()
                 || e[2] != f.wire_kind as u8
                 || e[3] != 0
@@ -388,12 +537,9 @@ impl BinaryCodec {
             if body[end..range.start].iter().any(|&b| b != 0) {
                 return Err(MalformedRecord);
             }
-            match f.wire_kind {
-                WireKind::Bool if !matches!(data, [0] | [1]) => return Err(MalformedRecord),
-                WireKind::Utf8 => {
-                    core::str::from_utf8(data).map_err(|_| MalformedRecord)?;
-                }
-                _ => {}
+            let parsed = value(f.wire_kind, data)?;
+            if let Some(field) = scratch.get_mut(i) {
+                *field = parsed;
             }
             end = range.end;
         }
@@ -401,21 +547,28 @@ impl BinaryCodec {
             return Err(MalformedRecord);
         }
         Ok(RecordView {
-            directory: &header[12..12 + 12 * desc.fields.len()],
+            directory,
             body,
             fields: desc.fields,
         })
+    }
+    pub fn validate<'a>(desc: &TypeDesc, bytes: &'a [u8]) -> Result<RecordView<'a>, CoreFault> {
+        Self::parse(desc, bytes, &mut [])
     }
     pub fn decode<'a>(
         &mut self,
         desc: &TypeDesc,
         bytes: &'a [u8],
     ) -> Result<Vec<FieldValue<'a>>, CoreFault> {
-        let view = Self::validate(desc, bytes)?;
+        // Keep short records in one pass without reserving output for malformed input.
+        let mut scratch = [FieldValue::Null; 8];
+        let view = Self::parse(desc, bytes, &mut scratch)?;
         let mut result = Vec::new();
-        result.try_reserve_exact(desc.fields.len())?;
-        for field in view.fields() {
-            result.push(field);
+        let count = desc.fields.len();
+        result.try_reserve_exact(count)?;
+        result.extend_from_slice(&scratch[..count.min(scratch.len())]);
+        if count > scratch.len() {
+            result.extend(view.fields().skip(scratch.len()));
         }
         #[cfg(debug_assertions)]
         {
@@ -443,22 +596,25 @@ impl<'a> RecordView<'a> {
     }
 }
 fn word(bytes: &[u8]) -> Result<u32, CoreFault> {
-    Ok(u32::from_le_bytes(
-        bytes.try_into().map_err(|_| MalformedRecord)?,
-    ))
+    bytes
+        .try_into()
+        .map(u32::from_le_bytes)
+        .map_err(|_| MalformedRecord)
 }
 fn value(kind: WireKind, data: &[u8]) -> Result<FieldValue<'_>, CoreFault> {
     Ok(match kind {
         WireKind::Null => FieldValue::Null,
-        WireKind::Bool => match data {
-            [0] => FieldValue::Bool(false),
-            [1] => FieldValue::Bool(true),
+        WireKind::Bool => FieldValue::Bool(match data {
+            [0] => false,
+            [1] => true,
             _ => return Err(MalformedRecord),
-        },
+        }),
         WireKind::U32 => FieldValue::U32(word(data)?),
-        WireKind::I64 => FieldValue::I64(i64::from_le_bytes(
-            data.try_into().map_err(|_| MalformedRecord)?,
-        )),
+        WireKind::I64 => FieldValue::I64(
+            data.try_into()
+                .map(i64::from_le_bytes)
+                .map_err(|_| MalformedRecord)?,
+        ),
         WireKind::Utf8 => {
             FieldValue::Utf8(core::str::from_utf8(data).map_err(|_| MalformedRecord)?)
         }
@@ -467,42 +623,5 @@ fn value(kind: WireKind, data: &[u8]) -> Result<FieldValue<'_>, CoreFault> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn distinguishes_collisions(lookup: impl Fn(&KeyedIndex, &[u8]) -> Option<usize>) -> bool {
-        let a = b"abca";
-        let b = b"abcb";
-        let mut index = KeyedIndex::new(89);
-        let hash = index.hash(a);
-        assert_ne!(hash, KeyedIndex::new(90).hash(a));
-        index.forced_hash = Some(hash);
-        for (first, second) in [((a, 19), (b, 21)), ((b, 21), (a, 19))] {
-            index.insert(a, 19).unwrap();
-            index.insert(b, 21).unwrap();
-            if lookup(&index, first.0) != Some(first.1)
-                || lookup(&index, second.0) != Some(second.1)
-                || lookup(&index, b"abcc").is_some()
-                || index.erase(first.0) != Some(first.1)
-                || lookup(&index, first.0).is_some()
-                || lookup(&index, second.0) != Some(second.1)
-                || index.erase(second.0) != Some(second.1)
-                || lookup(&index, second.0).is_some()
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[test]
-    fn equal_hash_still_compares_every_key_byte() {
-        assert!(distinguishes_collisions(KeyedIndex::lookup));
-        assert!(!distinguishes_collisions(|index, key| {
-            index
-                .buckets
-                .get(index.hash(key))?
-                .first()
-                .map(|entry| entry.value)
-        }));
-    }
-}
+#[path = "codec_tests.rs"]
+mod tests;

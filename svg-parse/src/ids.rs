@@ -6,33 +6,7 @@ include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 impl NodeType {
     /// An element inside an `svg`: `g` or a shape (LLP 1055 D3).
     pub fn is_svg_element(self) -> bool {
-        matches!(
-            self,
-            NodeType::SvgGroup
-                | NodeType::SvgPath
-                | NodeType::SvgPolyline
-                | NodeType::SvgPolygon
-                | NodeType::SvgCircle
-                | NodeType::SvgLine
-                | NodeType::SvgRect
-                | NodeType::SvgEllipse
-                | NodeType::SvgViewport
-                | NodeType::SvgDefs
-                | NodeType::SvgLinearGradient
-                | NodeType::SvgRadialGradient
-                | NodeType::SvgStop
-                | NodeType::SvgUse
-                | NodeType::SvgSymbol
-                | NodeType::SvgClipPath
-                | NodeType::SvgText
-                | NodeType::SvgTSpan
-                | NodeType::SvgMarker
-                | NodeType::SvgMask
-                | NodeType::SvgPattern
-                | NodeType::SvgForeignObject
-                | NodeType::SvgFilter
-                | NodeType::SvgFe
-        )
+        self != NodeType::Svg && self.svg_tag().is_some()
     }
 
     /// The SVG element tag name, if this is an SVG node type.

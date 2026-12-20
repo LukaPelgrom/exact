@@ -21,19 +21,11 @@ pub(crate) fn intrinsic_input(
         );
     IntrinsicInput {
         writing: s.writing,
-        percent_basis: [0, 1].map(|a| {
-            let basis = if a == 0 {
-                space.padding_basis()
-            } else {
-                space.percent_basis[1]
-            };
-            basis.filter(|_| deps.percentage[a] != 0 || deps.calc[a] != 0)
-        }),
+        percent_basis: [0, 1]
+            .map(|a| space.percent_basis[a].filter(|_| deps.reads_basis(a, space.orthogonal_flow))),
         definite_block: space.fixed[1]
             .filter(|v| v.1 .0 && reads_block)
             .map(|v| v.0),
-        // Orthogonal probes use the container's inline basis for padding.
-        // The caller applies inline bounds using the child's own axis.
         ignore_inline_bounds: space.ignore_own_bounds[0] || space.orthogonal_flow,
         ..space.intrinsic_input(tree.epoch(node))
     }
@@ -49,6 +41,7 @@ pub(crate) fn has_item_keywords(s: &BoxStyle) -> bool {
 
 pub(crate) struct Item {
     pub node: NodeKey,
+    pub mode: WritingMode,
     pub metrics: BoxMetrics,
     pub keywords: FlexItemKeywords,
     pub axis: usize, // main axis in the child's writing mode
@@ -57,6 +50,7 @@ pub(crate) struct Item {
     pub align: AlignItems,
     pub stretch: bool,
     pub stretch_bound: bool,
+    pub quirks_bound: bool,
     single_line: bool,
     ratio_inline_bounds: bool,
     needs_inline_fit: bool,
@@ -67,7 +61,6 @@ pub(crate) struct Item {
     pub cross: Option<U>, // border box
     cross_size_suggestion: Option<U>,
     pub natural: U,
-    pub baseline: U,
     pub natural_cross: bool,
     pub relative: bool,
     pub clips_overflow: bool,
@@ -75,38 +68,9 @@ pub(crate) struct Item {
 }
 
 impl Item {
-    /// `None` excludes the item from sharing. `Some(true)` measures from the cross end.
-    pub fn baseline_group(&self, c: &Container) -> Option<bool> {
-        if !matches!(self.align, AlignItems::Baseline | AlignItems::LastBaseline)
-            || c.sides(1 - c.main).into_iter().any(|side| self.auto[side])
-        {
-            return None;
-        }
-        // Horizontal line baselines progress downwards, even when the
-        // container's inline direction runs from bottom to top.
-        let reversed = c.main == 1 && vertical(c.writing) && c.writing.direction == Direction::Rtl;
-        Some((self.align == AlignItems::LastBaseline) ^ reversed)
-    }
-
-    pub fn cross_baseline(&self, c: &Container, writing: Writing, lines: Baselines) -> U {
-        let b = 1 - c.main;
-        let last = self.align == AlignItems::LastBaseline;
-        let (offset, reversed) = if physical(b, c.writing) == 1 {
-            (
-                lines.horizontal(c.writing.mode, writing.mode, self.natural, last),
-                c.reverse[b],
-            )
-        } else if c.main == 0 {
-            let line = lines.for_alignment(last);
-            (line.unwrap_or(self.natural), c.flex_reverse[b])
-        } else {
-            (ZERO, c.reverse[b])
-        };
-        if reversed {
-            self.natural - offset
-        } else {
-            offset
-        }
+    pub fn shares_baseline(&self, c: &Container) -> bool {
+        matches!(self.align, AlignItems::Baseline | AlignItems::LastBaseline)
+            && !c.sides(1 - c.main).into_iter().any(|side| self.auto[side])
     }
 
     #[inline(never)]
@@ -124,8 +88,9 @@ impl Item {
         let basis = c.item_basis();
         // The gutter consumes part of the item after its CSS size is assigned.
         let mut metrics = BoxMetrics::new(s, [basis[swap], basis[1 ^ swap]], basis[0], calc, None)?;
-        let basis_length = if s.flex_basis == LengthValue::Auto {
-            None
+        let stretch_basis = s.flex_basis.is_stretch();
+        let basis_length = if stretch_basis {
+            resolve_stretch(s, axis, basis[c.main], basis[0], metrics.edges[axis], calc)?
         } else {
             resolve_length(s.flex_basis, basis[c.main], calc)?
         };
@@ -167,12 +132,15 @@ impl Item {
                 }
             }
         }
-        let inner_base = |v: U| match s.box_sizing {
-            BoxSizing::ContentBox => v.max(ZERO),
-            // CSS Box Sizing 3 §3.1: the content box is floored at zero.
-            BoxSizing::BorderBox => (v.max(ZERO) - metrics.edges[axis]).max(ZERO),
-        };
-        let explicit = basis_length.map(inner_base);
+        // Stretch already fits the border box regardless of box-sizing.
+        // The shrink weight uses only the content inside it (Flexbox §9.7).
+        let explicit = basis_length.map(|v| {
+            if stretch_basis || s.box_sizing == BoxSizing::BorderBox {
+                (v - metrics.edges[axis]).max(ZERO)
+            } else {
+                v.max(ZERO)
+            }
+        });
         let specified = metrics.size[axis].map(|v| v - metrics.edges[axis]);
         let base = explicit.or_else(|| {
             (s.flex_basis == LengthValue::Auto && keywords.basis().is_none())
@@ -193,7 +161,9 @@ impl Item {
                 )
             })
         });
-        let automatic = s.automatic_content_minimum(axis);
+        // The contained inner size can supply the flex basis while the
+        // automatic main minimum stays zero (LLP 1186.000 S5.2).
+        let automatic = s.size_containment().is_none() && s.automatic_content_minimum(axis);
         let no_ratio = s.aspect_ratio.is_none() && !s.leaf_sizing.is_replaced();
         let mut deferred = automatic
             && base.is_some_and(|b| {
@@ -231,8 +201,11 @@ impl Item {
             }
             transferred
         });
+        let measure_minimum =
+            s.display == Display::Table || s.min_size[axis].is_intrinsic_keyword();
         let mut item = Self {
             node,
+            mode: s.writing.mode,
             metrics,
             keywords,
             axis,
@@ -241,18 +214,18 @@ impl Item {
             align,
             stretch,
             stretch_bound: s.min_size[other].is_stretch() || s.max_size[other].is_stretch(),
+            quirks_bound: false,
             single_line: parent.flex_wrap == FlexWrap::Nowrap,
             ratio_inline_bounds,
             needs_inline_fit,
             base,
             basis_definite: base.is_some(),
-            minimum: (!automatic && !s.min_size[axis].is_intrinsic_keyword())
+            minimum: (!automatic && !measure_minimum)
                 .then_some(metrics.min[axis] - metrics.edges[axis]),
-            deferred: deferred && !s.has_intrinsic_bounds(axis),
+            deferred: deferred && !measure_minimum && !s.max_size[axis].is_intrinsic_keyword(),
             cross,
             cross_size_suggestion: transfer_cross,
             natural: ZERO,
-            baseline: ZERO,
             natural_cross: false,
             relative: s.position == Position::Relative,
             clips_overflow: s.overflow[0] != Overflow::Visible
@@ -322,7 +295,10 @@ impl Item {
         let a = self.axis;
         let edges = self.metrics.edges[a];
         self.base.get_or_insert((max - edges).max(ZERO));
-        if self.minimum.is_none() {
+        if s.display == Display::Table {
+            // A specified size or maximum cannot shrink the table below its cells.
+            self.minimum = Some((min.max(self.metrics.min[a]) - edges).max(ZERO));
+        } else if self.minimum.is_none() {
             let cross = 1 - a;
             let mut suggestion = min;
             if let Some(lower) = self.metrics.ratio(s, a, self.metrics.min[cross]) {
@@ -1130,7 +1106,7 @@ fn compute_natural_width_item(
         || !(s.min_size[0] == LengthValue::Auto || s.min_size[0].is_zero_px())
         || s.max_size[0] != LengthValue::Auto
         || !non_scrolling_overflow(s)
-        || s.columns.is_some()
+        || s.block.is_some()
         || !matches!(s.position, Position::Static | Position::Relative)
         || s.float != FloatSide::None
     {
@@ -1204,7 +1180,7 @@ fn natural_width_flex(
             || cs.aspect_ratio.is_some()
             || has_item_keywords(cs)
             || !non_scrolling_overflow(cs)
-            || cs.columns.is_some()
+            || cs.block.is_some()
             || (is_row && cs.flex_basis != LengthValue::Auto)
         {
             return false;

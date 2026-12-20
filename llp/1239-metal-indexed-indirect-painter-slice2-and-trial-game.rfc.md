@@ -50,7 +50,8 @@ Per `rules/DEFERRED.md` (owner waiver recorded 2026-12-09) and `LLP 1207` D9, th
   - Deterministic `exact-game-core::Game` neon arena simulation (`pulse`, `spawn`, `toggle_blur`, `reset`, pointer steering).
   - One 64-lane workgroup in `cull_swarm.wgsl` marks rejected inputs in the two zero offset words of the 20-byte `DrawIndexedIndirectArgs`. Storage barriers separate marking, reading and restoring the offsets. Subtracting earlier rejections from each input index preserves snapshot order at opaque overlaps. The host initializes the arguments once per buffer. Lane zero writes the visible count even for an empty draw. Without `INDIRECT_FIRST_INSTANCE`, `DrawIndexed` uses the live count and the shader collapses any unused tail to zero radius.
   - Same-frame `exact-gpu-painter` Slice 2 overlay drawing analytic vector rings + ship, GPU two-pass Gaussian blurred HUD glass banner, and `EXGL` v3 alpha text + RGBA8 color badge glyphs.
-  - Use `Replay::new_overlay` on web and native. While the painter awaits GPU completion, keep the drone pass and telemetry live and defer shaping and rasterization until a submission slot is available.
+  - Use `Replay::new_overlay` for live presentation. While the painter awaits GPU completion, keep the drone pass and telemetry live and defer shaping and rasterization until a submission slot is available.
+  - Only native hosts can request `OverlayReadback` to finish a picture across submissions (LLP 1231.000). Keep that replay and its stroke cache out of WebAssembly. Check the page with `bun game/web/build.mjs --game vector-swarm-contract-web --check` on the pinned nightly and with `--toolchain stable`.
   - Full `exact-game-bake` `examples/bake_shaders.rs` baking all 6 shaders for Vulkan and Metal with zero WGSL/naga in `--cfg exact_baked_shaders` release builds.
 
 ## Hardware Qualification Readings (2026-12-09)

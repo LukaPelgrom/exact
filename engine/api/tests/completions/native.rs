@@ -72,24 +72,26 @@ fn input(target: Target, kind: NativeEvent) -> Event {
 }
 
 fn request(target: Target, kind: NativeEvent, request: u64) -> Event {
-    let Target {
-        revision,
-        node,
-        generation,
-    } = target;
     Event::Native {
-        target: Target::new(revision, node, generation),
+        target,
         kind,
         request,
-        value: "/".into(),
+        value: match kind {
+            NativeEvent::Activate => "1,2,0,1".into(),
+            NativeEvent::Navigate => "/".into(),
+            _ => String::new(),
+        },
     }
 }
+
 #[test]
 fn legacy_native_identity_matrix() {
     for name in NativeEvent::SPELLINGS.split_whitespace() {
         let kind = NativeEvent::named(name);
         let kind = kind.expect("each selected native kind is accepted");
         let (id, draft) = match kind {
+            #[cfg(exact_geometry_observers)]
+            NativeEvent::Resize | NativeEvent::Intersect => continue,
             NativeEvent::Key
             | NativeEvent::HoverEnter
             | NativeEvent::HoverLeave
@@ -111,11 +113,16 @@ fn legacy_native_identity_matrix() {
             | NativeEvent::Load
             | NativeEvent::ImageError
             | NativeEvent::Message
+            | NativeEvent::Toggle
+            | NativeEvent::SelectionChange
+            | NativeEvent::RangeReplacement
             | NativeEvent::IntrinsicSize
             | NativeEvent::Submit
             | NativeEvent::PointerDown
             | NativeEvent::PointerMove
             | NativeEvent::PointerUp
+            | NativeEvent::Wheel
+            | NativeEvent::HistorySwipe
             | NativeEvent::DragStart
             | NativeEvent::DragEnd
             | NativeEvent::LocalDrop
@@ -123,7 +130,8 @@ fn legacy_native_identity_matrix() {
             | NativeEvent::LocalEnter
             | NativeEvent::LocalOver
             | NativeEvent::LocalLeave
-            | NativeEvent::Refresh => continue,
+            | NativeEvent::Refresh
+            | NativeEvent::ScrollDragStart => continue,
             NativeEvent::Activate | NativeEvent::Navigate => ("action", "start"),
             NativeEvent::Close | NativeEvent::RequestClose => ("dialog", "start"),
             NativeEvent::Focus => ("field", "focused"),

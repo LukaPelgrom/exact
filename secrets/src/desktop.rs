@@ -85,21 +85,25 @@ impl SecretScope {
         validate_scope_component("secret key", key)?;
         // Unambiguously encode every tuple field in fixed positions so no two distinct
         // `(app_id, app_group, drive_scope, key)` tuples can ever collide.
-        let app = encode_target_segment(&self.app_id);
-        let group = self
-            .app_group
-            .as_deref()
-            .map(|g| format!("some:{}", encode_target_segment(g)))
-            .unwrap_or_else(|| "none".to_string());
-        let drive = self
-            .drive_scope
-            .as_deref()
-            .map(|d| format!("some:{}", encode_target_segment(d)))
-            .unwrap_or_else(|| "none".to_string());
-        let key_enc = encode_target_segment(key);
-        Ok(format!(
-            "exact/v2/app:{app}/group:{group}/drive:{drive}/key:{key_enc}"
-        ))
+        let mut out = String::with_capacity(128 + self.app_id.len() + key.len());
+        out.push_str("exact/v2/app:");
+        push_target_segment(&mut out, &self.app_id);
+        for (label, value) in [
+            ("/group:", self.app_group.as_deref()),
+            ("/drive:", self.drive_scope.as_deref()),
+        ] {
+            out.push_str(label);
+            match value {
+                Some(seg) => {
+                    out.push_str("some:");
+                    push_target_segment(&mut out, seg);
+                }
+                None => out.push_str("none"),
+            }
+        }
+        out.push_str("/key:");
+        push_target_segment(&mut out, key);
+        Ok(out)
     }
 }
 
@@ -112,17 +116,17 @@ fn validate_scope_component(label: &str, value: &str) -> Result<(), SecretStoreE
     Ok(())
 }
 
-fn encode_target_segment(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+fn push_target_segment(out: &mut String, value: &str) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
             out.push(byte as char);
         } else {
             out.push('%');
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02X}"));
+            out.push(HEX_UPPER[(byte >> 4) as usize] as char);
+            out.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
         }
     }
-    out
 }
 
 /// Probe result describing the host OS protected credential store (LLP 1172.009 E5).
@@ -167,17 +171,26 @@ struct ChecksummedSlot {
     sha256: String,
 }
 
+fn hex_digest_lower(digest: &[u8]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().take(32).enumerate() {
+        (out[i * 2], out[i * 2 + 1]) = (HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]);
+    }
+    out
+}
+
 impl ChecksummedSlot {
-    fn compute_hash(seq: u64, entries: &BTreeMap<String, String>) -> String {
+    fn compute_hash_hex(seq: u64, entries: &BTreeMap<String, String>) -> [u8; 64] {
         let mut hasher = Sha256::new();
         hasher.update(b"exact-secret-slot-v1\0");
         hasher.update(seq.to_le_bytes());
         serde_json::to_writer(&mut hasher, entries).expect("map serialization is infallible");
-        format!("{:x}", hasher.finalize())
+        hex_digest_lower(&hasher.finalize())
     }
 
     fn new(seq: u64, entries: BTreeMap<String, String>) -> Self {
-        let sha256 = Self::compute_hash(seq, &entries);
+        let sha256 = String::from_utf8(Self::compute_hash_hex(seq, &entries).to_vec()).unwrap();
         Self {
             seq,
             entries,
@@ -186,7 +199,7 @@ impl ChecksummedSlot {
     }
 
     fn verify(&self) -> bool {
-        Self::compute_hash(self.seq, &self.entries) == self.sha256
+        Self::compute_hash_hex(self.seq, &self.entries).as_slice() == self.sha256.as_bytes()
     }
 }
 
@@ -237,7 +250,7 @@ impl JournaledFileFallback {
         let Some(mut file) = open_nofollow_read_in(dir_fd, &self.dir, name)? else {
             return Ok((false, None));
         };
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(1024);
         file.read_to_end(&mut bytes).map_err(io_err)?;
         if bytes.is_empty() {
             return Ok((true, None));

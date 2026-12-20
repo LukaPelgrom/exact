@@ -5,32 +5,6 @@ use url::Url;
 const ACCESS_NAME_HELP: &str =
     "Use an access secret name matching [a-z0-9._-]{1,64} without a leading period.";
 
-const AUTHORIZE_FIELDS: &[&str] = &[
-    "response_type",
-    "client_id",
-    "redirect_uri",
-    "scope",
-    "state",
-    "code_challenge",
-    "code_challenge_method",
-];
-const TOKEN_FIELDS: &[&str] = &[
-    "grant_type",
-    "code",
-    "client_id",
-    "redirect_uri",
-    "code_verifier",
-    "refresh_token",
-];
-const CALLBACK_FIELDS: &[&str] = &[
-    "code",
-    "state",
-    "iss",
-    "error",
-    "error_description",
-    "error_uri",
-];
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
@@ -49,44 +23,77 @@ pub(crate) struct Endpoints {
     pub(crate) callback: Url,
 }
 
+impl Endpoints {
+    pub(crate) fn resource(&self) -> Option<(&'static str, String)> {
+        self.authorization
+            .query_pairs()
+            .find(|(name, _)| name == "resource")
+            .map(|(_, value)| ("resource", value.into_owned()))
+    }
+}
+
+fn ensure(ok: bool, help: &'static str) -> Result<(), AuthError> {
+    ok.then_some(()).ok_or(AuthError::InvalidConfig(help))
+}
+
+fn checked_url(
+    url: Option<Url>,
+    help: &'static str,
+    reserved: impl Fn(&str) -> bool,
+) -> Result<Url, AuthError> {
+    url.filter(|u| {
+        u.query().is_none() || {
+            let mut keys = BTreeSet::new();
+            u.query_pairs()
+                .all(|(n, _)| !reserved(&n) && keys.insert(n))
+        }
+    })
+    .ok_or(AuthError::InvalidConfig(help))
+}
+
 impl AuthConfig {
     pub fn validate(&self) -> Result<(), AuthError> {
         self.endpoints().map(|_| ())
     }
 
     pub(crate) fn endpoints(&self) -> Result<Endpoints, AuthError> {
-        let endpoint_help = "Use an HTTPS or loopback HTTP URL without credentials or fragments.";
-        if parse_endpoint(&self.issuer).is_none() {
-            return Err(AuthError::InvalidConfig(endpoint_help));
-        }
-        let authorization = parse_endpoint(&self.authorization_endpoint)
-            .filter(|url| clean_query(url, AUTHORIZE_FIELDS))
-            .ok_or(AuthError::InvalidConfig(
-                "Use a valid authorization URL and omit OAuth parameters from its query.",
-            ))?;
-        let token = parse_endpoint(&self.token_endpoint)
-            .filter(|url| clean_query(url, TOKEN_FIELDS))
-            .ok_or(AuthError::InvalidConfig(
-                "Use a valid token URL and omit OAuth parameters from its query.",
-            ))?;
+        ensure(
+            parse_endpoint(&self.issuer).is_some(),
+            "Use an HTTPS or loopback HTTP URL without credentials or fragments.",
+        )?;
+        let authorization = checked_url(
+            parse_endpoint(&self.authorization_endpoint),
+            "Use a valid authorization URL and omit OAuth parameters from its query.",
+            |k| {
+                matches!(k, "response_type" | "client_id" | "redirect_uri" | "scope")
+                    || matches!(k, "state" | "code_challenge" | "code_challenge_method")
+            },
+        )?;
+        let token = checked_url(
+            parse_endpoint(&self.token_endpoint),
+            "Use a valid token URL and omit OAuth parameters from its query.",
+            |k| {
+                matches!(k, "grant_type" | "code" | "client_id" | "redirect_uri")
+                    || matches!(k, "code_verifier" | "refresh_token" | "resource")
+            },
+        )?;
         let callback = callback_url(&self.callback_uri)?;
-        if self.client_id.trim().is_empty() || self.client_id.chars().any(char::is_control) {
-            return Err(AuthError::InvalidConfig(
-                "Configure a valid OAuth client ID without control characters.",
-            ));
-        }
-        if self
+        let bad_scope = self
             .scopes
             .iter()
-            .any(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()))
-        {
-            return Err(AuthError::InvalidConfig(
-                "Configure OAuth scopes without whitespace or control characters.",
-            ));
-        }
-        if exact_secrets::check_app_name(&self.access_secret).is_err() {
-            return Err(AuthError::InvalidConfig(ACCESS_NAME_HELP));
-        }
+            .any(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()));
+        ensure(
+            !self.client_id.trim().is_empty() && !self.client_id.chars().any(char::is_control),
+            "Configure a valid OAuth client ID without control characters.",
+        )?;
+        ensure(
+            !bad_scope,
+            "Configure OAuth scopes without whitespace or control characters.",
+        )?;
+        ensure(
+            exact_secrets::check_app_name(&self.access_secret).is_ok(),
+            ACCESS_NAME_HELP,
+        )?;
         Ok(Endpoints {
             authorization,
             token,
@@ -102,20 +109,17 @@ pub fn callback_scheme(callback_uri: &str) -> Result<String, AuthError> {
 }
 
 fn callback_url(raw: &str) -> Result<Url, AuthError> {
-    parse_callback(raw)
-        .filter(|url| clean_query(url, CALLBACK_FIELDS))
-        .ok_or(AuthError::InvalidConfig(
-            "Use a custom callback scheme and omit OAuth parameters from its query.",
-        ))
+    checked_url(
+        parse_callback(raw),
+        "Use a custom callback scheme and omit OAuth parameters from its query.",
+        |k| {
+            matches!(k, "code" | "state" | "iss" | "error")
+                || matches!(k, "error_description" | "error_uri")
+        },
+    )
 }
 
-fn clean_query(url: &Url, reserved: &[&str]) -> bool {
-    let mut keys = BTreeSet::new();
-    url.query_pairs()
-        .all(|(name, _)| !reserved.contains(&name.as_ref()) && keys.insert(name))
-}
-
-pub(crate) fn parse_endpoint(raw: &str) -> Option<Url> {
+pub fn parse_endpoint(raw: &str) -> Option<Url> {
     let (_, address) = raw.split_once(':')?;
     let authority = address.strip_prefix("//")?.split(['/', '?', '#']).next()?;
     let url = parse_url(raw)?;
@@ -134,29 +138,18 @@ pub(crate) fn parse_endpoint(raw: &str) -> Option<Url> {
 
 pub(crate) fn parse_callback(raw: &str) -> Option<Url> {
     let url = parse_url(raw)?;
-    (!url.cannot_be_a_base()
-        && !matches!(
-            url.scheme(),
-            "http"
-                | "https"
-                | "ws"
-                | "wss"
-                | "javascript"
-                | "data"
-                | "file"
-                | "ftp"
-                | "about"
-                | "blob"
-                | "mailto"
-                | "tel"
-                | "sms"
-        )
-        && (url.host().is_some() || !url.path().is_empty()))
-    .then_some(url)
+    let s = url.scheme();
+    let forbidden = matches!(s, "http" | "https" | "ws" | "wss" | "javascript" | "data")
+        || matches!(
+            s,
+            "file" | "ftp" | "about" | "blob" | "mailto" | "tel" | "sms"
+        );
+    (!url.cannot_be_a_base() && !forbidden && (url.host().is_some() || !url.path().is_empty()))
+        .then_some(url)
 }
 
 fn parse_url(raw: &str) -> Option<Url> {
-    if raw.trim() != raw || raw.contains('\\') || raw.bytes().any(|byte| byte.is_ascii_control()) {
+    if raw.trim() != raw || raw.contains('\\') || raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     let url = Url::parse(raw).ok()?;

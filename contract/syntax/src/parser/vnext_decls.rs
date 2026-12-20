@@ -332,10 +332,7 @@ impl Parser<'_> {
         ))
     }
 
-    /// Parse vNext `style` forms:
-    /// - `style Child = Base with { ... }` or `style Child = Base with` + indented rows
-    /// - `style chip(active: bool)` + indented rows (admits expressions, `&:hover { ... }`, `@media ...`)
-    /// - Standard `style Name` (also admits `&:hover { ... }` and `@media (prefers-reduced-motion: reduce) { ... }`)
+    /// Parse literal, inherited and parameterized styles.
     pub(super) fn parse_style_vnext(&mut self, file: &mut File) -> R<()> {
         let sm = self.mark();
         let span = self.expect_word("style")?;
@@ -353,14 +350,14 @@ impl Parser<'_> {
                 );
             }
             self.eat_block_colon_newline()?;
-            let (attrs, reduced_motion) = self.parse_indented_style_rows(&owner, true)?;
+            let (attrs, media) = self.parse_indented_style_rows(&owner, true, true)?;
             unique_attrs(&attrs, &owner)?;
             file.styles.push(StyleDecl {
                 name,
                 base: Some(base),
                 params: Vec::new(),
                 attrs,
-                reduced_motion,
+                media,
                 span,
             });
             self.finish(sm, crate::cst::SyntaxKind::StyleDecl);
@@ -391,14 +388,14 @@ impl Parser<'_> {
                 );
             }
             self.eat_block_colon_newline()?;
-            let (attrs, reduced_motion) = self.parse_indented_style_rows(&owner, true)?;
+            let (attrs, media) = self.parse_indented_style_rows(&owner, true, true)?;
             unique_attrs(&attrs, &owner)?;
             file.styles.push(StyleDecl {
                 name,
                 base: None,
                 params,
                 attrs,
-                reduced_motion,
+                media,
                 span,
             });
             self.finish(sm, crate::cst::SyntaxKind::StyleDecl);
@@ -413,35 +410,28 @@ impl Parser<'_> {
             );
         }
         self.eat_block_colon_newline()?;
-        let (attrs, reduced_motion) = self.parse_indented_style_rows(&owner, false)?;
+        let (attrs, media) = self.parse_indented_style_rows(&owner, false, true)?;
         unique_attrs(&attrs, &owner)?;
         file.styles.push(StyleDecl {
             name,
             base: None,
             params: Vec::new(),
             attrs,
-            reduced_motion,
+            media,
             span,
         });
         self.finish(sm, crate::cst::SyntaxKind::StyleDecl);
         Ok(())
     }
 
-    pub(super) fn parse_indented_style_rows_pub(
-        &mut self,
-        owner: &str,
-        allow_expr: bool,
-    ) -> R<(Vec<Attr>, Vec<Attr>)> {
-        self.parse_indented_style_rows(owner, allow_expr)
-    }
-
     fn parse_indented_style_rows(
         &mut self,
         owner: &str,
         allow_expr: bool,
+        allow_media: bool,
     ) -> R<(Vec<Attr>, Vec<Attr>)> {
         let mut attrs = Vec::new();
-        let mut reduced_motion = Vec::new();
+        let mut media = Vec::new();
         self.block(|p| {
             if p.at_slashdash() {
                 let sm = p.mark();
@@ -457,6 +447,8 @@ impl Parser<'_> {
                         q.parse_amp_state_block(owner, allow_expr, &mut da)?;
                     } else if q.at_ident("when") {
                         q.parse_slate_style_when(owner, allow_expr, &mut dr)?;
+                    } else if q.at_media() {
+                        q.parse_media_style_block(owner, allow_expr, false, &mut dr)?;
                     } else if allow_expr {
                         let _ = q.parse_one_style_row(owner, true)?;
                         q.newline()?;
@@ -467,6 +459,12 @@ impl Parser<'_> {
                 })?;
                 p.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
                 return Ok(());
+            }
+            if !allow_media && (p.at_media() || p.at_ident("when")) {
+                return p.err(
+                    "syntax-media-unsupported",
+                    "write each media query directly in the style or element block",
+                );
             }
             if p.at_part() {
                 p.part(&format!("`{owner}`"), !allow_expr, &mut attrs)
@@ -479,10 +477,10 @@ impl Parser<'_> {
                 }
                 Ok(())
             } else if p.at_ident("when") {
-                p.parse_slate_style_when(owner, allow_expr, &mut reduced_motion)?;
+                p.parse_slate_style_when(owner, allow_expr, &mut media)?;
                 Ok(())
-            } else if p.at_punct("@") && matches!(p.peek2(), TokenKind::Ident(w) if w == "media") {
-                p.parse_media_style_block(owner, allow_expr, &mut reduced_motion)?;
+            } else if p.at_media() {
+                p.parse_media_style_block(owner, allow_expr, false, &mut media)?;
                 if matches!(p.peek_kind(), TokenKind::Newline) {
                     p.next();
                 }
@@ -500,7 +498,7 @@ impl Parser<'_> {
                 Ok(())
             }
         })?;
-        Ok((attrs, reduced_motion))
+        Ok((attrs, media))
     }
 
     fn parse_one_style_row(&mut self, owner: &str, allow_expr: bool) -> R<Attr> {
@@ -588,7 +586,8 @@ impl Parser<'_> {
             );
         }
         self.eat_block_colon_newline()?;
-        let (rows, _) = self.parse_indented_style_rows(&format!("{owner} {state}"), allow_expr)?;
+        let (rows, _) =
+            self.parse_indented_style_rows(&format!("{owner} {state}"), allow_expr, false)?;
         for a in rows {
             let name = crate::state::state_attr(&state, &a.name);
             attrs.push(Attr { name, ..a });
@@ -596,43 +595,107 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn parse_media_style_block(
+    /// Whether the line starts `@media`.
+    pub(super) fn at_media(&self) -> bool {
+        self.at_punct("@") && matches!(self.peek2(), TokenKind::Ident(w) if w == "media")
+    }
+
+    pub(super) fn parse_media_style_block(
         &mut self,
         owner: &str,
         allow_expr: bool,
+        width_only: bool,
         out: &mut Vec<Attr>,
     ) -> R<()> {
         let mm = self.mark();
         self.next(); // `@`
         self.expect_word("media")?;
         self.expect_punct("(")?;
-        // Parse `(prefers-reduced-motion: reduce)` or any bounded feature pair.
         let (feat, fspan) = self.ident()?;
         self.expect_punct(":")?;
-        let (val, _) = self.ident()?;
-        self.expect_punct(")")?;
-        if feat != "prefers-reduced-motion" || val != "reduce" {
+        let width = if let Some(&(_, op)) = crate::grammar_table::WIDTH_FEATURES
+            .iter()
+            .find(|(name, _)| *name == feat)
+        {
+            let px = match *self.peek_kind() {
+                TokenKind::Unit(n, "px") | TokenKind::Number(n) if n.is_finite() && n >= 0.0 => n,
+                _ => {
+                    return self.err(
+                        "syntax-media-unsupported",
+                        format!("write a nonnegative pixel width such as `@media ({feat}: 900px)`"),
+                    )
+                }
+            };
+            self.next();
+            Some((op, px))
+        } else if !width_only && feat == "prefers-reduced-motion" && self.at_ident("reduce") {
+            self.next();
+            None
+        } else {
             let hint = if feat == "prefers-color-scheme" {
                 "use `light-dark(lightVal, darkVal)` for color-scheme adaptation"
+            } else if width_only {
+                "use `min-width` or `max-width` on an element and put reduced motion in a style"
             } else {
-                "use `@media (prefers-reduced-motion: reduce)`"
+                "use `min-width`, `max-width` or `prefers-reduced-motion: reduce`"
             };
             return Err(SyntaxError {
                 id: "syntax-media-unsupported",
-                message: format!("`@media ({feat}: {val})` is not admitted in `style`; {hint}"),
+                message: format!("unsupported `@media` query in {owner}, {hint}"),
                 span: fspan,
             });
-        }
+        };
+        self.expect_punct(")")?;
         if self.at_punct("{") {
             return self.err(
                 "syntax-legacy-brace-block",
-                "braced `@media (...) { ... }` was retired in Contract Slate v1 (LLP 1248): write `when env.reducedMotion:` with indented rows",
+                "end the media query with `:` and indent its rows",
             );
         }
         self.eat_block_colon_newline()?;
-        let (rows, _) = self.parse_indented_style_rows(&format!("{owner} @media"), allow_expr)?;
+        self.media_rows(owner, allow_expr, width, fspan, out)?;
         self.finish(mm, crate::cst::SyntaxKind::MediaBlock);
-        out.extend(rows);
+        Ok(())
+    }
+
+    pub(super) fn media_rows(
+        &mut self,
+        owner: &str,
+        allow_expr: bool,
+        width: Option<(BinOp, f64)>,
+        span: Span,
+        out: &mut Vec<Attr>,
+    ) -> R<()> {
+        let (rows, _) =
+            self.parse_indented_style_rows(&format!("{owner} @media"), allow_expr, false)?;
+        for mut row in rows {
+            if let Some((state @ ("hover" | "focus-visible"), _)) =
+                crate::state::state_of(&row.name)
+            {
+                return Err(SyntaxError {
+                    id: "lower-media-state-literal",
+                    message: format!("move `:{state}` outside the media query in {owner} so the host can apply its static values"),
+                    span: row.span,
+                });
+            }
+            let (field, op, bound) = match width {
+                Some((op, px)) => {
+                    row.name.insert_str(0, crate::normalize_vnext::WIDTH_PREFIX);
+                    ("width", op, Expr::Number(px, span))
+                }
+                None => ("prefersReducedMotion", BinOp::Eq, Expr::Bool(true, span)),
+            };
+            let viewport = Expr::Ident(crate::EXACT_RM_RESOURCE.into(), span);
+            let read = Expr::Member(Box::new(viewport), field.into(), span);
+            let condition = Expr::Binary(op, Box::new(read), Box::new(bound), span);
+            row.value = Expr::Ternary(
+                Box::new(condition),
+                Box::new(row.value),
+                Box::new(Expr::None(row.span)),
+                row.span,
+            );
+            out.push(row);
+        }
         Ok(())
     }
 
@@ -643,6 +706,7 @@ impl Parser<'_> {
         let span = self.expect_word("api")?;
         let api_name = self.named_ident(span)?;
         let mut base_url = String::new();
+        let mut setting = None;
         let mut shared_lines: Vec<SourceLine> = Vec::new();
         let mut endpoints: Vec<(String, Vec<Param>, TypeExpr, Vec<SourceLine>, Span)> = Vec::new();
         self.block_or_brace(|p| {
@@ -773,20 +837,55 @@ impl Parser<'_> {
                 }
                 if key == "url" {
                     if let Some(SourceWord::Quoted(u)) = words.first() {
+                        setting = if u.contains("{env:") {
+                            let name = u.strip_prefix("{env:")
+                                .and_then(|s| s.strip_suffix('}'))
+                                .filter(|s| !s.contains(['{', '}']) && words.len() == 1)
+                                .ok_or_else(|| SyntaxError {
+                                    id: "syntax-source-line",
+                                    message: format!("use `{{env:NAME}}` as the entire API base URL in place of `{u}`"),
+                                    span: kspan,
+                                })?;
+                            p.names.vnext_mut().api_settings.push((name.to_owned(), kspan));
+                            Some(name.to_owned())
+                        } else {
+                            None
+                        };
                         base_url = u.trim_end_matches('/').to_string();
                     }
                 } else {
-                    shared_lines.push(SourceLine {
-                        key,
-                        words,
-                        span: kspan,
-                    });
+                    let line = SourceLine { key, words, span: kspan };
+                    if line.key == SourceForm::Refusal.word() {
+                        let invalid = |message: &str| SyntaxError {
+                            id: "syntax-source-line",
+                            message: message.into(),
+                            span: kspan,
+                        };
+                        if shared_lines.iter().any(|l| l.key == line.key) {
+                            return Err(invalid("Keep only one `refusal` default on an `api`."));
+                        }
+                        line.refusal_field(true).map_err(invalid)?;
+                    }
+                    shared_lines.push(line);
                 }
             }
             Ok(())
         })?;
         self.finish(am, crate::cst::SyntaxKind::ApiDecl);
 
+        let url_words = |path: Option<&str>| {
+            if let Some(path) =
+                path.filter(|p| p.starts_with("http://") || p.starts_with("https://"))
+            {
+                return vec![SourceWord::Quoted(path.to_owned())];
+            }
+            if let Some(name) = &setting {
+                let mut words = vec![SourceWord::ApiBase(name.clone())];
+                words.extend(path.map(|p| SourceWord::Quoted(p.to_owned())));
+                return words;
+            }
+            vec![SourceWord::api_url(&base_url, path)]
+        };
         for (ep_name, params, shape, ep_lines, sspan) in endpoints {
             let lowered_name = format!("{api_name}__{ep_name}");
             let mut merged_lines = Vec::new();
@@ -798,18 +897,9 @@ impl Parser<'_> {
                         Some(SourceWord::Quoted(p)) => p.as_str(),
                         _ => "",
                     };
-                    let full_url = if path.starts_with("http://") || path.starts_with("https://") {
-                        path.to_string()
-                    } else if path.starts_with('/') {
-                        format!("{base_url}{path}")
-                    } else if base_url.is_empty() {
-                        path.to_string()
-                    } else {
-                        format!("{base_url}/{path}")
-                    };
                     merged_lines.push(SourceLine {
                         key: "url".into(),
-                        words: vec![SourceWord::Quoted(full_url)],
+                        words: url_words(Some(path)),
                         span: line.span,
                     });
                     has_url = true;
@@ -837,7 +927,7 @@ impl Parser<'_> {
                     0,
                     SourceLine {
                         key: "url".into(),
-                        words: vec![SourceWord::Quoted(base_url.clone())],
+                        words: url_words(None),
                         span: sspan,
                     },
                 );

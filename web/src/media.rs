@@ -72,7 +72,7 @@ pub(crate) fn row_field(plan: &Plan, node: &NodesRow, scope: &Scope) -> Result<S
                     props::media_url(&source)?;
                     crate::resource::quote(&crate::assets::url_for(plan, &source))
                 }
-                Err(_) => format!("$media({value})"),
+                Err(_) => plan.facts.live_rows.borrow_mut().media(&value),
             }
         } else {
             value
@@ -163,21 +163,9 @@ pub(crate) fn retire_surface_hooks(plan: &Plan) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     #[test]
     fn hello_emits_zero_media_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/hello");
-        let out = temp.path().join("hello");
-        let result = crate::build(&crate::Build {
-            app,
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::app_index("hello");
         assert!(!html.contains("mediaSync"));
         assert!(!html.contains("mediaDestroyAll"));
     }
@@ -216,14 +204,7 @@ mod tests {
         )
         .unwrap();
         let out = temp.path().join("site");
-        let result = crate::build(&crate::Build {
-            app,
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::publish(&app, &out);
         assert!(html.contains("<video"), "{html}");
         assert!(html.contains("mediaSync("), "{html}");
         assert!(html.contains("mediaDestroyAll()"), "{html}");
@@ -269,12 +250,6 @@ mod tests {
     fn export_site_for_browser_test() {
         let app = std::path::PathBuf::from(std::env::var("EXACT_BROWSER_APP").unwrap());
         let out = std::path::PathBuf::from(std::env::var("EXACT_BROWSER_OUT").unwrap());
-        let result = crate::build(&crate::Build {
-            app,
-            out,
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+        crate::tests::publish(&app, &out);
     }
 }

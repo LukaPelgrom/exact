@@ -678,11 +678,11 @@ impl Parts {
         }
         let pointers = window
             .iter()
-            .map(|&at| answers[at].take())
+            .map(|&at| answers[at].as_deref())
             .collect::<Option<Vec<_>>>();
         let pointers = pointers.ok_or_else(|| damage("a pointer is missing"))?;
-        let pointers: Vec<&[u8]> = pointers.iter().map(Vec::as_slice).collect();
-        for (&at, value) in window.iter().zip(self.values(files, &pointers, multiple)?) {
+        let values = self.values(files, &pointers, multiple)?;
+        for (&at, value) in window.iter().zip(values) {
             answers[at] = Some(value);
         }
         Ok(())
@@ -897,15 +897,11 @@ impl Parts {
         #[cfg(any(test, feature = "observe"))]
         let multiple = multiple || self.seed == super::Seed::AdvisesLoneValue;
         let mut gather = self.plan_reads(&pointers, Some(window));
-        let extents = gather.extents.clone();
-        let advise = || {
+        let mut late = self.advice_late().then(|| gather.extents.clone());
+        if late.is_none() {
             if let Ok(mut files) = files.try_borrow_mut() {
-                self.advise(&mut *files, &extents, multiple);
+                self.advise(&mut *files, &gather.extents, multiple);
             }
-        };
-        let mut late = self.advice_late();
-        if !late {
-            advise();
         }
         let mut next = 0;
         for (key, bytes, pointer) in &held.rows {
@@ -918,9 +914,12 @@ impl Parts {
             } else {
                 bytes.as_slice()
             };
-            if late && *pointer {
-                advise();
-                late = false;
+            if *pointer {
+                if let Some(extents) = late.take() {
+                    if let Ok(mut files) = files.try_borrow_mut() {
+                        self.advise(&mut *files, &extents, multiple);
+                    }
+                }
             }
             if !visit(key, bytes) {
                 return Ok(false);

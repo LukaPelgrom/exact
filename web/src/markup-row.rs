@@ -93,8 +93,7 @@ impl Readers {
                 Err(reason) => {
                     let slots = crate::active::access(plan, text.expr, Opcode::LoadSlot);
                     let mutable = !slots.is_disjoint(crate::active::writable(plan));
-                    let in_each =
-                        frames(plan, node.arm).any(|id| plan.region(id).kind == RegionKind::Each);
+                    let in_each = plan.repeated(node.arm);
                     if authored.live && (!in_each || replies.editor) {
                         replies.select_reader(site, text.expr);
                         continue;
@@ -388,8 +387,10 @@ fn inspect(
         return Err("text is not a row field path".into());
     }
     let depth = first.args[0];
-    let region = frames(plan, arm)
+    let region = plan
+        .arm_path(arm)
         .nth(depth as usize)
+        .map(|(_, region)| region)
         .filter(|&id| plan.region(id).kind == RegionKind::Each)
         .ok_or("text is not a row field path")?;
     let loop_row = plan.region(region);
@@ -397,7 +398,7 @@ fn inspect(
         return Err("list is windowed".into());
     }
     let route_stacks = crate::regions::stack_views(plan);
-    if frames(plan, arm).any(|id| {
+    if plan.arm_path(arm).any(|(_, id)| {
         id != region
             && plan.region(id).kind == RegionKind::Each
             && !route_stacks.contains(&(id.0 as usize))
@@ -459,11 +460,6 @@ fn inspect(
         }),
         _ => Err("list is not a direct resource field path".into()),
     }
-}
-
-fn frames<'a>(plan: &'a Plan, arm: Option<ArmsId>) -> impl Iterator<Item = RegionsId> + 'a {
-    std::iter::successors(arm, |&id| plan.region(plan.arm(id).region).arm)
-        .map(|id| plan.arm(id).region)
 }
 
 fn ops<'a>(plan: &'a Plan, code: Code) -> impl Iterator<Item = Instruction> + 'a {

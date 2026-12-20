@@ -1,8 +1,5 @@
 //! Interval timers (`after` / `every`, gated and keyed) settled inside each core turn.
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 
 const FRAME_MS: f64 = 1000.0 / 60.0;
 
@@ -12,25 +9,6 @@ pub(super) fn row_interval(row: &exact_plan::TimersRow) -> f64 {
         FRAME_MS
     } else {
         row.interval_ms as f64
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TimerKey {
-    Str(String),
-    Num(u64),
-    Bool(bool),
-}
-
-impl TimerKey {
-    fn from_value(v: &Value) -> Option<Self> {
-        match v {
-            Value::Number(n) if n.is_finite() => {
-                Some(Self::Num((if *n == 0.0 { 0.0 } else { *n }).to_bits()))
-            }
-            Value::Bool(b) => Some(Self::Bool(*b)),
-            other => other.as_str().map(|s| Self::Str(s.to_owned())),
-        }
     }
 }
 
@@ -46,7 +24,7 @@ pub(super) struct TimerSlot {
     gate: Vec<Step>,
     key: Vec<Step>,
     pub(super) armed: bool,
-    pub(super) current_key: Option<TimerKey>,
+    pub(super) current_key: Option<Value>,
     pub(super) next_ms: f64,
     /// Virtual-frame anchor and beat counter (`k >= 1`) for `every(frame)` timers.
     pub(super) frame_base: f64,
@@ -60,10 +38,9 @@ pub(super) struct TimerSlot {
 pub(super) struct TimerUpdate {
     index: usize,
     armed: bool,
-    key: Option<TimerKey>,
+    key: Option<Value>,
     next_ms: f64,
     frame_base: f64,
-    frame_k: u64,
 }
 
 pub(super) fn init<const DATA: bool>(
@@ -77,21 +54,18 @@ pub(super) fn init<const DATA: bool>(
     }
     let now = state.now_ms;
     let mut slots = Vec::with_capacity(p.timers.len());
+    let expression = |enabled, code| {
+        if enabled {
+            lower(&p.code_at(code))
+        } else {
+            Ok(Vec::new())
+        }
+    };
     for row in &p.timers {
-        let gate = if row.gated {
-            lower(p.code(row.gate))?
-        } else {
-            Vec::new()
-        };
-        let key = if row.keyed {
-            lower(p.code(row.key))?
-        } else {
-            Vec::new()
-        };
         let immediate = !(row.gated || row.keyed || row.change);
         slots.push(TimerSlot {
-            gate,
-            key,
+            gate: expression(row.gated, row.gate)?,
+            key: expression(row.keyed, row.key)?,
             armed: immediate,
             current_key: None,
             next_ms: if immediate {
@@ -130,29 +104,35 @@ pub(super) fn gate_step<const DATA: bool>(
     }
     let run = state.run.ok_or(ActionError::MissingRouter)?;
     let mut updates = Vec::new();
+    let mut scope = None;
     for (i, (row, slot)) in p.timers.iter().zip(&state.timers).enumerate() {
         if !(row.gated || row.keyed) {
             continue;
         }
-        let mut scope = Image::<DATA>::new(state, changes);
-        scope.questions = questions;
-        let on = if row.gated {
-            run(&slot.gate, p, &mut scope).map_err(ActionError::Trap)? == Value::Bool(true)
-        } else {
-            true
-        };
+        let scope = scope.get_or_insert_with(|| {
+            let mut s = Image::<DATA>::new(state, changes);
+            s.questions = questions;
+            s
+        });
+        let on = !row.gated
+            || run(&slot.gate, p, scope).map_err(ActionError::Trap)? == Value::Bool(true);
         let key = if row.keyed && on {
-            let value = run(&slot.key, p, &mut scope).map_err(ActionError::Trap)?;
-            Some(TimerKey::from_value(&value).ok_or_else(|| {
-                ActionError::Trap(if matches!(value, Value::Number(_)) {
-                    Trap::NonFiniteKey { pc: 0 }
-                } else {
-                    Trap::TypeMismatch {
+            // Scalar equality treats signed zeros alike and compares text by bytes.
+            let value = run(&slot.key, p, scope).map_err(ActionError::Trap)?;
+            match value {
+                Value::Number(n) if !n.is_finite() => {
+                    return Err(ActionError::Trap(Trap::NonFiniteKey { pc: 0 }));
+                }
+                Value::Number(_) | Value::Bool(_) | Value::HeapStr(_) | Value::InlineStr(_) => {
+                    Some(value)
+                }
+                _ => {
+                    return Err(ActionError::Trap(Trap::TypeMismatch {
                         pc: 0,
                         op: Opcode::Return,
-                    }
-                })
-            })?)
+                    }))
+                }
+            }
         } else {
             None
         };
@@ -168,10 +148,33 @@ pub(super) fn gate_step<const DATA: bool>(
                 } else if row.frame {
                     virtual_frame(now_ms, 1)
                 } else {
-                    now_ms + row_interval(row)
+                    let interval = row_interval(row);
+                    #[cfg(not(exact_literal_timers))]
+                    let interval = if row.interval_ms == 0 {
+                        let code = p
+                            .delay_for_timer(exact_plan::TimersId(i as u32))
+                            .ok_or(ActionError::TaskInterval)?;
+                        let delay = state
+                            .bodies
+                            .resolve(p, code)
+                            .map_err(|_| ActionError::Trap(Trap::Malformed { pc: 0 }))?;
+                        let Value::Number(ms) = run(&delay, p, scope).map_err(ActionError::Trap)?
+                        else {
+                            return Err(ActionError::TaskInterval);
+                        };
+                        if !ms.is_finite()
+                            || !(1.0..=u32::MAX as f64).contains(&ms)
+                            || ms != crate::vocab::float::floor(ms)
+                        {
+                            return Err(ActionError::TaskInterval);
+                        }
+                        ms
+                    } else {
+                        interval
+                    };
+                    now_ms + interval
                 },
                 frame_base: now_ms,
-                frame_k: 1,
             });
         }
     }
@@ -185,7 +188,7 @@ pub(super) fn apply(timers: &mut [TimerSlot], updates: Vec<TimerUpdate>) {
         slot.current_key = u.key;
         slot.next_ms = u.next_ms;
         slot.frame_base = u.frame_base;
-        slot.frame_k = u.frame_k;
+        slot.frame_k = 1;
         slot.rearmed_live = false;
     }
 }
@@ -205,17 +208,8 @@ pub(super) fn due(timers: &[TimerSlot], plan: &Plan, pending: bool) -> Option<(f
 }
 
 /// The first beat of a timer's phase (`beat + k * interval`) strictly after `t` and `beat`.
-#[cfg(not(exact_core_no_std))]
-fn floor_f64(x: f64) -> f64 {
-    x.floor()
-}
-#[cfg(exact_core_no_std)]
-fn floor_f64(x: f64) -> f64 {
-    libm::floor(x)
-}
-
 pub(super) fn beat_after(beat: f64, interval: f64, t: f64) -> f64 {
-    let mut k = (floor_f64((t - beat) / interval) + 1.0).max(1.0);
+    let mut k = (crate::vocab::float::floor((t - beat) / interval) + 1.0).max(1.0);
     while k > 1.0 && beat + (k - 1.0) * interval > t {
         k -= 1.0;
     }
@@ -240,39 +234,30 @@ pub(super) fn step<const DATA: bool, const SELECT: u32>(
         row_interval(row),
         row.action,
     );
-    let (nominal, old_key, old_change_key, frame_base, frame_k) = {
-        let state = session.state.as_ref().ok_or(ActionError::MissingRouter)?;
-        let slot = &state.timers[index];
-        (
-            slot.next_ms,
-            slot.current_key.clone(),
-            state.change_key,
-            slot.frame_base,
-            slot.frame_k,
-        )
-    };
-    let next_k = frame_k.saturating_add(1);
+    let state = session.state.as_mut().ok_or(ActionError::MissingRouter)?;
+    let slot = &mut state.timers[index];
+    let nominal = slot.next_ms;
+    let old_key = slot.current_key.clone();
+    let old_change_key = state.change_key;
+    let next_k = slot.frame_k.saturating_add(1);
     let next_ms = if once {
         f64::INFINITY
     } else if live {
         beat_after(nominal, interval, session.now_ms.max(cutoff))
     } else if is_frame {
-        virtual_frame(frame_base, next_k)
+        virtual_frame(slot.frame_base, next_k)
     } else {
         nominal + interval
     };
     if !once && (!next_ms.is_finite() || next_ms <= nominal) {
         return Err(ActionError::ClockOutOfRange);
     }
-    {
-        let state = session.state.as_mut().ok_or(ActionError::MissingRouter)?;
-        state.timers[index].next_ms = next_ms;
-        if is_frame && !live {
-            state.timers[index].frame_k = next_k;
-        }
-        state.timers[index].rearmed_live = false;
-        state.change_key = Some(nominal);
+    slot.next_ms = next_ms;
+    if is_frame && !live {
+        slot.frame_k = next_k;
     }
+    slot.rearmed_live = false;
+    state.change_key = Some(nominal);
     let result = session.invoke(action, &[], Context::default(), |_, _| Ok(()));
     if let Some(state) = session.state.as_mut() {
         state.change_key = old_change_key;
@@ -312,203 +297,4 @@ pub(super) fn reschedule_live(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{boot_linked, Constraints, PlanRef, DYNAMIC};
-
-    #[test]
-    fn frame_timer_uses_frame_interval_across_init_gate_step_and_live_reschedule() {
-        let compiled = contract::compile(
-            r#"component App
-  state ticks = 0
-  state active = false
-  action tick
-    ticks = ticks + 1
-  action enable
-    active = true
-  task pulse mount
-    every(100, tick)
-  task gated when active
-    every(100, tick)
-  view
-    text `${ticks.toString()}`
-"#,
-        )
-        .unwrap();
-        let plan = Plan::decode(&compiled.encode()).unwrap();
-        let start_ms = 1_000.0;
-        let mut session = boot_linked::<true, { u32::MAX }>(
-            &plan,
-            1,
-            Constraints::new(320, 240),
-            "/",
-            start_ms,
-            DYNAMIC,
-        )
-        .unwrap();
-
-        // Frame-timer plan admission is gated separately; rewrite the booted rows to `every(frame)`
-        // (`frame = true`, `interval_ms = 0`) to exercise `init`, `gate_step`, `step`, and
-        // `reschedule_live_due` directly.
-        {
-            let p = PlanRef::make_mut(&mut session.plan);
-            for row in &mut p.timers {
-                row.frame = true;
-                row.interval_ms = 0;
-            }
-        }
-        {
-            let p = session.plan.clone();
-            let state = session.state.as_mut().unwrap();
-            let questions = BTreeMap::new();
-            init::<true>(&p, exact_core_eval::lower, state, &questions).unwrap();
-            assert!((state.timers[0].next_ms - (start_ms + FRAME_MS)).abs() < 1e-9);
-            assert!(!state.timers[1].armed);
-        }
-
-        let enable = session
-            .plan
-            .actions
-            .iter()
-            .position(|a| session.plan.str(a.name) == "enable")
-            .unwrap();
-        session.advance(5.0).unwrap();
-        session
-            .invoke(
-                exact_plan::ActionsId(enable as u32),
-                &[],
-                Context::default(),
-                |_, _| Ok(()),
-            )
-            .unwrap();
-        {
-            let state = session.state.as_ref().unwrap();
-            assert!(state.timers[1].armed);
-            assert!((state.timers[1].next_ms - (start_ms + 5.0 + FRAME_MS)).abs() < 1e-9);
-        }
-
-        let nominal = session.state.as_ref().unwrap().timers[0].next_ms;
-        session.advance(FRAME_MS).unwrap();
-        step(&mut session, 0, true, nominal).unwrap();
-        let after_step = session.state.as_ref().unwrap().timers[0].next_ms;
-        assert!(
-            (after_step - (nominal + FRAME_MS)).abs() < 1e-9,
-            "after_step={after_step}, expected={}",
-            nominal + FRAME_MS
-        );
-
-        let done = nominal + FRAME_MS * 1.5;
-        session.reschedule_live_due(crate::Due::Timer(0), nominal, done, nominal);
-        let state = session.state.as_ref().unwrap();
-        let rescheduled = state.timers[0].next_ms;
-        assert!(
-            (rescheduled - (nominal + 2.0 * FRAME_MS)).abs() < 1e-9,
-            "rescheduled={rescheduled}, expected={}",
-            nominal + 2.0 * FRAME_MS
-        );
-        assert_eq!(
-            due(&state.timers[..1], &session.plan, false),
-            Some((rescheduled, 0))
-        );
-    }
-
-    #[test]
-    fn virtual_frame_hits_exact_100ms_and_1000ms_boundaries_matching_lean() {
-        // Lean `virtualFrame base k = base + k * 1000 / 60`: 6 virtual frames land at exact
-        // `base + 100.0 ms` and 60 virtual frames land at exact `base + 1000.0 ms`, with zero
-        // accumulated drift unlike repeated `+= 1000.0 / 60.0` (`LLP 1258.003` D3).
-        assert_eq!(virtual_frame(0.0, 6), 100.0);
-        assert_eq!(virtual_frame(0.0, 60), 1000.0);
-        assert_eq!(virtual_frame(125.0, 6), 225.0);
-        assert_eq!(virtual_frame(125.0, 60), 1125.0);
-        assert!(virtual_frame(0.0, 1) > 16.666 && virtual_frame(0.0, 1) < 16.667);
-
-        // `every(frame)` shares the exact `100.0 ms` boundary with `after(100, stop)`, ordered
-        // by declaration order (`frame` at index 0 fires its 6th tick before `stop` at index 1
-        // closes its gate; matching `semantics/corpus/timers/frame-and-after.contract`).
-        let compiled = contract::compile(
-            r#"component App:
-  state running = true
-  state frames = 0
-  state log = ""
-  action tick:
-    frames = frames + 1
-  action stop:
-    running = false
-    log = `${frames}`
-  task f when running:
-    every(frame, tick)
-  task cutoff mount:
-    after(100, stop)
-  view:
-    text `${frames}:${log}` testId="out"
-"#,
-        )
-        .unwrap();
-        let plan = Plan::decode(&compiled.encode()).unwrap();
-        let mut session = boot_linked::<true, { u32::MAX }>(
-            &plan,
-            1,
-            Constraints::new(320, 240),
-            "/",
-            0.0,
-            DYNAMIC,
-        )
-        .unwrap();
-        let target = 250.0;
-        while let Some((at, _)) = session.due().filter(|(at, _)| *at <= target) {
-            let delta = (at - session.now()).max(0.0);
-            if delta > 0.0 {
-                session.advance(delta).unwrap();
-            }
-            session.run_due().unwrap();
-        }
-        let rem = (target - session.now()).max(0.0);
-        if rem > 0.0 {
-            session.advance(rem).unwrap();
-        }
-        assert_eq!(session.slot_by_name("frames"), Some(&Value::Number(6.0)));
-        assert_eq!(session.slot_by_name("log"), Some(&Value::str("6")));
-        assert_eq!(session.due(), None);
-    }
-
-    #[test]
-    fn reschedule_live_due_preserves_rekeyed_repeating_timer_phase() {
-        let compiled = contract::compile(
-            r#"component App
-  state phase = 0
-  action tick
-    phase = phase + 1
-  task pulse key=phase
-    every(1000, tick)
-  view
-    text `${phase.toString()}`
-"#,
-        )
-        .unwrap();
-        let plan = Plan::decode(&compiled.encode()).unwrap();
-        let mut session = boot_linked::<true, { u32::MAX }>(
-            &plan,
-            1,
-            Constraints::new(320, 240),
-            "/",
-            0.0,
-            DYNAMIC,
-        )
-        .unwrap();
-        assert_eq!(session.due(), Some((1000.0, crate::Due::Timer(0))));
-
-        // Fire the initial 1000ms deadline late at 1950ms; `tick` increments `phase`,
-        // re-keying `pulse` so its next beat must anchor at done + 1000 = 2950ms.
-        session.advance(1950.0).unwrap();
-        let _ = session.run_due_at(true, 1950.0).unwrap();
-        assert_eq!(session.due(), Some((2950.0, crate::Due::Timer(0))));
-
-        session.reschedule_live_due(crate::Due::Timer(0), 1000.0, 1950.0, 1950.0);
-        assert_eq!(
-            session.due(),
-            Some((2950.0, crate::Due::Timer(0))),
-            "re-keyed repeating timer must remain at done + interval (2950), not old phase beat_after (2000)"
-        );
-    }
-}
+mod tests;

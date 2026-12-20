@@ -18,13 +18,14 @@ impl IdentifierRows {
         Some((slot, id, &self.text[self.end(index)..end]))
     }
 
-    fn prefix(&self, count: usize) -> Self {
+    fn prefix(&self, count: usize, exact: bool) -> Self {
+        let text_end = self.end(count);
         let mut rows = Self {
-            entries: Vec::with_capacity(self.entries.len()),
-            text: String::with_capacity(self.text.len()),
+            entries: Vec::with_capacity(if exact { count } else { self.entries.len() }),
+            text: String::with_capacity(if exact { text_end } else { self.text.len() }),
         };
         rows.entries.extend_from_slice(&self.entries[..count]);
-        rows.text.push_str(&self.text[..self.end(count)]);
+        rows.text.push_str(&self.text[..text_end]);
         rows
     }
 }
@@ -57,7 +58,7 @@ impl Frame {
                 matching += 1;
                 return;
             }
-            let rows = changed.get_or_insert_with(|| old.prefix(matching));
+            let rows = changed.get_or_insert_with(|| old.prefix(matching, false));
             rows.text.push_str(name);
             rows.entries.push((slot, id, rows.text.len()));
         });
@@ -66,7 +67,7 @@ impl Frame {
         if let Some(rows) = changed {
             self.rows = Some(Arc::new(rows));
         } else if matching != old.entries.len() {
-            self.rows = (matching != 0).then(|| Arc::new(old.prefix(matching)));
+            self.rows = (matching != 0).then(|| Arc::new(old.prefix(matching, true)));
         } else if self.stamp.is_some_and(|s| s.0 == stamp.0) {
             return;
         }
@@ -84,22 +85,24 @@ pub unsafe extern "C" fn exact_worker_identifiers(
     receive: identifiers::Receive,
 ) -> *mut identifiers::Cursor {
     let s = &*raw.cast::<WorkerSession>();
-    let Some(names) = s.meta.0.lock().unwrap().appkit.visible.clone() else {
+    let Some((stamp, rows)) = s.frame_value(|frame| {
+        let current = cursor
+            .as_ref()
+            .is_some_and(|c| c.matches_stamp(frame.stamp));
+        (!current).then(|| (frame.stamp, frame.rows.clone()))
+    }) else {
         return cursor;
     };
     identifiers::read_test_identifiers(
-        |since, visit| {
-            if since == names.stamp {
-                return None;
-            }
-            if let Some(rows) = &names.rows {
+        |_, visit| {
+            if let Some(rows) = &rows {
                 let mut start = 0;
                 for &(slot, id, end) in &rows.entries {
                     visit(slot, id, &rows.text[start..end]);
                     start = end;
                 }
             }
-            names.stamp
+            stamp
         },
         cursor,
         ctx,

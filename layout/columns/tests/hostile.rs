@@ -233,7 +233,7 @@ fn a_container_that_stops_establishing_columns_drops_its_record() {
     assert_eq!(
         job.write(move |t| {
             let mut style = t.style(root).clone();
-            style.columns = None;
+            style.block = None;
             t.set_style(root, style);
         }),
         WriteDisposition::Applied

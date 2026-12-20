@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { expect } from 'bun:test';
+import { tool } from '../../../tools/browser/paths.mjs';
+import { staticPublication } from '../../serve/static-publication.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +25,179 @@ const read = page => page.evaluate(`(() => {
     view: ${button('route')}.textContent, value:+${button('value')}.textContent, position:${button('scroller')}.scrollTop};
 })()`);
 
+function workspaceTests(test, afterAll) {
+  let compiler;
+  const fixtures = [];
+  afterAll(() => Promise.all(fixtures.map(dir => rm(dir, {recursive:true, force:true}))));
+  async function publish(source, client_shell, refusal) {
+    compiler ??= tool(join(import.meta.dir, '../../..'), 'exact', ['-p', 'exact-cli', '--bin', 'exact']);
+    const dir = await mkdtemp(join(tmpdir(), 'exact-workspace-routes-'));
+    fixtures.push(dir);
+    const out = join(dir, 'site');
+    writeFileSync(join(dir, 'app.json'), JSON.stringify({app:{id:'dev.exact.workspace',name:'Workspace'},
+      web_routes:{reserved_literals:true,client_shell}}));
+    writeFileSync(join(dir, 'app.contract'), source);
+    for (const args of [['check','web','app.contract'],['--static-web','build','.','--out',out]]) {
+      const run = Bun.spawnSync([compiler,...args,'--json'], {cwd:dir});
+      expect(run.exitCode,run.stdout.toString()).toBe(refusal ? 1 : 0);
+      if (refusal) expect(run.stdout.toString()).toContain(refusal+' is reserved for studio');
+      else if (args[0]==='--static-web') writeFileSync(out+'.json',run.stdout);
+    }
+    return out;
+  }
+  for(const [label, literal, arg, refusal] of [
+    ['injected','studio','ws','/studio/search'],
+    ['small','1e-7','0.0000001','/1e-7/search'],
+    ['large','1000000000000000000000','1000000000000000000000'],
+    ['joined','studio','"stu" + "di" + "o"','/studio/search'],
+    ['taken','studio','"studio"','/studio/search'],
+    ['free','studio','"acme"'],
+    ['root'],
+    ['root-with-overlap'],
+  ]) test('named workspace path after expansion '+label, async () => {
+    const rows = literal ? `root "/"
+    studio "/${literal}/:id"
+    search "/:ws/search"` : `start "/start/here"
+    user "/:ws"
+    root "/"${label==='root-with-overlap'?'\n    studio "/studio/:id"\n    search "/:ws/search"':''}`;
+    const child = arg==='ws' ? `  provide:
+    ws = "studio"
+  view:
+    Child()
+component Child:
+  inject:
+    ws: string
+` : '';
+    const source = `routes nav:
+  ${rows}
+component App:
+${child}  view:
+    link href=${literal ? 'path("search", '+arg+')' : 'path("root")'}:
+      text "Open"
+`;
+    const out = await publish(source, false, refusal);
+    if (label === 'large') expect(readFileSync(join(out,'index.html'),'utf8')).toContain('href="/1e%2B21/search"');
+  });
+  test('workspace reservations survive direct entry, reload and history', async () => {
+    const source = `routes nav:
+  root "/"
+    pinned "/:scope/pair/us/east"
+    pair "/:scope/pair/:region/:zone"
+    studio "/studio/:id"
+    routine "/routines/:id"
+    search "/:ws/search"
+    home "/:ws"
+      reports "/:ws/studio/reports"
+      page "/:ws/studio/:id"
+        edit "/:ws/studio/:id/edit"
+component App:
+  state workspace = "acme"
+  state zone = "east"
+  action selectZone(value: string):
+    zone = value
+  action pin:
+    nav = push(nav, path("pair", "team", workspace, zone))
+  action change(value: string):
+    workspace = value
+  action follow(url: string):
+    nav = go(nav, url)
+  action find:
+    nav = push(nav, path("search", workspace))
+  action show:
+    nav = push(nav, path("reports", "acme"))
+  view:
+    main navigationKey=top(nav).id.toString() navigate=follow:
+      text top(nav).name testId="route"
+      text depth(nav).toString() testId="depth"
+      input value=workspace input=change aria-label="Workspace"
+      input value=zone input=selectZone aria-label="Zone"
+      button "Pin" press=pin
+      button "Search" press=find
+      button "Reports" press=show
+`;
+    const current = staticPublication(await publish(source, true));
+    const previousSource = once(source, '    studio "/studio/:id"', '');
+    let serve = staticPublication(await publish(previousSource, true));
+    const browser = await suiteBrowser('chromium');
+    const server = Bun.serve({hostname:'127.0.0.1',port:0, async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const {found,status} = await serve(path);
+      return new Response(found?.body, {status, headers:{'Content-Type':path.endsWith('.js')?'text/javascript':'text/html'}});
+    }});
+    try {
+      const page = await browser.newPage(), url = server.url;
+      const text = id => page.getByTestId(id).innerText();
+      const route = async name => {
+        await page.getByTestId('route').and(page.getByText(name,{exact:true})).waitFor();
+      };
+      await page.goto(new URL('/acme/studio/reports',url).href);
+      await route('reports');
+      await page.getByLabel('Workspace').fill('studio');
+      await page.getByRole('button',{name:'Search'}).click();
+      await route('search');
+      expect(new URL(page.url()).pathname).toBe('/studio/search');
+      expect(await text('depth')).toBe('4');
+      const scope = () => page.evaluate(() => navigation.currentEntry.getState().scope);
+      const previous = await scope();
+      serve = current;
+      await page.reload();
+      expect(await scope()).not.toBe(previous);
+      expect(await text('route')).toBe('studio');
+      expect(await text('depth')).toBe('2');
+      for (const [path,owner] of [['/%73tudio/search','studio'],['/acme/studio/%72eports','reports'],
+          ['/%2573tudio/search','search'],['/acme/studio/%2572eports','page']]) {
+        await page.goto(new URL(path,url).href);
+        await route(owner);
+        await page.reload();
+        await route(owner);
+      }
+      for (const [id,depth] of [['reports','3'],['42','4']]) {
+        await page.goto(new URL('/acme/studio/'+id+'/edit',url).href);
+        await route('edit');
+        expect(await text('depth')).toBe(depth);
+      }
+      await page.goto(new URL('/studio/search',url).href);
+      await route('studio');
+      const click = name => page.getByRole('button',{name}).click();
+      await click('Search');
+      await route('search');
+      expect(new URL(page.url()).pathname).toBe('/acme/search');
+      await click('Reports');
+      await route('reports');
+      await page.goBack();
+      await route('search');
+      await page.goBack();
+      await route('studio');
+      await page.goForward();
+      await route('search');
+      await page.goForward();
+      await route('reports');
+      for (const value of ['studio','routines']) {
+        await page.getByLabel('Workspace').fill(value);
+        await click('Search');
+        expect(await text('route')).toBe('reports');
+        expect(new URL(page.url()).pathname).toBe('/acme/studio/reports');
+      }
+      await page.getByLabel('Workspace').fill('%73tudio');
+      await click('Search');
+      await route('search');
+      expect(new URL(page.url()).pathname).toBe('/%2573tudio/search');
+      await page.getByLabel('Workspace').fill('us');
+      await click('Pin');
+      expect(await text('route')).toBe('search');
+      await page.getByLabel('Zone').fill('west');
+      await click('Pin');
+      await route('pair');
+      expect(new URL(page.url()).pathname).toBe('/team/pair/us/west');
+    } finally {
+      server.stop(true);
+      await browser.close();
+    }
+  }, 20000);
+}
+
 export function publicationScopeTests({ test, tab, afterAll }) {
+  workspaceTests(test, afterAll);
   let work, ready;
   async function publish() {
     work = await mkdtemp(join(tmpdir(), 'exact-publication-scope-'));

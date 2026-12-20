@@ -281,18 +281,7 @@ domReadyCb();
 if (!disconnected) throw new Error("Observer did not disconnect on DOMContentLoaded");
 console.log("OK");
 "#;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let out = Command::new("node")
-            .args(["--input-type=module", "-e", script])
-            .current_dir(&root)
-            .output()
-            .expect("node must run exact-stream verification");
-        assert!(
-            out.status.success(),
-            "exact-stream test failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        crate::sdui::tests::run(script);
     }
 
     #[test]

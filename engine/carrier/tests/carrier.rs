@@ -180,3 +180,54 @@ fn a_command_that_does_not_start_is_refused() {
         "{refused}"
     );
 }
+
+#[test]
+fn serve_on_reuses_buffers_across_shrinking_and_growing_replies() {
+    use exact_engine_carrier::serve_on;
+    let big = Value::list(vec![Value::str(&"x".repeat(4096))]).to_bytes();
+    let small = Value::list(vec![Value::Number(7.)]).to_bytes();
+    let mut input = String::new();
+    for (key, args) in [
+        (1u64, big.clone()),
+        (2u64, small.clone()),
+        (3u64, big.clone()),
+    ] {
+        let asked = Asked {
+            key,
+            source: "echo".into(),
+            args,
+        };
+        input.push_str(&serde_json::to_string(&asked).unwrap());
+        input.push('\n');
+    }
+    let mut out = Vec::new();
+    serve_on(Probe, std::io::Cursor::new(input.into_bytes()), &mut out);
+    let text = String::from_utf8(out).unwrap();
+    let answers: Vec<Answered> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix(MARK))
+        .map(|j| serde_json::from_str(j).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3);
+    assert_eq!(
+        answers[0],
+        Answered {
+            key: 1,
+            reply: Reply::Called(Ok(big.clone()))
+        }
+    );
+    assert_eq!(
+        answers[1],
+        Answered {
+            key: 2,
+            reply: Reply::Called(Ok(small))
+        }
+    );
+    assert_eq!(
+        answers[2],
+        Answered {
+            key: 3,
+            reply: Reply::Called(Ok(big))
+        }
+    );
+}

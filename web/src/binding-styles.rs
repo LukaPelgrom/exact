@@ -4,11 +4,16 @@ use crate::{
     expr::Scope,
     mode::{self, Ink, Tuples},
     plan::Plan,
-    resource::{quote, shadow_binding},
+    projection::styles::{disposition, Disposition},
+    resource::quote,
 };
 use exact_kernel_style::{StyleId, StyleMask};
 use exact_plan::{BindingsId, BindingsRow};
 use std::collections::BTreeMap;
+
+fn shadow_binding(b: &BindingsRow) -> bool {
+    b.kind == exact_plan::BindingKind::Style && b.id == StyleId::BoxShadow as u16
+}
 
 pub(crate) fn live_choice(plan: &Plan, b: &BindingsRow) -> bool {
     b.kind == exact_plan::BindingKind::Style
@@ -16,10 +21,12 @@ pub(crate) fn live_choice(plan: &Plan, b: &BindingsRow) -> bool {
             Some(StyleId::PressColor | StyleId::PressBackgroundColor | StyleId::PressCursor) => {
                 crate::expr::constant(plan, b.expr, &Scope::default()).is_none()
             }
-            Some(StyleId::Filter) => crate::active::depends(plan, b.expr),
             Some(
                 StyleId::BoxShadow | StyleId::Animation | StyleId::ClipPath | StyleId::PressHaptic,
             ) => crate::active::reads_state(plan, b.expr),
+            Some(id) if matches!(disposition(id), Disposition::Print(_)) => {
+                crate::active::depends(plan, b.expr)
+            }
             _ => false,
         }
 }
@@ -48,6 +55,7 @@ pub(crate) fn numeric(b: &BindingsRow) -> Option<StyleId> {
             | FlexShrink
             | Order
             | Rotate
+            | LineHeight
             | FontSize
             | ColumnGap
             | RowGap
@@ -57,6 +65,15 @@ pub(crate) fn numeric(b: &BindingsRow) -> Option<StyleId> {
             | BorderRadiusBottomRight
             | Scale
             | Translate
+            | TransformOrigin
+            | AspectRatio
+            | X
+            | Y
+            | Rx
+            | Ry
+            | Cx
+            | Cy
+            | R
             | GridTemplateColumns
             | GridTemplateRows
     )
@@ -123,6 +140,9 @@ impl Site<'_> {
         if crate::mode::pin(b) || style == StyleId::RotateAxis {
             return Ok(());
         }
+        let mut style_scope = scope.clone();
+        style_scope.string_choices = true;
+        style_scope.optional_style = true;
         if let Some((selector, property)) = crate::projection::styles::part(style) {
             if live_choice(plan, b) {
                 let paint = BindingsRow {
@@ -130,9 +150,7 @@ impl Site<'_> {
                     ..*b
                 };
                 let attr = format!("data-exact-press-{}", b.id);
-                let mut choices = scope.clone();
-                choices.optional_style = true;
-                let (value, _) = crate::expr::finite(plan, b.expr, &choices, &mut |value| {
+                let (value, _) = crate::expr::finite(plan, b.expr, &style_scope, &mut |value| {
                     if matches!(value, exact_plan::Value::Option(None)) {
                         return Ok("null".into());
                     }
@@ -159,10 +177,9 @@ impl Site<'_> {
         }
         if tag == "pattern" && crate::projection::styles::pattern_length(style) {
             let row = style;
-            let mut length_scope = scope.clone();
-            length_scope.svg_length = Some(row);
+            style_scope.svg_length = Some(row);
             let name = crate::projection::styles::css_name(row);
-            let (length, _) = crate::expr::finite(plan, b.expr, &length_scope, &mut |value| {
+            let (length, _) = crate::expr::finite(plan, b.expr, &style_scope, &mut |value| {
                 let length = |tuple| {
                     let (style, _) = mode::read(plan, b, value, tuple)?;
                     if !style.mask.has(row) {
@@ -221,10 +238,8 @@ impl Site<'_> {
             declared.set(style);
             return Ok(());
         }
-        let link_color_fallback = |census: &mut Census,
-                                   styles: &mut Vec<String>,
-                                   link_ink: &mut Option<String>|
-         -> Result<(), String> {
+        let is_link_color = crate::resource::link_color(plan, b, tag);
+        if is_link_color && !b.written {
             let native = exact_plan::Value::str("LinkText");
             let (color, _) = mode::leaf(plan, b, &native, &[0].into(), census)?;
             let color = demand.color(plan, ink, color.text, None)?;
@@ -242,28 +257,26 @@ impl Site<'_> {
             *link_ink = Some(ink.clone());
             styles.push(ink);
             census.record(format!("binding {}", id.0), "script");
-            Ok(())
-        };
-        let is_link_color = crate::resource::link_color(plan, b, tag);
-        if is_link_color && !b.written {
-            return link_color_fallback(census, styles, link_ink);
+            return Ok(());
         }
-        let mut color_scope = scope.clone();
-        color_scope.numeric_style = numeric(b);
+        style_scope.numeric_style = numeric(b);
         let length = crate::bindings::length(b);
-        color_scope.string_choices = length || style == StyleId::BackgroundColor;
-        color_scope.optional_style = true;
-        color_scope.root_background = root_background && style == StyleId::BackgroundColor;
+        style_scope.root_background = root_background && style == StyleId::BackgroundColor;
         let icon_tint =
             matches!(tag, "svg" | "img") && style == StyleId::TextColor && !demand.resets;
-        color_scope.swatch =
-            (!document_root && (style == StyleId::BackgroundColor || icon_tint)).then_some(style);
+        style_scope.swatch = if is_link_color {
+            // A raw hex value must clear inherited theme ink just as a literal does.
+            Some((style, demand.color(plan, ink, String::new(), None)?))
+        } else {
+            (!document_root && (style == StyleId::BackgroundColor || icon_tint))
+                .then(|| (style, String::new()))
+        };
         let stops = if length {
             plan.facts
                 .length_stops
                 .get()
                 .unwrap_or(&census.length_stops)
-                .for_binding(plan, b.expr, color_scope.numeric_style.is_some())?
+                .for_binding(plan, b.expr, style_scope.numeric_style.is_some())?
         } else {
             None
         };
@@ -276,7 +289,7 @@ impl Site<'_> {
                 PaddingTop | PaddingRight | PaddingBottom | PaddingLeft
             )
         {
-            color_scope.numeric_style = Some(style);
+            style_scope.numeric_style = Some(style);
         }
         if plan.facts.motion.enabled()
             && matches!(
@@ -293,10 +306,12 @@ impl Site<'_> {
             }
         }
         let mut leaf = |value: &exact_plan::Value| {
-            // An absent property leaves the cascade alone, including for links and transforms.
-            if matches!(value, exact_plan::Value::Option(None)) {
-                return Ok(quote(""));
-            }
+            // A choice can carry its option on each arm. Only a present arm sets a style.
+            let value = match value {
+                exact_plan::Value::Option(None) => return Ok(quote("")),
+                exact_plan::Value::Option(Some(payload)) => payload.as_ref(),
+                value => value,
+            };
             if style == StyleId::LetterSpacing && value.as_str() == Some("normal") {
                 return Ok(quote("letter-spacing:normal;"));
             }
@@ -326,21 +341,10 @@ impl Site<'_> {
             crate::component_factories::dynamic_style(plan, b, scope, &mut leaf)?
         {
             dyn_css
-        } else if let Some(value) = (style == StyleId::Transition)
-            .then(|| crate::bindings::fixed_value(plan, b.expr))
-            .flatten()
-        {
-            leaf(&value)?
         } else if let Some(stops) = stops {
-            super::stops::print(plan, b.expr, &color_scope, &stops, &mut leaf)?
+            super::stops::print(plan, b.expr, &style_scope, &stops, &mut leaf)?
         } else {
-            match crate::expr::finite(plan, b.expr, &color_scope, &mut leaf) {
-                Ok((css, _)) => css,
-                Err(_) if is_link_color => {
-                    return link_color_fallback(census, styles, link_ink);
-                }
-                Err(err) => return Err(err),
-            }
+            crate::expr::finite(plan, b.expr, &style_scope, &mut leaf)?.0
         };
         if declares_defaults {
             declared.set(style);
@@ -354,7 +358,7 @@ impl Site<'_> {
                 }
             }
         }
-        if literal {
+        if literal && !crate::css_sheet::follows_animation(plan, node_site, style) {
             if census.paint.is_some() && (omitted_color || crate::paint_edit::eligible(b)) {
                 paint_parts.push((id.0 as usize, styles.len()));
             }

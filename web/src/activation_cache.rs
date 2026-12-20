@@ -9,8 +9,9 @@
 //! cache hits.
 
 use crate::census::Census;
-use crate::plan::Plan;
+use crate::plan::{Facts, Plan};
 use crate::projection::Page;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -31,7 +32,6 @@ pub(crate) struct ActivationInput {
     cold: crate::control::ColdControls,
     cold_control: Option<bool>,
     request_head_html: String,
-    request_head_count: usize,
     initial_read: bool,
     window_baked: bool,
     live_style_choice: bool,
@@ -65,10 +65,11 @@ pub(crate) struct ActivationOutput {
     deferred_href: bool,
     rebind_controls: bool,
     cold_control: Option<bool>,
-    startup_boundary: bool,
+    boot: crate::tx_lazy::Boot,
+    row_helpers: String,
     css_uses_delta: Vec<(usize, usize)>,
     // Census deltas
-    route_selectors: BTreeMap<(String, String), String>,
+    route_selectors: BTreeMap<(String, String), usize>,
     mode_css: BTreeMap<(String, usize), String>,
     emitted: BTreeMap<String, BTreeSet<&'static str>>,
     document_handlers: BTreeMap<String, BTreeSet<&'static str>>,
@@ -84,27 +85,36 @@ pub(crate) struct ActivationOutput {
     list_windows: crate::list_window::Selection,
     // Plan fact flags toggled during script generation
     expr_helpers: crate::expr::Helpers,
-    expr_finite: bool,
-    list_maximum: bool,
-    flat_view: bool,
-    view_each: bool,
-    covered_regions: bool,
-    member_collection: bool,
-    member_version: bool,
-    visit_resource_inputs: bool,
-    binding_graph: bool,
-    derive_cache: bool,
-    route_href_fact: bool,
-    fragment_href_fact: bool,
-    route_encode_fact: bool,
-    embed_non_doc_fact: bool,
-    dynamic_setter_fact: bool,
-    transition_css_fact: bool,
+    flags: ScriptFlags<bool>,
     local_insets_fact: u32,
-    container_units: bool,
-    emitted_press_haptic: bool,
-    scoped_dialog_fact: bool,
-    unscoped_dialog_fact: bool,
+}
+
+// Replay enables the flags captured for this script and preserves earlier selections.
+type ScriptFlags<T> = [T; 20];
+
+fn script_flags(facts: &Facts) -> ScriptFlags<&Cell<bool>> {
+    [
+        &facts.expr_finite,
+        &facts.list_maximum,
+        &facts.flat_view,
+        &facts.view_each,
+        &facts.covered_regions,
+        &facts.member_collection,
+        &facts.member_version,
+        &facts.visit_resource_inputs,
+        &facts.binding_graph,
+        &facts.derive_cache,
+        &facts.route_href,
+        &facts.fragment_href,
+        &facts.route_encode,
+        &facts.embed_non_doc,
+        &facts.dynamic_setter,
+        &facts.transition_css,
+        &facts.container_units,
+        &facts.emitted_press_haptic,
+        &facts.scoped_dialog,
+        &facts.unscoped_dialog,
+    ]
 }
 
 #[derive(Default)]
@@ -118,8 +128,7 @@ pub(crate) struct ActivationCache {
 
 impl ActivationCache {
     /// Whether `resource::script` can be safely memoized for this build mode.
-    /// Development / paint-edit / provenance / fragment-embed builds record per-document
-    /// mutable site maps (`census.sites`, `census.paint`, `census.styles`), so stay uncached.
+    /// Development builds collect inspector and edit records while emitting the view.
     pub(crate) fn eligible(plan: &Plan, census: &Census) -> bool {
         !census.development
             && census.paint.is_none()
@@ -146,7 +155,6 @@ impl ActivationCache {
             cold: page.cold,
             cold_control: page.cold_control,
             request_head_html: page.request_head.html.clone(),
-            request_head_count: page.request_head.html.len(),
             initial_read: page.initial_read,
             window_baked: page.window_baked,
             live_style_choice: plan.facts.live_style_choice,
@@ -171,21 +179,24 @@ impl ActivationCache {
     }
 
     pub(crate) fn run(plan: &Plan, page: &mut Page, census: &mut Census) -> Result<(), String> {
-        if !Self::eligible(plan, census) {
+        let Some(cache_rc) = Self::eligible(plan, census)
+            .then(|| census.activation_cache.clone())
+            .flatten()
+        else {
             return crate::resource::script(plan, page, census);
-        }
+        };
         let key = Self::key(plan, page, census);
-        let cached = census
-            .activation_cache
-            .as_ref()
-            .and_then(|c| c.borrow().entries.get(&key).cloned());
-        if let Some(output) = cached {
-            #[cfg(test)]
-            if let Some(c) = &census.activation_cache {
-                c.borrow_mut().hits += 1;
+        {
+            let cache = cache_rc.borrow();
+            if let Some(output) = cache.entries.get(&key) {
+                apply_output(plan, page, census, output);
+                drop(cache);
+                #[cfg(test)]
+                {
+                    cache_rc.borrow_mut().hits += 1;
+                }
+                return Ok(());
             }
-            apply_output(plan, page, census, &output);
-            return Ok(());
         }
         let prev_mode_css = census.mode_css.clone();
         let prev_emitted_handlers = census.emitted_handlers;
@@ -200,14 +211,12 @@ impl ActivationCache {
                 prev_emitted_handlers,
                 &prev_css_uses,
             );
-            if let Some(c) = &census.activation_cache {
-                let mut cache = c.borrow_mut();
-                #[cfg(test)]
-                {
-                    cache.misses += 1;
-                }
-                cache.entries.insert(key, output);
+            let mut cache = cache_rc.borrow_mut();
+            #[cfg(test)]
+            {
+                cache.misses += 1;
             }
+            cache.entries.insert(key, output);
         }
         Ok(())
     }
@@ -241,7 +250,8 @@ fn capture_output(
         deferred_href: page.deferred_href,
         rebind_controls: page.rebind_controls,
         cold_control: page.cold_control,
-        startup_boundary: page.startup_boundary,
+        boot: page.boot,
+        row_helpers: page.row_helpers.clone(),
         css_uses_delta: census.css_sheet.diff_uses(prev_css_uses),
         route_selectors: census.route_selectors.clone(),
         mode_css,
@@ -260,27 +270,8 @@ fn capture_output(
         row_tables: census.row_tables.clone(),
         list_windows: census.list_windows.clone(),
         expr_helpers: plan.facts.expr_helpers.get(),
-        expr_finite: plan.facts.expr_finite.get(),
-        list_maximum: plan.facts.list_maximum.get(),
-        flat_view: plan.facts.flat_view.get(),
-        view_each: plan.facts.view_each.get(),
-        covered_regions: plan.facts.covered_regions.get(),
-        member_collection: plan.facts.member_collection.get(),
-        member_version: plan.facts.member_version.get(),
-        visit_resource_inputs: plan.facts.visit_resource_inputs.get(),
-        binding_graph: plan.facts.binding_graph.get(),
-        derive_cache: plan.facts.derive_cache.get(),
-        route_href_fact: plan.facts.route_href.get(),
-        fragment_href_fact: plan.facts.fragment_href.get(),
-        route_encode_fact: plan.facts.route_encode.get(),
-        embed_non_doc_fact: plan.facts.embed_non_doc.get(),
-        dynamic_setter_fact: plan.facts.dynamic_setter.get(),
-        transition_css_fact: plan.facts.transition_css.get(),
+        flags: script_flags(&plan.facts).map(Cell::get),
         local_insets_fact: plan.facts.local_insets.get(),
-        container_units: plan.facts.container_units.get(),
-        emitted_press_haptic: plan.facts.emitted_press_haptic.get(),
-        scoped_dialog_fact: plan.facts.scoped_dialog.get(),
-        unscoped_dialog_fact: plan.facts.unscoped_dialog.get(),
     }
 }
 
@@ -299,27 +290,30 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
     page.deferred_href |= out.deferred_href;
     page.rebind_controls |= out.rebind_controls;
     page.cold_control = out.cold_control;
-    page.startup_boundary |= out.startup_boundary;
+    page.boot = out.boot;
+    page.row_helpers.clone_from(&out.row_helpers);
 
     for (k, v) in &out.route_selectors {
-        census.route_selectors.insert(k.clone(), v.clone());
+        if census.route_selectors.get(k) != Some(v) {
+            census.route_selectors.insert(k.clone(), *v);
+        }
     }
     for (k, v) in &out.mode_css {
-        census.mode_css.insert(k.clone(), v.clone());
+        if census.mode_css.get(k) != Some(v) {
+            census.mode_css.insert(k.clone(), v.clone());
+        }
     }
-    for (k, set) in &out.emitted {
-        census
-            .emitted
-            .entry(k.clone())
-            .or_default()
-            .extend(set.iter().copied());
-    }
-    for (k, set) in &out.document_handlers {
-        census
-            .document_handlers
-            .entry(k.clone())
-            .or_default()
-            .extend(set.iter().copied());
+    for (dst, src) in [
+        (&mut census.emitted, &out.emitted),
+        (&mut census.document_handlers, &out.document_handlers),
+    ] {
+        for (k, set) in src {
+            if let Some(s) = dst.get_mut(k) {
+                s.extend(set.iter().copied());
+            } else {
+                dst.insert(k.clone(), set.clone());
+            }
+        }
     }
     census.emitted_handlers += out.emitted_handlers;
     census.root_height |= out.root_height;
@@ -332,70 +326,16 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
     census.row_tables.extend(out.row_tables.iter().copied());
     census.list_windows.merge_from(&out.list_windows);
 
-    if out.emitted_press_haptic {
-        plan.facts.emitted_press_haptic.set(true);
-    }
-    plan.facts.expr_helpers.set(out.expr_helpers);
-    plan.facts
-        .expr_finite
-        .set(plan.facts.expr_finite.get() || out.expr_finite);
-    plan.facts
-        .list_maximum
-        .set(plan.facts.list_maximum.get() || out.list_maximum);
-    plan.facts
-        .flat_view
-        .set(plan.facts.flat_view.get() || out.flat_view);
-    plan.facts
-        .view_each
-        .set(plan.facts.view_each.get() || out.view_each);
-    plan.facts
-        .covered_regions
-        .set(plan.facts.covered_regions.get() || out.covered_regions);
-    plan.facts
-        .member_collection
-        .set(plan.facts.member_collection.get() || out.member_collection);
-    plan.facts
-        .member_version
-        .set(plan.facts.member_version.get() || out.member_version);
-    plan.facts
-        .visit_resource_inputs
-        .set(plan.facts.visit_resource_inputs.get() || out.visit_resource_inputs);
-    plan.facts
-        .binding_graph
-        .set(plan.facts.binding_graph.get() || out.binding_graph);
-    plan.facts
-        .derive_cache
-        .set(plan.facts.derive_cache.get() || out.derive_cache);
-    plan.facts
-        .route_href
-        .set(plan.facts.route_href.get() || out.route_href_fact);
-    plan.facts
-        .fragment_href
-        .set(plan.facts.fragment_href.get() || out.fragment_href_fact);
-    plan.facts
-        .route_encode
-        .set(plan.facts.route_encode.get() || out.route_encode_fact);
-    plan.facts
-        .embed_non_doc
-        .set(plan.facts.embed_non_doc.get() || out.embed_non_doc_fact);
-    plan.facts
-        .dynamic_setter
-        .set(plan.facts.dynamic_setter.get() || out.dynamic_setter_fact);
-    plan.facts
-        .transition_css
-        .set(plan.facts.transition_css.get() || out.transition_css_fact);
-    plan.facts
+    let facts = &plan.facts;
+    facts.expr_helpers.set(out.expr_helpers);
+    facts
         .local_insets
-        .set(plan.facts.local_insets.get() | out.local_insets_fact);
-    if out.container_units {
-        plan.facts.container_units.set(true);
+        .set(facts.local_insets.get() | out.local_insets_fact);
+    for (flag, enabled) in script_flags(facts).into_iter().zip(out.flags) {
+        if enabled {
+            flag.set(true);
+        }
     }
-    plan.facts
-        .scoped_dialog
-        .set(plan.facts.scoped_dialog.get() || out.scoped_dialog_fact);
-    plan.facts
-        .unscoped_dialog
-        .set(plan.facts.unscoped_dialog.get() || out.unscoped_dialog_fact);
 }
 
 /// Route-arm-keyed cache of pure `tx_split` / `release_single_session` plan facts so large
@@ -410,7 +350,8 @@ pub(crate) struct TxRouteFacts {
 
 #[derive(Default)]
 pub(crate) struct TxRouteCache {
-    by_arms: HashMap<(bool, Option<BTreeMap<u32, usize>>), TxRouteFacts>,
+    by_arms: [HashMap<BTreeMap<u32, usize>, TxRouteFacts>; 2],
+    without_arms: [Option<TxRouteFacts>; 2],
 }
 
 impl TxRouteCache {
@@ -423,12 +364,16 @@ impl TxRouteCache {
     where
         F: FnOnce() -> TxRouteFacts,
     {
-        let key = (tx_split, arms.cloned());
-        if let Some(hit) = self.by_arms.get(&key) {
+        let index = usize::from(tx_split);
+        let Some(arms) = arms else {
+            return self.without_arms[index].get_or_insert_with(compute).clone();
+        };
+        let entries = &mut self.by_arms[index];
+        if let Some(hit) = entries.get(arms) {
             return hit.clone();
         }
         let facts = compute();
-        self.by_arms.insert(key, facts.clone());
+        entries.insert(arms.clone(), facts.clone());
         facts
     }
 }
@@ -436,7 +381,7 @@ impl TxRouteCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{census::Census, drawing, plan::ConstantDerives, prepare_for, Build, ColdEntries};
+    use crate::{census::Census, drawing, plan::ConstantDerives, prepare_for, ColdEntries};
 
     #[test]
     fn seeded_activation_cache_tx_split_constant_derives_matches_uncached() {
@@ -510,43 +455,29 @@ mod tests {
         .unwrap();
         std::fs::write(app.join("app.contract"), &src).unwrap();
 
+        let prepare = |out: &str, census: &mut Census| {
+            prepare_for(
+                &crate::tests::options(&app, &dir.path().join(out)),
+                census,
+                None,
+                ColdEntries::Automatic,
+                drawing::Transport::Worker,
+                None,
+                &mut std::path::Path::canonicalize,
+            )
+            .unwrap()
+        };
         let mut c_on = Census::default();
-        let on = prepare_for(
-            &Build {
-                app: app.clone(),
-                out: dir.path().join("on"),
-                development: false,
-                fragment: None,
-            },
-            &mut c_on,
-            None,
-            ColdEntries::Automatic,
-            drawing::Transport::Worker,
-            None,
-            &mut std::path::Path::canonicalize,
-        )
-        .unwrap();
+        let on = prepare("on", &mut c_on);
 
         let mut c_off = Census::default();
         std::rc::Rc::get_mut(&mut c_off.publication_work)
             .unwrap()
             .disable_activation_cache = true;
-        let off = prepare_for(
-            &Build {
-                app,
-                out: dir.path().join("off"),
-                development: false,
-                fragment: None,
-            },
-            &mut c_off,
-            None,
-            ColdEntries::Automatic,
-            drawing::Transport::Worker,
-            None,
-            &mut std::path::Path::canonicalize,
-        )
-        .unwrap();
+        let off = prepare("off", &mut c_off);
 
+        assert_eq!(c_on.publication_work.row_label_scans.get(), 1);
+        assert_eq!(c_off.publication_work.row_label_scans.get(), 1);
         let cache = c_on.activation_cache.as_ref().unwrap().borrow();
         assert!(
             cache.hits >= 5,

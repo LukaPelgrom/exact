@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 /// Resolves a byte arena slice without overflow; invalid ranges name their repair.
 pub fn arena(frame: &Frame, range: ByteRange) -> Result<&[u8], String> {
+    arena_slice(&frame.bytes, range)
+}
+pub(crate) fn arena_slice(bytes: &[u8], range: ByteRange) -> Result<&[u8], String> {
     let start = range.offset as usize;
     let end = start
         .checked_add(range.length as usize)
         .ok_or("byte range overflow; fix: shorten the range")?;
-    frame
-        .bytes
+    bytes
         .get(start..end)
         .ok_or_else(|| "byte range outside arena; fix: append bytes before naming them".into())
 }
@@ -60,29 +62,35 @@ pub(crate) fn check_sampler(d: &SamplerDesc, anisotropy: u8) -> Result<(), Strin
 /// Pure and transactional: returns only this frame's changes, or its first indexed refusal.
 /// A rejected frame changes no resources. Pass reads include textures reached through bind groups.
 pub fn validate(frame: &Frame, table: &ResourceTable) -> Result<ResourceChanges, Refusal> {
-    let answer = validate_inner(
-        frame,
-        table,
-        #[cfg(test)]
-        false,
-        #[cfg(test)]
-        false,
-    );
+    let answer = run_validation(frame, table, &mut Portable);
     #[cfg(test)]
     kept::held_to_the_whole_check(frame, table, &answer);
     answer
 }
+fn run_validation<V: Validation>(
+    frame: &Frame,
+    table: &ResourceTable,
+    extension: &mut V,
+) -> Result<ResourceChanges, Refusal> {
+    validate_with(
+        frame,
+        table,
+        extension,
+        #[cfg(test)]
+        Seeds::default(),
+    )
+}
+#[cfg(test)]
 fn validate_inner(
     frame: &Frame,
     table: &ResourceTable,
-    #[cfg(test)] clone_retained: bool,
-    #[cfg(test)] skip_bounds: bool,
+    clone_retained: bool,
+    skip_bounds: bool,
 ) -> Result<ResourceChanges, Refusal> {
     validate_with(
         frame,
         table,
         &mut Portable,
-        #[cfg(test)]
         Seeds {
             clone_retained,
             skip_bounds,
@@ -108,13 +116,7 @@ pub fn validate_native(
     table: &ResourceTable,
     check: impl FnMut(&Command, ValidationView<'_, '_>) -> Result<(), String>,
 ) -> Result<ResourceChanges, Refusal> {
-    validate_with(
-        frame,
-        table,
-        &mut Native(check),
-        #[cfg(test)]
-        Seeds::default(),
-    )
+    run_validation(frame, table, &mut Native(check))
 }
 
 /// `validate_native` with every draw and every bind checked whole, as if no run had answered
@@ -125,26 +127,14 @@ pub fn validate_native_whole(
     table: &ResourceTable,
     check: impl FnMut(&Command, ValidationView<'_, '_>) -> Result<(), String>,
 ) -> Result<ResourceChanges, Refusal> {
-    validate_with(
-        frame,
-        table,
-        &mut Whole(Native(check)),
-        #[cfg(test)]
-        Seeds::default(),
-    )
+    run_validation(frame, table, &mut Whole(Native(check)))
 }
 
 /// `validate` with every draw and every bind checked whole, as if no run had answered one.
 /// Tests hold each frame's answer to it; a product has no use for it.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub fn validate_whole(frame: &Frame, table: &ResourceTable) -> Result<ResourceChanges, Refusal> {
-    validate_with(
-        frame,
-        table,
-        &mut Whole(Portable),
-        #[cfg(test)]
-        Seeds::default(),
-    )
+    run_validation(frame, table, &mut Whole(Portable))
 }
 
 trait Validation {
@@ -215,10 +205,12 @@ fn validate_with<V: Validation>(
         frame,
         pass: None,
         pass_extent: None,
-        pass_reads: BTreeSet::new(),
+        pass_reads: SmallHandleSet::default(),
         pipeline: None,
-        groups: BTreeMap::new(),
-        vertices: BTreeSet::new(),
+        groups: [None; 8],
+        groups_extra: BTreeMap::new(),
+        vertex_mask: 0,
+        vertices_extra: BTreeSet::new(),
         indexed: None,
         constant: false,
         run: [None; 2],
@@ -255,29 +247,78 @@ fn validate_with<V: Validation>(
             });
         }
     }
-    if v.pass.is_some() {
+    if let Some(reason) = v
+        .pass
+        .map(|_| "unclosed pass; fix: append EndRenderPass")
+        .or_else(|| {
+            v.compute_pass
+                .map(|_| "unclosed compute pass; fix: append EndComputePass")
+        })
+    {
         return Err(Refusal {
             command_index: frame.commands.len() as u32,
-            reason: "unclosed pass; fix: append EndRenderPass".into(),
-        });
-    }
-    if v.compute_pass.is_some() {
-        return Err(Refusal {
-            command_index: frame.commands.len() as u32,
-            reason: "unclosed compute pass; fix: append EndComputePass".into(),
+            reason: reason.into(),
         });
     }
     Ok(v.table.changes)
 }
+pub(crate) struct SmallHandleSet<T: Copy + Ord> {
+    inline: [Option<T>; 8],
+    len: usize,
+    extra: BTreeSet<T>,
+}
+
+impl<T: Copy + Ord> Default for SmallHandleSet<T> {
+    fn default() -> Self {
+        Self {
+            inline: [None; 8],
+            len: 0,
+            extra: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T: Copy + Ord> SmallHandleSet<T> {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        if self.inline[..self.len].contains(&Some(value)) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = Some(value);
+            self.len += 1;
+            true
+        } else {
+            self.extra.insert(value)
+        }
+    }
+
+    pub(crate) fn contains(&self, value: &T) -> bool {
+        self.inline[..self.len].contains(&Some(*value))
+            || (self.len == self.inline.len() && self.extra.contains(value))
+    }
+    pub(crate) fn any(&self, mut pred: impl FnMut(&T) -> bool) -> bool {
+        self.inline[..self.len].iter().flatten().any(&mut pred)
+            || (self.len == self.inline.len() && self.extra.iter().any(pred))
+    }
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        if !self.extra.is_empty() {
+            self.extra.clear();
+        }
+    }
+}
+
 pub(crate) struct Validator<'a> {
     pub(crate) table: TableView<'a>,
     pub(crate) frame: &'a Frame,
     pass: Option<&'a PassDesc>,
     pub(crate) pass_extent: Option<Size>,
-    pass_reads: BTreeSet<Handle<Texture>>,
+    pub(crate) pass_reads: SmallHandleSet<Handle<Texture>>,
     pipeline: Option<(Handle<RenderPipeline>, Arc<PipelineDesc>)>,
-    groups: BTreeMap<u32, Handle<BindGroup>>,
-    vertices: BTreeSet<u32>,
+    groups: [Option<Handle<BindGroup>>; 8],
+    groups_extra: BTreeMap<u32, Handle<BindGroup>>,
+    vertex_mask: u64,
+    vertices_extra: BTreeSet<u32>,
     indexed: Option<IndexFormat>,
     /// Whether this pass has set its blend constant; a pass begins with none.
     constant: bool,
@@ -307,46 +348,40 @@ impl<'a> ValidationView<'a, '_> {
         self.0.table.texture(h)
     }
     pub fn attachment(&self, view: &Handle<TextureView>) -> Result<&'a TextureDesc, String> {
-        self.texture(&self.0.table.view(view)?)
+        self.0.table.view_info(view).map(|(.., d)| d)
     }
     pub fn attachment_size(&self, view: &Handle<TextureView>) -> Result<Size, String> {
-        let (tex, base_mip, _) = self.0.table.view_mip(view)?;
-        let d = self.texture(&tex)?;
-        Ok(Size {
-            width: (d.size.width >> base_mip).max(1),
-            height: (d.size.height >> base_mip).max(1),
-        })
+        let (_, base_mip, _, _, d) = self.0.table.view_info(view)?;
+        Ok(d.size.mip(base_mip))
     }
     pub fn layout(
         &self,
         h: &Handle<PipelineLayout>,
     ) -> Result<&'a [Handle<BindGroupLayout>], String> {
-        match self.0.table.get(Kind::PipelineLayout, h)? {
-            Live::PipelineLayout(groups) => Ok(groups),
-            _ => unreachable!(),
-        }
+        let Live::PipelineLayout(g) = self.0.table.get(Kind::PipelineLayout, h)? else {
+            unreachable!()
+        };
+        Ok(g)
     }
     pub fn bindings(&self, h: &Handle<BindGroupLayout>) -> Result<&'a [BindingLayout], String> {
-        match self.0.table.get(Kind::BindGroupLayout, h)? {
-            Live::Layout(_, declared) => Ok(declared),
-            _ => unreachable!(),
-        }
+        Ok(&self.0.table.binding_layout(h)?.declared)
     }
     pub fn group(&self, slot: u32) -> Result<&'a [Binding], String> {
-        match self.0.table.get(Kind::BindGroup, &self.0.groups[&slot])? {
-            Live::Group(_, entries) => Ok(entries),
-            _ => unreachable!(),
-        }
+        let group = self.0.bound_group(slot).expect("validated bind group");
+        let Live::Group(_, entries) = self.0.table.get(Kind::BindGroup, group)? else {
+            unreachable!()
+        };
+        Ok(entries)
     }
     pub fn compute_group(&self, slot: u32) -> Result<&'a [Binding], String> {
-        match self
+        let Live::Group(_, entries) = self
             .0
             .table
             .get(Kind::BindGroup, &self.0.compute_groups[&slot])?
-        {
-            Live::Group(_, entries) => Ok(entries),
-            _ => unreachable!(),
-        }
+        else {
+            unreachable!()
+        };
+        Ok(entries)
     }
     pub fn view_mip(
         &self,
@@ -364,6 +399,21 @@ impl<'a> ValidationView<'a, '_> {
 }
 
 impl<'a> Validator<'a> {
+    #[inline]
+    pub(crate) fn bound_group(&self, slot: u32) -> Option<&Handle<BindGroup>> {
+        self.groups
+            .get(slot as usize)
+            .map_or_else(|| self.groups_extra.get(&slot), Option::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn clear_pass_bindings(&mut self) {
+        self.groups = [None; 8];
+        self.groups_extra.clear();
+        self.vertex_mask = 0;
+        self.vertices_extra.clear();
+    }
+
     fn command<V: Validation>(&mut self, c: &'a Command) -> Result<(), String> {
         use Command::*;
         let in_pass = matches!(
@@ -409,21 +459,12 @@ impl<'a> Validator<'a> {
                 self.table.add(Kind::Sampler, h, Live::Sampler)?;
             }
             CreateShaderModule(h, source, requires) => {
-                require(
-                    self.table.capabilities.contains(*requires),
-                    "ungranted shader capability; fix: request required capabilities",
-                )?;
-                text(self.frame, *source)?;
-                self.table.add(Kind::ShaderModule, h, Live::Shader)?;
+                self.add_shader(h, Some(*source), *requires)?
             }
             #[cfg(not(target_arch = "wasm32"))]
             CreateBakedShaderModule(h, _, requires) => {
                 require(V::NATIVE, "baked shader module requires a native executor")?;
-                require(
-                    self.table.capabilities.contains(*requires),
-                    "ungranted shader capability; fix: request required capabilities",
-                )?;
-                self.table.add(Kind::ShaderModule, h, Live::Shader)?;
+                self.add_shader(h, None, *requires)?;
             }
             CreateBindGroupLayout(h, entries) => {
                 let mut layout = BTreeMap::new();
@@ -437,7 +478,10 @@ impl<'a> Validator<'a> {
                 self.table.add(
                     Kind::BindGroupLayout,
                     h,
-                    Live::Layout(layout, entries.clone()),
+                    Live::Layout(Box::new(table::IndexedLayout {
+                        kinds: layout,
+                        declared: entries.as_slice().into(),
+                    })),
                 )?;
             }
             CreateBindGroup(h, layout, entries) => self.create_bind_group(h, layout, entries)?,
@@ -448,7 +492,7 @@ impl<'a> Validator<'a> {
                 self.table.add(
                     Kind::PipelineLayout,
                     h,
-                    Live::PipelineLayout(groups.clone()),
+                    Live::PipelineLayout(Box::from(groups.as_slice())),
                 )?;
             }
             CreateRenderPipeline(h, d) => self.create_render_pipeline::<V>(h, d)?,
@@ -489,11 +533,15 @@ impl<'a> Validator<'a> {
                 }
             }
             SetBindGroup(slot, h) => {
-                if V::RUNS && self.groups.get(slot) == Some(h) {
+                if V::RUNS && self.bound_group(*slot) == Some(h) {
                     self.table.keep(1);
                 } else {
                     self.table.get(Kind::BindGroup, h)?;
-                    self.groups.insert(*slot, *h);
+                    if let Some(entry) = self.groups.get_mut(*slot as usize) {
+                        *entry = Some(*h);
+                    } else {
+                        self.groups_extra.insert(*slot, *h);
+                    }
                     self.forget(Changed::Group);
                 }
             }
@@ -503,7 +551,11 @@ impl<'a> Validator<'a> {
                     *s > 0 && o % 4 == 0,
                     "vertex buffer range; fix: supply aligned nonempty range",
                 )?;
-                self.vertices.insert(*slot);
+                if *slot < 64 {
+                    self.vertex_mask |= 1u64 << *slot;
+                } else {
+                    self.vertices_extra.insert(*slot);
+                }
             }
             SetIndexBuffer(h, f, o, s) => {
                 self.table.buffer(h, BufferUsage::INDEX, *o, *s)?;
@@ -517,14 +569,15 @@ impl<'a> Validator<'a> {
                 }
             }
             SetViewport(v) => {
+                let depth = v.min_depth.value();
                 require(
-                    [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth]
+                    [v.x, v.y, v.width, v.height]
                         .iter()
                         .all(|x| x.value().is_finite())
                         && v.width.value() > 0.
                         && v.height.value() > 0.
-                        && (0.0..=1.0).contains(&v.min_depth.value())
-                        && (v.min_depth.value()..=1.0).contains(&v.max_depth.value()),
+                        && (0.0..=1.0).contains(&depth)
+                        && (depth..=1.0).contains(&v.max_depth.value()),
                     "invalid viewport; fix: supply finite positive bounds and ordered depth",
                 )?;
             }
@@ -535,8 +588,7 @@ impl<'a> Validator<'a> {
                 )?;
                 if let Some(size) = self.pass_extent {
                     require(
-                        r.x.checked_add(r.width).is_some_and(|e| e <= size.width)
-                            && r.y.checked_add(r.height).is_some_and(|e| e <= size.height),
+                        commands::rect_fits(r.x, r.y, r.width, r.height, size),
                         "scissor exceeds attachment bounds; fix: clip scissor to attachment mip extent",
                     )?;
                 }
@@ -585,10 +637,7 @@ impl<'a> Validator<'a> {
                 x,
                 y,
             } => self.copy_texture(source, r, target, *x, *y)?,
-            ReadTexture {
-                texture: h,
-                into: _,
-            } => {
+            ReadTexture { texture: h, .. } => {
                 let d = self.table.texture(h)?;
                 require(
                     d.usage.contains(TextureUsage::COPY_SRC)
@@ -610,6 +659,21 @@ impl<'a> Validator<'a> {
             | ReadBuffer { .. } => self.compute_command(c)?,
         }
         Ok(())
+    }
+    fn add_shader(
+        &mut self,
+        h: &Handle<ShaderModule>,
+        source: Option<ByteRange>,
+        requires: Capabilities,
+    ) -> Result<(), String> {
+        require(
+            self.table.capabilities.contains(requires),
+            "ungranted shader capability; fix: request required capabilities",
+        )?;
+        if let Some(s) = source {
+            text(self.frame, s)?;
+        }
+        self.table.add(Kind::ShaderModule, h, Live::Shader)
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn samples<V: Validation>(&self, samples: SampleCount) -> Result<(), String> {
@@ -674,20 +738,24 @@ impl<'a> Validator<'a> {
             indexed || d.strip_index.is_none(),
             "strip index on nonindexed draw; fix: omit strip_index or use DrawIndexed",
         )?;
-        for slot in 0..d.vertices.len() {
-            require(
-                self.vertices.contains(&(slot as u32)),
-                "draw with missing vertex buffer; fix: bind every vertex layout",
-            )?;
-        }
+        let slots = d.vertices.len();
+        let mask = if slots < 64 {
+            (1u64 << slots) - 1
+        } else {
+            u64::MAX
+        };
+        require(
+            self.vertex_mask & mask == mask
+                && (64..slots).all(|s| self.vertices_extra.contains(&(s as u32))),
+            "draw with missing vertex buffer; fix: bind every vertex layout",
+        )?;
         let Live::PipelineLayout(layouts) = self.table.get(Kind::PipelineLayout, &d.layout)? else {
             unreachable!()
         };
         let pass = self.pass.ok_or("draw outside pass; fix: begin pass")?;
         for (slot, expected) in layouts.iter().enumerate() {
             let group = self
-                .groups
-                .get(&(slot as u32))
+                .bound_group(slot as u32)
                 .ok_or("missing bind group; fix: bind every pipeline group")?;
             let Live::Group(layout, entries) = self.table.get(Kind::BindGroup, group)? else {
                 unreachable!()
@@ -719,8 +787,7 @@ impl<'a> Validator<'a> {
             "pipeline target count; fix: match attachments",
         )?;
         for (a, t) in pass.colors.iter().zip(&d.targets) {
-            let h = self.table.view(&a.view)?;
-            let texture = self.table.texture(&h)?;
+            let (.., texture) = self.table.view_info(&a.view)?;
             require(
                 texture.format == t.format && texture.samples == d.samples,
                 "pipeline attachment mismatch; fix: match formats and samples",

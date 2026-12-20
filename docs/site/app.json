@@ -6,6 +6,11 @@
   "start_url": "/",
   "display": "standalone",
   "web_closure_limit": 4096,
+  "web_tooltips": {
+    "placement": "below",
+    "pointer_center_max_width": 160,
+    "viewport_inset": 8
+  },
   "data": [
     "markdown-ignore",
     "home-section",

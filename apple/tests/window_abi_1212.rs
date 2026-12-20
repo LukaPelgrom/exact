@@ -14,7 +14,7 @@ use exact_apple_session::{
     exact_snapshot_apply, exact_snapshot_create, exact_snapshot_entries, exact_snapshot_free,
     exact_snapshot_node, ContentOwnerId, OwnerSample, ScrollTerms,
 };
-use exact_scene::{Acknowledgement, Metrics};
+use exact_scene::{Acknowledgement, MeasureParagraph, MeasureRun, Metrics};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -27,6 +27,18 @@ unsafe extern "C" fn fixed_measure(
 ) {
     let w = (len as f32 * size * 0.5).min(width);
     *out = Metrics::new(w, size * 1.2, size * 0.8);
+}
+
+unsafe extern "C" fn styled_measure(
+    _runs: *const MeasureRun,
+    _count: usize,
+    _paragraph: *const MeasureParagraph,
+    bytes: *const u8,
+    len: usize,
+    width: f32,
+    out: *mut Metrics,
+) {
+    fixed_measure(bytes, len, 16.0, width, out);
 }
 
 struct WakeState {
@@ -55,6 +67,36 @@ fn hello_plan_bytes() -> Vec<u8> {
 
 #[test]
 fn exact_app_c_abi_raii_wake_drop_runs_exactly_once_on_success_and_error_1212_003() {
+    check_window_lifetime(exact_session_create_in_app, Some(fixed_measure));
+}
+
+#[test]
+fn styled_window_releases_the_wake_callback_once_on_failure_and_close() {
+    check_window_lifetime(
+        exact_apple_session::exact_session_create_styled_in_app,
+        styled_measure,
+    );
+}
+
+type Wake = Option<unsafe extern "C" fn(*mut c_void)>;
+type WindowConstructor<M> = unsafe extern "C" fn(
+    *mut c_void,
+    u64,
+    bool,
+    bool,
+    f32,
+    f32,
+    f32,
+    M,
+    *mut c_void,
+    *const u8,
+    usize,
+    *mut c_void,
+    Wake,
+    Wake,
+) -> *mut c_void;
+
+fn check_window_lifetime<M: Copy>(create: WindowConstructor<M>, measure: M) {
     let plan = hello_plan_bytes();
     unsafe {
         let app = exact_app_create(plan.as_ptr(), plan.len());
@@ -77,7 +119,7 @@ fn exact_app_c_abi_raii_wake_drop_runs_exactly_once_on_success_and_error_1212_00
             drops: err_drops.clone(),
         }))
         .cast::<c_void>();
-        let bad = exact_session_create_in_app(
+        let bad = create(
             ptr::null_mut(),
             1,
             true,
@@ -85,7 +127,7 @@ fn exact_app_c_abi_raii_wake_drop_runs_exactly_once_on_success_and_error_1212_00
             390.0,
             844.0,
             16.0,
-            Some(fixed_measure),
+            measure,
             ptr::null_mut(),
             ptr::null(),
             0,
@@ -113,7 +155,7 @@ fn exact_app_c_abi_raii_wake_drop_runs_exactly_once_on_success_and_error_1212_00
             drops: ok_drops.clone(),
         }))
         .cast::<c_void>();
-        let session = exact_session_create_in_app(
+        let session = create(
             app,
             2,
             true,
@@ -121,7 +163,7 @@ fn exact_app_c_abi_raii_wake_drop_runs_exactly_once_on_success_and_error_1212_00
             832.0,
             800.0,
             16.0,
-            Some(fixed_measure),
+            measure,
             ptr::null_mut(),
             b"/".as_ptr(),
             1,

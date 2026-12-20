@@ -63,17 +63,26 @@ extension SessionView {
     #if RESIDENT
       guard testIdentifiers.selected else { return }
     #endif
-    let cursor = exact_session_identifiers(
-      session, testIdentifiers.cursor, Unmanaged.passUnretained(self).toOpaque()
-    ) {
-      context, slot, id, bytes, count in
-      let host = Unmanaged<SessionView>.fromOpaque(context!).takeUnretainedValue()
-      host.receiveTestIdentifier(slot, id, bytes, count)
+    var state = (host: self, pending: [UInt32]())
+    let cursor = withUnsafeMutablePointer(to: &state) { ptr in
+      exact_session_identifiers(session, testIdentifiers.cursor, ptr) {
+        context, slot, id, bytes, count in
+        let state = context!.assumingMemoryBound(to: (host: SessionView, pending: [UInt32]).self)
+        state.pointee.host.receiveTestIdentifier(slot, id, bytes, count, &state.pointee.pending)
+      }
     }
     testIdentifiers.cursor = cursor
+    guard !state.pending.isEmpty else { return }
+    withHatchApply(self) {
+      for id in state.pending {
+        guard hatchSessionAlive(self, session) else { break }
+        updateTestIdentifier(id)
+      }
+    }
   }
   private func receiveTestIdentifier(
-    _ slot: UInt32, _ id: UInt32, _ bytes: UnsafePointer<UInt8>?, _ count: Int
+    _ slot: UInt32, _ id: UInt32, _ bytes: UnsafePointer<UInt8>?, _ count: Int,
+    _ pending: inout [UInt32]
   ) {
     let previous =
       bytes == nil
@@ -82,13 +91,13 @@ extension SessionView {
     if let previous, previous != id || bytes == nil, testIdentifiers.names[previous]?.slot == slot {
       testIdentifiers.names[previous] = nil
       testIdentifiers.clearMarker(previous)
-      updateTestIdentifier(previous)
+      if pending.last != previous { pending.append(previous) }
     }
     guard let bytes else { return }
     testIdentifiers.names[id] = (
       slot, String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
     )
-    updateTestIdentifier(id)
+    if pending.last != id { pending.append(id) }
   }
   private func isPublishedUntaggedContainer(_ view: UIView) -> Bool {
     guard let id = UInt32(exactly: view.tag), views[id] === view, let role = snapshot?.role(id)
@@ -163,8 +172,9 @@ func accessibilityContainerView(_ object: NSObject) -> UIView? {
   }
   return current as? UIView
 }
-@inline(__always)
-private func updateTabBarTestIdentifierHook<T: UIView>(_: T, _: UInt32, _: String?) {}
+private func updateTabBarTestIdentifierHook(_: some UIView, _: UInt32, _: String?) {}
+private func withHatchApply<R>(_: some UIView, _ body: () throws -> R) rethrows -> R { try body() }
+private func hatchSessionAlive(_: some UIView, _: UnsafeMutableRawPointer) -> Bool { true }
 @available(iOS 17.0, *)
 @MainActor
 @inline(__always)

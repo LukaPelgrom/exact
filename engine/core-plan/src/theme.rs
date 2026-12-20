@@ -1,10 +1,11 @@
-//! A theme's fixed colour entries, read where a text colour names one. Selected as a link,
-//! so a product whose plan has no theme links none of it.
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+//! Read theme entries for admission and mounting. A product without a theme omits the link.
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use exact_core::{scene_delta::Field, style_ir::StylePropId};
 use exact_plan::{Plan, Value};
+
+pub(crate) fn entry<'p>(p: &'p Plan, name: &str) -> Option<&'p exact_plan::ThemeRow> {
+    p.theme.iter().find(|r| p.str(r.name) == name)
+}
 
 fn is_hex(s: &str) -> bool {
     s.strip_prefix('#')
@@ -15,8 +16,7 @@ fn is_hex(s: &str) -> bool {
 /// literal or a `light-dark(#hex, #hex)` pair, as the current engine's row setter reads
 /// the name with the plan's theme bound.
 pub fn colour<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
-    fixed_colour(p, row)
+    fixed_colour(p, entry(p, name)?)
 }
 
 fn fixed_colour<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option<&'p str> {
@@ -33,7 +33,7 @@ fn fixed_colour<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option<&'p str> 
 /// A fixed `family` theme entry (`kind == 6`): its raw stack string when it varies by no axis
 /// and resolves to a declared stack in `plan.stacks`.
 pub fn family<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     if row.kind != 6 || row.slices.len != 0 || !p.str(row.role).is_empty() {
         return None;
     }
@@ -41,18 +41,21 @@ pub fn family<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
     font_family_stack(p, value).map(|_| value)
 }
 
-/// A fixed length (`kind == 1`) or number (`kind == 2`) theme entry whose value is a concrete
-/// literal (`px`, `rem`, `em`, `%`, or plain number, never `calc(...)` or another token).
+/// A number or length literal, including a single base name for the column reader.
 pub fn fixed_scalar<'p>(p: &'p Plan, name: &str) -> Option<(u8, &'p str)> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     match row.kind {
-        1 | 2 => Some((row.kind, fixed_style(p, row)?)),
+        1 | 2 => Some((row.kind, fixed_style(p, row, true)?)),
         _ => None,
     }
 }
 
 /// Non-colour values shared by product admission and the baked choice table.
-pub(crate) fn fixed_style<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option<&'p str> {
+pub(crate) fn fixed_style<'p>(
+    p: &'p Plan,
+    row: &exact_plan::ThemeRow,
+    allow_scale: bool,
+) -> Option<&'p str> {
     if row.slices.len != 0 || !p.str(row.role).is_empty() {
         return None;
     }
@@ -70,20 +73,18 @@ pub(crate) fn fixed_style<'p>(p: &'p Plan, row: &exact_plan::ThemeRow) -> Option
         3 if !value.is_empty() => return Some(value),
         _ => return None,
     };
-    number
-        .parse::<f32>()
-        .ok()
-        .filter(|n| n.is_finite())
-        .map(|_| value)
+    let literal = number.parse::<f32>().is_ok_and(f32::is_finite);
+    (literal || row.kind == 1 && allow_scale && crate::catalog::BASE_LENGTHS.contains(&value))
+        .then_some(value)
 }
 
 /// A fixed colour, length, number or box shadow.
 pub fn fixed_literal<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    let row = p.theme.iter().find(|r| p.str(r.name) == name)?;
+    let row = entry(p, name)?;
     if row.kind == 0 {
         fixed_colour(p, row)
     } else {
-        fixed_style(p, row)
+        fixed_style(p, row, true)
     }
 }
 
@@ -128,10 +129,7 @@ pub fn rows<const FULL: bool>(p: &Plan, rows: &mut [exact_core::keyed::tree::Nod
 
 /// Any theme entry's default value by name (colours, lengths, numbers, font families).
 pub fn any_token<'p>(p: &'p Plan, name: &str) -> Option<&'p str> {
-    p.theme
-        .iter()
-        .find(|r| p.str(r.name) == name)
-        .map(|r| p.str(r.value))
+    entry(p, name).map(|r| p.str(r.value))
 }
 
 /// Full theme link admitting all token kinds and axes for development/origin hosts.
@@ -343,7 +341,7 @@ pub(crate) fn dynamic_control_field(
     b: &exact_plan::BindingsRow,
 ) -> Option<exact_core::scene_delta::Field> {
     crate::code::Scan::default()
-        .literal(p.code(b.expr))
+        .literal(&p.code_at(b.expr))
         .is_err()
         .then_some(exact_core::scene_delta::Field::Column(
             crate::vocab::PropId::Type as u16,
@@ -357,7 +355,7 @@ pub(crate) fn dynamic_text_input_type(p: &Plan, b: &exact_plan::BindingsRow) -> 
     b.kind == exact_plan::BindingKind::Prop
         && b.id == crate::vocab::PropId::Type as u16
         && crate::code::Scan::default()
-            .literal(p.code(b.expr))
+            .literal(&p.code_at(b.expr))
             .is_err()
         && p.nodes.iter().any(|n| {
             n.node_type == crate::vocab::NodeType::TextInput as u8

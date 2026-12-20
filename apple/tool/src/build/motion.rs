@@ -17,7 +17,7 @@ pub(super) const MOTION_HOOKS: &str =
      @MainActor @inline(__always) func closeMotionHost(_ view: SessionView) { view.detachMotionHost() }\n";
 
 pub(super) fn presents_transforms(hooks: &SwiftHooks) -> bool {
-    hooks.gestures || hooks.transform || hooks.motion
+    hooks.gestures || hooks.transform || hooks.motion || hooks.hatches
 }
 
 pub(super) fn emit_effect_hooks(out: &mut String, hooks: &SwiftHooks) {

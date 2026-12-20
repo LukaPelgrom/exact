@@ -1,9 +1,9 @@
 //! @ref LLP 1043.000 §3 D1 — the restricted CSS Shapes value vocabulary.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// A CSS `<length-percentage>` in a `shape-outside` value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,8 +19,10 @@ impl ShapeLength {
         let (s, percent) = s.strip_suffix('%').map_or((s, false), |n| (n, true));
         let s = if percent {
             s
+        } else if s.len() >= 2 && s.as_bytes()[s.len() - 2..].eq_ignore_ascii_case(b"px") {
+            &s[..s.len() - 2]
         } else {
-            s.strip_suffix("px").unwrap_or(s)
+            s
         };
         // Rust's float parser also accepts inf/NaN; CSS numbers do not.
         if s.is_empty()
@@ -44,10 +46,14 @@ impl ShapeLength {
         }
     }
 
-    fn css(self) -> String {
+    fn write_css(self, out: &mut String) {
         match self {
-            Self::Px(n) => format!("{}px", exact_num::Shortest32(n)),
-            Self::Percent(n) => format!("{}%", exact_num::Shortest32(n)),
+            Self::Px(n) => {
+                let _ = write!(out, "{}px", exact_num::Shortest32(n));
+            }
+            Self::Percent(n) => {
+                let _ = write!(out, "{}%", exact_num::Shortest32(n));
+            }
         }
     }
 }
@@ -65,20 +71,22 @@ pub enum ShapeRadius {
 
 impl ShapeRadius {
     fn parse(s: &str) -> Option<Self> {
-        match s {
-            "closest-side" => Some(Self::Closest),
-            "farthest-side" => Some(Self::Farthest),
-            _ => ShapeLength::parse(s)
+        if s.eq_ignore_ascii_case("closest-side") {
+            Some(Self::Closest)
+        } else if s.eq_ignore_ascii_case("farthest-side") {
+            Some(Self::Farthest)
+        } else {
+            ShapeLength::parse(s)
                 .filter(|n| n.value() >= 0.0)
-                .map(Self::Length),
+                .map(Self::Length)
         }
     }
 
-    fn css(self) -> String {
+    fn write_css(self, out: &mut String) {
         match self {
-            Self::Length(n) => n.css(),
-            Self::Closest => "closest-side".into(),
-            Self::Farthest => "farthest-side".into(),
+            Self::Length(n) => n.write_css(out),
+            Self::Closest => out.push_str("closest-side"),
+            Self::Farthest => out.push_str("farthest-side"),
         }
     }
 }
@@ -135,8 +143,8 @@ pub(crate) struct CssShape {
 impl CssShape {
     /// Parse the supported CSS subset; unsupported syntax and nonfinite numbers fail.
     pub(crate) fn parse(input: &str) -> Option<Self> {
-        let input = input.trim().to_ascii_lowercase();
-        if input == "none" {
+        let input = input.trim();
+        if input.eq_ignore_ascii_case("none") {
             return Some(Self::default());
         }
         let (name, body) = input.split_once('(')?;
@@ -144,97 +152,117 @@ impl CssShape {
         if body.contains(['(', ')']) {
             return None;
         }
-        let tokens: Vec<_> = body.split_ascii_whitespace().collect();
-        let shape = match name {
-            "circle" | "ellipse" => {
-                let at = tokens
-                    .iter()
-                    .position(|t| *t == "at")
-                    .unwrap_or(tokens.len());
-                let position = if at == tokens.len() {
-                    center()
-                } else {
-                    match &tokens[at + 1..] {
-                        ["center"] => center(),
-                        [x, y] => [ShapeLength::parse(x)?, ShapeLength::parse(y)?],
-                        _ => return None,
-                    }
-                };
-                let radii = &tokens[..at];
-                if name == "circle" {
-                    let radius = match radii {
-                        [] => ShapeRadius::Closest,
-                        [r] => ShapeRadius::parse(r)?,
-                        _ => return None,
-                    };
-                    BasicShape::Circle { radius, position }
-                } else {
-                    let radii = match radii {
-                        [] => [ShapeRadius::Closest; 2],
-                        [x, y] => [ShapeRadius::parse(x)?, ShapeRadius::parse(y)?],
-                        _ => return None,
-                    };
-                    BasicShape::Ellipse { radii, position }
+        if name.eq_ignore_ascii_case("polygon") {
+            let mut points = Vec::new();
+            let mut evenodd = false;
+            for (i, part) in body.split(',').enumerate() {
+                let part = part.trim();
+                if i == 0
+                    && (part.eq_ignore_ascii_case("nonzero")
+                        || part.eq_ignore_ascii_case("evenodd"))
+                {
+                    evenodd = part.eq_ignore_ascii_case("evenodd");
+                    continue;
                 }
-            }
-            "inset" => {
-                let round = tokens
-                    .iter()
-                    .position(|t| *t == "round")
-                    .unwrap_or(tokens.len());
-                let radius = if round == tokens.len() {
-                    ShapeLength::Px(0.0)
-                } else {
-                    match &tokens[round + 1..] {
-                        [r] => ShapeLength::parse(r).filter(|r| r.value() >= 0.0)?,
-                        _ => return None,
-                    }
-                };
-                let values: Option<Vec<_>> = tokens[..round]
-                    .iter()
-                    .map(|v| ShapeLength::parse(v))
-                    .collect();
-                let values = values?;
-                let edges = match values.as_slice() {
-                    [a] => [*a; 4],
-                    [a, b] => [*a, *b, *a, *b],
-                    [a, b, c] => [*a, *b, *c, *b],
-                    [a, b, c, d] => [*a, *b, *c, *d],
-                    _ => return None,
-                };
-                BasicShape::Inset { edges, radius }
-            }
-            "polygon" => {
-                let mut points = Vec::new();
-                let mut evenodd = false;
-                for (i, part) in body.split(',').enumerate() {
-                    let part = part.trim();
-                    if i == 0 && matches!(part, "nonzero" | "evenodd") {
-                        evenodd = part == "evenodd";
-                        continue;
-                    }
-                    let mut xy = part.split_ascii_whitespace();
-                    let x = ShapeLength::parse(xy.next()?)?;
-                    let y = ShapeLength::parse(xy.next()?)?;
-                    if xy.next().is_some() || points.len() == 64 {
-                        return None;
-                    }
-                    points.push((x, y));
-                }
-                if points.is_empty() {
+                let mut xy = part.split_ascii_whitespace();
+                let x = ShapeLength::parse(xy.next()?)?;
+                let y = ShapeLength::parse(xy.next()?)?;
+                if xy.next().is_some() || points.len() == 64 {
                     return None;
                 }
-                BasicShape::Polygon {
+                points.push((x, y));
+            }
+            if points.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                geometry: BasicShape::Polygon {
                     points: points.into(),
                     evenodd,
-                }
+                },
+                position_written: false,
+            });
+        }
+        let mut tok_buf = [""; 8];
+        let mut ntok = 0usize;
+        for t in body.split_ascii_whitespace() {
+            if ntok == tok_buf.len() {
+                return None;
             }
-            _ => return None,
-        };
-        Some(Self {
-            geometry: shape,
-            position_written: tokens.contains(&"at"),
-        })
+            tok_buf[ntok] = t;
+            ntok += 1;
+        }
+        let tokens = &tok_buf[..ntok];
+        let is_circle = name.eq_ignore_ascii_case("circle");
+        if is_circle || name.eq_ignore_ascii_case("ellipse") {
+            let at = tokens
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("at"))
+                .unwrap_or(tokens.len());
+            let position = if at == tokens.len() {
+                center()
+            } else {
+                match &tokens[at + 1..] {
+                    [c] if c.eq_ignore_ascii_case("center") => center(),
+                    [x, y] => [ShapeLength::parse(x)?, ShapeLength::parse(y)?],
+                    _ => return None,
+                }
+            };
+            let radii = &tokens[..at];
+            let geometry = if is_circle {
+                let radius = match radii {
+                    [] => ShapeRadius::Closest,
+                    [r] => ShapeRadius::parse(r)?,
+                    _ => return None,
+                };
+                BasicShape::Circle { radius, position }
+            } else {
+                let radii = match radii {
+                    [] => [ShapeRadius::Closest; 2],
+                    [x, y] => [ShapeRadius::parse(x)?, ShapeRadius::parse(y)?],
+                    _ => return None,
+                };
+                BasicShape::Ellipse { radii, position }
+            };
+            return Some(Self {
+                geometry,
+                position_written: at < tokens.len(),
+            });
+        }
+        if name.eq_ignore_ascii_case("inset") {
+            let round = tokens
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("round"))
+                .unwrap_or(tokens.len());
+            let radius = if round == tokens.len() {
+                ShapeLength::Px(0.0)
+            } else {
+                match &tokens[round + 1..] {
+                    [r] => ShapeLength::parse(r).filter(|r| r.value() >= 0.0)?,
+                    _ => return None,
+                }
+            };
+            let edge_toks = &tokens[..round];
+            if edge_toks.is_empty() || edge_toks.len() > 4 {
+                return None;
+            }
+            let mut parsed = [ShapeLength::Px(0.0); 4];
+            for (slot, tok) in parsed.iter_mut().zip(edge_toks) {
+                *slot = ShapeLength::parse(tok)?;
+            }
+            let edges = match edge_toks.len() {
+                1 => [parsed[0]; 4],
+                2 => [parsed[0], parsed[1], parsed[0], parsed[1]],
+                3 => [parsed[0], parsed[1], parsed[2], parsed[1]],
+                4 => parsed,
+                _ => return None,
+            };
+            return Some(Self {
+                geometry: BasicShape::Inset { edges, radius },
+                position_written: false,
+            });
+        }
+        None
     }
 
     pub(crate) fn css(&self) -> String {
@@ -245,45 +273,61 @@ impl CssShape {
 impl BasicShape {
     /// Serialize a canonical value that parses back to this exact value.
     fn css(&self, write_position: bool) -> String {
-        let position_css = |[x, y]: &[ShapeLength; 2]| {
+        let write_pos = |out: &mut String, [x, y]: &[ShapeLength; 2]| {
             if write_position {
-                format!(" at {} {}", x.css(), y.css())
-            } else {
-                String::new()
+                out.push_str(" at ");
+                x.write_css(out);
+                out.push(' ');
+                y.write_css(out);
             }
         };
         match self {
-            BasicShape::None => "none".into(),
+            BasicShape::None => String::from("none"),
             BasicShape::Circle { radius, position } => {
-                format!("circle({}{})", radius.css(), position_css(position))
+                let mut out = String::with_capacity(32);
+                out.push_str("circle(");
+                radius.write_css(&mut out);
+                write_pos(&mut out, position);
+                out.push(')');
+                out
             }
-            BasicShape::Ellipse { radii, position } => format!(
-                "ellipse({} {}{})",
-                radii[0].css(),
-                radii[1].css(),
-                position_css(position)
-            ),
-            BasicShape::Inset { edges, radius } => format!(
-                "inset({} {} {} {} round {})",
-                edges[0].css(),
-                edges[1].css(),
-                edges[2].css(),
-                edges[3].css(),
-                radius.css()
-            ),
+            BasicShape::Ellipse { radii, position } => {
+                let mut out = String::with_capacity(40);
+                out.push_str("ellipse(");
+                radii[0].write_css(&mut out);
+                out.push(' ');
+                radii[1].write_css(&mut out);
+                write_pos(&mut out, position);
+                out.push(')');
+                out
+            }
+            BasicShape::Inset { edges, radius } => {
+                let mut out = String::with_capacity(48);
+                out.push_str("inset(");
+                edges[0].write_css(&mut out);
+                for edge in &edges[1..] {
+                    out.push(' ');
+                    edge.write_css(&mut out);
+                }
+                out.push_str(" round ");
+                radius.write_css(&mut out);
+                out.push(')');
+                out
+            }
             BasicShape::Polygon { points, evenodd } => {
-                let mut text = String::from(if *evenodd {
+                let mut text = String::with_capacity(18 + points.len() * 12);
+                text.push_str(if *evenodd {
                     "polygon(evenodd, "
                 } else {
                     "polygon("
                 });
-                for (i, (x, y)) in points.iter().enumerate() {
+                for (i, &(x, y)) in points.iter().enumerate() {
                     if i > 0 {
                         text.push_str(", ");
                     }
-                    text.push_str(&x.css());
+                    x.write_css(&mut text);
                     text.push(' ');
-                    text.push_str(&y.css());
+                    y.write_css(&mut text);
                 }
                 text.push(')');
                 text

@@ -16,7 +16,11 @@ pub(crate) fn retained(flat: bool) -> String {
     )
 }
 
-type StoredScripts = BTreeMap<String, ([String; 5], Option<bool>)>;
+#[derive(Clone, Default)]
+pub(crate) struct StoredScripts {
+    routes: BTreeMap<String, ([Arc<str>; 5], Option<crate::tab_keys::Script>)>,
+    parts: std::collections::BTreeSet<Arc<str>>,
+}
 
 #[derive(Clone)]
 pub(crate) enum EditScripts {
@@ -35,18 +39,35 @@ impl Default for EditScripts {
 }
 
 impl EditScripts {
-    pub fn route(&mut self, file: &str, parts: [&str; 5], tab_keys: Option<bool>) {
+    pub fn route(
+        &mut self,
+        file: &str,
+        parts: [&str; 5],
+        tab_keys: Option<crate::tab_keys::Script>,
+    ) {
         match self {
             Self::Store(scripts) => {
-                Arc::make_mut(scripts).insert(file.into(), (parts.map(str::to_owned), tab_keys));
+                let scripts = Arc::make_mut(scripts);
+                let parts = parts.map(|part| {
+                    if let Some(stored) = scripts.parts.get(part) {
+                        return stored.clone();
+                    }
+                    let stored = Arc::<str>::from(part);
+                    scripts.parts.insert(stored.clone());
+                    stored
+                });
+                scripts.routes.insert(file.into(), (parts, tab_keys));
             }
             Self::Compare {
                 installed,
                 seen,
                 bytes,
             } => {
-                let same = installed.get(file).is_some_and(|(old, keys)| {
-                    old.iter().zip(parts).all(|(old, part)| old == part) && *keys == tab_keys
+                let same = installed.routes.get(file).is_some_and(|(old, keys)| {
+                    old.iter()
+                        .zip(parts)
+                        .all(|(old, part)| old.as_ref() == part)
+                        && *keys == tab_keys
                 });
                 seen.insert(file.into(), same);
                 *bytes += parts.iter().map(|part| part.len()).sum::<usize>();
@@ -67,7 +88,9 @@ impl EditScripts {
 
     fn matches(&self, candidate: &Self) -> bool {
         match (self, candidate) {
-            (Self::Store(installed), Self::Store(candidate)) => installed == candidate,
+            (Self::Store(installed), Self::Store(candidate)) => {
+                installed.routes == candidate.routes
+            }
             (
                 Self::Store(installed),
                 Self::Compare {
@@ -77,7 +100,7 @@ impl EditScripts {
                 },
             ) => {
                 Arc::ptr_eq(installed, baseline)
-                    && seen.len() == installed.len()
+                    && seen.len() == installed.routes.len()
                     && seen.values().all(|same| *same)
             }
             _ => false,
@@ -88,11 +111,13 @@ impl EditScripts {
         match self {
             Self::Store(scripts) => {
                 let bytes = scripts
+                    .routes
                     .values()
                     .flat_map(|(parts, _)| parts)
-                    .map(String::len)
+                    .map(|part| part.len())
                     .sum();
-                (scripts.len(), bytes, bytes)
+                let stored = scripts.parts.iter().map(|part| part.len()).sum();
+                (scripts.routes.len(), bytes, stored)
             }
             Self::Compare { seen, bytes, .. } => (seen.len(), *bytes, 0),
         }
@@ -384,7 +409,7 @@ impl Design {
             None,
             crate::ColdEntries::Automatic,
             crate::drawing::Transport::Worker,
-            crate::Measure::ExactBrotli,
+            crate::Measure::RawOnly,
             &mut census,
         );
         if result.exit_code == 0 {

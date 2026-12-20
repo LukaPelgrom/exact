@@ -63,9 +63,7 @@ impl RotateAxis {
     }
 
     fn grammar(css: &str) -> Option<Self> {
-        let axis = rotate_grammar(css)
-            .map(|(axis, _)| axis)
-            .or_else(|| axis_only(css))?;
+        let axis = axis_only(css).or_else(|| rotate_grammar(css).map(|(axis, _)| axis))?;
         Some(Self(if axis[0] == 0.0 && axis[1] == 0.0 {
             [0.0, 0.0, 1.0]
         } else {
@@ -96,16 +94,29 @@ impl RotateAxis {
 
 /// An axis on its own: `x`, `y`, `z` or three numbers.
 fn axis_only(text: &str) -> Option<[f32; 3]> {
-    let words: Vec<&str> = text.split_ascii_whitespace().collect();
-    match words[..] {
-        [w] => match w.to_ascii_lowercase().as_str() {
-            "x" => Some([1.0, 0.0, 0.0]),
-            "y" => Some([0.0, 1.0, 0.0]),
-            "z" => Some([0.0, 0.0, 1.0]),
-            _ => None,
-        },
+    let mut words = [""; 3];
+    let mut len = 0usize;
+    for w in text.split_ascii_whitespace() {
+        if len == words.len() {
+            return None;
+        }
+        words[len] = w;
+        len += 1;
+    }
+    match &words[..len] {
+        [w] => {
+            if w.eq_ignore_ascii_case("x") {
+                Some([1.0, 0.0, 0.0])
+            } else if w.eq_ignore_ascii_case("y") {
+                Some([0.0, 1.0, 0.0])
+            } else if w.eq_ignore_ascii_case("z") {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                None
+            }
+        }
         [x, y, z] => {
-            let v = [x, y, z].map(exact_num::css_f32);
+            let v = [x, y, z].map(|s| exact_num::css_f32(s));
             let [Some(x), Some(y), Some(z)] = v else {
                 return None;
             };

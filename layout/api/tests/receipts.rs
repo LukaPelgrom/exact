@@ -46,6 +46,38 @@ fn transition(a: &FragmentArena, scene: &mut SceneModel, root: FragmentId) -> La
     assert_eq!(*scene, fresh_walk(a, root));
     receipt
 }
+
+#[test]
+fn small_receipt_operations_reserve_only_the_bytes_they_encode() {
+    let parent = Some((node(0), 0));
+    for kind in 0..3 {
+        let ops = (1..=128)
+            .map(|i| {
+                let key = (node(i), 0);
+                match kind {
+                    0 => ReceiptOp::Remove { key },
+                    1 => ReceiptOp::Reorder {
+                        key,
+                        ordinal: i as usize,
+                    },
+                    _ => ReceiptOp::Replace {
+                        key,
+                        parent,
+                        offset: point(i as i32),
+                    },
+                }
+            })
+            .collect();
+        let receipt = LayoutReceipt {
+            base_root: Some(FragmentId(1)),
+            new_root: FragmentId(2),
+            ops,
+        };
+        let bytes = receipt.to_bytes();
+        assert_eq!(bytes.capacity(), bytes.len(), "{:?}", receipt.ops[0]);
+    }
+}
+
 #[test]
 fn cached_root_return_removal_and_same_offset_reorder_refuse_seeded_receipts() {
     let a = FragmentArena::default();

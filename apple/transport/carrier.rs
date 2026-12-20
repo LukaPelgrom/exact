@@ -16,28 +16,121 @@ type Request = Work<Exchange>;
 pub extern "C" fn exact_carrier_body_ceiling() -> usize {
     BODY_CEILING
 }
-/// # Safety
-/// Session is exclusive; start takes ownership of each request and abort borrows its ticket.
-#[cfg(not(feature = "captured-carrier"))]
-#[no_mangle]
-pub unsafe extern "C" fn exact_carrier_poll(
-    raw: *mut c_void,
-    context: *mut c_void,
-    start: extern "C" fn(*mut c_void, *mut c_void),
-    abort: extern "C" fn(*mut c_void, u64),
-) {
-    let s = &mut *raw.cast::<Session>();
-    s.advance_live_clock();
-    let e = s
-        .engine()
-        .expect("transport session did not boot; recreate it with a valid plan");
-    for ticket in e.take_cancelled() {
-        abort(context, ticket);
-    }
-    for request in e.take_work() {
-        start(context, Box::into_raw(Box::new(request)).cast());
-    }
+
+// Ordinary and captured sessions have the same transport contract. Each archive
+// supplies its own session type and symbol names.
+macro_rules! session_transport {
+    ($prefix:literal, $session:ty, $vis:vis $poll:ident, $deliver:ident, $open_kept:ident, $take_kept:ident) => {
+        /// # Safety
+        /// Session is exclusive; start takes ownership of each request and abort borrows its ticket.
+        #[export_name = concat!($prefix, "carrier_poll")]
+        $vis unsafe extern "C" fn $poll(
+            raw: *mut c_void,
+            context: *mut c_void,
+            start: extern "C" fn(*mut c_void, *mut c_void),
+            abort: extern "C" fn(*mut c_void, u64),
+        ) {
+            let s = &mut *raw.cast::<$session>();
+            s.advance_live_clock();
+            let e = s
+                .engine()
+                .expect("transport session did not boot; recreate it with a valid plan");
+            for ticket in e.take_cancelled() {
+                abort(context, ticket);
+            }
+            for request in e.take_work() {
+                start(context, Box::into_raw(Box::new(request)).cast());
+            }
+        }
+        /// # Safety
+        /// Session is exclusive on its owner turn; request is live; reply transfers ownership.
+        #[export_name = concat!($prefix, "carrier_deliver")]
+        $vis unsafe extern "C" fn $deliver(
+            raw: *mut c_void,
+            request: *const c_void,
+            reply: *mut c_void,
+            len: *mut usize,
+        ) -> *const u8 {
+            let s = &mut *raw.cast::<$session>();
+            s.advance_live_clock();
+            let reply = *Box::from_raw(reply.cast::<Reply>());
+            let value = match s.engine() {
+                Ok(e) => format!(
+                    "{:?}",
+                    e.deliver(&(*request.cast::<Work<Exchange>>()).capability, reply)
+                ),
+                Err(e) => e,
+            };
+            let bytes = s.output(value);
+            *len = bytes.len();
+            bytes.as_ptr()
+        }
+        /// Open `session` at `url` seeded with an optional persisted `EXKP` kept-answers image
+        /// (`LLP 1240.002` D4). Falls back cleanly on corrupt/mismatched kept bytes.
+        ///
+        /// # Safety
+        /// `raw` is an exclusive `Session`; `url` and `kept` are readable for their lengths when non-null.
+        #[export_name = concat!($prefix, "carrier_open_kept")]
+        $vis unsafe extern "C" fn $open_kept(
+            raw: *mut c_void,
+            url: *const u8,
+            url_len: usize,
+            kept: *const u8,
+            kept_len: usize,
+        ) -> bool {
+            let s = &mut *raw.cast::<$session>();
+            let Ok(original) = std::str::from_utf8(if url.is_null() || url_len == 0 {
+                b"/"
+            } else {
+                slice::from_raw_parts(url, url_len)
+            }) else {
+                return false;
+            };
+            let kept_slice = if kept.is_null() || kept_len == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(kept, kept_len)
+            };
+            let settle = s.settler();
+            let stripped = exact_apple_session::strip_app_scheme(original);
+            let result = s.engine().and_then(|e| {
+                e.open_kept(&stripped, kept_slice)
+                    .map_err(|err| format!("unknown location {original}: {err:?}; open exact3:///"))?;
+                settle(e);
+                Ok(())
+            });
+            s.record(result)
+        }
+        /// Drain the updated `EXKP` kept-answers image from `session` if a committed turn changed a
+        /// `keep` resource (`LLP 1240.002` D4). Caller frees non-null result via `exact_carrier_free_bytes`.
+        ///
+        /// # Safety
+        /// `raw` is an exclusive `Session`; `len` is writable.
+        #[export_name = concat!($prefix, "carrier_take_kept")]
+        $vis unsafe extern "C" fn $take_kept(raw: *mut c_void, len: *mut usize) -> *const u8 {
+            let s = &mut *raw.cast::<$session>();
+            let Some(bytes) = s.engine().ok().and_then(|e| e.take_kept()) else {
+                *len = 0;
+                return ptr::null();
+            };
+            let mut boxed = bytes.into_boxed_slice();
+            *len = boxed.len();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+    };
 }
+
+#[cfg(not(feature = "captured-carrier"))]
+session_transport!(
+    "exact_", Session,
+    pub exact_carrier_poll,
+    exact_carrier_deliver,
+    exact_carrier_open_kept,
+    exact_carrier_take_kept
+);
+
 /// # Safety
 /// Request is an owned, unfreed Work from poll, with no remaining borrowers.
 #[no_mangle]
@@ -50,29 +143,29 @@ pub unsafe extern "C" fn exact_carrier_release(raw: *mut c_void) {
 pub unsafe extern "C" fn exact_carrier_ticket(raw: *const c_void) -> u64 {
     (*raw.cast::<Request>()).capability.info().ticket
 }
-macro_rules! bytes {
-    ($name:ident, $field:ident) => {
+macro_rules! request_bytes {
+    ($request:ty, $name:ident, $field:ident) => {
         /// # Safety
         /// Request is live; len is writable. Bytes are borrowed from the request.
         #[no_mangle]
         pub unsafe extern "C" fn $name(raw: *const c_void, len: *mut usize) -> *const u8 {
-            let value = &(*raw.cast::<Request>()).$field;
+            let value = &(*raw.cast::<$request>()).$field;
             *len = value.len();
             value.as_ptr()
         }
     };
 }
-bytes!(exact_carrier_url, url);
-bytes!(exact_carrier_method, method);
-bytes!(exact_carrier_request_body, body);
+request_bytes!(Request, exact_carrier_url, url);
+request_bytes!(Request, exact_carrier_method, method);
+request_bytes!(Request, exact_carrier_request_body, body);
 /// # Safety
 /// Request is live.
 #[no_mangle]
 pub unsafe extern "C" fn exact_carrier_header_count(raw: *const c_void) -> usize {
     (*raw.cast::<Request>()).headers.len()
 }
-macro_rules! header {
-    ($name:ident,$index:tt) => {
+macro_rules! request_header {
+    ($request:ty, $name:ident, $index:tt) => {
         /// # Safety
         /// Request is live; index is below header_count, len is writable.
         #[no_mangle]
@@ -81,14 +174,14 @@ macro_rules! header {
             index: usize,
             len: *mut usize,
         ) -> *const u8 {
-            let value = &(&(*raw.cast::<Request>()).headers)[index].$index;
+            let value = &(&(*raw.cast::<$request>()).headers)[index].$index;
             *len = value.len();
             value.as_ptr()
         }
     };
 }
-header!(exact_carrier_header_name, 0);
-header!(exact_carrier_header_value, 1);
+request_header!(Request, exact_carrier_header_name, 0);
+request_header!(Request, exact_carrier_header_value, 1);
 /// # Safety
 /// Transfer the result once to deliver.
 #[no_mangle]
@@ -140,86 +233,6 @@ pub unsafe extern "C" fn exact_carrier_failure(message: *const c_char, kind: u32
         message: CStr::from_ptr(message).to_string_lossy().into_owned(),
     }))
     .cast()
-}
-/// # Safety
-/// Session is exclusive on its owner turn; request is live; reply transfers ownership.
-#[cfg(not(feature = "captured-carrier"))]
-#[no_mangle]
-pub unsafe extern "C" fn exact_carrier_deliver(
-    raw: *mut c_void,
-    request: *const c_void,
-    reply: *mut c_void,
-    len: *mut usize,
-) -> *const u8 {
-    let s = &mut *raw.cast::<Session>();
-    s.advance_live_clock();
-    let reply = *Box::from_raw(reply.cast::<Reply>());
-    let value = match s.engine() {
-        Ok(e) => format!(
-            "{:?}",
-            e.deliver(&(*request.cast::<Request>()).capability, reply)
-        ),
-        Err(e) => e,
-    };
-    let bytes = s.output(value);
-    *len = bytes.len();
-    bytes.as_ptr()
-}
-/// Open `session` at `url` seeded with an optional persisted `EXKP` kept-answers image
-/// (`LLP 1240.002` D4). Falls back cleanly on corrupt/mismatched kept bytes.
-///
-/// # Safety
-/// `raw` is an exclusive `Session`; `url` and `kept` are readable for their lengths when non-null.
-#[cfg(not(feature = "captured-carrier"))]
-#[no_mangle]
-pub unsafe extern "C" fn exact_carrier_open_kept(
-    raw: *mut c_void,
-    url: *const u8,
-    url_len: usize,
-    kept: *const u8,
-    kept_len: usize,
-) -> bool {
-    let s = &mut *raw.cast::<Session>();
-    let Ok(original) = std::str::from_utf8(if url.is_null() || url_len == 0 {
-        b"/"
-    } else {
-        slice::from_raw_parts(url, url_len)
-    }) else {
-        return false;
-    };
-    let kept_slice = if kept.is_null() || kept_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(kept, kept_len)
-    };
-    let settle = s.settler();
-    let stripped = exact_apple_session::strip_app_scheme(original);
-    let result = s.engine().and_then(|e| {
-        e.open_kept(&stripped, kept_slice)
-            .map_err(|err| format!("unknown location {original}: {err:?}; open exact3:///"))?;
-        settle(e);
-        Ok(())
-    });
-    s.record(result)
-}
-/// Drain the updated `EXKP` kept-answers image from `session` if a committed turn changed a
-/// `keep` resource (`LLP 1240.002` D4). Caller frees non-null result via `exact_carrier_free_bytes`.
-///
-/// # Safety
-/// `raw` is an exclusive `Session`; `len` is writable.
-#[cfg(not(feature = "captured-carrier"))]
-#[no_mangle]
-pub unsafe extern "C" fn exact_carrier_take_kept(raw: *mut c_void, len: *mut usize) -> *const u8 {
-    let s = &mut *raw.cast::<Session>();
-    let Some(bytes) = s.engine().ok().and_then(|e| e.take_kept()) else {
-        *len = 0;
-        return ptr::null();
-    };
-    let mut boxed = bytes.into_boxed_slice();
-    *len = boxed.len();
-    let ptr = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    ptr
 }
 /// Free an owned byte buffer returned by `exact_carrier_take_kept`.
 ///

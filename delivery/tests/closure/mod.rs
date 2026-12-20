@@ -355,3 +355,32 @@ fn stored_receipt_reads_refuse_oversized_files() {
     ));
     assert_eq!(fixture.record(), before);
 }
+
+#[test]
+fn manifest_reports_the_first_asset_error_in_path_order() {
+    let fixture = Fixture::new();
+    let mut manifest = fixture.manifest(&[("a", b"same"), ("b", b"same")]);
+    let verify = |manifest: &BundleManifest| {
+        let signed = fixture.signed(1, manifest);
+        let release = exact_trust::verify_update(
+            &fixture.bootstrap(),
+            Some(NOW),
+            &[],
+            Some(&signed.timestamp),
+            &signed.targets,
+            &exact_trust::RingEd25519Verifier,
+            Default::default(),
+        )
+        .unwrap();
+        verify_head(&release, &signed.manifest, &fixture.envelope)
+    };
+    verify(&manifest).unwrap();
+    manifest.assets.get_mut("b").unwrap().bytes += 1;
+    manifest.assets.insert("c/../d".into(), blob(b"other"));
+    assert!(matches!(
+        verify(&manifest),
+        Err(Error::ConflictingBlobLength)
+    ));
+    manifest.assets.insert("../a".into(), blob(b"other"));
+    assert!(matches!(verify(&manifest), Err(Error::AssetPath(name)) if name == "../a"));
+}

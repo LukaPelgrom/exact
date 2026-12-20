@@ -1,8 +1,9 @@
+use crate::plan::literal_string as literal;
 use crate::plan::Plan;
 use exact_diag::Diagnostic;
 use exact_kernel_style::{PropId, StyleId};
 use exact_motion::{Property, SpringConfig, TimingFunction, TransitionProperty, Transitions};
-use exact_plan::{BindingKind, EventKind, NodesId, Opcode};
+use exact_plan::{BindingKind, EventKind, NodesId};
 use std::path::Path;
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -91,10 +92,11 @@ fn shape(plan: &Plan) -> Checked {
                     .into(),
             )
         })?;
-        let mut targets = ancestors(plan, handle).filter(|id| {
-            props::binding(plan, id.0 as usize, PropId::Id).and_then(|b| literal(plan, b.expr))
-                == Some(name)
-        });
+        let mut targets =
+            crate::mode::ancestry(plan, crate::mode::parent(plan, &node)).filter(|id| {
+                props::binding(plan, id.0 as usize, PropId::Id).and_then(|b| literal(plan, b.expr))
+                    == Some(name)
+            });
         let target = targets.next().filter(|_| targets.next().is_none()).ok_or_else(|| (
             handle,
             "heightDragFor must name a strict ancestor with a literal id. Move the handle inside its target and write the same quoted id on both nodes.".into(),
@@ -115,21 +117,13 @@ fn shape(plan: &Plan) -> Checked {
     Ok(selected)
 }
 
-fn literal<'a>(plan: &'a Plan, code: exact_plan::Code) -> Option<&'a str> {
-    let mut ops = exact_plan::bytecode::instructions(plan.code(code));
-    let value = ops.next()?.ok()?;
-    let end = ops.next()?.ok()?;
-    (value.op == Opcode::Str && end.op == Opcode::Return && ops.next().is_none())
-        .then(|| plan.str(exact_plan::StrId(value.args[0] as u32)))
-}
-
 fn transition_choices(
     plan: &Plan,
     target: NodesId,
     binding: &exact_plan::BindingsRow,
 ) -> Result<Vec<Transitions>, Refusal> {
     let node = plan.node(target);
-    let scope = crate::projection::props::site_scope(plan, node.parent, node.arm);
+    let scope = crate::expr::Scope::at_arm(plan, node.arm);
     let mut words = std::collections::BTreeSet::new();
     if let Some(word) = literal(plan, binding.expr) {
         words.insert(word.to_owned());
@@ -183,15 +177,6 @@ fn validate(plan: &Plan, target: NodesId, choices: &[Transitions]) -> Result<(),
         }
     }
     Ok(())
-}
-
-fn ancestors<'a>(plan: &'a Plan, handle: NodesId) -> impl Iterator<Item = NodesId> + 'a {
-    std::iter::successors(parent(plan, handle), |id| parent(plan, *id))
-}
-
-fn parent(plan: &Plan, id: NodesId) -> Option<NodesId> {
-    let node = plan.node(id);
-    crate::bindings::containing_node(plan, node.parent, node.arm)
 }
 
 pub(crate) fn selected<'a>(plan: &'a Plan<'_>) -> Option<&'a HeightDrags> {
@@ -348,8 +333,11 @@ fn css_property(property: TransitionProperty) -> Result<&'static str, String> {
         }
         TransitionProperty::Property(Property::Layout | Property::ShadowColor)
         | TransitionProperty::All => false,
-        TransitionProperty::BorderColor => true,
-        TransitionProperty::Property(_) => STYLES.iter().any(|&(_, css, _)| css == name),
+        // Translate prints through its own declaration, not the table.
+        TransitionProperty::Property(Property::Translate) | TransitionProperty::BorderColor => true,
+        TransitionProperty::Property(_) | TransitionProperty::Filter => {
+            STYLES.iter().any(|&(_, css, _)| css == name)
+        }
     };
     if printed {
         Ok(name)

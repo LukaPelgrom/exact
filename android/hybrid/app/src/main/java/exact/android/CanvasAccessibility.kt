@@ -19,6 +19,8 @@ import exact.android.ExactCanvasView.Companion.SCROLL_AXIS_X
 import exact.android.ExactCanvasView.Companion.SCROLL_AXIS_Y
 import kotlin.math.roundToInt
 
+internal interface VideoControlsOverlay
+
 /**
  * The canvas's virtual accessibility tree: one node per element on screen now, outside every
  * inert route and every later opaque sibling, at the bounds the canvas draws it (a clip, a
@@ -662,6 +664,22 @@ internal class CanvasAccessibility(
         }
     }
 
+    fun focusSheetStart() {
+        if (!isTouchExplorationActive() || !isRestoreSurfaceReady() || focusedTarget() != 0L) return
+        refresh()
+        fun first(parent: Int): SceneNode? {
+            for (id in childIds[parent].orEmpty()) {
+                val node = scene.nodes[id] ?: continue
+                if (node.isPressable || node.label.isNotEmpty() || node.kind == KIND_TEXT && node.text.isNotBlank()) {
+                    return node
+                }
+                first(id)?.let { return it }
+            }
+            return null
+        }
+        first(HOST_VIEW_ID)?.let { restoreFocusTarget(packTarget(it.id, it.generation)) }
+    }
+
     fun focusedTarget(): Long {
         val id = axFocusedId
         if (id != HOST_VIEW_ID) {
@@ -777,7 +795,9 @@ internal class CanvasAccessibility(
 
         // An editable node's element is its native EditText, never a second virtual one.
         // Likewise a mounted native view exposes its real Android View hierarchy.
-        val expose = !node.inert && vr > vl && vb > vt && isExposableNode(node) && !scene.coveredByLaterSibling(
+        val controls = EXACT_VIDEO_CONTROLS_ENABLED && node.kind == KIND_VIDEO &&
+            scene.videoControls?.invoke(node.id)?.accessibilityView != null
+        val expose = !node.inert && vr > vl && vb > vt && (controls || isExposableNode(node)) && !scene.coveredByLaterSibling(
             node.id,
             vl / density,
             vt / density,
@@ -822,8 +842,9 @@ internal class CanvasAccessibility(
             nextClipR = minOf(nextClipR, (clipBox.right * density).roundToInt())
             nextClipB = minOf(nextClipB, (clipBox.bottom * density).roundToInt())
         }
-        val childMatrix = if (node.isScrollable && (node.scrollX != 0f || node.scrollY != 0f)) {
-            Matrix(nodeMatrix).apply { preTranslate(-node.scrollX, -node.scrollY) }
+        val scrollY = if (node.isScrollable) scene.shownScrollY(node) else 0f
+        val childMatrix = if (node.isScrollable && (node.scrollX != 0f || scrollY != 0f)) {
+            Matrix(nodeMatrix).apply { preTranslate(-node.scrollX, -scrollY) }
         } else {
             nodeMatrix
         }
@@ -919,25 +940,22 @@ internal class CanvasAccessibility(
     private fun classNameOf(node: SceneNode): String = Companion.classNameOf(node)
 
     override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
-        if (!isSurfaceExposed()) {
-            if (virtualViewId != HOST_VIEW_ID) return null
-            @Suppress("DEPRECATION")
-            val info = AccessibilityNodeInfo.obtain(view)
-            view.onInitializeAccessibilityNodeInfo(info)
-            info.packageName = view.context.packageName
-            info.className = "android.widget.FrameLayout"
-            return info
-        }
+        val exposed = isSurfaceExposed()
         if (virtualViewId == HOST_VIEW_ID) {
-            rebuildVisibleIndex()
+            if (exposed) rebuildVisibleIndex()
             @Suppress("DEPRECATION")
             val info = AccessibilityNodeInfo.obtain(view)
             view.onInitializeAccessibilityNodeInfo(info)
+            // The canvas takes keyboard focus. TalkBack needs to reach its text children separately.
+            info.isFocusable = false
             info.packageName = view.context.packageName
             info.className = "android.widget.FrameLayout"
-            for (cid in childIds[HOST_VIEW_ID].orEmpty()) info.addChild(view, cid)
+            if (exposed) {
+                for (cid in childIds[HOST_VIEW_ID].orEmpty()) info.addChild(view, cid)
+            }
             return info
         }
+        if (!exposed) return null
         if (virtualViewId <= SCOPED_LIVE_ID_BASE) {
             refresh()
             val origId = SCOPED_LIVE_ID_BASE - virtualViewId
@@ -1024,6 +1042,9 @@ internal class CanvasAccessibility(
             }
         }
         if (node.isReorderHandle && !node.reorderHandleDisabled) addReorderActions(info, node)
+        if (EXACT_VIDEO_CONTROLS_ENABLED && node.kind == KIND_VIDEO) {
+            scene.videoControls?.invoke(node.id)?.accessibilityView?.let { info.addChild(it) }
+        }
         for (cid in childIds[virtualViewId].orEmpty()) info.addChild(view, cid)
         return info
     }
@@ -1258,6 +1279,7 @@ internal class CanvasAccessibility(
                 node.isScrollable ||
                 node.isReorderHandle ||
                 node.kind == KIND_TEXT ||
+                node.role == ROLE_IMAGE ||
                 isSemanticRole(node.role) ||
                 isContainerRole(node.role) ||
                 node.isAxLive ||
@@ -1411,7 +1433,7 @@ internal class CanvasAccessibility(
                 nextB = minOf(nextB, t + node.clipY + node.clipH)
             }
             val childOriginX = if (node.isScrollable) l - node.scrollX else l
-            val childOriginY = if (node.isScrollable) t - node.scrollY else t
+            val childOriginY = if (node.isScrollable) t - scene.shownScrollY(node) else t
             for (i in node.children.size - 1 downTo 0) {
                 val child = scene.nodes[node.children[i]] ?: continue
                 val childHit = hitVirtualNode(
@@ -1442,7 +1464,7 @@ internal class CanvasAccessibility(
             if (isExposableNode(node)) {
                 return node.id
             }
-            val opaqueBarrier = ((node.bgColor ushr 24) and 0xFF) >= OPAQUE_ALPHA_THRESHOLD && effAlpha >= OPAQUE_OPACITY_THRESHOLD
+            val opaqueBarrier = scene.hasOpaqueBackground(node, OPAQUE_ALPHA_THRESHOLD) && effAlpha >= OPAQUE_OPACITY_THRESHOLD
             return if (opaqueBarrier) OPAQUE_BARRIER_SENTINEL else HOST_VIEW_ID
         }
 

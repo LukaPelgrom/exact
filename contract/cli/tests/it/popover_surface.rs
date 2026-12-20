@@ -113,6 +113,7 @@ component App
         text "Flip"
       column popover="auto" testId="yes" class=(on ? Card : Plain)
       column popover="auto" testId="no" class=(on ? Plain : Card)
+      column popover="auto" testId="nested" class=(on ? none : !on ? Card : Plain)
       column popover="auto" testId="own" class=(on ? Card : Plain) background-color="transparent"
       column popover="auto" testId="both" class=(on ? Card : Card)
 "#
@@ -131,7 +132,13 @@ component App
         )
         .unwrap();
         for on in [false, true, false] {
-            for (id, expected) in [("yes", !on), ("no", on), ("own", false), ("both", false)] {
+            for (id, expected) in [
+                ("yes", !on),
+                ("no", on),
+                ("nested", on),
+                ("own", false),
+                ("both", false),
+            ] {
                 let k = r.kernel();
                 let node = k.node_by_key(k.find_by_test_id(id)[0]).unwrap();
                 assert_eq!(

@@ -927,34 +927,20 @@ pub fn clear_hot_reload_api() {
     });
 }
 
-/// Update generation counter & staging guard inside `HOT_CTX` and `globalThis.__ibex_tui_staging`.
-/// When committing (`!staging`), also updates `tui.hot.generation` and `status.generation`
-/// synchronously so `tui.hot.onCommit` callbacks observe the new generation immediately.
+/// Update the registration tag & staging guard inside `HOT_CTX` and `globalThis.__ibex_tui_staging`.
 pub fn set_hot_reload_staging(vm: &mut Vm, active_gen: u64, staging: bool) {
-    let r_hot_obj = HOT_CTX.with(|c| {
-        let mut b = c.borrow_mut();
-        let ctx = b.as_mut()?;
-        ctx.active_gen = active_gen;
-        ctx.staging = staging;
-        if !staging {
-            ctx.status.generation = active_gen;
+    HOT_CTX.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            ctx.active_gen = active_gen;
+            ctx.staging = staging;
         }
-        Some(ctx.r_hot_obj)
     });
-    if !staging && let Some(r_hot_obj) = r_hot_obj {
-        let _ = set_prop(
-            vm,
-            r_hot_obj,
-            "generation",
-            JsValue::from_f64(active_gen as f64),
-        );
-    }
     let g = vm.roots.intrinsics.global_obj;
     let a = vm.roots.atoms.intern("__ibex_tui_staging");
     let _ = put_own_prop_unchecked(vm, g, a, JsValue::from_bool(staging));
 }
 
-/// Update visible `tui.hot.generation` after a Plan-only reload without touching TS disposer buckets.
+/// Update visible `tui.hot.generation` on commit without touching TS disposer buckets.
 pub fn set_hot_reload_visible_generation(vm: &mut Vm, generation: u64) {
     let r_hot_obj = HOT_CTX.with(|c| {
         let mut b = c.borrow_mut();

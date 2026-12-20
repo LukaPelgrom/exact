@@ -1,7 +1,5 @@
 //! Shared form controls for desktop presenters (LLP 1258.001 D1, LLP 1231.000 D22).
 use super::*;
-#[cfg(exact_core_no_std)]
-use crate::no_std_prelude::*;
 use exact_plan::Value;
 
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
@@ -16,15 +14,9 @@ where
     ) -> Option<(Value, Value)> {
         let session = self.session.as_ref()?;
         let node_kind = self.view.sites.site(session.core(), id).map(|(k, _)| k);
-        let (payload, raw_str) = crate::input::controls::payload(node_kind, value, || {
+        crate::input::controls::control_args(node_kind, value, || {
             session.reader().get(id).map(|row| row.properties)
-        })?;
-        let record = Value::record(vec![
-            Value::str(&raw_str),
-            Value::str(""),
-            Value::Bool(false),
-        ]);
-        Some((payload, record))
+        })
     }
 }
 
@@ -268,7 +260,7 @@ mod desktop {
                     .session
                     .as_mut()
                     .unwrap()
-                    .dispatch_control_event(id, kind, payload, record, sample)
+                    .dispatch_at_args(id, kind, &[payload, record], sample)
                     .map_err(|e| format!("control dispatch failed: {e:?}"))?;
                 self.after_companion_event(&changed);
                 delivered = true;

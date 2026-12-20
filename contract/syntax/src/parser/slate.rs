@@ -130,43 +130,44 @@ impl Parser<'_> {
         )
     }
 
-    /// Parse Slate `enum Name = Variant | Variant(field: T, ...)` (inline or indented `|` lines).
-    pub(super) fn slate_enum_eq_decl(&mut self) -> R<EnumDecl> {
-        let span = self.expect_word("enum")?;
-        let name = self.named_ident(span)?;
+    /// Each member reads its own leading `|` because a variant can have `/-` before it.
+    pub(super) fn enum_members(&mut self, mut member: impl FnMut(&mut Self) -> R<()>) -> R<()> {
         self.expect_punct("=")?;
-        let mut variants = Vec::new();
-        let indented = matches!(self.peek_kind(), TokenKind::Newline)
-            && matches!(self.peek2(), TokenKind::Indent);
-        if indented {
-            self.next();
-            self.next();
+        if matches!(self.peek_kind(), TokenKind::Newline)
+            && matches!(self.peek2(), TokenKind::Indent)
+        {
+            self.bump();
+            self.bump();
             while self.block_more() {
-                if self.at_slashdash() {
-                    let sm = self.mark();
-                    self.next();
-                    let _ = self.discarding(|p| {
-                        p.eat_punct("|");
-                        let _ = p.parse_one_enum_variant()?;
-                        p.newline()
-                    })?;
-                    self.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
-                    continue;
-                }
-                self.eat_punct("|");
-                variants.push(self.parse_one_enum_variant()?);
+                member(self)?;
                 self.newline()?;
             }
         } else {
-            self.eat_punct("|");
-            loop {
-                variants.push(self.parse_one_enum_variant()?);
-                if !self.eat_punct("|") {
-                    break;
-                }
+            member(self)?;
+            while self.at_punct("|") {
+                member(self)?;
             }
             self.newline()?;
         }
+        Ok(())
+    }
+
+    /// Parse Slate `enum Name = Variant | Variant(field: T, ...)`.
+    pub(super) fn slate_enum_eq_decl(&mut self) -> R<EnumDecl> {
+        let span = self.expect_word("enum")?;
+        let name = self.named_ident(span)?;
+        let mut variants = Vec::new();
+        self.enum_members(|p| {
+            if p.at_slashdash() {
+                let sm = p.mark();
+                p.bump();
+                p.discarding(Self::parse_one_enum_variant)?;
+                p.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
+            } else {
+                variants.push(p.parse_one_enum_variant()?);
+            }
+            Ok(())
+        })?;
         if variants.is_empty() {
             return Err(SyntaxError {
                 id: "syntax-enum-empty",
@@ -190,6 +191,7 @@ impl Parser<'_> {
     }
 
     fn parse_one_enum_variant(&mut self) -> R<VariantDecl> {
+        self.eat_punct("|");
         let (vname, vspan) = self.ident()?;
         if !vname.starts_with(|c: char| c.is_ascii_uppercase()) {
             return Err(SyntaxError {
@@ -269,7 +271,6 @@ impl Parser<'_> {
                 span: fspan,
             });
         }
-        let _ = wspan;
         if self.at_punct("{") {
             return self.err(
                 "syntax-legacy-brace-block",
@@ -277,9 +278,8 @@ impl Parser<'_> {
             );
         }
         self.eat_block_colon_newline()?;
-        let (rows, _) = self.parse_indented_style_rows_pub(&format!("{owner} when"), allow_expr)?;
+        self.media_rows(owner, allow_expr, None, wspan, out)?;
         self.finish(mm, crate::cst::SyntaxKind::MediaBlock);
-        out.extend(rows);
         Ok(())
     }
 

@@ -19,7 +19,7 @@ pub(crate) use facts::page_answer;
 use facts::{host_fact_answer, resources_reading_clock};
 pub(crate) use layout::Frame;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap};
 use std::rc::Rc;
 use tree::TreeBuilder;
 
@@ -176,16 +176,29 @@ pub(super) struct BakeEval {
     now_ms: f64,
     derives: Vec<Option<Rc<[Step]>>>,
     cached_derives: RefCell<Vec<Option<Value>>>,
+    code_cache: RefCell<HashMap<Code, Rc<[Step]>>>,
 }
 
 impl BakeEval {
+    fn lowered_code(&self, plan: &Plan, code: Code, pc: usize) -> Result<Rc<[Step]>, Trap> {
+        let mut cache = self.code_cache.borrow_mut();
+        let steps = match cache.entry(code) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let steps = lower(plan.code(code)).map_err(|_| Trap::Malformed { pc })?;
+                entry.insert(steps.into())
+            }
+        };
+        Ok(Rc::clone(steps))
+    }
+
     pub(super) fn eval_in(
         &self,
         plan: &Plan,
         code: Code,
         frames: &[BakeFrame],
     ) -> Result<Value, Trap> {
-        let steps = lower(plan.code(code)).map_err(|_| Trap::Malformed { pc: 0 })?;
+        let steps = self.lowered_code(plan, code, 0)?;
         let mut scope = BakeScope {
             plan,
             state: self,
@@ -286,7 +299,7 @@ impl Scope for BakeScope<'_> {
         if depth >= 64 || self.depth >= 64 {
             return Err(Trap::CallDepth { pc });
         }
-        let steps = lower(plan.code(*code)).map_err(|_| Trap::Malformed { pc })?;
+        let steps = self.state.lowered_code(plan, *code, pc)?;
         let mut inner = BakeScope {
             plan,
             state: self.state,
@@ -505,6 +518,7 @@ impl BakedSession {
             now_ms: 0.0,
             derives,
             cached_derives: RefCell::new(vec![None; plan.derives.len()]),
+            code_cache: RefCell::new(HashMap::new()),
         };
 
         // 1. Initialize router slot.

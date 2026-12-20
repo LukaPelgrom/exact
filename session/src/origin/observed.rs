@@ -20,19 +20,16 @@ where
         if !prepared.has_app_sources() {
             return Err("the check needs an app source".into());
         }
-        let module = carriers
-            .module
-            .ok_or("Register an app.ts module carrier.")?;
+        if carriers.module.is_none() {
+            return Err("Register an app.ts module carrier.".into());
+        }
         let app = app.to_owned();
-        Ok(move |begun, ready: Ready| {
-            let started =
-                start_module_carried(begun, &ready, &app, prepared, module, |writer| Observed {
-                    writer,
-                    count: Cell::new(Some(count)),
-                });
-            if let Err(why) = started {
-                let _ = ready.send(Err(why));
-            }
+        Ok(move |begun: Begun, ready| {
+            let live = collection(&begun, &app, prepared, carriers, |writer| Observed {
+                writer,
+                count: Cell::new(Some(count)),
+            });
+            begun.started(ready, live);
         })
     })
 }

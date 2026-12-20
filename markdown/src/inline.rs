@@ -18,10 +18,24 @@ const USER: &[u8] = b"-.:%!$&'()+,;=";
 // CommonMark 0.31.2 §6.5 email autolink local-part punctuation.
 const EMAIL_LOCAL: &[u8] = b".!#$%&'*+/=?^_`{|}~-";
 
+pub(crate) enum Href {
+    Range(B),
+    Owned(String),
+}
+
+impl Href {
+    pub(crate) fn as_str<'a>(&'a self, source: &'a str) -> &'a str {
+        match self {
+            Href::Range(r) => &source[r.clone()],
+            Href::Owned(s) => s.as_str(),
+        }
+    }
+}
+
 pub(crate) struct Mark {
     pub range: B,
     pub flags: u8,
-    pub href: Option<String>,
+    pub href: Option<Href>,
 }
 
 /// A marked-up stretch: `outer` includes its markers, `inner` does not.
@@ -40,6 +54,28 @@ pub(crate) struct Out {
     /// (range, footnote label, the construct that reveals it)
     pub footnotes: Vec<(B, String)>,
     pub constructs: Vec<Construct>,
+}
+
+impl Out {
+    pub(crate) fn clear(&mut self) {
+        self.marks.clear();
+        self.hidden.clear();
+        self.footnotes.clear();
+        self.constructs.clear();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Scratch {
+    cs: Vec<(usize, char)>,
+    closes: Vec<usize>,
+    bracket_stack: Vec<usize>,
+    delims: Vec<Delim>,
+    code_next: Vec<usize>,
+    destinations: Vec<(usize, B)>,
+    dest_opens: Vec<(usize, DestSpan)>,
+    cm_stack: Vec<(usize, bool)>,
+    cm_links: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -144,10 +180,10 @@ struct UrlEnd {
     floor: usize,
     is_fn: bool,
     next_ws: usize,
-    cm: CmBrackets,
+    cm_link_floor: usize,
     code_end: usize,
     url_auto: AutolinkEnd,
-    cm_links: Option<Vec<u64>>,
+    cm_links_ready: bool,
 }
 
 /// Monoid aggregating trim, whitespace, and line-break byte offsets across a `(...)` body.
@@ -254,21 +290,35 @@ impl DestSpan {
 struct Scanner<'a> {
     source: &'a str,
     /// The content's characters at their byte positions, lines joined by `\n`.
-    cs: Vec<(usize, char)>,
+    cs: &'a [(usize, char)],
     end: usize,
     /// Closing brackets (`[`), code runs (`` ` ``), and destination entries (`(`) share
     /// slots at their opening character. `usize::MAX` is unvisited; `NO_CODE` records
-    /// a failed code search.
-    closes: Vec<usize>,
-    destinations: Option<Vec<(usize, B)>>,
+    /// a failed code search. Empty when the block has no `[` or `` ` ``.
+    closes: &'a mut Vec<usize>,
+    delims: &'a mut Vec<Delim>,
+    code_next: &'a mut Vec<usize>,
+    destinations: &'a mut Vec<(usize, B)>,
+    dest_opens: &'a mut Vec<(usize, DestSpan)>,
+    destinations_ready: bool,
+    cm_stack: &'a mut Vec<(usize, bool)>,
+    cm_links: &'a mut Vec<u64>,
     url: UrlEnd,
+    need_constructs: bool,
+    need_construct_href: bool,
     out: &'a mut Out,
 }
 
 /// Closing brackets and encountered code openers, skipping escapes and code spans.
-fn match_brackets(cs: &[(usize, char)]) -> Vec<usize> {
-    let mut closes = vec![usize::MAX; cs.len()];
-    let mut stack: Vec<usize> = Vec::new();
+fn match_brackets_into(
+    cs: &[(usize, char)],
+    closes: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+    code_next: &mut Vec<usize>,
+) {
+    closes.clear();
+    closes.resize(cs.len(), usize::MAX);
+    stack.clear();
     let mut i = 0;
     while i < cs.len() {
         match cs[i].1 {
@@ -281,7 +331,7 @@ fn match_brackets(cs: &[(usize, char)]) -> Vec<usize> {
                     let (close, other_runs) = find_code(cs, i + len, len, cs.len());
                     closes[i] = close;
                     if close == NO_CODE && other_runs {
-                        index_code(cs, &mut closes);
+                        index_code(cs, closes, code_next);
                     }
                     close
                 };
@@ -301,7 +351,6 @@ fn match_brackets(cs: &[(usize, char)]) -> Vec<usize> {
         }
         i += 1;
     }
-    closes
 }
 
 /// The first whole run of this length; backslashes inside code are literal.
@@ -326,8 +375,8 @@ fn find_code(cs: &[(usize, char)], mut i: usize, len: usize, hi: usize) -> (usiz
 /// the temporary length map before styling. An escaped first tick leaves the
 /// rest of its run as an opener, but only whole runs can close another run.
 /// The map is a vector by run length: no longer than the text, and no hash.
-fn index_code(cs: &[(usize, char)], closes: &mut [usize]) {
-    let mut next: Vec<usize> = Vec::new();
+fn index_code(cs: &[(usize, char)], closes: &mut [usize], next: &mut Vec<usize>) {
+    next.clear();
     let at = |next: &[usize], len: usize| next.get(len).copied().unwrap_or(NO_CODE);
     let mut i = cs.len();
     while i > 0 {
@@ -340,9 +389,9 @@ fn index_code(cs: &[(usize, char)], closes: &mut [usize]) {
             i -= 1;
         }
         let len = end - i;
-        closes[i] = at(&next, len);
+        closes[i] = at(next, len);
         if len > 1 {
-            closes[i + 1] = at(&next, len - 1);
+            closes[i + 1] = at(next, len - 1);
         }
         if next.len() <= len {
             next.resize(len + 1, NO_CODE);
@@ -351,31 +400,97 @@ fn index_code(cs: &[(usize, char)], closes: &mut [usize]) {
     }
 }
 
-/// Scans one block's content ranges as a single run of inline text.
-pub(crate) fn scan(source: &str, content: &[B], out: &mut Out) {
-    let mut cs = Vec::new();
-    for (n, range) in content.iter().enumerate() {
-        if n > 0 {
-            cs.push((content[n - 1].end, '\n'));
-        }
-        cs.extend(
-            source[range.clone()]
-                .char_indices()
-                .map(|(i, c)| (range.start + i, c)),
-        );
-    }
+/// Scans one block's content ranges reusing `scratch` buffers across blocks.
+pub(crate) fn scan_with(
+    source: &str,
+    content: &[B],
+    scratch: &mut Scratch,
+    out: &mut Out,
+    need_constructs: bool,
+    need_construct_href: bool,
+) {
     let Some(end) = content.last().map(|r| r.end) else {
         return;
     };
-    let hi = cs.len();
-    let closes = match_brackets(&cs);
+    let mut has_inline = false;
+    let mut has_bracket_or_tick = false;
+    let mut total_bytes = content.len().saturating_sub(1);
+    for range in content {
+        let bytes = &source.as_bytes()[range.clone()];
+        total_bytes += bytes.len();
+        if has_inline && has_bracket_or_tick {
+            continue;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'[' | b'`' => {
+                    has_inline = true;
+                    has_bracket_or_tick = true;
+                    break;
+                }
+                b'\\' | b'<' | b'*' | b'_' | b'~' => {
+                    has_inline = true;
+                }
+                b':' if !has_inline && bytes[i + 1..].starts_with(b"//") => {
+                    has_inline = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_inline {
+        return;
+    }
+
+    scratch.cs.clear();
+    scratch.cs.reserve(total_bytes);
+    for (n, range) in content.iter().enumerate() {
+        if n > 0 {
+            scratch.cs.push((content[n - 1].end, '\n'));
+        }
+        let slice = &source[range.clone()];
+        if slice.is_ascii() {
+            let base = range.start;
+            scratch.cs.extend(
+                slice
+                    .bytes()
+                    .enumerate()
+                    .map(|(i, b)| (base + i, b as char)),
+            );
+        } else {
+            scratch
+                .cs
+                .extend(slice.char_indices().map(|(i, c)| (range.start + i, c)));
+        }
+    }
+    let hi = scratch.cs.len();
+    if has_bracket_or_tick {
+        match_brackets_into(
+            &scratch.cs,
+            &mut scratch.closes,
+            &mut scratch.bracket_stack,
+            &mut scratch.code_next,
+        );
+    } else {
+        scratch.closes.clear();
+    }
+    scratch.delims.clear();
+    scratch.cm_stack.clear();
     Scanner {
         source,
-        cs,
+        cs: &scratch.cs,
         end,
-        closes,
-        destinations: None,
+        closes: &mut scratch.closes,
+        delims: &mut scratch.delims,
+        code_next: &mut scratch.code_next,
+        destinations: &mut scratch.destinations,
+        dest_opens: &mut scratch.dest_opens,
+        destinations_ready: false,
+        cm_stack: &mut scratch.cm_stack,
+        cm_links: &mut scratch.cm_links,
         url: UrlEnd::default(),
+        need_constructs,
+        need_construct_href,
         out,
     }
     .scan(0, hi, 0);
@@ -504,34 +619,45 @@ impl Scanner<'_> {
         (i..hi).take_while(|&j| self.ch(j) == c).count()
     }
 
-    fn construct(&mut self, kind: u8, outer: B, inner: B, href: Option<String>) {
+    fn construct(&mut self, kind: u8, outer: B, inner: B, href: Option<Href>) {
         // A closer that spans a line break (a link's title on the next line)
         // stays shown, its opener with it: hidden, its line break would draw
         // an empty line.
-        if !self.source[inner.end..outer.end].contains(['\n', '\r']) {
+        if !self.source.as_bytes()[inner.end..outer.end]
+            .iter()
+            .any(|&b| b == b'\n' || b == b'\r')
+        {
             self.out
                 .hidden
                 .push((outer.start..inner.start, outer.clone()));
             self.out.hidden.push((inner.end..outer.end, outer.clone()));
         }
+        let construct_href = if self.need_constructs && self.need_construct_href {
+            href.as_ref().map(|h| h.as_str(self.source).to_owned())
+        } else {
+            None
+        };
         self.out.marks.push(Mark {
             range: inner.clone(),
             flags: kind,
-            href: href.clone(),
-        });
-        self.out.constructs.push(Construct {
-            kind,
-            outer,
-            inner,
             href,
         });
+        if self.need_constructs {
+            self.out.constructs.push(Construct {
+                kind,
+                outer,
+                inner,
+                href: construct_href,
+            });
+        }
     }
 
     fn scan(&mut self, lo: usize, hi: usize, depth: usize) {
         if depth >= MAX_LABEL_DEPTH {
             return;
         }
-        let (mut delims, mut autolink_end) = (Vec::new(), AutolinkEnd::default());
+        let delims_base = self.delims.len();
+        let mut autolink_end = AutolinkEnd::default();
         let mut i = lo;
         while i < hi {
             let c = self.ch(i);
@@ -548,9 +674,21 @@ impl Scanner<'_> {
                 '!' if i + 1 < hi && self.ch(i + 1) == '[' => self.bracket(i + 1, hi, true, depth),
                 '[' => self.bracket(i, hi, false, depth),
                 // Past depth 0 is a link's label, where GFM links no bare URL.
-                'h' if depth == 0 && (prev.is_whitespace() || prev == '(') => self.bare_url(i, hi),
                 'h' if depth == 0
-                    && self.url.cm.stack.is_empty()
+                    && i + 7 < hi
+                    && self.ch(i + 1) == 't'
+                    && self.ch(i + 2) == 't'
+                    && self.ch(i + 3) == 'p'
+                    && (prev.is_whitespace() || prev == '(') =>
+                {
+                    self.bare_url(i, hi)
+                }
+                'h' if depth == 0
+                    && i + 7 < hi
+                    && self.ch(i + 1) == 't'
+                    && self.ch(i + 2) == 't'
+                    && self.ch(i + 3) == 'p'
+                    && self.cm_stack.is_empty()
                     && i >= self.url.code_end
                     && matches!(prev, '*' | '_' | '~') =>
                 {
@@ -559,7 +697,8 @@ impl Scanner<'_> {
                 '*' | '_' | '~' => {
                     let len = self.run(i, hi);
                     if c != '~' || len == 2 {
-                        delims.push(self.delimiter(i, len, lo, hi));
+                        let d = self.delimiter(i, len, lo, hi);
+                        self.delims.push(d);
                     }
                     Some(i + len)
                 }
@@ -579,7 +718,10 @@ impl Scanner<'_> {
             }
             i = next.unwrap_or(i + 1);
         }
-        self.emphasis(delims);
+        if self.delims.len() > delims_base {
+            self.emphasis(delims_base);
+            self.delims.truncate(delims_base);
+        }
     }
 
     fn code_close(&mut self, i: usize, len: usize, hi: usize) -> Option<usize> {
@@ -587,10 +729,10 @@ impl Scanner<'_> {
             // URLs and link targets can skip an opener seen by the bracket
             // pass, leaving its closer to open code here instead. Search the
             // full block so an inner label's `hi` cannot poison `self.closes`.
-            let (close, other_runs) = find_code(&self.cs, i + len, len, self.cs.len());
+            let (close, other_runs) = find_code(self.cs, i + len, len, self.cs.len());
             self.closes[i] = close;
             if close == NO_CODE && other_runs {
-                index_code(&self.cs, &mut self.closes);
+                index_code(self.cs, self.closes, self.code_next);
             }
         }
         let j = self.closes[i];
@@ -621,8 +763,15 @@ impl Scanner<'_> {
     fn autolink(&mut self, i: usize, hi: usize, end: &mut AutolinkEnd) -> Option<usize> {
         let (c, scheme) = end.find(self.source, &self.cs[..hi], i)?;
         let (inner, outer) = (self.pos(i + 1)..self.pos(c), self.pos(i)..self.pos(c + 1));
-        let t = &self.source[inner.clone()];
-        let href = format!("{}{t}", if scheme { "" } else { "mailto:" });
+        let href = if scheme {
+            Href::Range(inner.clone())
+        } else {
+            let t = &self.source[inner.clone()];
+            let mut s = String::with_capacity(7 + t.len());
+            s.push_str("mailto:");
+            s.push_str(t);
+            Href::Owned(s)
+        };
         self.construct(LINK, outer, inner, Some(href));
         Some(c + 1)
     }
@@ -635,7 +784,7 @@ impl Scanner<'_> {
         let j = self.trim(false, h, end, false);
         (j > h).then(|| {
             if i >= self.url.code_end
-                && (!self.url.cm.stack.is_empty() || self.gfm_url_end(i, hi) != Some(j))
+                && (!self.cm_stack.is_empty() || self.gfm_url_end(i, hi) != Some(j))
             {
                 self.track_fallback(i, j);
             }
@@ -647,7 +796,7 @@ impl Scanner<'_> {
         debug_assert!(!matches!(self.ch(j - 1), '*' | '_' | '~'));
         let range = self.pos(i)..self.pos(j);
         self.out.marks.push(Mark {
-            href: Some(self.source[range.clone()].to_string()),
+            href: Some(Href::Range(range.clone())),
             range,
             flags: LINK,
         });
@@ -664,9 +813,9 @@ impl Scanner<'_> {
             .find(|&k| !matches!(self.ch(k), ' ' | '\t' | '\n' | '\r'))
             .unwrap_or(hi);
         if start < hi && self.ch(start) == '<' {
-            return angle_destination(&self.cs, start, hi);
+            return angle_destination(self.cs, start, hi);
         }
-        if let Some(hit) = titled_destination(&self.cs, start, hi) {
+        if let Some(hit) = titled_destination(self.cs, start, hi) {
             return Some(hit);
         }
         self.dest_entry(j + 1).filter(|(k, _)| *k < hi)
@@ -688,7 +837,7 @@ impl Scanner<'_> {
             return Some(start);
         }
         if self.ch(start) == '<' {
-            return angle_destination(&self.cs, start, hi).map(|(k, _)| k);
+            return angle_destination(self.cs, start, hi).map(|(k, _)| k);
         }
         let (mut depth, mut end) = (0usize, start);
         while end < hi {
@@ -713,7 +862,7 @@ impl Scanner<'_> {
         {
             return None;
         }
-        title_end(&self.cs, end, hi)
+        title_end(self.cs, end, hi)
     }
 
     /// `[label](target)`, `![alt](src)` or `[^label]`, from the `[` at `i`.
@@ -729,7 +878,10 @@ impl Scanner<'_> {
             }
         }
         let (k, target) = self.exact_link_dest(j, hi)?;
-        let href = decode_destination(&self.source[target]).into_owned();
+        let href = match decode_destination(&self.source[target.clone()]) {
+            Cow::Borrowed(_) => Href::Range(target),
+            Cow::Owned(s) => Href::Owned(s),
+        };
         let (start, kind) = if img { (i - 1, IMAGE) } else { (i, LINK) };
         if !img {
             self.scan(i + 1, j, depth + 1);
@@ -741,11 +893,11 @@ impl Scanner<'_> {
 
     fn dest_entry(&mut self, open: usize) -> Option<(usize, B)> {
         debug_assert_eq!(self.ch(open), '(');
-        if self.destinations.is_none() {
+        if !self.destinations_ready {
             // Pair raw parentheses and aggregate trim, whitespace, and newline offsets
             // in one linear pass, caching only valid `](` entries in unused `(` slots of `closes`.
-            let mut entries: Vec<(usize, B)> = Vec::new();
-            let mut opens: Vec<(usize, DestSpan)> = Vec::new();
+            self.destinations.clear();
+            self.dest_opens.clear();
             let feed =
                 |top: &mut DestSpan, cs: &[(usize, char)], src: &str, end: usize, at: usize| {
                     let (p, c) = cs[at];
@@ -763,17 +915,17 @@ impl Scanner<'_> {
             while at < self.cs.len() {
                 match self.cs[at].1 {
                     '\\' => {
-                        if let Some((_, top)) = opens.last_mut() {
-                            feed(top, &self.cs, self.source, self.end, at);
+                        if let Some((_, top)) = self.dest_opens.last_mut() {
+                            feed(top, self.cs, self.source, self.end, at);
                             if at + 1 < self.cs.len() {
-                                feed(top, &self.cs, self.source, self.end, at + 1);
+                                feed(top, self.cs, self.source, self.end, at + 1);
                             }
                         }
                         at += usize::from(at + 1 < self.cs.len());
                     }
-                    '(' => opens.push((at, DestSpan::EMPTY)),
+                    '(' => self.dest_opens.push((at, DestSpan::EMPTY)),
                     ')' => {
-                        if let Some((op, inner)) = opens.pop() {
+                        if let Some((op, inner)) = self.dest_opens.pop() {
                             if op > 0 && self.cs[op - 1].1 == ']' {
                                 let close_pos = self.pos(at);
                                 let t_lo = inner.first_nw.min(close_pos);
@@ -788,35 +940,33 @@ impl Scanner<'_> {
                                     );
                                 if !bad {
                                     debug_assert_eq!(self.closes[op], usize::MAX);
-                                    self.closes[op] = entries.len();
-                                    entries.push((at, t_lo..href_hi));
+                                    self.closes[op] = self.destinations.len();
+                                    self.destinations.push((at, t_lo..href_hi));
                                 }
                             }
-                            if let Some((_, parent)) = opens.last_mut() {
+                            if !self.dest_opens.is_empty() {
                                 let (p_op, p_cl) = (self.pos(op), self.pos(at));
                                 debug_assert_eq!(self.pos(op + 1), p_op + 1);
                                 debug_assert_eq!(self.pos(at + 1), p_cl + 1);
-                                parent.push(p_op, p_op + 1, '(');
-                                parent.extend(inner);
-                                parent.push(p_cl, p_cl + 1, ')');
+                                if let Some((_, parent)) = self.dest_opens.last_mut() {
+                                    parent.push(p_op, p_op + 1, '(');
+                                    parent.extend(inner);
+                                    parent.push(p_cl, p_cl + 1, ')');
+                                }
                             }
                         }
                     }
                     _ => {
-                        if let Some((_, top)) = opens.last_mut() {
-                            feed(top, &self.cs, self.source, self.end, at);
+                        if let Some((_, top)) = self.dest_opens.last_mut() {
+                            feed(top, self.cs, self.source, self.end, at);
                         }
                     }
                 }
                 at += 1;
             }
-            self.destinations = Some(entries);
+            self.destinations_ready = true;
         }
-        self.destinations
-            .as_ref()
-            .unwrap()
-            .get(self.closes[open])
-            .cloned()
+        self.destinations.get(self.closes[open]).cloned()
     }
 
     fn delimiter(&self, i: usize, len: usize, lo: usize, hi: usize) -> Delim {
@@ -848,7 +998,8 @@ impl Scanner<'_> {
     /// CommonMark's delimiter algorithm: each closer takes its nearest opener.
     /// CommonMark's `openers_bottom`: once a closer of this shape finds no
     /// opener, no later closer of the same shape searches below it.
-    fn emphasis(&mut self, mut d: Vec<Delim>) {
+    fn emphasis(&mut self, base: usize) {
+        let len = self.delims.len() - base;
         let mut active = 0;
         let shape = |c: &Delim| {
             (match c.ch {
@@ -862,44 +1013,46 @@ impl Scanner<'_> {
         let mut bottoms = [0usize; 18];
         // Processed delimiters occupy a compact prefix. The unread tail stays
         // in place; a match retires intervening entries by shortening the prefix.
-        for read in 0..d.len() {
-            d[active] = d[read];
+        for read in 0..len {
+            self.delims[base + active] = self.delims[base + read];
             loop {
                 let ci = active;
-                if !d[ci].close || d[ci].len == 0 {
+                let closer = self.delims[base + ci];
+                if !closer.close || closer.len == 0 {
                     break;
                 }
-                let bottom = bottoms[shape(&d[ci])];
+                let bottom = bottoms[shape(&closer)];
                 let found = (bottom..ci).rev().find(|&oi| {
-                    let (o, c) = (&d[oi], &d[ci]);
-                    let thirds = (o.open && o.close || c.open && c.close)
-                        && (o.total + c.total) % 3 == 0
-                        && !(o.total % 3 == 0 && c.total % 3 == 0);
-                    o.ch == c.ch && o.open && o.len > 0 && !thirds
+                    let o = &self.delims[base + oi];
+                    let thirds = (o.open && o.close || closer.open && closer.close)
+                        && (o.total + closer.total) % 3 == 0
+                        && !(o.total % 3 == 0 && closer.total % 3 == 0);
+                    o.ch == closer.ch && o.open && o.len > 0 && !thirds
                 });
                 let Some(oi) = found else {
-                    bottoms[shape(&d[ci])] = ci;
+                    bottoms[shape(&closer)] = ci;
                     break;
                 };
-                let take = if d[oi].len >= 2 && d[ci].len >= 2 {
+                let opener = self.delims[base + oi];
+                let take = if opener.len >= 2 && closer.len >= 2 {
                     2
                 } else {
                     1
                 };
-                let kind = match (d[ci].ch, take) {
+                let kind = match (closer.ch, take) {
                     ('~', _) => STRIKE,
                     (_, 2) => BOLD,
                     _ => ITALIC,
                 };
-                let open_end = d[oi].start + d[oi].len;
-                let close_start = d[ci].start;
+                let open_end = opener.start + opener.len;
+                let close_start = closer.start;
                 let outer = self.pos(open_end - take)..self.pos(close_start + take);
                 self.construct(kind, outer, self.pos(open_end)..self.pos(close_start), None);
-                d[oi].len -= take;
-                d[ci].start += take;
-                d[ci].len -= take;
-                active = oi + usize::from(d[oi].len != 0);
-                d[active] = d[ci];
+                self.delims[base + oi].len -= take;
+                self.delims[base + ci].start += take;
+                self.delims[base + ci].len -= take;
+                active = oi + usize::from(self.delims[base + oi].len != 0);
+                self.delims[base + active] = self.delims[base + ci];
                 for b in &mut bottoms {
                     *b = (*b).min(active);
                 }
@@ -1031,7 +1184,7 @@ impl Scanner<'_> {
                 let len = self.run(k, hi);
                 (self.code_close(k, len, hi).unwrap_or(k) + len, None)
             }
-            '<' => match strict_autolink(self.source, &self.cs, k) {
+            '<' => match strict_autolink(self.source, self.cs, k) {
                 Some(c) => {
                     st.link_floor = st.stack.len();
                     (c + 1, None)
@@ -1068,21 +1221,22 @@ impl Scanner<'_> {
     /// CommonMark 0.31.2 §6.5: whether `open` (`[` or `![`) starts a strict link or image,
     /// computed once lazily with destinations, angle autolinks, code spans, and escapes skipped.
     fn cm_link(&mut self, open: usize) -> bool {
-        if self.url.cm_links.is_none() {
+        if !self.url.cm_links_ready {
             let hi = self.cs.len();
-            let mut bits = vec![0u64; hi.div_ceil(64)];
+            self.cm_links.clear();
+            self.cm_links.resize(hi.div_ceil(64), 0u64);
             let (mut st, mut k) = (CmBrackets::default(), 0);
             while k < hi {
                 let (next, matched) = self.step_cm(k, &mut st);
                 if let Some(op) = matched {
-                    bits[op >> 6] |= 1u64 << (op & 63);
+                    self.cm_links[op >> 6] |= 1u64 << (op & 63);
                 }
                 k = next;
             }
             debug_assert!(st.link_floor <= st.stack.len());
-            self.url.cm_links = Some(bits);
+            self.url.cm_links_ready = true;
         }
-        (self.url.cm_links.as_ref().unwrap()[open >> 6] >> (open & 63)) & 1 != 0
+        (self.cm_links[open >> 6] >> (open & 63)) & 1 != 0
     }
 
     /// Walks `lo..end` in the CommonMark/GFM fallback stream, updating bracket stack and `code_end`.
@@ -1091,18 +1245,22 @@ impl Scanner<'_> {
         while k < end {
             let prev = if k == 0 { ' ' } else { self.ch(k - 1) };
             if self.ch(k) == 'h'
-                && self.url.cm.stack.is_empty()
+                && self.cm_stack.is_empty()
                 && (prev.is_whitespace() || matches!(prev, '(' | '*' | '_' | '~'))
             {
                 k = self.gfm_url_end(k, hi).unwrap_or(k + 1);
             } else {
-                let mut cm = std::mem::take(&mut self.url.cm);
+                let mut cm = CmBrackets {
+                    stack: std::mem::take(self.cm_stack),
+                    link_floor: self.url.cm_link_floor,
+                };
                 let (next, _) = self.step_cm(k, &mut cm);
-                self.url.cm = cm;
+                *self.cm_stack = cm.stack;
+                self.url.cm_link_floor = cm.link_floor;
                 k = next;
             }
         }
-        debug_assert!(self.url.cm.link_floor <= self.url.cm.stack.len());
+        debug_assert!(self.url.cm_link_floor <= self.cm_stack.len());
         self.url.code_end = self.url.code_end.max(k);
     }
 

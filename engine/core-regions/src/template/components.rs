@@ -8,6 +8,20 @@ pub struct ComponentScope {
     pub slot_arm: Option<exact_plan::ArmsId>,
 }
 
+impl ComponentScope {
+    // The low bit marks a captured frame. Zero in the upper bits means no fill.
+    pub(super) fn pack(self) -> u32 {
+        self.slot_arm.map_or(0, |a| (a.0 + 1) << 1) | u32::from(self.captured)
+    }
+
+    fn unpack(bits: u32) -> Self {
+        Self {
+            captured: bits & 1 != 0,
+            slot_arm: (bits >> 1).checked_sub(1).map(exact_plan::ArmsId),
+        }
+    }
+}
+
 /// Classify all calls in plan order without searching both frame tables per call.
 pub fn component_scopes(p: &Plan) -> Vec<ComponentScope> {
     let mut scopes = use_frames(p);
@@ -109,60 +123,22 @@ pub fn component_fills(
         .filter_map(|(frame, caller)| Some((caller, frame.slot_arm?)))
 }
 
-struct Arguments {
-    programs: Programs,
-    ids: Box<[ProgramId]>,
-}
-
-#[derive(Clone)]
+/// Lowered once per visited call site and shared by the frames a window keeps.
 pub struct Call {
     scope: ComponentScope,
     start: u32,
-    span: core::ops::Range<u32>,
-    shared: Rc<Arguments>,
-}
-
-pub(super) fn lower_calls(
-    p: &Plan,
-    scopes: &[ComponentScope],
-    args: Vec<ProgramId>,
-    programs: &Programs,
-) -> Result<Vec<Call>, String> {
-    let shared = Rc::new(Arguments {
-        programs: programs.clone(),
-        ids: args.into_boxed_slice(),
-    });
-    let mut end = 0u32;
-    p.component_uses
-        .iter()
-        .zip(scopes)
-        .map(|(u, &scope)| {
-            let start = end;
-            end = start
-                .checked_add(u.args.len)
-                .ok_or("regions.arm-bindings")?;
-            Ok(Call {
-                scope,
-                start: p.component_def(u.def).props.start,
-                span: start..end,
-                shared: shared.clone(),
-            })
-        })
-        .collect()
+    args: Rc<[ExecBody]>,
 }
 
 impl Call {
-    fn args(&self) -> &[ProgramId] {
-        &self.shared.ids[self.span.start as usize..self.span.end as usize]
-    }
-
     pub(super) fn frame<'a>(
-        &'a self,
+        &self,
         region: u32,
         context: &Context<Value>,
         outer: &'a mut dyn Scope,
         track_owned: bool,
         captured: Option<Rc<[Value]>>,
+        cache: &mut crate::PropCache,
     ) -> crate::ComponentFrame<'a> {
         crate::ComponentFrame {
             carrier_region: region,
@@ -170,51 +146,126 @@ impl Call {
             props: match captured {
                 Some(values) => crate::Props::Captured(values),
                 None => crate::Props::Lazy {
-                    args: self.args(),
-                    programs: &self.shared.programs,
-                    cache: vec![None; self.args().len()],
+                    args: self.args.clone(),
+                    cache: core::mem::take(cache),
                 },
             },
             context: context.clone(),
             initializing: Default::default(),
             outer,
             track_owned,
+            forward_siblings: false,
         }
     }
 }
 
 impl Forest {
+    /// Check each reachable arm once, following the same definitions and fills as rendering.
+    pub fn any_binding_under(
+        &self,
+        p: &Plan,
+        nodes: &[u32],
+        test: impl Fn(BindingsId) -> bool,
+    ) -> bool {
+        let mut stack: Vec<_> = nodes.iter().copied().map(Group::Node).collect();
+        let mut seen = Vec::new();
+        while let Some(group) = stack.pop() {
+            match group {
+                Group::Node(id) if p.node(NodesId(id)).bindings.iter().any(&test) => return true,
+                Group::Arm(id) if !store::mark_bit(&mut seen, p.arms.len(), id as usize) => {
+                    continue
+                }
+                _ => {}
+            }
+            for child in self.tree.children(group) {
+                match child.unpack() {
+                    Site::Node(id) => stack.push(Group::Node(id)),
+                    Site::Branch(id) => {
+                        stack.extend(p.regions[id as usize].arms.iter().map(|a| Group::Arm(a.0)))
+                    }
+                    Site::Use(id) => {
+                        let caller = &p.component_uses[id as usize];
+                        stack.push(Group::Arm(p.component_def(caller.def).arm.0));
+                        if let Some(fill) =
+                            ComponentScope::unpack(self.scopes[id as usize]).slot_arm
+                        {
+                            stack.push(Group::Arm(fill.0));
+                        }
+                    }
+                    Site::Slot(_) => {}
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn ensure_call(&self, p: &Plan, id: u32) -> Result<Rc<Call>, Trap> {
+        self.calls
+            .borrow_mut()
+            .get_or_try_insert(id, || {
+                let u = p.component_use(exact_plan::ComponentUsesId(id));
+                let mut bodies = self.bodies.borrow_mut();
+                let args = u
+                    .args
+                    .iter()
+                    .map(|arg| bodies.program(p, p.arg(arg).expr))
+                    .collect::<Result<_, _>>()?;
+                Ok(Rc::new(Call {
+                    scope: ComponentScope::unpack(self.scopes[id as usize]),
+                    start: p.component_def(u.def).props.start,
+                    args,
+                }))
+            })
+            .cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn enter_component<'a>(
-        &'a self,
+        &self,
         p: &Plan,
         (id, path, slots): (u32, &str, ScopePath<'a>),
         caller: CallerScope<'a>,
         previous: &Instances<Value>,
         writes: &LocalWrites<Value>,
         live: &mut Instances<Value>,
+        run: &mut crate::Run<'_, '_>,
     ) -> Result<ComponentCall<'a>, Trap> {
         let use_id = exact_plan::ComponentUsesId(id);
         let u = p.component_use(use_id);
         let def = p.component_def(u.def);
-        let path = address(path, &format!("u{id}"));
-        let call = &self.calls[id as usize];
-        let scope = &call.scope;
+        let path = address_tag(path, b'u', id);
+        let call = self.ensure_call(p, id)?;
+        let scope = call.scope;
+        let can_split =
+            !scope.captured || (call.args.is_empty() && self.arm_slots(def.arm.0).is_empty());
         // Handlers and fills retain the props captured before slot initialization.
-        let captured = scope
-            .captured
-            .then(|| {
-                call.args()
-                    .iter()
-                    .map(|body| run(&self.programs.steps(*body, p)?, p, caller.base))
-                    .collect::<Result<Rc<[Value]>, _>>()
+        let captured: Option<Rc<[Value]>> = if scope.captured {
+            let mut eval = |arg: &ExecBody| arg.run_with(&mut run.scratch, p, caller.base);
+            Some(match &*call.args {
+                [] => Rc::from([]),
+                [a] => Rc::from([eval(a)?]),
+                [a, b] => Rc::from([eval(a)?, eval(b)?]),
+                [a, b, c] => Rc::from([eval(a)?, eval(b)?, eval(c)?]),
+                [a, b, c, d] => Rc::from([eval(a)?, eval(b)?, eval(c)?, eval(d)?]),
+                args => {
+                    for arg in args {
+                        run.args.push(eval(arg)?);
+                    }
+                    let values = run.args.drain(..).collect();
+                    run.args.shrink_to(16);
+                    values
+                }
             })
-            .transpose()?;
+        } else {
+            None
+        };
         let mut frame = call.frame(
             p.arm(def.arm).region.0,
             caller.context,
             caller.base,
             caller.track_owned,
             captured.clone(),
+            &mut run.props,
         );
         if let Some(props) = captured {
             frame.context = live.enter_component(
@@ -227,15 +278,15 @@ impl Forest {
                 def.props.start,
                 props,
                 || {
-                    for (slot, body) in self.initializers(def.arm.0) {
-                        let value = self.initial(slot, body, p, &mut frame)?;
+                    for &(_, slot) in self.arm_slots(def.arm.0) {
+                        let value = self.initial_slot(slot, p, &mut frame)?;
                         frame.initializing.insert(slot.0, value);
                     }
                     Ok(core::mem::take(&mut frame.initializing))
                 },
             )?;
         }
-        let lazy = !scope.captured && !call.span.is_empty();
+        let lazy = !scope.captured && !call.args.is_empty();
         let link = ComponentLink {
             frame: Link {
                 frame: Enclosing {
@@ -260,6 +311,7 @@ impl Forest {
             path,
             frame,
             link,
+            can_split,
         })
     }
 }

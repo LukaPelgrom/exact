@@ -1,0 +1,28 @@
+type Rect = { x: number, y: number, width: number, height: number }
+type Insets = { top: number, right: number, bottom: number, left: number }
+type ChainEntry = { number: number?, relation: string?, kinds: string[], frame: Rect?, insets: Insets? }
+type Chain = { available: bool, generation: number, entries: ChainEntry[]? }
+fn top(e: ChainEntry) -> number = match e.insets { case some(i) => i.top, case none => -1 }
+fn entries(c: Chain) -> ChainEntry[] = match c.entries { case some(es) => es, case none => [] }
+fn related(e: ChainEntry, name: string) -> bool = match e.relation { case some(r) => r == name, case none => false }
+fn ownerTop(c: Chain) -> number = match entries(c).at(0) { case some(e) => top(e), case none => -1 }
+fn relatedTop(c: Chain, name: string) -> number = match entries(c).filter(e => related(e, name)).at(0) { case some(e) => top(e), case none => -1 }
+routes nav:
+  home "/"
+component App:
+  resource outer = exactNativeChain("outer-probe") as shape Chain
+  resource chain = exactNativeChain("nested-probe") as shape Chain
+  view:
+    column:
+      button commandfor="sheet" command="show-modal":
+        text "Open sheet"
+      dialog id="sheet" width=320 height=240:
+        button id="outer-probe" commandfor="options" command="show-modal":
+          text "Options"
+        button commandfor="sheet" command="close":
+          text "Done"
+      dialog id="options" width=300 height=180:
+        column id="nested-probe" width=280 height=100:
+          text `Presenter ${round(relatedTop(chain, "presenter"))}, child ${round(ownerTop(chain))}, root ${round(relatedTop(chain, "root"))}, outer ${round(relatedTop(outer, "presenter"))}`
+          button commandfor="options" command="close":
+            text "Back to edit"

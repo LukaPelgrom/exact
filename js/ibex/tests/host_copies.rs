@@ -336,9 +336,41 @@ fn proxied_keys(wrong: &mut Vec<String>) {
     }
 }
 
+fn warmed_budget_leases() {
+    use exact_grants::policy::{AppGrantPolicy, ModuleGraphInput, APP_PRINCIPAL};
+    use exact_grants::Operation;
+    use exact_js_ibex::capsec::{BudgetDebit, CapSecSession};
+
+    let policy = AppGrantPolicy::parse_json(r#"{
+        "version": 1, "app": [{"cap": "env.read", "name": "MODE"}],
+        "packages": {"sdk": {"allowImporters": ["app"], "grants": [{"cap": "env.read", "name": "MODE"}]}}
+    }"#).unwrap();
+    let mut graph = ModuleGraphInput::default();
+    graph.packages.insert("sdk".into(), "sha256-sdk".into());
+    graph.edges.insert("app".into(), ["sdk".into()].into());
+    let session = CapSecSession::new(policy.resolve(&graph).unwrap().into());
+    let op = Operation::EnvRead {
+        name: "MODE".into(),
+    };
+    for principal in [APP_PRINCIPAL, "sdk"] {
+        let call = || {
+            let lease = session
+                .authorize_op(principal, &op, BudgetDebit::one_call())
+                .unwrap();
+            assert_eq!(session.in_flight_count(principal, "env.read"), 1);
+            drop(lease);
+            assert_eq!(session.in_flight_count(principal, "env.read"), 0);
+        };
+        call();
+        let (_, grew) = counted(principal, call);
+        assert_eq!(grew, 0, "a warm lease allocated for {principal}");
+    }
+}
+
 #[test]
 fn seeded_repeated_long_strings_are_not_copied_to_the_host() {
     let mut wrong = Vec::new();
+    warmed_budget_leases();
     repeated_string_calls(&mut wrong);
     printed_lines(&mut wrong);
     carrier_console(&mut wrong);

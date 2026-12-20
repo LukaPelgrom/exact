@@ -1,6 +1,30 @@
 //! Style syntax interpreted before a binding is emitted.
 use super::{four_sided, tags, Attr, Expr, StyleId};
 
+/// Forwarding a prop through another component can add several enum annotations.
+pub(crate) fn enum_argument(mut value: &Expr) -> Option<&Expr> {
+    let mut argument = None;
+    while let Expr::Typed(inner, contract_syntax::TypeExpr::Enum(..), _) = value {
+        value = inner;
+        argument = Some(value);
+    }
+    argument
+}
+
+/// The enum constrains the argument at the call site. Each longhand
+/// uses its own type when the compiler splits a shorthand.
+pub(crate) fn style_input(value: &Expr) -> &Expr {
+    enum_argument(value).unwrap_or(value)
+}
+
+/// Emit a literal directly. Computed arguments keep their shared binding.
+pub(crate) fn style_binding(value: &Expr) -> &Expr {
+    match style_input(value) {
+        literal @ Expr::Str(..) => literal,
+        _ => value,
+    }
+}
+
 impl crate::Lowerer<'_> {
     // A gap accepts fewer units than a box length. Check each known result
     // before its branch can mount, leaving the original binding intact.

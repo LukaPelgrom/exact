@@ -1,6 +1,6 @@
 package exact.android
 
-import android.content.res.AssetManager
+import android.content.Context
 
 /**
  * Opt-in JNI bridge for precompiled `app.ibc` session boot (`LLP 1208`). Linked only into APKs
@@ -48,7 +48,7 @@ internal object IbexNative {
  */
 internal object ExactIbexBoot {
     fun createSessionHandle(
-        assets: AssetManager,
+        context: Context,
         sharedApp: Long,
         sidArg: Long,
         primaryArg: Boolean,
@@ -61,11 +61,11 @@ internal object ExactIbexBoot {
         measurer: TextMeasurer,
         waker: AuthFenceWaker,
     ): Long {
-        val ibcBytes = assets.open("app.ibc").use { it.readBytes() }
+        val ibcBytes = context.assets.open("app.ibc").use { it.readBytes() }
         check(ibcBytes.isNotEmpty()) { "assets/app.ibc is empty" }
         if (EXACT_WALL_CLOCK) return createWithWallClock(
             plan, sharedApp, sidArg, primaryArg, rootedArg, initialUrl, savedNav, keptBytes,
-            ibcBytes, window, measurer, waker,
+            ibcBytes, window, measurer, waker, context,
         )
         val (width, height, font, top, right, bottom, left) = window
         if (sharedApp != 0L) {

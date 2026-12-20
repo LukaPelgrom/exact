@@ -4,16 +4,17 @@
 //! `exact-agent-mcp manifest` untouched (`D1`). All filesystem access and compilation run under
 //! [`contract::WorkspacePolicy`] (`D3`, `P11`, `P13`). Zero globals (`P12`); zero app bytes (`P9`).
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use contract::edits::{hole_info_json, CheckDiagnostic, CheckReport};
 use contract::{CompileSession, WorkspacePolicy};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::{
-    drain_to_newline, jsonrpc_error, jsonrpc_result, SessionBudget, SessionBudgetUsage,
-    MAX_FRAME_BYTES, MCP_PROTOCOL_VERSION,
+    json_encoded_len, jsonrpc_error, jsonrpc_result, parse_rpc_frame, push_json_item_len,
+    serve_jsonl_stdio, RpcFrame, SessionBudget, SessionBudgetUsage, MCP_PROTOCOL_VERSION,
 };
 
 /// Maximum decoded UTF-8 bytes accepted for a single source file or `check_source` buffer.
@@ -130,110 +131,18 @@ impl DevPreflightSession {
     }
 
     /// Serves newline-delimited JSON-RPC 2.0 / MCP requests with bounded frame ingress.
-    pub fn serve_stdio<R: BufRead, W: Write>(
-        &mut self,
-        mut reader: R,
-        mut writer: W,
-    ) -> io::Result<()> {
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let read = reader
-                .by_ref()
-                .take((MAX_FRAME_BYTES + 2) as u64)
-                .read_until(b'\n', &mut buf)?;
-            if read == 0 {
-                break;
-            }
-            let ended = buf.last() == Some(&b'\n');
-            let len = if ended {
-                let mut n = buf.len() - 1;
-                if n > 0 && buf[n - 1] == b'\r' {
-                    n -= 1;
-                }
-                n
-            } else {
-                buf.len()
-            };
-            if len > MAX_FRAME_BYTES {
-                if !ended {
-                    drain_to_newline(&mut reader)?;
-                }
-                let err = jsonrpc_error(
-                    Value::Null,
-                    -32600,
-                    &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
-                );
-                writeln!(writer, "{err}")?;
-                writer.flush()?;
-                continue;
-            }
-            let Ok(line) = core::str::from_utf8(&buf[..len]) else {
-                let err = jsonrpc_error(Value::Null, -32700, "invalid UTF-8 in JSON-RPC frame");
-                writeln!(writer, "{err}")?;
-                writer.flush()?;
-                continue;
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = self.handle_line(line) {
-                writeln!(writer, "{reply}")?;
-                writer.flush()?;
-            }
-        }
-        Ok(())
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, writer: W) -> io::Result<()> {
+        serve_jsonl_stdio(reader, writer, |line| self.handle_line(line))
     }
 
     /// Handles one JSON-RPC 2.0 / MCP request line. Returns `None` for notifications.
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
-        if line.len() > MAX_FRAME_BYTES {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
-            ));
-        }
-        let value: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(err) => {
-                return Some(jsonrpc_error(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {err}"),
-                ));
-            }
+        let (id, method, params) = match parse_rpc_frame(line) {
+            RpcFrame::Request(id, method, params) => (id, method, params),
+            RpcFrame::Reply(reply) => return Some(reply),
+            RpcFrame::Ignore => return None,
         };
-        let Some(obj) = value.as_object() else {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "JSON-RPC request must be an object",
-            ));
-        };
-        let has_id = obj.contains_key("id");
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
-        if has_id && !(id.is_number() || id.is_string() || id.is_null()) {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "JSON-RPC id must be a string, number, or null",
-            ));
-        }
-        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return has_id
-                .then(|| jsonrpc_error(id, -32600, "missing or invalid jsonrpc version \"2.0\""));
-        }
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return has_id.then(|| jsonrpc_error(id, -32600, "missing string method"));
-        };
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        if !has_id {
-            // `notifications/initialized` acknowledges a prior `initialize` handshake and
-            // must not bypass `initialize`.
-            return None;
-        }
-        let response = match method {
+        let response = match method.as_str() {
             "initialize" => {
                 self.initialized = true;
                 Ok(json!({
@@ -306,7 +215,7 @@ impl DevPreflightSession {
                     });
                     if err.kind() == io::ErrorKind::Other && detail.ends_with("-byte read limit") {
                         refusal["local_check"] = json!(LOCAL_FILE_CHECK);
-                        if serialized_len(&refusal) > max_bytes {
+                        if json_encoded_len(&refusal) > max_bytes {
                             refusal["detail"] =
                                 json!(format!("File exceeds {MAX_SOURCE_BYTES}-byte read limit"));
                         }
@@ -520,7 +429,34 @@ impl DevPreflightSession {
             }))
         };
 
-        if serialized_len(&make_envelope(true, Vec::new(), Vec::new())) > max_bytes {
+        #[derive(Serialize)]
+        struct ReportMeta<'a> {
+            ok: bool,
+            file: &'a str,
+            errors: usize,
+            warnings: usize,
+            total_diagnostics: usize,
+            truncated: bool,
+            diagnostics: &'static [u8],
+            holes: &'static [u8],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_check: Option<&'a str>,
+        }
+        let meta_len = |truncated: bool| {
+            json_encoded_len(&ReportMeta {
+                ok: report.ok,
+                file: rel_file,
+                errors,
+                warnings,
+                total_diagnostics: total,
+                truncated,
+                diagnostics: &[],
+                holes: &[],
+                local_check: read_limit.then_some(local_check),
+            })
+        };
+        let base_trunc = meta_len(true);
+        if base_trunc > max_bytes {
             let refusal = with_local_check(json!({
                 "ok": false,
                 "error": "base_envelope_exceeds_max_bytes",
@@ -529,82 +465,100 @@ impl DevPreflightSession {
             return (refusal, true);
         }
 
-        let projected: Vec<Value> = report
-            .diagnostics
-            .iter()
-            .map(|d| self.project_diagnostic(d, rel_file))
-            .collect();
-        let projected_holes: Vec<Value> = report
-            .diagnostics
-            .iter()
-            .filter_map(|d| {
-                let info = d.hole.as_ref()?;
-                let file = d
-                    .error
-                    .file
-                    .as_deref()
-                    .map(|p| self.normalize_or_redact(&p.to_string_lossy(), rel_file))
-                    .unwrap_or_else(|| rel_file.to_owned());
-                Some(json!({
-                    "file": file,
-                    "line": d.error.span.line,
-                    "col": d.error.span.col,
-                    "end_col": d.error.span.end_col,
-                    "info": hole_info_json(info),
-                }))
-            })
-            .collect();
+        let mut projected: Vec<(Value, usize)> = Vec::with_capacity(report.diagnostics.len());
+        let mut total_diags_bytes = 0usize;
+        for d in &report.diagnostics {
+            let v = self.project_diagnostic(d, rel_file);
+            let len = json_encoded_len(&v);
+            total_diags_bytes = push_json_item_len(total_diags_bytes, projected.is_empty(), len);
+            projected.push((v, len));
+        }
+        let mut projected_holes: Vec<(Value, usize)> = Vec::new();
+        let mut total_holes_bytes = 0usize;
+        for d in &report.diagnostics {
+            let Some(info) = d.hole.as_ref() else {
+                continue;
+            };
+            let file = d
+                .error
+                .file
+                .as_deref()
+                .map(|p| self.normalize_or_redact(&p.to_string_lossy(), rel_file))
+                .unwrap_or_else(|| rel_file.to_owned());
+            let v = json!({
+                "file": file,
+                "line": d.error.span.line,
+                "col": d.error.span.col,
+                "end_col": d.error.span.end_col,
+                "info": hole_info_json(info),
+            });
+            let len = json_encoded_len(&v);
+            total_holes_bytes =
+                push_json_item_len(total_holes_bytes, projected_holes.is_empty(), len);
+            projected_holes.push((v, len));
+        }
 
-        let full = make_envelope(false, projected.clone(), projected_holes.clone());
-        if serialized_len(&full) <= max_bytes {
-            return (full, false);
+        if meta_len(false)
+            .saturating_add(total_diags_bytes)
+            .saturating_add(total_holes_bytes)
+            <= max_bytes
+        {
+            let diags = projected.into_iter().map(|(v, _)| v).collect();
+            let holes = projected_holes.into_iter().map(|(v, _)| v).collect();
+            return (make_envelope(false, diags, holes), false);
         }
 
         // Pack holes first, then diagnostics, always verifying complete payload fits with `truncated: true`.
         let mut kept_holes = Vec::new();
-        for hole in projected_holes {
-            let mut next = kept_holes.clone();
-            next.push(hole);
-            if serialized_len(&make_envelope(true, Vec::new(), next.clone())) <= max_bytes {
-                kept_holes = next;
+        let mut holes_bytes = 0usize;
+        for (hole, len) in projected_holes {
+            let next_bytes = push_json_item_len(holes_bytes, kept_holes.is_empty(), len);
+            if base_trunc.saturating_add(next_bytes) <= max_bytes {
+                holes_bytes = next_bytes;
+                kept_holes.push(hole);
             } else {
                 break;
             }
         }
         let mut kept_diags = Vec::new();
-        for diag in &projected {
-            let mut next = kept_diags.clone();
-            next.push(diag.clone());
-            if serialized_len(&make_envelope(true, next.clone(), kept_holes.clone())) <= max_bytes {
-                kept_diags = next;
+        let mut diags_bytes = 0usize;
+        let mut first_unfit = None;
+        for (diag, len) in projected {
+            let next_bytes = push_json_item_len(diags_bytes, kept_diags.is_empty(), len);
+            if base_trunc
+                .saturating_add(holes_bytes)
+                .saturating_add(next_bytes)
+                <= max_bytes
+            {
+                diags_bytes = next_bytes;
+                kept_diags.push(diag);
             } else {
+                if kept_diags.is_empty() {
+                    first_unfit = Some(diag);
+                }
                 break;
             }
         }
-        if kept_diags.is_empty() && !projected.is_empty() {
-            if let Some(first) = projected.first() {
-                let mut summary = first.clone();
-                if let Some(obj) = summary.as_object_mut() {
-                    obj.insert("fixes".into(), json!([]));
-                    obj.insert("related".into(), json!([]));
-                    obj.insert("hole".into(), Value::Null);
-                    if let Some(msg) = obj.get("message").and_then(Value::as_str) {
-                        let capped: String = msg.chars().take(64).collect();
-                        obj.insert("message".into(), Value::String(capped));
-                    }
+        if let Some(mut summary) = first_unfit {
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("fixes".into(), json!([]));
+                obj.insert("related".into(), json!([]));
+                obj.insert("hole".into(), Value::Null);
+                if let Some(msg) = obj.get("message").and_then(Value::as_str) {
+                    let capped: String = msg.chars().take(64).collect();
+                    obj.insert("message".into(), Value::String(capped));
                 }
-                let candidate = make_envelope(true, vec![summary.clone()], kept_holes.clone());
-                if serialized_len(&candidate) <= max_bytes {
-                    kept_diags.push(summary);
-                }
+            }
+            if base_trunc
+                .saturating_add(holes_bytes)
+                .saturating_add(json_encoded_len(&summary))
+                <= max_bytes
+            {
+                kept_diags.push(summary);
             }
         }
         (make_envelope(true, kept_diags, kept_holes), false)
     }
-}
-
-fn serialized_len(value: &Value) -> usize {
-    serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
 }
 
 fn wrap_tool_result(payload: Value, is_error: bool) -> Result<Value, (i32, String)> {

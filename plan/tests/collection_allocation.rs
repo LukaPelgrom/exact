@@ -47,6 +47,28 @@ unsafe impl GlobalAlloc for ProbeAllocator {
     }
 }
 
+// This binary links the scanner but declares no surfaces.
+#[test]
+fn scanning_the_reader_itself_finds_no_records_and_allocates_nothing() {
+    let binary = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    WATCH.with(|watch| watch.set((usize::MAX, 0)));
+    let found = exact_plan::surface_arguments::declared(&binary);
+    let (_, allocations) = WATCH.with(|watch| watch.replace((0, 0)));
+    assert!(found.unwrap().is_empty());
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn choosing_a_plural_needs_no_language_buffer() {
+    use exact_plan::i18n::{plural_category, PluralCategory};
+
+    WATCH.with(|watch| watch.set((usize::MAX, 0)));
+    let category = plural_category(std::hint::black_box("RU-ru"), 22);
+    let (_, count) = WATCH.with(|watch| watch.replace((0, 0)));
+    assert_eq!(category, PluralCategory::Few);
+    assert_eq!(count, 0);
+}
+
 #[test]
 fn splitting_the_same_text_across_pool_entries_costs_no_allocations() {
     let allocations = |words: &[&str]| {
@@ -397,6 +419,90 @@ fn owned_nodes_expand_only_on_mutation() {
     copy.to_mut()[4096].order = 7;
     assert_eq!(copy.get(4096).unwrap().order, 7);
     assert_eq!(decoded.encode(), bytes);
+}
+
+#[test]
+fn eight_pending_derives_need_no_heap_and_overflow_keeps_walk_order() {
+    use exact_plan::{bytecode::transitive_instructions, Opcode};
+
+    let mut builder = PlanBuilder::new(0, 1);
+    let num = builder.primitive(TypeKind::Number);
+    let mut short = Asm::new();
+    let mut long = Asm::new();
+    for i in 0..12 {
+        let mut body = Asm::new();
+        body.number(i as f64);
+        let code = builder.code(body);
+        let d = builder.derive(&format!("d{i}"), num, code);
+        builder.set_derive_unsettled(d, None);
+        if i < 8 {
+            short.load_derive(d);
+        }
+        long.load_derive(d).load_derive(d);
+    }
+    let short = builder.code(short);
+    let long = builder.code(long);
+    let plan = builder.finish().unwrap();
+    let numbers = |body| {
+        transitive_instructions(&plan, plan.code(body))
+            .map(Result::unwrap)
+            .filter(|i| i.op == Opcode::Number)
+            .map(|i| i.number as i32)
+    };
+    WATCH.with(|watch| watch.set((usize::MAX, 0)));
+    let ordered = numbers(short).eq((0..8).rev());
+    let (_, allocations) = WATCH.with(|watch| watch.replace((0, 0)));
+    assert!(ordered);
+    assert!(numbers(long).eq((0..12).rev()));
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn binding_indices_widen_only_on_the_257th_distinct_row() {
+    for distinct in [32u16, 256, 257, 300] {
+        let mut builder = PlanBuilder::new(1, 1);
+        let exprs: Vec<_> = (0..distinct)
+            .map(|i| builder.constant(&Value::Number(f64::from(i))))
+            .collect();
+        let rows: Vec<_> = (0..distinct)
+            .cycle()
+            .take(usize::from(distinct) * 2)
+            .map(|id| BindingsRow {
+                kind: if id % 2 == 0 {
+                    BindingKind::Prop
+                } else {
+                    BindingKind::Style
+                },
+                id,
+                expr: exprs[usize::from(id)],
+                written: id % 3 != 0,
+            })
+            .collect();
+        builder.node(0, None, None, 0, &rows, &[], None);
+        let bytes = builder.finish().unwrap().encode();
+        let plan = Plan::decode(&bytes).unwrap();
+        let index_bytes = rows.len() * if distinct <= 256 { 1 } else { 2 };
+        WATCH.with(|watch| watch.set((index_bytes, 0)));
+        let copy = plan.bindings.clone();
+        let (_, indices) = WATCH.with(|watch| watch.replace((0, 0)));
+        assert_eq!(indices, 1, "{distinct} distinct bindings");
+        assert_eq!(copy.fact_slots().0, usize::from(distinct));
+        assert!(copy.iter().rev().eq(rows.iter().rev().copied()));
+        assert_eq!(plan.encode(), bytes);
+    }
+}
+
+#[test]
+fn field_pointer_unescapes_once_and_only_allocates_the_result() {
+    use exact_plan::collection::parse_field_pointer;
+    WATCH.with(|watch| watch.set((usize::MAX, 0)));
+    let parsed = parse_field_pointer("/plain/é~1名~0/~01/");
+    let (_, allocations) = WATCH.with(|watch| watch.replace((0, 0)));
+    assert_eq!(parsed.unwrap(), ["plain", "é/名~", "~1", ""]);
+    assert_eq!(allocations, 4);
+    for bad in ["/~", "/~~0", "/a~1~2"] {
+        assert_eq!(parse_field_pointer(bad), None);
+    }
 }
 
 #[test]

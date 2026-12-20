@@ -12,9 +12,9 @@ mod sound;
 #[cfg(feature = "system-text")]
 mod text;
 
-use exact_game_host::{Frame, FrameClock, HostTime, Input, Refusal, ViewFacts, World};
+use exact_game_host::{Format, Frame, FrameClock, HostTime, Input, Refusal, ViewFacts, World};
 use exact_game_hosted::HostedWorld;
-use exact_gpu_device::{Capabilities, Command, Device, Format, ReplyBody, SubmissionId};
+use exact_gpu_device::{Capabilities, Command, Device, ReadbackId, ReplyBody, SubmissionId};
 use exact_gpu_vulkan::VulkanDevice;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,13 @@ fn time(clock: rustix::time::ClockId) -> u64 {
     (t.tv_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(t.tv_nsec as u64)
+}
+
+fn last_read(frame: &Frame) -> Option<ReadbackId> {
+    frame.commands.iter().rev().find_map(|c| match c {
+        Command::ReadTexture { into, .. } => Some(*into),
+        _ => None,
+    })
 }
 
 impl Canvas {
@@ -201,13 +208,13 @@ impl Canvas {
         // during the first submit. Later frames only wait for completion.
         let seconds = if self.serial == 0 { 30 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(seconds);
+        // The host's view of the previous picture expires when it calls us again.
+        const READ: ReadbackId = ReadbackId::MAX;
+        self.gpu
+            .return_readback(READ, std::mem::take(&mut self.rgba));
         // The painter marks its batches with a one-pixel read. Other worlds
         // can append the picture read directly to their render commands.
-        if frame
-            .commands
-            .iter()
-            .any(|c| matches!(c, Command::ReadTexture { .. }))
-        {
+        if last_read(&frame).is_some() {
             loop {
                 self.submit(&frame, deadline)?;
                 frame.commands.clear();
@@ -217,7 +224,6 @@ impl Canvas {
                 }
             }
         }
-        const READ: u64 = u64::MAX;
         frame.commands.push(Command::ReadTexture {
             texture: picture,
             into: READ,
@@ -232,16 +238,9 @@ impl Canvas {
         }
         Ok(())
     }
+
     fn submit(&mut self, frame: &Frame, deadline: Instant) -> Result<Vec<u8>, String> {
-        let read = frame
-            .commands
-            .iter()
-            .rev()
-            .find_map(|c| match c {
-                Command::ReadTexture { into, .. } => Some(*into),
-                _ => None,
-            })
-            .ok_or("missing completion marker")?;
+        let read = last_read(frame).ok_or("missing completion marker")?;
         self.serial += 1;
         let id = SubmissionId(self.serial);
         self.gpu.submit(id, frame);
@@ -250,26 +249,27 @@ impl Canvas {
         let mut pixels = None;
         while !committed || pixels.is_none() {
             let replies = self.gpu.poll();
-            for reply in &replies {
-                match &reply.body {
+            self.world.replies(&replies);
+            let empty = replies.is_empty();
+            for reply in replies {
+                match reply.body {
                     ReplyBody::Committed if reply.submission == id => committed = true,
                     ReplyBody::Readback { id: tag, bytes, .. }
-                        if reply.submission == id && *tag == read =>
+                        if reply.submission == id && tag == read =>
                     {
-                        pixels = Some(bytes.clone())
+                        pixels = Some(bytes)
                     }
                     ReplyBody::Refused(r) => {
                         return Err(format!("Vulkan refused the frame: {r:?}"))
                     }
-                    ReplyBody::Fault { reason, .. } => return Err(reason.to_string()),
+                    ReplyBody::Fault { reason, .. } => return Err(reason),
                     _ => {}
                 }
             }
-            self.world.replies(&replies);
             if Instant::now() >= deadline {
                 return Err("timed out reading Vulkan frame".into());
             }
-            if replies.is_empty() {
+            if empty {
                 std::thread::sleep(Duration::from_micros(100));
             }
         }
@@ -407,7 +407,9 @@ mod tests {
                 7 => canvas.post(now, "rewind").unwrap(),
                 _ => {}
             }
+            let previous = canvas.rgba.as_ptr();
             canvas.draw([360, 640], now, period).unwrap();
+            assert!(i == 0 || canvas.rgba.as_ptr() == previous);
             let hud: serde_json::Value = serde_json::from_str(&canvas.record).unwrap();
             assert_eq!(hud["aimDeg"], if i == 0 { 0 } else { 8 });
             assert_eq!(hud["inFlight"], (2..7).contains(&i));

@@ -99,6 +99,73 @@ fn seeded_lease_obligations_are_refused() {
 }
 
 #[test]
+fn a_live_holder_keeps_its_lease_from_a_reader_in_another_time_zone() {
+    const ROOT: &str = "EXACT_LEASE_READER_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let reader = Holder::current("reader", std::path::Path::new("app-b")).unwrap();
+        let registry = Registry::at(root.into());
+        let refused = registry
+            .claim("simulator:shared", reader, None)
+            .err()
+            .expect("the reader reclaimed a live holder's lease");
+        assert!(refused.contains("held by session owner"), "{refused}");
+        assert!(registry.list().unwrap()[0].alive);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let holder = Holder::current("owner", std::path::Path::new("app-a")).unwrap();
+    let _held = Registry::at(root.path().into())
+        .claim("simulator:shared", holder, None)
+        .unwrap();
+    // At least one of the two differs from this process's own time zone.
+    for (zone, locale) in [("UTC0", "C"), ("JST-9", "fr_FR.UTF-8")] {
+        let read = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_live_holder_keeps_its_lease_from_a_reader_in_another_time_zone",
+            ])
+            .env(ROOT, root.path())
+            .env("LC_ALL", locale)
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        assert!(
+            read.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&read.stdout),
+            String::from_utf8_lossy(&read.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_local_start_time_from_an_older_lease_cannot_displace_a_live_holder() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Registry::at(root.path().into());
+    let holder = Holder::current("owner", std::path::Path::new("app")).unwrap();
+    let held = registry.claim("port:shared", holder.clone(), None).unwrap();
+    let path = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let mut legacy = serde_json::to_value(&registry.list().unwrap()[0]).unwrap();
+    legacy["token"] = "old-claim".into();
+    legacy["holder"]["process"] = "sam. 19 déc. 14:00:00 2026".into();
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    drop(held);
+    assert!(registry.list().unwrap()[0].alive);
+    assert!(registry.claim("port:shared", holder.clone(), None).is_err());
+
+    // A process that started after the claim has reused its pid.
+    legacy["taken_at_ms"] = 0.into();
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    assert!(!registry.list().unwrap()[0].alive);
+    let next = registry.claim("port:shared", holder, None).unwrap();
+    assert!(next.reclaimed);
+}
+
+#[test]
 fn expiry_is_listed_and_contention_names_the_remaining_wait() {
     let root = PathBuf::from(format!("/tmp/exact-lease-expiry-{}", std::process::id()));
     let registry = Registry::at(root.clone());

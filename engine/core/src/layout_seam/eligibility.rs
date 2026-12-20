@@ -36,6 +36,7 @@ pub struct BindingUse<'a> {
     /// The declaration is authored, not a default the compiler wrote.
     pub written: bool,
 }
+#[derive(Default)]
 pub struct BoxKind {
     pub text: bool,
     pub button: bool,
@@ -66,10 +67,8 @@ impl BoxStyle {
         if let StyleOperand::Implied(v) = initial.operand {
             result.apply(initial.property, v);
         }
-        const INLINE_STYLES: usize = 32;
-        let mut seen: [(&str, bool); INLINE_STYLES] = [("", false); INLINE_STYLES];
-        let mut seen_len = 0usize;
-        let mut bloom = 0u64;
+        let mut seen = [("", false); 32];
+        let (mut seen_len, mut bloom) = (0usize, 0u64);
         let mut overflow: Option<alloc::collections::BTreeMap<&str, bool>> = None;
         for b in bindings {
             result.computed_block_offset |= b.computed_block_offset;
@@ -78,42 +77,35 @@ impl BoxStyle {
                     map.insert(b.name, computed)
                         .is_some_and(|old| old || computed)
                 } else {
-                    let bytes = b.name.as_bytes();
-                    let h = bytes.len().wrapping_mul(31)
-                        ^ usize::from(*bytes.last().unwrap_or(&0))
-                        ^ (usize::from(*bytes.get(6).unwrap_or(&0)) << 2)
-                        ^ (usize::from(*bytes.get(bytes.len() >> 1).unwrap_or(&0)) << 4);
+                    let bs = b.name.as_bytes();
+                    let h = bs.len().wrapping_mul(31)
+                        ^ usize::from(*bs.last().unwrap_or(&0))
+                        ^ (usize::from(*bs.get(6).unwrap_or(&0)) << 2)
+                        ^ (usize::from(*bs.get(bs.len() >> 1).unwrap_or(&0)) << 4);
                     let bit = 1u64 << (h & 63);
-                    let mut dup = false;
-                    let mut found = false;
-                    if bloom & bit != 0 {
-                        for (name, old) in &mut seen[..seen_len] {
-                            if (core::ptr::eq(name.as_ptr(), b.name.as_ptr())
-                                && name.len() == b.name.len())
-                                || *name == b.name
-                            {
-                                dup = *old || computed;
-                                *old = computed;
-                                found = true;
-                                break;
-                            }
-                        }
+                    if let Some((_, old)) = (bloom & bit != 0)
+                        .then(|| {
+                            seen[..seen_len].iter_mut().find(|(n, _)| {
+                                (core::ptr::eq(n.as_ptr(), b.name.as_ptr())
+                                    && n.len() == b.name.len())
+                                    || *n == b.name
+                            })
+                        })
+                        .flatten()
+                    {
+                        core::mem::replace(old, computed) || computed
+                    } else if seen_len < seen.len() {
+                        bloom |= bit;
+                        seen[seen_len] = (b.name, computed);
+                        seen_len += 1;
+                        false
+                    } else {
+                        let mut map: alloc::collections::BTreeMap<_, _> =
+                            seen[..seen_len].iter().copied().collect();
+                        map.insert(b.name, computed);
+                        overflow = Some(map);
+                        false
                     }
-                    if !found {
-                        if seen_len < INLINE_STYLES {
-                            bloom |= bit;
-                            seen[seen_len] = (b.name, computed);
-                            seen_len += 1;
-                        } else {
-                            let mut map = alloc::collections::BTreeMap::new();
-                            for &(name, old) in &seen[..seen_len] {
-                                map.insert(name, old);
-                            }
-                            map.insert(b.name, computed);
-                            overflow = Some(map);
-                        }
-                    }
-                    dup
                 };
                 if duplicate {
                     gap("style-binding.duplicate-computed".into());
@@ -200,6 +192,7 @@ impl BoxStyle {
 
 /// The facts that later passes can read across nodes. Keep the computed
 /// style local to inspection, even when a parent follows its children.
+#[derive(Clone, Copy)]
 pub struct BoxSummary {
     display: crate::style_ir::Display,
     position: u8,
@@ -240,30 +233,31 @@ impl BoxStyle {
         let constrained =
             self.computed_limit || self.computed_root_edge || s.limits != [[V::Auto; 2]; 2];
         let mut flags = 0;
-        let mut set = |flag, enabled| {
-            if enabled {
+        for (flag, on) in [
+            (TEXT, self.text),
+            (PLAIN_TEXT, self.plain_text),
+            (BUTTON, self.button),
+            (LEAF, self.leaf),
+            (HAS_COLOUR, self.literal_colour.is_some()),
+            (LITERAL_COLOUR, self.literal_colour == Some(true)),
+            (
+                INHERITS_CAPTION,
+                self.captioned && !self.directed && !self.aligned,
+            ),
+            (DIRECTED, self.directed),
+            (BLOCK_OFFSET, self.computed_block_offset),
+            (RELATIVE, s.relative),
+            (AUTO_HEIGHT, s.height == V::Auto),
+            (SELF_ALIGNED, !matches!(s.align_self, 0 | 1 | 7)),
+            (CONSTRAINED, constrained),
+            (FILLS_VIEWPORT, self.fills_viewport()),
+            (ZERO_MINIMA, zero_minima && self.viewport_with_zero_minima()),
+            (CURRENT_BORDER, current),
+        ] {
+            if on {
                 flags |= flag;
             }
-        };
-        set(TEXT, self.text);
-        set(PLAIN_TEXT, self.plain_text);
-        set(BUTTON, self.button);
-        set(LEAF, self.leaf);
-        set(HAS_COLOUR, self.literal_colour.is_some());
-        set(LITERAL_COLOUR, self.literal_colour == Some(true));
-        set(
-            INHERITS_CAPTION,
-            self.captioned && !self.directed && !self.aligned,
-        );
-        set(DIRECTED, self.directed);
-        set(BLOCK_OFFSET, self.computed_block_offset);
-        set(RELATIVE, s.relative);
-        set(AUTO_HEIGHT, s.height == V::Auto);
-        set(SELF_ALIGNED, !matches!(s.align_self, 0 | 1 | 7));
-        set(CONSTRAINED, constrained);
-        set(FILLS_VIEWPORT, self.fills_viewport());
-        set(ZERO_MINIMA, zero_minima && self.viewport_with_zero_minima());
-        set(CURRENT_BORDER, current);
+        }
         BoxSummary {
             display: s.display,
             position: s.position,
@@ -291,25 +285,20 @@ pub fn caption_gaps(
     layout_parent: impl Fn(usize) -> Option<usize>,
     mut gap: impl FnMut(usize, usize),
 ) {
-    if !boxes.iter().any(|b| b.has(DIRECTED)) {
+    if !boxes.iter().any(|b| b.has(DIRECTED)) || !boxes.iter().any(|b| b.has(INHERITS_CAPTION)) {
         return;
     }
     let mut first_text = alloc::vec![u32::MAX; boxes.len()];
     for (t, b) in boxes.iter().enumerate() {
-        if b.has(TEXT) {
-            if let Some(p) = layout_parent(t) {
-                if first_text[p] == u32::MAX {
-                    first_text[p] = t as u32;
-                }
+        if let Some(p) = b.has(TEXT).then(|| layout_parent(t)).flatten() {
+            if first_text[p] == u32::MAX {
+                first_text[p] = t as u32;
             }
         }
     }
     for (id, b) in boxes.iter().enumerate() {
-        if !b.has(INHERITS_CAPTION) {
-            continue;
-        }
         let text = first_text[id];
-        if text == u32::MAX {
+        if !b.has(INHERITS_CAPTION) || text == u32::MAX {
             continue;
         }
         let mut at = layout_parent(id);
@@ -406,7 +395,8 @@ pub fn solver_gaps(
 ) {
     use super::driver::LayoutRefusalKey as Key;
     use crate::style_ir::Display;
-    let mut in_flow = alloc::vec![0usize; boxes.len()];
+    let has_grid = boxes.iter().any(|b| b.display == Display::Grid);
+    let mut in_flow = alloc::vec![0u32; usize::from(has_grid) * boxes.len()];
     for (node, b) in boxes.iter().enumerate() {
         let parent = layout_parent(node);
         let absolute = b.position == 2;
@@ -416,21 +406,31 @@ pub fn solver_gaps(
         {
             gap("layout.positioned-percent-block-offset");
         }
-        if let Some(p) = parent.filter(|_| !absolute && b.display != Display::None) {
-            in_flow[p] += 1;
+        if has_grid {
+            if let Some(p) = parent.filter(|_| !absolute && b.display != Display::None) {
+                in_flow[p] += 1;
+            }
         }
         // Automatic, normal and stretch ask for no alignment.
-        let aligned = b.has(SELF_ALIGNED);
-        let in_block = parent.is_none_or(|p| boxes[p].display == Display::Block);
-        if absolute && aligned && in_block {
+        if absolute
+            && b.has(SELF_ALIGNED)
+            && parent.is_none_or(|p| boxes[p].display == Display::Block)
+        {
             gap(Key::PositionedBlockAlignment.key());
         }
     }
-    for (node, b) in boxes.iter().enumerate() {
-        if b.display == Display::Grid {
+    if has_grid {
+        for (node, _) in boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.display == Display::Grid)
+        {
             // The admitted grid subset auto-flows in rows and can declare columns.
-            let columns = grid_columns(node).unwrap_or(0);
-            if grid_track_limit(in_flow[node], [columns, 0], 0) {
+            if grid_track_limit(
+                in_flow[node] as usize,
+                [grid_columns(node).unwrap_or(0), 0],
+                0,
+            ) {
                 gap(Key::GridTrackLimit.key());
             }
         }
@@ -470,11 +470,7 @@ pub fn tree_gaps(
         }
     }
     let mut depths = vec![0; boxes.len()];
-    let mut colours = if role_paint {
-        Vec::new()
-    } else {
-        vec![false; boxes.len()]
-    };
+    let mut colours = vec![false; usize::from(!role_paint) * boxes.len()];
     let mut path = Vec::new();
     for (i, style) in boxes.iter().enumerate() {
         let mut at = Some(i);
@@ -519,16 +515,7 @@ mod tests {
     }
 
     fn admitted() -> ComputedStyle {
-        let kind = BoxKind {
-            text: false,
-            button: false,
-            button_box: false,
-            control: false,
-            field: false,
-            image: false,
-            metadata: false,
-        };
-        BoxStyle::inspect(kind, true, core::iter::empty(), |_| {}).style
+        BoxStyle::inspect(BoxKind::default(), true, core::iter::empty(), |_| {}).style
     }
 
     fn solver_keys(
@@ -610,20 +597,10 @@ mod tests {
 
     #[test]
     fn duplicate_computed_style_reports_on_both_inline_and_overflow_paths() {
-        let names: Vec<alloc::string::String> =
-            (0..40).map(|i| alloc::format!("style.prop_{i}")).collect();
+        let names: Vec<_> = (0..40).map(|i| alloc::format!("style.prop_{i}")).collect();
         let run = |uses: Vec<BindingUse<'_>>| {
-            let kind = BoxKind {
-                text: false,
-                button: false,
-                button_box: false,
-                control: false,
-                field: false,
-                image: false,
-                metadata: false,
-            };
             let mut keys = Vec::new();
-            BoxStyle::inspect(kind, true, uses.into_iter(), |k| keys.push(k));
+            BoxStyle::inspect(BoxKind::default(), true, uses.into_iter(), |k| keys.push(k));
             keys
         };
         fn mk(name: &str, computed: bool) -> BindingUse<'_> {
@@ -636,31 +613,17 @@ mod tests {
                 written: true,
             }
         }
-        // Inline <=32 path: literal + literal is allowed; any computed duplicate is refused.
+        let dup = "style-binding.duplicate-computed";
         assert!(run(vec![mk(&names[0], false), mk(&names[0], false)]).is_empty());
-        assert_eq!(
-            run(vec![mk(&names[0], false), mk(&names[0], true)]),
-            ["style-binding.duplicate-computed"]
-        );
-        assert_eq!(
-            run(vec![mk(&names[0], true), mk(&names[0], false)]),
-            ["style-binding.duplicate-computed"]
-        );
-        assert_eq!(
-            run(vec![mk(&names[0], true), mk(&names[0], true)]),
-            ["style-binding.duplicate-computed"]
-        );
-        // Overflow >32 distinct styles path: still catches duplicate computed both before and after 32.
+        for (a, b) in [(false, true), (true, false), (true, true)] {
+            assert_eq!(run(vec![mk(&names[0], a), mk(&names[0], b)]), [dup]);
+        }
         let mut many: Vec<_> = names.iter().map(|n| mk(n, false)).collect();
-        many.push(mk(&names[0], false));
-        many.push(mk(&names[2], true));
-        many.push(mk(&names[36], true));
-        assert_eq!(
-            run(many),
-            [
-                "style-binding.duplicate-computed",
-                "style-binding.duplicate-computed"
-            ]
-        );
+        many.extend([
+            mk(&names[0], false),
+            mk(&names[2], true),
+            mk(&names[36], true),
+        ]);
+        assert_eq!(run(many), [dup, dup]);
     }
 }

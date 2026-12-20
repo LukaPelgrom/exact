@@ -89,3 +89,31 @@ fn buffer_requires_manifest_opt_in() {
         GlobalAccess::OptInManifest
     );
 }
+
+#[test]
+fn global_access_dispatch_matches_linear_table_for_every_entry() {
+    let modes = [
+        ExecutionMode::StatelessCall,
+        ExecutionMode::StatefulActor,
+        ExecutionMode::BuildBake,
+        ExecutionMode::DrivenVerify,
+    ];
+    for entry in EXECUTION_MODE_GLOBALS {
+        for mode in modes {
+            for actor in [false, true] {
+                assert_eq!(
+                    global_access(entry.name, mode, actor),
+                    entry.access(mode, actor),
+                    "mismatch for {} in {mode:?} (actor={actor})",
+                    entry.name
+                );
+            }
+        }
+    }
+    for unknown in ["", "unknownGlobal", "Process", "FETCH", "console.log"] {
+        for mode in modes {
+            assert_eq!(global_access(unknown, mode, false), GlobalAccess::Forbidden);
+            assert_eq!(global_access(unknown, mode, true), GlobalAccess::Forbidden);
+        }
+    }
+}

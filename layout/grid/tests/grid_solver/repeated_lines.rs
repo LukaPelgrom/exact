@@ -1,6 +1,95 @@
 use super::*;
 
 #[test]
+fn a_named_span_needs_an_anchor_to_count_matching_lines() {
+    use GridLine::*;
+    let (_, lines) = GridLineNames::split_template("[x] 30px [x] 40px [x] 50px").unwrap();
+    for span in ["span 2 x", "span x 2", "2 x span", "x 2 span"] {
+        assert_eq!(
+            lines.resolve_pair(["1", span], 3, true),
+            Ok([Line(1), Span(2)])
+        );
+        assert_eq!(
+            lines.resolve_pair(["auto", span], 3, true),
+            Ok([Auto, Span(1)])
+        );
+        assert_eq!(
+            lines.resolve_pair([span, "span 3"], 3, true),
+            Ok([Span(1), Auto])
+        );
+    }
+}
+
+#[test]
+fn inherited_tracks_bound_negative_lines_before_auto_placement() {
+    use GridLine::{Auto, Line, Span};
+    let (mut tree, root, items) = fixture(source(vec![], vec![]), 3);
+    let mut item = BoxStyle::default();
+    item.grid_item.placement[0] = [Auto, Span(2)];
+    tree.set_style(items[0], item.clone());
+    item.order = -1;
+    item.grid_item.placement[0] = [Line(-5), Auto];
+    tree.set_style(items[1], item.clone());
+    item.position = Position::Absolute;
+    tree.set_style(items[2], item);
+
+    for (columns, start) in [(3, -1), (5, 1)] {
+        let mut placement =
+            GridPlacement::new(&tree, root, [columns, 1], BoxChildren::new).unwrap();
+        while !placement.step(&tree).unwrap() {
+            assert!(placement.areas().is_none());
+        }
+        assert_eq!(
+            placement.areas().unwrap().collect::<Vec<_>>(),
+            [
+                (items[1], [[start, start + 1], [0, 1]]),
+                (items[0], [[start + 1, start + 3], [0, 1]]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn shared_lines_inherit_edges_and_split_the_gap_difference() {
+    let project =
+        |local, reversed, gap| project_subgrid_axis([-1, 3], local, reversed, [px(7), px(9)], gap);
+    assert_eq!(
+        project([0, 1], false, px(6)),
+        Some(([-1, 0], [px(7), px(3)]))
+    );
+    assert_eq!(
+        project([0, 1], true, px(-4)),
+        Some(([2, 3], [px(-2), px(9)]))
+    );
+    assert_eq!(
+        project([1, 3], true, px(5)),
+        Some(([0, 2], [LayoutUnit::from_raw(160); 2]))
+    );
+    let odd = LayoutUnit::from_raw(1);
+    assert_eq!(project([0, 4], false, odd), Some(([-1, 3], [px(7), px(9)])));
+    assert_eq!(project([0, 1], false, odd), None);
+    for outside in [[-1, 2], [1, 1], [2, 1], [0, 5]] {
+        assert_eq!(project(outside, false, px(0)), None);
+    }
+}
+
+#[test]
+fn missing_occurrences_count_outward_from_either_edge() {
+    let (_, lines) = GridLineNames::split_template("[a] 20px [a] 40px").unwrap();
+    for sign in [-1, 1] {
+        assert_eq!(
+            lines.resolve_nth("a", sign * 4, 2, true),
+            Ok(GridLine::Line(sign * 5))
+        );
+        assert_eq!(lines.resolve_nth("a", sign * 3, 2, false), Err("grid-line"));
+        assert_eq!(
+            lines.resolve_nth("a", sign * 3, i32::MAX - 1, true),
+            Err("grid-line")
+        );
+    }
+}
+
+#[test]
 fn repeated_names_follow_the_count_before_collapse() {
     let mut style = source(vec![length(10.), length(10.)], vec![]);
     style.grid_container.auto_repeat[0] = Some(GridAutoRepeat {

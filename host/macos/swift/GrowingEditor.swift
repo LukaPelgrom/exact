@@ -8,6 +8,7 @@ extension SceneTextAreaView {
       maxSize.height = container.size.height
     }
     guard !hasMarkedText(), formatting == nil else { return }
+    defer { selectionWatch.refresh() }
     let height = style.flatMap { $0.line_height_set == 0 ? nil : CGFloat($0.line_height) } ?? 0
     let paragraph = NSMutableParagraphStyle()
     paragraph.minimumLineHeight = height

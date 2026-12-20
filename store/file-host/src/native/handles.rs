@@ -72,7 +72,7 @@ pub(super) struct Handles {
     uses: u64,
     /// The count of uses before the call under way began: a file used since is the call's.
     call: u64,
-    open: BTreeMap<u64, u32>,
+    open: Vec<(u64, u32)>,
     /// Run files the call under way has used.
     #[cfg(any(test, feature = "observe"))]
     in_call: u64,
@@ -108,6 +108,11 @@ impl Handles {
             self.in_call = 0;
         }
     }
+    fn remove_open(&mut self, used: u64) {
+        if let Ok(pos) = self.open.binary_search_by_key(&used, |&(u, _)| u) {
+            self.open.remove(pos);
+        }
+    }
 }
 
 /// Whether the open failed for the process's or the system's descriptor limit.
@@ -118,24 +123,42 @@ pub(super) fn exhausted(e: &io::Error) -> bool {
         .any(|l| e.raw_os_error() == Some(l.raw_os_error()))
 }
 
+fn limit_error(e: io::Error, what: impl std::fmt::Display, closed: usize) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!(
+            "the process's descriptor limit refused {what} after the store closed {closed} of its \
+             own ({e}); raise the limit or close descriptors the app holds"
+        ),
+    )
+}
+
 impl Volume {
     /// Opens run file `n`'s descriptor for a use, closing the least recently used first
     /// where the cap is reached. A log's, a file's whose first write is to come (`make`
     /// placed it), and a number the volume does not hold, pass.
     pub(super) fn hold(&mut self, n: u32) -> io::Result<()> {
-        let Some(e) = self.files.get(&n) else {
+        let Some(e) = self.files.get_mut(&n) else {
             return Ok(());
         };
         if matches!(e.contents, Contents::Log(_) | Contents::Empty) {
             return Ok(());
         }
         let (open, used) = (e.file.is_open(), e.file.used);
+        let mru = open && self.handles.open.last() == Some(&(used, n));
         self.handles.uses += 1;
         let uses = self.handles.uses;
+        if mru {
+            self.handles.open.last_mut().unwrap().0 = uses;
+            e.file.used = uses;
+        }
         if used <= self.handles.call {
             self.first_in_call();
         }
-        self.handles.open.remove(&used);
+        if mru {
+            return Ok(());
+        }
+        self.handles.remove_open(used);
         if !open {
             self.room_for_one();
             if let Err(e) = self.reopen(n) {
@@ -144,14 +167,7 @@ impl Volume {
                 }
                 let closed = self.relieve();
                 self.reopen(n).map_err(|e| match exhausted(&e) {
-                    true => io::Error::new(
-                        e.kind(),
-                        format!(
-                            "the process's descriptor limit refused run file {n} after the \
-                             store closed {closed} of its own ({e}); raise the limit or close \
-                             descriptors the app holds"
-                        ),
-                    ),
+                    true => limit_error(e, format_args!("run file {n}"), closed),
                     false => e,
                 })?;
             }
@@ -183,26 +199,14 @@ impl Volume {
             return op(&mut self.names);
         }
         self.names.at_limit = true;
-        let first = op(&mut self.names);
-        let again = match first {
-            Err(e) if exhausted(&e) => {
-                let closed = self.relieve();
-                (closed, op(&mut self.names))
-            }
+        let (closed, result) = match op(&mut self.names) {
+            Err(e) if exhausted(&e) => (self.relieve(), op(&mut self.names)),
             done => (0, done),
         };
         self.names.at_limit = false;
-        let (closed, result) = again;
         result.map_err(|e| match exhausted(&e) {
             true => {
-                let e = io::Error::new(
-                    e.kind(),
-                    format!(
-                        "the process's descriptor limit refused {what} after the store closed \
-                         {closed} of its own ({e}); raise the limit or close descriptors the \
-                         app holds"
-                    ),
-                );
+                let e = limit_error(e, what, closed);
                 self.names.fail(&e);
                 e
             }
@@ -231,7 +235,7 @@ impl Volume {
         if let Some(e) = self.files.get_mut(&n) {
             e.file.used = uses;
         }
-        self.handles.open.insert(uses, n);
+        self.handles.open.push((uses, n));
         self.counted();
     }
     /// A run file `make` just made, its descriptor open: placed as a use.
@@ -278,28 +282,27 @@ impl Volume {
             return 0;
         }
         for call in [false, true].into_iter().take(1 + usize::from(in_call)) {
-            if self.handles.open.len() <= keep {
-                break;
-            }
-            let order: Vec<(u64, u32)> = self.handles.open.iter().map(|(&u, &n)| (u, n)).collect();
-            for (used, n) in order {
-                if self.handles.open.len() <= keep {
-                    break;
-                }
+            let mut idx = 0;
+            while idx < self.handles.open.len() && self.handles.open.len() > keep {
+                let (used, n) = self.handles.open[idx];
                 if (used > self.handles.call) != call {
+                    idx += 1;
                     continue;
                 }
                 let Some(e) = self.files.get_mut(&n) else {
-                    self.handles.open.remove(&used);
+                    self.handles.open.remove(idx);
                     continue;
                 };
-                if !e.synced {
-                    continue;
-                }
-                let Some(Ok(m)) = e.file.file.get().map(File::metadata) else {
+                let meta = e
+                    .synced
+                    .then(|| e.file.file.get())
+                    .flatten()
+                    .map(File::metadata);
+                let Some(Ok(m)) = meta else {
+                    idx += 1;
                     continue;
                 };
-                self.handles.open.remove(&used);
+                self.handles.open.remove(idx);
                 e.file.file.take();
                 (e.file.closed, e.file.identity) = (true, Some((m.dev(), m.ino())));
                 #[cfg(any(test, feature = "observe"))]
@@ -314,6 +317,10 @@ impl Volume {
                 }
             }
         }
+        let (len, cap) = (self.handles.open.len(), self.handles.open.capacity());
+        if cap > 64 && len * 4 <= cap {
+            self.handles.open.shrink_to(len.max(CAP));
+        }
         closed
     }
     /// Staged run file `n`, nothing written to it, closes its descriptor: its first use
@@ -326,7 +333,7 @@ impl Volume {
             return Ok(());
         };
         let m = f.metadata()?;
-        self.handles.open.remove(&e.file.used);
+        self.handles.remove_open(e.file.used);
         e.file.file.take();
         (e.file.closed, e.file.identity) = (true, Some((m.dev(), m.ino())));
         Ok(())
@@ -334,7 +341,7 @@ impl Volume {
     /// Run file `n` is leaving the volume: its place in the order goes with it.
     pub(super) fn forget(&mut self, n: u32) {
         if let Some(e) = self.files.get(&n) {
-            self.handles.open.remove(&e.file.used);
+            self.handles.remove_open(e.file.used);
         }
     }
     /// Records the descriptors the handle holds now, where more than any count before.
@@ -356,17 +363,23 @@ impl Volume {
 
 /// Fills each of `outs` in turn from `file`'s bytes at `at`, with one vectored positioned
 /// read where the system reads them whole; the end of the file before the last byte is an
-/// `UnexpectedEof`. A gather names at most 64 buffers, within every system's vector limit.
+/// `UnexpectedEof`. Each system call takes at most 64 buffers.
 pub(super) fn read_vectored_at(file: &File, outs: &mut [&mut [u8]], mut at: u64) -> io::Result<()> {
-    // The first buffer not yet filled, and the bytes of it already read.
-    let (mut first, mut done) = (0, 0);
+    if let [only] = outs {
+        return file.read_exact_at(only, at);
+    }
+    // An all-empty first chunk would make preadv return zero before reaching any data.
+    let mut first = outs.iter().take_while(|out| out.is_empty()).count();
+    let mut done = 0;
     while first < outs.len() {
         let (head, tail) = outs[first..].split_at_mut(1);
-        let head = io::IoSliceMut::new(&mut head[0][done..]);
-        let mut slices: Vec<_> = std::iter::once(head)
-            .chain(tail.iter_mut().map(|out| io::IoSliceMut::new(out)))
-            .collect();
-        let read = match rustix::io::preadv(file, &mut slices, at) {
+        let mut stack = std::array::from_fn::<_, 64, _>(|_| io::IoSliceMut::new(&mut []));
+        stack[0] = io::IoSliceMut::new(&mut head[0][done..]);
+        let count = 1 + tail.len().min(stack.len() - 1);
+        for (d, o) in stack[1..count].iter_mut().zip(tail) {
+            *d = io::IoSliceMut::new(o);
+        }
+        let read = match rustix::io::preadv(file, &mut stack[..count], at) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(read) => read,
             Err(rustix::io::Errno::INTR) => continue,

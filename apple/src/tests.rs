@@ -123,7 +123,68 @@ fn standalone_wall_clock_matches_the_first_elapsed_reading() {
 
 #[cfg(unix)]
 #[test]
-fn standalone_wall_clock_projects_the_place_at_open() {
+fn standalone_wall_clock_refresh_preserves_the_armed_tick() {
+    use std::{cell::Cell, rc::Rc};
+    const WALL: f64 = 1_700_000_000_000.;
+    const UPTIME: f64 = 50_000.;
+    let plan = contract::compile(
+        r#"type Time = {
+  epochAtZero: number,
+  utcOffset: number,
+  timeZone: string,
+}
+component App:
+  resource time = exactTime() as shape Time
+  state stamp = 0
+  action sample:
+    stamp = time.epochAtZero + performanceNow()
+  task tick mount:
+    every(1000, sample)
+  view:
+    column:
+      text testId="stamp" `${stamp}`
+      text testId="zone" `${time.timeZone} ${time.utcOffset}`
+"#,
+    )
+    .unwrap();
+    let mut session =
+        Session::boot::<false>(&plan.encode(), 1, 390., 700., 17., Box::new(Measured)).unwrap();
+    let now = Rc::new(Cell::new(UPTIME));
+    let clock = now.clone();
+    let loaded = session.engine().unwrap();
+    loaded
+        .engine
+        .set_wall_clock(|_| Ok((WALL - 86_400_000., 0.)));
+    assert_eq!(
+        loaded.engine.live_clock(Box::new(move || clock.get())),
+        Verdict::Accepted
+    );
+    loaded.open("/").unwrap();
+    presented(&mut session);
+    let engine = &mut session.engine().unwrap().engine;
+    let arm = engine.armed_deadline().unwrap();
+    now.set(UPTIME + 500.);
+    engine.set_wall_clock(|facts| {
+        facts.time_zone = "Asia/Kathmandu".into();
+        Ok((WALL + 500., 345.))
+    });
+    let raw = (&mut session as *mut Session).cast();
+    assert!(unsafe { core_product::exact_session_refresh_wall_clock(raw) });
+    let zone = presented(&mut session);
+    assert_eq!(String::from_utf8_lossy(&zone.utf8), "Asia/Kathmandu 345");
+    let engine = &mut session.engine().unwrap().engine;
+    assert_eq!(engine.now_ms(), UPTIME);
+    assert_eq!(engine.armed_deadline().as_ref(), Some(&arm));
+    now.set(UPTIME + 1000.);
+    assert_eq!(engine.post_deadline(arm, now.get()), Verdict::Queued);
+    assert!(session.run(), "{}", session.error);
+    let update = presented(&mut session);
+    assert_eq!(String::from_utf8_lossy(&update.utf8), "1700000001000");
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_wall_clock_projects_the_place_without_a_timer() {
     use exact_plan::Value;
 
     let bytes = contract::compile(
@@ -151,6 +212,26 @@ component App:
     for field in &place[1..=3] {
         assert_eq!(*field, Value::str("en-CA"));
     }
+    presented(&mut session);
+    let engine = &mut session.engine().unwrap().engine;
+    engine.set_wall_clock(|facts| {
+        facts.time_zone = "UTC".into();
+        Err("clock unavailable")
+    });
+    assert_eq!(engine.refresh_wall_clock(), Err("clock unavailable"));
+    assert!(session.take().is_none());
+    let engine = &mut session.engine().unwrap().engine;
+    engine.set_wall_clock(|facts| {
+        assert_eq!(facts.time_zone, "America/St_Johns");
+        facts.time_zone = "Asia/Tokyo".into();
+        Ok((1_699_999_000_000., 540.))
+    });
+    engine.refresh_wall_clock().unwrap();
+    assert_eq!(engine.wall_time(), (1_699_999_000_000., 540.));
+    assert_eq!(
+        String::from_utf8_lossy(&presented(&mut session).utf8),
+        "Asia/Tokyo"
+    );
 }
 
 #[cfg(unix)]
@@ -1122,12 +1203,9 @@ fn the_wake_record_follows_the_committed_result() {
         "component App\n  state on = false\n  action toggle\n    on = !on\n  view\n    button press=toggle wakelock=(on ? \"screen\" : \"none\")\n      text \"Play\"\n",
     )
     .unwrap();
-    let boot = Session::boot::<true>(&plan.encode(), 3, 390., 700., 17., Box::new(Measured));
-    if cfg!(exact_host_appkit) {
-        assert!(matches!(boot, Err(message) if message.contains("prop.wakelock")));
-        return;
-    }
-    let mut s = boot.unwrap();
+    // These non-product test sessions link the wake reader on AppKit too.
+    let mut s =
+        Session::boot::<true>(&plan.encode(), 3, 390., 700., 17., Box::new(Measured)).unwrap();
     let read = |session: &Session| {
         let mut record = WakeRecord::default();
         assert!(unsafe { exact_session_wakelock(session, &mut record) });
@@ -1220,6 +1298,62 @@ fn non_ibex_session_keeps_zero_uptime_anchor() {
     assert_eq!(session.uptime_at_zero(), 0.);
 }
 
+#[test]
+fn orientationlock_commits_late_feedback_and_a_withdrawal_without_a_visual_delta() {
+    let plan = contract::compile(
+        r#"component App
+  state locked = true
+  action toggle
+    locked = !locked
+  view
+    button press=toggle orientationlock=(locked ? "current" : "none")
+      text "Change"
+"#,
+    )
+    .unwrap();
+    let boot = Session::boot::<true>(&plan.encode(), 9, 390., 700., 17., Box::new(Measured));
+    if cfg!(exact_host_appkit) {
+        assert!(matches!(boot, Err(message) if message.contains("prop.orientationlock")));
+        return;
+    }
+    let mut session = boot.unwrap();
+    let sample = |observed| OrientationSample {
+        manifest: 13,
+        platform: 15,
+        natural: 1,
+        observed,
+    };
+    let read = |s: &mut Session, observed| {
+        let mut record = OrientationRecord::default();
+        assert!(unsafe { exact_session_orientationlock(s, sample(observed), &mut record) });
+        record
+    };
+    let frame = presented(&mut session);
+    let node = frame
+        .nodes
+        .iter()
+        .find(|row| row.flags & exact_scene::flag::PRESSABLE != 0)
+        .unwrap()
+        .node;
+    let pending = read(&mut session, 0);
+    assert_eq!(pending.mask, 13);
+    let locked = read(&mut session, 4);
+    assert_eq!(locked.mask, 4);
+    assert!(locked.revision > pending.revision);
+    assert_eq!(read(&mut session, 8), locked);
+    assert!(session.post(Event::Press { node }));
+    assert!(session.run());
+    assert!(session.take().is_none());
+    let withdrawn = read(&mut session, 8);
+    assert_eq!(withdrawn.mask, 13);
+    assert_eq!(withdrawn.incarnation, locked.incarnation);
+    assert_eq!(withdrawn.revision, locked.revision + 1);
+    let mut kept = withdrawn;
+    assert!(!unsafe { exact_session_orientationlock(ptr::null_mut(), sample(1), &mut kept) });
+    assert!(!unsafe { exact_session_orientationlock(&mut session, sample(3), &mut kept) });
+    assert_eq!(kept, withdrawn);
+}
+
 static BUNDLE: &[u8] = b"immutable plan";
 
 #[no_mangle]
@@ -1234,4 +1368,43 @@ fn only_the_complete_bundle_can_outlive_a_constructor() {
     assert!(core::ptr::eq(bytes, BUNDLE));
     assert!(bundled_plan(&BUNDLE[..BUNDLE.len() - 1]).is_none());
     assert!(bundled_plan(&BUNDLE.to_vec()).is_none());
+    assert!(core::ptr::eq(&*BootBytes::from(BUNDLE), BUNDLE));
+    for input in [&BUNDLE[..BUNDLE.len() - 1], &BUNDLE.to_vec()] {
+        let plan = BootBytes::from(input);
+        assert_eq!(&*plan, input);
+        assert_ne!(plan.as_ptr(), input.as_ptr());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn translations_use_the_device_place_without_exact_time() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../semantics/corpus/localized/texts.contract");
+    let plan =
+        contract::compile_path_source(&file, "component App:\n  view:\n    text t(\"plain\")\n")
+            .unwrap();
+    let mut session =
+        Session::boot::<false>(&plan.encode(), 1, 390., 700., 17., Box::new(Measured)).unwrap();
+    let loaded = session.engine().unwrap();
+    loaded.engine.set_wall_clock(|facts| {
+        core_product::clock_place::apply(facts, "UTC", "fr_CA");
+        Ok((0., 0.))
+    });
+    loaded.open("/").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&presented(&mut session).utf8),
+        "Sans paramètres"
+    );
+    let engine = &mut session.engine().unwrap().engine;
+    engine.set_wall_clock(|facts| {
+        core_product::clock_place::apply(facts, "UTC", "en_US");
+        Ok((0., 0.))
+    });
+    engine.refresh_wall_clock().unwrap();
+    assert!(session.run(), "{}", session.error);
+    assert_eq!(
+        String::from_utf8_lossy(&presented(&mut session).utf8),
+        "No placeholders"
+    );
 }

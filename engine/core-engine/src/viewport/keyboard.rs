@@ -10,12 +10,8 @@ where
         _points: Option<f32>,
         _writes: &mut Vec<Write>,
     ) -> Verdict {
-        #[cfg(all(
-            feature = "development",
-            not(exact_core_no_std),
-            not(exact_core_product)
-        ))]
-        if self.inspect.dev.as_ref().is_some_and(|dev| dev.authored) {
+        #[cfg(exact_engine_development)]
+        if self.authored_test() {
             // The authored surface has no system keyboard to restore on clear.
             let height = _points.unwrap_or(0.);
             let mut sample = self.viewport_sample();

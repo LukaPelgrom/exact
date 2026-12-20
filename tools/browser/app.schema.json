@@ -90,7 +90,7 @@
     },
     "launch": {
       "type": "array",
-      "description": "Modules whose launch parts run at launch, in this order. Each names modules/<name>/ in the app, else in exact2. Its apple/launch/*.swift is linked into the executable. Its apple/service/*.swift becomes lib<name>_service.dylib, loaded after startup.",
+      "description": "On macOS, launch modules run in the order listed. Each module supplies Swift sources in modules/<name>/apple/launch/. iOS builds reject nonempty launch lists.",
       "items": {
         "type": "string",
         "pattern": "^[a-z][a-z0-9]*$"
@@ -99,7 +99,7 @@
     },
     "moduleConfig": {
       "type": "object",
-      "description": "Per-module settings a launch part reads at launch (the Info.plist key ExactModuleConfig): module name to its settings.",
+      "description": "Settings keyed by module name. Settings alone do not activate a launch module. iOS builds omit these settings from Info.plist.",
       "additionalProperties": {
         "type": "object"
       },
@@ -338,7 +338,13 @@
       "additionalProperties": false,
       "properties": {
         "client_shell": { "type": "boolean", "description": "Publish one shared document for client routes." },
-        "reserved_literals": { "type": "boolean", "description": "A fully literal route before a capture reserves that URL." },
+        "external_paths": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^(/([.]{0,2}[A-Za-z0-9_~-]|[.]{3})[A-Za-z0-9._~-]*)+$" },
+          "description": "List root-relative prefixes served by another site on this origin. Use nonempty ASCII segments of letters, digits, hyphen, dot, underscore or tilde. Exclude . and .. segments. Only root-relative links matching a whole prefix qualify. A percent sign, backslash, ASCII whitespace, control or dot segment in the path keeps the link local."
+        },
+        "reserved_literals": { "type": "boolean", "description": "An earlier literal path reserves that URL. Two capture patterns may overlap if all literal segments in the table use only ASCII letters, digits, -, ., _ or ~. At the first position with a literal opposite a capture, the earlier row must have the literal. It owns every shared URL. Excludes typed parameters, redirects and static pages." },
         "preserve_query_order": { "type": "boolean", "description": "Retain the order of query keys in the browser." },
         "numbered_queries": {
           "type": "array",
@@ -1091,6 +1097,84 @@
       },
       "x-ios-impact": "native-binary"
     },
+    "dataActor": {
+      "description": "Keep one app.ts source in a private realm until navigation resets or the session ends.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "sources"],
+      "properties": {
+        "scope": { "const": "session-reset" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "x-ios-impact": "native-binary"
+    },
+    "background_tasks": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Declared background tasks (LLP 1266.003). Each entry binds a logical task id to its exported handler, task kind (`refresh` or `processing`), and fixed platform constraints. iOS derives `UIBackgroundModes`, deduplicated physical `BGTaskSchedulerPermittedIdentifiers` slots, and pre-scene launch registration from this single declaration.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "handler"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+            "x-hint": "use dot-separated ASCII labels, such as \"vehicle\" or \"outbox\""
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["refresh", "processing"],
+            "description": "Task class: `refresh` for short periodic checks (`BGAppRefreshTask` on iOS) or `processing` for longer maintenance (`BGProcessingTask` on iOS)."
+          },
+          "handler": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$",
+            "description": "Exported background task handler identifier invoked when the OS schedules this task."
+          },
+          "constraints": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "network": {
+                "type": "string",
+                "enum": ["any", "connected", "unmetered"],
+                "description": "Network requirement for this task. Defaults to `connected`. Android WorkManager enforces all three modes; iOS `processing` maps both `connected` and `unmetered` to `requiresNetworkConnectivity`, and iOS `refresh` has no OS network flag."
+              },
+              "ios": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "requiresExternalPower": {
+                    "type": "boolean",
+                    "description": "Require external power on iOS `processing` tasks (`BGProcessingTaskRequest.requiresExternalPower`)."
+                  }
+                }
+              },
+              "android": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "charging": {
+                    "type": "boolean",
+                    "description": "Require external power on Android WorkManager."
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "x-ios-impact": "native-binary"
+    },
     "open_url": {
       "type": "object",
       "additionalProperties": false,
@@ -1379,7 +1463,7 @@
     },
     "share_target": {
       "type": "object",
-      "description": "The Web App Manifest's share target: this app in other apps' share sheets (LLP 1133.024 D1). A share arrives as one location, `action` with the shared members under the names `params` gives them; files by a token that `sharedFiles(entry, name)` reads. The Apple bake derives a share extension, Android intent filters; the published web member is always GET with the text members only.",
+      "description": "The Web App Manifest's share target (LLP 1133.024 D1). A share opens `action` with the fields named in `params`. Files arrive as a token for `sharedFiles(entry, name)`. The published web manifest uses GET with text fields only. Omit `share_target` for iOS. Exact does not build an iOS share extension.",
       "required": [
         "action",
         "params"
@@ -1454,7 +1538,7 @@
         },
         "apple": {
           "type": "object",
-          "description": "Apple's words (D6): `NSExtensionActivationRule` beats the derived rule; `postTitle` is a strings key for the compose sheet's post button.",
+          "description": "Share extension settings. Standalone iOS builds refuse `share_target` even when these settings are present.",
           "properties": {
             "NSExtensionActivationRule": {
               "oneOf": [
@@ -1548,10 +1632,10 @@
       ],
       "properties": {
         "id": {
-          "description": "The reverse-DNS identity: the bundle identifier on Apple, the update stream's app id, and app.ts's `appId`. `exact new` writes com.example.<name>-<six hex digits>, unique to the app; change it before distributing.",
+          "description": "The reverse-DNS identity in the compiled plan, the update stream and app.ts's `appId`. It supplies the default web settings namespace and native identifiers. Set an identifier you own before distributing.",
           "type": "string",
           "pattern": "^[a-zA-Z][a-zA-Z0-9-]*(\\.[a-zA-Z][a-zA-Z0-9-]*)+$",
-          "x-hint": "every dot-separated part starts with a letter, since the Linux app id and the default Android package require that (Apple alone allows a leading digit). Put a letter before a part that starts with a digit, as in com.example.x2048, and set host.android.id when Android needs a different package.",
+          "x-hint": "Start each part with a letter, as in com.example.x2048. Set host.android.applicationId or host.ios.bundleId when a store needs a different identifier.",
           "x-ios-impact": "stamp-plist"
         },
         "name": {
@@ -1633,6 +1717,18 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "bundleId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$",
+              "description": "The iOS bundle identifier for building and signing. Defaults to app.id.",
+              "x-ios-impact": "stamp-plist"
+            },
+            "id": {
+              "deprecated": true,
+              "not": {},
+              "x-hint": "Use host.ios.bundleId for the iOS bundle identifier.",
+              "x-ios-impact": "native-binary"
+            },
             "buildNumber": {
               "type": "string",
               "pattern": "^[0-9]+(\\.[0-9]+){0,2}$",
@@ -1822,7 +1918,19 @@
         },
         "android": {
           "type": "object",
-          "description": "The android host's settings.",
+          "description": "The Android host's settings.",
+          "properties": {
+            "applicationId": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$",
+              "description": "The Android package name for APKs and Play. Defaults to app.id with hyphens replaced by underscores."
+            },
+            "id": {
+              "deprecated": true,
+              "not": {},
+              "x-hint": "Use host.android.applicationId for the Android package name."
+            }
+          },
           "x-ios-impact": "metadata-only"
         },
         "linux": {
@@ -2076,6 +2184,19 @@
             "tokenEndpoint": {
               "$ref": "#/$defs/pkceEndpoint"
             },
+            "userInfoEndpoint": {
+              "$ref": "#/$defs/pkceEndpoint"
+            },
+            "resource": {
+              "$ref": "#/$defs/pkceEndpoint"
+            },
+            "authorizationParameters": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "clientId": {
               "type": "string",
               "minLength": 1
@@ -2109,7 +2230,7 @@
     },
     "env": {
       "type": "array",
-      "description": "The settings app.ts reads at build (LLP 1153 D4), as `const API = import.meta.env.API_BASE_URL`, optionally `?? 'a default'`: each value comes from the environment, then `.env.local`, then `.env` beside app.json, and is inlined into the module. Every value is public: it ships in the module on every host, so a secret never belongs here. A name app.ts reads that this list lacks, or one it lists that app.ts never reads, is refused at build. `{ \"name\": \"API_BASE_URL\", \"launch\": true }` marks one a launch may give (LLP 1153.002): on Apple, Linux and Windows a non-empty value in the launched process's environment replaces the build's (`SIMCTL_CHILD_API_BASE_URL`, an XCUITest's `launchEnvironment`, `devicectl`'s `--environment-variables`); Android and the web read the build's. Grants are fixed at build, so a grant over a marked name is refused, and its name may not begin with EXACT_.",
+      "description": "Public settings read as `import.meta.env.NAME` in app.ts or as the entire base URL of a Contract `api` group with `url \"{env:NAME}\"`. Values come from the process environment, then `.env.local`, then `.env` beside app.json. They ship with the app. Keep secrets out of them. The trusted web source build counts both kinds of reads when checking for unused names. API bases require a value at build time and cannot be marked for launch. For TypeScript settings marked `launch: true` (LLP 1153.002), a non-empty value in the launched process environment overrides the build value on Apple, Linux and Windows. Android and the web use the build value. Launch settings cannot supply grants or have names starting with EXACT_.",
       "uniqueItems": true,
       "items": {
         "oneOf": [
@@ -2300,18 +2421,19 @@
       "x-hint": "use an HTTPS URL without userinfo or a fragment, or use loopback HTTP for development"
     },
     "webCookieSession": {
-      "description": "The web target's sign-in (LLP 1172.009 E5): a backend on the page's own origin keeps the tokens and sets an HttpOnly session cookie, so no script on the page reads one. `session` answers who is signed in, `signIn` starts a sign-in and `signOut` ends it.",
+      "description": "The web target's sign-in (LLP 1172.009 E5): one account backend keeps the tokens and sets an HttpOnly session cookie, so no script on the page reads one. `session` answers who is signed in, `signIn` starts a sign-in and `signOut` ends it.",
       "type": "object",
       "required": ["kind", "session", "signIn", "signOut"],
       "properties": {
         "kind": { "enum": ["cookie-session"] },
+        "origin": { "type": "string", "description": "The HTTPS origin of the cookie backend. Defaults to the page origin. HTTP is allowed on loopback." },
         "session": { "$ref": "#/$defs/sameOriginPath" },
         "signIn": { "$ref": "#/$defs/sameOriginPath" },
         "signOut": { "$ref": "#/$defs/sameOriginPath" }
       },
       "additionalProperties": false
     },
-    "sameOriginPath": { "type": "string", "pattern": "^(?!//)(?!(?:[^?]*/)?\\.{1,2}(?:[/?]|(?![\\s\\S])))/[^#%\\\\\\s\\x00-\\x1f\\x7f-\\x9f]*(?![\\s\\S])", "x-hint": "use a path on the page's own origin, such as /auth/session, without a scheme, host, percent escape, dot segment or fragment" },
+    "sameOriginPath": { "type": "string", "pattern": "^(?!//)(?!(?:[^?]*/)?\\.{1,2}(?:[/?]|(?![\\s\\S])))/[^#%\\\\\\s\\x00-\\x1f\\x7f-\\x9f]*(?![\\s\\S])", "x-hint": "use a path on the account origin, such as /auth/session, without a scheme, host, percent escape, dot segment or fragment" },
     "webCsp": {
       "description": "Directives by name in lower case, each a list of sources to add to Exact's, or a string that replaces Exact's value (the word `exact` standing for Exact's sources).",
       "type": "object",

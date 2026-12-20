@@ -1,4 +1,5 @@
 use super::*;
+use exact_plan::BindingKind;
 use std::fs;
 
 fn compile_ios_plan(source: &str) -> (tempfile::TempDir, exact_plan::Plan) {
@@ -311,9 +312,10 @@ fn date_picker_admits_a_controlled_time_and_refuses_canvas() {
         Some("host.ios.unpresented-control.time")
     );
     assert_eq!(refusals[0].nodes, [NodesId(1)]);
-    assert!(product_refusals(&canvas, true, false)
+    assert!(inspect_scene(&canvas, true, false)
+        .refusals
         .iter()
-        .any(|r| r.contains("time")));
+        .any(|r| r.message.contains("time")));
 }
 
 #[test]
@@ -358,9 +360,10 @@ fn date_picker_admits_a_controlled_date_and_refuses_canvas() {
         Some("host.ios.unpresented-control.date")
     );
     assert_eq!(refusals[0].nodes, [NodesId(1)]);
-    assert!(product_refusals(&canvas, true, false)
+    assert!(inspect_scene(&canvas, true, false)
+        .refusals
         .iter()
-        .any(|r| r.contains("date")));
+        .any(|r| r.message.contains("date")));
 }
 
 #[test]
@@ -389,10 +392,10 @@ fn select_uses_the_native_control_catalogue_during_admission() {
       canvas surface=rectangle(20,"#14954a") width=40 height=32
 "##,
     );
-    assert!(product_refusals(&plan, false, false).is_empty());
-    let build = product_refusals(&canvas, true, false);
+    assert!(inspect_scene(&plan, false, false).refusals.is_empty());
+    let build = inspect_scene(&canvas, true, false).refusals;
     assert_eq!(build.len(), 1);
-    assert!(build[0].contains("select"), "{build:?}");
+    assert!(build[0].message.contains("select"), "{build:?}");
     let drawers = crate::root().join("apple/tool/tests/canvas/resident");
     let refusals = admit_ios_plan(&canvas, &drawers, false).unwrap_err();
     assert_eq!(refusals.len(), 1);
@@ -434,9 +437,12 @@ fn checked_buttons_use_accessibility_without_linking_the_native_switch() {
     let (dir, plan) = compile_ios_plan(switch);
     admit_ios_plan(&plan, dir.path(), false).unwrap();
     check_ios_plan(&plan, dir.path(), false, false).unwrap();
-    assert!(product_refusals(&plan, false, false).is_empty());
-    let build = product_refusals(&plan, true, false);
-    assert!(build.len() == 1 && build[0].contains("switch"), "{build:?}");
+    assert!(inspect_scene(&plan, false, false).refusals.is_empty());
+    let build = inspect_scene(&plan, true, false).refusals;
+    assert!(
+        build.len() == 1 && build[0].message.contains("Switch"),
+        "{build:?}"
+    );
 
     for source in [
         r#"component App:
@@ -489,7 +495,7 @@ fn checked_buttons_use_accessibility_without_linking_the_native_switch() {
         let (dir, button) = compile_ios_plan(source);
         admit_ios_plan(&button, dir.path(), false).unwrap();
         check_ios_plan(&button, dir.path(), false, false).unwrap();
-        assert!(product_refusals(&button, true, false).is_empty());
+        assert!(inspect_scene(&button, true, false).refusals.is_empty());
         assert!(!crate::selection::switch_control(&button, false, false));
         assert!(crate::selection::accessibility(&button));
     }
@@ -509,6 +515,44 @@ fn checked_buttons_use_accessibility_without_linking_the_native_switch() {
         refused[0].key.as_deref(),
         Some("host.ios.unpresented-role.article")
     );
+}
+
+#[test]
+fn labelled_artwork_uses_accessibility_without_image_assets() {
+    for role in ["img", "image", "unknown IMG heading"] {
+        let (dir, plan) = compile_ios_plan(&format!(
+            "component App:\n  view:\n    column role=\"{role}\" aria-label=\"Chart\":\n      text \"Example\"\n"
+        ));
+        check_ios_plan(&plan, dir.path(), false, false).unwrap();
+        assert!(crate::selection::accessibility(&plan));
+        assert!(!crate::selection::native(&plan, "Image"));
+    }
+}
+
+#[test]
+fn paragraph_repairs_distinguish_the_tag_from_a_written_role() {
+    let (dir, plan) = compile_ios_plan(
+        r#"component App:
+  view:
+    column:
+      p "First"
+      text "Second" role="paragraph"
+      p "Third"
+"#,
+    );
+    let errors = admit_ios_plan(&plan, dir.path(), false).unwrap_err();
+    let [implicit, explicit] = errors.as_slice() else {
+        panic!("{errors:?}");
+    };
+    assert_eq!(implicit.nodes, [NodesId(1), NodesId(3)]);
+    assert!(implicit.message.contains("`p`"));
+    assert!(implicit.guidance.as_deref().unwrap().contains("`text`"));
+    assert_eq!(explicit.nodes, [NodesId(2)]);
+    assert!(explicit
+        .guidance
+        .as_deref()
+        .unwrap()
+        .contains("remove `role=\"paragraph\"`"));
 }
 
 #[test]
@@ -557,7 +601,42 @@ fn refuses_uikit_unpresented_aria_roles_and_admits_presented_roles() {
 }
 
 #[test]
-fn ios_links_sheet_properties_only_on_dialogs() {
+fn ios_admits_grabber_on_keyed_sheet_routes() {
+    let source = r#"routes nav:
+  home "/":
+    detail "/detail" modal
+component App:
+  state show = true
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationGrabber=(show ? "visible" : "auto"):
+          text "Content"
+"#;
+    let (dir, plan) = compile_ios_plan(source);
+    admit_ios_plan(&plan, dir.path(), false).unwrap();
+    for invalid in [
+        source.replace(" modal", ""),
+        source
+            .replace(
+                " navigationGrabber=",
+                ":\n          column navigationGrabber=",
+            )
+            .replace("          text", "            text"),
+    ] {
+        let (dir, plan) = compile_ios_plan(&invalid);
+        let refused = admit_ios_plan(&plan, dir.path(), false).expect_err(&invalid);
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.key.as_deref() == Some("prop.navigationGrabber")),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn ios_accepts_dialog_sheet_options_and_refuses_plain_columns() {
     let source = r#"component App:
   view:
     main:
@@ -587,17 +666,73 @@ fn ios_links_sheet_properties_only_on_dialogs() {
 }
 
 #[test]
-fn refuses_uikit_unpresented_popovers_and_admits_alertdialog_close_and_dialogs() {
+fn a_button_opener_cannot_mask_an_invalid_popover_command() {
+    for command in [
+        r#"showPopover("details", source="absent")"#,
+        r#"showPopover("details", source=(on ? "absent" : "anchor"))"#,
+        r#"showPopover(on ? "missing" : "details")"#,
+        r#"hidePopover("missing")"#,
+    ] {
+        let source = format!(
+            r#"component App:
+  state on = true
+  action invoke:
+    {command}
+  view:
+    main:
+      button "Open" popovertarget="details"
+      button "Invoke" id="anchor" press=invoke
+      column id="details" popover="manual":
+        text "Details"
+"#
+        );
+        let (dir, plan) = compile_ios_plan(&source);
+        let errors = admit_ios_plan(&plan, dir.path(), false).expect_err(command);
+        assert!(
+            errors
+                .iter()
+                .any(|r| r.key.as_deref() == Some("host.ios.unpresented-popover")),
+            "{command}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn uikit_admits_anchored_panels_and_rejects_unresolved_popover_targets() {
     let (dir, popover_plan) = compile_ios_plan(
         "component App:\n  view:\n    main:\n      button(popovertarget=\"menu\"):\n        text(\"Open\")\n      column(id=\"menu\", popover=\"auto\"):\n        text(\"Item\")\n",
     );
-    let refusals = admit_ios_plan(&popover_plan, dir.path(), false).unwrap_err();
-    assert!(
-        refusals
+    admit_ios_plan(&popover_plan, dir.path(), false).unwrap();
+
+    let anchored = r#"component App:
+  view:
+    main:
+      button "Open" popovertarget="details" popovertargetaction="show"
+      column id="details" popover="manual" position-area="bottom span-right" width=240 height=120:
+        text "Details"
+        button "Done" popovertarget="details" popovertargetaction="hide"
+"#;
+    let (dir, plan) = compile_ios_plan(anchored);
+    admit_ios_plan(&plan, dir.path(), false).unwrap();
+    assert!(!crate::selection::appearance(&plan));
+    for invalid in [
+        anchored.replace(
+            "Open\" popovertarget=\"details",
+            "Open\" popovertarget=\"missing",
+        ),
+        anchored.replace(
+            "    main:",
+            "    main:\n      row id=\"details\":\n        text \"Shadow\"",
+        ),
+        anchored.replace("action=\"show\"", "action=\"hide\""),
+    ] {
+        let (dir, plan) = compile_ios_plan(&invalid);
+        let errors = admit_ios_plan(&plan, dir.path(), false).unwrap_err();
+        assert!(errors.iter().any(|r| r.message.contains("position_area")));
+        assert!(errors
             .iter()
-            .any(|r| r.key.as_deref() == Some("host.ios.unpresented-popover")),
-        "expected unpresented-popover refusal, got: {refusals:?}"
-    );
+            .any(|r| r.key.as_deref() == Some("host.ios.unpresented-popover")));
+    }
 
     // Popover root with mixed-case "AlertDialog" does not match native.rs exact `== "alertdialog"`.
     let (dir_case, case_plan) = compile_ios_plan(
@@ -873,6 +1008,28 @@ component App:
 }
 
 #[test]
+fn context_popover_refusal_locates_the_button_even_without_a_menu() {
+    let (dir, plan) = compile_ios_plan(
+        r#"component App:
+  state aimed = false
+  action aim:
+    aimed = true
+  view:
+    button "Hold me" contextmenu=aim contextPopover="menu"
+"#,
+    );
+    for origin in [false, true] {
+        let refusals = check_ios_plan(&plan, dir.path(), origin, false).unwrap_err();
+        assert!(
+            refusals.iter().any(|r| {
+                r.key.as_deref() == Some("host.ios.unpresented-popover") && r.nodes == [NodesId(0)]
+            }),
+            "{refusals:?}"
+        );
+    }
+}
+
+#[test]
 fn context_menu_requires_a_link_and_actionable_submenu() {
     let source = r#"routes nav:
   home "/"
@@ -944,7 +1101,7 @@ fn range_requires_the_native_slider_and_its_own_role() {
     );
     admit_ios_plan(&plan, dir.path(), false).unwrap();
     check_ios_plan(&plan, dir.path(), false, false).unwrap();
-    assert!(product_refusals(&plan, false, false).is_empty());
+    assert!(inspect_scene(&plan, false, false).refusals.is_empty());
 
     let (_, canvas) = compile_ios_plan(
         r##"component App:
@@ -954,9 +1111,10 @@ fn range_requires_the_native_slider_and_its_own_role() {
       canvas surface=rectangle(20,"#14954a") width=40 height=32
 "##,
     );
-    assert!(product_refusals(&canvas, true, false)
+    assert!(inspect_scene(&canvas, true, false)
+        .refusals
         .iter()
-        .any(|r| r.contains("range")));
+        .any(|r| r.message.contains("range")));
     let drawers = crate::root().join("apple/tool/tests/canvas/resident");
     let refused = admit_ios_plan(&canvas, &drawers, false).unwrap_err();
     assert_eq!(refused.len(), 1);
@@ -1066,5 +1224,55 @@ component App:
         if let Err(errors) = result {
             assert!(errors.iter().any(|e| e.key.as_deref() == Some("start_url")));
         }
+    }
+}
+
+#[test]
+fn page_button_opens_the_menu_beside_it() {
+    let source = r#"component App:
+  state picked = "First"
+  action pick(value: string):
+    picked = value
+  view:
+    main:
+      row:
+        button popovertarget="picker" aria-haspopup="menu" testId="choose":
+          text "Choose"
+        column id="picker" popover="auto" role="menu":
+          for a in ["First", "Second"] key=a:
+            button press=pick(a) popovertarget="picker" popovertargetaction="hide" role="menuitemradio" aria-checked=(a == picked) testId=a:
+              text a
+      text picked
+"#;
+    let (dir, plan) = compile_ios_plan(source);
+    admit_ios_plan(&plan, dir.path(), false).unwrap();
+    assert!(product_menus(&plan).unwrap());
+    for (from, to) in [
+        (
+            "        button popovertarget=",
+            "        button \"More\" popovertarget=\"picker\"\n        button popovertarget=",
+        ),
+        ("      row:", "      for n in [1, 2] key=n:"),
+        ("\"picker\"", "\"\""),
+        ("press=pick(a) ", ""),
+        ("action=\"hide\"", "action=\"show\""),
+        ("aria-checked=(a == picked) ", ""),
+        ("popover=\"auto\"", "popover=\"manual\""),
+        (
+            "button popovertarget=",
+            "button press=pick(\"x\") popovertarget=",
+        ),
+        ("text a", "text a\n              text a"),
+        (
+            "      text picked",
+            "      column id=\"picker\" popover=\"auto\" role=\"menu\":\n        text \"x\"",
+        ),
+        ("        column id=", "      row:\n        column id="),
+    ] {
+        let (dir, plan) = compile_ios_plan(&source.replace(from, to));
+        assert!(
+            admit_ios_plan(&plan, dir.path(), false).is_err(),
+            "{from} -> {to}"
+        );
     }
 }

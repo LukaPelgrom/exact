@@ -43,6 +43,7 @@ pub struct Target {
 pub struct Package {
     pub targets: Vec<Target>,
     pub features: BTreeMap<String, Vec<String>>,
+    pub(crate) default_run: Option<String>,
 }
 
 pub(super) fn manifest(dir: &Path) -> Result<toml::Table, String> {
@@ -70,6 +71,7 @@ pub fn package(dir: &Path) -> Result<Package, String> {
     };
     let package = m.get("package");
     let package_name = string(package, "name").ok_or("the manifest names no package")?;
+    let default_run = string(package, "default-run").map(String::from);
     // Before the 2018 edition, declaring one target disabled automatic
     // discovery of its kind. A missing edition defaults to 2015.
     let edition = package.and_then(|p| p.get("edition"));
@@ -115,40 +117,46 @@ pub fn package(dir: &Path) -> Result<Package, String> {
         let declared = m.get(key).and_then(toml::Value::as_array);
         for t in declared.into_iter().flatten() {
             let name = string(Some(t), "name").ok_or_else(|| format!("unnamed {key} target"))?;
-            let default_path = inferred.remove(name);
+            let implicit = inferred.remove(name);
             let root = string(Some(t), "path")
                 .map(|p| dir.join(p))
-                .or(default_path)
+                .or(implicit)
                 .ok_or_else(|| format!("no source for {key} target `{name}`"))?;
             add(kind, name.into(), &root, Some(t));
             paths.push(root);
         }
-        let auto = modern || declared.is_none();
-        if flag(package, &format!("auto{key}s"), auto) {
-            inferred.retain(|_, root| !paths.contains(root));
-            for (name, root) in inferred {
+        if flag(
+            package,
+            &format!("auto{key}s"),
+            modern || declared.is_none(),
+        ) {
+            for (name, root) in inferred.into_iter().filter(|(_, r)| !paths.contains(r)) {
                 add(kind, name, &root, None);
             }
         }
     }
-    Ok(Package { targets, features })
+    Ok(Package {
+        targets,
+        features,
+        default_run,
+    })
 }
 
 /// Cargo's automatic targets in `dir`: each `<name>.rs`, and each
 /// `<name>/main.rs`.
 fn auto_targets(dir: &Path) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() && path.join("main.rs").is_file() {
-            out.insert(name, path.join("main.rs"));
+        let path = entry.path();
+        if path.is_dir() {
+            let main = path.join("main.rs");
+            if main.is_file() {
+                out.insert(name, main);
+            }
         } else if let Some(stem) = name.strip_suffix(".rs") {
             out.insert(stem.to_string(), path);
         }
@@ -164,7 +172,7 @@ const MAX_DEPTH: usize = 32;
 /// as for a file the compiler found by its module's name.
 fn read_module(
     file: &Path,
-    prefix: &[String],
+    prefix: &[&str],
     children: Option<PathBuf>,
     out: &mut Vec<Test>,
     depth: usize,
@@ -175,24 +183,24 @@ fn read_module(
     let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
-    let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let parent = file.parent().unwrap_or(Path::new(""));
     let children = children.unwrap_or_else(|| {
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if depth == 0 || stem == "mod" {
-            parent.clone()
+            parent.to_path_buf()
         } else {
             parent.join(stem)
         }
     });
     let tokens = lex(&text);
-    let mut path = prefix.to_vec();
+    let mut path: Vec<&str> = prefix.to_vec();
     let mut inline = Vec::new();
-    let mut attrs = Vec::new();
+    let mut attrs: Vec<&str> = Vec::new();
     let mut braces = 0usize;
     for i in 0..tokens.len() {
         match &tokens[i..] {
             [Token::Attr(a), ..] => {
-                attrs.push(a.clone());
+                attrs.push(*a);
                 continue;
             }
             [Token::Open, ..] => braces += 1,
@@ -203,35 +211,42 @@ fn read_module(
                 }
                 braces = braces.saturating_sub(1);
             }
-            [Token::Include(file), ..] => {
-                let target = parent.join(file);
+            [Token::Include(inc), ..] => {
+                let target = parent.join(inc);
                 let dir = target.parent().map(Path::to_path_buf);
                 read_module(&target, &path, dir, out, depth + 1);
             }
-            [Token::Ident(word), Token::Ident(name), Token::Open, ..] if word == "mod" => {
+            [Token::Ident("mod"), Token::Ident(name), Token::Open, ..] => {
                 inline.push(braces + 1);
-                path.push(name.clone());
+                path.push(*name);
             }
-            [Token::Ident(word), Token::Ident(name), Token::Semi, ..] if word == "mod" => {
+            [Token::Ident("mod"), Token::Ident(name), Token::Semi, ..] => {
                 let here = path[prefix.len()..]
                     .iter()
                     .fold(children.clone(), |d, n| d.join(n));
                 let (target, dir) = if let Some(p) = path_attribute(&attrs) {
-                    let target = if inline.is_empty() { &parent } else { &here }.join(p);
-                    let dir = target.parent().map(Path::to_path_buf);
-                    (target, dir)
+                    let t = if inline.is_empty() { parent } else { &here }.join(p);
+                    let dir = t.parent().map(Path::to_path_buf);
+                    (t, dir)
                 } else {
-                    let flat = here.join(format!("{name}.rs"));
-                    let nested = here.join(name).join("mod.rs");
-                    (if flat.is_file() { flat } else { nested }, None)
+                    let flat = here.join(name).with_extension("rs");
+                    let source = if flat.is_file() {
+                        flat
+                    } else {
+                        here.join(name).join("mod.rs")
+                    };
+                    (source, None)
                 };
-                path.push(name.clone());
+                path.push(*name);
                 read_module(&target, &path, dir, out, depth + 1);
                 path.pop();
             }
-            [Token::Ident(word), Token::Ident(name), ..] if word == "fn" => {
-                if attrs.iter().any(|a| is_test(a)) {
-                    path.push(name.clone());
+            [Token::Ident("fn"), Token::Ident(name), ..] => {
+                if attrs.iter().any(|a| {
+                    let p = attr_path(a);
+                    p == "test" || p.ends_with("::test")
+                }) {
+                    path.push(name);
                     out.push(Test {
                         name: path.join("::"),
                         ignored: attrs.iter().any(|a| attr_path(a) == "ignore"),
@@ -249,35 +264,29 @@ fn read_module(
 /// The path of an attribute's text (`test` in `#[test]`, `tokio::test` in
 /// `#[tokio::test(flavor = "x")]`).
 fn attr_path(attr: &str) -> &str {
-    let end = attr.find(['(', '=', ']']).unwrap_or(attr.len());
-    attr[..end].trim()
-}
-
-fn is_test(attr: &str) -> bool {
-    let p = attr_path(attr);
-    p == "test" || p.ends_with("::test")
+    attr[..attr.find(['(', '=', ']']).unwrap_or(attr.len())].trim()
 }
 
 /// The file a `#[path = "…"]` attribute names.
-fn path_attribute(attrs: &[String]) -> Option<String> {
+fn path_attribute<'a>(attrs: &[&'a str]) -> Option<&'a str> {
     attrs.iter().find_map(|a| {
-        let rest = a
+        let inner = a
             .trim()
             .strip_prefix("path")?
             .trim_start()
-            .strip_prefix('=')?;
-        let quoted = rest.trim();
-        let inner = quoted.strip_prefix('"')?;
-        Some(inner[..inner.find('"')?].to_string())
+            .strip_prefix('=')?
+            .trim()
+            .strip_prefix('"')?;
+        Some(&inner[..inner.find('"')?])
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Token {
-    Ident(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Ident(&'a str),
     /// An outer attribute's text, between `#[` and `]`.
-    Attr(String),
-    Include(String),
+    Attr(&'a str),
+    Include(&'a str),
     Open,
     Close,
     Semi,
@@ -285,112 +294,96 @@ enum Token {
     Other,
 }
 
+fn scan_ident(text: &str, start: usize) -> usize {
+    text[start..]
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .map_or(text.len(), |end| start + end)
+}
+
 /// The tokens of Rust source that decide modules and tests. Whitespace,
 /// comments, literals, lifetimes and inner attributes are dropped.
-fn lex(text: &str) -> Vec<Token> {
-    let s: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        let next = s.get(i + 1).copied();
-        if c.is_whitespace() {
-            i += 1;
-        } else if c == '/' && next == Some('/') {
-            while i < s.len() && s[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && next == Some('*') {
-            i = skip_block_comment(&s, i);
-        } else if c == '"' {
-            i = skip_string(&s, i + 1);
-        } else if c == '\'' {
-            i = skip_quote(&s, i);
-        } else if c == '#'
-            && (next == Some('[') || (next == Some('!') && s.get(i + 2) == Some(&'[')))
+fn lex(text: &str) -> Vec<Token<'_>> {
+    let (b, mut out, mut i) = (text.as_bytes(), Vec::with_capacity(text.len() / 12), 0);
+    while i < b.len() {
+        let (byte, next) = (b[i], b.get(i + 1).copied());
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else if byte == b'/' && next == Some(b'/') {
+            i = text[i..].find('\n').map_or(b.len(), |end| i + end);
+        } else if byte == b'/' && next == Some(b'*') {
+            i = skip_block_comment(b, i);
+        } else if byte == b'"' {
+            i = skip_string(text, i + 1);
+        } else if byte == b'\'' {
+            i = skip_quote(text, i);
+        } else if byte == b'#'
+            && (next == Some(b'[') || (next == Some(b'!') && b.get(i + 2) == Some(&b'[')))
         {
-            let open = if next == Some('[') { i + 1 } else { i + 2 };
-            let end = skip_brackets(&s, open);
-            if next == Some('[') {
-                let inner: String = s[open + 1..end.saturating_sub(1).max(open + 1)]
-                    .iter()
-                    .collect();
-                out.push(Token::Attr(inner));
+            let open = i + if next == Some(b'[') { 1 } else { 2 };
+            i = skip_brackets(text, open);
+            if next == Some(b'[') {
+                let attr = &text[open + 1..i];
+                out.push(Token::Attr(attr.strip_suffix(']').unwrap_or(attr)));
             }
-            i = end;
-        } else if c.is_alphabetic() || c == '_' {
+        } else if ch.is_alphabetic() || ch == '_' {
             let start = i;
-            while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
-                i += 1;
-            }
-            let word: String = s[start..i].iter().collect();
-            if word == "include" && s[i..].starts_with(&['!', '(', '"']) {
-                let end = skip_string(&s, i + 3);
-                if s.get(end) == Some(&')') {
-                    out.push(Token::Include(s[i + 3..end - 1].iter().collect()));
+            i = scan_ident(text, i + ch.len_utf8());
+            let word = &text[start..i];
+            if word == "include" && b[i..].starts_with(b"!(\"") {
+                let end = skip_string(text, i + 3);
+                if b.get(end) == Some(&b')') {
+                    out.push(Token::Include(&text[i + 3..end - 1]));
                     i = end + 1;
                     continue;
                 }
             }
-            if matches!(word.as_str(), "r" | "br" | "cr") {
-                let hashes = s[i..].iter().take_while(|&&c| c == '#').count();
-                let j = i + hashes;
-                if s.get(j) == Some(&'"') {
-                    i = skip_raw_string(&s, j + 1, hashes);
+            if matches!(word, "r" | "br" | "cr") {
+                let j = i + b[i..].iter().take_while(|&&x| x == b'#').count();
+                if b.get(j) == Some(&b'"') {
+                    i = skip_raw_string(b, j + 1, j - i);
                     continue;
                 }
-                if word == "r"
-                    && hashes == 1
-                    && s.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_')
-                {
-                    let start = j;
-                    i = j;
-                    while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
-                        i += 1;
+                if word == "r" && j - i == 1 && j < b.len() {
+                    let c = text[j..].chars().next().unwrap();
+                    if c.is_alphabetic() || c == '_' {
+                        i = scan_ident(text, j + c.len_utf8());
+                        out.push(Token::Ident(&text[j..i]));
+                        continue;
                     }
-                    out.push(Token::Ident(s[start..i].iter().collect()));
-                    continue;
                 }
             }
-            if matches!(word.as_str(), "b" | "c") && s.get(i) == Some(&'"') {
-                i = skip_string(&s, i + 1);
-                continue;
+            if matches!(word, "b" | "c") && b.get(i) == Some(&b'"') {
+                i = skip_string(text, i + 1);
+            } else if word == "b" && b.get(i) == Some(&b'\'') {
+                i = skip_quote(text, i);
+            } else {
+                out.push(Token::Ident(word));
             }
-            if word == "b" && s.get(i) == Some(&'\'') {
-                i = skip_quote(&s, i);
-                continue;
-            }
-            out.push(Token::Ident(word));
-        } else if c.is_ascii_digit() {
-            while i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
-                i += 1;
-            }
+        } else if byte.is_ascii_digit() {
+            i = scan_ident(text, i + 1);
         } else {
-            out.push(match c {
-                '{' => Token::Open,
-                '}' => Token::Close,
-                ';' => Token::Semi,
-                ':' | '<' | '>' | '(' | ')' | ',' | '!' | '-' | '&' | '*' | '.' => {
-                    i += 1;
-                    continue;
-                }
-                _ => Token::Other,
-            });
-            i += 1;
+            if !b":<>(),!-&*.".contains(&byte) {
+                out.push(match byte {
+                    b'{' => Token::Open,
+                    b'}' => Token::Close,
+                    b';' => Token::Semi,
+                    _ => Token::Other,
+                });
+            }
+            i += ch.len_utf8();
         }
     }
     out
 }
 
-fn skip_block_comment(s: &[char], mut i: usize) -> usize {
-    let mut depth = 0;
-    while i < s.len() {
-        if s[i] == '/' && s.get(i + 1) == Some(&'*') {
-            depth += 1;
-            i += 2;
-        } else if s[i] == '*' && s.get(i + 1) == Some(&'/') {
-            depth -= 1;
-            i += 2;
+fn skip_block_comment(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < b.len() {
+        if b[i..].starts_with(b"/*") {
+            (depth, i) = (depth + 1, i + 2);
+        } else if b[i..].starts_with(b"*/") {
+            (depth, i) = (depth - 1, i + 2);
             if depth == 0 {
                 return i;
             }
@@ -402,20 +395,24 @@ fn skip_block_comment(s: &[char], mut i: usize) -> usize {
 }
 
 /// From just after an opening `"`, to just after its closing one.
-fn skip_string(s: &[char], mut i: usize) -> usize {
-    while i < s.len() {
-        match s[i] {
-            '\\' => i += 2,
-            '"' => return i + 1,
+fn skip_string(text: &str, mut i: usize) -> usize {
+    let b = text.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1 + usize::from(i + 1 < b.len()),
+            b'"' => return i + 1,
             _ => i += 1,
         }
     }
     i
 }
 
-fn skip_raw_string(s: &[char], mut i: usize, hashes: usize) -> usize {
-    while i < s.len() {
-        if s[i] == '"' && (1..=hashes).all(|k| s.get(i + k) == Some(&'#')) {
+fn skip_raw_string(b: &[u8], mut i: usize, hashes: usize) -> usize {
+    while i < b.len() {
+        if b[i] == b'"'
+            && b.get(i + 1..i + 1 + hashes)
+                .is_some_and(|s| s.iter().all(|&x| x == b'#'))
+        {
             return i + 1 + hashes;
         }
         i += 1;
@@ -424,34 +421,42 @@ fn skip_raw_string(s: &[char], mut i: usize, hashes: usize) -> usize {
 }
 
 /// At a `'`: a character literal is skipped whole, a lifetime's quote alone.
-fn skip_quote(s: &[char], i: usize) -> usize {
-    if s.get(i + 1) == Some(&'\\') {
-        let mut j = i + 3;
-        while j < s.len() && s[j] != '\'' {
-            j += 1;
-        }
-        return j + 1;
+fn skip_quote(text: &str, i: usize) -> usize {
+    let b = text.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        let j = (i + 3).min(b.len());
+        return b[j..]
+            .iter()
+            .position(|&x| x == b'\'')
+            .map_or(b.len(), |p| j + p + 1);
     }
-    if s.get(i + 2) == Some(&'\'') {
-        return i + 3;
+    let after = i + 1;
+    let Some(c) = text[after..].chars().next() else {
+        return after;
+    };
+    let end = after + c.len_utf8();
+    if b.get(end) == Some(&b'\'') {
+        end + 1
+    } else {
+        after
     }
-    i + 1
 }
 
 /// From a `[`, to just after its matching `]`.
-fn skip_brackets(s: &[char], mut i: usize) -> usize {
-    let mut depth = 0;
-    while i < s.len() {
-        match s[i] {
-            '[' => depth += 1,
-            ']' => {
+fn skip_brackets(text: &str, mut i: usize) -> usize {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'[' => depth += 1,
+            b']' => {
                 depth -= 1;
                 if depth == 0 {
                     return i + 1;
                 }
             }
-            '"' => {
-                i = skip_string(s, i + 1);
+            b'"' => {
+                i = skip_string(text, i + 1);
                 continue;
             }
             _ => {}
@@ -589,14 +594,17 @@ edition = "2021"
     }
 
     #[test]
+    fn unfinished_attributes_keep_utf8_boundaries() {
+        let tokens = lex("mod café; #[é");
+        assert!(tokens.starts_with(&[Token::Ident("mod"), Token::Ident("café"), Token::Semi]));
+    }
+
+    #[test]
     fn the_lexer_skips_literals_lifetimes_and_raw_strings() {
         let tokens = lex("fn f<'a>(x: &'a str) { let c = '}'; let r = r#\"}\"#; }");
         let opens = tokens.iter().filter(|t| **t == Token::Open).count();
         let closes = tokens.iter().filter(|t| **t == Token::Close).count();
         assert_eq!((opens, closes), (1, 1));
-        assert_eq!(
-            path_attribute(&["path = \"x/y.rs\"".into()]),
-            Some("x/y.rs".into())
-        );
+        assert_eq!(path_attribute(&["path = \"x/y.rs\""]), Some("x/y.rs"));
     }
 }

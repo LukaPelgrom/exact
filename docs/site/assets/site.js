@@ -147,6 +147,25 @@
     const timer = setTimeout(restoreCopy, 1800);
   };
 
+  const landingCopyFeedback = document.querySelector('[data-testid="landing-copy-feedback"]');
+  const landingCopyButton = document.querySelector('#landing [data-testid="agent-prompt-copy"]');
+  const dismissCopyFeedback = () => {
+    if (!landingCopyFeedback) return;
+    clearTimeout(landingCopyFeedback._copyTimer);
+    landingCopyFeedback._copyTimer = undefined;
+    landingCopyFeedback.textContent = '';
+    delete landingCopyButton.dataset.copied;
+  };
+  if (landingCopyFeedback) {
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { copySeq++; dismissCopyFeedback(); }
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!event.target.closest('[data-testid="landing-copy-control"]')) { copySeq++; dismissCopyFeedback(); }
+    });
+    window.addEventListener('pagehide', () => { copySeq++; dismissCopyFeedback(); });
+  }
+
   const dialog = document.getElementById('search');
   const searchInput = document.getElementById('search-input');
   const searchHits = document.getElementById('search-hits');
@@ -487,14 +506,27 @@
 
     const promptCopyBtn = target.closest('[data-testid="agent-prompt-copy"]');
     if (promptCopyBtn) {
-      copySeq++;
+      const seq = ++copySeq;
       const box = promptCopyBtn.closest('[data-testid="agent-prompt"]');
       const source = box?.querySelector('[data-testid="agent-prompt-text"]');
       if (!source) return;
+      dismissCopyFeedback();
       try {
         await copyText(source.textContent);
-        flashButton(promptCopyBtn, 'Copied');
+        if (seq !== copySeq || !promptCopyBtn.isConnected) return;
+        if (landingCopyFeedback) {
+          landingCopyFeedback.textContent = 'prompt copied to clipboard';
+          promptCopyBtn.dataset.copied = 'true';
+          landingCopyFeedback._copyTimer = setTimeout(dismissCopyFeedback, 2000);
+        } else {
+          flashButton(promptCopyBtn, 'Copied');
+        }
       } catch {
+        if (seq !== copySeq || !promptCopyBtn.isConnected) return;
+        if (getComputedStyle(source).display === 'none') {
+          source.style.display = 'block';
+          source.scrollIntoView({ block: 'nearest' });
+        }
         const range = document.createRange();
         range.selectNodeContents(source);
         const selection = window.getSelection();

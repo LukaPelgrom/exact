@@ -94,6 +94,7 @@ public final class ExactOAuthSession:
     var destroyed: Bool = false
     var issuer: String?
     var refreshToken: String?
+    var fallbackAccessToken: String?
     var rotationEpoch: UInt64 = 0
     var authEpoch: UInt64 = 0
     var nextFlightId: UInt64 = 0
@@ -250,7 +251,8 @@ public final class ExactOAuthSession:
       st.inFlightRefresh = nil
       st.activeRefreshFlightId = nil
       st.issuer = args.issuer
-      st.refreshToken = refreshToken
+      st.refreshToken = refreshToken == "" ? nil : refreshToken
+      st.fallbackAccessToken = st.refreshToken == nil ? bundle.accessToken : nil
       st.rotationEpoch &+= 1
       return oldRefresh
     }
@@ -313,7 +315,7 @@ public final class ExactOAuthSession:
               message: "refresh superseded by signOut or new signIn"
             )
           }
-          if let nextRefresh {
+          if let nextRefresh, !nextRefresh.isEmpty {
             s.refreshToken = nextRefresh
           }
           s.rotationEpoch &+= 1
@@ -404,7 +406,7 @@ public final class ExactOAuthSession:
   }
 
   public func signOut(options: ExactOAuthSignOutOptions) async throws -> ExactOAuthSignOutOutcome {
-    let snapshot: (String?, String?, Task<TokenBundle, Error>?) = try lock.withLock { st in
+    let (issuer, token, pending) = try lock.withLock { st in
       if st.destroyed {
         throw ModuleCallError.custom(
           code: "SESSION_DESTROYED",
@@ -415,13 +417,14 @@ public final class ExactOAuthSession:
       let pending = st.inFlightRefresh
       st.inFlightRefresh = nil
       st.activeRefreshFlightId = nil
-      let pair = (st.issuer, st.refreshToken, pending)
+      let token = st.refreshToken ?? st.fallbackAccessToken
       st.refreshToken = nil
-      return pair
+      st.fallbackAccessToken = nil
+      return (st.issuer, token, pending)
     }
-    snapshot.2?.cancel()
+    pending?.cancel()
     var revoked = false
-    if let issuer = snapshot.0, let token = snapshot.1 {
+    if let issuer, let token, !token.isEmpty {
       try await transport.revoke(issuer: issuer, token: token)
       revoked = true
     }
@@ -482,6 +485,7 @@ public final class ExactOAuthSession:
       st.destroyed = true
       st.authEpoch &+= 1
       st.refreshToken = nil
+      st.fallbackAccessToken = nil
       st.issuer = nil
       let pending = st.inFlightRefresh
       st.inFlightRefresh = nil
@@ -489,15 +493,5 @@ public final class ExactOAuthSession:
       return pending
     }
     task?.cancel()
-  }
-
-  private func ensureAlive() throws {
-    let destroyed = lock.withLock { $0.destroyed }
-    if destroyed {
-      throw ModuleCallError.custom(
-        code: "SESSION_DESTROYED",
-        message: "@exact/oauth session is destroyed"
-      )
-    }
   }
 }

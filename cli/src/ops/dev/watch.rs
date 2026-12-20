@@ -3,7 +3,7 @@
 //! top-level files. The build also reports explicit file lookups outside that walk.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -11,10 +11,10 @@ use std::{
 
 type Stamp = (u64, Option<SystemTime>, (u64, u64));
 
-#[derive(PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 struct Snapshot {
-    files: BTreeMap<PathBuf, Stamp>,
-    imports: BTreeMap<PathBuf, Option<Stamp>>,
+    files: Vec<(PathBuf, Stamp)>,
+    imports: Vec<(PathBuf, Option<Stamp>)>,
     has_locale_directory: bool,
     surface: Option<Stamp>,
 }
@@ -26,31 +26,42 @@ pub enum SourceTarget {
 
 pub struct InputWatch {
     root: PathBuf,
+    surface_path: PathBuf,
     web: BTreeSet<PathBuf>,
     macos: BTreeSet<PathBuf>,
     seen: Snapshot,
+    scratch: Snapshot,
     ts_imports: Option<Vec<(PathBuf, Option<Stamp>)>>,
 }
 
 impl Snapshot {
-    fn capture<'a>(root: &Path, imports: impl Iterator<Item = &'a PathBuf>) -> Self {
-        let mut files = BTreeMap::new();
-        walk(root, &mut files);
-        Self {
-            files,
-            imports: imports.map(|path| (path.clone(), probe(path))).collect(),
-            surface: probe(&root.join(contract::SURFACE_ARGUMENTS_FILE)),
-            has_locale_directory: root.join("strings").is_dir(),
-        }
+    fn capture_into<'a>(
+        &mut self,
+        root: &Path,
+        surface: &Path,
+        imports: impl Iterator<Item = &'a PathBuf>,
+    ) {
+        self.files.clear();
+        walk(root, &mut self.files);
+        self.files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.imports.clear();
+        self.imports.extend(imports.map(|p| (p.clone(), probe(p))));
+        self.surface = probe(surface);
+        self.has_locale_directory = root.join("strings").is_dir();
     }
 }
 
 impl InputWatch {
     pub fn new(app: &Path) -> Self {
         let root = app.canonicalize().unwrap_or_else(|_| app.to_owned());
+        let surface_path = root.join(contract::SURFACE_ARGUMENTS_FILE);
+        let mut seen = Snapshot::default();
+        seen.capture_into(&root, &surface_path, std::iter::empty());
         Self {
-            seen: Snapshot::capture(&root, std::iter::empty()),
+            seen,
+            scratch: Snapshot::default(),
             root,
+            surface_path,
             web: BTreeSet::new(),
             macos: BTreeSet::new(),
             ts_imports: None,
@@ -77,24 +88,24 @@ impl InputWatch {
         if complete {
             observed.clear();
         }
-        let surface = self.root.join(contract::SURFACE_ARGUMENTS_FILE);
-        observed.extend(
-            paths
-                .into_iter()
-                .filter(|p| p.is_absolute() && p != &surface && !self.seen.files.contains_key(p)),
-        );
+        observed.extend(paths.into_iter().filter(|p| {
+            p.is_absolute()
+                && p != &self.surface_path
+                && self.seen.files.binary_search_by(|(k, _)| k.cmp(p)).is_err()
+        }));
         // A retired edge cannot race the build that removed it. A newly discovered
         // edge has no pre-build stamp, so the next capture reconciles it once.
         self.seen
             .imports
-            .retain(|p, _| self.web.contains(p) || self.macos.contains(p));
+            .retain(|(p, _)| self.web.contains(p) || self.macos.contains(p));
     }
 
     pub fn rebuild(&mut self, mut manual: bool, mut build: impl FnMut(&mut Self)) {
         loop {
-            let next = Snapshot::capture(&self.root, self.web.union(&self.macos));
+            self.scratch
+                .capture_into(&self.root, &self.surface_path, self.web.union(&self.macos));
             if !manual
-                && next == self.seen
+                && self.scratch == self.seen
                 && self
                     .ts_imports
                     .as_ref()
@@ -105,7 +116,7 @@ impl InputWatch {
             if self.ts_imports.is_some() {
                 self.watch_typescript();
             }
-            self.seen = next;
+            std::mem::swap(&mut self.seen, &mut self.scratch);
             manual = false;
             build(self);
         }
@@ -137,24 +148,23 @@ fn probe(path: &Path) -> Option<Stamp> {
     Some(stamp(path, fs::metadata(path).ok()?, true))
 }
 
-fn walk(dir: &Path, entries: &mut BTreeMap<PathBuf, Stamp>) {
+fn walk(dir: &Path, entries: &mut Vec<(PathBuf, Stamp)>) {
     let Ok(read) = fs::read_dir(dir) else { return };
     for entry in read.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if matches!(name, "target" | "node_modules") || name.starts_with('.') {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| !matches!(n, "target" | "node_modules") && !n.starts_with('.'))
+        {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
+        let Ok(meta) = entry.metadata() else { continue };
+        let path = entry.path();
         if meta.is_dir() {
             walk(&path, entries);
         } else if meta.is_file() {
-            let value = stamp(&path, meta, false);
-            entries.insert(path, value);
+            let s = stamp(&path, meta, false);
+            entries.push((path, s));
         }
     }
 }
@@ -257,7 +267,7 @@ mod tests {
             );
         }
         let mut inputs = InputWatch::new(&app);
-        let mut server = DevServer::bind(app.clone(), Some(0)).unwrap();
+        let mut server = DevServer::bind(app.clone(), Some(0), false).unwrap();
         let publish = |watch: &mut InputWatch, server: &mut DevServer| {
             let outcome = server.rebuild();
             watch.observe(SourceTarget::Web, outcome.source_paths, outcome.passed);

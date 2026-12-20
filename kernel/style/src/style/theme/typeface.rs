@@ -154,44 +154,47 @@ const GENERICS: [&str; 8] = [
 /// only unquoted, as the compiler reads it (`-apple-system` is
 /// `system-ui`); a quoted one, or any other name, is a family.
 pub fn family_members(text: &str) -> Vec<(bool, String)> {
-    let (mut members, mut start, mut quote) = (Vec::new(), 0, None);
-    for (i, c) in text.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, ',') => {
-                members.push(&text[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    members.push(&text[start..]);
-    members
-        .into_iter()
-        .map(|m| {
-            let m = m.trim();
-            let quoted = m.len() >= 2
-                && (m.starts_with('"') && m.ends_with('"')
-                    || m.starts_with('\'') && m.ends_with('\''));
-            if quoted {
-                return (true, m[1..m.len() - 1].to_string());
-            }
-            let lower = m.to_ascii_lowercase();
-            match lower.as_str() {
-                "-apple-system" => (false, "system-ui".into()),
-                g if GENERICS.contains(&g) => (false, lower),
-                _ => (true, m.to_string()),
-            }
-        })
+    members(text)
+        .map(|(family, name)| (family, name.to_owned()))
         .collect()
+}
+
+fn members(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    let mut quote = None;
+    text.split(move |c| match (quote, c) {
+        (Some(q), c) if c == q => {
+            quote = None;
+            false
+        }
+        (None, '"' | '\'') => {
+            quote = Some(c);
+            false
+        }
+        (None, ',') => true,
+        _ => false,
+    })
+    .map(|segment| {
+        let m = segment.trim();
+        let quoted = m.len() >= 2
+            && (m.starts_with('"') && m.ends_with('"') || m.starts_with('\'') && m.ends_with('\''));
+        if quoted {
+            (true, &m[1..m.len() - 1])
+        } else if m.eq_ignore_ascii_case("-apple-system") {
+            (false, "system-ui")
+        } else if let Some(&generic) = GENERICS.iter().find(|g| g.eq_ignore_ascii_case(m)) {
+            (false, generic)
+        } else {
+            (true, m)
+        }
+    })
 }
 
 /// A family stack's text as a key ([`family_key`]), by its members
 /// ([`family_members`]).
 pub fn family_key_of(text: &str) -> String {
-    let members = family_members(text);
-    family_key(members.iter().map(|(f, n)| (*f, n.as_str())))
+    let mut out = String::with_capacity(text.len() + 4);
+    write_members(&mut out, members(text));
+    out
 }
 
 /// A family stack's members as a key, each a family (`true`) or a generic
@@ -199,18 +202,24 @@ pub fn family_key_of(text: &str) -> String {
 /// as written: `"A  B"` is not `"A B"`), joined by `,` (a plan's stacks are
 /// matched by it).
 pub fn family_key<'a>(members: impl IntoIterator<Item = (bool, &'a str)>) -> String {
-    members
-        .into_iter()
-        .map(|(family, m)| {
-            let name = m.to_ascii_lowercase();
-            if family {
-                format!("\"{name}\"")
-            } else {
-                name
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+    let mut out = String::new();
+    write_members(&mut out, members);
+    out
+}
+
+fn write_members<'a>(out: &mut String, members: impl IntoIterator<Item = (bool, &'a str)>) {
+    for (i, (family, name)) in members.into_iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        if family {
+            out.push('"');
+        }
+        out.extend(name.chars().map(|ch| ch.to_ascii_lowercase()));
+        if family {
+            out.push('"');
+        }
+    }
 }
 
 #[cfg(test)]

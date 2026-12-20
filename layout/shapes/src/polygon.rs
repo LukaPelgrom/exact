@@ -1,7 +1,8 @@
 use crate::geometry::{chord, raw, Band, Span};
+use crate::SmallBuf;
 use exact_layout_unit::LayoutPoint;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Edge {
     low: [f64; 2],
     high: [f64; 2],
@@ -82,46 +83,48 @@ pub(crate) fn project(
     }
     let lower = band.top - margin;
     let upper = band.bottom + margin;
-    let edges: Vec<_> = points
+    let mut edges = SmallBuf::<Edge, 16>::new();
+    for (a, b) in points
         .iter()
         .copied()
         .zip(points.iter().copied().cycle().skip(1))
-        .filter_map(|(a, b)| Edge::new(a, b))
-        .filter(|edge| edge.low[1] < upper && edge.high[1] > lower)
-        .collect();
-    let mut breaks = vec![lower, upper];
+    {
+        if let Some(edge) = Edge::new(a, b).filter(|e| e.low[1] < upper && e.high[1] > lower) {
+            edges.push(edge);
+        }
+    }
+    let edges = edges.slice();
+    let mut breaks = SmallBuf::<f64, 32>::new();
+    breaks.push(lower);
+    breaks.push(upper);
     for (i, edge) in edges.iter().enumerate() {
-        for y in [edge.low[1], edge.high[1]] {
+        for y in [edge.low[1], edge.high[1]]
+            .into_iter()
+            .chain(edges[..i].iter().filter_map(|other| edge.crossing(*other)))
+        {
             if lower < y && y < upper {
                 breaks.push(y);
             }
         }
-        for other in &edges[..i] {
-            if let Some(y) = edge.crossing(*other) {
-                if lower < y && y < upper {
-                    breaks.push(y);
-                }
-            }
-        }
     }
+    let breaks = breaks.slice();
     breaks.sort_unstable_by(f64::total_cmp);
-    breaks.dedup();
-    let mut crossings = Vec::new();
+    let mut crossings = SmallBuf::<(f64, Edge), 16>::new();
     for slab in breaks.windows(2) {
         let (low, high) = (slab[0], slab[1]);
+        if low == high {
+            continue;
+        }
         let mid = low + (high - low) / 2.;
         crossings.clear();
-        crossings.extend(
-            edges
-                .iter()
-                .copied()
-                .filter(|edge| edge.low[1] <= mid && mid < edge.high[1])
-                .map(|edge| (edge.x(mid), edge)),
-        );
-        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for &edge in edges.iter().filter(|e| e.low[1] <= mid && mid < e.high[1]) {
+            crossings.push((edge.x(mid), edge));
+        }
+        let cross = crossings.slice();
+        cross.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut winding: i32 = 0;
         let mut left = None;
-        let mut iter = crossings.iter().peekable();
+        let mut iter = cross.iter().peekable();
         while let Some(&(x, edge)) = iter.next() {
             let mut delta = edge.winding;
             while iter.peek().is_some_and(|next| next.0 == x) {

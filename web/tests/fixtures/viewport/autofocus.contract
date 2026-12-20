@@ -1,0 +1,9 @@
+type Window = { width: number }
+component App:
+  resource viewport = exactViewport() as shape Window
+  view:
+    column:
+      input autofocus=true aria-label="Hidden" display="none"
+      input autofocus=true aria-label="Compact" testId="compact" disabled=(viewport.width >= 640)
+      input autofocus=true aria-label="Draft" testId="draft"
+      input aria-label="Other" testId="other"

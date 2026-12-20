@@ -19,11 +19,17 @@ pub const MAX_HOST_WORK_BYTES: usize = 16 << 20;
 /// that asks (LLP 1069.008 D3); neither may make an older I/O parser reject
 /// the otherwise independent filesystem, network, database, or secret grants.
 pub fn io_grants(spec: &str) -> String {
-    spec.lines()
-        .map(str::trim)
-        .filter(|line| !crate::grants::own(line) && !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(spec.len());
+    for line in spec.lines().map(str::trim) {
+        if line.is_empty() || crate::grants::own(line) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// A data source's answer: a value now, or a request for the host.
@@ -361,19 +367,21 @@ impl Request {
     /// no stream, socket, long poll or held request. One its answer lets go
     /// runs to its end (LLP 1146 D2): cancelling it would not undo it.
     pub fn has_effects(&self) -> bool {
-        let url = self.url.get(..8).unwrap_or(&self.url).to_ascii_lowercase();
-        (url.starts_with("http://") || url.starts_with("https://"))
-            && !matches!(
-                self.method.to_ascii_uppercase().as_str(),
-                "GET" | "HEAD" | "OPTIONS" | "TRACE"
-            )
-            && self.continuation.is_none()
+        let scheme = |prefix: &str| {
+            self.url
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        };
+        let safe = |m| self.method.eq_ignore_ascii_case(m);
+        self.continuation.is_none()
             && self.storage.is_none()
             && self.surface.is_none()
             && !self.stream
             && !self.socket
             && self.long_poll.is_none()
             && !self.is_held()
+            && (scheme("http://") || scheme("https://"))
+            && !(safe("GET") || safe("HEAD") || safe("OPTIONS") || safe("TRACE"))
     }
     /// Native ordered lane is mandatory for storage and continuations, even
     /// when an invalid HTTP annotation will cause their admission to refuse.
@@ -522,42 +530,31 @@ impl Request {
         {
             return Err("surface request combines multiple host-work kinds".into());
         }
-        let capability = match surface {
-            SurfaceRequest::Capture { name } => format!("surface.read {name}"),
-            SurfaceRequest::Restore { name, .. } => format!("surface.write {name}"),
+        let (prefix, name) = match surface {
+            SurfaceRequest::Capture { name } => ("surface.read ", name.as_str()),
+            SurfaceRequest::Restore { name, .. } => ("surface.write ", name.as_str()),
             // The app's own pixels need no grant; writing them needs
             // `fs.write`, which the host's write checks (LLP 1133.009 D10).
             SurfaceRequest::Canvas { path, .. } => {
                 return crate::canvas_capture::path_refusal(path).map_or(Ok(()), Err);
             }
         };
-        let admitted: Vec<_> = admitted
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        let effective: Vec<_> = self.grants.as_deref().map_or_else(
-            || admitted.clone(),
-            |scope| {
-                scope
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .collect()
-            },
-        );
-        if self.grants.is_some()
-            && effective
-                .iter()
-                .any(|line| !admitted.iter().any(|allowed| allowed == line))
-        {
-            return Err("surface request scope exceeds the app grants".into());
-        }
-        effective
-            .iter()
-            .any(|line| *line == capability)
-            .then_some(())
-            .ok_or_else(|| format!("outside the app's grants ({capability})"))
+        let has = |l: &str| l.strip_prefix(prefix) == Some(name);
+        let ok = match self.grants.as_deref() {
+            None => admitted.lines().any(|l| has(l.trim())),
+            Some(s) => {
+                let mut hit = false;
+                for l in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if !admitted.lines().any(|a| a.trim() == l) {
+                        return Err("surface request scope exceeds the app grants".into());
+                    }
+                    hit |= has(l);
+                }
+                hit
+            }
+        };
+        ok.then_some(())
+            .ok_or_else(|| format!("outside the app's grants ({prefix}{name})"))
     }
 
     /// With a header.
@@ -1129,10 +1126,15 @@ impl Outcome {
                     .nth(200)
                     .map_or(message.len(), |(i, _)| i);
                 let more = if cut < message.len() { "…" } else { "" };
-                // Variant names are ASCII: ASCII lowering is the whole
-                // lowering, and links no Unicode case tables.
-                let kind = format!("{kind:?}").to_ascii_lowercase();
-                format!("{kind}: {}{more}", &message[..cut])
+                let kind = match kind {
+                    FailureKind::Network => "network",
+                    FailureKind::Refused => "refused",
+                    FailureKind::Unsupported => "unsupported",
+                    FailureKind::Aborted => "aborted",
+                    FailureKind::Timeout => "timeout",
+                    FailureKind::NotFound => "notfound",
+                };
+                [kind, ": ", &message[..cut], more].concat()
             }
             Outcome::Storage(bytes) => text!("storage, {} bytes", bytes.len()),
             Outcome::Surface(SurfaceOutcome::Captured(bytes)) => {

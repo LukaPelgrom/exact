@@ -1,0 +1,9 @@
+check = "cargo test -p exact-toolchain --lib trust_publish_origin::tests::origin_install_every_cut_crash_and_error_matrix -- --exact --ignored"
+
+gate = false
+
+package = "exact-toolchain"
+
+paths = ["toolchain"]
+
+reason = "Replay both crash and error recovery at every durable operation in all four publication flows (LLP 1247.003 D2)."

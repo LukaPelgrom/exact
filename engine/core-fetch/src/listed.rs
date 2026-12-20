@@ -31,11 +31,14 @@ pub fn listed(
         }
         held => (held, None),
     };
-    let (value, shifted) = selected_listed::<select::Converted>(plan, row, ty, body, held);
+    let (value, shifted) =
+        with_selection(plan, row, ty, held, |sel| select::select_listed(body, sel));
     let value = value?;
     let asked = resource.is_some_and(|resource| asks(plan, resource as u32));
+    let need_places = asked
+        && !matches!((&value, held), (Value::List(a), Some(Value::List(b))) if a.len() != b.len());
     let mut places = Vec::new();
-    let shared = conforming(plan, ty, &value, held, asked.then_some(&mut places))?;
+    let shared = conforming(plan, ty, &value, held, need_places.then_some(&mut places))?;
     let Some(resource) = resource else {
         return Some(value);
     };
@@ -46,12 +49,12 @@ pub fn listed(
         if let (Value::List(items), Value::List(kept)) = (&value, held_val) {
             if shifted || items.len() != kept.len() {
                 let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-                let mut run_places: Vec<Value> = Vec::new();
-                let mut skipped: Vec<usize> = Vec::new();
                 // A matching first row after the new prefix lets the same walk check the rest.
                 let added = items.len().saturating_sub(kept.len());
                 let prepend =
                     added > 1 && !kept.is_empty() && select::identical(&items[added], &kept[0]);
+                let mut run_places = Vec::with_capacity(if prepend { added } else { 0 });
+                let (mut skipped, mut skipped_len) = ([0usize; 16], 0usize);
                 let mut old = 0;
                 for (new, item) in items.iter().enumerate() {
                     if prepend && new < added {
@@ -64,21 +67,27 @@ pub fn listed(
                         old += 1;
                         old - 1
                     } else if matches(old + 1) {
-                        if skipped.len() < 16 {
-                            skipped.push(old);
+                        if skipped_len < 16 {
+                            skipped[skipped_len] = old;
+                            skipped_len += 1;
                         }
                         old += 2;
                         old - 1
-                    } else if let Some(pos) = skipped.iter().position(|&s| matches(s)) {
-                        skipped.swap_remove(pos)
+                    } else if let Some(pos) =
+                        skipped[..skipped_len].iter().position(|&s| matches(s))
+                    {
+                        skipped_len -= 1;
+                        let last = skipped[skipped_len];
+                        std::mem::replace(&mut skipped[pos], last)
                     } else {
                         run_places.push(Value::Number(new as f64));
                         if old < kept.len()
                             && (new + 1 == items.len()
                                 || !select::identical(&items[new + 1], &kept[old]))
                         {
-                            if skipped.len() < 16 {
-                                skipped.push(old);
+                            if skipped_len < 16 {
+                                skipped[skipped_len] = old;
+                                skipped_len += 1;
                             }
                             old += 1;
                         }
@@ -94,12 +103,12 @@ pub fn listed(
                 }
                 let in_place = items.len() == kept.len() && runs.iter().all(|&(o, n, _)| o == n);
                 if !in_place {
-                    let flat = runs
-                        .into_iter()
-                        .flat_map(|(o, n, l)| [o, n, l])
-                        .map(|i| Value::Number(i as f64));
+                    let mut flat = Vec::with_capacity(runs.len() * 3);
+                    for (o, n, l) in runs {
+                        flat.extend([o, n, l].map(|i| Value::Number(i as f64)));
+                    }
                     places = run_places;
-                    remap = Some(Value::list(flat.collect()));
+                    remap = Some(Value::list(flat));
                 }
             }
         }
@@ -114,10 +123,10 @@ pub fn listed(
     Some(Value::record(landing))
 }
 
-/// [`conforms`], answering whether `held` is `v`, and telling `places` each place of a list
+/// Check conformance, answering whether `held` is `v` and telling `places` each place of a list
 /// whose element the held one does not share: the one traversal of the two lists finds both.
 #[inline]
-fn conforming(
+pub(super) fn conforming(
     plan: &Plan,
     ty: TypesId,
     v: &Value,
@@ -134,8 +143,24 @@ fn conforming(
             if plan.list_length_violation(ty, items.len()).is_some() {
                 return None;
             }
+            let shift = match (places.is_none(), kept.first(), items.first()) {
+                (true, Some(k0), Some(i0)) => {
+                    let d = items.len() as isize - kept.len() as isize;
+                    if d > 0 && select::identical(&items[d as usize], k0)
+                        || d < 0 && select::identical(i0, &kept[(-d) as usize])
+                    {
+                        d
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
             for (i, item) in items.iter().enumerate() {
-                let shared = conforming(plan, elem, item, kept.get(i), None)?;
+                let kept_item = usize::try_from(i as isize - shift)
+                    .ok()
+                    .and_then(|j| kept.get(j));
+                let shared = conforming(plan, elem, item, kept_item, None)?;
                 if let (false, Some(places)) = (shared, &mut places) {
                     places.push(Value::Number(i as f64));
                 }

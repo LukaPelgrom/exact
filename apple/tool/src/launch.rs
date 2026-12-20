@@ -184,13 +184,10 @@ pub fn read(mut launch: impl FnMut(Arm, &str) -> Result<Mark>) -> Result<Value> 
 /// The paired statistics of a whole reading.
 pub fn statistics(launches: &[Launch]) -> Result<Value> {
     admit(launches)?;
-    if launches.len() != schedule().len() {
+    const EXPECTED: usize = (ROUNDS + 1) * 2;
+    if launches.len() != EXPECTED {
         let held = launches.len();
-        return Err(format!(
-            "a reading is {} launches, not {held} launches",
-            schedule().len()
-        )
-        .into());
+        return Err(format!("a reading is {EXPECTED} launches, not {held} launches").into());
     }
     let (mut core, mut current) = ([0.; ROUNDS], [0.; ROUNDS]);
     for launch in launches.iter().filter(|launch| launch.round > 0) {
@@ -335,8 +332,10 @@ fn ended(child: &mut Child, until: Instant) -> Result<Option<bool>> {
 /// hexadecimal digits of these lengths. A phone older than the first two has forty digits.
 fn is_identifier(value: &str) -> bool {
     let shapes: [&[usize]; 3] = [&[8, 16], &[8, 4, 4, 4, 12], &[40]];
-    let groups: Vec<usize> = value.split('-').map(str::len).collect();
-    shapes.contains(&groups.as_slice()) && value.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+    shapes
+        .iter()
+        .any(|shape| value.split('-').map(str::len).eq(shape.iter().copied()))
+        && value.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
 }
 
 /// The phone's identifier. A name would be a person's, and is refused unrepeated.
@@ -435,27 +434,27 @@ fn load() -> Result<[f64; 3]> {
 
 /// A reading's lines, which a person reads.
 fn lines_of(load: [f64; 3], reading: &Value) -> Vec<String> {
-    let ms = |value: &Value| format!("{:.3} ms", value.as_f64().unwrap_or(f64::NAN));
-    let sample = |of: &str, n: usize| ms(&reading[of]["samplesMs"][n]);
+    let val = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
     let of = |name: &str, key: &str| {
         let of = &reading[key];
         format!(
-            "{name}: median {}, spread {}",
-            ms(&of["medianMs"]),
-            ms(&of["spreadMs"])
+            "{name}: median {:.3} ms, spread {:.3} ms",
+            val(&of["medianMs"]),
+            val(&of["spreadMs"])
         )
     };
-    let mut lines = vec![format!(
+    let mut lines = Vec::with_capacity(ROUNDS + 5);
+    lines.push(format!(
         "host load average {:.2} {:.2} {:.2} over 1, 5 and 15 minutes; a reading is meaningful on a quiet machine",
         load[0], load[1], load[2]
-    )];
+    ));
     lines.extend((0..ROUNDS).map(|n| {
         format!(
-            "round {}: core {}, core-seed {}, difference {}",
+            "round {}: core {:.3} ms, core-seed {:.3} ms, difference {:.3} ms",
             n + 1,
-            sample("core", n),
-            sample("current", n),
-            sample("difference", n)
+            val(&reading["core"]["samplesMs"][n]),
+            val(&reading["current"]["samplesMs"][n]),
+            val(&reading["difference"]["samplesMs"][n])
         )
     }));
     lines.extend([

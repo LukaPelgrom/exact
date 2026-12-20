@@ -14,7 +14,7 @@
 | `1199/human-simulator` | Human simulator selection excludes pool-owned and `exact3-*` devices, enforces iOS 16+ eligibility, supports exact and platform-scoped substring matching, persists `.exact/simulator`, and refuses ambiguity when non-interactive | `cargo test -p exact-apple-tool interactive` | holds |
 | `1199/resident-interactive` | Under `#if RESIDENT` with `--interactive` and no `--host-socket`, the iOS development host sizes the opening viewport, opens the location, sets `hostStarted`, lends the live wall clock after open, and presents frames | `cargo test -p exact-apple-tool --test resident_sources resident_interactive_launches_and_presents -- --ignored` | holds |
 | `1199/interactive-http` | Interactive iOS preflight names the HTTP source it refuses, while deterministic iOS preflight admits the same plan (D3). | `cargo test -p exact-cli --lib only_interactive_ios_refuses_an_http_source` | holds |
-| `1199/web-dev-server` | The local web dev server serves built static pages and `routes.json` entries on loopback, uses run-unique generation directories, advances build revisions on both passes and failures, and injects reload markup only in dev server responses | `cargo test -p exact-cli dev_` | holds |
+| `1199/web-dev-server` | The local web dev server serves built static pages and `routes.json` entries on loopback by default and on private IPv4 networks with `--lan`, uses run-unique generation directories, advances build revisions on both passes and failures, and injects reload markup only in dev server responses | `cargo test -p exact-cli dev_` | holds |
 | `1199/web-replacement` | Replacing a watched file with one of equal length and write time refreshes the web preview, including an import outside the directory walk (D4). | `cargo test -p exact-cli --lib ops::dev::` | holds |
 | `1199/mac-imports` | On macOS a change in an imported package, its entry metadata or a missing dependency triggers a rebuild without scanning unrelated packages (D4). | `cargo test -p exact-cli --lib dev_watch` | holds |
 | `1199/zero-release-bytes` | Shipped static web byte ratchets are unchanged by `exact dev` | `cargo test -p exact-static-web` | holds |
@@ -25,10 +25,10 @@
 
 This RFC adds `exact dev` to `cli/tables/operations.toml` and separates human interactive iOS simulator targets from the deterministic verification pool:
 
-1. **`exact dev` (D1):** One foreground command that serves the app on loopback HTTP with automatic rebuild and browser reload on source edits, provides single-key interactive controls on a TTY (`w` web, `i` iOS Simulator, `Shift+I` pick simulator, `r` rebuild/reload, `l` toggle iOS logs, `q` / `Ctrl+C` quit), supports immediate platform launch via `exact dev web` or `exact dev ios`, prints live status to stderr so stdout stays strictly the operation envelope, and provides a scriptable `--once` mode that returns a passing envelope.
+1. **`exact dev` (D1)** serves the app on loopback HTTP by default and reloads the browser after edits. A terminal accepts single-key commands for web, iOS, macOS, reload, logs and quit. Use `exact dev web` or `exact dev ios` for immediate launch. Live status goes to stderr so stdout carries only the result envelope. Use `--once` for a single build.
 2. **Human simulator targets separate from the verification pool (D2):** Interactive iOS launches discover any available iOS 16+ simulator on the machine, exclude pool-owned and `exact3-*` devices, support exact and platform-scoped substring `--sim` matching, persist per-app selection in `.exact/simulator`, offer an interactive TTY picker when ambiguous or requested via `--pick`, raise the simulator window, and never erase or delete the simulator.
 3. **Interactive live mode on the prebuilt iOS development host (D3):** Stamping the cached prebuilt resident host (`apple/tool/src/build/resident.rs`) into rotating generation directories and launching with `--interactive` runs the app on the live wall clock after opening and sizing the first scene, reusing the warm prebuilt host cache without recompiling Exact on every app edit. Before launch or reload, `Resident::preflight_interactive` refuses a plan that needs an app-source carrier or an HTTP source.
-4. **Zero release overhead (D4):** The web dev reload hook is injected only by `exact dev`'s loopback HTTP server, never by `exact-static-web`, keeping every shipped web byte ratchet unchanged (P9, LLP 1172.011 E1).
+4. **Zero release overhead (D4)** follows from injecting the reload hook only in HTTP responses from `exact dev`. The static web build and its shipped byte counts stay unchanged (P9, LLP 1172.011 E1).
 
 ## Current friction
 
@@ -40,11 +40,13 @@ This RFC adds `exact dev` to `cli/tables/operations.toml` and separates human in
 
 ### D1 — `exact dev` in `cli/tables/operations.toml` and `diag/tables/diagnostics.toml`
 
-Add an explicit `host_optional = true` attribute to `cli/tables/operations.toml` (distinct from `engine = true`, which means "none: the session's engine" in `cli/src/help.rs:46-52`, `cli/src/schema.rs:19-28`, and `cli/src/parse.rs:493-497`). When `host_optional = true` and `engine = false`:
+In `cli/tables/operations.toml`, `without_host` makes the host optional and describes what the verb does when the host is omitted. Session verbs use `engine = true` to default to the session's engine. A row can set only one of these fields.
+
+For `dev`, the table drives all four uses of the optional host.
 
 - `OpSpec::usage()` prints `exact dev [host] ...`.
-- `help.rs` renders `Hosts: web, ios; optional (with none, serves the app interactively).`.
-- `schema.rs` allows `hosts` plus `null` with description `"Optional host to launch immediately; null starts the interactive launcher."`.
+- `help.rs` appends `optional (with none, serves the app interactively).` to the list of hosts.
+- `schema.rs` allows the listed hosts and `null`. Its description reads “When the host is null, the command serves the app interactively.”
 - `parse.rs` accepts omitted host (`request.host == None`), refuses unsupported registered host names (e.g. `exact dev android`) with `cli.host-unsupported` and a fix suggesting `exact help dev` (never `"Run it on the session's engine"`), and leaves arbitrary non-host words refused by `cli.unexpected-argument`.
 
 Add two `dev.*` diagnostic IDs (with fixtures in `diag/fixtures/`) to `diag/tables/diagnostics.toml` (raising `budget.ids` by 2):
@@ -57,13 +59,14 @@ Using `dev.*` rather than `session.*` ensures `cli/tests/table.rs:157-168` does 
 Row in `cli/tables/operations.toml` (raising `budget.verbs` from 41 to 42, raising `budget.help_bytes` by the exact rendered delta, and regenerating `cli/REFERENCE.md`):
 
 - **Verb:** `dev`
-- **Hosts:** `["web", "ios"]`, `host_optional = true`
+- **Hosts:** `["web", "ios", "macos", "linux"]`, `without_host = "serves the app interactively"`
 - **Flags:**
   - `--pick`: open an interactive iOS Simulator picker on a TTY before launching iOS (refused with `dev.refused` when non-interactive, `--once`, `--json`, or `host = web`).
   - `--no-interactive`: disable TTY single-key controls and interactive pickers.
+  - `--lan` shares the web preview with devices on a trusted private IPv4 network. The local browser still opens the loopback URL. On another device, replace `127.0.0.1` with the development computer's private IPv4 address. The native Linux host has no web server and refuses this flag.
   - `--once`: build the web dev output (and resolve the target simulator if `host = ios`), return the passing envelope, and exit without entering the foreground loop.
 - **Named arguments:**
-  - `--port` (`integer`, `min = 0`, `max = 65535`): loopback HTTP port. When omitted (`None`), scan `8765..=8864` for the first free port; when explicitly `0`, bind an OS-assigned ephemeral port (`127.0.0.1:0`).
+  - `--port` accepts an HTTP port from 0 to 65535. Omit it to scan `8765..=8864` for the first free port or pass 0 for an OS-assigned port.
   - `--sim` (`string`): iOS Simulator selector (UDID, exact name, or unambiguous case-insensitive iOS substring; overrides `EXACT_SIM` and `.exact/simulator`).
 - **Side effects, progress, cancellation, refusals:**
   - `side_effects = ["writes-files", "network", "spawns", "device"]`
@@ -123,6 +126,7 @@ Add a dedicated interactive simulator module in `exact-apple-tool`, keeping `app
 
 ### D3 — Interactive live mode on the prebuilt iOS development host
 
+- The Core and Calls residents share one clock policy. On interactive launch, a plan that reads `exactTime()` samples the device date, time zone and locale before the first frame. A socket-driven launch keeps the fixed epoch, UTC and default locale so the same drive gives the same result on every simulator (LLP 1172.005 E13).
 - **Shared opening sequence in `apple/swift/App.swift` and `apple/development/Listener.swift`:**
   - Extract the routed navigation-bar safe-area probe (`Listener.swift:30-39`, using `exact_host_routes` and a probe `UINavigationController`) into a shared helper `sizeOpeningScene(_ host: SessionView) throws` called by both `HostListener.init` and interactive startup.
   - Add `SessionView.openInteractive(_ location: String)` under `#if RESIDENT`:
@@ -159,11 +163,15 @@ Implemented in `cli/src/ops/dev/` using Rust standard library `std::net::TcpList
   - Retains the current and previous generation directories while active HTTP connections finish, pruning older generations safely.
   - Advances a run-unique revision token (`"<run-id>-<gen>"`) on **both** successful builds and failed builds (so restarting `exact dev` or introducing/fixing a compile error always notifies open browser tabs).
 - **Serving and `routes.json` resolution:**
-  - Serves on `127.0.0.1:<port>` (preventing path traversal outside the active generation root).
+  - Bind to `127.0.0.1` by default. With `--lan`, listen on all IPv4 interfaces and accept connections only from loopback, private (RFC 1918) and link-local IPv4 addresses.
+  - Accept `localhost`, `127.0.0.1` and `[::1]` as loopback aliases. With `--lan`, also accept private and link-local IPv4 literals in `Host`. Using literals avoids DNS rebinding. Any `Origin` must use HTTP and match the host. Both headers must name the bound port, which browsers may omit on port 80.
+  - Development pages use `crypto.getRandomValues` for route and request IDs when plain HTTP lacks `crypto.randomUUID`. Account sessions keep their own ID provider. The fallback changes neither the browser APIs available to app code nor the release scripts. Check the Notes preview with `cargo test -p exact-web-routes-check --test routes routes_notes_hostless_emitted`.
+  - Serve documents and assets from the active generation. A document can request its inspector script after a rebuild. If the active build lacks the script or failed, serve it from either of the two most recent successful builds when its bytes match the digest in its `/regions/` URL. Keep exact routes and redirects ahead of file lookup.
   - Reads `routes.json` (`[{ pattern, document, status?, redirect? }]`, per `web/src/routes.rs:555-593`) from the active generation:
-    1. Exact static asset path when present on disk.
-    2. Matching route in `routes.json`: honors `308` redirects and serves the route's `document` (e.g. `index.html` or `routes/<i>.html` for parametric routes) with its declared status.
-    3. Otherwise serves `404.html` (status 404) when present, or a plain 404 response.
+    1. Match an exact route or redirect first.
+    2. Serve an existing asset before a parameter route so `/:id` cannot capture `routes.json` or a script. For file lookup, exclude the query and percent-decode the path once as UTF-8. Keep a literal `+` intact and reject parent segments.
+    3. Match parameter routes on the original path. They take precedence over HTML files (`.htm` and `.html`, ignoring case) and paths containing an escaped slash. Both exact and parameter routes use the declared document or redirect and its status.
+    4. If nothing matches, try the requested file or directory index, then `404.html` with status 404 or a plain 404 response.
   - When the latest build failed (`verdict != Pass`), serves an HTML diagnostic error page (status 500) carrying the formatted diagnostics and the same reload polling script so saving a fix automatically recovers the tab.
   - Exposes `/__exact_dev/version` (`text/plain`, `cache-control: no-store`) returning the current `"<run-id>-<gen>"` revision token.
   - For all `text/html` responses served by `exact dev` (including `404.html` and the error page), injects a script that reloads when the token changes. A visible page polls `/__exact_dev/version?<token>`. If the token still matches, the server waits up to 400 ms for a new revision. Hidden pages poll without holding a connection open.

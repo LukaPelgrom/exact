@@ -532,6 +532,7 @@ component App:
 
 #[test]
 fn local_font_uses_the_published_asset_and_authored_weight_range() {
+    use sha2::{Digest, Sha256};
     let app = fixture();
     let out = app.path().join("site");
     std::fs::write(
@@ -551,14 +552,43 @@ component App
     .unwrap();
     let result = build(app.path(), &out);
     assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-    let font = published_asset(&out, "Book", "ttf");
+    let font = published_asset(&out, "Book", "woff2");
     let html = std::fs::read_to_string(out.join("index.html")).unwrap();
     assert!(html.contains(&format!(
-        "@font-face{{font-family:\"Book\";src:url(\"/assets/{}\");font-weight:100 900;",
+        "@font-face{{font-family:\"Book\";src:url(\"/assets/{}\") format(\"woff2\");font-weight:100 900;",
         font.file_name().unwrap().to_str().unwrap()
     )));
-    assert_eq!(
-        std::fs::read(font).unwrap(),
-        include_bytes!("fixtures/InterVariable.ttf").as_slice()
-    );
+    let woff2 = std::fs::read(&font).unwrap();
+    let hash = format!("{:x}", Sha256::digest(&woff2));
+    assert_eq!(font, out.join(format!("assets/Book.{}.woff2", &hash[..12])));
+    let published = result
+        .artifacts
+        .iter()
+        .find(|a| Path::new(&a.path) == font)
+        .unwrap();
+    assert_eq!(published.revision, hash);
+    assert_eq!(&woff2[..4], b"wOF2");
+    assert!(woff2.len() < include_bytes!("fixtures/InterVariable.ttf").len() / 2);
+}
+
+#[test]
+fn seeded_malformed_font_fails_before_publication() {
+    let app = fixture();
+    let out = app.path().join("site");
+    std::fs::write(
+        app.path().join("app.contract"),
+        r#"font "Book" = "assets/Book.ttf"
+component App:
+  view:
+    text "Chapter one" font-family="Book"
+"#,
+    )
+    .unwrap();
+    for bytes in [b"junk" as &[u8], &[0; 12], b"OTTO\0\0\0\0\0\0\0\0"] {
+        std::fs::write(app.path().join("assets/Book.ttf"), bytes).unwrap();
+        let refused = build(app.path(), &out);
+        assert_ne!(refused.exit_code, 0, "{bytes:?}");
+        assert!(refused.findings[0].message.contains("assets/Book.ttf"));
+        assert!(!out.exists());
+    }
 }

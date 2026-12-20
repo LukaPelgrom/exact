@@ -1,6 +1,6 @@
 use super::format::{
-    boundary, checksum, damage, entry_header, file_error, header, kind, u32_at, u64_at, Checksum,
-    Wide, ENTRY_HEADER, UNIT,
+    boundary, checksum, damage, entry_header, file_error, header_bytes, kind, u32_at, u64_at,
+    Checksum, Wide, ENTRY_HEADER, UNIT,
 };
 use super::rows::{CARRIED, CHECKSUMMED, COPIED};
 use super::{OpenFailure, Rows};
@@ -72,13 +72,13 @@ pub(crate) fn initialize(
     epoch: Epoch,
     number: u64,
 ) -> Result<Log, Refusal> {
-    let mut first = header(2);
     let next = number.checked_add(1).ok_or(Refusal::Full)?;
-    let identity = [epoch.to_le_bytes(), next.to_le_bytes()];
-    let identity = identity.as_flattened();
-    first.extend_from_slice(identity);
-    first.extend(checksum(&[identity]).to_le_bytes());
-    first.resize(PAGE, 0);
+    let mut first = [0; PAGE];
+    first[..16].copy_from_slice(&header_bytes(2));
+    first[16..24].copy_from_slice(&epoch.to_le_bytes());
+    first[24..32].copy_from_slice(&next.to_le_bytes());
+    let sum = checksum(&[&first[16..32]]).to_le_bytes();
+    first[32..36].copy_from_slice(&sum);
     crate::write_span!(Write, first.len(), files.write(file, 0, &first)).map_err(file_error)?;
     crate::write_span!(Sync, 0, files.flush(file)).map_err(file_error)?;
     Ok(Log {
@@ -104,8 +104,7 @@ pub(crate) fn measure(batch: &Batch) -> (u64, u64) {
     batch.entries().fold((RECORD_OVERHEAD as u64, 0), entry)
 }
 
-pub(crate) fn encode(batch: &Batch, log: &Log, number: u64) -> (Vec<u8>, u32, u64) {
-    let record_bytes = measure(batch).0 as usize;
+pub(crate) fn encode(batch: &Batch, log: &Log, number: u64, record_bytes: usize) -> (Vec<u8>, u32) {
     let length = record_bytes - RECORD_OVERHEAD;
     let mut record = Frame {
         bytes: Vec::with_capacity(framed_length(log.end, record_bytes)),
@@ -113,15 +112,13 @@ pub(crate) fn encode(batch: &Batch, log: &Log, number: u64) -> (Vec<u8>, u32, u6
         checksum: Checksum::default(),
     };
     let length = length as u32;
-    for field in [
-        &length.to_le_bytes()[..],
-        &(!length).to_le_bytes(),
-        &number.to_le_bytes(),
-        &log.through.to_le_bytes(),
-        &log.previous.to_le_bytes(),
-    ] {
-        record.write(field, true);
-    }
+    let mut prefix = [0; PREFIX];
+    prefix[0..4].copy_from_slice(&length.to_le_bytes());
+    prefix[4..8].copy_from_slice(&(!length).to_le_bytes());
+    prefix[8..16].copy_from_slice(&number.to_le_bytes());
+    prefix[16..24].copy_from_slice(&log.through.to_le_bytes());
+    prefix[24..28].copy_from_slice(&log.previous.to_le_bytes());
+    record.write(&prefix, true);
     for (key, value) in batch.entries() {
         record.write(&entry_header(key, value), true);
         record.write(key, true);
@@ -131,7 +128,7 @@ pub(crate) fn encode(batch: &Batch, log: &Log, number: u64) -> (Vec<u8>, u32, u6
     }
     let crc = record.checksum.finish();
     record.write(&crc.to_le_bytes(), false);
-    (record.bytes, crc, record_bytes as u64)
+    (record.bytes, crc)
 }
 
 struct Frame {

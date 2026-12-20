@@ -171,7 +171,9 @@ impl Engine {
                 };
                 play.pending = waits.map(|_| now);
                 play.clock_wait = waits.is_some();
-                for p in play.animation.keyframes.properties() {
+                for p in
+                    crate::animation::properties_in_mask(play.animation.keyframes.property_mask())
+                {
                     self.dirty.insert((*node, p));
                 }
             }
@@ -215,16 +217,6 @@ impl Engine {
         }
     }
 
-    /// The origin of the clock `node`'s plays are on, once the frame has
-    /// started it (a drag-bound node follows its drag instead).
-    pub(super) fn clock_origin(&self, node: u64) -> Option<f64> {
-        let name = self.clocks.of.get(&node)?;
-        if self.clocks.pending.contains_key(name) || self.timeline_bound(node) {
-            return None;
-        }
-        self.clocks.origins.get(name).copied()
-    }
-
     /// Whether a clock's origin waits for the first presented frame.
     pub(super) fn clock_pending(&self) -> bool {
         !self.clocks.pending.is_empty()
@@ -259,6 +251,16 @@ impl Clocks {
     /// Whether `node` is on a clock timeline or joining one.
     pub(super) fn names(&self, node: u64) -> bool {
         self.of.contains_key(&node) || self.joining.contains_key(&node)
+    }
+
+    /// The origin of the clock `node`'s plays are on, once the frame has
+    /// started it (a drag-bound node follows its drag instead).
+    pub(super) fn origin(&self, node: u64, timelines: &super::timeline::Timelines) -> Option<f64> {
+        let name = self.of.get(&node)?;
+        if self.pending.contains_key(name) || timelines.is_bound(node) {
+            return None;
+        }
+        self.origins.get(name).copied()
     }
 }
 

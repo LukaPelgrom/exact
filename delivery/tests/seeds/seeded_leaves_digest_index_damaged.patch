@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -314,7 +314,7 @@
+@@ -361,7 +361,7 @@
                      !matches!(recorded_length(existing, &hex(blob.sha256)), Ok(Some(bytes)) if bytes == blob.bytes)
                  })
                  .collect();

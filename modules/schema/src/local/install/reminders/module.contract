@@ -1,0 +1,3 @@
+module:
+  requires reminders.write
+  present addReminder(title: string, timeZone: string, year: number, month: number, day: number, hour: number, minute: number) -> string

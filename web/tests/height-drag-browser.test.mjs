@@ -747,7 +747,7 @@ for (const dev of [false, true]) {
   }
 }
 
-function transitionSource(declaration, {drag = false, done = false, count = 8, unchanged = false,
+function transitionSource(declaration, {drag = false, done = false, count = 8, unchanged = false, pose = '',
   refused = false, travel = 120, bounds = false, routed = false, later = false, onlyDrag = false} = {}) {
   const routing = routed ? 'routes nav\n  tab home "/" render=build\n    detail "/detail" render=build\n  tab other "/other" render=build\n  notfound render=build\n\n' : '';
   const binding = drag ? 'sheetPx' : `(done ? 200 : ${200 + travel})`;
@@ -771,7 +771,7 @@ ${drag && !unchanged ? `    sheetPx = ${destination}\n` : ''}  view
 ${routed ? '      button press=openSheet testId="open-sheet"\n        text "Open sheet"\n' : ''}${onlyDrag ? '' : '      button press=change testId="change"\n        text "Change"\n'}      text \`\${released}|\${speed}\` testId="release-receipt"
       for item in range(${count}) key=item
         text "retained"
-${pane}${indent}column id="sheet" testId="sheet" height=${binding}${bounds ? ' max-height=390' : ''} opacity=(done ? 0.25 : 1) width=260 position="absolute" ${routed ? 'top=120' : 'bottom=0'} box-sizing="border-box"${declaration ? ` transition="${declaration}"` : ''}
+${pane}${indent}column id="sheet" testId="sheet" height=${binding}${bounds ? ' max-height=390' : ''} opacity=(done ? 0.25 : 1) width=260 position="absolute" ${routed ? 'top=120' : 'bottom=0'} box-sizing="border-box"${declaration ? ` transition="${declaration}"` : ''}${pose ? ' '+pose : ''}
 ${indent}  ${drag ? 'column heightDragFor="sheet" heightrelease=release testId="handle" height=40 width=160 touch-action="none"' : 'text "Sheet" testId="handle"'}
 `;
 }
@@ -796,7 +796,10 @@ async function timedReadings(page, property, easing, duration, delay, from, to) 
     const readings=[0,.25,.5,.75,1].map(fraction=>{
       running.currentTime=${delay}+fraction*${duration};
       reference.currentTime=fraction*${duration};
-      return [parseFloat(getComputedStyle(target)[${JSON.stringify(property)}]), reference.effect.getComputedTiming().progress];
+      const value = running.transitionProperty === 'translate'
+        ? target.getBoundingClientRect().x
+        : getComputedStyle(target)[running.transitionProperty];
+      return [value, reference.effect.getComputedTiming().progress];
     });
     reference.cancel();
     const {duration,delay}=running.effect.getTiming();
@@ -804,7 +807,14 @@ async function timedReadings(page, property, easing, duration, delay, from, to) 
   })()`);
   expect(sample.properties, 'the declared CSS property animates exactly once').toEqual([property]);
   expect([sample.duration, sample.delay], 'the last matching duration and delay govern').toEqual([duration, delay]);
-  for (const [actual, progress] of sample.readings) {
+  for (const [value, progress] of sample.readings) {
+    let actual = parseFloat(value);
+    if (property === 'filter') {
+      const list = value.match(/^blur\(([\d.]+)px\) contrast\(([\d.]+)\)$/);
+      expect(list, 'both filters stay in application order').not.toBeNull();
+      actual = Number(list[1]);
+      expect(Math.abs(Number(list[2]) - (1 + progress)), 'contrast follows the same easing').toBeLessThan(0.001);
+    }
     expect(Math.abs(actual - (from + (to - from) * progress)),
       'the presented transition follows the browser easing').toBeLessThan(property === 'height' ? 0.05 : 0.001);
   }
@@ -913,9 +923,8 @@ test('timed transition checks refuse missing, wrong and unsuspended CSS', async 
       const drag = await publish(dir,`drag-${dev}`,transitionSource('height 120ms ease',{drag:true}),dev);
       if (dev) {
         const control = await publish(dir,'schema-control',transitionSource(''),dev);
-        const inspector = '"transition":["(transition)","transition"]';
-        expect(control,'an unused transition adds no inspector bytes').not.toContain(inspector);
-        expect(plain,'the inspector can read the emitted transition').toContain(inspector);
+        expect(control,'an unused transition has no CSS mapping').toContain('"transition":["(transition)"]');
+        expect(plain,'the inspector can read the emitted transition').toContain('"transition":["(transition)",true]');
       }
       const button = async page => {
         await page.evaluate(`${byId('change')}.click()`);
@@ -938,7 +947,8 @@ test('timed transition checks refuse missing, wrong and unsuspended CSS', async 
         ['during drag',drag,'{transition:height 0s!important}', '{}',page=>transitionDrag(page,270),'drag writes present without height interpolation'],
         ['ignores authored timing under reduced preference',plain,'transition:height 0.12s ease 0s;', 'transition:height 0s ease 0s;',reduced,'the declared CSS property animates exactly once'],
       ]) {
-        if (name === 'during drag') {
+        // Release pages share one CSS rule between initial paint and updates.
+        if (!dev || name === 'during drag') {
           await expect(exercise(`${name}-${dev}`,seedOnce(product,anchor,replacement),check)).rejects.toThrow(reason);
         } else {
           let edits = 0;
@@ -956,9 +966,21 @@ test('timed transition checks refuse missing, wrong and unsuspended CSS', async 
         }
         console.info(`timed seed refused ${dev ? 'development' : 'release'} / ${name}: ${reason}`);
       }
-      for (const property of ['translate','rotate','d','width']) {
-        await expect(publish(dir,`refused-${dev}-${property}`,transitionSource(`${property} 120ms ease`),dev))
-          .rejects.toThrow(property);
+      for (const [property, pose, end] of [
+        ['translate', 'left=0 translate=(done ? "50% 0px" : "10px 0px")', 260 / 2],
+        ['rotate', 'rotate=(done ? "90deg" : "10deg")', 90],
+        ['filter', 'filter=(done ? "blur(40px) contrast(2)" : "blur(10px) contrast(1)")', 40],
+      ]) {
+        const name = `${property}-${dev}`;
+        const html = await publish(dir, name, transitionSource(`${property} 200ms ease`, {pose}), dev);
+        await exercise(name, html, async page => {
+          await page.evaluate(`${byId('change')}.click()`);
+          await timedReadings(page, property, 'ease', 200, 0, 10, end);
+        });
+      }
+      for (const [property, reason] of [['d', 'property "d"'], ['width', '`width` is a CSS layout property']]) {
+        const source = transitionSource(`${property} 120ms ease`);
+        await expect(publish(dir, `refused-${dev}-${property}`, source, dev)).rejects.toThrow(reason);
       }
     }
     for (const count of [8,64]) {

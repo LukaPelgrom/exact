@@ -1,0 +1,4 @@
+{
+  "app": { "name": "Files", "id": "dev.exact.files" },
+  "grants": ["clipboard.write"]
+}

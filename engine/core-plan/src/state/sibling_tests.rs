@@ -25,7 +25,8 @@ fn compare([fast, full]: &mut [Session; 2]) {
     assert_eq!(fast.virtualized_list_slots(), full.virtualized_list_slots());
     for id in fast.virtualized_list_slots() {
         assert_eq!(fast.window_position(id), full.window_position(id));
-        assert_eq!(fast.list_placement(id), full.list_placement(id));
+        assert_eq!(fast.list_rows(id), full.list_rows(id));
+        assert_eq!(fast.list_shift(id), full.list_shift(id));
         assert_eq!(
             fast.window_quiet_interval(id),
             full.window_quiet_interval(id)
@@ -445,7 +446,11 @@ component App:
         ));
         for n in 1..=3 {
             if n > 1 {
-                assert_eq!(action(&mut sessions, 0), if sole { 0 } else { 3 });
+                let existing = n - 1;
+                assert_eq!(
+                    action(&mut sessions, 0),
+                    if sole { 0 } else { 3 + existing }
+                );
             }
             let skipped = saved_nodes(&mut sessions, |s| {
                 let [call] = s.take_calls().try_into().ok().expect("one page");
@@ -489,7 +494,7 @@ fn indexed_member_answers_revisit_only_the_family_and_its_rows() {
                 s.settle_work(calls.next().unwrap().capability, Some(Value::Number(n)))
                     .unwrap();
             });
-            assert_eq!(skipped, if sole { untouched } else { 3 });
+            assert_eq!(skipped, untouched + if sole { 0 } else { 3 });
         }
         let saved = action(&mut sessions, 0);
         if !sole {
@@ -880,3 +885,461 @@ fn two_windows_in_one_branch_keep_their_own_readers_and_scroll_positions() {
     }
     refill(&mut sessions, 0.);
 }
+
+#[test]
+fn selection_reuses_unchanged_items_beside_a_conditional_header() {
+    let p = contract::compile(
+        r#"component App:
+  state selected = 0
+  derive flags = range(91).map(i => i == selected)
+  action select:
+    selected = 1 - selected
+  view:
+    column:
+      if selected == 1:
+        text "Next" testId="next"
+      column:
+        for active, i in flags key=i:
+          row:
+            text i.toString()
+            text (active ? "here" : "other") testId=`label-${i}`
+"#,
+    )
+    .unwrap();
+    let mut sessions = pair(&p, crate::DYNAMIC);
+    let ids = (0..91)
+        .map(|i| sessions[0].target(&format!("label-{i}")).unwrap())
+        .collect::<Vec<_>>();
+    for selected in [1, 0, 1, 0] {
+        for s in &mut sessions {
+            assert!(matches!(
+                work_tests::abort_action(s, ActionsId(0)),
+                ActionError::Core(_)
+            ));
+        }
+        compare(&mut sessions);
+        let saved = action(&mut sessions, 0);
+        let s = &sessions[0];
+        assert_eq!(s.target("next").is_some(), selected == 1);
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(s.target(&format!("label-{i}")), Some(id));
+            assert_eq!(
+                s.reader().get(id).unwrap().text,
+                if i == selected { "here" } else { "other" }
+            );
+        }
+        assert_eq!(saved, 89 * 3);
+    }
+}
+
+#[test]
+fn landing_reuses_empty_pages_outside_the_preview_band() {
+    let source = r#"component App:
+  state current = 0
+  state target = 0
+  action position(x: number, y: number):
+    target = round(x / 360)
+  action commit:
+    current = target
+  view:
+    column:
+      text `Page ${current}` testId="title"
+      scroll width=360 height=440 overflow-x="auto" overflow-y="hidden" scroll-snap-type="x mandatory" scroll=position scrollend=commit:
+        row width=32760 flex-shrink=0:
+          for i in range(91) key=i:
+            column width=360 flex-shrink=0 scroll-snap-align="start":
+              if i >= current - 1 && i <= current + 1:
+                for j in range(16) key=j:
+                  text `Page ${i} row ${j}` testId=`row-${i}-${j}`
+"#;
+    let mixed = source.replace(
+        "      scroll width",
+        "      if current == 1:\n        text \"Next\"\n      scroll width",
+    );
+    for app in [source, mixed.as_str()] {
+        let mut p = contract::compile(app).unwrap();
+        p.code_mut().resize(64 * 1024, 0);
+        let p = Plan::decode_admitted::<{ exact_plan::table_id::ALL_MASK }>(&p.encode()).unwrap();
+        assert!(p.is_code_paged());
+        let mut sessions = pair(&p, crate::DYNAMIC);
+        let mut previous = 0i32;
+        for page in [1i32, 2, 90, 0] {
+            saved_nodes(&mut sessions, |s| {
+                s.action(
+                    ActionsId(0),
+                    &[Value::Number(f64::from(page * 360)), Value::Number(0.)],
+                )
+                .unwrap();
+            });
+            let saved = action(&mut sessions, 1);
+            let s = &sessions[0];
+            let title = s.target("title").unwrap();
+            assert_eq!(
+                s.reader().get(title).unwrap().text,
+                format!("Page {page}").as_str()
+            );
+            let mut empty = 0;
+            for i in 0..91 {
+                let mounted = (page - i).abs() <= 1;
+                assert_eq!(s.target(&format!("row-{i}-15")).is_some(), mounted);
+                empty += usize::from(!mounted && (previous - i).abs() > 1);
+            }
+            assert!(saved >= empty, "saved {saved} of {empty} empty pages");
+            previous = page;
+        }
+        assert!(!p.is_code_materialized());
+    }
+}
+
+#[test]
+fn keyed_siblings_retain_local_writes_across_insertions_and_key_changes() {
+    let p = contract::compile_at_tier(
+        r#"component App:
+  state open = false
+  state names = ["a", "a:/", "a:/0"]
+  action toggle:
+    open = !open
+  action move:
+    names = ["a:/0", "a", "a:/"]
+  action shrink:
+    names = ["a:/", "a"]
+  view:
+    column:
+      if open:
+        text "heading"
+      for name, i in names key=name:
+        Counter(label=name)
+        if i == 1 && open:
+          text "detail"
+      if open:
+        text "footer"
+component Counter(label: string):
+  state count = 0
+  action hit:
+    count = count + 1
+  view:
+    button press=hit testId=label:
+      text `${label} ${count}` testId=`count-${label}`
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    let mut sessions = pair(&p, FRAMES);
+    let slot = sessions[0].target("count-a:/").unwrap();
+    for (turn, id) in [0, 1, 0, 2, 0].into_iter().enumerate() {
+        action(&mut sessions, id);
+        let saved = saved_nodes(&mut sessions, |s| {
+            let button = s.target("a:/").unwrap();
+            s.dispatch(button, EventKind::Press, None).unwrap();
+            assert_eq!(s.target("count-a:/"), Some(slot));
+            assert_eq!(
+                s.reader().get(slot).unwrap().text,
+                format!("a:/ {}", turn + 1).as_str()
+            );
+        });
+        assert!(saved >= 2);
+    }
+}
+
+#[test]
+fn an_empty_page_can_start_reading_a_second_condition() {
+    let source = r#"component App:
+  state enabled = false
+  state visible = false
+  action enable:
+    enabled = !enabled
+  action show:
+    visible = !visible
+  view:
+    column:
+      for i in range(3) key=i:
+        column:
+          if enabled && visible:
+            text "visible" testId=`page-${i}`
+"#;
+    for tail in ["", "      if enabled:\n        text \"heading\"\n"] {
+        let p = contract::compile(&format!("{source}{tail}")).unwrap();
+        let mut sessions = pair(&p, crate::DYNAMIC);
+        for (id, visible) in [(0, false), (1, true), (0, false), (0, true)] {
+            action(&mut sessions, id);
+            assert_eq!(sessions[0].target("page-2").is_some(), visible);
+        }
+    }
+}
+
+#[test]
+fn keyed_rows_beside_virtual_window_reuse_unchanged_items() {
+    let p = contract::compile(
+        r#"component App:
+  state selected = 0
+  derive flags = range(30).map(i => i == selected)
+  action select:
+    selected = (selected + 1) % 30
+  view:
+    row:
+      column:
+        for active, i in flags key=i:
+          row:
+            text `item ${i}`
+            text (active ? "on" : "off") testId=`flag-${i}`
+      list virtualized=true height=96 width=120 estimated-item-height=24 testId="port":
+        for i in range(40) key=i:
+          view height=24:
+            text `row ${i}` testId=`wrow-${i}`
+"#,
+    )
+    .unwrap();
+    let mut sessions = core::array::from_fn(|_| panel_session(&p));
+    compare(&mut sessions);
+    refill(&mut sessions, 0.);
+    for _ in 0..3 {
+        let saved = action(&mut sessions, 0);
+        // 28 unchanged keyed rows (3 nodes each) plus the unchanged window column.
+        assert!(saved >= 28 * 3, "expected keyed row reuse, saved {saved}");
+    }
+}
+
+#[test]
+fn single_node_conditional_and_stateless_component_reuse_inner_siblings() {
+    let p = contract::compile_at_tier(
+        r#"component App:
+  state ready = true
+  state note = "a"
+  action edit:
+    note = note == "a" ? "b" : "a"
+  action toggle:
+    ready = !ready
+  view:
+    column:
+      if ready:
+        row:
+          Shell(note=note)
+          list virtualized=true height=96 width=120 estimated-item-height=24 testId="port":
+            for i in range(40) key=i:
+              view height=24:
+                text `row ${i}`
+      if false:
+        Shell(note="unused")
+component Shell(note: string):
+  view:
+    row:
+      text note testId="note"
+      column:
+        for i in range(20) key=i:
+          text `fixed ${i}` testId=`fixed-${i}`
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    assert_eq!(p.component_uses.len(), 2);
+    let mut sessions = pair(&p, FRAMES);
+    refill(&mut sessions, 0.);
+    let saved = action(&mut sessions, 0);
+    assert!(saved >= 20, "expected inner sibling reuse, saved {saved}");
+    // Unmount and remount cleanly without losing parity or subsequent reuse.
+    action(&mut sessions, 1);
+    assert!(sessions[0].target("note").is_none());
+    action(&mut sessions, 1);
+    assert!(sessions[0].target("note").is_some());
+    refill(&mut sessions, 0.);
+    let saved_after_remount = action(&mut sessions, 0);
+    assert!(
+        saved_after_remount >= 20,
+        "expected reuse after remount, saved {saved_after_remount}"
+    );
+}
+
+#[test]
+fn tabbed_window_without_tab_props_preserves_sibling_reuse() {
+    let mut p = contract::compile(
+        r#"component App:
+  state open = false
+  action toggle:
+    open = !open
+  view:
+    main navigationKey="none" navigationBack="back" position="relative":
+      row role="tablist":
+        button role="tab" aria-selected=true aria-controls="panel-main" press=toggle:
+          text "Main"
+      if open:
+        text "drawer" testId="drawer"
+      column:
+        for i in range(20) key=i:
+          text `side ${i}`
+      column position="static" role="tabpanel" id="panel-main":
+        column navigationKey="none":
+          list virtualized=true height=96 width=120 estimated-item-height=24 testId="port":
+            for i in range(40) key=i:
+              view height=24 role="group":
+                text `row ${i}`
+"#,
+    )
+    .unwrap();
+    // Looking up a role should read only its bytecode page.
+    p.code_mut().resize(128 * 1024, 0);
+    const TABLES: u128 = crate::DYNAMIC.inspection_tables::<{ u32::MAX }>();
+    let input = crate::PlanInput::decode::<TABLES>(&p.encode()).unwrap();
+    let p = input.plan();
+    assert!(p.is_code_paged());
+    let links = crate::Links {
+        regions: Some(crate::TAB_REGIONS),
+        columns: Some(&crate::TAB_COLUMNS),
+        ..crate::DYNAMIC
+    };
+    let mut sessions = pair(p, links);
+    assert!(!p.is_code_materialized());
+    refill(&mut sessions, 0.);
+    // First turn after boot's panel-opening pass seeds sibling parts; later turns reuse them.
+    action(&mut sessions, 0);
+    let saved = action(&mut sessions, 0);
+    assert!(
+        saved >= 20,
+        "non-tab window should not disable sibling reuse, saved {saved}"
+    );
+    let saved = action(&mut sessions, 0);
+    assert!(
+        saved >= 20,
+        "subsequent turns should keep reusing siblings, saved {saved}"
+    );
+}
+
+#[test]
+fn window_row_with_multiple_reactive_checks_skips_unchanged_hover_rows() {
+    let p = contract::compile(
+        r##"component App:
+  state hovered = 0
+  action next:
+    hovered = (hovered + 1) % 6
+  view:
+    column width=300 height=264:
+      text "Header" height=24
+      list virtualized=true height=240 width=300 estimated-item-height=24 testId="port":
+        for i in range(60) key=i:
+          row height=24 background-color=(i == hovered ? "#222222" : "#111111"):
+            text `item ${i}` color=(i == hovered ? "#ffffff" : "#888888")
+            if i == hovered:
+              text "active" testId=`act-${i}`
+"##,
+    )
+    .unwrap();
+    let mut s = boot_selected(&p, 1, Default::default(), "/", 0., crate::DYNAMIC).unwrap();
+    let port = s.target("port").unwrap();
+    let _ = s.report_window(port, 0.).unwrap();
+    if let Some(rev) = s.take_revision() {
+        s.acknowledge(rev.epoch).unwrap();
+    }
+    for next_idx in [1usize, 2, 3] {
+        let before = s.state.as_ref().unwrap().evaluations;
+        s.action(ActionsId(0), &[]).unwrap();
+        if let Some(rev) = s.take_revision() {
+            s.acknowledge(rev.epoch).unwrap();
+        }
+        let evaluated = s.state.as_ref().unwrap().evaluations - before;
+        // Only the old hovered row (3 nodes) and new hovered row (4 nodes) render.
+        assert!(
+            evaluated <= 8,
+            "unchanged mounted rows should skip re-render, evaluated {evaluated} nodes"
+        );
+        assert!(s.target(&format!("act-{next_idx}")).is_some());
+        assert!(s.target(&format!("act-{}", next_idx - 1)).is_none());
+    }
+}
+
+#[test]
+fn a_binding_inside_a_window_row_condition_reads_the_inner_item() {
+    let p = contract::compile(
+        r#"component App:
+  state selected = 1
+  action select:
+    selected = 2
+  view:
+    column:
+      for group in [0] key=group:
+        list virtualized=true width=120 height=96 estimated-item-height=24 testId="port":
+          for i in range(40) key=i:
+            view height=24:
+              if i >= 0:
+                text (i == selected ? "on" : "off") testId=`flag-${i}`
+"#,
+    )
+    .unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(960 * 64, 600 * 64)).unwrap();
+    s.report_window(s.target("port").unwrap(), 0.).unwrap();
+    let first = s.target("flag-1").unwrap();
+    let next = s.target("flag-2").unwrap();
+    assert_eq!(s.reader().get(first).unwrap().text, "on");
+    s.action(ActionsId(0), &[]).unwrap();
+    assert_eq!(s.reader().get(first).unwrap().text, "off");
+    assert_eq!(s.reader().get(next).unwrap().text, "on");
+}
+
+#[test]
+fn a_window_row_can_start_reading_its_outer_item_without_changing_text() {
+    let p = contract::compile(
+        r#"component App:
+  state show = false
+  state name = "old"
+  action reveal:
+    show = true
+  action rename:
+    name = "new"
+  view:
+    column:
+      for group, index in [name] key=index:
+        list virtualized=true width=120 height=96 estimated-item-height=24 testId="port":
+          for i in range(40) key=i:
+            text (show ? group : "old") height=24 testId=`flag-${i}`
+"#,
+    )
+    .unwrap();
+    let mut s = crate::boot(&p, 1, Constraints::new(960 * 64, 600 * 64)).unwrap();
+    let first = s.target("flag-0").unwrap();
+    assert_eq!(s.reader().get(first).unwrap().text, "old");
+    s.action(ActionsId(0), &[]).unwrap();
+    s.action(ActionsId(1), &[]).unwrap();
+    assert_eq!(s.reader().get(first).unwrap().text, "new");
+}
+
+#[test]
+fn a_window_fill_can_select_a_sibling_panel() {
+    let p = contract::compile_at_tier(
+        r#"component App:
+  view:
+    column navigationKey="none" navigationBack="back" position="relative":
+      row role="tablist":
+        button height=24 role="tab" aria-controls="panel-a" aria-label="A"
+        button height=24 role="tab" aria-controls="panel-b" aria-label="B"
+      list virtualized=true listStyle="none" width=120 height=96 estimated-item-height=24 testId="port":
+        for i in range(100) key=i:
+          view height=24:
+            Wrapper():
+              text `item ${i}` aria-controls="panel-b" aria-selected=true
+            Wrapper()
+      column position="static" role="tabpanel" id="panel-a":
+        view navigationKey="none" height=12 testId="first"
+      column position="static" role="tabpanel" id="panel-b":
+        view navigationKey="none" height=12 testId="second"
+component Wrapper:
+  slot
+  view:
+    view:
+      children
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    assert_eq!(p.component_slots.len(), 1);
+    let links = crate::Links {
+        regions: Some(crate::TAB_REGIONS),
+        columns: Some(&crate::TAB_COLUMNS),
+        ..FRAMES
+    };
+    let s = boot_selected(&p, 1, Constraints::new(240 * 64, 480 * 64), "/", 0., links).unwrap();
+    assert!(s.target("first").is_none());
+    assert!(s.target("second").is_some());
+    let region = s.state.as_ref().unwrap().region.as_ref().unwrap();
+    let program = crate::lists::cells::authored(region.program::<{ u32::MAX }>());
+    assert!(crate::tabs::window_link(program).is_some());
+}
+
+mod local_owner_tests;

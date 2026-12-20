@@ -1,21 +1,15 @@
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {suiteBrowser} from '../../../tools/browser/launch.mjs';
-import {publications, site} from './sites.mjs';
+import {activationScript, publications, site} from './sites.mjs';
 import {shapes, shapeActs, shapeName, contract} from './shapes.mjs';
 
 const documents = ['request','split'];
-const published = new Map();
+const groups = new Map();
 function documentCases(shape, doc, register) {
   const name = doc+'-'+shapeName(shape);
-  // An unnamed group keeps full test names stable for exact filters.
-  describe(() => {
-    beforeAll(() => {
-      if (!published.has(name)) published.set(name, publications({[name]:contract(shape,doc)}));
-    }, 120000);
-    register(mode => published.get(name).dirs.get(name+'/'+mode));
-  });
+  if (!groups.has(name)) groups.set(name, {shape, doc, cases:[]});
+  groups.get(name).cases.push(register);
 }
-afterAll(() => { for (const publication of published.values()) publication.close(); });
 
 // Supply a first-turn write or a refusal through the emitted transaction.
 // The first slot is the fixture's "started" binding. Its echo verifies the verdict.
@@ -95,8 +89,8 @@ async function readRow(engine, dir, shape, act, refused, mutate=s=>s, inspectHol
     html=>{
       if (act==='back' && html.startsWith('<!doctype') && visits++===0) {
         // The earlier entry has an available editor. Its replacement can close or disable it.
-        const at=html.lastIndexOf('<script>');
-        return html.slice(0,at).replace(/<input\b[^>]*data-testid="field"[^>]*>/,tag=>tag.replace(/ disabled(?:="[^"]*")?/,''))
+        const {start}=activationScript(html);
+        return html.slice(0,start).replace(/<input\b[^>]*data-testid="field"[^>]*>/,tag=>tag.replace(/ disabled(?:="[^"]*")?/,''))
           .replace('<dialog ', '<dialog open ')+'<script>document.currentScript.remove()</script></body></html>';
       }
       return mutate(firstTurn(html,refused,act));
@@ -191,5 +185,18 @@ for (const [name,field,next,transition,act,refused,needle,replacement,reading] o
         expect(differences[reading],name).toBeDefined();
       },15000);
     }
+  });
+}
+
+// Keep each document with its seeds so one hook never has to remove the whole matrix.
+// An unnamed group keeps full test names stable for exact filters.
+for (const [name, {shape, doc, cases}] of groups) {
+  describe(() => {
+    let publication;
+    beforeAll(() => {
+      publication = publications({[name]:contract(shape,doc)});
+    }, 120000);
+    afterAll(() => publication?.close());
+    for (const register of cases) register(mode => publication.dirs.get(name+'/'+mode));
   });
 }

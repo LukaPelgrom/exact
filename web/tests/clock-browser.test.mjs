@@ -305,3 +305,80 @@ test('an ordinary action without timers samples elapsed time once per turn', asy
     expect(readFileSync(resolve(site, 'index.html'), 'utf8')).not.toContain('function wallFacts');
   });
 }, 30000);
+
+test('a computed retry delay is sampled only on arm and refuses invalid commits', async () => {
+  const fixture = resolve(root, 'semantics/corpus/timers/reconnect.contract');
+  await withClockPage(fixture, {}, async (page, url, site) => {
+    await page.addInitScript({content: injected + 'globalThis.deadlines=()=>[...queue.values()].map(t=>t.at);'});
+    async function open() {
+      await page.goto(url);
+      await page.waitForFunction(() => !!document.querySelector('[data-testid=pause]')?.onclick);
+    }
+    const press = id => page.getByTestId(id).dispatchEvent('click');
+    const advanceTo = ms => page.evaluate(ms => advance(ms), ms);
+    const pending = () => page.evaluate('deadlines()');
+    const log = () => page.getByTestId('log').textContent();
+    const values = () => page.getByTestId('values').textContent();
+    await open();
+    let trace = '';
+    for (const [attempt, at] of [250, 750, 1750, 3750, 8750].entries()) {
+      expect(await pending()).toEqual([at]);
+      await advanceTo(at - 1);
+      expect(await log()).toBe(trace);
+      await advanceTo(at);
+      trace += attempt + ',';
+      expect(await log()).toBe(trace);
+    }
+    expect(await pending()).toEqual([]);
+
+    await open();
+    await advanceTo(100);
+    await press('pause');
+    expect(await pending()).toEqual([]);
+    await advanceTo(300);
+    await press('resume');
+    await press('edit');
+    await page.evaluate('staleFire()');
+    expect(await pending()).toEqual([550]);
+    expect(await values()).toBe('0/0/1');
+    await advanceTo(550);
+    expect(await log()).toBe('0,');
+    expect(await pending()).toEqual([1050]);
+    await press('maximum');
+    await advanceTo(550 + 4294967294);
+    expect(await log()).toBe('0,');
+    expect(await pending()).toEqual([550 + 4294967295]);
+    await advanceTo(550 + 4294967295);
+    expect(await log()).toBe('0,2,');
+    await press('minimum');
+    expect(await pending()).toEqual([550 + 4294967296]);
+    await advanceTo(550 + 4294967296);
+    expect(await log()).toBe('0,2,4,');
+    expect(await pending()).toEqual([]);
+
+    const invalid = ['zero', 'negative', 'fraction', 'nan', 'infinity', 'overflow'];
+    await open();
+    await advanceTo(100);
+    for (const id of invalid) {
+      await press(id);
+      expect(await values(), id).toBe('0/250/1');
+      expect(await pending(), id).toEqual([250]);
+      if (site.endsWith('development')) {
+        expect(await page.evaluate(() => document.body.exact.verdict), id).toBe('CommitRefused');
+      }
+    }
+    await advanceTo(250);
+    expect(await log()).toBe('0,');
+
+    const html = readFileSync(resolve(site, 'index.html'), 'utf8');
+    const seeded = html.replace(/function clockDelay\(ms\)\s*\{[^}]*\}/, 'function clockDelay(ms){return ms;}');
+    expect(seeded !== html).toBe(true);
+    await page.route(url, route => route.fulfill({contentType: 'text/html', body: seeded}));
+    for (const id of invalid) {
+      await open();
+      await press(id);
+      expect(await values(), id + ' without the guard').not.toBe('0/250/1');
+    }
+    console.info('Removing the interval check admitted ' + invalid.join(', '));
+  });
+}, 60000);

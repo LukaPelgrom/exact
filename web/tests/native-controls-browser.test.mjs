@@ -32,6 +32,18 @@ async function ax(send,selector){
  const {nodes}=await send('Accessibility.getPartialAXTree',{backendNodeId:node.backendNodeId,fetchRelatives:false});
  return nodes.map(n=>({role:n.role?.value,name:n.name?.value,value:n.value?.value,states:Object.fromEntries((n.properties||[]).filter(p=>['disabled','checked','required','multiline','readonly','valuemin','valuemax','selected'].includes(p.name)).map(p=>[p.name,p.value.value]))}));
 }
+test('a native select recovers its implicit role after a menu', async () => {
+  await page('select-roles', async (e, send) => {
+    const roles = () => e(`[...document.querySelectorAll('select,input')].map(n => n.getAttribute('role'))`);
+    expect(await roles()).toEqual([null, null, 'combobox']);
+    await selectByTyping(e, send, 'i', 'image');
+    expect(await roles()).toEqual(['menu', null, 'combobox']);
+    await e("document.querySelector('select').blur()");
+    await selectByTyping(e, send, 't', 'text');
+    expect(await roles()).toEqual([null, null, 'combobox']);
+    expect((await ax(send, 'select[aria-label="Format"]'))[0].role).toBe('combobox');
+  });
+});
 async function select(e,send){
  const read=async()=>({dom:await e(`(()=>{const n=document.querySelector('select');return [n.value,n.selectedIndex,[...n.options].filter(o=>!o.hasAttribute('data-control-blank')).map(o=>[o.text,o.disabled,getComputedStyle(o).display]),document.querySelector('[data-testid=accepted]').textContent,pageErrors]})()`),ax:await ax(send,'select')});
  const rows=[await read()];
@@ -88,9 +100,10 @@ test('a constant false checkbox with an input reader still repairs its property'
 async function checkGesture(e,send){await e(`document.querySelector('input').focus()`);await key(send,' ','Space',32)}
 
 test('a cold select keeps its native input reader',async()=>{await page('cold-select',async(e,send)=>{await pointer(e,send,'[data-testid=wake]');await fixtureReady({evaluate:e},'cold select',`!!document.querySelector('select').oninput`);await selectByTyping(e,send,'a','a');expect(await e(`document.querySelector('select').value`)).toBe('b');expect(await e(`document.querySelector('[data-testid=accepted]').textContent`)).toBe('b')})});
-function readonlyProbe(s,excess=false){s=once(s,'<script>(()=>{',"<script>(()=>{const readonlyWork=globalThis.readonlyWork={rows:0,turns:0};");s=once(s,'function turn(body){','function turn(body){readonlyWork.turns++;');s=once(s,'let cursor=parent.firstElementChild;for(const row of rows){','let cursor=parent.firstElementChild;for(const row of rows){readonlyWork.rows++;');if(excess)s=once(s,"if(value===null)node.removeAttribute(name);else if(node.getAttribute(name)!==String(value))node.setAttribute(name,value);","if(value===null)node.removeAttribute(name);else if(node.getAttribute(name)!==String(value)){for(let i=0;i<16;i++)node.setAttribute(name,value);}");return s}
-async function readonlyCost(n,seed=false){return page('readonly-'+n,async(e,send)=>{await e(`(()=>{readonlyWork.rows=readonlyWork.turns=0;globalThis.readonlyMutations=0;globalThis.readonlyObserver=new MutationObserver(records=>readonlyMutations+=records.length);readonlyObserver.observe(document.body,{subtree:true,attributes:true,characterData:true,childList:true});globalThis.readonlyStarted=performance.now()})()`);await pointer(e,send,'button');return e(`(()=>{readonlyMutations+=readonlyObserver.takeRecords().length;readonlyObserver.disconnect();return {...readonlyWork,mutations:readonlyMutations,retained:document.querySelectorAll('[data-testid=retained]').length,ms:performance.now()-readonlyStarted}})()`)},s=>readonlyProbe(s,seed))}
-function readonlyFailures(r){return r.rows>6||r.turns!==1||r.mutations!==1}
+function readonlyProbe(s,excess=false){s=once(s,'<script>(()=>{',"<script>(()=>{const readonlyWork=globalThis.readonlyWork={rows:0,turns:0};");s=once(s,'function turn(body){','function turn(body){readonlyWork.turns++;');s=once(s,'for(const row of rows){let node','for(const row of rows){readonlyWork.rows++;let node');if(excess)s=once(s,"node.setAttribute(name,value);","{for(let i=0;i<16;i++)node.setAttribute(name,value);}");return s}
+// The first cold turn also removes its script. Count changes inside the mounted column.
+async function readonlyCost(n,seed=false){return page('readonly-'+n,async(e,send)=>{await e(`(()=>{readonlyWork.rows=readonlyWork.turns=0;globalThis.readonlyMutations=0;globalThis.readonlyObserver=new MutationObserver(records=>readonlyMutations+=records.length);globalThis.draft=document.querySelector("input");readonlyObserver.observe(draft.parentElement,{subtree:true,attributes:true,characterData:true,childList:true});globalThis.readonlyStarted=performance.now()})()`);await pointer(e,send,'button');return e(`(()=>{readonlyMutations+=readonlyObserver.takeRecords().length;readonlyObserver.disconnect();return {...readonlyWork,locked:draft.isConnected&&draft.readOnly,mutations:readonlyMutations,retained:document.querySelectorAll('[data-testid=retained]').length,ms:performance.now()-readonlyStarted}})()`)},s=>readonlyProbe(s,seed))}
+function readonlyFailures(r){expect(r.locked).toBe(true);return r.rows>6||r.turns!==1||r.mutations!==1}
 test('readonly work stays at one changed attribute beside retained rows',async()=>{const rows=[];for(const n of [8,64]){const r=await readonlyCost(n);expect(r.retained).toBe(n);expect(readonlyFailures(r),JSON.stringify(r)).toBe(false);rows.push(r)}console.info('READONLY_WORK_'+publicationMode+'='+JSON.stringify(rows))});
 test('excess readonly writes fail the same property law',async()=>{for(const n of [8,64])expect(readonlyFailures(await readonlyCost(n,true))).toBe(true)});
 test('static input readonly is a native property',async()=>{await page('readonly-static-input',async(e,send)=>{expect(await e(`document.querySelector('input').readOnly`)).toBe(true);expect((await ax(send,'input'))[0].states.readonly).toBe(true);if(publicationMode==='release')expect(await e(`document.scripts.length`)).toBe(0)})});
@@ -175,6 +188,29 @@ test('press feedback is delivered on the primary down before the action', async 
     await evaluate("navigator.vibrate=undefined");
     await pointer(evaluate,send,'[data-testid=choose]');
     expect(await state()).toEqual([[5,12,12],'2']);
+  });
+});
+test('haptic commands request vibration in order after the action commits', async () => {
+  await page('haptic-command', async (evaluate, send) => {
+    await evaluate(`
+      window.cues = [];
+      window.readCount = () => document.querySelector('[data-testid=count]').textContent;
+      navigator.vibrate = pattern => {
+        cues.push([pattern, readCount()]);
+        return true;
+      };
+    `);
+    const press = async (id, count, patterns) => {
+      await pointer(evaluate, send, `[data-testid=${id}]`);
+      expect(await evaluate("readCount()")).toBe(count);
+      expect(await evaluate("cues.splice(0)")).toEqual(patterns.map(pattern => [pattern, count]));
+    };
+    await press('refuse', '0', []);
+    await press('preview', '0', [5, 12, 12, [12, 60, 12]]);
+    await press('save', '1', [[12, 60, 12]]);
+    await press('save', '2', [[12, 60, 12, 60, 12]]);
+    await evaluate("navigator.vibrate = undefined");
+    await press('save', '3', []);
   });
 });
 test('time uses local dates and updates an inline age at its next minute',async()=>{

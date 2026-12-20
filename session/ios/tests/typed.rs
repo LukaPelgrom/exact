@@ -1,12 +1,12 @@
 //! Numeric edits observed on UIKit, with the compiler's authored origin beside the value.
 use contract_lower::{style_names::STYLE_NAMES, tags::AttrTarget, vocab::codec};
 use exact_session::{
-    api::{Answer as Said, Code, Op, Why},
+    api::{Answer as Said, Code, Op, Refused, Why},
     client::Client,
 };
 use exact_session_host::{
     About, Answer, Answered, Applied, Diagnostic, Host, Record, Revisions, StagedStyle,
-    StyleAccepted,
+    StyleAccepted, StyleChange::Set,
 };
 use exact_session_ios::Ios;
 use std::{fs, path::PathBuf};
@@ -29,7 +29,6 @@ enum Seed {
 struct CheckedHost {
     real: Ios,
     seed: Seed,
-    edits: usize,
 }
 impl Host for CheckedHost {
     fn about(&self) -> &About {
@@ -38,12 +37,10 @@ impl Host for CheckedHost {
     fn send(&mut self, record: Record) -> Answer {
         self.send_journaled(record).answer
     }
-    fn send_journaled(&mut self, record: Record) -> exact_session_host::JournalReceipt {
-        if self.seed == Seed::LosesOnReopen && matches!(record, Record::SetStyle { .. }) {
-            return exact_session_host::JournalReceipt::keep(Answer {
-                at: self.real.send(Record::Revisions).at,
-                result: Ok(Answered::StyleSet(Applied::Replayed)),
-            });
+    fn send_journaled(&mut self, mut record: Record) -> exact_session_host::JournalReceipt {
+        // Reopening starts from the edited file. Replay a stale value on the new host.
+        if let (Seed::LosesOnReopen, Record::SetStyle { value, .. }) = (self.seed, &mut record) {
+            *value = "1".into();
         }
         self.real.send_journaled(record)
     }
@@ -56,11 +53,10 @@ impl StagedStyle for CheckedHost {
         source_digest: &str,
         commit: Box<dyn FnOnce() -> Result<(), String> + '_>,
     ) -> Result<StyleAccepted, (Revisions, Box<Diagnostic>)> {
-        self.edits += 1;
-        if let Record::SetStyle { value, .. } = &mut record {
-            match (self.seed, self.edits) {
-                (Seed::PresentsOld, 1) => *value = "1".into(),
-                (Seed::InverseDiffers, 2) => *value = "0.25".into(),
+        if let Record::SetStyle { value: Set(v), .. } = &mut record {
+            match (self.seed, v.as_str()) {
+                (Seed::PresentsOld, "0.5") => *v = "1".into(),
+                (Seed::InverseDiffers, "1") => *v = "0.25".into(),
                 _ => {}
             }
         }
@@ -161,20 +157,18 @@ fn trip(
     {
         return Err(format!("edited {name} origin: {authored}"));
     }
-    let reopened = session.client.call(Op::ReopenHost {
-        host: "ios".into(),
-        checkpoint: point.clone(),
-    });
-    if !matches!(&reopened, Ok(Said::Url(url)) if url == "/")
-        || session.client.checkpoint() != point
-        || read()? != changed
-        || fs::read_to_string(path).unwrap() != revised
-    {
+    assert_eq!(session.reopen(&point).unwrap(), "/");
+    assert_eq!(session.client.checkpoint(), point);
+    assert_eq!(fs::read_to_string(path).unwrap(), revised);
+    let reopened = read()?;
+    if reopened != changed {
         return Err(format!("reopen loses {name}: {reopened:?}"));
     }
     edit(old)?;
-    if read()? != original || fs::read_to_string(path).unwrap() != source {
-        return Err(format!("inverse differs for {name}"));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+    let restored = read()?;
+    if restored != original {
+        return Err(format!("inverse differs for {name}: {restored:?}"));
     }
     Ok(())
 }
@@ -200,14 +194,14 @@ fn fixture(slot: usize, case: Case, rows: usize) -> (App, String) {
     fs::write(root.0.join("app/app.contract"), &source).unwrap();
     fs::write(
         root.0.join("app/app.json"),
-        r#"{"name":"Typed edits","app":{"id":"typed-edits","name":"Typed edits"}}"#,
+        r#"{"name":"Typed edits","app":{"id":"org.exact.typed-edits","name":"Typed edits"}}"#,
     )
     .unwrap();
     (root, source)
 }
 
 #[test]
-#[ignore = "creates and deletes one iOS simulator at a time"]
+#[ignore = "replays numeric edits on iOS simulators"]
 fn typed_properties_round_trip_with_presentation_seeds() {
     let cases: Vec<_> = properties().collect();
     for (slot, (case, rows, seed, expected)) in cases
@@ -237,6 +231,7 @@ fn typed_properties_round_trip_with_presentation_seeds() {
 struct Session {
     dir: PathBuf,
     client: Client,
+    seed: Seed,
 }
 
 impl Session {
@@ -248,12 +243,15 @@ impl Session {
         let hosts = exact_session::Hosts::default().carrier_with_staged_style(
             "ios",
             std::sync::Arc::new(move |app, dir| {
-                let real = Ios::launch_at(app, dir)?.into_inner();
+                let host = Ios::launch_at(app, dir)?;
+                if seed == Seed::None {
+                    return Ok(exact_session_host::Launched::from(Box::new(host)));
+                }
                 Ok(Box::new(CheckedHost {
-                    real,
+                    real: host.into_inner(),
                     seed,
-                    edits: 0,
-                }))
+                })
+                .into())
             }),
         );
         let dir = exact_session::default_dir(app).unwrap();
@@ -268,29 +266,46 @@ impl Session {
             Ok(exact_session::Started::New(_))
         ));
         let client = Client::connect(&dir).unwrap();
-        Self { dir, client }
+        Self { dir, client, seed }
     }
 
-    fn record(
-        &self,
-        record: Record,
-    ) -> Result<exact_session::api::Answer, exact_session::api::Refused> {
-        self.client.call(exact_session::api::Op::Host {
+    fn reopen(&self, checkpoint: &str) -> Result<String, Refused> {
+        let answer = self.client.call(Op::ReopenHost {
+            host: "ios".into(),
+            checkpoint: checkpoint.into(),
+        })?;
+        // Only the seeded wrapper replays records. These trips read styles, never text.
+        match answer {
+            Said::ReopenedHost {
+                url,
+                text_verified: false,
+            } if self.seed == Seed::None => Ok(url),
+            Said::Url(url) if self.seed != Seed::None => Ok(url),
+            other => panic!("unexpected reopen reply: {other:?}"),
+        }
+    }
+
+    fn record(&self, record: Record) -> Result<Said, Refused> {
+        self.client.call(Op::Host {
             host: "ios".into(),
             record: serde_json::to_value(record).unwrap(),
         })
     }
 
     fn answer(&self, record: Record) -> Answer {
-        let exact_session::api::Answer::Host(answer) = self.record(record).unwrap() else {
+        let Said::Host(answer) = self.record(record).unwrap() else {
             panic!("expected a host answer");
         };
         serde_json::from_value(answer).unwrap()
     }
 
-    fn style(&self, row: &str) -> (exact_session_host::Revisions, String) {
+    fn style(&self, row: &str) -> (Revisions, String) {
+        self.style_at("sample", row)
+    }
+
+    fn style_at(&self, id: &str, row: &str) -> (Revisions, String) {
         let answer = self.answer(Record::Style {
-            test_id: "sample".into(),
+            test_id: id.into(),
             property: row.into(),
         });
         let Ok(Answered::Style(Some(value))) = answer.result else {
@@ -338,15 +353,8 @@ fn typed_replay_keeps_a_compiler_selected_design() {
     let session = Session::start(&dir);
     let opened = session.answer(Record::Open("/".into()));
     assert!(matches!(opened.result, Ok(Answered::Opened(Ok(_)))));
-    let colour = || {
-        session
-            .answer(Record::Style {
-                test_id: "ink".into(),
-                property: "text_color".into(),
-            })
-            .result
-    };
-    assert!(matches!(colour(), Ok(Answered::Style(Some(value))) if value == "#1d4ed8ff"));
+    let colour = || session.style_at("ink", "text_color").1;
+    assert_eq!(colour(), "#1d4ed8ff");
     let point = session.client.checkpoint();
     let captured = session
         .dir
@@ -379,30 +387,24 @@ fn typed_replay_keeps_a_compiler_selected_design() {
     }
     assert_eq!(session.client.checkpoint(), point);
     assert_eq!(session.style("row_gap").1, "8px");
-    assert!(matches!(colour(), Ok(Answered::Style(Some(value))) if value == "#1d4ed8ff"));
+    assert_eq!(colour(), "#1d4ed8ff");
 
     fs::write(&design, tokens.replace("#1d4ed8", "#b91c1c")).unwrap();
     assert!(matches!(
         session.record(set_style(case.0, "16")),
         Ok(Said::Edited { .. })
     ));
+    assert_eq!(colour(), "#1d4ed8ff");
     let point = session.client.checkpoint();
-    let reopened = session.client.call(Op::ReopenHost {
-        host: "ios".into(),
-        checkpoint: point.clone(),
-    });
-    assert!(matches!(reopened, Ok(Said::Url(url)) if url == "/"));
+    assert_eq!(session.reopen(&point).unwrap(), "/");
     assert_eq!(session.client.checkpoint(), point);
     assert_eq!(session.style("row_gap").1, "16px");
-    assert!(matches!(colour(), Ok(Answered::Style(Some(value))) if value == "#1d4ed8ff"));
+    assert_eq!(colour(), "#1d4ed8ff");
 
     let captured_manifest = captured.join("source/app.json");
     let saved_manifest = fs::read(&captured_manifest).unwrap();
     fs::remove_file(&captured_manifest).unwrap();
-    let refused = session.client.call(Op::ReopenHost {
-        host: "ios".into(),
-        checkpoint: point.clone(),
-    });
+    let refused = session.reopen(&point);
     fs::write(&captured_manifest, saved_manifest).unwrap();
     assert!(refused.unwrap_err().message.contains("app.json"));
     assert_eq!(session.client.checkpoint(), point);
@@ -414,13 +416,13 @@ fn typed_replay_keeps_a_compiler_selected_design() {
         range: None,
     });
     assert!(matches!(token, Ok(Said::Edited { .. })), "{token:?}");
-    assert!(matches!(colour(), Ok(Answered::Style(Some(value))) if value == "#15803dff"));
+    assert_eq!(colour(), "#15803dff");
     fs::remove_file(&staged).unwrap();
     let edited = session.record(set_style("opacity", "0.5"));
     assert!(matches!(edited, Ok(Said::Edited { .. })), "{edited:?}");
     assert!(!staged.exists());
     assert_eq!(session.style("opacity").1, "0.5");
-    assert!(matches!(colour(), Ok(Answered::Style(Some(value))) if value == "#15803dff"));
+    assert_eq!(colour(), "#15803dff");
 }
 
 #[test]
@@ -464,7 +466,7 @@ fn seeded_unwritable_source_preserves_file_checkpoint_and_uikit() {
         (point, before, original),
         "unwritable source changed the checkpoint or UIKit: {result:?}"
     );
-    let Ok(exact_session::api::Answer::Host(answer)) = result else {
+    let Ok(Said::Host(answer)) = result else {
         panic!("expected a named edit refusal: {result:?}");
     };
     let refused: Answer = serde_json::from_value(answer).unwrap();
@@ -608,12 +610,7 @@ fn seeded_stale_capability_after_typed_replay_cannot_move_the_checkpoint() {
     assert_eq!(requests(), fresh);
     let edited = fs::read_to_string(&source).unwrap();
     assert_ne!(edited, original);
-    let reopen = || {
-        session.client.call(Op::ReopenHost {
-            host: "ios".into(),
-            checkpoint: point.clone(),
-        })
-    };
+    let reopen = || session.reopen(&point);
     let design = session
         .dir
         .join("ios")
@@ -637,11 +634,7 @@ fn seeded_stale_capability_after_typed_replay_cannot_move_the_checkpoint() {
         "a refused reopen dropped the journal"
     );
     assert_eq!(requests(), fresh);
-    let reopened = reopen();
-    assert!(
-        matches!(&reopened, Ok(Said::Url(url)) if url == "/nowhere"),
-        "{reopened:?}"
-    );
+    assert_eq!(reopen().unwrap(), "/nowhere");
     assert_eq!(session.client.checkpoint(), point);
     assert_eq!(fs::read_to_string(&source).unwrap(), edited);
     let gap = session.answer(Record::Style {

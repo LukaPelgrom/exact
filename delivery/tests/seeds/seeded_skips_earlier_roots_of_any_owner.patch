@@ -1,0 +1,10 @@
+--- a/delivery/src/store.rs
++++ b/delivery/src/store.rs
+@@ -308,7 +308,6 @@
+             let earlier = |(back, root): (usize, &&[u8])| {
+                 exact_trust::parse_root(root).is_ok_and(|(_, root)| {
+                     Some(root.version) == trust.root_version.checked_sub(back as u64 + 1)
+-                        && (&root.domain, &root.channel) == (&trust.domain, &trust.channel)
+                 })
+             };
+             let held = roots.iter().position(|r| *r == trust.root_bytes);

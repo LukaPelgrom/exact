@@ -31,6 +31,14 @@ impl Layout {
         let b = 1 - self.c.main;
         let item = &mut self.items[self.i];
         let style = ctx.tree.style(item.node);
+        if item.quirks_bound {
+            // The container's limits can clamp the measured height in
+            // either direction. The leaf needs the unclamped preference
+            // to apply both limits again against the packed line.
+            item.cross = item.metrics.size[1];
+            item.metrics.min[1] = item.metrics.edges[1];
+            item.metrics.max[1] = None;
+        }
         let fit = item
             .stretch_bound
             .then(|| item.fit_line_limits(style, &self.c, line_cross));
@@ -63,6 +71,11 @@ impl Layout {
         );
         if let QuestionKind::Layout(space) = &mut question.kind {
             space.stretch_fit[1 - item.axis] = fit;
+            if item.quirks_bound {
+                // A preferred percentage keeps its original basis.
+                space.percent_basis[1] = Some(line_cross);
+                space.ignore_own_size[1] |= style.size[1].is_percentage();
+            }
         }
         FrameStep::Ask(question)
     }
@@ -125,12 +138,12 @@ impl Layout {
         ctx: &StepContext<'_>,
         parent: &BoxStyle,
     ) -> Option<FrameStep> {
-        if self.extras.as_deref().is_none_or(|e| e.position.is_none()) {
-            let Some(entry) = self
-                .extras
-                .as_deref_mut()
-                .and_then(|e| e.pending_oof.pop_front())
-            else {
+        let extras = self.extras.as_deref_mut();
+        if extras
+            .as_ref()
+            .is_none_or(|e| !PositionedBox::waiting(&e.position))
+        {
+            let Some(entry) = extras.and_then(|e| e.pending_oof.pop_front()) else {
                 self.phase = Phase::Finish;
                 return None;
             };
@@ -142,40 +155,27 @@ impl Layout {
                 self.extras().oof.push(entry);
                 return None;
             }
-            let c = &self.c;
-            let b = c.metrics.border;
-            let cl = parent.absolute_clearance;
-            let size = self.border_size();
-            let cb = PositioningContainer {
-                padding_box: LayoutRect {
-                    x: b.left + cl.left,
-                    y: b.top + cl.top,
-                    width: (size.width - b.left - b.right - cl.left - cl.right).max(ZERO),
-                    height: (size.height - b.top - b.bottom - cl.top - cl.bottom).max(ZERO),
-                },
-                writing: c.writing,
-            };
-            let eff_cl = if entry.containing_block.is_some() {
-                LayoutSides::default()
-            } else {
-                cl
-            };
+            let (cb, cl) = PositionedBox::containing_block(
+                entry,
+                parent,
+                self.c.metrics.border,
+                self.border_size(),
+            );
             match PositionedBox::new_with_clearance(
                 entry,
                 solver(child),
                 cb,
-                eff_cl,
+                cl,
                 self.space.env,
                 ctx.tree,
             ) {
-                Ok(position) => self.extras().position = Some(Box::new(position)),
+                Ok(position) => position.install(&mut self.extras().position),
                 Err(error) => return Some(error.into()),
             }
         }
         match self.extras().position.as_mut().unwrap().step(ctx) {
             PositionedStep::Ask(question) => Some(FrameStep::Ask(question)),
             PositionedStep::Place(id, offset) => {
-                self.extras().position = None;
                 let (overflow, frag_size, oof_empty) = ctx.arena.with(id, |f| {
                     (
                         f.overflow_for_parent(ctx.tree.style(f.node)),

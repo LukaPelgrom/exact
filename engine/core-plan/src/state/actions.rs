@@ -1,13 +1,120 @@
 //! Evaluate an action against the committed snapshot and stage its intents together.
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+
+/// Follow each binding out to its caller and evaluate its curried arguments there.
+/// The resolved action runs in the final caller's context (LLP 1243.002 D2).
+pub(super) fn resolve_action_prop<const DATA: bool, const SELECT: u32>(
+    plan: &Plan,
+    scope: &mut Image<'_, DATA, SELECT>,
+    mut action: ActionsId,
+    mut args: Vec<Value>,
+) -> Result<(ActionsId, Vec<Value>), ActionError> {
+    let argument = |trap| ActionError::Event(EventError::Argument(trap));
+    let state = scope.state;
+    let mut depth = 0usize;
+    while let Some((def_id, prop_idx)) = plan.component_action_prop(action) {
+        if depth >= 16 {
+            return Err(argument(Trap::CallDepth { pc: 0 }));
+        }
+        depth += 1;
+        let (use_id, caller_context) = scope
+            .context
+            .enclosing_component_use()
+            .ok_or(ActionError::UnknownAction(action))?;
+        scope.context = caller_context;
+        let site = exact_plan::ComponentUsesId(use_id);
+        if plan.component_use(site).def != def_id {
+            continue;
+        }
+        let binding = plan
+            .use_frame(site)
+            .and_then(|frame| frame.action_args.iter().nth(prop_idx as usize))
+            .ok_or(ActionError::UnknownAction(action))?;
+        let ua = plan.component_use_action(binding);
+        action = ua.target;
+        if ua.curried.is_empty() {
+            continue;
+        }
+        let mut combined = Vec::with_capacity(ua.curried.len as usize + args.len());
+        for arg_id in ua.curried.iter() {
+            let expr = plan.arg(arg_id).expr;
+            let steps = state
+                .bodies
+                .resolve(plan, expr)
+                .map_err(|_| argument(Trap::Malformed { pc: 0 }))?;
+            combined.push(eval(state.run, &steps, plan, scope).map_err(argument)?);
+        }
+        combined.extend(args);
+        args = combined;
+    }
+    Ok((action, args))
+}
 
 impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
+    pub(super) fn press_invocation(
+        &self,
+        target: SlotId,
+        mouse: Option<Value>,
+    ) -> Result<(ActionsId, Vec<Value>, Context<Value>), ActionError> {
+        let (action, mut args, context) = self.invocation(target, EventKind::Press, None)?;
+        if args.len() < self.plan.action(action).params.len as usize {
+            args.push(mouse.unwrap_or_else(|| mouse_record(0, 0., 0., 0.)));
+        }
+        Ok((action, args, context))
+    }
+
+    /// Only the resolved action can tell us whether to build a keyboard record.
+    #[cfg(not(exact_core_no_std))]
+    pub fn dispatch_terminal_key(
+        &mut self,
+        target: SlotId,
+        chord: &str,
+        record: impl FnOnce() -> Value,
+    ) -> Result<Vec<SlotsId>, ActionError> {
+        let missing = ActionError::Event(EventError::UnknownTarget(target));
+        self.sampled(None, missing, |s| {
+            let (action, mut args, context) = s.invocation(target, EventKind::Key, None)?;
+            args.push(Value::str(chord));
+            if args.len() < s.plan.action(action).params.len as usize {
+                args.push(record());
+            }
+            s.invoke(action, &args, context, |_, _| Ok(()))
+        })
+    }
+
     pub fn action(&mut self, id: ActionsId, params: &[Value]) -> Result<(), ActionError> {
         self.invoke(id, params, Context::default(), |_, _| Ok(()))
             .map(drop)
+    }
+
+    /// Sample live time for a multi-argument event delivery (`LLP 1215.003` D3).
+    pub fn dispatch_at_args(
+        &mut self,
+        target: SlotId,
+        kind: EventKind,
+        extra_args: &[Value],
+        now: Option<f64>,
+    ) -> Result<Vec<SlotsId>, ActionError> {
+        let missing = ActionError::Event(EventError::UnknownTarget(target));
+        self.sampled(now, missing, |s| {
+            let (action, mut args, context) = s.invocation(target, kind, None)?;
+            let remaining = (s.plan.action(action).params.len as usize).saturating_sub(args.len());
+            args.extend_from_slice(selection::event_args(kind, extra_args, remaining));
+            #[cfg(exact_host_appkit)]
+            let before = s.commands().len();
+            let changed = s.invoke(action, &args, context, |_, _| Ok(()))?;
+            #[cfg(exact_host_appkit)]
+            if kind == EventKind::Wheel {
+                // AppKit applied the veto at hit testing. Only this turn's veto is spent.
+                s.state
+                    .as_mut()
+                    .unwrap()
+                    .commands
+                    .extract_if(before.., |(name, _)| name == "preventDefault")
+                    .for_each(drop);
+            }
+            Ok(changed)
+        })
     }
     pub(super) fn invoke(
         &mut self,
@@ -16,106 +123,168 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         context: Context<Value>,
         before_settlement: impl FnOnce(&mut Turn<'_>, &State) -> Result<(), CoreFault>,
     ) -> Result<Vec<SlotsId>, ActionError> {
-        // The row outlives this borrow of the session: the settlement below takes it whole.
-        let plan = self.plan.clone();
+        let writes = |plan: &Plan, state: &State| {
+            let snapshot = BTreeMap::new();
+            let mut scope = Image::<DATA, SELECT>::new(state, &snapshot);
+            scope.context = context.clone();
+            scope.evaluate(plan, id, params)?;
+            scope.intents()
+        };
+        self.settle(&context, writes, before_settlement)
+    }
+}
+
+impl<'a, const DATA: bool, const SELECT: u32> Image<'a, DATA, SELECT> {
+    pub(super) fn evaluate(
+        &mut self,
+        plan: &'a Plan,
+        id: ActionsId,
+        params: &'a [Value],
+    ) -> Result<(), ActionError> {
+        let state = self.state;
         let row = plan
             .actions
             .get(id.0 as usize)
             .ok_or(ActionError::UnknownAction(id))?;
         if params.len() != row.params.len as usize {
             return Err(ActionError::Arity {
-                action: self.plan.str(row.name).into(),
+                action: plan.str(row.name).into(),
                 expected: row.params.len as usize,
                 actual: params.len(),
             });
         }
         for (id, value) in row.params.iter().zip(params) {
-            let param = self.plan.param(id);
-            let name = self.plan.str(param.name);
-            check_value(&self.plan, param.ty, value, name.starts_with('@'))
-                .map_err(|e| ActionError::argument(e, self.plan.str(row.name), name))?;
+            let param = plan.param(id);
+            let name = plan.str(param.name);
+            check_value(plan, param.ty, value, name.starts_with('@'))
+                .map_err(|e| ActionError::argument(e, plan.str(row.name), name))?;
         }
-        let writes = |plan: &Plan, state: &State| {
-            let body = state
-                .bodies
-                .resolve(plan, row.body)
-                .map_err(|_| ActionError::Trap(Trap::Malformed { pc: 0 }))?;
-            let snapshot = BTreeMap::new();
-            let mut scope = Image::<DATA>::new(state, &snapshot);
-            scope.context = context.clone();
-            scope.params = params;
-            scope.allowed = Some((plan, row.writes));
-            #[cfg(not(exact_core_no_std))]
-            {
+        let body = state
+            .bodies
+            .resolve(plan, row.body)
+            .map_err(|_| ActionError::Trap(Trap::Malformed { pc: 0 }))?;
+        self.params = params;
+        self.allowed = Some((plan, row.writes));
+        #[cfg(exact_core_no_std)]
+        eval(state.run, &body, plan, self).map_err(ActionError::Trap)?;
+        #[cfg(not(exact_core_no_std))]
+        {
+            let caller = state.running_action.replace(Some(id.0));
+            if caller.is_none() && self.turn.writes.is_empty() {
                 state.last_write_pcs.borrow_mut().clear();
-                state.running_action.set(Some(id.0));
             }
-            #[cfg(not(exact_core_no_std))]
             let hooked = state
                 .action_hook
                 .as_ref()
-                .filter(|h| h.borrow().markers(id).is_some())
-                .cloned();
-            #[cfg(not(exact_core_no_std))]
-            let eval_result = if let Some(hook) = hooked {
-                let mut slot_values: Vec<Value> = state
+                .filter(|h| h.borrow().markers(id).is_some());
+            let result = if let Some(hook) = hooked {
+                let mut slots: Vec<_> = state
                     .graph
                     .slots
                     .iter()
                     .take(plan.slots.len())
                     .map(|cell| cell.value.clone())
                     .collect();
-                for (slot, value) in &state.pending_direct_slots {
-                    if let Some(cell) = slot_values.get_mut(slot.0 as usize) {
+                for (slot, value) in state.pending_direct_slots.iter().chain(&self.turn.writes) {
+                    if let Some(cell) = slots.get_mut(slot.0 as usize) {
                         *cell = value.clone();
                     }
                 }
-                let mut extra_writes = Vec::new();
-                let mut extra_journal = Vec::new();
-                let res = hook
-                    .borrow_mut()
-                    .eval_marked(
-                        plan,
-                        id,
-                        &body,
-                        &mut scope,
-                        &slot_values,
-                        &mut extra_writes,
-                        &mut extra_journal,
-                    )
-                    .map_err(ActionError::Trap);
-                if res.is_ok() {
-                    scope.writes.extend(extra_writes);
-                    scope.journal.extend(extra_journal);
+                let mut writes = Vec::new();
+                let mut journal = Vec::new();
+                let result = hook.borrow_mut().eval_marked(
+                    plan,
+                    id,
+                    &body,
+                    self,
+                    &slots,
+                    &mut writes,
+                    &mut journal,
+                );
+                if result.is_ok() {
+                    self.turn.writes.extend(writes);
+                    self.turn.journal.extend(journal);
                 }
-                res
+                result
             } else {
-                eval(state.run, &body, plan, &mut scope)
-                    .map(drop)
-                    .map_err(ActionError::Trap)
+                eval(state.run, &body, plan, self).map(drop)
             };
-            #[cfg(not(exact_core_no_std))]
-            {
-                state.running_action.set(None);
-                eval_result?;
+            state.running_action.set(caller);
+            result.map_err(ActionError::Trap)?;
+        }
+        Ok(())
+    }
+
+    fn intents(self) -> Result<ActionIntents, ActionError> {
+        if DATA {
+            for send in &self.turn.sends {
+                send.check_arguments().map_err(ActionError::Trap)?;
             }
-            #[cfg(exact_core_no_std)]
-            eval(state.run, &body, plan, &mut scope).map_err(ActionError::Trap)?;
-            if DATA {
-                for send in &scope.sends {
-                    send.check_arguments().map_err(ActionError::Trap)?;
+        }
+        Ok(self.turn)
+    }
+}
+
+#[cfg(exact_host_appkit)]
+pub enum HistoryStep {
+    Navigate(Value),
+    Guard(SlotId),
+    Route(Value),
+}
+
+#[cfg(exact_host_appkit)]
+impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
+    /// Resolve both handlers against the displayed root. A router write by
+    /// the swipe owns the step, including any refusal by router admission.
+    pub fn dispatch_history(
+        &mut self,
+        root: SlotId,
+        record: Value,
+        step: HistoryStep,
+        now: Option<f64>,
+    ) -> Result<Vec<SlotsId>, ActionError> {
+        self.sampled(now, ActionError::MissingRouter, |s| {
+            let router = s.plan.router.ok_or(ActionError::MissingRouter)?;
+            let (report, mut args, context) = s.invocation(root, EventKind::Historyswipe, None)?;
+            if args.len() < s.plan.action(report).params.len as usize {
+                args.push(record);
+            }
+            let next = match step {
+                HistoryStep::Navigate(ref url) => {
+                    Some(s.invocation(root, EventKind::Navigate, Some(url.clone()))?)
                 }
-            }
-            Ok(ActionIntents {
-                writes: scope.writes,
-                journal: scope.journal,
-                demands: scope.demands,
-                sends: scope.sends,
-                commands: scope.commands,
-                head: None,
-                did_reset: scope.did_reset,
-            })
-        };
-        self.settle(&context, writes, before_settlement)
+                HistoryStep::Guard(id) => Some(s.press_invocation(id, None)?),
+                HistoryStep::Route(_) => None,
+            };
+            let owner = next.as_ref().map_or(&context, |n| &n.2);
+            s.settle(
+                owner,
+                |plan, state| {
+                    let changes = BTreeMap::new();
+                    let mut scope = Image::<DATA, SELECT>::new(state, &changes);
+                    scope.context = context.clone();
+                    scope.evaluate(plan, report, &args)?;
+                    if !scope.turn.writes.iter().any(|(slot, _)| *slot == router) {
+                        if let Some((action, params, frame)) = &next {
+                            let staged = scope
+                                .turn
+                                .writes
+                                .iter()
+                                .map(|(slot, value)| (slot.0 as usize, value.clone()))
+                                .collect();
+                            scope.changes = &staged;
+                            scope.context = frame.clone();
+                            scope.evaluate(plan, *action, params)?;
+                            return scope.intents();
+                        }
+                        if let HistoryStep::Route(value) = step {
+                            scope.turn.writes.push((router, value));
+                        }
+                    }
+                    scope.intents()
+                },
+                |_, _| Ok(()),
+            )
+        })
     }
 }

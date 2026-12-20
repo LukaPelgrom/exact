@@ -32,8 +32,6 @@ pub fn assert_ignored_shards(root: &Path, prefix: &str, except: &[&str]) {
             .collect()
     };
     let mut expected = list(&["--ignored"]);
-    expected.retain(|name| !except.contains(&name.as_str()));
-    assert!(!expected.is_empty(), "{prefix}: no ignored tests to cover");
     let mut actual = Vec::new();
     let mut shards = 0;
     let checks = table.lines().filter_map(|line| {
@@ -52,14 +50,17 @@ pub fn assert_ignored_shards(root: &Path, prefix: &str, except: &[&str]) {
             .strip_suffix('"')
             .expect("expected a single-line test row");
         let args: Vec<_> = check.split_whitespace().collect();
-        if !args.contains(&"--ignored") {
+        if !args.contains(&"--ignored") && !args.contains(&"--include-ignored") {
             continue;
         }
         let names = list(&args);
         assert!(!names.is_empty(), "{prefix}{check}: test-filter-empty");
-        actual.extend(names);
+        // A mixed shard also lists regular tests. An on-demand test in it is still a mistake.
+        actual.extend(names.into_iter().filter(|name| expected.contains(name)));
         shards += 1;
     }
+    expected.retain(|name| !except.contains(&name.as_str()));
+    assert!(!expected.is_empty(), "{prefix}: no ignored tests to cover");
     expected.sort();
     actual.sort();
     assert_eq!(actual, expected, "{prefix}: ignored test coverage");

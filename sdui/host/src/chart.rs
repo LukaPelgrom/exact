@@ -2,11 +2,13 @@
 //! sorted `VectorHitTarget` scrub tables (`O(log P)` main-thread scrub with zero engine wakes),
 //! and native Exact text axis/legend nodes (`LLP 1210.000` D6.2, S3a).
 
+use exact_sdui_wire::format::format_number_into;
 use exact_sdui_wire::{format_number, NumFmt, SeriesPoint};
 use exact_vector::record::{
     try_encode, validate_runtime_wire, Align, Cap, Geometry, Join, Node, Paint, Record, Seg, Shape,
     RUNTIME_MAX_COORD,
 };
+use std::fmt::Write as _;
 
 pub const FLAG_NON_SCALING_STROKE: u32 = 1 << 0;
 pub const FLAG_LINEAR_GRADIENT: u32 = 1 << 1;
@@ -408,11 +410,10 @@ fn make_target(
     p: &SeriesPoint,
     fmt: NumFmt,
 ) -> ChartHitTarget {
-    let label = format!(
-        "{}: {}",
-        format_number(p.x, NumFmt::Fixed0),
-        format_number(p.y, fmt)
-    );
+    let mut label = String::with_capacity(24);
+    format_number_into(p.x, NumFmt::Fixed0, &mut label);
+    label.push_str(": ");
+    format_number_into(p.y, fmt, &mut label);
     ChartHitTarget {
         x: px,
         y: py,
@@ -453,16 +454,26 @@ fn pie_wedge_segments(cx: f32, cy: f32, r: f32, start: f64, sweep: f64) -> Vec<S
 
 /// Compact newline-delimited UTF-8 encoding for `exact_scene::VectorHitTarget.targets`.
 pub fn encode_hit_targets_wire(targets: &[ChartHitTarget]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(targets.len() * 32);
     for (i, t) in targets.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        let clean = t.label.replace(['\n', '\r', '|'], " ");
-        out.push_str(&format!(
-            "{:.2}|{:.2}|{}|{}|{}",
-            t.x, t.y, t.series_idx, t.point_idx, clean
-        ));
+        let _ = write!(
+            out,
+            "{:.2}|{:.2}|{}|{}|",
+            t.x, t.y, t.series_idx, t.point_idx
+        );
+        let bytes = t.label.as_bytes();
+        let mut start = 0usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if matches!(b, b'\n' | b'\r' | b'|') {
+                out.push_str(&t.label[start..idx]);
+                out.push(' ');
+                start = idx + 1;
+            }
+        }
+        out.push_str(&t.label[start..]);
     }
     out
 }
@@ -470,24 +481,76 @@ pub fn encode_hit_targets_wire(targets: &[ChartHitTarget]) -> String {
 /// Standard RFC 4648 base64 encoding for shipping validated binary `VectorRecord` in `scene` UTF-8.
 pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            TABLE[((n >> 18) & 63) as usize],
+            TABLE[((n >> 12) & 63) as usize],
+            TABLE[((n >> 6) & 63) as usize],
+            TABLE[(n & 63) as usize],
+        ]);
     }
-    out
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.extend_from_slice(&[
+                TABLE[((n >> 18) & 63) as usize],
+                TABLE[((n >> 12) & 63) as usize],
+                b'=',
+                b'=',
+            ]);
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.extend_from_slice(&[
+                TABLE[((n >> 18) & 63) as usize],
+                TABLE[((n >> 12) & 63) as usize],
+                TABLE[((n >> 6) & 63) as usize],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 table is ASCII")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_target_wire_sanitizes_control_delimiters_and_base64_matches_rfc4648() {
+        let targets = vec![
+            ChartHitTarget {
+                series_idx: 0,
+                point_idx: 1,
+                x: 12.345,
+                y: 67.89,
+                raw_x: 1.0,
+                raw_y: 2.5,
+                label: "a|b\nc\rd".into(),
+            },
+            ChartHitTarget {
+                series_idx: 2,
+                point_idx: 3,
+                x: 100.0,
+                y: 200.0,
+                raw_x: 4.0,
+                raw_y: 5.0,
+                label: "clean".into(),
+            },
+        ];
+        assert_eq!(
+            encode_hit_targets_wire(&targets),
+            "12.35|67.89|0|1|a b c d\n100.00|200.00|2|3|clean"
+        );
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
 }

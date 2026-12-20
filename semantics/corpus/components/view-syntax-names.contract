@@ -20,6 +20,7 @@ component App:
 
 component Child:
   state Card = false
+  state enabled = true
   state switch = "unused"
   state multiple = "unused"
   state document = "unused"
@@ -27,7 +28,7 @@ component Child:
     column:
       for Card in [true, false] key=Card.toString():
         text Card.toString() class=Card testId=`child-direct-${Card}`
-        text Card.toString() class=(Card ? Other : Card) testId=`child-choice-${Card}`
+        text Card.toString() class=(Card ? Other : enabled ? Card : none) testId=`child-choice-${Card}`
       for switch in ["child-toggle"] key=switch:
         input switch type="checkbox" checked=true testId=switch aria-label="Switch"
       for multiple in ["child-files"] key=multiple:

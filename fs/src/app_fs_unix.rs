@@ -5,6 +5,7 @@ use crate::fs_more::LockTable;
 use crate::FsError;
 use exact_grants::{GrantSet, Operation};
 use std::{
+    borrow::Cow,
     ffi::{CStr, CString},
     fs::File,
     io::{self, Write},
@@ -29,8 +30,21 @@ pub(super) fn io_error(e: io::Error) -> FsError {
     FsError::from_io("filesystem", e)
 }
 
-pub(super) fn name(s: &str) -> io::Result<CString> {
-    CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+pub(crate) fn with_cstr_bytes<R>(
+    bytes: &[u8],
+    f: impl FnOnce(&CStr) -> io::Result<R>,
+) -> io::Result<R> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "NUL in path");
+    if bytes.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        return f(CStr::from_bytes_with_nul(&buf[..=bytes.len()]).map_err(|_| invalid())?);
+    }
+    f(&CString::new(bytes).map_err(|_| invalid())?)
+}
+
+pub(super) fn with_cstr<R>(s: &str, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<R> {
+    with_cstr_bytes(s.as_bytes(), f)
 }
 
 pub(super) fn open_at(dir: &File, path: &str, flags: i32) -> io::Result<File> {
@@ -38,8 +52,7 @@ pub(super) fn open_at(dir: &File, path: &str, flags: i32) -> io::Result<File> {
 }
 
 fn open_at_mode(dir: &File, path: &str, flags: i32, mode: u32) -> io::Result<File> {
-    let path = name(path)?;
-    open_at_raw(dir, &path, flags, mode)
+    with_cstr(path, |c| open_at_raw(dir, c, flags, mode))
 }
 
 fn open_at_raw(dir: &File, path: &CStr, flags: i32, mode: u32) -> io::Result<File> {
@@ -74,31 +87,45 @@ pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
 /// The directory `name` in `dir`, refusing a link.
 pub(crate) fn directory_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     use std::os::unix::ffi::OsStrExt;
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    directory_raw(dir, &name)
+    with_cstr_bytes(name.as_bytes(), |c| directory_raw(dir, c))
 }
 
 /// What the link `name` in `dir` points to.
 pub(crate) fn link_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<std::ffi::OsString> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-    // SAFETY: descriptor, terminated name, and buffer stay live throughout readlinkat.
-    let n = unsafe {
-        libc::readlinkat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    buf.truncate(n as usize);
-    Ok(std::ffi::OsString::from_vec(buf))
+    with_cstr_bytes(name.as_bytes(), |c| {
+        let mut stack = [0u8; 1024];
+        // SAFETY: descriptor, terminated name, and buffer stay live throughout readlinkat.
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                stack.as_mut_ptr().cast(),
+                stack.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < stack.len() {
+            return Ok(std::ffi::OsString::from_vec(stack[..n].to_vec()));
+        }
+        let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        Ok(std::ffi::OsString::from_vec(buf))
+    })
 }
 
 fn directory_raw(dir: &File, path: &CStr) -> io::Result<File> {
@@ -110,22 +137,22 @@ fn mkdir(dir: &File, path: &str) -> io::Result<()> {
 }
 
 fn mkdir_mode(dir: &File, path: &str, mode: libc::mode_t) -> io::Result<()> {
-    let path = name(path)?;
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), path.as_ptr(), mode) } == 0 {
-        Ok(())
-    } else {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::AlreadyExists {
+    with_cstr(path, |c| {
+        if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode) } == 0 {
             Ok(())
         } else {
-            Err(e)
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(e)
+            }
         }
-    }
+    })
 }
 
 pub(super) fn unlink(dir: &File, path: &str, is_dir: bool) -> io::Result<()> {
-    let path = name(path)?;
-    unlink_raw(dir, &path, is_dir)
+    with_cstr(path, |c| unlink_raw(dir, c, is_dir))
 }
 
 fn unlink_raw(dir: &File, path: &CStr, is_dir: bool) -> io::Result<()> {
@@ -144,21 +171,23 @@ fn unlink_raw(dir: &File, path: &CStr, is_dir: bool) -> io::Result<()> {
 }
 
 pub(super) fn rename(from: &File, source: &str, to: &File, target: &str) -> io::Result<()> {
-    let source = name(source)?;
-    let target = name(target)?;
-    if unsafe {
-        libc::renameat(
-            from.as_raw_fd(),
-            source.as_ptr(),
-            to.as_raw_fd(),
-            target.as_ptr(),
-        )
-    } == 0
-    {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    with_cstr(source, |source| {
+        with_cstr(target, |target| {
+            if unsafe {
+                libc::renameat(
+                    from.as_raw_fd(),
+                    source.as_ptr(),
+                    to.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            } == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })
+    })
 }
 
 fn each_name(
@@ -166,7 +195,7 @@ fn each_name(
     limit: usize,
     mut visit: impl FnMut(&CStr) -> io::Result<()>,
 ) -> io::Result<()> {
-    let duplicate = directory(dir, ".")?;
+    let duplicate = directory_raw(dir, c".")?;
     use std::os::fd::IntoRawFd;
     let fd = duplicate.into_raw_fd();
     let stream = unsafe { libc::fdopendir(fd) };
@@ -253,7 +282,7 @@ fn require_progress(dir: &File, entries: &[CString], removed: bool) -> io::Resul
 }
 
 fn remove(dir: &File, path: &str) -> io::Result<()> {
-    remove_raw(dir, &name(path)?).map(|_| ())
+    with_cstr(path, |c| remove_raw(dir, c)).map(|_| ())
 }
 
 fn remove_raw(dir: &File, path: &CStr) -> io::Result<bool> {
@@ -365,15 +394,21 @@ impl AppDirectories {
             .collect()
     }
 
-    fn root(&self, index: usize) -> Result<File, FsError> {
+    fn root_ref(&self, index: usize) -> Result<&File, FsError> {
         self.roots[index]
             .as_ref()
-            .ok_or_else(|| io_error(io::Error::from_raw_os_error(libc::ENOENT)))?
-            .try_clone()
-            .map_err(io_error)
+            .ok_or_else(|| io_error(io::Error::from_raw_os_error(libc::ENOENT)))
     }
 
-    pub(super) fn parse<'a>(&self, path: &'a str) -> Result<(usize, Vec<&'a str>), FsError> {
+    fn root(&self, index: usize) -> Result<File, FsError> {
+        self.root_ref(index)?.try_clone().map_err(io_error)
+    }
+
+    fn with_parsed<'a, R>(
+        &self,
+        path: &'a str,
+        f: impl FnOnce(usize, &[&'a str]) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
         let tail = path.strip_prefix("app:/").ok_or_else(|| {
             FsError::OutsideRoot("filesystem: cannot mix app and native paths".into())
         })?;
@@ -388,77 +423,112 @@ impl AppDirectories {
                 ))
             }
         };
-        let parts: Vec<_> = components.collect();
-        if parts
-            .iter()
-            .any(|s| *s == ".." || *s == "." || s.contains('\0'))
-        {
-            return Err(FsError::OutsideRoot(
-                "filesystem: app path contains traversal or NUL".into(),
-            ));
+        let mut stack = [""; 16];
+        let mut len = 0usize;
+        let mut heap = Vec::new();
+        for part in components {
+            if part == ".." || part == "." || part.contains('\0') {
+                return Err(FsError::OutsideRoot(
+                    "filesystem: app path contains traversal or NUL".into(),
+                ));
+            }
+            if heap.is_empty() && len < stack.len() {
+                stack[len] = part;
+                len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(32);
+                    heap.extend_from_slice(&stack);
+                }
+                heap.push(part);
+            }
         }
-        Ok((index, parts))
+        let slice = if heap.is_empty() {
+            &stack[..len]
+        } else {
+            &heap
+        };
+        f(index, slice)
+    }
+
+    pub(super) fn parse<'a>(&self, path: &'a str) -> Result<(usize, Vec<&'a str>), FsError> {
+        self.with_parsed(path, |index, parts| Ok((index, parts.to_vec())))
+    }
+
+    fn open_parent_parts<'a>(
+        &self,
+        index: usize,
+        parts: &[&'a str],
+    ) -> Result<(RootFd<'_>, &'a str), FsError> {
+        if parts.is_empty() {
+            return Err(error("operation needs a path below the app root"));
+        }
+        let (dir, leaf) = document_parent(self.root_ref(index)?, parts).map_err(io_error)?;
+        Ok((dir, leaf.expect("nonempty app path")))
     }
 
     pub(crate) fn open_parent(&self, path: &str) -> Result<(File, String), FsError> {
-        let (index, parts) = self.parse(path)?;
-        let (leaf, parents) = parts
-            .split_last()
-            .ok_or_else(|| error("operation needs a path below the app root"))?;
-        let mut dir = self.root(index)?;
-        for part in parents {
-            dir = directory(&dir, part).map_err(io_error)?;
-        }
-        Ok((dir, (*leaf).to_owned()))
+        self.with_parsed(path, |index, parts| {
+            let (dir, leaf) = self.open_parent_parts(index, parts)?;
+            Ok((dir.into_owned()?, leaf.to_owned()))
+        })
     }
 
     pub(crate) fn sqlite_path(&self, path: &str) -> Result<std::path::PathBuf, FsError> {
         use std::os::unix::fs::MetadataExt;
-        let (index, parts) = self.parse(path)?;
-        let (parent, leaf) = self.open_parent(path)?;
-        let physical = self.paths[index].join(parts.join("/"));
-        let actual = std::fs::metadata(physical.parent().unwrap()).map_err(io_error)?;
-        let pinned = parent.metadata().map_err(io_error)?;
-        if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
-            return Err(FsError::OutsideRoot(
-                "filesystem: app directory was replaced".into(),
-            ));
-        }
-        match document_metadata(&parent, Some(&leaf)) {
-            Ok(info) if info.st_mode & libc::S_IFMT != libc::S_IFREG => {
-                return Err(error("database is not a regular file"))
+        self.with_parsed(path, |index, parts| {
+            let (parent, leaf) = self.open_parent_parts(index, parts)?;
+            let mut physical = self.paths[index].clone();
+            for part in parts {
+                physical.push(part);
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(e)),
-        }
-        Ok(physical)
+            let actual = std::fs::metadata(physical.parent().unwrap()).map_err(io_error)?;
+            let pinned = parent.as_file().metadata().map_err(io_error)?;
+            if (actual.dev(), actual.ino()) != (pinned.dev(), pinned.ino()) {
+                return Err(FsError::OutsideRoot(
+                    "filesystem: app directory was replaced".into(),
+                ));
+            }
+            match document_metadata(parent.as_file(), Some(leaf)) {
+                Ok(info) if info.st_mode & libc::S_IFMT != libc::S_IFREG => {
+                    return Err(error("database is not a regular file"))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+            Ok(physical)
+        })
     }
 
-    fn open(&self, path: &str) -> Result<File, FsError> {
-        let (index, parts) = self.parse(path)?;
+    fn open_parts(&self, index: usize, parts: &[&str]) -> Result<File, FsError> {
         if parts.is_empty() {
             return self.root(index);
         }
-        let (parent, leaf) = self.open_parent(path)?;
-        open_at(&parent, &leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_error)
+        let (parent, leaf) = self.open_parent_parts(index, parts)?;
+        open_at(parent.as_file(), leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_error)
     }
 
     pub fn prepare_atomic(&self, grants: &GrantSet, path: &str) -> Result<AtomicTarget, FsError> {
-        self.parse(path)?;
-        crate::admit(grants, &Operation::FsWrite { path: path.into() })?;
-        let (parent, leaf) = self.open_parent(path)?;
-        Ok(AtomicTarget { parent, leaf })
+        self.with_parsed(path, |index, parts| {
+            crate::admit(grants, &Operation::FsWrite { path: path.into() })?;
+            let (parent, leaf) = self.open_parent_parts(index, parts)?;
+            Ok(AtomicTarget {
+                parent: parent.into_owned()?,
+                leaf: leaf.to_owned(),
+            })
+        })
     }
 
     pub fn open_file(&self, grants: &GrantSet, path: &str) -> Result<File, FsError> {
-        self.parse(path)?;
-        crate::admit(grants, &Operation::FsRead { path: path.into() })?;
-        let file = self.open(path)?;
-        if !file.metadata().map_err(io_error)?.is_file() {
-            return Err(error("read needs a regular file"));
-        }
-        Ok(file)
+        self.with_parsed(path, |index, parts| {
+            crate::admit(grants, &Operation::FsRead { path: path.into() })?;
+            let file = self.open_parts(index, parts)?;
+            if !file.metadata().map_err(io_error)?.is_file() {
+                return Err(error("read needs a regular file"));
+            }
+            Ok(file)
+        })
     }
 
     pub fn read_capped(&self, grants: &GrantSet, path: &str, cap: u64) -> Result<Vec<u8>, FsError> {
@@ -481,16 +551,17 @@ impl AppDirectories {
         destination: &str,
         source: impl FnOnce() -> Result<(File, G), FsError>,
     ) -> Result<FsResult, FsError> {
-        self.parse(destination)?;
-        crate::admit(
-            grants,
-            &Operation::FsWrite {
-                path: destination.into(),
-            },
-        )?;
-        let (parent, leaf) = self.open_parent(destination)?;
-        let (file, _guard) = source()?;
-        copy(file, &parent, &leaf)
+        self.with_parsed(destination, |index, parts| {
+            crate::admit(
+                grants,
+                &Operation::FsWrite {
+                    path: destination.into(),
+                },
+            )?;
+            let (parent, leaf) = self.open_parent_parts(index, parts)?;
+            let (file, _guard) = source()?;
+            copy(file, parent.as_file(), leaf)
+        })
     }
 
     pub(crate) fn run(
@@ -502,7 +573,6 @@ impl AppDirectories {
         destination: Option<&str>,
         data: Option<&[u8]>,
     ) -> Result<FsResult, FsError> {
-        self.parse(path)?;
         let check = |write: bool, p: &str| {
             crate::admit(
                 grants,
@@ -514,80 +584,151 @@ impl AppDirectories {
             )
         };
         let (read, write) = op.required();
-        if read {
-            check(false, path)?;
-        }
-        if op.takes_second_path() {
-            let to = destination.ok_or_else(|| error("operation needs destination"))?;
-            self.parse(to)?;
-            check(true, to)?;
-            if op == FsOp::Rename {
+        self.with_parsed(path, |index, parts| {
+            if read {
+                check(false, path)?;
+            }
+            if op.takes_second_path() && destination.is_none() {
+                return Err(error("operation needs destination"));
+            }
+            if write && !op.takes_second_path() {
                 check(true, path)?;
             }
-        } else if write {
-            check(true, path)?;
-        }
-        if op == FsOp::Realpath {
-            self.open(path)?;
-            let (i, parts) = self.parse(path)?;
-            let root = ["data", "cache", "tmp"][i];
-            return Ok(FsResult::Text(if parts.is_empty() {
-                format!("app:/{root}")
-            } else {
-                format!("app:/{root}/{}", parts.join("/"))
-            }));
-        }
-        let below = |p: &str| -> Result<Below, FsError> {
-            let (index, parts) = self.parse(p)?;
-            Ok(Below {
-                root: self.root(index)?,
-                parts: parts.into_iter().map(str::to_owned).collect(),
-                name: "app",
+            if op == FsOp::Realpath {
+                self.open_parts(index, parts)?;
+                let root = ["data", "cache", "tmp"][index];
+                return Ok(FsResult::Text(if parts.is_empty() {
+                    format!("app:/{root}")
+                } else {
+                    let mut out = String::with_capacity(6 + root.len() + path.len());
+                    out.push_str("app:/");
+                    out.push_str(root);
+                    for part in parts {
+                        out.push('/');
+                        out.push_str(part);
+                    }
+                    out
+                }));
+            }
+            let source = || -> Result<Below<'_>, FsError> {
+                Ok(Below {
+                    root: RootFd::Borrowed(self.root_ref(index)?),
+                    parts: BelowParts::Borrowed(parts),
+                    name: "app",
+                })
+            };
+            let data = data.unwrap_or_default();
+            let Some(to) = destination else {
+                return run_below(locks, op, source()?, None, data);
+            };
+            self.with_parsed(to, |to_index, to_parts| {
+                if op.takes_second_path() {
+                    check(true, to)?;
+                    if op == FsOp::Rename {
+                        check(true, path)?;
+                    }
+                }
+                let target = Below {
+                    root: RootFd::Borrowed(self.root_ref(to_index)?),
+                    parts: BelowParts::Borrowed(to_parts),
+                    name: "app",
+                };
+                run_below(locks, op, source()?, Some(target), data)
             })
-        };
-        let destination = match destination {
-            Some(to) => Some(below(to)?),
-            None => None,
-        };
-        run_below(locks, op, below(path)?, destination, data.unwrap_or(&[]))
+        })
     }
 }
 
-pub(crate) struct Below {
-    pub(crate) root: File,
-    pub(crate) parts: Vec<String>,
+pub(crate) enum RootFd<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl RootFd<'_> {
+    pub(crate) fn as_file(&self) -> &File {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> Result<File, FsError> {
+        match self {
+            Self::Borrowed(f) => f.try_clone().map_err(io_error),
+            Self::Owned(f) => Ok(f),
+        }
+    }
+}
+
+pub(crate) enum BelowParts<'a> {
+    Borrowed(&'a [&'a str]),
+    Slices(Vec<&'a str>),
+    Owned(Vec<String>),
+}
+
+impl BelowParts<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(p) => p.len(),
+            Self::Slices(p) => p.len(),
+            Self::Owned(p) => p.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> &str {
+        match self {
+            Self::Borrowed(p) => p[index],
+            Self::Slices(p) => p[index],
+            Self::Owned(p) => &p[index],
+        }
+    }
+}
+
+pub(crate) struct Below<'a> {
+    pub(crate) root: RootFd<'a>,
+    pub(crate) parts: BelowParts<'a>,
     pub(crate) name: &'static str,
 }
 
-impl Below {
-    fn parent(&self) -> Result<(File, String), FsError> {
-        let (leaf, parents) = self.parts.split_last().ok_or_else(|| {
-            error(format!(
+impl Below<'_> {
+    pub(super) fn parent_ref(&self) -> Result<(RootFd<'_>, &str), FsError> {
+        let len = self.parts.len();
+        if len == 0 {
+            return Err(error(format!(
                 "operation needs a path below the {} root",
                 self.name
-            ))
-        })?;
-        let mut dir = self.root.try_clone().map_err(io_error)?;
-        for part in parents {
-            dir = directory(&dir, part).map_err(io_error)?;
+            )));
         }
-        Ok((dir, leaf.clone()))
+        let leaf = self.parts.get(len - 1);
+        let root = self.root.as_file();
+        if len == 1 {
+            return Ok((RootFd::Borrowed(root), leaf));
+        }
+        let mut dir = directory(root, self.parts.get(0)).map_err(io_error)?;
+        for i in 1..len - 1 {
+            dir = directory(&dir, self.parts.get(i)).map_err(io_error)?;
+        }
+        Ok((RootFd::Owned(dir), leaf))
     }
 
     pub(crate) fn open(&self) -> Result<File, FsError> {
         if self.parts.is_empty() {
-            return self.root.try_clone().map_err(io_error);
+            return self.root.as_file().try_clone().map_err(io_error);
         }
-        let (parent, leaf) = self.parent()?;
-        open_at(&parent, &leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_error)
+        let (parent, leaf) = self.parent_ref()?;
+        open_at(parent.as_file(), leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_error)
     }
 
     pub(crate) fn exists(&self) -> Result<(), FsError> {
         if self.parts.is_empty() {
-            document_metadata(&self.root, None).map_err(io_error)?;
+            document_metadata(self.root.as_file(), None).map_err(io_error)?;
         } else {
-            let (parent, leaf) = self.parent()?;
-            document_metadata(&parent, Some(&leaf)).map_err(io_error)?;
+            let (parent, leaf) = self.parent_ref()?;
+            document_metadata(parent.as_file(), Some(leaf)).map_err(io_error)?;
         }
         Ok(())
     }
@@ -596,8 +737,8 @@ impl Below {
 pub(crate) fn run_below(
     locks: Option<&LockTable>,
     op: FsOp,
-    path: Below,
-    destination: Option<Below>,
+    path: Below<'_>,
+    destination: Option<Below<'_>>,
     data: &[u8],
 ) -> Result<FsResult, FsError> {
     match op {
@@ -632,32 +773,39 @@ pub(crate) fn run_below(
             }))
         }
         FsOp::Mkdir => {
-            let mut dir = path.root.try_clone().map_err(io_error)?;
-            for part in &path.parts {
-                mkdir(&dir, part).map_err(io_error)?;
-                dir = directory(&dir, part).map_err(io_error)?;
+            let len = path.parts.len();
+            if len > 0 {
+                let first = path.parts.get(0);
+                mkdir(path.root.as_file(), first).map_err(io_error)?;
+                let mut dir = directory(path.root.as_file(), first).map_err(io_error)?;
+                for i in 1..len {
+                    let part = path.parts.get(i);
+                    mkdir(&dir, part).map_err(io_error)?;
+                    dir = directory(&dir, part).map_err(io_error)?;
+                }
             }
             Ok(FsResult::Done)
         }
         FsOp::Digest => {
             let file = path.open()?;
-            let algorithm = String::from_utf8_lossy(data).trim().to_string();
+            let algorithm = trimmed_utf8(data);
             crate::fs_more::digest(file, &algorithm)
                 .map(FsResult::Text)
                 .map_err(error)
         }
         FsOp::Lstat | FsOp::Readlink | FsOp::Access | FsOp::Chmod | FsOp::Symlink | FsOp::Flock => {
-            let (parent, leaf) = path.parent()?;
-            at_parent(locks, op, &parent, &leaf, data)
+            let (parent, leaf) = path.parent_ref()?;
+            at_parent(locks, op, parent.as_file(), leaf, data)
         }
         FsOp::CopyFile => {
             let to = destination.ok_or_else(|| error("operation needs destination"))?;
-            let (parent, leaf) = to.parent()?;
-            copy(path.open()?, &parent, &leaf)
+            let (parent, leaf) = to.parent_ref()?;
+            copy(path.open()?, parent.as_file(), leaf)
         }
         FsOp::Realpath | FsOp::Unlock => Err(error("not an operation on a path below a root")),
         _ => {
-            let (parent, leaf) = path.parent()?;
+            let (parent, leaf) = path.parent_ref()?;
+            let parent = parent.as_file();
             match op {
                 FsOp::WriteFile | FsOp::AppendFile => {
                     let flags = libc::O_WRONLY
@@ -668,7 +816,7 @@ pub(crate) fn run_below(
                         } else {
                             0
                         };
-                    let mut file = open_at(&parent, &leaf, flags).map_err(io_error)?;
+                    let mut file = open_at(parent, leaf, flags).map_err(io_error)?;
                     if !file.metadata().map_err(io_error)?.is_file() {
                         return Err(error("write needs a regular file"));
                     }
@@ -677,17 +825,24 @@ pub(crate) fn run_below(
                     }
                     file.write_all(data).map_err(io_error)?;
                 }
-                FsOp::AtomicWriteFile => atomic(&parent, &leaf, data).map_err(io_error)?,
-                FsOp::Remove => remove(&parent, &leaf).map_err(io_error)?,
+                FsOp::AtomicWriteFile => atomic(parent, leaf, data).map_err(io_error)?,
+                FsOp::Remove => remove(parent, leaf).map_err(io_error)?,
                 FsOp::Rename => {
                     let to = destination.ok_or_else(|| error("operation needs destination"))?;
-                    let (to, target) = to.parent()?;
-                    rename(&parent, &leaf, &to, &target).map_err(io_error)?;
+                    let (to, target) = to.parent_ref()?;
+                    rename(parent, leaf, to.as_file(), target).map_err(io_error)?;
                 }
                 _ => unreachable!(),
             }
             Ok(FsResult::Done)
         }
+    }
+}
+
+fn trimmed_utf8(data: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(data) {
+        Ok(s) => Cow::Borrowed(s.trim()),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(data).trim().to_owned()),
     }
 }
 
@@ -698,9 +853,18 @@ fn at_parent(
     leaf: &str,
     data: &[u8],
 ) -> Result<FsResult, FsError> {
-    let c = CString::new(leaf).map_err(|_| error("a NUL in a path"))?;
+    with_cstr(leaf, |c| Ok(at_parent_raw(locks, op, parent, c, data)))
+        .map_err(|_| error("a NUL in a path"))?
+}
+
+fn at_parent_raw(
+    locks: Option<&LockTable>,
+    op: FsOp,
+    parent: &File,
+    c: &CStr,
+    data: &[u8],
+) -> Result<FsResult, FsError> {
     let fd = parent.as_raw_fd();
-    let argument = || String::from_utf8_lossy(data).trim().to_string();
     let last = |r: libc::c_int| {
         if r == 0 {
             Ok(())
@@ -730,6 +894,17 @@ fn at_parent(
                 }))
             }
             FsOp::Readlink => {
+                let mut stack = [0u8; 1024];
+                let n = libc::readlinkat(fd, c.as_ptr(), stack.as_mut_ptr().cast(), stack.len());
+                if n < 0 {
+                    return Err(io_error(io::Error::last_os_error()));
+                }
+                let n = n as usize;
+                if n < stack.len() {
+                    return Ok(FsResult::Text(
+                        String::from_utf8_lossy(&stack[..n]).into_owned(),
+                    ));
+                }
                 let mut buf = vec![0u8; 4096];
                 let n = libc::readlinkat(fd, c.as_ptr(), buf.as_mut_ptr().cast(), buf.len());
                 if n < 0 {
@@ -739,7 +914,7 @@ fn at_parent(
                 Ok(FsResult::Text(String::from_utf8_lossy(&buf).into_owned()))
             }
             FsOp::Access => {
-                let mode = argument().parse::<i32>().map_err(|_| {
+                let mode = trimmed_utf8(data).parse::<i32>().map_err(|_| {
                     FsError::InvalidArgument("filesystem: access needs a mode".into())
                 })?;
                 let mut st: libc::stat = std::mem::zeroed();
@@ -759,11 +934,11 @@ fn at_parent(
                 last(libc::faccessat(fd, c.as_ptr(), mode, flags)).map(|()| FsResult::Done)
             }
             FsOp::Chmod => {
-                let mode = argument().parse::<u32>().map_err(|_| {
+                let mode = trimmed_utf8(data).parse::<u32>().map_err(|_| {
                     FsError::InvalidArgument("filesystem: chmod needs a mode".into())
                 })?;
-                let file =
-                    open_at(parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(io_error)?;
+                let file = open_at_raw(parent, c, libc::O_RDONLY | libc::O_NONBLOCK, 0o600)
+                    .map_err(io_error)?;
                 last(libc::fchmod(
                     file.as_raw_fd(),
                     (mode & 0o7777) as libc::mode_t,
@@ -771,17 +946,18 @@ fn at_parent(
                 .map(|()| FsResult::Done)
             }
             FsOp::Symlink => {
+                let arg = trimmed_utf8(data);
                 let target =
-                    CString::new(argument()).map_err(|_| error("a NUL in a link target"))?;
+                    CString::new(arg.as_ref()).map_err(|_| error("a NUL in a link target"))?;
                 last(libc::symlinkat(target.as_ptr(), fd, c.as_ptr())).map(|()| FsResult::Done)
             }
             FsOp::Flock => {
                 let table = locks.ok_or_else(|| {
                     FsError::Unavailable("filesystem: flock requires a session LockTable".into())
                 })?;
-                let file = open_at_mode(parent, leaf, libc::O_RDWR | libc::O_CREAT, 0o644)
+                let file = open_at_raw(parent, c, libc::O_RDWR | libc::O_CREAT, 0o644)
                     .map_err(io_error)?;
-                let timeout = argument().parse::<u64>().unwrap_or(0).min(600_000);
+                let timeout = trimmed_utf8(data).parse::<u64>().unwrap_or(0).min(600_000);
                 table
                     .lock(file, std::time::Duration::from_millis(timeout))
                     .map(|handle| FsResult::Text(handle.to_string()))
@@ -806,13 +982,15 @@ pub(crate) fn remove_native(path: &Path) -> Result<FsResult, FsError> {
         .file_name()
         .ok_or_else(|| error("remove needs a filename"))?;
     use std::os::unix::ffi::OsStrExt;
-    let leaf = CString::new(leaf.as_bytes()).map_err(error)?;
+    if leaf.as_bytes().contains(&0) {
+        return Err(error("NUL in path"));
+    }
     let parent = match File::open(parent_path) {
         Ok(parent) => parent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FsResult::Done),
         Err(e) => return Err(io_error(e)),
     };
-    remove_raw(&parent, &leaf).map_err(io_error)?;
+    with_cstr_bytes(leaf.as_bytes(), |c| remove_raw(&parent, c)).map_err(io_error)?;
     Ok(FsResult::Done)
 }
 
@@ -831,18 +1009,17 @@ pub(crate) fn atomic_native(path: &Path, data: &[u8]) -> Result<FsResult, FsErro
 fn document_metadata(parent: &File, leaf: Option<&str>) -> io::Result<libc::stat> {
     let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
     let result = match leaf {
-        Some(leaf) => {
-            let leaf = name(leaf)?;
+        Some(leaf) => with_cstr(leaf, |leaf| {
             // SAFETY: parent, terminated leaf, and output stay live throughout fstatat.
-            unsafe {
+            Ok(unsafe {
                 libc::fstatat(
                     parent.as_raw_fd(),
                     leaf.as_ptr(),
                     info.as_mut_ptr(),
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
-            }
-        }
+            })
+        })?,
         None => unsafe { libc::fstat(parent.as_raw_fd(), info.as_mut_ptr()) },
     };
     if result < 0 {
@@ -856,30 +1033,53 @@ fn document_metadata(parent: &File, leaf: Option<&str>) -> io::Result<libc::stat
     Ok(info)
 }
 
-fn document_parts(path: &str) -> io::Result<Vec<&str>> {
-    let parts: Vec<_> = if path.is_empty() {
-        Vec::new()
-    } else {
-        path.split('/').collect()
-    };
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['\\', '\0']))
-    {
-        return Err(io::Error::other("invalid document path"));
+fn with_document_parts<'a, R>(
+    path: &'a str,
+    f: impl FnOnce(&[&'a str]) -> io::Result<R>,
+) -> io::Result<R> {
+    if path.is_empty() {
+        return f(&[]);
     }
-    Ok(parts)
+    let mut stack = [""; 16];
+    let mut len = 0usize;
+    let mut heap = Vec::new();
+    for p in path.split('/') {
+        if p.is_empty() || p == "." || p == ".." || p.contains(['\\', '\0']) {
+            return Err(io::Error::other("invalid document path"));
+        }
+        if heap.is_empty() && len < stack.len() {
+            stack[len] = p;
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(32);
+                heap.extend_from_slice(&stack);
+            }
+            heap.push(p);
+        }
+    }
+    f(if heap.is_empty() {
+        &stack[..len]
+    } else {
+        &heap
+    })
 }
 
-fn document_parent<'a>(root: &File, parts: &[&'a str]) -> io::Result<(File, Option<&'a str>)> {
+fn document_parent<'a, 'r>(
+    root: &'r File,
+    parts: &[&'a str],
+) -> io::Result<(RootFd<'r>, Option<&'a str>)> {
     let (leaf, ancestors) = parts
         .split_last()
         .map_or((None, &[][..]), |(leaf, parents)| (Some(*leaf), parents));
-    let mut parent = root.try_clone()?;
-    for part in ancestors {
+    let Some((first, rest)) = ancestors.split_first() else {
+        return Ok((RootFd::Borrowed(root), leaf));
+    };
+    let mut parent = directory(root, first)?;
+    for part in rest {
         parent = directory(&parent, part)?;
     }
-    Ok((parent, leaf))
+    Ok((RootFd::Owned(parent), leaf))
 }
 
 fn regular(file: &File) -> io::Result<()> {
@@ -894,14 +1094,18 @@ fn regular(file: &File) -> io::Result<()> {
 }
 
 pub(crate) fn document_file(root: &File, path: &str) -> io::Result<File> {
-    let parts = document_parts(path)?;
-    let (parent, leaf) = document_parent(root, &parts)?;
-    let file = match leaf {
-        Some(leaf) => open_at(&parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK)?,
-        None => parent,
-    };
-    regular(&file)?;
-    Ok(file)
+    with_document_parts(path, |parts| {
+        let (parent, leaf) = document_parent(root, parts)?;
+        let file = match leaf {
+            Some(leaf) => open_at(parent.as_file(), leaf, libc::O_RDONLY | libc::O_NONBLOCK)?,
+            None => match parent {
+                RootFd::Owned(f) => f,
+                RootFd::Borrowed(f) => f.try_clone()?,
+            },
+        };
+        regular(&file)?;
+        Ok(file)
+    })
 }
 
 pub(crate) fn document(
@@ -914,79 +1118,83 @@ pub(crate) fn document(
         let file = document_file(root, path)?;
         return Ok(FsResult::Bytes(crate::fs::read_result(file)?));
     }
-    let parts = document_parts(path)?;
-    if op == FsOp::Mkdir {
-        let mut parent = root.try_clone()?;
-        for part in parts {
-            mkdir_mode(&parent, part, 0o777)?;
-            parent = directory(&parent, part)?;
+    with_document_parts(path, |parts| {
+        if op == FsOp::Mkdir {
+            if let Some((first, rest)) = parts.split_first() {
+                mkdir_mode(root, first, 0o777)?;
+                let mut parent = directory(root, first)?;
+                for part in rest {
+                    mkdir_mode(&parent, part, 0o777)?;
+                    parent = directory(&parent, part)?;
+                }
+            }
+            return Ok(FsResult::Done);
         }
-        return Ok(FsResult::Done);
-    }
-    let (parent, leaf) = document_parent(root, &parts)?;
-    let parent = &parent;
-    match op {
-        FsOp::ReadDir => {
-            let dir = match leaf {
-                Some(leaf) => directory(parent, leaf)?,
-                None => parent.try_clone()?,
-            };
-            Ok(FsResult::Names(names(&dir)?))
-        }
-        FsOp::Stat => {
-            let meta = document_metadata(parent, leaf)?;
-            Ok(FsResult::Stat(Stat {
-                mode: mode_bits(meta.st_mode),
-                is_symlink: false,
-                size: u64::try_from(meta.st_size).unwrap_or(0),
-                is_file: meta.st_mode & libc::S_IFMT == libc::S_IFREG,
-                is_directory: meta.st_mode & libc::S_IFMT == libc::S_IFDIR,
-                modified_ms: u64::try_from(meta.st_mtime)
-                    .map(|s| {
-                        s.saturating_mul(1000)
-                            .saturating_add((meta.st_mtime_nsec as u64) / 1_000_000)
-                    })
-                    .unwrap_or(0),
-            }))
-        }
-        FsOp::WriteFile | FsOp::AppendFile => {
-            let leaf = leaf.ok_or_else(|| io::Error::from_raw_os_error(libc::EISDIR))?;
-            let flags = libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_NONBLOCK
-                | if op == FsOp::AppendFile {
-                    libc::O_APPEND
-                } else {
-                    0
+        let (parent, leaf) = document_parent(root, parts)?;
+        let parent = parent.as_file();
+        match op {
+            FsOp::ReadDir => {
+                let dir = match leaf {
+                    Some(leaf) => directory(parent, leaf)?,
+                    None => parent.try_clone()?,
                 };
-            let mut file = open_at_mode(parent, leaf, flags, 0o666)?;
-            regular(&file)?;
-            if op == FsOp::WriteFile {
-                file.set_len(0)?;
+                Ok(FsResult::Names(names(&dir)?))
             }
-            file.write_all(data.unwrap_or(&[]))?;
-            Ok(FsResult::Done)
-        }
-        FsOp::AtomicWriteFile => {
-            let leaf = leaf.ok_or_else(|| io::Error::from_raw_os_error(libc::EISDIR))?;
-            match document_metadata(parent, Some(leaf)) {
-                Ok(meta) if meta.st_mode & libc::S_IFMT == libc::S_IFREG => {}
-                Ok(_) => return Err(io::Error::other("document must be a regular file")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            FsOp::Stat => {
+                let meta = document_metadata(parent, leaf)?;
+                Ok(FsResult::Stat(Stat {
+                    mode: mode_bits(meta.st_mode),
+                    is_symlink: false,
+                    size: u64::try_from(meta.st_size).unwrap_or(0),
+                    is_file: meta.st_mode & libc::S_IFMT == libc::S_IFREG,
+                    is_directory: meta.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                    modified_ms: u64::try_from(meta.st_mtime)
+                        .map(|s| {
+                            s.saturating_mul(1000)
+                                .saturating_add((meta.st_mtime_nsec as u64) / 1_000_000)
+                        })
+                        .unwrap_or(0),
+                }))
             }
-            atomic(parent, leaf, data.unwrap_or(&[]))?;
-            Ok(FsResult::Done)
+            FsOp::WriteFile | FsOp::AppendFile => {
+                let leaf = leaf.ok_or_else(|| io::Error::from_raw_os_error(libc::EISDIR))?;
+                let flags = libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_NONBLOCK
+                    | if op == FsOp::AppendFile {
+                        libc::O_APPEND
+                    } else {
+                        0
+                    };
+                let mut file = open_at_mode(parent, leaf, flags, 0o666)?;
+                regular(&file)?;
+                if op == FsOp::WriteFile {
+                    file.set_len(0)?;
+                }
+                file.write_all(data.unwrap_or(&[]))?;
+                Ok(FsResult::Done)
+            }
+            FsOp::AtomicWriteFile => {
+                let leaf = leaf.ok_or_else(|| io::Error::from_raw_os_error(libc::EISDIR))?;
+                match document_metadata(parent, Some(leaf)) {
+                    Ok(meta) if meta.st_mode & libc::S_IFMT == libc::S_IFREG => {}
+                    Ok(_) => return Err(io::Error::other("document must be a regular file")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                atomic(parent, leaf, data.unwrap_or(&[]))?;
+                Ok(FsResult::Done)
+            }
+            FsOp::Remove => {
+                let leaf =
+                    leaf.ok_or_else(|| io::Error::other("cannot remove the chosen directory"))?;
+                let meta = document_metadata(parent, Some(leaf))?;
+                unlink(parent, leaf, meta.st_mode & libc::S_IFMT == libc::S_IFDIR)?;
+                Ok(FsResult::Done)
+            }
+            _ => Err(io::Error::other("operation is not available on a document")),
         }
-        FsOp::Remove => {
-            let leaf =
-                leaf.ok_or_else(|| io::Error::other("cannot remove the chosen directory"))?;
-            let meta = document_metadata(parent, Some(leaf))?;
-            unlink(parent, leaf, meta.st_mode & libc::S_IFMT == libc::S_IFDIR)?;
-            Ok(FsResult::Done)
-        }
-        _ => Err(io::Error::other("operation is not available on a document")),
-    }
+    })
 }
 
 /// Admit a database path in its logical namespace before returning its physical filename.
@@ -1037,9 +1245,7 @@ pub struct Staged {
 
 impl AppDirectories {
     pub fn stage(&self, grants: &GrantSet, path: &str) -> Result<Staged, FsError> {
-        self.parse(path)?;
-        crate::admit(grants, &Operation::FsWrite { path: path.into() })?;
-        let (parent, leaf) = self.open_parent(path)?;
+        let AtomicTarget { parent, leaf } = self.prepare_atomic(grants, path)?;
         match open_at(&parent, &leaf, libc::O_RDONLY | libc::O_NONBLOCK) {
             Ok(file) if !file.metadata().map_err(io_error)?.is_file() => {
                 return Err(error("write needs a regular file"))
@@ -1047,10 +1253,10 @@ impl AppDirectories {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(e)),
             _ => {}
         }
-        let mut bytes = [0; 16];
-        crate::random_bytes(&mut bytes).map_err(io_error)?;
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let temp = format!(".exact-{hex}.partial");
+        let name = create::temporary_name().map_err(io_error)?;
+        let mut temp = String::with_capacity(name.len() + ".partial".len());
+        temp.push_str(std::str::from_utf8(&name).unwrap());
+        temp.push_str(".partial");
         let file = open_at(
             &parent,
             &temp,

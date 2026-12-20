@@ -10,6 +10,7 @@ mod file;
 mod model;
 mod replace;
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -48,8 +49,8 @@ fn malformed(path: &str, message: String, range: Option<Range>) -> Diagnostic {
 }
 
 fn parse_records(path: &str, bytes: &[u8]) -> Result<Records, Box<Diagnostic>> {
-    let text = String::from_utf8_lossy(bytes);
     let value: Value = serde_json::from_slice(bytes).map_err(|e| {
+        let text = String::from_utf8_lossy(bytes);
         let offset = text
             .split_inclusive('\n')
             .take(e.line().saturating_sub(1))
@@ -151,20 +152,26 @@ fn identity(cwd: &Path, written: &str) -> PathBuf {
 /// Every edit of every record, in order: records depth first, then each
 /// record's fixes and each fix's files.
 fn enumerate<'a>(records: &[&'a Diagnostic], cwd: &Path) -> Vec<Asked<'a>> {
-    let mut asked = Vec::new();
+    let (mut asked, mut cache) = (Vec::new(), BTreeMap::new());
     for (record, d) in records.iter().enumerate() {
         for fix in &d.fixes {
             let Action::Edit { files } = &fix.action else {
                 continue;
             };
-            asked.extend(files.iter().map(|edit| Asked {
-                record,
-                fix,
-                edit,
-                file: File {
-                    written: edit.file.clone(),
-                    identity: identity(cwd, &edit.file),
-                },
+            asked.extend(files.iter().map(|edit| {
+                let id = cache
+                    .entry(edit.file.as_str())
+                    .or_insert_with(|| identity(cwd, &edit.file))
+                    .clone();
+                Asked {
+                    record,
+                    fix,
+                    edit,
+                    file: File {
+                        written: edit.file.clone(),
+                        identity: id,
+                    },
+                }
             }));
         }
     }
@@ -174,34 +181,39 @@ fn enumerate<'a>(records: &[&'a Diagnostic], cwd: &Path) -> Vec<Asked<'a>> {
 /// Decides each file on its own, in order of first appearance, and gives
 /// every item its outcome: its file's, or skipped when it needs a reader.
 fn decide<'a>(asked: Vec<Asked<'a>>, dry_run: bool) -> Vec<Item<'a>> {
-    let machine = |a: &Asked| a.fix.applicability == Applicability::MachineApplicable;
-    let mut files: Vec<(&Path, Outcome)> = Vec::new();
-    for a in asked.iter().filter(|a| machine(a)) {
-        if files.iter().any(|(p, _)| *p == a.file.identity) {
-            continue;
-        }
-        let edits: Vec<_> = asked
-            .iter()
-            .filter(|b| machine(b) && b.file.identity == a.file.identity)
-            .map(|b| b.edit)
-            .collect();
-        files.push((
-            &a.file.identity,
-            file::decide(&a.file.identity, &edits, dry_run),
-        ));
-    }
-    let outcome = |a: &Asked| match files.iter().find(|(p, _)| *p == a.file.identity) {
-        Some((_, outcome)) if machine(a) => outcome.clone(),
-        _ => Outcome::Skipped(Reason {
+    let (mut index, mut groups) = (BTreeMap::new(), Vec::new());
+    let membership: Vec<Option<usize>> = asked
+        .iter()
+        .map(|a| {
+            (a.fix.applicability == Applicability::MachineApplicable).then(|| {
+                let p = a.file.identity.as_path();
+                let slot = *index.entry(p).or_insert_with(|| {
+                    groups.push((p, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[slot].1.push(a.edit);
+                slot
+            })
+        })
+        .collect();
+    let decided: Vec<Outcome> = groups
+        .into_iter()
+        .map(|(path, edits)| file::decide(path, &edits, dry_run))
+        .collect();
+    drop(index);
+    let skip = |a: &Asked| {
+        Outcome::Skipped(Reason {
             id: ids::FIX_NOT_MACHINE_APPLICABLE,
             detail: a.fix.applicability.describe().to_string(),
-        }),
+        })
     };
-    let outcomes: Vec<Outcome> = asked.iter().map(outcome).collect();
     asked
         .into_iter()
-        .zip(outcomes)
-        .map(|(a, o)| Item::new(a, o))
+        .zip(membership)
+        .map(|(a, slot)| {
+            let o = slot.map_or_else(|| skip(&a), |i| decided[i].clone());
+            Item::new(a, o)
+        })
         .collect()
 }
 
@@ -217,11 +229,12 @@ pub fn run(request: &Request) -> Envelope {
     };
     let records: Vec<&Diagnostic> = records.iter().flat_map(every).collect();
     let items = decide(enumerate(&records, &request.cwd), dry_run);
+    let rows = model::rows(&items);
     Envelope {
-        result: model::result(&items, &records, dry_run),
-        text: model::text(&items),
-        findings: model::findings(&items, &records, &producer),
+        result: model::result(&items, &rows, &records, dry_run),
+        text: model::text(&items, &rows),
+        findings: model::findings(&items, &rows, &records, &producer),
         next: model::next(&records),
-        artifacts: model::artifacts(&items),
+        artifacts: model::artifacts(&rows),
     }
 }

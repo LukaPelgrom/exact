@@ -179,6 +179,8 @@ final class Snapshot {
   }
 
   func node(_ id: UInt32) -> ExactSceneNode? { nodes[id] }
+  func parent(_ id: UInt32) -> Int64 { -1 }
+  func pixelRect(_ box: CGRect, in parent: Int64) -> CGRect { box }
   func name(_ id: UInt32) -> String { names[id] ?? "" }
   func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
     switch table {
@@ -190,7 +192,9 @@ final class Snapshot {
 }
 
 final class SessionView: UIView {
-  func platformFont(_ id: UInt32) -> UIFont { snapshot!.fonts[id]! }
+  func platformFont(_ id: UInt32) -> UIFont {
+    snapshot?.fonts[id] ?? .systemFont(ofSize: 17)
+  }
   func symbolImage(_ key: String) -> UIImage? {
     UIImage(systemName: key, compatibleWith: traitCollection)
   }
@@ -380,6 +384,59 @@ struct ImageLoadMain {
       "symbol kept stale paint or reloaded its source")
     pump()
     check(host.eventLog.count == 1, "a paint change triggered a second load")
+
+    // Real ImageHost + ButtonSymbol caching across style, tint, traits, and clear.
+    let symBtn = SceneButton(type: .system)
+    var symIds: [UInt32] = [100, 1]
+    check(host.buttonSymbolUpdate(snap, &symIds, symBtn), "initial buttonSymbolUpdate must apply")
+    let initialImg = symBtn.image(for: .normal)
+    check(initialImg != nil, "initial buttonSymbolUpdate must install symbol image")
+    symIds = [100, 1]
+    check(!host.buttonSymbolUpdate(snap, &symIds, symBtn), "unchanged buttonSymbolUpdate must skip")
+    check(symBtn.image(for: .normal) === initialImg, "unchanged update replaced button symbol")
+    if #available(iOS 17.0, *) {
+      host.traitOverrides.userInterfaceStyle = .light
+      host.traitOverrides.legibilityWeight = .regular
+      host.traitOverrides.layoutDirection = .leftToRight
+      host.updateTraitsIfNeeded()
+    }
+    snap.styles[1] = ExactSceneImageStyle(tint: 1, light: 0x0000_FFFF, dark: 0xFF00_00FF)
+    symIds = [100, 1]
+    check(host.buttonSymbolUpdate(snap, &symIds, symBtn), "tint change must reload button symbol")
+    symIds = [100, 1]
+    check(!host.buttonSymbolUpdate(snap, &symIds, symBtn), "repeat tinted symbol must skip")
+    if #available(iOS 17.0, *) {
+      host.traitOverrides.userInterfaceStyle = .dark
+      host.updateTraitsIfNeeded()
+      symIds = [100, 1]
+      check(
+        host.buttonSymbolUpdate(snap, &symIds, symBtn),
+        "dark mode flip under !COLOUR_SCOPES must reload tinted button symbol")
+      symIds = [100, 1]
+      check(!host.buttonSymbolUpdate(snap, &symIds, symBtn), "repeat dark tinted symbol must skip")
+      host.traitOverrides.legibilityWeight = .bold
+      host.updateTraitsIfNeeded()
+      symIds = [100, 1]
+      check(
+        host.buttonSymbolUpdate(snap, &symIds, symBtn),
+        "legibilityWeight change must reload button symbol")
+      host.traitOverrides.layoutDirection = .rightToLeft
+      host.updateTraitsIfNeeded()
+      symIds = [100, 1]
+      check(
+        host.buttonSymbolUpdate(snap, &symIds, symBtn),
+        "layoutDirection change must reload button symbol")
+      host.traitOverrides.userInterfaceStyle = .unspecified
+      host.traitOverrides.legibilityWeight = .regular
+      host.traitOverrides.layoutDirection = .leftToRight
+      host.updateTraitsIfNeeded()
+    }
+    snap.styles[1] = nil
+    symIds = [100]
+    check(host.buttonSymbolUpdate(snap, &symIds, symBtn), "removing symbol must clear image")
+    check(symBtn.image(for: .normal) == nil && symBtn.symbolKey == nil, "clear must reset state")
+    symIds = [100]
+    check(!host.buttonSymbolUpdate(snap, &symIds, symBtn), "repeat clear must stay silent")
 
     // The host measures the same symbol it draws. A font change is not a new source.
     let heavy = UIFont.systemFont(ofSize: 24, weight: .black)
@@ -757,7 +814,13 @@ fn image_load_host_dispatches_once_with_stale_fences_and_zero_bytes_when_unused(
 
     let tmp = tempfile::tempdir().unwrap();
     let stubs_path = tmp.path().join("Stubs.swift");
-    fs::write(&stubs_path, COMMON_STUBS_SWIFT).unwrap();
+    let unused = exact_apple_tool::build::image_data_swift(false);
+    let raster = include_str!("../../row-raster/RowRasterImages.swift");
+    fs::write(
+        &stubs_path,
+        format!("{COMMON_STUBS_SWIFT}\n{unused}\n{raster}"),
+    )
+    .unwrap();
 
     // P9 verification: compile ImageHost WITHOUT ImageLoad.swift, WITHOUT SceneNativeEvent,
     // WITHOUT nativeInput, with -Osize -whole-module-optimization, and confirm 0 hook symbols.
@@ -831,9 +894,10 @@ fn image_load_host_dispatches_once_with_stale_fences_and_zero_bytes_when_unused(
         fs::write(
             &harness_path,
             format!(
-                "{}\n{}\n{}",
+                "{}\n{}\n{}\nfinal class SceneButton: UIButton {{ var symbolKey: AnyHashable? }}\n{}",
                 exact_scene_images::SYMBOL_INK_SWIFT,
                 include_str!("../../image-pipeline/SymbolPaint.swift"),
+                include_str!("../../image-pipeline/ButtonSymbol.swift"),
                 IMAGE_LOAD_HARNESS_SWIFT
             ),
         )

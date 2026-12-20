@@ -57,35 +57,59 @@ func visibleCentre(_ view: UIView, work: VisibilityWork? = nil) -> CGPoint? {
     }
     return covered(view, centre, window, work) ? nil : centre
 }
-extension SessionView {
-    func hidesCapturedText(_ field: UITextField) -> Bool {
-        if argument("--host-seed") == "unmasks-captured-field" { return false }
 #if FIELD
-        let id = UInt32(clamping: field.tag)
-        if views[id] === field && privateFieldCaptures.contains(id) { return true }
+  typealias ObservedEditor = TextInputView
+#else
+  typealias ObservedEditor = UITextField
+  extension UITextField {
+    var textInputIsSecure: Bool { isSecureTextEntry }
+    var textInputText: String { text ?? "" }
+  }
 #endif
-        return field.isSecureTextEntry
-    }
+extension SessionView {
+  func observedEditorText(_ field: ObservedEditor) -> String {
+    hidesCapturedText(field) ? "•••" : field.textInputText
+  }
+  func hidesCapturedText(_ field: ObservedEditor) -> Bool {
+    argument("--host-seed") != "unmasks-captured-field" && capturesPrivately(field)
+  }
+  func capturesPrivately(_ field: ObservedEditor) -> Bool {
+    #if FIELD
+      let id = UInt32(clamping: field.tag)
+      if views[id] === field && privateFieldCaptures.contains(id) { return true }
+    #endif
+    return field.textInputIsSecure
+  }
 }
 func platformTexts(_ root: UIView, _ host: SessionView, work: VisibilityWork? = nil) -> [String] {
-    work?.steps += 1
-#if VECTORS
-    if root is SceneVectorView { return root.isAccessibilityElement && visibleCentre(root, work: work) != nil ? [root.accessibilityLabel ?? ""].filter { !$0.isEmpty } : [] }
-#endif
-    if root is UILabel {
-        var at = root.superview
-        while let parent = at, parent !== host {
-            work?.steps += 1
-            if parent is UIButton || parent is UITextField { return platformTexts(parent, host, work: work) }
-            at = parent.superview
-        }
+  work?.steps += 1
+  #if VECTORS
+    if root is SceneVectorView {
+      return root.isAccessibilityElement && visibleCentre(root, work: work) != nil
+        ? [root.accessibilityLabel ?? ""].filter { !$0.isEmpty } : []
     }
-    if let field = root as? UITextField {
-        return visibleCentre(field, work: work) == nil ? [] : [host.hidesCapturedText(field) ? "•••" : field.text ?? ""]
+  #endif
+  if root is UILabel {
+    var at = root.superview
+    while let parent = at, parent !== host {
+      work?.steps += 1
+      if parent is UIButton || parent is ObservedEditor {
+        return platformTexts(parent, host, work: work)
+      }
+      at = parent.superview
     }
-    if let button = root as? UIButton { return visibleCentre(button, work: work) == nil ? [] : [button.title(for: .normal) ?? ""].filter { !$0.isEmpty } }
-    if let label = root as? UILabel { return visibleCentre(label, work: work) == nil ? [] : [label.text ?? ""].filter { !$0.isEmpty } }
-    return root.subviews.flatMap { platformTexts($0, host, work: work) }
+  }
+  if let field = root as? ObservedEditor {
+    return visibleCentre(field, work: work) == nil ? [] : [host.observedEditorText(field)]
+  }
+  if let button = root as? UIButton {
+    return visibleCentre(button, work: work) == nil
+      ? [] : [button.title(for: .normal) ?? ""].filter { !$0.isEmpty }
+  }
+  if let label = root as? UILabel {
+    return visibleCentre(label, work: work) == nil ? [] : [label.text ?? ""].filter { !$0.isEmpty }
+  }
+  return root.subviews.flatMap { platformTexts($0, host, work: work) }
 }
 extension SessionView {
     func observedTexts(_ node: UInt32, _ name: String? = nil, work: VisibilityWork? = nil) throws -> [String] {

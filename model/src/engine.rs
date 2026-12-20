@@ -349,6 +349,9 @@ impl<A: App> Model<A> {
     }
 
     fn release_ready(&mut self, record: &mut Record) {
+        if self.held.is_empty() {
+            return;
+        }
         let held = core::mem::take(&mut self.held);
         for work in held {
             let blocked = match work.intent.ordering {
@@ -457,7 +460,7 @@ impl<A: App> Model<A> {
         {
             *value += 1;
         }
-        let proposal = match proposed {
+        let mut proposal = match proposed {
             Ok(proposal) => proposal,
             Err(verdict) => return verdict,
         };
@@ -489,11 +492,16 @@ impl<A: App> Model<A> {
             }
             return Verdict::CommitRefused;
         }
-        let final_values: State = proposal.writes.iter().map(|w| (w.key, w.value)).collect();
-        let mut changed = final_values
-            .iter()
-            .any(|(key, value)| self.state.get(key).copied().unwrap_or(0) != *value);
-        for write in &proposal.writes {
+        // A stable sort keeps the last write to each slot last. The trace retains issue order.
+        proposal.writes.sort_by_key(|write| write.key);
+        let mut changed = proposal
+            .writes
+            .chunk_by(|a, b| a.key == b.key)
+            .any(|writes| {
+                let last = writes.last().unwrap();
+                self.state.get(&last.key).copied().unwrap_or(0) != last.value
+            });
+        for write in &record.proposal.writes {
             if self.state.get(&write.key) != Some(&write.value) {
                 self.state.insert(write.key, write.value);
                 if faulty!(self, NetRevision) {
@@ -502,7 +510,7 @@ impl<A: App> Model<A> {
             }
         }
         if faulty!(self, Evaluation)
-            && let Some(write) = proposal.writes.first()
+            && let Some(write) = record.proposal.writes.first()
         {
             self.state.insert(write.key, write.value + 1);
         }

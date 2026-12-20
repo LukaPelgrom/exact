@@ -1,24 +1,24 @@
-use crate::code::Scan;
+use crate::code::{any_instruction, Scan};
+use crate::sites::BindingKey;
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
-use exact_plan::{BindingKind, Code, EventKind, MutationMode, Opcode, Plan, StrId};
+use exact_plan::{BindingKind, Code, EventKind, MutationMode, Opcode, Plan, Stdlib, StrId};
 use exact_schema::{PropId, StyleId};
 
 /// Inspect the command name and argument count, including compiled action bodies.
 pub fn any_command(plan: &Plan, mut pred: impl FnMut(&str, u64) -> bool) -> bool {
-    let (mut hit, mut scan) = (false, Scan::default());
-    plan.each_code(&mut |code| {
-        if hit {
-            return;
-        }
-        let (bytes, _) = plan.read_code(plan.code(code));
-        scan.walk(bytes, |ins| {
-            if ins.op == Opcode::Command {
-                let name = ins.string.map_or("", |id| plan.str(id));
-                hit |= pred(name, ins.second);
-            }
-        });
-    });
-    hit
+    any_instruction(plan, |ins| {
+        ins.op == Opcode::Command && pred(plan.str(StrId(ins.args[0] as u32)), ins.args[1])
+    })
+}
+
+pub fn uses_range_frame(plan: &Plan) -> bool {
+    any_instruction(plan, |ins| {
+        ins.op == Opcode::Call && ins.args[0] == Stdlib::RangeFrame as u64
+    })
+}
+
+pub fn open_url_required(plan: &Plan) -> bool {
+    any_command(plan, |name, n| name == "openURL" && n == 1)
 }
 
 /// Whether `plan` declares any native dialog / alertdialog / popover / commandfor bindings.
@@ -49,28 +49,34 @@ pub fn needs_dialogs(plan: &Plan) -> bool {
         })
 }
 
+/// Name the command or status field that requires a linked update checker.
+pub fn delivery_check_key(plan: &Plan) -> Option<&'static str> {
+    if any_command(plan, |name, _| name == crate::DELIVERY_CHECK) {
+        return Some(crate::DELIVERY_CHECK_KEY);
+    }
+    plan.resources.iter().find(|row| {
+        plan.str(row.source) == "exactDelivery" && plan.field_index(row.ty, "checkStatus").is_some()
+    })?;
+    Some("resource.exactDelivery")
+}
+
 pub fn root_font_command_required(plan: &Plan) -> bool {
     any_command(plan, |name, _| name == crate::support::ROOT_FONT_COMMAND)
 }
 
 /// Select the native dialog action carrier from executable plan rows.
 pub fn dialog_commands_required(plan: &Plan) -> bool {
-    any_command(plan, |name, argc| {
-        name == "showModal" || (name == "close" && argc != 0)
-    })
+    let candidate =
+        |name: &str| matches!(name, "showModal" | "showPopover" | "hidePopover" | "close");
+    plan.strings.iter().any(candidate)
+        && any_command(plan, |name, argc| {
+            candidate(name) && (name != "close" || argc != 0)
+        })
 }
 
 /// Select the native feedback carrier only for executable `haptic(kind)` calls.
 pub fn haptic_commands_required(plan: &Plan) -> bool {
     any_command(plan, |name, _| name == "haptic")
-}
-
-/// Select the wake reducer and its host consumer only for a plan that binds `wakelock`
-/// (LLP 1172.008.001 D1).
-pub fn wakelock_required(plan: &Plan) -> bool {
-    plan.bindings
-        .iter()
-        .any(|b| b.kind == BindingKind::Prop && b.id == PropId::Wakelock as u16)
 }
 
 /// Whether `plan` declares a virtualized list seek (`scrollIntoView` with 7 arguments).
@@ -82,18 +88,8 @@ pub fn list_seek_required(plan: &Plan) -> bool {
 pub fn back_guards_required(plan: &Plan) -> bool {
     plan.router.is_some()
         && plan.bindings.iter().any(|b| {
-            b.kind == BindingKind::Prop
-                && b.id == PropId::NavigationBack as u16
-                && match plan.read_code(plan.code(b.expr)).0 {
-                    [op, a, b, c, d, ret]
-                        if *op == Opcode::Str as u8 && *ret == Opcode::Return as u8 =>
-                    {
-                        !plan
-                            .str(StrId(u32::from_le_bytes([*a, *b, *c, *d])))
-                            .is_empty()
-                    }
-                    _ => true,
-                }
+            b.is_prop(PropId::NavigationBack)
+                && crate::native_tables::literal_string(plan, b.expr).is_none_or(|s| !s.is_empty())
         })
 }
 
@@ -121,11 +117,9 @@ fn uses_midi(plan: &Plan) -> bool {
     plan.resources
         .iter()
         .any(|r| plan.str(r.source) == "exactMIDI")
-        || plan.nodes.iter().any(|n| {
-            n.handlers
-                .iter()
-                .any(|h| plan.handler(h).event == EventKind::Midimessage)
-        })
+        || crate::native_tables::listeners(plan, EventKind::Midimessage)
+            .next()
+            .is_some()
         || any_command(plan, |name, _| {
             matches!(name, "sendMIDI" | "requestMIDIAccess")
         })
@@ -139,16 +133,13 @@ pub fn never_wakes(plan: &Plan) -> bool {
     let quiet_read =
         |name| fetched(name) || (exact_plan::runner_owned_source(name) && !activity(name));
     let actions_quiet = plan.actions.iter().all(|row| {
-        let mut ok = true;
-        Scan::default().walk(plan.code(row.body), |ins| {
-            if ins.op == Opcode::Send {
-                let name = ins.string.map_or("", |id| plan.str(id));
-                ok &= fetched(name) || activity(name);
-            }
-        });
-        ok
+        Scan::instructions(&plan.code_at(row.body))
+            .filter(|ins| ins.op == Opcode::Send)
+            .map(|ins| plan.str(StrId(ins.args[1] as u32)))
+            .all(|name| fetched(name) || activity(name))
     });
     plan.timers.is_empty()
+        && plan.mutation_failures.is_empty()
         && plan
             .mutations
             .iter()
@@ -187,11 +178,10 @@ pub fn surface_resource_reads(plan: &Plan, codes: impl Iterator<Item = Code>) ->
     let mut observes_pending = BTreeSet::new();
     let mut derives = BTreeSet::new();
     let mut bodies: Vec<_> = codes.collect();
-    let mut scan = Scan::default();
     while let Some(code) = bodies.pop() {
-        let (bytes, _) = plan.read_code(plan.code(code));
-        scan.walk(bytes, |ins| {
-            let at = ins.operand as usize;
+        let (bytes, _) = plan.read_code_at(code);
+        for ins in Scan::instructions(&bytes) {
+            let at = ins.args[0] as usize;
             match ins.op {
                 Opcode::LoadDerive if derives.insert(at) => {
                     if let Some(row) = plan.derives.get(at) {
@@ -206,7 +196,7 @@ pub fn surface_resource_reads(plan: &Plan, codes: impl Iterator<Item = Code>) ->
                 }
                 _ => {}
             }
-        });
+        }
     }
     reads
         .difference(&observes_pending)

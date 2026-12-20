@@ -591,6 +591,84 @@ fn notebook_signed_in_is_an_account_product_and_hello_notes_and_notebook_are_not
     assert!(why.contains("a field's `submit` handler"), "{why}");
 }
 
+#[test]
+fn seeded_missing_account_app_sources_are_refused_before_linking() {
+    let dir = notebook_auth(str::to_owned);
+    let entry = dir.path().join("app.contract");
+    let notes = std::fs::read_to_string(&entry).unwrap();
+    let check = |overlay: &str| {
+        let mut session = contract::CompileSession::new();
+        session.set_contract_overlay(&entry, overlay);
+        let contract::PortCompiled::Collection(app) = session
+            .compile_path_ported_for_target(&entry, "ios")
+            .unwrap()
+        else {
+            panic!("expected an account collection");
+        };
+        build::admit_ios_collection(&entry, app)
+    };
+    let module = dir.path().join("app.ts");
+    std::fs::write(
+        &module,
+        "export function heading() { return 'Notes' }
+         export function authenticate() { return { ok: true, code: '', message: '', retryable: false } }
+         export function emptyProfile() { return { subject: '' } }",
+    )
+    .unwrap();
+    check(&notes).unwrap();
+    let script = std::fs::read(&module).unwrap();
+    for (source, name) in [
+        (
+            notes.replace(
+                "  resource wall",
+                "  resource label = heading() as shape string else empty()\n  resource wall",
+            ),
+            "heading",
+        ),
+        (
+            notes.replace("exactSignIn()", "authenticate()"),
+            "authenticate",
+        ),
+        (
+            notes.replace("else empty(subject=\"\")", "else emptyProfile()"),
+            "emptyProfile",
+        ),
+    ] {
+        std::fs::write(&module, &script).unwrap();
+        if name == "emptyProfile" {
+            // A computed placeholder still needs a synchronous value.
+            let error = check(&source).err().expect(name);
+            assert!(error.to_string().contains("resources.placeholder"));
+        } else {
+            check(&source).unwrap();
+        }
+        std::fs::remove_file(&module).unwrap();
+        let refusal = check(&source).err().expect(name).outcome();
+        let [finding] = refusal.findings.as_slice() else {
+            panic!("{:?}", refusal.findings);
+        };
+        assert!(finding.message.contains("app.ibc") && finding.message.contains(name));
+        let remedy = format!("export `{name}` from `app.ts`");
+        assert!(finding.message.contains(&remedy));
+        assert!(finding.fixes[0].title.contains(&remedy));
+        let range = finding.range.as_ref().unwrap();
+        assert_eq!(&source[range.start..range.end], name);
+        std::fs::write(&entry, &source).unwrap();
+        for development in [false, true] {
+            let options = build::Options {
+                simulator: true,
+                development,
+                reference: false,
+            };
+            let failure = build::build_app_from(options, "notes", &entry)
+                .unwrap_err()
+                .outcome();
+            assert_eq!(failure.findings[0].message, finding.message);
+            assert_eq!(failure.findings[0].range, finding.range);
+        }
+    }
+}
+
 /// The loopback provider, on `port` (any when 0), signing in `account` without asking.
 fn provider(port: u16, account: &str) -> TestIdp {
     TestIdp::listen(

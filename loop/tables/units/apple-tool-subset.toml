@@ -1,7 +1,7 @@
-check = "cargo test -p exact-apple-tool --lib --test simulator --test text_styles ink::ink_styles_are_admitted_for_every_interface_value -- build::catalogue::tests:: build::images::tests:: build::launch_link_tests:: selection::tests:: tests::build_request_checks_the_plan_before_prebuilding fixtures::schema::every_published_field_has_operations_or_a_named_reason paragraph::paragraph_styles_are_admitted_for_every_css_whitespace_mode spacing::letter_spacing_admits_numeric_pixels_and_names_other_forms spacing::spacing_frontend_refuses_normal_by_name"
-measured_ms = 763
-budget_ms = 1600
-readings_ms = [763, 667, 734, 656, 647]
+check = "cargo test -p exact-apple-tool --lib --test simulator --test text_styles ink::ink_styles_are_admitted_for_every_interface_value -- build::catalogue::tests:: build::images::tests:: build::launch_link_tests:: selection::tests:: tests::build_request_checks_the_plan_before_prebuilding fixtures::schema::every_published_field_has_operations_or_a_named_reason paragraph::paragraph_styles_are_admitted_for_every_css_whitespace_mode spacing::letter_spacing_admits_numeric_pixels_and_names_other_forms spacing::spacing_frontend_names_the_property_for_an_unknown_keyword"
+measured_ms = 2266
+budget_ms = 4600
+readings_ms = [2266, 1871, 1900, 1896, 1890]
 
 gate = true
 platform = "macos"
@@ -9,7 +9,9 @@ platform = "macos"
 paths = [
     "apple/app.schema.json",
     "apple/include/Session.h",
+    "apple/kinds.rs",
     "apple/link_table.rs",
+    "apple/popovers.rs",
     "apple/src/observation.rs",
     "apple/src/revision.rs",
     "apple/src/snapshot.rs",

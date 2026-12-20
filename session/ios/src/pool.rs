@@ -43,17 +43,26 @@ impl From<TakeError> for String {
 
 fn wait_for_slot<T>(
     wait: Duration,
-    mut take: impl FnMut() -> Result<T, TakeError>,
+    take: impl FnMut() -> Result<T, TakeError>,
 ) -> Result<T, TakeError> {
     let started = Instant::now();
+    wait_for_slot_with_clock(wait, take, || started.elapsed(), std::thread::sleep)
+}
+
+fn wait_for_slot_with_clock<T>(
+    wait: Duration,
+    mut take: impl FnMut() -> Result<T, TakeError>,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, TakeError> {
     loop {
         let result = take();
-        let remaining = wait.saturating_sub(started.elapsed());
+        let remaining = wait.saturating_sub(elapsed());
         if !matches!(result, Err(TakeError::Occupied { foreign: true, .. })) || remaining.is_zero()
         {
             return result;
         }
-        std::thread::sleep(remaining.min(Duration::from_secs(1)));
+        sleep(remaining.min(Duration::from_secs(1)));
     }
 }
 

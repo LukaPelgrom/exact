@@ -179,27 +179,27 @@ impl Dimension {
     /// define is `Auto` — the stand-in for the row's initial value, which
     /// [`StyleProps::to_taffy`] substitutes exactly before lowering.
     pub fn resolve(&self, env: &Env) -> Dimension {
-        match self.clone() {
+        match self {
             Dimension::Env(..) | Dimension::Region(..) => env::resolve_inset(self.clone(), env),
             Dimension::Viewport(unit, n) => Dimension::Points(calc::narrow(
-                f64::from(unit.basis(env)) * f64::from(n) / 100.0,
+                f64::from(unit.basis(env)) * f64::from(*n) / 100.0,
             )),
-            Dimension::Segment(var, x, y, plus) => env::resolve(var, x, y, plus, env),
+            Dimension::Segment(var, x, y, plus) => env::resolve(*var, *x, *y, *plus, env),
             Dimension::Compare(c) if c.undefined(env) => Dimension::Auto,
             Dimension::Compare(c) => match c.substituted(env) {
                 // A tree needs a basis only where it reads a percentage,
                 // and goes to layout with its local insets in it
-                Some(Dimension::Compare(t)) if t == c => match c.value(env, None) {
+                Some(Dimension::Compare(t)) if t == *c => match c.value(env, None) {
                     Some(v) => Dimension::Points(v),
                     None => c
                         .localized(env)
-                        .map_or(Dimension::Compare(c), |d| d.resolve(env)),
+                        .map_or_else(|| Dimension::Compare(c.clone()), |d| d.resolve(env)),
                 },
                 // A text substituted is the row's value it reads as
                 Some(d) => d.resolve(env),
                 None => Dimension::Auto,
             },
-            other => other,
+            other => other.clone(),
         }
     }
 
@@ -413,6 +413,13 @@ impl StyleValue<'_> {
         if let Some(value) = space::f32_row(self, style) {
             return value;
         }
+        // CSS Text 3 §7.2: `letter-spacing: normal` adds no space.
+        if style == StyleId::LetterSpacing
+            && matches!(self, StyleValue::Text(t)
+                if t.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']).eq_ignore_ascii_case("normal"))
+        {
+            return Ok(0.0);
+        }
         // @ref LLP 1043.000 §3 D1 — shape-margin is a nonnegative CSS length.
         if style == StyleId::ShapeMargin {
             let value = match self {
@@ -505,6 +512,7 @@ impl StyleValue<'_> {
         style: StyleId,
         admits_auto: bool,
     ) -> Result<Dimension, StyleValueError> {
+        let is_plain_text = matches!(self, StyleValue::Text(t) if !t.as_bytes().contains(&b'('));
         let value = match self {
             StyleValue::Number(n) if (*n as f32).is_finite() => Ok(Dimension::Points(*n as f32)),
             StyleValue::Percent(p) if (*p as f32).is_finite() => Ok(Dimension::Percent(*p as f32)),
@@ -522,12 +530,13 @@ impl StyleValue<'_> {
             // grammar reads the value (CSS Environment Variables 1 §3): held
             // as written, its syntax checked
             StyleValue::Text(t)
-                if calc::substitutes(t).map_err(|r| match r {
-                    calc::Refused::Env(refusal) => StyleValueError::BadEnv { style, refusal },
-                    calc::Refused::Comparison(reason) => {
-                        StyleValueError::BadComparison { style, reason }
-                    }
-                })? =>
+                if !is_plain_text
+                    && calc::substitutes(t).map_err(|r| match r {
+                        calc::Refused::Env(refusal) => StyleValueError::BadEnv { style, refusal },
+                        calc::Refused::Comparison(reason) => {
+                            StyleValueError::BadComparison { style, reason }
+                        }
+                    })? =>
             {
                 let text = t.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
                 // Refuse a text the wire's string cannot carry
@@ -539,34 +548,50 @@ impl StyleValue<'_> {
                 }
                 return Ok(Dimension::Compare(Comparison::substitution(text, style)));
             }
-            StyleValue::Text(t) => match calc::parse(t) {
-                Err(calc::Refused::Comparison(reason)) => {
-                    Err(StyleValueError::BadComparison { style, reason })
-                }
-                Err(calc::Refused::Env(refusal)) => Err(StyleValueError::BadEnv { style, refusal }),
-                Ok(Some(d)) => Ok(Some(d)),
-                Ok(None) => env::parse(t).map_err(|refusal| StyleValueError::BadEnv { style, refusal }),
-            }?
-            .or_else(|| {
-                if !IntrinsicSize::admitted(style) {
-                    return None;
-                }
-                let text = t.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
-                IntrinsicSize::ALL.into_iter()
-                    .find(|size| text.eq_ignore_ascii_case(size.name())).map(Dimension::Intrinsic)
-            })
-            .or_else(|| viewport::parse(t))
-                .or_else(|| {
-                    parse_pixel_length(t.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']))
-                        .map(Dimension::Points)
-                })
-                // CSS's absolute units (96 px to the inch) and a percentage
-                // written as text (LLP 1055.000 D4).
-                .or_else(|| absolute_length(t.trim_matches(['\t', '\n', '\u{c}', '\r', ' '])))
-                .ok_or(StyleValueError::WrongKind {
-                    style,
-                    expected: "number, px, rem or em length, viewport length (vw/vh/vmin/vmax/svw/svh/lvw/lvh/dvw/dvh), container length (cqw/cqh/cqi/cqb/cqmin/cqmax), percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp() of these",
-                }),
+            StyleValue::Text(t) => {
+                let trimmed = t.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
+                // Container units all contain q. CSS escapes can spell it indirectly.
+                let parsed = if is_plain_text
+                    && !trimmed
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| matches!(b, b'q' | b'Q' | b'\\'))
+                {
+                    None
+                } else {
+                    match calc::parse(t) {
+                        Err(calc::Refused::Comparison(reason)) => {
+                            Err(StyleValueError::BadComparison { style, reason })
+                        }
+                        Err(calc::Refused::Env(refusal)) => {
+                            Err(StyleValueError::BadEnv { style, refusal })
+                        }
+                        Ok(Some(d)) => Ok(Some(d)),
+                        Ok(None) if is_plain_text => Ok(None),
+                        Ok(None) => env::parse(t)
+                            .map_err(|refusal| StyleValueError::BadEnv { style, refusal }),
+                    }?
+                };
+                parsed
+                    .or_else(|| {
+                        if !IntrinsicSize::admitted(style) {
+                            return None;
+                        }
+                        IntrinsicSize::ALL
+                            .into_iter()
+                            .find(|size| trimmed.eq_ignore_ascii_case(size.name()))
+                            .map(Dimension::Intrinsic)
+                    })
+                    .or_else(|| viewport::parse(trimmed))
+                    .or_else(|| parse_pixel_length(trimmed).map(Dimension::Points))
+                    // CSS's absolute units (96 px to the inch) and a percentage
+                    // written as text (LLP 1055.000 D4).
+                    .or_else(|| absolute_length(trimmed))
+                    .ok_or(StyleValueError::WrongKind {
+                        style,
+                        expected: "number, px, rem or em length, viewport length (vw/vh/vmin/vmax/svw/svh/lvw/lvh/dvw/dvh), container length (cqw/cqh/cqi/cqb/cqmin/cqmax), percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp() of these",
+                    })
+            }
             _ => Err(StyleValueError::WrongKind {
                 style,
                 expected: "number, percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp()",
@@ -581,7 +606,8 @@ impl StyleValue<'_> {
             });
         }
         // CSS clamps a math function to the row's range (CSS Values 4 §9.1)
-        let math = matches!(self, StyleValue::Text(t) if calc::names_math(t) && !calc::is_env(t));
+        let math = !is_plain_text
+            && matches!(self, StyleValue::Text(t) if calc::names_math(t) && !calc::is_env(t));
         calc::signed(style, value, math)
     }
 
@@ -704,21 +730,30 @@ pub fn takes_text(style: StyleId) -> bool {
 /// written as text, with the CSS number grammar `px` lengths use (LLP
 /// 1055.000 D4). Unitless text stays refused.
 fn absolute_length(token: &str) -> Option<Dimension> {
-    let number = |n: &str| parse_pixel_length(&format!("{n}px"));
     if let Some(n) = token.strip_suffix('%') {
-        return number(n).map(Dimension::Percent);
+        return parse_css_f32(n).map(Dimension::Percent);
     }
     let split = token.len().checked_sub(2)?;
     let (n, unit) = (token.get(..split)?, token.get(split..)?);
-    let scale = match unit.to_ascii_lowercase().as_str() {
-        "in" => 96.0,
-        "cm" => 96.0 / 2.54,
-        "mm" => 96.0 / 25.4,
-        "pt" => 96.0 / 72.0,
-        "pc" => 16.0,
-        _ => return None,
+    let scale = if unit.eq_ignore_ascii_case("in") {
+        96.0
+    } else if unit.eq_ignore_ascii_case("cm") {
+        96.0 / 2.54
+    } else if unit.eq_ignore_ascii_case("mm") {
+        96.0 / 25.4
+    } else if unit.eq_ignore_ascii_case("pt") {
+        96.0 / 72.0
+    } else if unit.eq_ignore_ascii_case("pc") {
+        16.0
+    } else {
+        return None;
     };
-    number(n).map(|v| Dimension::Points(v * scale))
+    parse_css_f32(n).map(|v| Dimension::Points(v * scale))
+}
+
+pub(crate) fn parse_css_f32(number: &str) -> Option<f32> {
+    let value = parse_css_number(number)?;
+    (value.abs() <= f32::MAX as f64).then_some(value as f32)
 }
 
 pub(crate) fn parse_pixel_length(token: &str) -> Option<f32> {
@@ -1021,16 +1056,18 @@ impl StyleProps {
     pub fn unpadded(&self, env: &Env) -> bool {
         let (down, across) = (cells::ROW, cells::COLUMN);
         [
-            self.padding_top.spaced(env, down),
-            self.padding_right.spaced(env, across),
-            self.padding_bottom.spaced(env, down),
-            self.padding_left.spaced(env, across),
+            (&self.padding_top, down),
+            (&self.padding_right, across),
+            (&self.padding_bottom, down),
+            (&self.padding_left, across),
         ]
         .into_iter()
-        .all(|p| match p.resolve(env) {
+        .all(|(p, step)| match p.spaced(env, step).resolve(env) {
+            Dimension::Auto => true,
             Dimension::Points(v) => v <= 0.0,
             Dimension::Percent(v) => v / 100.0 <= 0.0,
-            _ => p.lp_is_zero(env),
+            Dimension::Intrinsic(_) | Dimension::Calc(..) | Dimension::Compare(_) => false,
+            _ => unreachable!("resolved above"),
         }) && self.border_widths().into_iter().all(|w| w.to_bits() == 0)
     }
 

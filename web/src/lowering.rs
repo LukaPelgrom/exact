@@ -66,8 +66,8 @@ impl Expr {
         self.visit(&mut |expr| match expr {
             Self::Fits(_) => *into = into.with(expr::Helper::StringExtent),
             Self::CheckedConcat(_) => *into = into.with(expr::Helper::CheckedConcat),
-            Self::Function(f, _) => {
-                if let Some(helper) = expr::function_helper(*f) {
+            Self::Function(f, args) => {
+                if let (_, Some(helper)) = expr::call_form(*f, |i| args[i].text()) {
                     *into = into.with(helper);
                 }
             }
@@ -161,6 +161,13 @@ impl Expr {
         }
     }
 
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
     fn known_value(&self) -> Option<Value> {
         match self {
             Self::Number(value) => Some(Value::Number(*value)),
@@ -212,7 +219,8 @@ impl Expr {
                 expr::primitive(*op, &operands, true)
             }
             Self::Function(f, args) => {
-                let Disposition::Lowered(form) = expr::function(*f) else {
+                let (Disposition::Lowered(form), _) = expr::call_form(*f, |i| args[i].text())
+                else {
                     unreachable!("admitted standard function {f:?}");
                 };
                 expr::print(form, &args.iter().map(js).collect::<Vec<_>>())
@@ -346,10 +354,11 @@ fn scalar_slot(plan: &Plan, id: u32) -> bool {
 
 fn callable(f: Stdlib) -> bool {
     use Stdlib::*;
-    matches!(
+    let scalar = matches!(
         f,
-        ToString | Trim | EscapeHtml | FormatDay | Length | IndexOf | Slice | Includes
-    ) && matches!(expr::function(f), Disposition::Lowered(_))
+        ToString | Trim | EscapeHtml | Length | IndexOf | Slice | Includes
+    );
+    (scalar || f.localized()) && matches!(expr::function(f), Disposition::Lowered(_))
 }
 
 pub(crate) fn extended(plan: &Plan, code: Code) -> bool {
@@ -636,11 +645,7 @@ fn lower_at(
             Opcode::Call => {
                 let f = Stdlib::from_wire(id as u8).ok_or("unknown standard function")?;
                 let args = operands(&mut frame.stack, f.arity())?;
-                if f.localized()
-                    && !matches!(args.last().map(Rc::as_ref), Some(Expr::Text(s)) if s.is_empty())
-                {
-                    return Err(format!("Call lowering ({f:?}) in a format locale's table"));
-                }
+                expr::check_format(f, |i| args[i].text())?;
                 call(plan, f, args)
             }
             Opcode::List => Expr::List(operands(&mut frame.stack, id as usize)?),

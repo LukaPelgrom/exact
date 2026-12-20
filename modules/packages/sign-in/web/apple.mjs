@@ -59,6 +59,9 @@ export function decodeJwtPayload(identityToken) {
   }
 }
 
+// What the SDK's `{ error }` rejection holds when the person closes the popup or declines in it.
+const CANCEL_REASONS = new Set(["popup_closed_by_user", "user_cancelled_authorize"]);
+
 // Bounds every attempt so the single-flight lock always releases, even when the provider
 // never reports an outcome.
 const DEFAULT_SIGN_IN_TIMEOUT_MS = 300000;
@@ -71,11 +74,17 @@ function createDefaultAppleBridge(context) {
       if (!appleAuth || typeof appleAuth.signIn !== "function") {
         throw makeError("Unavailable", "AppleID.auth browser SDK is unavailable");
       }
-      const res = await appleAuth.signIn({
-        clientId,
-        nonce: hashedNonce,
-        usePopup: true,
-      });
+      let res;
+      try {
+        res = await appleAuth.signIn({
+          clientId,
+          nonce: hashedNonce,
+          usePopup: true,
+        });
+      } catch (err) {
+        if (CANCEL_REASONS.has(err?.error)) throw makeError("Cancelled", "Apple sign-in was cancelled");
+        throw err;
+      }
       return {
         origin: win?.location?.origin ?? globalThis.location?.origin ?? "",
         identityToken: res?.authorization?.id_token ?? "",

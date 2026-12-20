@@ -46,11 +46,17 @@ fn name(value: &str) -> io::Result<Vec<u16>> {
 pub fn validate_name(value: &str) -> io::Result<()> {
     name(value).map(|_| ())
 }
-fn validate(file: &File) -> io::Result<()> {
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+fn validate(file: &File, walk: Walk) -> io::Result<()> {
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(refuse(
             "filesystem entries cannot be symlinks or reparse points; root must be a real directory",
         ));
+    }
+    if matches!(walk, Walk::Selected)
+        && attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+    {
+        return Err(refuse("document contents must be available locally"));
     }
     Ok(())
 }
@@ -58,6 +64,7 @@ fn validate(file: &File) -> io::Result<()> {
 #[derive(Clone, Copy, Debug)]
 enum Walk {
     App,
+    Selected,
     Known,
 }
 
@@ -203,6 +210,12 @@ fn open_encoded(
     };
     let mut handle = std::ptr::null_mut();
     let mut status = IO_STATUS_BLOCK::default();
+    // FILE_DIRECTORY_FILE rejects FILE_OPEN_NO_RECALL. Check each
+    // directory's attributes before traversing or enumerating it.
+    let recall = match walk {
+        Walk::Selected if !directory => FILE_OPEN_NO_RECALL,
+        _ => 0,
+    };
     // SAFETY: all pointers refer to live, correctly sized values; the single
     // component is resolved relative to the live parent, never a rebuilt path.
     checked(unsafe {
@@ -216,6 +229,7 @@ fn open_encoded(
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             disposition,
             FILE_OPEN_REPARSE_POINT
+                | recall
                 | FILE_SYNCHRONOUS_IO_NONALERT
                 | if directory { FILE_DIRECTORY_FILE } else { 0 },
             std::ptr::null(),
@@ -225,8 +239,8 @@ fn open_encoded(
     // SAFETY: a successful NtCreateFile transfers ownership of a new handle.
     let file = unsafe { File::from_raw_handle(handle) };
     match walk {
-        Walk::App => {
-            validate(&file)?;
+        Walk::App | Walk::Selected => {
+            validate(&file, walk)?;
             Ok(file)
         }
         // FILE_CREATE made this entry, so the held handle is the object, with
@@ -327,11 +341,16 @@ impl Directory {
         Ok(Self(file, true, Walk::Known))
     }
     pub(crate) fn selected(file: &File) -> io::Result<Self> {
-        validate(file)?;
+        validate(file, Walk::Selected)?;
         if !file.metadata()?.is_dir() {
             return Err(refuse("document root must be a directory"));
         }
-        Ok(Self(file.try_clone()?, true, Walk::App))
+        Ok(Self(file.try_clone()?, true, Walk::Selected))
+    }
+    pub(crate) fn selected_drive(drive: u8) -> io::Result<Self> {
+        let mut root = Self::native_drive(drive)?;
+        root.2 = Walk::Selected;
+        Ok(root)
     }
     pub(crate) fn document_read(&self, leaf: &str) -> io::Result<Vec<u8>> {
         super::fs::read_result(self.document_file(leaf)?)
@@ -405,7 +424,7 @@ impl Directory {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(format!("{drive}:\\"))?;
-        validate(&file)?;
+        validate(&file, Walk::App)?;
         let mut dir = Self(file, true, Walk::App);
         for part in parts {
             match part {
@@ -663,6 +682,29 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_selected_directory_does_not_read_offline_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("photo.png");
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .attributes(FILE_ATTRIBUTE_OFFLINE)
+            .open(path)
+            .unwrap();
+        file.write_all(b"placeholder").unwrap();
+        assert_ne!(
+            file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_OFFLINE,
+            0
+        );
+        drop(file);
+        let root = crate::documents::open_local_directory(temp.path()).unwrap();
+        let picked = Directory::selected(&root).unwrap();
+        assert!(picked.document_read("photo.png").is_err());
+        std::fs::write(temp.path().join("local.png"), b"local").unwrap();
+        assert_eq!(picked.document_read("local.png").unwrap(), b"local");
+    }
 
     #[test]
     fn recall_reopens_the_held_directory_after_its_name_is_replaced() {

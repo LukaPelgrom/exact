@@ -128,7 +128,8 @@ impl Lexer {
 
     fn from_raw(src: &str, raw: &[RawToken], origin: Span) -> (Vec<Token>, Vec<LexError>) {
         let mut out = Vec::with_capacity(raw.len() / 2 + 8);
-        let mut indents: Vec<usize> = vec![0];
+        let mut indents: Vec<usize> = Vec::with_capacity(8);
+        indents.push(0);
         let mut delims: Vec<Delim> = Vec::new();
         let mut continued = false;
         let mut errors = Vec::new();
@@ -179,9 +180,14 @@ impl Lexer {
             };
         }
 
+        let total_lines = if line_start_idx >= raw.len() {
+            physical_lines
+        } else {
+            src.lines().count() as u32
+        };
         let end = Span {
             source_id: origin.source_id,
-            ..Span::point(origin.line + src.lines().count() as u32, 1)
+            ..Span::point(origin.line + total_lines, 1)
         };
         while indents.len() > 1 {
             indents.pop();
@@ -725,14 +731,14 @@ enum Nest {
 
 fn template_end(text: &str, mut pos: usize, outer: Nest) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut stack = vec![outer];
+    let mut stack = crate::stack::Stack::<_, 8>::new(outer);
     while pos < bytes.len() {
         let top = stack.last_mut()?;
         match (*top, bytes[pos]) {
             (_, b'\\') => pos = skip_escaped(text, pos),
             (Nest::Template, b'`') | (Nest::Expr(0), b'}') => {
                 stack.pop();
-                if stack.is_empty() {
+                if stack.last_mut().is_none() {
                     return Some(pos);
                 }
                 pos += 1;
@@ -754,7 +760,13 @@ fn template_end(text: &str, mut pos: usize, outer: Nest) -> Option<usize> {
                 *top = Nest::Expr(depth - 1);
                 pos += 1;
             }
-            _ => pos += char_len(text, pos),
+            _ => {
+                pos += if bytes[pos] < 0x80 {
+                    1
+                } else {
+                    char_len(text, pos)
+                }
+            }
         }
     }
     None
@@ -784,4 +796,15 @@ fn skip_escaped(text: &str, slash: usize) -> usize {
 
 fn char_len(text: &str, pos: usize) -> usize {
     text[pos..].chars().next().map(char::len_utf8).unwrap_or(1)
+}
+
+#[test]
+fn nested_templates_return_to_the_outer_delimiter() {
+    let mut text = String::from(r#""}""#);
+    for _ in 0..10 {
+        text = format!("`é}}${{{text}}}`");
+    }
+    assert_eq!(template_literal_end(&text, 0), Some(text.len() - 1));
+    text.pop();
+    assert_eq!(template_literal_end(&text, 0), None);
 }

@@ -7,7 +7,7 @@ use crate::{
     document::Document,
     input::Files,
     model::{self, LaidOut},
-    mutations::{ElementRef, ScriptAction},
+    mutations::{flex::Edit, ElementRef, ScriptAction},
     Outcome,
 };
 use exact_layout::*;
@@ -64,39 +64,18 @@ pub fn evaluate_scripted(
         }
     }
 
-    let resolve_target = |t: &ElementRef| -> Result<usize, String> {
-        match t {
-            ElementRef::Index(index) => Ok(*index),
-            ElementRef::FirstClass(class) => doc
-                .elements
-                .iter()
-                .position(|el| {
-                    el.attrs.get("class").is_some_and(|names| {
-                        names.split(crate::css::space).any(|name| name == class)
-                    })
-                })
-                .ok_or_else(|| "script".to_owned()),
-            ElementRef::Body => doc
-                .elements
-                .iter()
-                .position(|el| el.name == "body")
-                .ok_or_else(|| "script".to_owned()),
-            ElementRef::Id(id) => doc
-                .elements
-                .iter()
-                .position(|el| el.attrs.get("id").map(String::as_str) == Some(id.as_str()))
-                .ok_or_else(|| "script".to_owned()),
-        }
-    };
-
+    let resolve_target =
+        |target: &ElementRef| target.resolve(doc).ok_or_else(|| "script".to_owned());
     let mut dirty = false;
+    let mut removed: &[usize] = &[];
     let mut total = Reading {
+        harness_tests: doc.harness_tests,
         calls: doc.calls,
         ..Reading::default()
     };
     let mut total_visits = 0usize;
 
-    fn relayout_now(
+    fn apply_styles(
         doc: &Document<'_>,
         path: &str,
         files: &Files,
@@ -108,7 +87,7 @@ pub fn evaluate_scripted(
         rtl: &mut bool,
         initial_reading: &crate::reading::Styles,
         overrides: &BTreeMap<usize, BTreeMap<String, String>>,
-    ) -> Result<Result<(), LayoutRefusal>, String> {
+    ) -> Result<(), String> {
         let updated = model::convert_with_overrides(doc, path, files, font, overrides)?;
         let resize_only = overrides
             .values()
@@ -193,8 +172,15 @@ pub fn evaluate_scripted(
             }
         }
         *hidden = updated.hidden;
+        laid.unverified_rows = updated.unverified_rows;
         *rtl = updated.rtl;
-        let root_node = nodes[0];
+        Ok(())
+    }
+
+    fn publish(
+        laid: &mut LaidOut,
+        root_node: NodeKey,
+    ) -> Result<Result<(), LayoutRefusal>, String> {
         let writing = laid.job.tree().style(root_node).writing;
         let vp = if writing.mode.is_vertical() {
             [crate::VIEWPORT[1], crate::VIEWPORT[0]]
@@ -235,18 +221,95 @@ pub fn evaluate_scripted(
     }
 
     for action in &doc.actions {
-        match action {
+        if dirty
+            && matches!(
+                action,
+                ScriptAction::ForceLayout
+                    | ScriptAction::Check { .. }
+                    | ScriptAction::CheckTargets { .. }
+            )
+        {
+            if removed.is_empty() {
+                apply_styles(
+                    doc,
+                    path,
+                    files,
+                    font,
+                    &nodes,
+                    &mut laid,
+                    &mut prev_styles,
+                    &mut hidden,
+                    &mut rtl,
+                    &initial_reading,
+                    &inline_overrides,
+                )?;
+            } else {
+                laid.job.begin_txn();
+                for &item in removed.iter().rev() {
+                    laid.job.txn_remove_begin(nodes[item]);
+                    while !laid.job.txn_remove_step() {}
+                }
+            }
+            match publish(&mut laid, nodes[0])? {
+                Ok(()) => dirty = false,
+                Err(reason) => {
+                    return Ok((
+                        Outcome::Refused(format!("{reason:?}")),
+                        Reading::default(),
+                        area,
+                        html_reading,
+                    ));
+                }
+            }
+        }
+        let indices = match action {
+            ScriptAction::Flex(Edit::AutoHeight { blocks, .. }) => {
+                for &block in blocks {
+                    inline_overrides
+                        .entry(block)
+                        .or_default()
+                        .insert("height".into(), "auto".into());
+                }
+                dirty = true;
+                continue;
+            }
+            ScriptAction::Flex(Edit::Remove(items)) => {
+                removed = items;
+                dirty = true;
+                continue;
+            }
+            ScriptAction::Flex(Edit::Padding { item, value }) => {
+                inline_overrides
+                    .entry(*item)
+                    .or_default()
+                    .insert("padding".into(), value.clone());
+                dirty = true;
+                continue;
+            }
             ScriptAction::SetStyle {
                 target,
                 prop,
                 value,
             } => {
                 let idx = resolve_target(target)?;
+                // CSSOM leaves the previous inline value intact on a parse error.
+                if prop == "grid-auto-flow" && crate::css::invalid_auto_flow(value) {
+                    continue;
+                }
                 inline_overrides
                     .entry(idx)
                     .or_default()
                     .insert(prop.clone(), value.clone());
                 dirty = true;
+                continue;
+            }
+            ScriptAction::WidthClass { index, width, .. } => {
+                inline_overrides
+                    .entry(*index)
+                    .or_default()
+                    .insert("width".into(), width.clone());
+                dirty = true;
+                continue;
             }
             ScriptAction::SetDataAttr {
                 target,
@@ -258,6 +321,7 @@ pub fn evaluate_scripted(
                     .entry(idx)
                     .or_default()
                     .insert(attr.clone(), value.clone());
+                continue;
             }
             ScriptAction::SetViewportSize {
                 target,
@@ -266,7 +330,16 @@ pub fn evaluate_scripted(
             } => {
                 let mut size = f64::from(crate::VIEWPORT[*axis]);
                 if let Some((id, factor)) = deduction {
-                    let width = crate::compare::width_difference(doc, &nodes, &hidden, &laid, id)?;
+                    let probe = doc.unique_id(id).ok_or("script")?;
+                    let width = crate::compare::width_difference(
+                        doc,
+                        &nodes,
+                        &hidden,
+                        &laid,
+                        probe,
+                        Display::Block,
+                        Overflow::Scroll,
+                    )?;
                     size -= f64::from(*factor) * width;
                 }
                 let attr = ["data-expected-width", "data-expected-height"][*axis];
@@ -274,151 +347,80 @@ pub fn evaluate_scripted(
                     .entry(resolve_target(target)?)
                     .or_default()
                     .insert(attr.into(), size.to_string());
+                continue;
             }
-            ScriptAction::ForceLayout => {
-                if dirty {
-                    match relayout_now(
-                        doc,
-                        path,
-                        files,
-                        font,
-                        &nodes,
-                        &mut laid,
-                        &mut prev_styles,
-                        &mut hidden,
-                        &mut rtl,
-                        &initial_reading,
-                        &inline_overrides,
-                    )? {
-                        Ok(()) => dirty = false,
-                        Err(reason) => {
-                            return Ok((
-                                Outcome::Refused(format!("{reason:?}")),
-                                Reading::default(),
-                                area,
-                                html_reading,
-                            ));
-                        }
-                    }
+            ScriptAction::SetMeasuredSizes {
+                probe,
+                base,
+                targets,
+            } => {
+                let gap = crate::compare::width_difference(
+                    doc,
+                    &nodes,
+                    &hidden,
+                    &laid,
+                    *probe,
+                    Display::InlineBlock,
+                    Overflow::Auto,
+                )?;
+                for target in targets {
+                    let size = f64::from(*base) + if target.add_gap { gap } else { 0. };
+                    let attr = ["data-expected-width", "data-expected-height"][target.axis];
+                    attr_overrides
+                        .entry(target.index)
+                        .or_default()
+                        .insert(attr.into(), size.to_string());
                 }
+                continue;
             }
+            ScriptAction::ForceLayout => continue,
             ScriptAction::Check { selectors, .. } => {
-                if dirty {
-                    match relayout_now(
-                        doc,
-                        path,
-                        files,
-                        font,
-                        &nodes,
-                        &mut laid,
-                        &mut prev_styles,
-                        &mut hidden,
-                        &mut rtl,
-                        &initial_reading,
-                        &inline_overrides,
-                    )? {
-                        Ok(()) => dirty = false,
-                        Err(reason) => {
-                            return Ok((
-                                Outcome::Refused(format!("{reason:?}")),
-                                Reading::default(),
-                                area,
-                                html_reading,
-                            ));
-                        }
-                    }
-                }
                 let indices = doc.select_indices(selectors);
                 if let Some(ScriptAction::SetViewportSize { target, .. }) = doc.actions.first() {
                     if !indices.contains(&resolve_target(target)?) {
                         return Err("unchecked target".into());
                     }
                 }
-                let mut visit_lists = Vec::with_capacity(indices.len());
-                for idx in indices {
-                    let parent = doc.elements[idx].parent;
-                    total_visits += usize::from(parent.is_some()) + subtree[idx];
-                    if total_visits > crate::document::MAX_VISITS {
-                        return Err("checker visits".into());
-                    }
-                    total.harness_tests += 1;
-                    visit_lists.push(parent.into_iter().chain(idx..idx + subtree[idx]).collect());
-                }
-                let checks = Checks::from_visits_with_overrides(
-                    doc,
-                    laid.job.tree(),
-                    &nodes,
-                    &hidden,
-                    &visit_lists,
-                    &attr_overrides,
-                )?;
-                let step = checks.compare(doc, &nodes, &hidden, rtl, &laid, &select)?;
-                total.elements += step.elements;
-                total.expectations += step.expectations;
-                if total.difference.is_none() {
-                    total.difference = step.difference;
-                }
+                indices
             }
             ScriptAction::CheckTargets { targets } => {
-                if dirty {
-                    match relayout_now(
-                        doc,
-                        path,
-                        files,
-                        font,
-                        &nodes,
-                        &mut laid,
-                        &mut prev_styles,
-                        &mut hidden,
-                        &mut rtl,
-                        &initial_reading,
-                        &inline_overrides,
-                    )? {
-                        Ok(()) => dirty = false,
-                        Err(reason) => {
-                            return Ok((
-                                Outcome::Refused(format!("{reason:?}")),
-                                Reading::default(),
-                                area,
-                                html_reading,
-                            ));
-                        }
-                    }
-                }
-                // `support/style-change.js` assigns `.phase` class to each target and runs
-                // `checkLayout("." + phase, false)`, which selects those targets in document order.
-                let mut indices: Vec<usize> = targets.iter().map(resolve_target).collect::<Result<
-                    Vec<_>,
-                    _,
-                >>(
-                )?;
+                // A generated ID selects one element. A phase class can select
+                // several elements, which the checker visits in document order.
+                let mut indices = targets
+                    .iter()
+                    .map(resolve_target)
+                    .collect::<Result<Vec<_>, _>>()?;
                 indices.sort_unstable();
                 indices.dedup();
-                let mut visit_lists = Vec::with_capacity(indices.len());
-                for idx in indices {
-                    let parent = doc.elements[idx].parent;
-                    total_visits += usize::from(parent.is_some()) + subtree[idx];
-                    if total_visits > crate::document::MAX_VISITS {
-                        return Err("checker visits".into());
-                    }
-                    total.harness_tests += 1;
-                    visit_lists.push(parent.into_iter().chain(idx..idx + subtree[idx]).collect());
-                }
-                let checks = Checks::from_visits_with_overrides(
-                    doc,
-                    laid.job.tree(),
-                    &nodes,
-                    &hidden,
-                    &visit_lists,
-                    &attr_overrides,
-                )?;
-                let step = checks.compare(doc, &nodes, &hidden, rtl, &laid, &select)?;
-                total.elements += step.elements;
-                total.expectations += step.expectations;
-                if total.difference.is_none() {
-                    total.difference = step.difference;
-                }
+                indices
             }
+        };
+        let mut visit_lists = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let parent = doc.elements[idx].parent;
+            total_visits += usize::from(parent.is_some()) + subtree[idx];
+            if total_visits > crate::document::MAX_VISITS {
+                return Err("checker visits".into());
+            }
+            total.harness_tests += 1;
+            // DOM indices stay stable. Only the removed leaves have left
+            // the checker's subtree and no longer have live layout keys.
+            let children = (idx..idx + subtree[idx]).filter(|i| removed.binary_search(i).is_err());
+            visit_lists.push(parent.into_iter().chain(children).collect());
+        }
+        let checks = Checks::from_visits_with_overrides(
+            doc,
+            laid.job.tree(),
+            &nodes,
+            &hidden,
+            &visit_lists,
+            &attr_overrides,
+        )?;
+        let step = checks.compare(doc, &nodes, &hidden, rtl, &laid, &select)?;
+        total.elements += step.elements;
+        total.expectations += step.expectations;
+        if total.difference.is_none() {
+            total.difference = step.difference;
         }
     }
 

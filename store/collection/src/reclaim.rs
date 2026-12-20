@@ -6,13 +6,13 @@ pub(crate) use job::{load, Job, Jobs};
 
 use crate::{
     coverage::{cut_prefix, split_version, Cover},
-    storage::{marker, order_prefix, primary_from_position},
+    storage::{marker, order_prefix, primary_from_position, range, span_range},
     store_refusal, Engine,
 };
 use exact_collection_api::{
     Collection, CollectionId, Refusal, DELETE_RECORD_BYTES, LOG_RECORD_HEADER,
 };
-use exact_store_api::{Batch, Bound, Durability, Operation, Range, Store, ENTRY_HEADER_BYTES};
+use exact_store_api::{Batch, Bound, Durability, Operation, Store, ENTRY_HEADER_BYTES};
 use job::{Change, Cursor, Search};
 
 const SLICE_ENTRIES: usize = 1_000;
@@ -20,9 +20,7 @@ const SLICE_ENTRIES: usize = 1_000;
 impl<S: Store> Engine<'_, S> {
     /// Runs one owed slice. True means another slice remains.
     pub fn reclaim(&mut self) -> Result<bool, Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         if self.origin.is_some() {
             return Err(Refusal::WrongCollection);
         }
@@ -44,30 +42,38 @@ impl<S: Store> Engine<'_, S> {
         let progress = (!plan.complete)
             .then(|| Ok::<_, Refusal>(Operation::Put(next.key(id, generation), next.encode()?)))
             .transpose()?;
-        let batch = deletions(&plan.deletes, progress)?;
+        // Batch sorts by key. Keep the first delete record in traversal order so
+        // a full store can accept it without a second scan or a split row.
+        let count = match &plan.overflow {
+            Some((n, _)) => *n,
+            None if plan.complete => 0,
+            None => plan.deletes.len(),
+        };
+        let fallback = plan.deletes[..count].to_vec();
+        let batch = deletions(plan.deletes, progress)?;
         let mut strict = plan.complete || self.reclaim_steps == 9;
         let mut complete = plan.complete;
         let mut drained = false;
         let mut outcome = self.commit(&batch, durability(strict));
         if outcome == Err(Refusal::Busy) && !next.pressured {
             drained = true;
-            outcome = match self.drain_store() {
-                Ok(()) => self.commit(&batch, durability(strict)),
-                Err(error) => Err(error),
-            };
+            outcome = self
+                .drain_store()
+                .and_then(|()| self.commit(&batch, durability(strict)));
         }
         match outcome {
             Ok(()) => next.pressured = false,
             Err(error) if error == Refusal::Full || (error == Refusal::Busy && next.pressured) => {
-                let deletes = if let Some((count, cursor)) = plan.overflow {
+                if let Some((_, cursor)) = plan.overflow {
                     next.cursor = cursor;
                     complete = false;
-                    &plan.deletes[..count]
+                }
+                strict = complete || self.reclaim_steps == 9 || fallback.is_empty();
+                let part = if complete {
+                    batch
                 } else {
-                    plan.deletes.as_slice()
+                    deletions(fallback, None)?
                 };
-                strict = complete || self.reclaim_steps == 9 || deletes.is_empty();
-                let part = deletions(deletes, None)?;
                 let mut outcome = self.commit(&part, durability(strict));
                 if !drained && matches!(outcome, Err(Refusal::Busy | Refusal::Full)) {
                     self.drain_store()?;
@@ -98,6 +104,9 @@ impl<S: Store> Engine<'_, S> {
             jobs.remove(&generation);
             if jobs.is_empty() {
                 self.jobs.remove(&id);
+                if self.jobs.is_empty() {
+                    self.jobs = Jobs::new();
+                }
             }
         } else {
             jobs.insert(generation, job);
@@ -209,20 +218,13 @@ impl Slice {
         // that same cut can no longer be needed by any remaining job.
         let high_version = [high_cut, &generation.to_be_bytes()].concat();
         let mut blocked = false;
+        let r = span_range(high_cut, &high_version, SLICE_ENTRIES - self.visits, false);
         store
-            .range(
-                Range {
-                    lo: Bound::Included(high_cut),
-                    hi: Bound::Excluded(&high_version),
-                    limit: SLICE_ENTRIES - self.visits,
-                    reverse: false,
-                },
-                &mut |key, _| {
-                    self.visits += 1;
-                    blocked = !self.push_deletes([key.to_vec()], Vec::new());
-                    !blocked
-                },
-            )
+            .range(r, &mut |key, _| {
+                self.visits += 1;
+                blocked = !self.push_deletes([key.to_vec()], Vec::new());
+                !blocked
+            })
             .map_err(store_refusal)?;
         Ok(!blocked && self.visits < SLICE_ENTRIES)
     }
@@ -313,45 +315,42 @@ impl Slice {
         } else {
             Bound::Included(lower.as_slice())
         };
-        let mut error = None;
-        let mut blocked = false;
+        let mark = marker(collection);
+        let (mut error, mut blocked) = (None, false);
+        let r = range(
+            lo,
+            Bound::Excluded(&upper),
+            SLICE_ENTRIES - self.visits,
+            false,
+        );
         store
-            .range(
-                Range {
-                    lo,
-                    hi: Bound::Excluded(&upper),
-                    limit: SLICE_ENTRIES - self.visits,
-                    reverse: false,
-                },
-                &mut |order, value| {
-                    self.visits += 1;
-                    let result = (|| {
-                        if !value.is_empty() {
-                            return Err(Refusal::DamagedStore);
-                        }
-                        let position = order
-                            .strip_prefix(prefix.as_slice())
-                            .ok_or(Refusal::DamagedStore)?;
-                        let primary = primary_from_position(collection, position)?;
-                        let mut fields = Vec::new();
-                        if let Some(mark) = marker(collection) {
-                            (mark.keys)(collection, &primary, &mut fields);
-                        }
-                        blocked = !self.push_deletes([order.to_vec(), primary], fields);
-                        if !blocked {
-                            self.cursor.position = Some(position.to_vec());
-                        }
-                        Ok(())
-                    })();
-                    error = result.err();
-                    error.is_none() && !blocked
-                },
-            )
+            .range(r, &mut |order, value| {
+                self.visits += 1;
+                let result = (|| {
+                    if !value.is_empty() {
+                        return Err(Refusal::DamagedStore);
+                    }
+                    let pos = order
+                        .strip_prefix(prefix.as_slice())
+                        .ok_or(Refusal::DamagedStore)?;
+                    let primary = primary_from_position(collection, pos)?;
+                    let mut fields = Vec::new();
+                    if let Some(mark) = mark {
+                        (mark.keys)(collection, &primary, &mut fields);
+                    }
+                    blocked = !self.push_deletes([order.to_vec(), primary], fields);
+                    if !blocked {
+                        let buf = self.cursor.position.get_or_insert_with(Vec::new);
+                        buf.clear();
+                        buf.extend_from_slice(pos);
+                    }
+                    Ok(())
+                })();
+                error = result.err();
+                error.is_none() && !blocked
+            })
             .map_err(store_refusal)?;
-        if let Some(error) = error {
-            return Err(error);
-        }
-        Ok(!blocked && self.visits < SLICE_ENTRIES)
+        error.map_or(Ok(!blocked && self.visits < SLICE_ENTRIES), Err)
     }
 }
 
@@ -361,12 +360,7 @@ fn first(store: &impl Store, lo: Bound<&[u8]>, hi: &[u8]) -> Result<Option<Entry
     let mut found = None;
     store
         .range(
-            Range {
-                lo,
-                hi: Bound::Excluded(hi),
-                limit: 1,
-                reverse: false,
-            },
+            range(lo, Bound::Excluded(hi), 1, false),
             &mut |key, value| {
                 found = Some((key.to_vec(), value.to_vec()));
                 false
@@ -376,6 +370,6 @@ fn first(store: &impl Store, lo: Bound<&[u8]>, hi: &[u8]) -> Result<Option<Entry
     Ok(found)
 }
 
-fn deletions(keys: &[Vec<u8>], progress: Option<Operation>) -> Result<Batch, Refusal> {
-    Batch::new(keys.iter().cloned().map(Operation::Delete).chain(progress)).map_err(store_refusal)
+fn deletions(keys: Vec<Vec<u8>>, progress: Option<Operation>) -> Result<Batch, Refusal> {
+    Batch::new(keys.into_iter().map(Operation::Delete).chain(progress)).map_err(store_refusal)
 }

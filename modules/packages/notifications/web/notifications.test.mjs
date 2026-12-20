@@ -17,6 +17,33 @@ function notificationDouble(shown = [], permission = { state: "granted" }) {
 }
 
 describe("@exact/notifications web adapter (local Beta slice)", () => {
+  test("permission is opt-in and only an approved live prompt can post the body", async () => {
+    const shown = [], permission = { state: "default" };
+    const ctor = notificationDouble(shown, permission);
+    const session = createNotificationsSession({ sessionId: 9, notificationCtor: ctor });
+    const note = { id: "review", title: "Review", body: "Chapter 3" };
+    let prompts = 0;
+    ctor.requestPermission = async () => {
+      prompts++;
+      return permission.state = "granted";
+    };
+    await expect(session.scheduleLocal(note)).rejects.toThrow("PermissionDenied");
+    expect(prompts).toBe(0);
+    await session.scheduleLocal({ ...note, requestPermission: true });
+    expect(prompts).toBe(1);
+    expect(shown[0].options.body).toBe(note.body);
+    permission.state = "denied";
+    await expect(session.scheduleLocal({ ...note, requestPermission: true })).rejects.toThrow("PermissionDenied");
+    expect(prompts).toBe(1);
+    permission.state = "default";
+    ctor.requestPermission = async () => {
+      session.destroy();
+      return permission.state = "granted";
+    };
+    await expect(session.scheduleLocal({ ...note, requestPermission: true })).rejects.toThrow("destroyed");
+    expect(shown).toHaveLength(1);
+  });
+
   test("schedules reminders via ServiceWorker and routes validated tap-to-URL", async () => {
     const shown = [];
     const routed = [];

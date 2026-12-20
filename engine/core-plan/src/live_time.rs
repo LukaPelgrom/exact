@@ -1,52 +1,11 @@
-//! Live `<time datetime=...>` formatting, measurement width reservation, and tick scheduling.
-//! Mirrors `exact_kernel::time` and `exact_runner::runner::live_time` (`LLP 1126 D6`).
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
-use crate::vocab::PropId;
-use alloc::collections::{BTreeMap, BTreeSet};
-use exact_core::{CoreFault, SlotId, TimeWrite, Turn};
+//! Live time and interval progress share a session's presentation clock (LLP 1190 C4).
+use crate::vocab::{float, PropId};
+use alloc::borrow::{Cow, ToOwned};
+use alloc::{collections::BTreeMap, format, rc::Rc, string::String, vec::Vec};
+use exact_core::scene_delta::StringProperty;
+use exact_core::{CoreFault, Ordered, SlotId, TimeWrite, Turn};
 use exact_num::date::{civil, MONTHS, WEEKDAYS};
-
-/// Named presentations of an instant.
-const FORMATS: &[&str] = &[
-    "relative",
-    "timer",
-    "countdown",
-    "date-short",
-    "date-medium",
-    "date-long",
-    "date-full",
-    "time-short",
-    "time-medium",
-];
-
-#[cfg(not(exact_core_no_std))]
-fn f64_floor(x: f64) -> f64 {
-    x.floor()
-}
-#[cfg(exact_core_no_std)]
-fn f64_floor(x: f64) -> f64 {
-    libm::floor(x)
-}
-
-#[cfg(not(exact_core_no_std))]
-fn f64_ceil(x: f64) -> f64 {
-    x.ceil()
-}
-#[cfg(exact_core_no_std)]
-fn f64_ceil(x: f64) -> f64 {
-    libm::ceil(x)
-}
-
-#[cfg(not(exact_core_no_std))]
-fn f64_round(x: f64) -> f64 {
-    x.round()
-}
-#[cfg(exact_core_no_std)]
-fn f64_round(x: f64) -> f64 {
-    libm::round(x)
-}
+use exact_schema::bars::TIME_FORMATS;
 
 #[cfg(not(exact_core_no_std))]
 fn f64_rem_euclid(a: f64, b: f64) -> f64 {
@@ -62,21 +21,11 @@ fn f64_rem_euclid(a: f64, b: f64) -> f64 {
     }
 }
 
-fn pow10(exp: u32) -> f64 {
-    let mut out = 1.0;
-    for _ in 0..exp {
-        out *= 10.0;
-    }
-    out
-}
-
 #[derive(Clone, Copy)]
 struct TimeRequest<'a> {
     datetime: f64,
     now: f64,
     format: &'a str,
-    locale: &'a str,
-    time_zone: &'a str,
     utc_offset: f64,
 }
 
@@ -88,14 +37,14 @@ pub(crate) fn instant(n: f64) -> bool {
 fn seconds(r: &TimeRequest<'_>) -> u64 {
     let delta = r.datetime - r.now;
     if r.format == "countdown" {
-        f64_ceil(delta.max(0.0) / 1000.0) as u64
+        float::ceil(delta.max(0.0) / 1000.0) as u64
     } else {
-        f64_floor(delta.abs() / 1000.0) as u64
+        float::floor(delta.abs() / 1000.0) as u64
     }
 }
 
 fn relative(delta: f64) -> (i64, &'static str) {
-    let minutes = f64_ceil(delta / 60_000.0);
+    let minutes = float::ceil(delta / 60_000.0);
     let (divisor, unit) = if minutes.abs() < 60.0 {
         (1.0, "minute")
     } else if minutes.abs() < 1440.0 {
@@ -107,7 +56,7 @@ fn relative(delta: f64) -> (i64, &'static str) {
     } else {
         (525_600.0, "year")
     };
-    (f64_round(minutes / divisor) as i64, unit)
+    (float::round(minutes / divisor) as i64, unit)
 }
 
 fn duration_shape(r: &TimeRequest<'_>) -> u32 {
@@ -120,7 +69,7 @@ fn duration_shape(r: &TimeRequest<'_>) -> u32 {
 }
 
 fn relative_delay(datetime: f64, now: f64) -> f64 {
-    let minutes = f64_ceil((datetime - now) / 60_000.0);
+    let minutes = float::ceil((datetime - now) / 60_000.0);
     let current = relative(datetime - now);
     let mut lo = 1;
     let mut hi = 525_600;
@@ -136,17 +85,7 @@ fn relative_delay(datetime: f64, now: f64) -> f64 {
 }
 
 fn english(r: &TimeRequest<'_>) -> Option<String> {
-    if r.format == "relative-reservation" {
-        return Some(
-            if r.now > r.datetime {
-                "59 min, 59 sec ago"
-            } else {
-                "in 59 min, 59 sec"
-            }
-            .into(),
-        );
-    }
-    if !instant(r.datetime) || !FORMATS.contains(&r.format) {
+    if !instant(r.datetime) || !TIME_FORMATS.contains(&r.format) {
         return None;
     }
     if matches!(r.format, "timer" | "countdown") {
@@ -182,7 +121,7 @@ fn english(r: &TimeRequest<'_>) -> Option<String> {
         });
     }
     let wall = r.datetime + r.utc_offset * 60_000.0;
-    let days = f64_floor(wall / 86_400_000.0) as i64;
+    let days = float::floor(wall / 86_400_000.0) as i64;
     let (year, month, day) = civil(days);
     let name = MONTHS[month as usize - 1];
     Some(match r.format {
@@ -209,83 +148,46 @@ fn english(r: &TimeRequest<'_>) -> Option<String> {
     })
 }
 
-fn reservation(r: &TimeRequest<'_>) -> String {
+const RELATIVE_RESERVATION: &str = concat!(
+    "in 59 min, 59 sec\n",
+    "59 min, 59 sec ago\n",
+    "in 59 min.\n",
+    "59 min. ago\n",
+    "in 23 hr.\n",
+    "23 hr. ago\n",
+    "in 29 days\n",
+    "29 days ago\n",
+    "in 11 mo.\n",
+    "11 mo. ago\n",
+    "in 9998 yr.\n",
+    "9998 yr. ago",
+);
+
+fn reservation(r: &TimeRequest<'_>, text: &str) -> Cow<'static, str> {
     if r.format == "relative" {
-        let mut values = Vec::new();
-        for sign in [-1.0, 1.0] {
-            let q = TimeRequest {
-                datetime: 0.0,
-                now: sign * 3_599_000.0,
-                format: "relative-reservation",
-                ..*r
-            };
-            if let Some(v) = english(&q) {
-                values.push(v);
-            }
-        }
-        for minutes in [
-            59.0,
-            23.0 * 60.0,
-            29.0 * 1440.0,
-            11.0 * 43_200.0,
-            9998.0 * 525_600.0,
-        ] {
-            for sign in [-1.0, 1.0] {
-                let q = TimeRequest {
-                    datetime: 0.0,
-                    now: sign * minutes * 60_000.0,
-                    ..*r
-                };
-                if let Some(v) = english(&q) {
-                    values.push(v);
-                }
-            }
-        }
-        return values.join("\n");
+        return Cow::Borrowed(RELATIVE_RESERVATION);
     }
     if matches!(r.format, "timer" | "countdown") {
-        let mut values = Vec::new();
+        // The English formatter uses ASCII digits. Reserve one more hour digit
+        // for elapsed time, and the initial fields for a countdown.
         let model = if r.format == "timer" {
-            english(&TimeRequest {
-                datetime: 0.0,
-                now: 3_600_000.0 * pow10(duration_shape(r)),
-                ..*r
-            })
+            Cow::Owned(format!("{}:00:00", 10_u64.pow(duration_shape(r))))
         } else {
-            english(r)
+            Cow::Borrowed(text)
         };
-        if let Some(model) = model {
-            let digits: Vec<_> = (0..=9)
-                .filter_map(|d| {
-                    english(&TimeRequest {
-                        datetime: 0.0,
-                        now: f64::from(d) * 1000.0,
-                        format: "timer",
-                        ..*r
-                    })
-                    .and_then(|s| s.chars().rev().find(|c| c.is_numeric()))
-                })
-                .collect();
-            if digits.len() == 10
-                && digits
-                    .iter()
-                    .enumerate()
-                    .all(|(i, d)| !digits[..i].contains(d))
-            {
-                for digit in &digits {
-                    values.push(
-                        model
-                            .chars()
-                            .map(|c| if digits.contains(&c) { *digit } else { c })
-                            .collect(),
-                    );
-                }
-            }
-            values.push(model);
+        let mut candidates = String::with_capacity((model.len() + 1) * 11);
+        for digit in '0'..='9' {
+            candidates.extend(
+                model
+                    .chars()
+                    .map(|c| if c.is_ascii_digit() { digit } else { c }),
+            );
+            candidates.push('\n');
         }
-        return values.join("\n");
+        candidates.push_str(&model);
+        return Cow::Owned(candidates);
     }
-    english(r).unwrap_or_default()
+    Cow::Owned(text.to_owned())
 }
 
 /// Wall clock origin and locale context for `<time datetime=...>`.
@@ -317,47 +219,135 @@ impl TimeContext {
             time_zone: facts.time_zone.clone(),
         }
     }
-
-    fn key(&self) -> String {
-        format!(
-            "{}/{}/{}/{}",
-            self.epoch_at_zero, self.utc_offset, self.locale, self.time_zone
-        )
-    }
 }
 
 #[derive(Clone, Default)]
 struct LiveNode {
     is_time: bool,
     datetime: Option<f64>,
-    format: Option<String>,
+    // An omitted format uses date-medium. An unknown one must show the fallback.
+    format: Option<u8>,
     due: Option<f64>,
-    text: Option<String>,
-    reserve: Option<String>,
-    reservation_key: String,
-    context: String,
+    text: Option<Rc<str>>,
+    reserve: Option<Cow<'static, str>>,
     duration_shape: u32,
 }
 
-/// Tracked live `<time>` nodes for one session. Cloned and staged inside each turn so a
-/// refused transaction leaves the committed set untouched.
+fn format_index(format: &str) -> u8 {
+    const { assert!(TIME_FORMATS.len() <= u8::MAX as usize) };
+    TIME_FORMATS
+        .iter()
+        .position(|&name| name == format)
+        .map_or(u8::MAX, |index| index as u8)
+}
+
 #[derive(Clone, Default)]
+struct Interval {
+    start: Option<f64>,
+    end: Option<f64>,
+    value: Option<f64>,
+    due: Option<f64>,
+}
+
+impl Interval {
+    fn refresh(
+        &mut self,
+        turn: &mut Turn<'_>,
+        columns: &'static crate::ColumnLink,
+        id: SlotId,
+        now_ms: f64,
+        epoch: f64,
+    ) -> Result<bool, CoreFault> {
+        let now = epoch + now_ms;
+        let range = self
+            .start
+            .zip(self.end)
+            .filter(|&(a, b)| instant(a) && instant(b) && b > a);
+        let value = range.map(|(a, b)| ((now - a) / (b - a)).clamp(0., 1.));
+        self.due = range.and_then(|(start, end)| {
+            if now < start {
+                Some(start - epoch)
+            } else if now < end {
+                Some((now_ms + 1000. - f64_rem_euclid(now - start, 1000.)).min(end - epoch))
+            } else {
+                None
+            }
+        });
+        // Retain both inputs even when neither can be published. An edit to
+        // just one endpoint can restore the entire range in the next turn.
+        if range.is_none() || self.value.is_none() {
+            for (prop, number) in [
+                (PropId::Start, range.map(|r| r.0)),
+                (PropId::End, range.map(|r| r.1)),
+                (PropId::Max, range.map(|_| 1.)),
+            ] {
+                let kind = (columns.kind)(prop as u16).ok_or(CoreFault::InvalidPlan)?;
+                if !(columns.publish)(
+                    columns.store,
+                    turn,
+                    id,
+                    prop as u16,
+                    kind,
+                    number.map(exact_plan::Value::Number).as_ref(),
+                )? {
+                    return Err(CoreFault::TypeMismatch);
+                }
+            }
+            turn.progress_present(id, range.is_some())?;
+        }
+        if self.value == value {
+            return Ok(false);
+        }
+        if let Some(fraction) = value {
+            turn.set_string_property(id, StringProperty::Value, &exact_num::js(fraction))?;
+        } else {
+            turn.clear_string_property(id, StringProperty::Value)?;
+        }
+        self.value = value;
+        Ok(true)
+    }
+}
+
+/// Staged with the turn so a refusal preserves the committed presentation and deadlines.
+#[derive(Clone)]
 pub(crate) struct LiveTimes {
-    pub(crate) context: TimeContext,
-    nodes: BTreeMap<SlotId, LiveNode>,
+    pub(crate) context: Rc<TimeContext>,
+    pub(crate) context_changed: bool,
+    columns: &'static crate::ColumnLink,
+    nodes: Ordered<SlotId, LiveNode>,
+    intervals: Rc<BTreeMap<SlotId, Interval>>,
+    next_due: Option<f64>,
 }
 
 impl LiveTimes {
+    pub(crate) fn new(
+        columns: &'static crate::ColumnLink,
+        facts: Option<&exact_core_data::host_facts::HostFacts>,
+    ) -> Self {
+        let context = facts.map(TimeContext::from_host_facts).unwrap_or_default();
+        Self {
+            context_changed: false,
+            context: Rc::new(context),
+            columns,
+            nodes: Ordered::default(),
+            intervals: Rc::new(BTreeMap::new()),
+            next_due: None,
+        }
+    }
+
     pub(crate) fn due(&self) -> Option<f64> {
-        self.nodes.values().filter_map(|v| v.due).reduce(f64::min)
+        self.next_due
+    }
+
+    #[cfg(not(exact_core_no_std))]
+    pub(crate) fn reservation(&self, id: SlotId) -> Option<&str> {
+        self.nodes.get(&id)?.reserve.as_deref()
     }
 
     pub(crate) fn has_text(&self, id: SlotId) -> bool {
         self.nodes.get(&id).is_some_and(|v| v.text.is_some())
     }
 
-    /// Observe staged property writes on `turn`, format every created/changed/due `<time>`
-    /// node, and stage its text and measurement reservation onto `turn`.
     pub(crate) fn stage(
         &self,
         turn: &mut Turn<'_>,
@@ -366,193 +356,168 @@ impl LiveTimes {
         context: &TimeContext,
     ) -> Result<(Self, bool), CoreFault> {
         let mut next = self.clone();
-        next.context = context.clone();
-        let mut changed = BTreeSet::new();
+        let replace_context = *self.context != *context;
+        let reset = self.context_changed || replace_context;
+        next.context_changed = false;
+        if replace_context {
+            next.context = Rc::new(context.clone());
+        }
+        let mut dirty = Vec::new();
         turn.for_each_time_write(
             PropId::Datetime as u16,
             PropId::TimeFormat as u16,
+            [PropId::Start as u16, PropId::End as u16],
             |id, write| match write {
                 TimeWrite::Removed => {
                     next.nodes.remove(&id);
-                    changed.remove(&id);
+                    if next.intervals.contains_key(&id) {
+                        Rc::make_mut(&mut next.intervals).remove(&id);
+                    }
                 }
-                TimeWrite::Tag(tag) => {
-                    let is_time = tag == Some("time");
-                    if is_time {
-                        let entry = next.nodes.entry(id).or_default();
-                        if !entry.is_time {
-                            entry.is_time = true;
-                            changed.insert(id);
+                TimeWrite::Start(value) | TimeWrite::End(value) => {
+                    let interval = Rc::make_mut(&mut next.intervals).entry(id).or_default();
+                    if matches!(write, TimeWrite::Start(_)) {
+                        interval.start = value;
+                    } else {
+                        interval.end = value;
+                    }
+                    interval.due = Some(now_ms);
+                }
+                TimeWrite::Tag(tag) if tag != Some("time") && !next.nodes.contains_key(&id) => {}
+                write => {
+                    let mut node = next.nodes.get(&id).cloned().unwrap_or_default();
+                    match write {
+                        TimeWrite::Tag(tag) => node.is_time = tag == Some("time"),
+                        TimeWrite::Datetime(dt) => node.datetime = dt,
+                        TimeWrite::Format(format) => node.format = format.map(format_index),
+                        TimeWrite::Start(_) | TimeWrite::End(_) | TimeWrite::Removed => {
+                            unreachable!()
                         }
-                    } else if let Some(entry) = next.nodes.get_mut(&id) {
-                        if entry.is_time {
-                            entry.is_time = false;
-                            changed.insert(id);
-                        }
                     }
-                }
-                TimeWrite::Datetime(dt) => {
-                    let prev = next.nodes.get(&id).and_then(|e| e.datetime);
-                    let same = match (prev, dt) {
-                        (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same && (dt.is_some() || next.nodes.contains_key(&id)) {
-                        next.nodes.entry(id).or_default().datetime = dt;
-                        changed.insert(id);
-                    }
-                }
-                TimeWrite::Format(fmt) => {
-                    let prev = next.nodes.get(&id).and_then(|e| e.format.as_deref());
-                    if prev != fmt && (fmt.is_some() || next.nodes.contains_key(&id)) {
-                        next.nodes.entry(id).or_default().format = fmt.map(Into::into);
-                        changed.insert(id);
-                    }
+                    next.nodes.insert(id, node);
+                    dirty.push(id);
                 }
             },
         );
-        // Prune any node unmounted as part of an ancestor removal.
-        next.nodes.retain(|id, _| turn.is_live(*id));
-        changed.retain(|id| next.nodes.contains_key(id));
-        // Drop entries that lost `semanticTag="time"` (or were never a `<time>` element).
-        let mut cleared = Vec::new();
-        for &id in &changed {
-            if next.nodes.get(&id).is_some_and(|e| !e.is_time) {
-                cleared.push(id);
-            }
-        }
+
         let mut mutated = false;
-        for id in cleared {
-            if let Some(old) = next.nodes.remove(&id) {
-                if old.reserve.is_some() {
-                    turn.set_text_reservation(id, None)?;
-                    mutated = true;
-                }
+        let needs_refresh =
+            |id, due: Option<f64>| reset || !turn.is_live(id) || due.is_some_and(|at| at <= now_ms);
+        let intervals_need_work = reset
+            || !Rc::ptr_eq(&next.intervals, &self.intervals)
+            || self
+                .intervals
+                .iter()
+                .any(|(&id, v)| needs_refresh(id, v.due));
+        next.nodes.for_each(|&id, node| {
+            if needs_refresh(id, node.due) {
+                dirty.push(id);
             }
-            changed.remove(&id);
+        });
+        let nodes_written = !next.nodes.ptr_eq(&self.nodes);
+        if !intervals_need_work && !nodes_written && dirty.is_empty() {
+            return Ok((next, false));
         }
-        let ctx_key = context.key();
-        let due_ids: Vec<_> = next
-            .nodes
-            .iter()
-            .filter_map(|(&id, live)| {
-                (changed.contains(&id)
-                    || live.context != ctx_key
-                    || live.due.is_some_and(|due| due <= now_ms))
-                .then_some(id)
-            })
-            .collect();
-        let now = context.epoch_at_zero + now_ms;
-        for id in due_ids {
-            let live = next.nodes.get_mut(&id).unwrap();
-            live.context.clone_from(&ctx_key);
-            let mut next_text = None;
-            if let Some(datetime) = live.datetime.filter(|dt| instant(*dt)) {
-                let format = live.format.as_deref().unwrap_or("date-medium");
-                let shown_now = if format == "relative" {
-                    datetime - f64_ceil((datetime - now) / 60_000.0) * 60_000.0
-                } else {
-                    now
-                };
-                let request = TimeRequest {
-                    datetime,
-                    now: shown_now,
-                    format,
-                    locale: &context.locale,
-                    time_zone: &context.time_zone,
-                    utc_offset: context.utc_offset,
-                };
-                if let Some(text) = english(&request) {
-                    let key = format!(
-                        "{datetime}/{}/{}/{}/{}/{}",
-                        request.format,
-                        request.locale,
-                        request.time_zone,
-                        request.utc_offset,
-                        context.epoch_at_zero
-                    );
-                    let reset = !live.reservation_key.starts_with(&format!("{key}/"));
-                    if reset {
-                        live.duration_shape = duration_shape(&request);
-                    }
-                    if format == "timer" {
-                        live.duration_shape = live.duration_shape.max(duration_shape(&request));
-                    }
-                    let key = format!("{key}/{}", live.duration_shape);
-                    if key != live.reservation_key {
-                        let reserve = reservation(&request);
-                        if live.reserve.as_deref() != Some(reserve.as_str()) {
-                            turn.set_text_reservation(id, Some(&reserve))?;
-                            live.reserve = Some(reserve);
-                            mutated = true;
-                        }
-                        live.reservation_key = key;
-                    }
-                    live.due = match request.format {
-                        "relative" => Some(now_ms + relative_delay(datetime, now)),
-                        "timer" | "countdown"
-                            if request.format != "countdown" || datetime > now =>
-                        {
-                            Some(now_ms + 1000.0 - f64_rem_euclid(now - datetime, 1000.0))
-                        }
-                        _ => None,
-                    };
-                    next_text = Some(text);
+        if intervals_need_work {
+            let intervals = Rc::make_mut(&mut next.intervals);
+            intervals.retain(|id, _| turn.is_live(*id));
+            for (&id, interval) in intervals.iter_mut() {
+                if reset || interval.due.is_some_and(|due| due <= now_ms) {
+                    mutated |=
+                        interval.refresh(turn, self.columns, id, now_ms, context.epoch_at_zero)?;
                 }
             }
-            if next_text.is_none() {
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        let now = context.epoch_at_zero + now_ms;
+        for id in dirty {
+            if !turn.is_live(id) {
+                next.nodes.remove(&id);
+                continue;
+            }
+            let Some(live) = next.nodes.get(&id) else {
+                continue;
+            };
+            let changed = reset
+                || (nodes_written
+                    && self.nodes.get(&id).is_none_or(|o| {
+                        (o.is_time, o.datetime, o.format)
+                            != (live.is_time, live.datetime, live.format)
+                    }));
+            if !changed && !live.due.is_some_and(|due| due <= now_ms) {
+                continue;
+            }
+            let mut live = live.clone();
+            let format = live.format.map_or("date-medium", |i| {
+                TIME_FORMATS.get(i as usize).copied().unwrap_or("")
+            });
+            let request = live
+                .datetime
+                .filter(|_| live.is_time)
+                .map(|datetime| TimeRequest {
+                    datetime,
+                    now,
+                    format,
+                    utc_offset: context.utc_offset,
+                });
+            let text = request.as_ref().and_then(english);
+            if let (Some(request), Some(text)) = (request, &text) {
+                let shape = duration_shape(&request);
+                if changed || (request.format == "timer" && shape > live.duration_shape) {
+                    live.duration_shape = shape;
+                    let reserve = reservation(&request, text);
+                    if live.reserve.as_deref() != Some(&*reserve) {
+                        turn.set_text_reservation(id, Some(&reserve))?;
+                        live.reserve = Some(reserve);
+                        mutated = true;
+                    }
+                }
+                live.due = match request.format {
+                    "relative" => Some(now_ms + relative_delay(request.datetime, now)),
+                    "timer" | "countdown"
+                        if request.format != "countdown" || request.datetime > now =>
+                    {
+                        Some(now_ms + 1000.0 - f64_rem_euclid(now - request.datetime, 1000.0))
+                    }
+                    _ => None,
+                };
+            } else {
                 live.due = None;
-                live.reservation_key.clear();
                 if live.reserve.take().is_some() {
                     turn.set_text_reservation(id, None)?;
                     mutated = true;
                 }
             }
-            if live.text != next_text {
-                match &next_text {
-                    Some(text) => {
-                        turn.text_present(id, true)?;
-                        turn.set_text(id, text)?;
-                        if names.role(id).is_some() {
-                            names.show(id, true)?;
-                        }
-                    }
-                    None => {
-                        turn.set_text(id, "")?;
-                        turn.text_present(id, false)?;
-                        if names.role(id).is_some() {
-                            names.show(id, false)?;
-                        }
-                    }
+            if live.text.as_deref() != text.as_deref() {
+                turn.text_present(id, text.is_some())?;
+                turn.set_text(id, text.as_deref().unwrap_or(""))?;
+                if names.role(id).is_some() {
+                    names.show(id, text.is_some())?;
                 }
-                live.text = next_text;
+                live.text = text.map(Rc::from);
                 mutated = true;
             }
+            if live.is_time {
+                next.nodes.insert(id, live);
+            } else {
+                next.nodes.remove(&id);
+            }
         }
+        let mut earliest = next
+            .intervals
+            .values()
+            .filter_map(|v| v.due)
+            .reduce(f64::min);
+        next.nodes.for_each(|_, node| {
+            if let Some(due) = node.due {
+                earliest = Some(earliest.map_or(due, |at| at.min(due)));
+            }
+        });
+        next.next_due = earliest;
         Ok((next, mutated))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn english_time_wraps_tiny_negative_wall_to_midnight_not_noon() {
-        let req = TimeRequest {
-            datetime: 0.0,
-            now: 0.0,
-            format: "time-short",
-            locale: "en-US",
-            time_zone: "UTC",
-            utc_offset: -1e-15,
-        };
-        assert_eq!(english(&req).as_deref(), Some("12:00 AM"));
-        let med = TimeRequest {
-            format: "time-medium",
-            ..req
-        };
-        assert_eq!(english(&med).as_deref(), Some("12:00:00 AM"));
-    }
-}
+mod tests;

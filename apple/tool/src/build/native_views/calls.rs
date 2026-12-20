@@ -3,10 +3,12 @@ use exact_module_schema::{codegen, FieldDecl, ModuleSchema, StreamContract, Type
 use std::fmt::Write;
 
 pub const WORKER: &str = "\
-void *exact_mac_calls_start(const uint8_t *, size_t, const uint8_t *, size_t, const char *, void *, void (*)(void *, bool), void (*)(void *));\n\
 bool exact_mac_calls_transfer(void *, void *);\n\
-bool exact_mac_calls_pump(void *, void *);\n\
-void exact_mac_calls_close(void *);\n";
+void *exact_ibex_local_bridge_create(void);\n\
+void exact_ibex_local_bridge_complete(void *, uint64_t, bool, const uint8_t *, size_t);\n\
+void exact_ibex_local_bridge_cancel(void *);\n\
+void exact_ibex_local_bridge_free(void *);\n\
+bool exact_ibex_carrier_call_local(void *, void *, const uint8_t *, size_t, const uint8_t *, size_t, void *, void (*)(void *, uint64_t, const uint8_t *, size_t, const uint8_t *, size_t), const uint8_t **, size_t *);\n";
 
 pub const HEADER: &str = "\
 void exact_app_modules_take(void *, void *, bool, void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t, bool, const uint8_t *, size_t, const uint8_t *, size_t), void (*)(void *, uint64_t));\n\
@@ -79,7 +81,8 @@ fn codable_record(name: &str, fields: &[FieldDecl], out: &mut String) {
 }
 
 pub(super) fn adapter(schema: &ModuleSchema, module: &str, stem: &str, out: &mut String) {
-    let types = codegen::reachable_types(schema, &["core"]);
+    let slices: Vec<_> = schema.slices.iter().map(|s| s.name.as_str()).collect();
+    let types = codegen::reachable_types(schema, &slices);
     for shape in types.shapes {
         codable_record(&shape.name, &shape.fields, out);
     }
@@ -260,14 +263,20 @@ import Foundation
 
 pub const VIEW_ONLY_ACK:&str = "@MainActor func completeModuleCommands(_ view: SessionView, _ accepted: Bool) { AppModuleHost.attached(to: view)?.applied(accepted) }\n";
 
-pub(crate) fn pump(modules: bool, js: bool, views: bool, out: &mut String) {
+pub(crate) fn pump(modules: bool, js: bool, views: bool, hatches: bool, out: &mut String) {
+    if modules || views {
+        out.push_str(super::NAVIGATION_ITEM_HOOK);
+    }
     if views {
         out.push_str(super::NATIVE_VIEW_HOOKS);
         if !modules {
             out.push_str(VIEW_ONLY_ACK);
         }
-    } else if modules {
+    } else if modules || hatches {
         out.push_str("@MainActor func disposeNativeViews(_ view: SessionView) { AppModuleHost.detach(from: view) }\n");
+    }
+    if hatches {
+        out.push_str(super::HATCH_HOOKS);
     }
 
     match (modules,js) {
@@ -285,7 +294,19 @@ pub(crate) fn pump(modules: bool, js: bool, views: bool, out: &mut String) {
 }
 "#),
         (true,false) => out.push_str("@MainActor func pumpIbexCarrier(_ view: SessionView) -> Bool { view.pumpAppModules(); return false }\n"),
-        (false,true) => out.push_str("func pumpIbexCarrier(_ view: SessionView) -> Bool { IbexCarrierHost.attached(to: view)?.pumpSession(view.session) ?? false }\n"),
+        (false,true) => out.push_str(r#"
+@MainActor func pumpIbexCarrier(_ view: SessionView) -> Bool {
+  guard let session = view.session, let worker = IbexCarrierHost.attached(to: view) else { return false }
+  if !worker.pump(session) {
+    view.refuse("The app worker stopped. Reopen this screen.")
+  }
+  return false
+}
+extension SessionView {
+  @inline(__always) func transferIbexImports(_: UnsafeMutableRawPointer?) -> Bool { false }
+  @inline(__always) func dispatchIbexImports() {}
+}
+"#),
         (false,false) => {}
     }
 }

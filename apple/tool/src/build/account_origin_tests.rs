@@ -1,10 +1,6 @@
 use super::*;
 
-type Select = fn(
-    std::result::Result<contract::Manifest, String>,
-    &[String],
-    &CollectionPlan,
-) -> std::result::Result<Option<String>, String>;
+type Select = fn(&Path, &CollectionPlan) -> std::result::Result<Option<Account>, String>;
 
 /// The admitted collection of the app at `dir`, when its plan declares one.
 fn collection(dir: &Path) -> Option<CollectionPlan> {
@@ -43,7 +39,7 @@ fn account_code(dir: &Path, select: Select) -> std::result::Result<Vec<String>, 
         return Ok(Vec::new());
     };
     let (mut header, mut swift, mut sources) = (String::new(), String::new(), Vec::new());
-    let record = select(contract::Manifest::read(dir), &[], &plan)?;
+    let account = select(dir, &plan)?;
     super::super::origin_product::startup(
         &mut header,
         &mut swift,
@@ -51,7 +47,7 @@ fn account_code(dir: &Path, select: Select) -> std::result::Result<Vec<String>, 
         false,
         false,
         None,
-        record.as_deref(),
+        account.as_ref().map(|account| account.record.as_str()),
     );
     let names = |text: &str| {
         ["AccountOrigin", "exact_account"]
@@ -85,9 +81,7 @@ fn an_account_app_that_signs_in_selects_the_account_unit_with_its_record() {
     let found = account_code(app.path(), select).unwrap();
     assert_eq!(found.len(), 4, "{found:?}");
     let plan = collection(app.path()).unwrap();
-    let record = select(contract::Manifest::read(app.path()), &[], &plan)
-        .unwrap()
-        .unwrap();
+    let record = select(app.path(), &plan).unwrap().unwrap().record;
     let lines: Vec<_> = record.lines().collect();
     assert_eq!(
         lines,
@@ -151,7 +145,7 @@ fn an_account_app_that_signs_in_selects_the_account_unit_with_its_record() {
 fn refuses_unsigned(select: Select) -> bool {
     let plan = collection(account_app(true).path()).unwrap();
     let unsigned = account_app(false);
-    match select(contract::Manifest::read(unsigned.path()), &[], &plan) {
+    match select(unsigned.path(), &plan) {
         Err(why) => why.contains("app.json has no `auth` block") && why.contains("`notes`"),
         Ok(_) => false,
     }
@@ -177,12 +171,11 @@ fn an_account_partition_without_a_sign_in_is_refused_at_build() {
 #[test]
 fn seeded_missing_auth_manifest_for_account_origin_is_refused() {
     // The seed: a selection that takes any account envelope for a signed-in one.
-    fn ignoring(
-        _: std::result::Result<contract::Manifest, String>,
-        _: &[String],
-        plan: &CollectionPlan,
-    ) -> std::result::Result<Option<String>, String> {
-        Ok(plan.account_partition().map(|_| "unsigned".to_owned()))
+    fn ignoring(_: &Path, plan: &CollectionPlan) -> std::result::Result<Option<Account>, String> {
+        Ok(plan.account_partition().map(|_| Account {
+            callback: "com.example.app:/oauth".into(),
+            record: "unsigned".into(),
+        }))
     }
     assert!(!refuses_unsigned(ignoring), "the check passed the seed");
 }
@@ -192,7 +185,7 @@ fn a_malformed_app_json_reports_its_own_error() {
     let app = account_app(true);
     let plan = collection(app.path()).unwrap();
     fs::write(app.path().join("app.json"), "{ \"name\": 7,").unwrap();
-    let refused = select(contract::Manifest::read(app.path()), &[], &plan).unwrap_err();
+    let refused = select(app.path(), &plan).unwrap_err();
     assert!(refused.contains("app.json does not read"), "{refused}");
     assert!(!refused.contains("has no `auth` block"), "{refused}");
 }
@@ -268,17 +261,147 @@ fn an_account_app_with_delivery_names_the_account_scene() {
 }
 
 #[test]
-fn an_account_product_links_its_own_archive_in_place_of_the_sign_in_archive() {
+fn account_sources_require_the_selected_account_archive() {
     let app = account_app(true);
-    let built = origin::compile_for_build(
-        &app.path().join("app.contract"),
-        origin::Target::Standalone(app.path(), false),
+    let source = app.path().join("app.contract");
+    let compile = || {
+        origin::compile_for_build(
+            &source,
+            origin::Target::Standalone(app.path(), false),
+            false,
+            |errors| contract::format_compile_errors(&errors).into(),
+        )
+    };
+    let ((plan, _), origin) = compile().unwrap();
+    let missing = origin::admit_engine(&plan, None).unwrap_err();
+    for name in ["exactAccount", "exactSignIn", "exactSignOut"] {
+        assert!(missing.contains(name), "{missing}");
+    }
+    origin::admit_engine(&plan, origin.as_ref()).unwrap();
+    let origin = origin.unwrap();
+    origin.check_view(false, true).unwrap();
+    assert!(origin.check_view(false, false).is_err());
+
+    // A URL opener that waits for a reply is unavailable on every UIKit product.
+    let text = fs::read_to_string(&source)
+        .unwrap()
+        .replace("column:", "column id=\"status\":")
+        .replace(
+            "  action signIn:",
+            "  action signIn:\n    openURL(\"https://example.com/\", \"status\")",
+        );
+    fs::write(&source, text).unwrap();
+    let ((plan, _), origin) = compile().unwrap();
+    let error = origin::admit_engine(&plan, origin.as_ref()).unwrap_err();
+    assert!(error.contains("command.openURL.reply"), "{error}");
+    let compiled = contract::compile_path_collection_mapped(&source).unwrap();
+    let check = origin::admit_ios_collection(&source, compiled)
+        .err()
+        .unwrap();
+    assert!(
+        check.to_string().contains("command.openURL.reply"),
+        "{check}"
+    );
+}
+
+#[test]
+fn a_pkce_manifest_alone_explains_the_account_partition_requirement() {
+    let app = account_app(true);
+    let source = app.path().join("app.contract");
+    fs::write(
+        &source,
+        "component App:\n  resource account = exactAccount()\n  view:\n    text account.state\n",
+    )
+    .unwrap();
+    let error = build_app_from(Options::release(true), "account", &source).unwrap_err();
+    let reason = error.to_string();
+    assert!(
+        reason.contains("exactAccount") && reason.contains("partition account keep-sealed"),
+        "{reason}"
+    );
+}
+
+fn account_build() -> (exact_plan::Plan, contract::SourceMap, origin::Origin) {
+    let app = root().join("contract/tests/fixtures/account");
+    let ((plan, map), origin) = origin::compile_for_build(
+        &app.join("app.contract"),
+        origin::Target::Standalone(&app, false),
         false,
         |errors| contract::format_compile_errors(&errors).into(),
-    );
-    let Ok((_, Some(origin))) = built else {
-        panic!("the account app is an origin product");
+    )
+    .unwrap();
+    (
+        plan,
+        map,
+        origin.expect("the account app is an origin product"),
+    )
+}
+
+#[test]
+fn account_development_sites_match_the_running_collection_plan() {
+    let (plan, map, origin) = account_build();
+    let bytes = plan.encode();
+    let sites = development_sites(&map, &bytes, Some(&origin)).unwrap();
+    let running = exact_engine_origin::Collecting::running_plan(&origin.envelope).unwrap();
+    contract::SourceMap::read_development_table(&sites, &running.encode()).unwrap();
+    assert!(contract::SourceMap::read_development_table(&sites, &bytes).is_err());
+}
+
+#[test]
+fn account_development_sites_follow_the_mounted_view() {
+    let (plan, _, origin) = account_build();
+    let inputs =
+        CapturedInputs::for_plan(&plan, crate::selection::clock(&plan), true, false, false);
+    assert!(inputs.is_some());
+    let symbol = swift_link::sites_symbol(Some(&origin), inputs, false);
+    let check = |entry: &str, development| {
+        let mut symbols = format!("T _{entry}\n");
+        let binary: &[u8] = if development {
+            symbols += "t +[C ownURL]\nt +[C revisionWork]\nt +[C sceneDidBecomeActive]\n";
+            b"--open-own-url"
+        } else {
+            b""
+        };
+        publication::verify_executable_markers(
+            &crate::selection::SymbolIndex::parse(&symbols).unwrap(),
+            binary,
+            publication::MarkerExpectations {
+                flavor: if development {
+                    "development"
+                } else {
+                    "release"
+                },
+                platform: "simulator",
+                development,
+                reference: false,
+                resident: false,
+                launch_marks: false,
+                notes_checks: false,
+                observed: false,
+                own_observed: false,
+                admits_canvas: false,
+                sites_symbol: &symbol,
+            },
+        )
     };
+    let account = "exact_account_view_development_sites";
+    assert!(HOOKS.contains(&format!(
+        "let exact_session_development_sites = {account}\n"
+    )));
+    assert!(C_HEADER.contains(&format!("bool {account}(")));
+    check(account, true).unwrap();
+    for (entry, development) in [
+        (account, false),
+        ("exact_clock_shown_development_sites", true),
+    ] {
+        let error = check(entry, development).unwrap_err().to_string();
+        assert!(error.contains(account), "{error}");
+    }
+}
+
+#[test]
+fn an_account_product_links_its_own_archive_in_place_of_the_sign_in_archive() {
+    let (_, _, origin) = account_build();
     assert_eq!(origin.view_prefix(), "exact_account_view_");
     // Its door sends the app's requests, so the request carrier is not linked beside it.
     assert!(!transport(true, Some(&origin)));
@@ -349,10 +472,10 @@ fn account_app_with(edits: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 /// What `select` answers for the fixture with `edits`.
-fn selected(edits: &[(&str, &str)]) -> std::result::Result<Option<String>, String> {
+fn selected(edits: &[(&str, &str)]) -> std::result::Result<Option<Account>, String> {
     let app = account_app_with(edits);
     let plan = collection(app.path()).expect("the fixture compiles");
-    select(contract::Manifest::read(app.path()), &[], &plan)
+    select(app.path(), &plan)
 }
 
 #[test]
@@ -360,16 +483,22 @@ fn an_account_app_using_what_the_account_archive_lacks_is_refused_at_build() {
     // A field with a value and one input handler is the session's own: the app is admitted.
     assert!(selected(&[]).unwrap().is_some());
     let input = "input value=draft input=typeTitle";
-    let cases: [(&[(&str, &str)], &str); 5] = [
-        (&[(input, "input value=draft input=typeTitle submit=signIn")], "`submit`"),
+    let cases: &[(&[(&str, &str)], &str)] = &[
         (
-            &[(
-                "      button \"Sign out\" press=signOut\n",
-                "      button \"Sign out\" press=signOut\n      image \"symbol:sf/star.fill\" width=40 height=40 aria-label=\"Star\"\n",
-            )],
-            "images",
+            &[
+                ("type Note = {", "type Insets = { top: number }\ntype ScrollFact = { adjustedContentInset: Insets }\ntype Box = { scroll: ScrollFact? }\ntype Note = {"),
+                ("  resource account =", "  resource box = exactGeometry(\"port\") as shape Box\n  resource account ="),
+                ("list virtualized=true", "list id=\"port\" virtualized=true"),
+            ],
+            "scroll geometry",
         ),
+        (&[(input, "input value=draft input=typeTitle submit=signIn")], "`submit`"),
         (&SVG, "`svg`"),
+        (&[("    column:", "    column:\n      dialog id=\"confirm\" aria-label=\"Confirm\":\n        text \"Confirm\"")], "dialogs"),
+        (&[("    column:", "    column keydown=typeTitle:")], "keyboard event"),
+        (&[("    column:", "    column:\n      view role=\"separator\" tabindex=0 keydown=typeTitle")], "separator"),
+        (&[(input, "input value=draft input=typeTitle change=typeTitle")], "both `input` and `change`"),
+        (&[(input, "input value=draft change=typeTitle")], "a field other than"),
         (
             &[(
                 "      button \"Sign out\" press=signOut\n",
@@ -385,31 +514,35 @@ fn an_account_app_using_what_the_account_archive_lacks_is_refused_at_build() {
             "`hover`",
         ),
     ];
-    for (edits, named) in cases {
-        let refused = selected(edits).expect_err(named);
+    for &(edits, named) in cases {
+        let app = account_app_with(edits);
+        let source = app.path().join("app.contract");
+        let compiled = contract::compile_path_collection_mapped(&source).unwrap();
+        let checked = origin::admit_ios_collection(&source, compiled)
+            .err()
+            .expect(named);
+        let built = origin::compile_for_build(
+            &source,
+            origin::Target::Standalone(app.path(), false),
+            false,
+            |errors| contract::format_compile_errors(&errors).into(),
+        )
+        .err()
+        .expect(named);
+        let check = checked.outcome();
+        let build = built.outcome();
+        let finding = &check.findings[0];
+        assert_eq!(finding.message, build.findings[0].message);
+        assert_eq!(finding.range, build.findings[0].range);
+        let range = finding.range.as_ref().unwrap();
+        let text = fs::read_to_string(source).unwrap();
+        assert_eq!(&text[range.start..range.end], "collection");
+        let refused = &finding.message;
         assert!(
             refused.contains(named) && refused.contains("`notes`") && refused.contains("Remove"),
             "{named}: {refused}"
         );
     }
-    // Through the build's own admission, located at the collection's declaration.
-    let app = account_app_with(&[(input, "input value=draft input=typeTitle submit=signIn")]);
-    let refused = origin::compile_for_build(
-        &app.path().join("app.contract"),
-        origin::Target::Standalone(app.path(), false),
-        false,
-        |errors| contract::format_compile_errors(&errors).into(),
-    )
-    .err()
-    .expect("the build refuses a submit handler in an account app");
-    let Failure::Findings(found) = &refused else {
-        panic!("{refused:?}");
-    };
-    let located = format!("{:?}", found[0]);
-    assert!(
-        located.contains("`submit`") && located.contains("line: "),
-        "{located}"
-    );
 }
 
 /// A vector drawing beside the sign-out button: it selects the image companion, whose scroll
@@ -436,21 +569,31 @@ fn lacking_law(lacking: fn(&exact_plan::Plan) -> Vec<&'static str>) -> bool {
 #[test]
 fn seeded_account_selection_ignoring_the_archive_is_refused() {
     assert!(lacking_law(unsupported));
-    // The seeds: a selection that admits whatever the account plan uses, and one that refuses
-    // images but admits the vector drawings that select the image companion too.
+    // Keep the vector drawing check independent of the input check.
     fn admitting(_: &exact_plan::Plan) -> Vec<&'static str> {
         Vec::new()
     }
-    fn images_only(plan: &exact_plan::Plan) -> Vec<&'static str> {
+    fn admitting_vectors(plan: &exact_plan::Plan) -> Vec<&'static str> {
         let mut lacking = unsupported(plan);
         lacking.retain(|what| !what.contains("`svg`"));
         lacking
     }
     assert!(!lacking_law(admitting), "the check passed the seed");
     assert!(
-        !lacking_law(images_only),
+        !lacking_law(admitting_vectors),
         "the check passed a vector drawing"
     );
+}
+
+fn account_entitlements(identifier: &str) -> exact_apple_stamp::plist::Entitlements {
+    exact_apple_stamp::plist::Entitlements::new(
+        &Default::default(),
+        identifier,
+        exact_apple_stamp::SdkTarget::Simulator,
+        true,
+        false,
+        true,
+    )
 }
 
 /// An account product's Simulator link puts the Keychain's entitlements, naming the app's own
@@ -465,7 +608,7 @@ fn an_account_products_simulator_link_carries_its_keychain_entitlements() {
     entitle(
         &mut args,
         &out.path().join("Hello.app"),
-        "org.example.notes",
+        &account_entitlements("org.example.notes"),
     )
     .unwrap();
     let xml = out.path().join("Keychain.entitlements");
@@ -516,7 +659,12 @@ fn an_identifier_that_is_not_a_bundle_identifier_is_refused_before_the_entitleme
         "",
     ] {
         let mut args = Vec::new();
-        let why = entitle(&mut args, &out.path().join("Hello.app"), identifier).unwrap_err();
+        let why = entitle(
+            &mut args,
+            &out.path().join("Hello.app"),
+            &account_entitlements(identifier),
+        )
+        .unwrap_err();
         assert!(why.to_string().contains("is not letters, digits"), "{why}");
         assert!(args.is_empty(), "{identifier:?}");
         assert!(
@@ -550,6 +698,7 @@ fn account_origin_refuses_client_id_newline_injection_and_bundled_ibc() {
             issuer: "https://id.example".into(),
             authorization_endpoint: "https://id.example/authorize".into(),
             token_endpoint: "https://id.example/token".into(),
+            user_info_endpoint: None,
             client_id: bad_client_id.into(),
             scopes: vec!["openid".into()],
             callback: "com.exact.notebook:/oauth".into(),
@@ -561,7 +710,7 @@ fn account_origin_refuses_client_id_newline_injection_and_bundled_ibc() {
         );
     }
 
-    // 2. Bundled app.ibc is refused on account-origin apps so View is never cast to Session.
+    // A loose sidecar cannot select the account carrier.
     let app = account_app(true);
     fs::write(app.path().join("app.ibc"), b"stub").unwrap();
     let err = super::selected(app.path()).unwrap_err();
@@ -569,4 +718,39 @@ fn account_origin_refuses_client_id_newline_injection_and_bundled_ibc() {
         err.contains("app.ibc"),
         "expected app.ibc refusal, got: {err}"
     );
+}
+
+#[test]
+fn provider_record_keeps_the_resource_and_separates_user_info_from_grants() {
+    let app = account_app(true);
+    let path = app.path().join("app.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["auth"]["userInfoEndpoint"] = "https://id.example/me".into();
+    manifest["auth"]["resource"] = "https://api.example/notes".into();
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let plan = collection(app.path()).unwrap();
+    let selected = select(app.path(), &plan).unwrap().unwrap();
+    assert!(selected
+        .record
+        .contains("authorize?resource=https%3A%2F%2Fapi.example%2Fnotes\n"));
+    assert!(selected
+        .record
+        .ends_with("openid profile\nuserinfo https://id.example/me\nauth.access_token"));
+}
+
+#[test]
+fn account_product_accepts_bundled_typescript_and_images_together() {
+    let app = account_app_with(&[
+        ("  resource account =", "  resource greeting = welcome() as shape Profile else empty(subject=\"\")\n  resource account ="),
+        ("      button \"Sign in\"", "      text greeting.subject\n      image \"symbol:sf/star.fill\" width=40 height=40 aria-label=\"Star\"\n      button \"Sign in\""),
+    ]);
+    fs::write(
+        app.path().join("app.ts"),
+        "export function welcome() { return {subject: 'Ready'} }",
+    )
+    .unwrap();
+    assert!(super::selected(app.path()).unwrap().is_some());
+    fs::remove_file(app.path().join("app.ts")).unwrap();
+    assert!(super::selected(app.path()).unwrap_err().contains("welcome"));
 }

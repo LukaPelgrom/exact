@@ -5,21 +5,17 @@ import UniformTypeIdentifiers
 private final class LinkDrag: UIDragInteraction {
   let id: UInt32
   let generation: UInt32
-  private var held: NSHashTable<UIDragItem>?
-  private var owner: UInt64 = 0
-  private var epoch: UInt32 = 0
+  private var held: (items: NSHashTable<UIDragItem>, session: UInt64, epoch: UInt32)?
 
   func hold(_ items: [UIDragItem], _ scene: Snapshot) {
     let members = NSHashTable<UIDragItem>(options: [.weakMemory, .objectPointerPersonality])
     for item in items { members.add(item) }
-    held = members
-    owner = scene.header.session
-    epoch = scene.header.generation
+    held = (members, scene.header.session, scene.header.generation)
   }
 
   func carries(_ item: UIDragItem, _ scene: Snapshot) -> Bool {
-    held?.contains(item) == true && owner == scene.header.session
-      && epoch == scene.header.generation
+    held?.items.contains(item) == true && held?.session == scene.header.session
+      && held?.epoch == scene.header.generation
       && scene.node(id)?.generation == generation
   }
 
@@ -35,20 +31,11 @@ private final class LinkDrag: UIDragInteraction {
 func bindDragLink(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {
   guard view is UIControl else { return }
   let current = view.interactions.first { $0 is LinkDrag } as? LinkDrag
-  guard let node, let scene = host.snapshot,
-    scene.row(node.node, .dragoffer) as ExactSceneDragOffer? != nil
-  else {
-    if let current { view.removeInteraction(current) }
-    return
-  }
-  if let current {
-    if current.id == node.node && current.generation == node.generation && current.delegate === host
-    {
-      return
-    }
-    view.removeInteraction(current)
-  }
-  view.addInteraction(LinkDrag(host, node))
+  let binding: ExactSceneDragOffer? = node.flatMap { host.snapshot?.row($0.node, .dragoffer) }
+  let sameLink = current?.id == node?.node && current?.generation == node?.generation
+  if binding != nil && sameLink && current?.delegate === host { return }
+  if let current { view.removeInteraction(current) }
+  if let node, binding != nil { view.addInteraction(LinkDrag(host, node)) }
 }
 
 extension SessionView: UIDragInteractionDelegate {
@@ -86,25 +73,9 @@ extension SessionView: UIDragInteractionDelegate {
   func linkPreview(_ interaction: UIDragInteraction, _ item: UIDragItem) -> UITargetedDragPreview? {
     guard let drag = interaction as? LinkDrag, let scene = snapshot, drag.carries(item, scene),
       let view = drag.view, views[drag.id] === view, let window = view.window,
-      !view.bounds.isEmpty, !view.isHidden, let parent = view.superview,
+      let target = linkPreviewTarget(view),
       let offer: ExactSceneDragOffer = scene.row(drag.id, .dragoffer)
     else { return nil }
-    // Anchor above the scrolling strip, inside its own sheet or route.
-    // UIKit can ask again after scrolling, so convert the live center and axes.
-    var container = parent
-    while !(container.next is UIViewController), let next = container.superview {
-      if next === window { break }
-      container = next
-    }
-    let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-    let center = view.convert(middle, to: container)
-    let x = view.convert(CGPoint(x: middle.x + 1, y: middle.y), to: container)
-    let y = view.convert(CGPoint(x: middle.x, y: middle.y + 1), to: container)
-    let transform = CGAffineTransform(
-      a: x.x - center.x, b: x.y - center.y, c: y.x - center.x, d: y.y - center.y, tx: 0, ty: 0)
-    let determinant = transform.a * transform.d - transform.b * transform.c
-    guard determinant.isFinite, determinant != 0 else { return nil }
-    let target = UIDragPreviewTarget(container: container, center: center, transform: transform)
     let parameters = UIDragPreviewParameters()
     let style = LinkLiftStyle(offer)
     let (rect, radius) =
@@ -164,26 +135,18 @@ extension LinkOffer {
       }
     }
     let provider = NSItemProvider()
-    if let document {
-      for type in document.types {
-        provider.registerDataRepresentation(
-          forTypeIdentifier: type.identifier, visibility: .all
-        ) { done in
+    let fallback = document == nil ? html : Data()
+    for type in document?.types ?? (fallback.isEmpty ? [] : [.html]) {
+      provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) {
+        [document] done in
+        if let document {
           DispatchQueue.global(qos: .userInitiated).async {
-            if let data = document.render(type) {
-              done(data, nil)
-            } else {
-              done(nil, CocoaError(.fileWriteUnknown))
-            }
+            let data = document.render(type)
+            done(data, data == nil ? CocoaError(.fileWriteUnknown) : nil)
           }
-          return nil
+        } else {
+          done(fallback, nil)
         }
-      }
-    } else if !html.isEmpty {
-      provider.registerDataRepresentation(
-        forTypeIdentifier: UTType.html.identifier, visibility: .all
-      ) { [html] done in
-        done(html, nil)
         return nil
       }
     }

@@ -420,16 +420,32 @@ mod tests {
 
     #[test]
     fn nested_arguments_do_not_multiply_field_lookups() {
-        for (ty, literal) in [("number", "0"), (r#"enum<"a", "b">"#, r#""a""#)] {
+        let members = r#"enum<"a", "b">"#;
+        let calls = r#"some([X].append("a").slice(0))"#;
+        for (ty, literal, bound, input) in [
+            ("number", "0", "", "some([X, 0])"),
+            (members, r#""a""#, "", r#"some([X, "a"])"#),
+            (members, r#""a""#, "", calls),
+            (members, r#""a""#, "2", calls),
+            (
+                members,
+                r#""a""#,
+                "2",
+                r#"first([sortBy([X, "a"], x => x, "desc")])"#,
+            ),
+        ] {
             let arg = (0..6).fold(String::from("r.value"), |x, _| {
-                format!("read(some([{x}, {literal}]))")
+                format!("read({})", input.replace('X', &x))
             });
-            let src = format!("type Row = {{ value: {ty} }}\nfn read(xs: option<{ty}[]>) -> {ty} = {literal}\nfn run(r: Row) -> {ty} = {arg}\n");
+            let src = format!("type Row = {{ value: {ty} }}\nfn read(xs: option<{ty}[{bound}]>) -> {ty} = {literal}\nfn run(r: Row) -> {ty} = {arg}\n");
             let file = contract_syntax::parse(&src).unwrap();
             RECORD_FIELD_WORK.set(0);
             crate::check_declarations(&file, None).unwrap();
             let work = RECORD_FIELD_WORK.get();
-            assert!(work <= 2, "{work} field lookups for {ty}");
+            assert!(
+                work <= 2,
+                "{work} field lookups for {ty}[{bound}] in {input}"
+            );
         }
     }
 

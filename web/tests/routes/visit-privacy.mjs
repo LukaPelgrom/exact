@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
+import {once} from '../support/differential.mjs';
 
 export async function privacyHistoryPage(engine, source) {
   const {suiteBrowser}=await import('../../../tools/browser/launch.mjs');
@@ -572,7 +573,7 @@ async function replacementPresentation(context, kind) {
   assert.deepEqual(page.errors(),[]);
 }
 
-const awaitedReplacement = "another writer's replacement of an entry";
+const replacedEntry = "another writer's replacement of an entry";
 
 async function publicationWriter(context, archived, seed) {
   const {page, frame, toolbar, server, site, root, mode}=context;
@@ -755,10 +756,7 @@ async function replacedCapture(context) {
   const entry=await page.evaluate('navigation.currentEntry.key');
   await page.evaluate(`(async()=>{
     matrix.node('refuse').focus({preventScroll:true});
-    matrix.replacing=true;
-    try {
-      await navigation.navigate('#kept',{history:'replace',state:navigation.currentEntry.getState()}).finished;
-    } finally {matrix.replacing=false;}
+    await navigation.navigate('#kept',{history:'replace',state:navigation.currentEntry.getState()}).finished;
     document.activeElement.blur();
   })()`);
   assert.deepEqual(await page.evaluate("[navigation.currentEntry.key,location.hash,document.activeElement===document.body]"),
@@ -768,7 +766,7 @@ async function replacedCapture(context) {
   await frame(page);
   assert.deepEqual(page.errors(),[]);
   assert.equal(await page.evaluate('navigation.currentEntry.key'),entry,'Back returns to the replaced entry');
-  assert.equal(await page.evaluate('document.activeElement.dataset.testid'),'inside',awaitedReplacement);
+  assert.equal(await page.evaluate('document.activeElement.dataset.testid'),'inside',replacedEntry);
 }
 
 async function compactRowPath({page, frame, toolbar}) {
@@ -816,13 +814,18 @@ async function recapturedPaths(context) {
   await typedRow(context,'stack');
   await click(page,'inside');
   await toolbar(page,-1);
-  assert.ok((await page.evaluate('matrix.savedPaths()?.focus'))?.some(key=>key.includes(rowKeyValue)),
+  const [home,detail]=await page.evaluate('navigation.entries().map(e=>e.key)');
+  assert.deepEqual(await page.evaluate('matrix.captureKeys()'),[home,detail],'Back keeps both captures');
+  assert.ok((await page.evaluate('matrix.savedFocus()'))?.some(key=>key.includes(rowKeyValue)),
     'the entry remembers the first private focus');
+  const scans=await page.evaluate('matrix.enumerations');
   await page.evaluate("matrix.node('public').focus({preventScroll:true});matrix.node('public').click()");
+  assert.equal(await page.evaluate('matrix.enumerations'),scans,'a push does not scan history');
+  assert.deepEqual(await page.evaluate('matrix.captureKeys()'),[home],'disposal releases only the old Forward capture');
   const saved=await page.evaluate('navigation.entries()[0].getState().focus');
   assert.ok(saved.length,'the second departure saves a public path');
   await toolbar(page,-1);
-  assert.deepEqual(await page.evaluate('matrix.savedPaths()?.focus'),saved,'a second capture keeps the public path in memory and state');
+  assert.deepEqual(await page.evaluate('matrix.savedFocus()'),saved,'a second capture keeps the public path in memory and state');
   assert.equal(await page.evaluate('document.activeElement.dataset.testid'),'public','Back restores the second focus');
   await excludesPaths(page,'after recapture');
   assert.deepEqual(page.errors(),[]);
@@ -1277,12 +1280,16 @@ export function visitPrivacyTests(test, run, record, attachProbe, deadline) {
     test(`history commits saved path scope unversioned reader seed/${mode}`,()=>assert.rejects(
       ()=>run(context=>unversionedReload(context,{seed:true}),mode,writerOptions),
       error=>error.code==='ERR_ASSERTION'&&error.message.split('\n',1)[0]==='the unversioned writer does not adopt the saved router'),deadline);
-    const replacedOptions={fixture:'private-paths-stack'};
-    record(replacedCapture,mode,replacedOptions,`presentation record replacement without capture/${mode}`);
-    test(`history commits presentation record replacement without capture seed/${mode}`,()=>run(replacedCapture,mode,{
-      ...replacedOptions,
-      seed:html=>attachProbe(html,'const node=document.activeElement,focus=routePath(node);','if(matrix.replacing)return;',true),
-    }),deadline);
+    const stackOptions={fixture:'private-paths-stack'};
+    record(replacedCapture,mode,stackOptions,`presentation record replacement without capture/${mode}`);
+    test(`history commits presentation record replacement without capture seed/${mode}`,()=>assert.rejects(
+      ()=>run(replacedCapture,mode,{...stackOptions,
+        seed:html=>once(html,"if(e.navigationType!=='replace'||!e.destination.sameDocument)routeCapture(e);","routeCapture(e);"),
+      }),error=>error.code==='ERR_ASSERTION'&&error.message.split('\n',1)[0]===replacedEntry),deadline);
+    const checkPath=(label,journey,seed,assertion,options=stackOptions)=>test(`history commits recorded private paths ${label}/${mode}`,()=>{
+      const attempt=()=>run(journey,mode,{seed,...options});
+      return assertion ? assert.rejects(attempt,error=>error.code==='ERR_ASSERTION'&&error.message.split('\n',1)[0]===assertion) : attempt();
+    },deadline);
     const refusalOptions={fixture:'private-paths-focus'};
     for(const [prior,label,assertion] of [
       [true,'refused capture','a refused capture keeps the earlier focus'],
@@ -1291,9 +1298,7 @@ export function visitPrivacyTests(test, run, record, attachProbe, deadline) {
       const journey=context=>refusedCapture(context,prior);
       record(journey,mode,refusalOptions,`recorded private paths ${label}/${mode}`);
       const seed=html=>attachProbe(html,'if(prior)captures.set(key,prior);else captures.delete(key);','throw error;',true);
-      test(`history commits recorded private paths ${label} seed/${mode}`,()=>assert.rejects(
-        ()=>run(journey,mode,{...refusalOptions,seed}),
-        error=>error.code==='ERR_ASSERTION'&&error.message.split('\n',1)[0]===assertion),deadline);
+      checkPath(`${label} seed`,journey,seed,assertion,refusalOptions);
     }
     if(mode==='dev') {
       const count=html=>countCapture(attachProbe,html);
@@ -1314,35 +1319,26 @@ export function visitPrivacyTests(test, run, record, attachProbe, deadline) {
     for (const [label,fixture,journey,options] of pathJourneys) for (const engine of engines) {
       record(journey,mode,{fixture:`private-paths-${fixture}`,engine,...options},`recorded private paths ${[label,engine,mode].filter(Boolean).join('/')}`);
     }
-    const pathsProbe = html => attachProbe(html,'const captures=new Map();',
-      'matrix.savedPaths=()=>captures.get(historyEntry().key);');
-    const checkPath=(label,journey,fixture,seed,assertion,options={})=>test(`history commits recorded private paths ${label}/${mode}`,()=>{
-      const attempt=()=>run(journey,mode,{fixture:`private-paths-${fixture}`,seed,...options});
-      return assertion ? assert.rejects(attempt,error=>error.code==='ERR_ASSERTION'&&error.message.split('\n',1)[0]===assertion) : attempt();
-    },deadline);
-    for (const [label, journey, fixture, probe, seed, assertion] of [
-      ['bracket text',bracketRecordedPath,'stack',undefined,
-        html=>attachProbe(html,'function publicPath(path){',
-          String.raw`if(Array.isArray(path))path=path.map(key=>typeof key==='string'?key.replace(/"(?:[^"\\]|\\.)*"/g,'""'):key);`),
-        'recorded paths exclude the typed key after a router key with bracket text departs'],
-      ['second capture',recapturedPaths,'stack',pathsProbe,
-        html=>attachProbe(html,'captures.set(key,{...prior,...fields});',
-          'if(fields.focus&&publicPath(fields.focus))delete captures.get(key).focus;'),
-        'a second capture keeps the public path in memory and state'],
-    ]) {
-      checkPath(`new ${label}`,journey,fixture,probe);
-      checkPath(`${label} seed`,journey,fixture,html=>seed(probe?probe(html):html),assertion);
-    }
-    record(refusedRecordedPaths,mode,{fixture:'private-paths-stack'},`recorded private paths refusal and abort/${mode}`);
+    checkPath('new bracket text',bracketRecordedPath);
+    checkPath('bracket text seed',bracketRecordedPath,html=>attachProbe(html,'function publicPath(path){',
+      String.raw`if(Array.isArray(path))path=path.map(key=>typeof key==='string'?key.replace(/"(?:[^"\\]|\\.)*"/g,'""'):key);`),
+      'recorded paths exclude the typed key after a router key with bracket text departs');
+    const pathsProbe=html=>attachProbe(html,'const captures=new Map();',`
+      matrix.savedFocus=()=>captures.get(historyEntry().key)?.focus;
+      matrix.captureKeys=()=>[...captures.keys()];`);
+    for(const engine of engines) checkPath(engine?`second capture/${engine}`:'new second capture',
+      recapturedPaths,pathsProbe,undefined,{...stackOptions,engine});
+    checkPath('second capture seed',recapturedPaths,html=>attachProbe(pathsProbe(html),'captures.set(key,{...prior,...fields});',
+      'if(fields.focus&&publicPath(fields.focus))delete captures.get(key).focus;'),
+      'a second capture keeps the public path in memory and state');
+    checkPath('disposal seed',recapturedPaths,html=>attachProbe(pathsProbe(html),'function disposePaths(){','return;'),
+      'disposal releases only the old Forward capture');
+    record(refusedRecordedPaths,mode,stackOptions,`recorded private paths refusal and abort/${mode}`);
     record(cachedRecordedPaths,mode,{fixture:'private-paths-stack',cache:true},`recorded private paths cache/${mode}`);
-    checkPath('no memory seed',context=>recordedPaths(context,'focus'),'stack',
+    checkPath('no memory seed',context=>recordedPaths(context,'focus'),
       html=>attachProbe(html,'const entryPaths=()=>','current()||'),'same-document Back restores row focus');
-    const barePrefix=html=>{
-      const parts=html.split(String.raw`^[\w-]*r`);
-      assert.equal(parts.length,2,'one emitted compact path prefix');
-      return parts.join('^r');
-    };
-    checkPath('bare compact prefix seed',compactRowPath,'stack',barePrefix,
+    checkPath('bare compact prefix seed',compactRowPath,
+      html=>once(html,String.raw`^[\w-]*r`,'^r'),
       'recorded paths exclude the typed key after a compact row path departs n12');
     const main = process.env.EXACT_VISIT_MAIN_CASES;
     const legacyStamp = html => attachProbe(stamp(html,'v[0]=read()[0];'),'writing=true;',

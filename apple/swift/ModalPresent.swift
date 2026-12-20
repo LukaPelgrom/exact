@@ -102,17 +102,16 @@ import UIKit
   }
 #endif
 
-/// Configure a newly presented UIKit sheet's detents in ascending order while keeping the
-/// route's first declared detent selected when no runtime override is active.
+/// A runtime override takes precedence over the route's initial height.
 @MainActor func configureSheetDetents(
   _ sheet: UISheetPresentationController,
   overrideDetents: [UISheetPresentationController.Detent]?,
   declared: () -> [UISheetPresentationController.Detent]?,
   declaredInitial: () -> UISheetPresentationController.Detent.Identifier?
 ) {
-  var detents = overrideDetents ?? declared() ?? [.medium(), .large()]
+  guard var detents = overrideDetents ?? declared() else { return }
   var initial = overrideDetents == nil ? declaredInitial() : nil
-  // UIKit requires ascending heights; keep the route's first system detent selected.
+  // UIKit requires ascending heights. Preserve the requested initial height.
   if detents.map(\.identifier) == [.large, .medium] {
     detents.reverse()
     initial = initial ?? .large
@@ -122,21 +121,15 @@ import UIKit
   sheet.prefersGrabberVisible = detents.count > 1
 }
 
-/// Whether `host` can present a modal now: its view is in a window, it is in no presentation
-/// or dismissal, and it presents nothing. Otherwise UIKit declines the presentation and runs no
-/// completion.
+/// UIKit can decline a presentation without running its completion.
 @MainActor func canPresentModal(from host: UIViewController) -> Bool {
   host.viewIfLoaded?.window != nil && !host.isBeingPresented && !host.isBeingDismissed
     && host.presentedViewController == nil
 }
 
-/// Presents `modal` from `host` when `host` can present and `modal` is presented nowhere,
-/// answering whether UIKit took it. Otherwise nothing is presented and `retry` runs once what
-/// blocks it ends: after the transition its coordinator runs, or after `modalRetryDelay` when
-/// one of them is mid-transition without a coordinator that takes the completion. A host
-/// outside a window, or one presenting a controller that is in no transition, schedules
-/// nothing: its caller retries when the host enters a window or the presented controller is
-/// dismissed.
+/// Return true once UIKit accepts the modal. Retry after the transition or, if the
+/// coordinator declines the callback, after a short delay. Outside a transition the
+/// caller retries when the host enters a window or its current modal closes.
 @MainActor func presentModal(
   _ modal: UIViewController, from host: UIViewController,
   animated: Bool = false,
@@ -167,8 +160,7 @@ import UIKit
   return false
 }
 
-/// The modal groups a session presents, in order, each with its navigation controller and
-/// outlet. A group is recorded only once UIKit presents it, above the group before it.
+/// Record each group only when UIKit presents it above the previous one.
 @MainActor final class ModalChain {
   var navigation: [UInt32: UINavigationController] = [:]
   var outlets: [UInt32: UInt32] = [:]
@@ -191,7 +183,6 @@ import UIKit
   private var displaced: [(epoch: UInt64, nav: UINavigationController)] = []
   private var dismissEpoch: UInt64 = 0
 
-  /// The group whose navigation controller is `controller`.
   func group(of controller: UIViewController?) -> UInt32? {
     navigation.first { $0.value === controller }?.key
   }
@@ -215,16 +206,14 @@ import UIKit
     }
   }
 
-  /// Whether `controller` is still owned by a retiring modal waiting for dismissal to settle.
   func holdsRetiringController(_ controller: UIViewController) -> Bool {
     retiring.contains { nav in
       nav.presentingViewController != nil && nav.viewControllers.contains { $0 === controller }
     }
   }
 
-  /// Dismisses `nav` through its presenter once neither `presenter`, `nav`, nor any presented
-  /// controller above `nav` is mid-transition, and recovers if an interactive dismissal is
-  /// cancelled while `shouldProceed()` still holds.
+  /// Wait for the whole presentation chain to settle. Retry a cancelled interactive
+  /// dismissal while shouldProceed() still holds.
   private func dismissWhenReady(
     _ nav: UINavigationController, animated: Bool,
     attemptsLeft: Int = modalRetryLimit,
@@ -318,8 +307,7 @@ import UIKit
       return
     }
     if !animate { beforeSyncDismiss?() }
-    // Its presenter dismisses the group with every controller above it. Asked of the group
-    // while it presents another, UIKit would dismiss only that one and leave the group.
+    // Dismissing through the presenter removes the group as well as its children.
     withAnimationsEnabled(animate) {
       presenter.dismiss(animated: animate) { finishOnce() }
     }
@@ -449,8 +437,7 @@ import UIKit
     }
   }
 
-  /// The recorded groups UIKit presents above `presenter`, in order, up to the first that is
-  /// being dismissed.
+  /// Stop at the first dismissal, even if UIKit still reports higher groups.
   func shown(above presenter: UIViewController?) -> [UInt32] {
     var shown: [UInt32] = []
     var top = presenter?.presentedViewController
@@ -461,16 +448,12 @@ import UIKit
     return shown
   }
 
-  /// Whether a group of `desired` is not yet presented in its place above `presenter`.
   func waiting(_ desired: [UInt32], above presenter: UIViewController?) -> Bool {
     shown(above: presenter) != desired
   }
 
-  /// Presents `desired` in order above `presenter`, each group from the one before it, with
-  /// the navigation controller `make(index, registered)` returns. The first group presented
-  /// out of that order is dismissed, with every group above it, so the order is presented
-  /// once the dismissal ends. A group UIKit does not take is forgotten and waits, with the
-  /// groups after it; `retry` runs when what blocks it ends.
+  /// Keep the matching prefix and dismiss the rest before presenting new groups.
+  /// If UIKit declines a group, retry from that group once the transition ends.
   func present(
     _ desired: [(group: UInt32, outlet: UInt32)], above presenter: UIViewController?,
     animated: Bool = false,

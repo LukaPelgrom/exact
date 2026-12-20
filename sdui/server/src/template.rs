@@ -423,7 +423,7 @@ impl ScreenTemplate {
         let mut nodes = Vec::new();
         let mut presets = StylePresetTable::new();
         let mut slots = NamedSlotMap::new();
-        let mut initial_values = BTreeMap::new();
+        let mut initial_values: Vec<(u16, ScalarValue)> = Vec::new();
 
         for root in &self.roots {
             lower_node(
@@ -446,44 +446,42 @@ impl ScreenTemplate {
                 "reduce node count, string length, or style presets within wire ceilings".into(),
             ),
         };
-        let provisional = try_encode_frame(
-            Profile::FirstParty,
-            &Frame::Skeleton {
-                skeleton_id: 0,
-                version,
-                cells: Vec::new(),
-                tables: Vec::new(),
-                calcs: Vec::new(),
-                series: Vec::new(),
-                nodes: nodes.clone(),
-                style_ir: style_ir.clone(),
-            },
-        )
-        .map_err(map_wire_err)?;
+        let mut skel_frame = Frame::Skeleton {
+            skeleton_id: 0,
+            version,
+            cells: Vec::new(),
+            tables: Vec::new(),
+            calcs: Vec::new(),
+            series: Vec::new(),
+            nodes,
+            style_ir,
+        };
+        let provisional =
+            try_encode_frame(Profile::FirstParty, &skel_frame).map_err(map_wire_err)?;
         let skeleton_id = compute_skeleton_id(&provisional);
-        let init_bytes = try_encode_frame(
-            Profile::FirstParty,
-            &Frame::Init {
-                id: self.screen_id.clone(),
-                title: self.title.clone(),
-                envelope_digest: self.envelope_digest,
-            },
-        )
-        .map_err(map_wire_err)?;
-        let skeleton_bytes = try_encode_frame(
-            Profile::FirstParty,
-            &Frame::Skeleton {
-                skeleton_id,
-                version,
-                cells: Vec::new(),
-                tables: Vec::new(),
-                calcs: Vec::new(),
-                series: Vec::new(),
-                nodes: nodes.clone(),
-                style_ir,
-            },
-        )
-        .map_err(map_wire_err)?;
+        if let Frame::Skeleton {
+            skeleton_id: sid, ..
+        } = &mut skel_frame
+        {
+            *sid = skeleton_id;
+        }
+        let skeleton_bytes =
+            try_encode_frame(Profile::FirstParty, &skel_frame).map_err(map_wire_err)?;
+        let nodes = match skel_frame {
+            Frame::Skeleton { nodes, .. } => nodes,
+            _ => unreachable!(),
+        };
+        let init_frame = Frame::Init {
+            id: self.screen_id.clone(),
+            title: self.title.clone(),
+            envelope_digest: self.envelope_digest,
+        };
+        let init_bytes =
+            try_encode_frame(Profile::FirstParty, &init_frame).map_err(map_wire_err)?;
+        let (screen_id, title) = match init_frame {
+            Frame::Init { id, title, .. } => (id, title),
+            _ => unreachable!(),
+        };
         let done_bytes = try_encode_frame(Profile::FirstParty, &Frame::Done { skeleton_id })
             .map_err(map_wire_err)?;
         // Self-validate emitted skeleton bytes through the canonical X3RS decoder so
@@ -497,8 +495,8 @@ impl ScreenTemplate {
         ]);
 
         Ok(CompiledScreen {
-            screen_id: self.screen_id.clone(),
-            title: self.title.clone(),
+            screen_id,
+            title,
             envelope_digest: self.envelope_digest,
             skeleton_id,
             version,
@@ -534,7 +532,7 @@ fn register_slot(
     name: &str,
     idx: u16,
     initial: ScalarValue,
-    initial_values: &mut BTreeMap<u16, ScalarValue>,
+    initial_values: &mut Vec<(u16, ScalarValue)>,
 ) -> Result<(), TemplateError> {
     if slots.contains_key(name) {
         return Err(TemplateError {
@@ -544,7 +542,8 @@ fn register_slot(
         });
     }
     slots.insert(name.to_owned(), idx);
-    initial_values.insert(idx, initial);
+    debug_assert!(initial_values.last().is_none_or(|&(prev, _)| prev < idx));
+    initial_values.push((idx, initial));
     Ok(())
 }
 
@@ -557,7 +556,7 @@ fn lower_node(
     nodes: &mut Vec<WireNode>,
     presets: &mut StylePresetTable,
     slots: &mut NamedSlotMap,
-    initial_values: &mut BTreeMap<u16, ScalarValue>,
+    initial_values: &mut Vec<(u16, ScalarValue)>,
 ) -> Result<u16, TemplateError> {
     if depth > MAX_DEPTH_FIRST_PARTY {
         return Err(TemplateError {
@@ -855,12 +854,13 @@ pub struct CompiledScreen {
     pub stream_bytes: Vec<u8>,
     pub nodes: Vec<WireNode>,
     pub slots: NamedSlotMap,
-    initial_values: BTreeMap<u16, ScalarValue>,
+    initial_values: Vec<(u16, ScalarValue)>,
 }
 
 impl CompiledScreen {
     /// Emit Rust string constants for every named slot so server handlers catch typos at compile time.
     pub fn generate_rust_slot_constants(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::from("// Generated slot constants from ScreenTemplate.\n");
         let mut used_idents = BTreeSet::new();
         for name in self.slots.keys() {
@@ -886,7 +886,7 @@ impl CompiledScreen {
                     suffix += 1;
                 }
             };
-            out.push_str(&format!("pub const SLOT_{ident}: &str = {name:?};\n"));
+            let _ = writeln!(out, "pub const SLOT_{ident}: &str = {name:?};");
         }
         out
     }
@@ -932,7 +932,7 @@ impl CompiledScreen {
 #[derive(Clone, Debug)]
 pub struct ScreenSession {
     compiled: CompiledScreen,
-    last_values: BTreeMap<u16, ScalarValue>,
+    last_values: Vec<(u16, ScalarValue)>,
     seq: u64,
 }
 
@@ -963,9 +963,23 @@ impl ScreenSession {
         &mut self,
         updates: &[(&str, ScalarValue)],
     ) -> Result<Option<Vec<u8>>, TemplateError> {
-        let mut coalesced: BTreeMap<u16, ScalarValue> = BTreeMap::new();
-        for (name, val) in updates {
-            let Some(&slot_idx) = self.compiled.slots.get(*name) else {
+        // Sort by position and then input order so the last write to a slot wins.
+        let mut small = [(0usize, 0usize); 16];
+        let mut large;
+        let resolved = if updates.len() <= small.len() {
+            &mut small[..updates.len()]
+        } else {
+            large = vec![(0, 0); updates.len()];
+            &mut large[..]
+        };
+        let mut any_changed = false;
+        for (i, (name, val)) in updates.iter().enumerate() {
+            let Some(pos) = self
+                .compiled
+                .slots
+                .get(*name)
+                .and_then(|idx| self.last_values.binary_search_by_key(idx, |&(k, _)| k).ok())
+            else {
                 let suggestion =
                     suggest_closest(name, self.compiled.slots.keys().map(String::as_str));
                 return Err(TemplateError {
@@ -989,13 +1003,24 @@ impl ScreenSession {
                     });
                 }
             }
-            coalesced.insert(slot_idx, val.clone());
+            resolved[i] = (pos, i);
+            any_changed |= self.last_values[pos].1 != *val;
         }
-
+        if !any_changed {
+            return Ok(None);
+        }
+        resolved.sort_unstable();
         let mut patches = Vec::new();
-        for (slot_idx, val) in coalesced {
-            if self.last_values.get(&slot_idx) != Some(&val) {
-                patches.push((slot_idx, val));
+        let mut positions = Vec::new();
+        for (index, &(pos, i)) in resolved.iter().enumerate() {
+            if resolved.get(index + 1).is_some_and(|next| next.0 == pos) {
+                continue;
+            }
+            let (slot, previous) = &self.last_values[pos];
+            let value = &updates[i].1;
+            if value != previous {
+                patches.push((*slot, value.clone()));
+                positions.push(pos);
             }
         }
         if patches.is_empty() {
@@ -1020,21 +1045,20 @@ impl ScreenSession {
                 fix: Some("mint a fresh ScreenSession / channel epoch".into()),
             });
         };
-        let bytes = try_encode_frame(
-            Profile::FirstParty,
-            &Frame::SlotDelta {
-                skeleton_id: self.compiled.skeleton_id,
-                seq: next_seq,
-                patches: patches.clone(),
-            },
-        )
-        .map_err(|e| TemplateError {
+        let frame = Frame::SlotDelta {
+            skeleton_id: self.compiled.skeleton_id,
+            seq: next_seq,
+            patches,
+        };
+        let bytes = try_encode_frame(Profile::FirstParty, &frame).map_err(|e| TemplateError {
             code: "WIRE_LIMIT",
             message: format!("SlotDelta failed checked wire encoding: {e:?}"),
             fix: Some("ensure all slot patches obey wire byte and patch ceilings".into()),
         })?;
-        for (slot_idx, val) in patches {
-            self.last_values.insert(slot_idx, val);
+        if let Frame::SlotDelta { patches, .. } = frame {
+            for (pos, (_, val)) in positions.into_iter().zip(patches) {
+                self.last_values[pos].1 = val;
+            }
         }
         self.seq = next_seq;
         Ok(Some(bytes))
@@ -1044,9 +1068,11 @@ impl ScreenSession {
     /// value differs from the compiled skeleton's initial literal (`LLP 1222.001` D2).
     pub fn checkpoint_deltas(&self) -> Result<Vec<Vec<u8>>, TemplateError> {
         let mut diffs: Vec<(u16, ScalarValue)> = Vec::new();
-        for (&slot_idx, val) in &self.last_values {
-            if self.compiled.initial_values.get(&slot_idx) != Some(val) {
-                diffs.push((slot_idx, val.clone()));
+        for ((slot_idx, val), (_, init_val)) in
+            self.last_values.iter().zip(&self.compiled.initial_values)
+        {
+            if val != init_val {
+                diffs.push((*slot_idx, val.clone()));
             }
         }
         if diffs.is_empty() {
@@ -1068,18 +1094,23 @@ impl ScreenSession {
             })?;
             return Ok(vec![empty]);
         }
-        let chunks: Vec<&[(u16, ScalarValue)]> = diffs.chunks(MAX_SLOT_DELTA_PATCHES).collect();
-        let k = chunks.len() as u64;
-        let base_seq = self.seq.saturating_sub(k).saturating_add(1);
-        let mut out = Vec::with_capacity(chunks.len());
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        let chunk_count = diffs.len().div_ceil(MAX_SLOT_DELTA_PATCHES);
+        let base_seq = self
+            .seq
+            .saturating_sub(chunk_count as u64)
+            .saturating_add(1);
+        let mut out = Vec::with_capacity(chunk_count);
+        let mut iter = diffs.into_iter();
+        for idx in 0..chunk_count {
             let chunk_seq = base_seq.saturating_add(idx as u64).min(self.seq);
+            let patches: Vec<(u16, ScalarValue)> =
+                iter.by_ref().take(MAX_SLOT_DELTA_PATCHES).collect();
             let bytes = try_encode_frame(
                 Profile::FirstParty,
                 &Frame::SlotDelta {
                     skeleton_id: self.compiled.skeleton_id,
                     seq: chunk_seq,
-                    patches: chunk.to_vec(),
+                    patches,
                 },
             )
             .map_err(|e| TemplateError {

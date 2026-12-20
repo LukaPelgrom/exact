@@ -42,6 +42,38 @@ pub(crate) fn from_manifest(
     if !manifest.declared {
         return Ok(());
     }
+    if let Some(name) = manifest.data_actor() {
+        let error = |message: String| {
+            let mut errors = refused("app-manifest", format!("/dataActor: {message}"));
+            errors[0].file = Some(app_root.join("app.json").into());
+            errors
+        };
+        manifest
+            .admit_data_actor(file.collections().is_empty(), true)
+            .map_err(error)?;
+        if plan
+            .routes
+            .iter()
+            .any(|r| r.render == exact_plan::RenderPolicy::Build)
+        {
+            return Err(error("Remove dataActor or use runtime rendering. A session actor cannot run during render=build.".into()));
+        }
+        if manifest.json["background_tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["handler"] == name))
+        {
+            return Err(error(format!(
+                "`{name}` needs a foreground session. Use a separate background handler."
+            )));
+        }
+        if !exact_core_plan::app_source_names(plan).any(|s| s == name)
+            || !app_root.join("app.ts").is_file()
+        {
+            return Err(error(format!(
+                "Declare `{name}` as an app source in Contract and export it from app.ts."
+            )));
+        }
+    }
     if !plan.app_id.is_empty() && plan.app_id != manifest.id {
         return Err(refused(
             "app-identity",

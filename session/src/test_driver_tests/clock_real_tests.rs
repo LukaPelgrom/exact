@@ -65,7 +65,10 @@ fn a_real_clock_step_moves_the_clock_in_slices_while_its_time_passes() {
                 })
                 .collect();
             assert_eq!(slices, [50., 10.]);
-            assert_eq!(crate::cli::clock_time(&seen), 60.);
+            let Answer::Progress(progress) = call(client, Op::Progress)? else {
+                panic!("expected the clock reading");
+            };
+            assert_eq!(progress.now_ms, 60.);
 
             // A wait over a day is refused before the clock moves.
             let refused = run_step(client, &clock("+86400001 real")).unwrap_err();

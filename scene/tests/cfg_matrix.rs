@@ -17,6 +17,36 @@ fn check_target_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn both_scene_packages_track_the_same_generator_relative_to_their_roots() {
+    let out = Command::new(env!("CARGO"))
+        .current_dir(repo_root())
+        .args(["metadata", "--offline", "--no-deps", "--format-version", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let generator = |name: &str| {
+        let package =
+            metadata["packages"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+        let root = Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap();
+        let build = package["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"][0] == "custom-build")
+            .unwrap();
+        let script = fs::canonicalize(build["src_path"].as_str().unwrap()).unwrap();
+        assert!(
+            script.starts_with(root.canonicalize().unwrap()),
+            "{name} can reuse another checkout's build script because {} is outside its package",
+            script.display()
+        );
+        script
+    };
+    assert_eq!(generator("exact-scene"), generator("exact-scene-images"));
+}
+
+#[test]
 fn seeded_exact_canvas_images_without_typography_fails_closed() {
     let root = repo_root();
     let out = Command::new("cargo")
@@ -49,6 +79,30 @@ fn exact_canvas_images_with_typography_compiles_cleanly() {
         "paired exact_canvas_images + exact_typography failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn hosted_ios_scene_catalogues_compile_without_native_tables() {
+    let out = Command::new("cargo")
+        .current_dir(repo_root())
+        .args([
+            "check",
+            "--offline",
+            "--locked",
+            "--lib",
+            "--target",
+            "aarch64-apple-ios",
+            "-p",
+            "exact-scene",
+            "-p",
+            "exact-scene-images",
+            "--target-dir",
+        ])
+        .arg(check_target_dir("ios-hosted"))
+        .env("RUSTFLAGS", "-D warnings")
+        .output()
+        .expect("check hosted iOS scenes");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

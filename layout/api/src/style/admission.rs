@@ -55,7 +55,9 @@ impl BoxStyle {
             }
         }
         if let LengthValue::Keyword(k) = self.flex_basis {
-            return Some(LayoutRefusal::UnlinkedSolver(k.name()));
+            if k != SizeKeyword::Stretch || self.flex_item_keywords.basis().is_some() {
+                return Some(LayoutRefusal::UnlinkedSolver(k.name()));
+            }
         }
         None
     }
@@ -68,7 +70,7 @@ pub(super) enum TextClass {
     Visible,
 }
 
-pub(super) struct StoredText {
+pub(crate) struct StoredText {
     pub(super) bytes: String,
     pub(super) version: TextVersion,
     class: TextClass,
@@ -137,12 +139,20 @@ impl TreeNode {
         (u32::from(old.is_some()), u32::from(refusal.is_some()))
     }
 
+    pub(super) fn apply_refusal(&mut self, refusal: Option<LayoutRefusal>) {
+        let (before, after) = self.replace_refusal(refusal);
+        self.unsupported_boxes = self.unsupported_boxes - before + after;
+    }
+
     // One body for the edits that read it: the count is kept by every edit of the
     // tree and each undo, and a tree with no keyword pays for it in code alone.
     #[inline(never)]
     pub(super) fn keyword_uses(&self) -> KeywordUses {
         let mut uses = self.keyword_children;
-        let authored = u32::from(self.style.flex_item_keywords != FlexItemKeywords::default());
+        let authored = u32::from(
+            self.style.flex_item_keywords != FlexItemKeywords::default()
+                || self.style.flex_basis.is_stretch(),
+        );
         match self.style.display {
             Display::Contents => {
                 uses.unread += authored;

@@ -1,10 +1,14 @@
 //! Lower the current engine's canonical grid syntax to the core solver's track recipes.
 use exact_core::layout_seam::{LayoutDriver, GRID_TRACK_LIMIT};
-use exact_core_layout::templates::{install, Breadth, Track};
+use exact_core_layout::templates::{install, Breadth, Length, Track};
+use exact_kernel_style::style::GridTracks;
 use exact_plan::Plan;
 
 pub fn tracks(text: &str) -> Option<Vec<Track>> {
-    let tracks = exact_kernel_style::style::GridTracks::parse(text)?;
+    recipe(&GridTracks::parse(text)?)
+}
+
+pub(super) fn recipe(tracks: &GridTracks) -> Option<Vec<Track>> {
     if tracks.css() == "none" {
         return Some(Vec::new());
     }
@@ -32,38 +36,42 @@ fn lower(text: &str, result: &mut Vec<Track>, has_auto: &mut bool) -> Option<()>
                     if let Some(args) = function(word, "repeat(") {
                         let (count, inner) = split_top_comma(args)?;
                         let count = count.trim();
+                        let base = result.len();
+                        let mut nested = true;
                         if matches!(count, "auto-fill" | "auto-fit") {
                             if *has_auto {
                                 return None;
                             }
                             *has_auto = true;
-                            let mut group = Vec::new();
-                            let mut nested = true;
-                            lower(inner.trim(), &mut group, &mut nested)?;
-                            if group.is_empty() || group.len() > free {
+                            lower(inner.trim(), result, &mut nested)?;
+                            if result.len() == base {
                                 return None;
                             }
                             let fit = count == "auto-fit";
-                            for t in group {
-                                let wrapped = match (fit, t) {
+                            for t in &mut result[base..] {
+                                *t = match (fit, *t) {
                                     (false, Track::Size(b)) => Track::AutoFill(b, None),
                                     (false, Track::MinMax(lo, hi)) => Track::AutoFill(lo, Some(hi)),
                                     (true, Track::Size(b)) => Track::AutoFit(b, None),
                                     (true, Track::MinMax(lo, hi)) => Track::AutoFit(lo, Some(hi)),
                                     _ => return None,
                                 };
-                                result.push(wrapped);
                             }
                         } else {
                             let count = count.parse::<usize>().ok()?;
-                            let mut group = Vec::new();
-                            let mut nested = true;
-                            lower(inner.trim(), &mut group, &mut nested)?;
-                            if count.checked_mul(group.len())? > free {
-                                return None;
-                            }
-                            for _ in 0..count {
-                                result.extend_from_slice(&group);
+                            lower(inner.trim(), result, &mut nested)?;
+                            let group_len = result.len() - base;
+                            if count == 0 {
+                                result.truncate(base);
+                            } else {
+                                let extra = (count - 1).checked_mul(group_len)?;
+                                if extra > GRID_TRACK_LIMIT - result.len() {
+                                    return None;
+                                }
+                                result.reserve(extra);
+                                for _ in 1..count {
+                                    result.extend_from_within(base..base + group_len);
+                                }
                             }
                         }
                     } else {
@@ -111,6 +119,20 @@ fn track(word: &str) -> Option<Track> {
 }
 
 fn breadth(word: &str) -> Option<Breadth> {
+    if let Some(args) = function(word, "min(") {
+        let (a, b) = split_top_comma(args)?;
+        let length = |w: &str| match simple_breadth(w.trim())? {
+            Breadth::Px(n) => Some(Length::LengthPx(n)),
+            Breadth::Rem(n) => Some(Length::LengthRem(n)),
+            Breadth::Percent(n) => Some(Length::LengthPercent(n)),
+            _ => None,
+        };
+        return Some(Breadth::Min(length(a)?, length(b)?));
+    }
+    simple_breadth(word)
+}
+
+fn simple_breadth(word: &str) -> Option<Breadth> {
     let word = function(word, "calc(").map_or(word, str::trim);
     let number = |word: &str| {
         word.parse::<f32>()
@@ -137,14 +159,28 @@ fn breadth(word: &str) -> Option<Breadth> {
     })
 }
 
+#[test]
+fn grid_tracks_refuse_math_outside_two_length_min() {
+    for word in [
+        "min(100%, 140px, 5rem)",
+        "min(100%, max(25%, 140px))",
+        "calc(min(100%, 140px) + 1px)",
+        "max(100%, 140px)",
+        "clamp(80px, 100%, 140px)",
+    ] {
+        let template = GridTracks::parse(word).unwrap();
+        assert!(recipe(&template).is_none(), "{word}");
+    }
+}
+
 pub const LINK: super::GridLink = super::GridLink {
     guard_in_scope: Some(super::grid_guard_in_scope::<true>),
-    configure,
+    configure: |p, d| configure_with(p, d, install),
     columns: |p, b| super::grid_column_count::<true>(p, b, |word| tracks(word).map(|t| t.len())),
 };
 
 pub const TERMINAL_LINK: super::GridLink = super::GridLink {
-    configure: configure_terminal,
+    configure: |p, d| configure_with(p, d, exact_core_layout::terminal::install_grid_templates),
     ..LINK
 };
 
@@ -156,36 +192,19 @@ fn configure_with(
         std::collections::BTreeMap<u32, Vec<Track>>,
     ) -> Result<Box<dyn LayoutDriver>, String>,
 ) -> Result<Box<dyn LayoutDriver>, String> {
-    let rows = plan
-        .bindings
-        .iter()
-        .filter(|b| {
-            b.kind == exact_plan::BindingKind::Style
-                && b.id == exact_kernel_style::StyleId::GridTemplateColumns as u16
-        })
-        .flat_map(|b| super::grid_templates::<true>(plan, &b))
-        .map(|(id, word)| {
-            let tracks = tracks(word).ok_or("unsupported grid-template-columns value")?;
-            Ok((id, tracks))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
+    let mut rows = std::collections::BTreeMap::new();
+    for b in plan.bindings.iter().filter(|b| {
+        b.kind == exact_plan::BindingKind::Style
+            && b.id == exact_kernel_style::StyleId::GridTemplateColumns as u16
+    }) {
+        for (id, word) in super::grid_templates::<true>(plan, &b) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(id) {
+                slot.insert(tracks(word).ok_or("unsupported grid-template-columns value")?);
+            }
+        }
+    }
     if rows.is_empty() {
         return Ok(driver);
     }
     installer(driver, rows)
-}
-
-fn configure(plan: &Plan, driver: Box<dyn LayoutDriver>) -> Result<Box<dyn LayoutDriver>, String> {
-    configure_with(plan, driver, install)
-}
-
-fn configure_terminal(
-    plan: &Plan,
-    driver: Box<dyn LayoutDriver>,
-) -> Result<Box<dyn LayoutDriver>, String> {
-    configure_with(
-        plan,
-        driver,
-        exact_core_layout::terminal::install_grid_templates,
-    )
 }

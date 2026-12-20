@@ -493,7 +493,7 @@ fn open_reports_the_frame_refusal() {
         refused["findings"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("navigationScroll `content` names 2 nodes"),
+            .contains("navigationScroll `content` names multiple nodes in its route"),
         "{refused}"
     );
     assert_eq!(requests()["result"], before["result"]);
@@ -616,7 +616,7 @@ fn tempfile_app(name: &str, contract: &str) -> Fixture {
     std::fs::write(app.0.join("app.contract"), contract).unwrap();
     std::fs::write(
         app.0.join("app.json"),
-        format!(r#"{{"name":"Fixture","app":{{"id":"{name}","name":"Fixture"}}}}"#),
+        format!(r#"{{"name":"Fixture","app":{{"id":"org.exact.{name}","name":"Fixture"}}}}"#),
     )
     .unwrap();
     app

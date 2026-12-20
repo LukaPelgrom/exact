@@ -12,6 +12,7 @@ name = "exact"
 path = "src/main.rs"
 
 [dependencies]
+exact-android-tool = { path = "../android/tool" }
 exact-linux-api = { path = "../host/linux/api", features = ["transfers","account","script","providers","query-clock","activity-compiler","signed-updates","signed-live","page-activities"] }
 tempfile = "3"
 png = "0.18"

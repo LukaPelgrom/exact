@@ -6761,6 +6761,258 @@
    "same": true,
    "absent": true,
    "inherited": true
+  },
+  "text_shadow=\"none\"": {
+   "generated": "position:relative;display:flex;text-shadow:none;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "text_shadow=\"1px 2px 3px #555555\"": {
+   "generated": "position:relative;display:flex;text-shadow:1px 2px 3px #555555ff;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "text_shadow=\"0px 0px 4px red\"": {
+   "generated": "position:relative;display:flex;text-shadow:0px 0px 4px #ff0000ff;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "text_shadow=\"-1px 2px\"": {
+   "generated": "position:relative;display:flex;text-shadow:-1px 2px 0px currentcolor;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "text_shadow=\"1px 2px 3px light-dark(#555555, #aaaaaa)\"": {
+   "generated": "position:relative;display:flex;text-shadow:1px 2px 3px light-dark(#555555ff, #aaaaaaff);",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "text_shadow=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": true
+  },
+  "font_variation_settings=\"normal\"": {
+   "generated": "position:relative;display:flex;font-variation-settings:normal;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_variation_settings=\"'wght' 500\"": {
+   "generated": "position:relative;display:flex;font-variation-settings:\"wght\" 500;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_variation_settings=\"'a\\\"bc' 25\"": {
+   "generated": "position:relative;display:flex;font-variation-settings:\"a\\\"bc\" 25;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_variation_settings=\"'wdth' 80, 'wght' 300\"": {
+   "generated": "position:relative;display:flex;font-variation-settings:\"wdth\" 80, \"wght\" 300;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_variation_settings=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": true
+  },
+  "font_feature_settings=\"normal\"": {
+   "generated": "position:relative;display:flex;font-feature-settings:normal;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_feature_settings=\"'liga' 0\"": {
+   "generated": "position:relative;display:flex;font-feature-settings:\"liga\" 0;",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_feature_settings=\"'tnum', 'smcp'\"": {
+   "generated": "position:relative;display:flex;font-feature-settings:\"tnum\", \"smcp\";",
+   "same": true,
+   "absent": false,
+   "inherited": true
+  },
+  "font_feature_settings=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": true
+  },
+  "animation_timeline=\"auto\"": {
+   "generated": "position:relative;display:flex;animation-timeline:auto;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_timeline=\"--feed\"": {
+   "generated": "position:relative;display:flex;animation-timeline:--feed;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_timeline=\"scroll()\"": {
+   "generated": "position:relative;display:flex;animation-timeline:scroll();",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_timeline=\"scroll(root x)\"": {
+   "generated": "position:relative;display:flex;animation-timeline:scroll(root x);",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_timeline=\"view()\"": {
+   "generated": "position:relative;display:flex;animation-timeline:view();",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_timeline=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
+  },
+  "animation_range=\"normal\"": {
+   "generated": "position:relative;display:flex;animation-range:normal;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_range=\"10% 50%\"": {
+   "generated": "position:relative;display:flex;animation-range:10% 50%;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_range=\"10px 200px\"": {
+   "generated": "position:relative;display:flex;animation-range:10px 200px;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_range=\"entry 10% exit 80%\"": {
+   "generated": "position:relative;display:flex;animation-range:entry 10% exit 80%;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "animation_range=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
+  },
+  "timeline_scope=\"none\"": {
+   "generated": "position:relative;display:flex;timeline-scope:none;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "timeline_scope=\"all\"": {
+   "generated": "position:relative;display:flex;timeline-scope:all;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "timeline_scope=\"--feed\"": {
+   "generated": "position:relative;display:flex;timeline-scope:--feed;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "timeline_scope=\"--a, --b\"": {
+   "generated": "position:relative;display:flex;timeline-scope:--a, --b;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "timeline_scope=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
+  },
+  "scroll_timeline_name=\"none\"": {
+   "generated": "position:relative;display:flex;scroll-timeline-name:none;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "scroll_timeline_name=\"--feed\"": {
+   "generated": "position:relative;display:flex;scroll-timeline-name:--feed;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "scroll_timeline_name=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
+  },
+  "view_timeline_name=\"none\"": {
+   "generated": "position:relative;display:flex;view-timeline-name:none;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_name=\"--feed\"": {
+   "generated": "position:relative;display:flex;view-timeline-name:--feed;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_name=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
+  },
+  "view_timeline_inset=\"auto\"": {
+   "generated": "position:relative;display:flex;view-timeline-inset:auto;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_inset=\"10px\"": {
+   "generated": "position:relative;display:flex;view-timeline-inset:10px;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_inset=\"10% auto\"": {
+   "generated": "position:relative;display:flex;view-timeline-inset:10% auto;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_inset=\"auto 20px\"": {
+   "generated": "position:relative;display:flex;view-timeline-inset:auto 20px;",
+   "same": true,
+   "absent": false,
+   "inherited": false
+  },
+  "view_timeline_inset=<absent>": {
+   "generated": "position:relative;display:flex;",
+   "same": true,
+   "absent": true,
+   "inherited": false
   }
  }
 }

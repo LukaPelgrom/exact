@@ -3,22 +3,27 @@
 
 use super::*;
 
-/// A token tree's tokens: each name (a group's `$root` the group's) and its
-/// token object.
-pub(super) fn flatten(tree: &Value, prefix: &str, out: &mut Vec<(String, Value)>) {
+/// A token tree's tokens: each name (a group's `$root` the group's) and a
+/// borrowed reference to its token object.
+pub(super) fn flatten<'a>(tree: &'a Value, prefix: &str, out: &mut Vec<(String, &'a Value)>) {
     let Some(obj) = tree.as_object() else { return };
     if obj.contains_key("$value") {
-        out.push((prefix.to_string(), tree.clone()));
+        out.push((prefix.to_string(), tree));
         return;
     }
     for (k, v) in obj {
-        let name = match (k.as_str(), prefix) {
-            ("$root", _) => prefix.to_string(),
+        match (k.as_str(), prefix) {
+            ("$root", _) => flatten(v, prefix, out),
             (k, _) if k.starts_with('$') => continue,
-            (k, "") => k.to_string(),
-            (k, p) => format!("{p}.{k}"),
-        };
-        flatten(v, &name, out);
+            (k, "") => flatten(v, k, out),
+            (k, p) => {
+                let mut name = String::with_capacity(p.len() + 1 + k.len());
+                name.push_str(p);
+                name.push('.');
+                name.push_str(k);
+                flatten(v, &name, out);
+            }
+        }
     }
 }
 
@@ -27,11 +32,11 @@ pub(super) fn flatten(tree: &Value, prefix: &str, out: &mut Vec<(String, Value)>
 /// Resolver Module says. A reference elsewhere, a cycle, or a document
 /// whose references multiply past one import's work is refused, charged
 /// before each tree is copied.
-pub(super) fn source_tokens(
-    doc: &Value,
-    src: &Value,
+pub(super) fn source_tokens<'a>(
+    doc: &'a Value,
+    src: &'a Value,
     depth: usize,
-    out: &mut Vec<(String, Value)>,
+    out: &mut Vec<(String, &'a Value)>,
 ) -> Result<(), String> {
     if depth > 16 {
         return Err("references nest too deep".into());
@@ -62,9 +67,9 @@ pub(super) fn source_tokens(
 
 /// Each context's tokens by name, from a document's `mode` modifier, a
 /// later source after an earlier.
-pub(crate) type ByContext = std::collections::BTreeMap<String, Vec<(String, Value)>>;
+pub(crate) type ByContext<'a> = std::collections::BTreeMap<&'a str, Vec<(String, &'a Value)>>;
 
-pub(super) fn tokens_by_context(doc: &Value) -> Result<ByContext, String> {
+pub(super) fn tokens_by_context(doc: &Value) -> Result<ByContext<'_>, String> {
     let mut out = ByContext::new();
     for (context, srcs) in doc["modifiers"]["mode"]["contexts"]
         .as_object()
@@ -75,7 +80,7 @@ pub(super) fn tokens_by_context(doc: &Value) -> Result<ByContext, String> {
         for src in srcs.as_array().into_iter().flatten() {
             source_tokens(doc, src, 0, &mut all).map_err(|e| format!("`{context}`: {e}"))?;
         }
-        out.insert(context.clone(), all);
+        out.insert(context.as_str(), all);
     }
     Ok(out)
 }

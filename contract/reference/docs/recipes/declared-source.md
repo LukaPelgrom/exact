@@ -34,31 +34,47 @@ component Now
 - **The answer** is the JSON at `pointer` (`/data/items/0`), read field by field: other
   fields are left out, an absent `option` is `none`, anything else missing is `shape`.
   Rename in a `derive`.
-- **A failure** is a TypeScript `fetch`'s: `offline`, `timeout`, `refused`; `error` for a
-  status outside 200–299.
+- **A failure** can be `offline`, `timeout` or `refused`. Only successful replies use `pointer`.
 
-## GraphQL, with a token the data module keeps
+## Read a refusal code
+
+If your server returns `{"status":"error","error":"not_available"}` on HTTP 409,
+add `refusal "error"` to the source. Both `failure(x).code` and `failure(x).reason`
+then read `"not_available"`. Set the line on an `api` to share it. A source can
+override it with another field or clear it with `refusal none`. Clear the
+default on event streams because they never read an error body. Omit
+`refusal` on `remote X3RS` sources, which stream binary frames.
+
+A nonempty top-level string `reason` always wins, even when `error` holds a
+message. Exact ignores nested values, empty strings and other JSON types.
+If neither field supplies a code, `code` is `"error"` and `reason` is `""`.
+
+## GraphQL through your backend
+
+Replace `https://api.example.com/graphql` with your backend's endpoint.
+The backend keeps the provider token and adds the `Authorization` header
+when it sends the query upstream. Allow only the query and repositories
+the caller may read. The app needs no account or secret grant for this
+public lookup.
 
 ```contract
 type Repo = {
   name: string,
 }
 
-source repo(owner: string, name: string) -> Repo
-  url "https://api.github.com/graphql"
-  header "Authorization" "Bearer {secret:github.token}"
+source repo(owner: string, name: string) -> Repo:
+  url "https://api.example.com/graphql"
   graphql "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }"
   pointer "/data/repository"
 
-component App
+component App:
   resource r = repo("example", "project") as shape Repo else empty()
-  view
+  view:
     text r.name testId="repo"
 ```
 
-A reply's `errors` fail it with `error` (`extensions.code` is `failure(r).reason`). The
-secret needs `secret.keep github.token` in `app.ts`'s grants; while it is absent nothing
-is sent (`refused`). A `send` takes `method "POST"` and `body json`.
+A reply's `errors` fail it with `error` (`extensions.code` is `failure(r).reason`).
+A `send` takes `method "POST"` and `body json`.
 
 To show a proposed value while a write is in flight, use a Contract `derive`
 such as `derive shown = pending(saved) ? proposed : item`. A mutation that

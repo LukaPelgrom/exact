@@ -716,6 +716,21 @@ fn receipt_ids_remain_unique_across_retention_limit_for_independent_streaks() {
     assert_eq!(second["explained"], false);
 }
 
+fn audit_diff_count(dir: &Path, cfg: &Path) -> Option<usize> {
+    let out = run_bin(dir, cfg, &["feedback", "audit", "--json"], &[]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diff = json["result"]["data"]["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "diff-check");
+    assert_eq!(out.status.success(), diff.is_none(), "{json}");
+    let desc = diff?["description"].as_str().unwrap();
+    let rest = desc.strip_prefix("local diff (").unwrap();
+    let (count, _) = rest.split_once(" file(s) changed").unwrap();
+    Some(count.parse().unwrap())
+}
+
 #[test]
 fn git_status_parser_counts_one_char_unstaged_same_suffix_staged_and_renamed_paths() {
     let tmp = tempfile::tempdir().unwrap();
@@ -734,29 +749,16 @@ fn git_status_parser_counts_one_char_unstaged_same_suffix_staged_and_renamed_pat
         .status
         .success());
 
-    let diff_count = |dir: &Path| -> Option<usize> {
-        let out = run_bin(dir, &cfg, &["feedback", "audit", "--json"], &[]);
-        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let desc = json["result"]["data"]["receipts"]
-            .as_array()?
-            .iter()
-            .find(|r| r["id"] == "diff-check")?["description"]
-            .as_str()?;
-        let rest = desc.strip_prefix("local diff (")?;
-        let count_str = rest.split_once(" file(s) changed")?.0;
-        count_str.parse().ok()
-    };
-
-    assert_eq!(diff_count(dir), None);
+    assert_eq!(audit_diff_count(dir, &cfg), None);
 
     // 1. One-character unstaged edit (` M a`).
     fs::write(dir.join("a"), "v2\n").unwrap();
-    assert_eq!(diff_count(dir), Some(1));
+    assert_eq!(audit_diff_count(dir, &cfg), Some(1));
 
     // 2. Two distinct unstaged files sharing the same suffix (` M xa`, ` M ya`).
     fs::write(dir.join("xa"), "v2\n").unwrap();
     fs::write(dir.join("ya"), "v2\n").unwrap();
-    assert_eq!(diff_count(dir), Some(3));
+    assert_eq!(audit_diff_count(dir, &cfg), Some(3));
 
     // 3. Index-only staged change (`M  staged.txt`).
     fs::write(dir.join("staged.txt"), "v2\n").unwrap();
@@ -766,7 +768,7 @@ fn git_status_parser_counts_one_char_unstaged_same_suffix_staged_and_renamed_pat
         .status()
         .unwrap()
         .success());
-    assert_eq!(diff_count(dir), Some(4));
+    assert_eq!(audit_diff_count(dir, &cfg), Some(4));
 
     // 4. Staged rename with spaces (`R  new name.txt\0old name.txt\0`) must count as 1 file, not 2.
     assert!(Command::new("git")
@@ -775,7 +777,33 @@ fn git_status_parser_counts_one_char_unstaged_same_suffix_staged_and_renamed_pat
         .status()
         .unwrap()
         .success());
-    assert_eq!(diff_count(dir), Some(5));
+    assert_eq!(audit_diff_count(dir, &cfg), Some(5));
+}
+
+#[test]
+fn audit_ignores_its_own_records_when_the_app_is_below_the_repository_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let repo = tmp.path().join("repo");
+    let app = repo.join("apps/shop");
+    fs::create_dir_all(&app).unwrap();
+    init_git_repo(&repo);
+    // Keep the records visible even if a global ignore file excludes them.
+    fs::write(app.join(".gitignore"), "!.exact3/\n!.exact3/**\n").unwrap();
+    fs::write(app.join("a"), "v1\n").unwrap();
+    commit_all(&repo, "seed");
+    assert!(run_bin(&app, &cfg, &["feedback", "begin"], &[])
+        .status
+        .success());
+
+    assert_eq!(audit_diff_count(&app, &cfg), None);
+    commit_all(&repo, "records");
+    assert_eq!(audit_diff_count(&app, &cfg), None);
+
+    fs::write(app.join("a"), "v2\n").unwrap();
+    assert_eq!(audit_diff_count(&app, &cfg), Some(1));
+    commit_all(&repo, "edit");
+    assert_eq!(audit_diff_count(&app, &cfg), Some(1));
 }
 
 /// Puts a `curl` on the returned PATH that records each URL in `$CURL_URLS` and accepts the diary,
@@ -1069,4 +1097,23 @@ fn note_carries_the_selected_command_revision_and_redacted_repro() {
     assert_eq!(data["items"][2]["receiptRef"], "audit-fixture");
     assert_eq!(data["items"][2]["detail"]["command"]["id"], id);
     assert!(data["commands"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_session_id_does_not_start_a_diary_outside_a_project() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_exact"))
+        .current_dir(dir.path())
+        .args(["check", "missing.contract", "--json"])
+        .env("EXACT3_FEEDBACK_CONFIG_DIR", dir.path().join("config"))
+        .env_remove("EXACT3_FEEDBACK")
+        .env("EXACT3_FEEDBACK_SESSION", OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!dir.path().join(".exact3").exists());
 }

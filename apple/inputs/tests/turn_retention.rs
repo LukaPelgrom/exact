@@ -69,6 +69,49 @@ fn mounted_press(source: &str) -> (SelectedSession, Target) {
     (session, target)
 }
 
+fn refused_press(session: &mut SelectedSession, target: Target, captured: bool) -> &str {
+    let shown = session.engine().unwrap().engine.shown_identity();
+    let raw = (session as *mut SelectedSession).cast();
+    press(raw, &shown, &target);
+    if captured {
+        let mut ran = false;
+        assert!(!unsafe { captured::both::run_shown(raw, &mut ran) } && ran);
+    } else {
+        assert!(!unsafe { exact_session_run(raw) });
+    }
+    assert!(session.take().is_none());
+    std::str::from_utf8(session.error_output()).unwrap()
+}
+
+#[test]
+fn refused_style_names_the_binding_without_its_value() {
+    let (mut session, target) = mounted_press(
+        r#"component App:
+  state shown = false
+  state size = -12345
+  action show:
+    shown = true
+  view:
+    column:
+      button "Open" press=show testId="press"
+      text "Before" line-height="20px" testId="before"
+      if shown:
+        text "Today" line-height=`${size}px` testId="today"
+"#,
+    );
+    for captured in [true, false] {
+        let error = refused_press(&mut session, target, captured);
+        assert!(
+            error.contains("line-height") && error.contains("today"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("12345") && !error.contains("before"),
+            "{error}"
+        );
+    }
+}
+
 // Exercise the same exports as the captured host, including catalogue builds.
 fn commands(session: &mut SelectedSession, ack: Option<Acknowledgement>) -> Vec<(u32, u32)> {
     use captured::both::{
@@ -458,4 +501,41 @@ fn keeping_survives_a_field_verdict_and_a_refused_acknowledgement() {
     let turns = session.engine().unwrap().turns(0);
     assert_eq!(turns.len() as u64, first + 3);
     assert_eq!(turns[0].index, 0);
+}
+
+#[test]
+fn a_refused_arm_reports_the_interval_and_keeps_the_live_deadline() {
+    let source = r#"component App:
+  state delay = 250
+  action invalid:
+    delay = 1.5
+  action stop:
+    delay = 0
+  task retry when delay > 0 key=delay:
+    after(delay, stop)
+  view:
+    button "Fraction" press=invalid testId="press"
+"#;
+    for captured in [true, false] {
+        let (mut session, target) = mounted_press(source);
+        let clock = fixture_clock(&mut session, 100.);
+        let raw = (&mut session as *mut SelectedSession).cast();
+        let before = deadline(raw, clock.get()).unwrap().0;
+        let error = refused_press(&mut session, target, captured);
+        assert!(
+            error.contains("TaskInterval") && error.contains("whole"),
+            "{error}"
+        );
+
+        // Recording a refused turn retires the wake token. The deadline stays put.
+        let raw = (&mut session as *mut SelectedSession).cast();
+        let after = deadline(raw, clock.get()).unwrap().0;
+        assert_eq!(after.time.at_ms, before.time.at_ms);
+        assert_eq!(after.time.at_ms, 250.);
+        clock.set(after.time.at_ms);
+        let mut ran = false;
+        assert!(unsafe { fire(raw, &before, clock.get(), &mut ran) } && !ran);
+        assert!(unsafe { fire(raw, &after, clock.get(), &mut ran) } && ran);
+        assert!(deadline(raw, clock.get()).is_none());
+    }
 }

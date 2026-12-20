@@ -2,7 +2,7 @@
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
-use crate::sides::Diff;
+use crate::sides::DiffEncode;
 use crate::snapshot::IdMap;
 use crate::*;
 use alloc::borrow::Cow;
@@ -104,16 +104,20 @@ impl Producer {
         if !self.based() {
             return Err("publish_delta needs an acknowledged base with nothing in flight".into());
         }
-        let mut row_count = 0usize;
-        struct Count<'a>(&'a Sides, &'a mut usize);
-        impl Visit for Count<'_> {
-            fn side<S: Side>(&mut self) {
-                *self.1 += S::of(self.0).len();
+        if items.is_empty() && removals.is_empty() {
+            struct AnySide<'a>(&'a Sides, bool);
+            impl Visit for AnySide<'_> {
+                fn side<S: Side>(&mut self) {
+                    if !self.1 && !S::of(self.0).is_empty() {
+                        self.1 = true;
+                    }
+                }
             }
-        }
-        each_side(&mut Count(rows, &mut row_count));
-        if items.is_empty() && row_count == 0 && removals.is_empty() {
-            return Ok(None);
+            let mut any = AnySide(rows, false);
+            each_side(&mut any);
+            if !any.1 {
+                return Ok(None);
+            }
         }
         let base = self.acknowledged.as_ref().map_or(0, |(r, _)| *r);
         let revision = (self.revision.checked_add(1))
@@ -160,7 +164,7 @@ impl Producer {
     }
 
     /// Publish an already-constructed incremental delta directly against the acknowledged base
-    /// without rebuilding full-scene `placed()` maps (`LLP 1250.003` D1).
+    /// without rebuilding full-scene placement indexes (`LLP 1250.003` D1).
     /// Callers may invoke `attach_replaces` on the encoded revision before applying it to `walked`
     /// and pass `next_tables` produced only after encoding and validation succeed.
     pub fn publish_delta_with<F, T>(
@@ -283,15 +287,22 @@ impl Producer {
                             .ok_or("supply the last projection for this walk")?,
                     )),
                 };
-                if let Some((base, _)) = held.filter(|(_, t)| *t == tables.as_ref()) {
-                    // Composition can hide an edit. Even without a revision the
-                    // caller replaces its projection, so keep any displayed overlay.
-                    self.acknowledged = Some((base, retained(tables)));
-                    self.out = None;
-                } else {
-                    let made = self.make(held, &tables)?;
-                    self.revision = made.header.revision;
-                    self.out = Some((self.revision, retained(tables), Some(made)));
+                match self.make_if_changed(held, &tables)? {
+                    None => {
+                        let (base, _) = held.expect("an unchanged walk has an acknowledged base");
+                        // Composition can hide an edit. Even without a revision the
+                        // caller replaces its projection, so keep any displayed overlay.
+                        self.acknowledged = Some((base, retained(tables)));
+                        self.out = None;
+                    }
+                    Some(mut made) => {
+                        self.revision = self
+                            .revision
+                            .checked_add(1)
+                            .ok_or("revision sequence exhausted; restart the session")?;
+                        made.header.revision = self.revision;
+                        self.out = Some((self.revision, retained(tables), Some(made)));
+                    }
                 }
             }
         }
@@ -323,46 +334,485 @@ impl Producer {
     }
 
     /// A revision of `tables`: whole until one is acknowledged, else a change against the
-    /// acknowledged revision. Either carries each node and row created or changed against
-    /// what the consumer holds (nothing, for a whole snapshot), each node whose parent
-    /// changed, each key removed, and the roots.
-    fn make(&self, held: Option<(u64, &Tables)>, tables: &Tables) -> Refused<Revision> {
-        let revision = (self.revision.checked_add(1))
-            .ok_or("revision sequence exhausted; restart the session")?;
+    /// acknowledged revision, or `None` when nothing changed. Either carries each node and row
+    /// created or changed against what the consumer holds (nothing, for a whole snapshot),
+    /// each node whose parent changed, each key removed, and the roots.
+    fn make_if_changed(
+        &self,
+        held: Option<(u64, &Tables)>,
+        tables: &Tables,
+    ) -> Refused<Option<Revision>> {
         let (session, generation, schema) = (self.session, self.generation, SCHEMA);
         let base = held.map_or(0, |(n, _)| n);
         let whole = u32::from(held.is_none());
-        let header =
-            Header { session, revision, base, schema, generation, whole, ..<_>::default() };
+        let header = Header { session, base, schema, generation, whole, ..<_>::default() };
         let Some((_, last)) = held else {
-            let items: Vec<_> = tables.items.iter().collect();
-            return encode(header, &tables.roots, &items, &tables.sides, Vec::new());
+            return encode_iter(
+                header,
+                &tables.roots,
+                tables.items.iter(),
+                &tables.sides,
+                Vec::new(),
+            )
+            .map(Some);
         };
-        let (old, new) = (placed(last), placed(tables));
-        let gone = |i: &&Item| {
-            new.get(&i.node.node).is_none_or(|n| n.0.node.generation != i.node.generation)
-        };
-        let gone: Vec<&Item> = last.items.iter().filter(gone).collect();
-        let wiped: Ids = gone.iter().map(|i| i.node.node).collect();
-        let removals =
-            gone.iter().map(|i| Removal { key: i.node.key(), table: Table::Node as u32 });
-        let upserts: Vec<&Item> = tables
-            .items
-            .iter()
-            .filter(|i| old.get(&i.node.node) != new.get(&i.node.node))
-            .collect();
-        let (old, new, rows) = (&last.sides, &tables.sides, Sides::default());
-        let mut diff = Diff { old, new, wiped: &wiped, rows, removals: removals.collect() };
-        each_side(&mut diff);
-        encode(header, &tables.roots, &upserts, &diff.rows, diff.removals)
+        Revision::encode_diff(header, last, tables, diff_items_fast(last, tables)?)
     }
 }
 
-/// Each node's record and parent, by id.
-fn placed(t: &Tables) -> IdMap<u32, (&Item, Option<u32>)> {
-    let parents = t.items.iter().flat_map(|i| i.children.iter().map(|&c| (c, i.node.node)));
-    let parents: IdMap<u32, u32> = parents.collect();
-    t.items.iter().map(|i| (i.node.node, (i, parents.get(&i.node.node).copied()))).collect()
+impl Revision {
+    /// Compare the engine's complete projections. Every changed tree sends
+    /// its roots, even when a reorder leaves all node records in place.
+    #[doc(hidden)]
+    pub fn compared(header: Header, last: &Tables, tables: &Tables) -> Refused<Option<Self>> {
+        if cfg!(exact_text_root) {
+            // Only the frame can change after publishing a literal leaf.
+            return (last.items != tables.items)
+                .then(|| encode_nodes_only(header, &tables.roots, tables.items.iter(), Vec::new()))
+                .transpose();
+        }
+        if last == tables {
+            return Ok(None);
+        }
+        Self::encode_diff(header, last, tables, Some(diff_items_placed(last, tables)))
+    }
+
+    fn encode_diff(
+        header: Header,
+        last: &Tables,
+        tables: &Tables,
+        tree_diff: Option<ItemDiff<'_>>,
+    ) -> Refused<Option<Self>> {
+        let same_tree = tree_diff.is_none();
+        let mut rev = match tree_diff {
+            None => Revision { header, ..Revision::default() },
+            Some((upserts, removals)) => {
+                encode_nodes_only(header, &tables.roots, upserts.iter().copied(), removals)?
+            }
+        };
+        // Preserve removal order on the wire. Only the membership index needs sorting.
+        let wiped_runs = sides::Runs::from_removals(&rev.removals);
+        let mut diff = DiffEncode {
+            old: &last.sides,
+            new: &tables.sides,
+            wiped_runs: wiped_runs.as_slice(),
+            revision: &mut rev,
+            result: Ok(()),
+        };
+        each_side(&mut diff);
+        diff.result?;
+        if same_tree {
+            if rev.header.tables == 0 {
+                return Ok(None);
+            }
+            rev.header.roots = len32(tables.roots.len())?;
+            rev.children.extend_from_slice(&tables.roots);
+        }
+        Ok(Some(rev))
+    }
+}
+
+type ItemDiff<'a> = (Vec<&'a Item>, Vec<Removal>);
+
+/// Omit the tree only when both the roots and the walk are unchanged.
+fn diff_items_fast<'a>(last: &Tables, tables: &'a Tables) -> Refused<Option<ItemDiff<'a>>> {
+    let (old, new) = (&last.items, &tables.items);
+    let mut prefix = 0;
+    let mut suffix = 0;
+    if last.roots == tables.roots {
+        prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        if prefix == old.len() && prefix == new.len() {
+            return Ok(None);
+        }
+        let (rem_old, rem_new) = (&old[prefix..], &new[prefix..]);
+        suffix = rem_old.iter().rev().zip(rem_new.iter().rev()).take_while(|(a, b)| a == b).count();
+        if old.len() == new.len() {
+            if let Some(diff) = same_order_field_edits(old, new, prefix, suffix) {
+                return Ok(Some(diff));
+            }
+        }
+        if let Some(diff) = local_edits(old, new, prefix, suffix) {
+            return Ok(Some(diff));
+        }
+    }
+    diff_items(last, tables, prefix, suffix).map(Some)
+}
+
+/// Fast path for frame/flag updates in place without building full indexes.
+fn same_order_field_edits<'a>(
+    old: &[Item],
+    new: &'a [Item],
+    prefix: usize,
+    suffix: usize,
+) -> Option<ItemDiff<'a>> {
+    let mid_end = old.len() - suffix;
+    let mut upserts = Vec::with_capacity((mid_end - prefix).min(256));
+    let (mut min_id, mut max_id) = (u32::MAX, 0u32);
+    for (before, after) in old[prefix..mid_end].iter().zip(&new[prefix..mid_end]) {
+        if before == after {
+            continue;
+        }
+        if before.node.key() != after.node.key() || before.children != after.children {
+            return None;
+        }
+        let id = after.node.node;
+        min_id = min_id.min(id);
+        max_id = max_id.max(id);
+        upserts.push(after);
+    }
+    // Check the edited ids against one another and against untouched siblings.
+    // For sparse ids prefer the general diff over a bitmap of the whole span.
+    let words = (max_id - min_id) as usize / 64 + 1;
+    let mut stack = [0u64; 64];
+    let mut heap;
+    let bits = if words <= stack.len() {
+        &mut stack[..words]
+    } else if words <= upserts.len() {
+        heap = vec![0; words];
+        &mut heap[..]
+    } else {
+        return None;
+    };
+    for item in &upserts {
+        let off = (item.node.node - min_id) as usize;
+        let bit = 1u64 << (off % 64);
+        let word = &mut bits[off / 64];
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
+    }
+    let mut seen = 0;
+    for item in new {
+        let id = item.node.node;
+        if (min_id..=max_id).contains(&id) {
+            let off = (id - min_id) as usize;
+            if bits[off / 64] & (1u64 << (off % 64)) != 0 {
+                seen += 1;
+            }
+        }
+    }
+    (seen == upserts.len()).then_some((upserts, Vec::new()))
+}
+
+/// Avoid both indexes for field edits and a single insertion or deletion in
+/// preorder. A changed edge to a retained child can be a move. Let the indexed
+/// diff find its old and new parents, even if the child's own record is equal.
+fn local_edits<'a>(
+    old: &[Item],
+    new: &'a [Item],
+    prefix: usize,
+    suffix: usize,
+) -> Option<ItemDiff<'a>> {
+    const LIMIT: usize = 16;
+    if old.len().abs_diff(new.len()) > LIMIT {
+        return None;
+    }
+    let (a, b) = (&old[prefix..], &new[prefix..]);
+    let common = a.len().min(b.len()) - suffix;
+    let removed = &a[common..a.len() - suffix];
+    let inserted = &b[common..b.len() - suffix];
+    let extra = if removed.is_empty() { inserted } else { removed };
+    let mut ids = [0; LIMIT];
+    let mut count = 0;
+    let (mut min_id, mut max_id) = (u32::MAX, 0u32);
+    let mut record = |id| {
+        if count == LIMIT || ids[..count].contains(&id) {
+            return None;
+        }
+        ids[count] = id;
+        count += 1;
+        min_id = min_id.min(id);
+        max_id = max_id.max(id);
+        Some(())
+    };
+    let retained = |id: &u32| !extra.iter().any(|i| i.node.node == *id);
+    for item in extra {
+        record(item.node.node)?;
+        if item.children.iter().any(retained) {
+            return None;
+        }
+    }
+    let mut upserts = Vec::new();
+    for (before, after) in a[..common].iter().zip(&b[..common]) {
+        if before == after {
+            continue;
+        }
+        if before.node.key() != after.node.key() {
+            return None;
+        }
+        record(after.node.node)?;
+        if before.children != after.children {
+            let (left, right) = stripped_diff_slices(&before.children, &after.children);
+            if left.iter().chain(right).any(retained) {
+                return None;
+            }
+        }
+        upserts.push(after);
+    }
+    // The longer walk includes every touched id. An extra occurrence outside
+    // the edit needs the same duplicate handling as a whole comparison.
+    let longer = if old.len() > new.len() { old } else { new };
+    if longer
+        .iter()
+        .filter(|i| {
+            let id = i.node.node;
+            id >= min_id && id <= max_id && ids[..count].contains(&id)
+        })
+        .count()
+        != count
+    {
+        return None;
+    }
+    upserts.extend(inserted);
+    let removals = removed.iter().map(|i| Removal::new(i.node.key(), Table::Node as u32)).collect();
+    Some((upserts, removals))
+}
+
+#[inline]
+fn stripped_diff_slices<'a>(old: &'a [u32], new: &'a [u32]) -> (&'a [u32], &'a [u32]) {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let old = &old[prefix..];
+    let new = &new[prefix..];
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    (&old[..old.len() - suffix], &new[..new.len() - suffix])
+}
+
+/// Compact lookup from node id to slice index during `diff_items`.
+enum OldIndex {
+    Dense { base: u32, slots: Vec<u32> },
+    Sparse(IdMap<u32, u32>),
+}
+
+impl OldIndex {
+    const MISSING: u32 = u32::MAX;
+
+    fn build(items: &[Item]) -> Option<(Self, u32, u32)> {
+        if items.is_empty() {
+            return Some((Self::Dense { base: 0, slots: Vec::new() }, u32::MAX, 0));
+        }
+        let (mut min_id, mut max_id) = (u32::MAX, 0u32);
+        for item in items {
+            let id = item.node.node;
+            min_id = min_id.min(id);
+            max_id = max_id.max(id);
+        }
+        let span = (max_id - min_id) as usize;
+        if span <= items.len().saturating_mul(4).saturating_add(64) {
+            let mut slots = vec![Self::MISSING; span + 1];
+            for (idx, item) in items.iter().enumerate() {
+                let slot = &mut slots[(item.node.node - min_id) as usize];
+                if *slot != Self::MISSING {
+                    return None;
+                }
+                *slot = idx as u32;
+            }
+            return Some((Self::Dense { base: min_id, slots }, min_id, max_id));
+        }
+        let mut map = IdMap::<u32, u32>::default();
+        #[cfg(not(exact_core_no_std))]
+        map.reserve(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            if map.insert(item.node.node, idx as u32).is_some() {
+                return None;
+            }
+        }
+        Some((Self::Sparse(map), min_id, max_id))
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<u32> {
+        match self {
+            Self::Dense { base, slots } => {
+                let off = id.checked_sub(*base)? as usize;
+                let idx = *slots.get(off)?;
+                (idx != Self::MISSING).then_some(idx)
+            }
+            Self::Sparse(map) => map.get(&id).copied(),
+        }
+    }
+}
+
+/// Compute node upserts and removals in walk order.
+fn diff_items<'a>(
+    last: &Tables,
+    tables: &'a Tables,
+    prefix: usize,
+    suffix: usize,
+) -> Refused<ItemDiff<'a>> {
+    const MISSING: u32 = u32::MAX;
+    const CHILD_DIFF: u32 = 1 << 31;
+    const INDEX_MASK: u32 = !CHILD_DIFF;
+
+    let old_mid = &last.items[prefix..last.items.len() - suffix];
+    let new_mid = &tables.items[prefix..tables.items.len() - suffix];
+
+    // The top bit marks a changed child list. Leave the all-ones value for missing nodes.
+    if old_mid.len() > INDEX_MASK as usize || new_mid.len() > MISSING as usize {
+        return Ok(diff_items_placed(last, tables));
+    }
+
+    let Some((old_idx, mut mid_min, mut mid_max)) = OldIndex::build(old_mid) else {
+        return Ok(diff_items_placed(last, tables));
+    };
+    let mut new_for_old = vec![MISSING; old_mid.len()];
+    let mut fresh_idx = IdMap::<u32, ()>::default();
+    let mut old_for_new = Vec::with_capacity(new_mid.len());
+    for (idx, item) in new_mid.iter().enumerate() {
+        let id = item.node.node;
+        if let Some(oi) = old_idx.get(id) {
+            let slot = &mut new_for_old[oi as usize];
+            if *slot != MISSING {
+                return Err(format!("node {id} has two records in one revision"));
+            }
+            *slot = idx as u32;
+            old_for_new.push(oi);
+        } else {
+            mid_min = mid_min.min(id);
+            mid_max = mid_max.max(id);
+            #[cfg(not(exact_core_no_std))]
+            if fresh_idx.is_empty() {
+                fresh_idx.reserve(new_mid.len().saturating_sub(old_mid.len()).max(64));
+            }
+            if fresh_idx.insert(id, ()).is_some() {
+                return Err(format!("node {id} has two records in one revision"));
+            }
+            old_for_new.push(MISSING);
+        }
+    }
+    let has_fresh = !fresh_idx.is_empty();
+    // A held child outside the middle survives in one of the equal runs.
+    let survives = |id| old_idx.get(id).is_none_or(|oi| new_for_old[oi as usize] != MISSING);
+    let retained = |id| !has_fresh || !fresh_idx.contains_key(&id);
+    let mut removals = Vec::with_capacity(old_mid.len().saturating_sub(new_mid.len()));
+    let mut parent_diff = IdMap::<u32, (Option<u32>, Option<u32>)>::default();
+    for (oi, old_item) in old_mid.iter().enumerate() {
+        let id = old_item.node.node;
+        let ni = new_for_old[oi];
+        if ni != MISSING && new_mid[ni as usize].node.generation == old_item.node.generation {
+            let new_item = &new_mid[ni as usize];
+            if old_item.children != new_item.children {
+                old_for_new[ni as usize] |= CHILD_DIFF;
+                let (old_c, new_c) = stripped_diff_slices(&old_item.children, &new_item.children);
+                for &c in old_c {
+                    if survives(c) {
+                        parent_diff.entry(c).or_default().0 = Some(id);
+                    }
+                }
+                for &c in new_c {
+                    if retained(c) {
+                        parent_diff.entry(c).or_default().1 = Some(id);
+                    }
+                }
+            }
+        } else {
+            removals.push(Removal { key: old_item.node.key(), table: Table::Node as u32 });
+            for &c in &old_item.children {
+                if survives(c) {
+                    parent_diff.entry(c).or_default().0 = Some(id);
+                }
+            }
+        }
+    }
+    for (ni, new_item) in new_mid.iter().enumerate() {
+        let oi = old_for_new[ni];
+        let is_fresh = oi == MISSING
+            || old_mid[(oi & INDEX_MASK) as usize].node.generation != new_item.node.generation;
+        if is_fresh {
+            for &c in &new_item.children {
+                if retained(c) {
+                    parent_diff.entry(c).or_default().1 = Some(new_item.node.node);
+                }
+            }
+        }
+    }
+    let moved =
+        |id| !parent_diff.is_empty() && parent_diff.get(&id).is_some_and(|&(op, np)| op != np);
+    // An equal record can still have a changed parent. Emit it in walk order
+    // without rebuilding the index for the entire scene.
+    let outer = |items: &'a [Item], upserts: &mut Vec<&'a Item>| -> Refusal {
+        for item in items {
+            let id = item.node.node;
+            if (mid_min..=mid_max).contains(&id) && (old_idx.get(id).is_some() || !retained(id)) {
+                return Err(format!("node {id} has two records in one revision"));
+            }
+            if moved(id) {
+                upserts.push(item);
+            }
+        }
+        Ok(())
+    };
+    let mut upserts = Vec::with_capacity(new_mid.len().min(removals.len() + 64));
+    outer(&tables.items[..prefix], &mut upserts)?;
+    for (ni, new_item) in new_mid.iter().enumerate() {
+        let packed = old_for_new[ni];
+        let changed = packed == MISSING
+            || (packed & CHILD_DIFF) != 0
+            || old_mid[(packed & INDEX_MASK) as usize].node != new_item.node
+            || moved(new_item.node.node);
+        if changed {
+            upserts.push(new_item);
+        }
+    }
+    outer(&tables.items[tables.items.len() - suffix..], &mut upserts)?;
+    Ok((upserts, removals))
+}
+
+fn diff_items_placed<'a>(last: &Tables, tables: &'a Tables) -> ItemDiff<'a> {
+    let (old, new) = (Placed::of(last), Placed::of(tables));
+    let removals = last
+        .items
+        .iter()
+        .filter(|i| new.get(i.node.node).is_none_or(|n| n.0.node.generation != i.node.generation))
+        .map(|i| Removal { key: i.node.key(), table: Table::Node as u32 })
+        .collect();
+    let upserts: Vec<&Item> =
+        tables.items.iter().filter(|i| old.get(i.node.node) != new.get(i.node.node)).collect();
+    (upserts, removals)
+}
+
+/// Each node's record and parent, indexed densely when ids stay compact.
+enum Placed<'a> {
+    Dense(Vec<Option<(&'a Item, Option<u32>)>>),
+    Sparse(alloc::collections::BTreeMap<u32, (&'a Item, Option<u32>)>),
+}
+
+impl<'a> Placed<'a> {
+    fn of(t: &'a Tables) -> Self {
+        let max_id = t.items.iter().map(|i| i.node.node as usize).max().unwrap_or(0);
+        if max_id <= t.items.len().saturating_mul(4).saturating_add(64) {
+            let mut slots = vec![None; max_id + 1];
+            for item in &t.items {
+                slots[item.node.node as usize] = Some((item, None));
+            }
+            for item in &t.items {
+                for &child in &item.children {
+                    if let Some(Some((_, parent))) = slots.get_mut(child as usize) {
+                        *parent = Some(item.node.node);
+                    }
+                }
+            }
+            return Self::Dense(slots);
+        }
+        let mut placed: alloc::collections::BTreeMap<_, _> =
+            t.items.iter().map(|i| (i.node.node, (i, None))).collect();
+        for item in &t.items {
+            for child in &item.children {
+                if let Some((_, parent)) = placed.get_mut(child) {
+                    *parent = Some(item.node.node);
+                }
+            }
+        }
+        Self::Sparse(placed)
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<(&'a Item, Option<u32>)> {
+        match self {
+            Self::Dense(slots) => slots.get(id as usize).copied().flatten(),
+            Self::Sparse(map) => map.get(&id).copied(),
+        }
+    }
 }
 
 impl Producer {

@@ -30,7 +30,7 @@ impl NumberParts {
             NumberStyle::Currency { .. } => "currency",
         };
         Self {
-            parts: Vec::new(),
+            parts: Vec::with_capacity(8),
             current,
         }
     }

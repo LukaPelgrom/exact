@@ -217,7 +217,18 @@ impl Installed {
         let roles = std::rc::Rc::as_ptr(&self.roles);
         // Nothing to take back on a thread that is ending (a session its
         // thread-locals drop).
-        let _ = INSTALLED.try_with(|i| i.borrow_mut().retain(|w| !std::ptr::eq(w.as_ptr(), roles)));
+        let _ = INSTALLED.try_with(|i| {
+            let mut list = i.borrow_mut();
+            list.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), roles));
+            if list.is_empty() {
+                list.shrink_to_fit();
+            } else {
+                let len = list.len();
+                if list.capacity() > len.saturating_mul(4).max(16) {
+                    list.shrink_to(len.max(8));
+                }
+            }
+        });
     }
 }
 

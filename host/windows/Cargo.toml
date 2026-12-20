@@ -16,7 +16,126 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "exact-files"
+path = "files/main.rs"
+required-features = ["files"]
+bench = false
+
+[[bin]]
+name = "exact-local-chat"
+path = "chat/local.rs"
+required-features = ["local-chat"]
+bench = false
+
+[[bin]]
+name = "exact-chat"
+path = "chat/main.rs"
+required-features = ["chat"]
+bench = false
+
+[[bin]]
+name = "exact-player"
+path = "player/main.rs"
+required-features = ["player"]
+bench = false
+
+[[bin]]
+name = "exact-sheet"
+path = "sheet/main.rs"
+required-features = ["sheet"]
+bench = false
+
 [features]
+local-chat = ["system-theme", "directwrite", "dep:contract", "local-form"]
+local-form = ["fields", "loopback", "display/loopback-post"]
+loopback = ["display/loopback", "dep:serde_json"]
+system-theme = ["windows/UI_ViewManagement", "windows-sys/Win32_Graphics_Dwm"]
+fields = [
+    "clipboard-paste",
+    "dep:exact-windows-editor",
+    "dep:exact-windows-password",
+    "dep:windows-core",
+    "windows/Win32_Globalization",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Diagnostics_Debug",
+    "windows/Win32_System_LibraryLoader",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Accessibility",
+    "windows/Win32_UI_HiDpi",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_TextServices",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+field-markdown = ["fields", "exact-windows-editor/markdown"]
+player = [
+    "system-theme",
+    "list-seek",
+    "windows-sys/Win32_System_SystemServices",
+    "display/desktop-audio",
+    "directwrite",
+    "dep:contract",
+    "dep:getrandom",
+    "windows/Win32_Storage_FileSystem",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_Shell_Common",
+    "windows/Win32_UI_WindowsAndMessaging",
+    "windows/Win32_System_WinRT",
+    "windows/Media_Core",
+    "windows/Media_Playback",
+    "windows/Graphics_DirectX_Direct3D11",
+    "windows/Win32_System_WinRT_Direct3D11",
+    "windows/Storage_Streams",
+    "windows/Foundation",
+]
+clipboard-write = ["windows/Win32_System_DataExchange", "windows/Win32_System_Memory", "windows/Win32_System_Ole"]
+clipboard-paste = ["clipboard-write"]
+copy-text = ["clipboard-write", "display/copy-output", "dep:serde_json"]
+script = ["display/script-worker"]
+text-export = [
+    "copy-text",
+    "display/text-export",
+    "dep:tempfile",
+    "windows/Win32_System_Com",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_Shell_Common",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+sheet = ["fields", "script-file", "list-seek", "text-export"]
+list-seek = ["display/list-seek"]
+shortcut-menu = ["display/shortcut-menu"]
+chat = ["fields", "script-file", "list-seek", "text-export", "embedded-pictures"]
+embedded-pictures = ["picture-preview", "dep:base64"]
+picture-preview = ["dep:exact-linux-api", "dep:getrandom", "dep:image"]
+script-file = [
+    "system-theme",
+    "copy-text",
+    "script",
+    "directwrite",
+    "dep:contract",
+    "dep:exact-js-ts-build",
+    "windows/Win32_UI_WindowsAndMessaging",
+    "windows/Win32_Storage_FileSystem",
+]
+folder-drop = ["windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
+files = [
+    "folder-drop",
+    "picture-preview",
+    "system-theme",
+    "fields",
+    "shortcut-menu",
+    "list-seek",
+    "copy-text",
+    "directwrite",
+    "dep:contract",
+    "dep:exact-fs",
+    "dep:exact-grants",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_Shell_Common",
+    "windows/Win32_UI_WindowsAndMessaging",
+    "windows/Win32_Storage_FileSystem",
+]
 directwrite = [
     "dep:windows-numerics",
     "windows/Win32_Graphics_DirectWrite",
@@ -27,16 +146,31 @@ warp = ["dep:windows"]
 quads = ["warp", "windows/Win32_Graphics_Direct3D_Fxc"]
 
 [dependencies]
+base64 = { version = "0.23", optional = true }
+exact-linux-api = { path = "../linux/api", optional = true }
+image = { version = "0.25.10", default-features = false, optional = true }
+exact-windows-editor = { path = "editor", optional = true }
+serde_json = { version = "1", optional = true }
+exact-fs = { path = "../../fs", optional = true }
+exact-grants = { path = "../../grants", optional = true }
+getrandom = { version = "0.4", optional = true }
 display = { package = "exact-linux", path = "../linux" }
 exact-plan = { path = "../../plan" }
 exact-scene = { path = "../../scene" }
 exact-core-link = { path = "../../engine/core-link" }
 exact-core-plan = { path = "../../engine/core-plan" }
 
+[build-dependencies]
+contract = { path = "../../contract/cli", optional = true }
+exact-js-ts-build = { path = "../../js/ts-build", optional = true }
+
 [target.'cfg(windows)'.build-dependencies]
 windows = { version = "0.62.2", optional = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
 
 [target.'cfg(windows)'.dependencies]
+tempfile = { version = "3", optional = true }
+exact-windows-password = { path = "password", optional = true }
+windows-core = { version = "0.62.2", optional = true }
 windows-numerics = { version = "0.3.1", optional = true }
 windows = { version = "0.62.2", optional = true, features = [
     "Win32_Foundation",
@@ -60,7 +194,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+png = "0.18"
+exact-js-ibex-compile = { path = "../../js/ibex-compile" }
 contract = { path = "../../contract/cli" }
+tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
 exact-windows-editor = { path = "editor" }

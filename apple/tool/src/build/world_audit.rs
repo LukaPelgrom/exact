@@ -98,10 +98,7 @@ pub(super) fn asset_bundle_filename(index: usize) -> String {
     format!("world-{index}.assets")
 }
 
-/// Resolves whether a world package opts into build-owned multi-family asset
-/// packaging (`[package.metadata.exact.world] assets = true`, LLP 1226.001 D3).
-/// Worlds without it add zero asset bytes.
-pub(super) fn world_requires_assets(crate_dir: &Path, package: &str) -> Result<bool> {
+fn read_world_manifest(crate_dir: &Path, package: &str) -> Result<toml::Value> {
     let manifest_path = crate_dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest_path).map_err(|e| {
         format!(
@@ -109,12 +106,20 @@ pub(super) fn world_requires_assets(crate_dir: &Path, package: &str) -> Result<b
             manifest_path.display()
         )
     })?;
-    let doc: toml::Value = toml::from_str(&text).map_err(|e| {
+    toml::from_str(&text).map_err(|e| {
         format!(
             "cannot parse world manifest {} for {package}: {e}",
             manifest_path.display()
         )
-    })?;
+        .into()
+    })
+}
+
+/// Resolves whether a world package opts into build-owned multi-family asset
+/// packaging (`[package.metadata.exact.world] assets = true`, LLP 1226.001 D3).
+/// Worlds without it add zero asset bytes.
+pub(super) fn world_requires_assets(crate_dir: &Path, package: &str) -> Result<bool> {
+    let doc = read_world_manifest(crate_dir, package)?;
     let flag = doc
         .get("package")
         .and_then(|p| p.get("metadata"))
@@ -150,7 +155,7 @@ pub(super) fn merged_encoded_rustflags(
     rustflags_env: Option<&str>,
     extra: &[&str],
 ) -> String {
-    const SEP: char = '\u{1f}';
+    const SEP: &str = "\u{1f}";
     let mut parts: Vec<&str> = Vec::new();
     if let Some(encoded) = encoded_env.filter(|s| !s.is_empty()) {
         parts.extend(encoded.split(SEP).filter(|s| !s.is_empty()));
@@ -158,7 +163,7 @@ pub(super) fn merged_encoded_rustflags(
         parts.extend(plain.split_ascii_whitespace());
     }
     parts.extend(extra.iter().copied().filter(|s| !s.is_empty()));
-    parts.join(&SEP.to_string())
+    parts.join(SEP)
 }
 
 /// Resolves whether a world package requires two-phase Metal shader baking (`Baked`)
@@ -168,19 +173,7 @@ pub(super) fn resolve_renderer_policy(
     crate_dir: &Path,
     package: &str,
 ) -> Result<WorldRendererPolicy> {
-    let manifest_path = crate_dir.join("Cargo.toml");
-    let text = fs::read_to_string(&manifest_path).map_err(|e| {
-        format!(
-            "cannot read world manifest {} for {package}: {e}",
-            manifest_path.display()
-        )
-    })?;
-    let doc: toml::Value = toml::from_str(&text).map_err(|e| {
-        format!(
-            "cannot parse world manifest {} for {package}: {e}",
-            manifest_path.display()
-        )
-    })?;
+    let doc = read_world_manifest(crate_dir, package)?;
 
     let has_bake_example = crate_dir.join("examples/bake_shaders.rs").is_file()
         || doc
@@ -243,60 +236,45 @@ pub(super) fn resolve_renderer_policy(
     }
 }
 
-/// Strips C `/* ... */` and `// ...` comments so mechanical header parsing reads
-/// only live C declarations.
-fn strip_c_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
+/// Skips whitespace and C `/* ... */` / `// ...` comments starting at `pos`.
+fn skip_ws_and_c_comments(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        let rest = &bytes[pos..];
+        match rest {
+            [b'/', b'*', body @ ..] => {
+                let Some(end) = body.windows(2).position(|w| w == b"*/") else {
+                    return bytes.len();
+                };
+                pos += end + 4;
             }
-            i = (i + 2).min(bytes.len());
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            let ch = source[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            [b'/', b'/', ..] => pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()),
+            [b, ..] if b.is_ascii_whitespace() => pos += 1,
+            _ => break,
         }
     }
-    out
+    pos
 }
 
 /// Mechanically derives the exact required Mach-O `_exact_world_*` export set
 /// from `apple/world/include/exact_world.h` (LLP 1225.002 D3, P15).
 pub(super) fn expected_world_exports(header_source: &str) -> Result<BTreeSet<String>> {
-    let clean = strip_c_comments(header_source);
+    let bytes = header_source.as_bytes();
     let mut exports = BTreeSet::new();
-    let needle = "exact_world_";
-    let mut offset = 0;
-    while let Some(rel) = clean[offset..].find(needle) {
-        let start = offset + rel;
-        let preceded_by_ident = start > 0 && clean.as_bytes()[start - 1].is_ascii_alphanumeric()
-            || (start > 0 && clean.as_bytes()[start - 1] == b'_');
-        let mut end = start + needle.len();
-        while end < clean.len() {
-            let b = clean.as_bytes()[end];
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                end += 1;
-            } else {
-                break;
-            }
+    let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        i = skip_ws_and_c_comments(bytes, i);
+        let len = bytes[i..].iter().take_while(|b| ident(b)).count();
+        if len == 0 {
+            i += 1;
+            continue;
         }
-        let after = clean[end..].trim_start();
-        if !preceded_by_ident && end > start + needle.len() && after.starts_with('(') {
-            exports.insert(format!("_{}", &clean[start..end]));
+        let name = &header_source[i..i + len];
+        i = skip_ws_and_c_comments(bytes, i + len);
+        if name.starts_with("exact_world_") && name != "exact_world_" && bytes.get(i) == Some(&b'(')
+        {
+            exports.insert(format!("_{name}"));
         }
-        offset = end;
     }
     if !exports.contains("_exact_world_mount") || !exports.contains("_exact_world_close") {
         return Err(
@@ -360,6 +338,14 @@ pub(super) fn audit_archive_symbols(nm_output: &str) -> Result<usize> {
             continue;
         }
         parsed_count += 1;
+        if forbidden.len() >= 8 {
+            continue;
+        }
+        // Every entry in FORBIDDEN_SYMBOL_PATTERNS contains one of these three anchors.
+        if !(symbol.contains("naga") || symbol.contains("development") || symbol.contains("driver"))
+        {
+            continue;
+        }
         if is_v12_delivery_guard(symbol) {
             continue;
         }
@@ -377,7 +363,6 @@ pub(super) fn audit_archive_symbols(nm_output: &str) -> Result<usize> {
         );
     }
     if !forbidden.is_empty() {
-        forbidden.truncate(8);
         return Err(format!(
             "pre-link world archive contains forbidden symbols (LLP 1225.002 D2): {}",
             forbidden.join("; ")
@@ -389,19 +374,19 @@ pub(super) fn audit_archive_symbols(nm_output: &str) -> Result<usize> {
 
 fn extract_nm_symbol(line: &str) -> &str {
     // Handle `0000000000001234 t exact_game_core::development::event` (preserving spaces inside demangled Rust symbols).
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let first = parts.next().unwrap_or("");
-    if let Some(rest1) = parts.next() {
-        let rest1 = rest1.trim_start();
-        if first.chars().all(|c| c.is_ascii_hexdigit()) {
-            let mut rest_parts = rest1.splitn(2, char::is_whitespace);
-            let ty = rest_parts.next().unwrap_or("");
-            if ty.len() == 1 && ty.as_bytes()[0].is_ascii_alphabetic() {
-                return rest_parts.next().unwrap_or("").trim_start();
-            }
-        } else if first.len() == 1 && first.as_bytes()[0].is_ascii_alphabetic() {
-            return rest1;
+    let bytes = line.as_bytes();
+    let Some(ws1) = bytes.iter().position(u8::is_ascii_whitespace) else {
+        return line;
+    };
+    let first = &line[..ws1];
+    let rest1 = line[ws1..].trim_ascii_start();
+    if first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let rbytes = rest1.as_bytes();
+        if rbytes.len() >= 2 && rbytes[0].is_ascii_alphabetic() && rbytes[1].is_ascii_whitespace() {
+            return rest1[1..].trim_ascii_start();
         }
+    } else if first.len() == 1 && first.as_bytes()[0].is_ascii_alphabetic() {
+        return rest1;
     }
     line
 }
@@ -412,30 +397,30 @@ fn extract_nm_symbol(line: &str) -> &str {
 pub(super) fn find_embedded_ranges(haystack: &[u8], blobs: &[Vec<u8>]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for blob in blobs {
-        if blob.is_empty() || blob.len() > haystack.len() {
+        let n = blob.len();
+        if n == 0 || n > haystack.len() {
             continue;
         }
+        let last = n - 1;
+        let mut shift = [n; 256];
+        for (i, &b) in blob[..last].iter().enumerate() {
+            shift[b as usize] = last - i;
+        }
         let mut start = 0;
-        while start + blob.len() <= haystack.len() {
-            if let Some(rel) = haystack[start..]
-                .windows(blob.len())
-                .position(|w| w == blob.as_slice())
+        while start + n <= haystack.len() {
+            let tail = haystack[start + last];
+            if tail == blob[last]
+                && haystack[start] == blob[0]
+                && haystack[start..start + n] == blob[..]
             {
-                let abs = start + rel;
-                ranges.push(abs..abs + blob.len());
-                start = abs + blob.len();
+                ranges.push(start..start + n);
+                start += n;
             } else {
-                break;
+                start += shift[tail as usize];
             }
         }
     }
     ranges
-}
-
-fn overlaps_any(range: Range<usize>, excluded: &[Range<usize>]) -> bool {
-    excluded
-        .iter()
-        .any(|ex| range.start < ex.end && ex.start < range.end)
 }
 
 /// Scans compiled object/archive bytes (excluding verified embedded `.shaders`
@@ -446,52 +431,78 @@ pub(super) fn audit_object_bytes(
     excluded_ranges: &[Range<usize>],
     dev_markers: &[&str],
 ) -> Result<()> {
-    for marker in FORBIDDEN_WGSL_MARKERS {
-        let mut offset = 0;
-        while offset + marker.len() <= bytes.len() {
-            if let Some(rel) = bytes[offset..]
-                .windows(marker.len())
-                .position(|w| w == marker)
-            {
-                let abs = offset + rel;
-                let hit = abs..abs + marker.len();
-                if !overlaps_any(hit, excluded_ranges) {
-                    return Err(format!(
-                        "release world object contains raw WGSL marker {:?} at byte offset {abs} (LLP 1225.002 D2)",
-                        String::from_utf8_lossy(marker)
-                    )
-                    .into());
-                }
-                offset = abs + 1;
-            } else {
-                break;
+    let wgsl_len = FORBIDDEN_WGSL_MARKERS.len();
+    let needles: Vec<_> = FORBIDDEN_WGSL_MARKERS
+        .iter()
+        .copied()
+        .chain(dev_markers.iter().map(|m| m.as_bytes()))
+        .collect();
+    let mut head = [usize::MAX; 256];
+    let mut next = vec![usize::MAX; needles.len()];
+    // A possible match must end its shortest prefix on a byte with shift zero.
+    let m = needles
+        .iter()
+        .map(|n| n.len())
+        .filter(|&n| n != 0)
+        .min()
+        .unwrap();
+    let mut shift = [m; 256];
+    for (p, needle) in needles.iter().enumerate().rev() {
+        if let Some(&first) = needle.first() {
+            next[p] = std::mem::replace(&mut head[first as usize], p);
+            for (j, &byte) in needle[..m].iter().enumerate() {
+                let step = &mut shift[byte as usize];
+                *step = (*step).min(m - 1 - j);
             }
         }
     }
-    for marker in dev_markers {
-        let needle = marker.as_bytes();
-        if needle.is_empty() {
-            continue;
-        }
-        let mut offset = 0;
-        while offset + needle.len() <= bytes.len() {
-            if let Some(rel) = bytes[offset..]
-                .windows(needle.len())
-                .position(|w| w == needle)
-            {
-                let abs = offset + rel;
-                let hit = abs..abs + needle.len();
-                if !overlaps_any(hit, excluded_ranges) {
-                    return Err(format!(
-                        "release world object contains development command marker {marker:?} at byte offset {abs} (LLP 1225.002 D2)"
-                    )
-                    .into());
-                }
-                offset = abs + 1;
-            } else {
-                break;
+    let mut sorted: Vec<Range<usize>> = excluded_ranges
+        .iter()
+        .filter(|r| r.start <= r.end && r.start < bytes.len())
+        .map(|r| r.start..r.end.min(bytes.len()))
+        .collect();
+    sorted.sort_unstable_by_key(|r| (r.start, r.end));
+    sorted.push(bytes.len()..bytes.len());
+    let (mut best, mut limit, mut gap_start) = (None, usize::MAX, 0usize);
+    'gaps: for ex in sorted {
+        let gap = &bytes[gap_start.min(ex.start)..ex.start];
+        let mut pos = m - 1;
+        while pos < gap.len() {
+            let s = shift[gap[pos] as usize];
+            if s != 0 {
+                pos += s;
+                continue;
             }
+            let start = pos + 1 - m;
+            let mut p = head[gap[start] as usize];
+            while p < limit {
+                if gap[start..].starts_with(needles[p]) {
+                    best = Some((p, gap_start + start));
+                    limit = p;
+                    if p == 0 {
+                        break 'gaps;
+                    }
+                    break;
+                }
+                p = next[p];
+            }
+            pos += 1;
         }
+        gap_start = gap_start.max(ex.end);
+    }
+    if let Some((prio, abs)) = best {
+        let msg = if prio < wgsl_len {
+            format!(
+                "release world object contains raw WGSL marker {:?} at byte offset {abs} (LLP 1225.002 D2)",
+                String::from_utf8_lossy(FORBIDDEN_WGSL_MARKERS[prio])
+            )
+        } else {
+            format!(
+                "release world object contains development command marker {:?} at byte offset {abs} (LLP 1225.002 D2)",
+                dev_markers[prio - wgsl_len]
+            )
+        };
+        return Err(msg.into());
     }
     Ok(())
 }
@@ -501,31 +512,37 @@ pub(super) fn audit_object_bytes(
 /// caught alongside symbols (LLP 1225.002 D2).
 pub(super) fn derive_world_dev_markers(world_dirs: &[PathBuf]) -> Vec<String> {
     let mut markers = BTreeSet::new();
+    let mut buf = String::new();
     for dir in world_dirs {
         let src = dir.join("src");
-        collect_dev_markers_in_dir(&src, &mut markers);
+        collect_dev_markers_in_dir(&src, &mut buf, &mut markers);
     }
     markers.into_iter().collect()
 }
 
-fn collect_dev_markers_in_dir(dir: &Path, out: &mut BTreeSet<String>) {
+fn collect_dev_markers_in_dir(dir: &Path, buf: &mut String, out: &mut BTreeSet<String>) {
+    use std::io::Read;
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_dev_markers_in_dir(&path, out);
+            collect_dev_markers_in_dir(&path, buf, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
-            let Ok(text) = fs::read_to_string(&path) else {
+            buf.clear();
+            if fs::File::open(&path)
+                .and_then(|mut f| f.read_to_string(buf))
+                .is_err()
+            {
                 continue;
-            };
+            }
             // Find string literals starting with `"exact.dev/` in development-only command definitions.
             let mut offset = 0;
-            while let Some(rel) = text[offset..].find("\"exact.dev/") {
+            while let Some(rel) = buf[offset..].find("\"exact.dev/") {
                 let start = offset + rel + 1;
-                if let Some(end_rel) = text[start..].find('"') {
-                    let topic = &text[start..start + end_rel];
+                if let Some(end_rel) = buf[start..].find('"') {
+                    let topic = &buf[start..start + end_rel];
                     if topic.len() > "exact.dev/".len() && !topic.contains('{') {
                         out.insert(topic.to_string());
                     }

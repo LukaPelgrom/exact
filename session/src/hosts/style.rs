@@ -162,7 +162,7 @@ impl Held {
                 }) => {
                     self.at = at;
                     self.remember(&work);
-                    self.publish(sent, Self::reached_by(url, &work));
+                    self.publish(sent, super::Reached(url, work));
                     Answer {
                         at,
                         result: Ok(Answered::StyleSet(applied)),

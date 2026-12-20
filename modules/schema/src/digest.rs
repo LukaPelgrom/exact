@@ -10,19 +10,37 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Canonical projection strictly scoped to `(provider, slice, target)`.
-/// Editing another target's support/bindings or another slice leaves this digest identical.
+/// Target-specific prefix of the canonical `(provider, slice, target)` projection.
+/// Combined with [`SliceProviderTail`], its serialized bytes match the full projection exactly.
 #[derive(Serialize)]
-struct TargetSchemaProjection<'a> {
+struct TargetSchemaPrefix<'a> {
     schema_version: u32,
     package_id: &'a str,
     provider: &'a str,
     slice: &'a str,
     target: Target,
     target_support: &'a TargetSupport,
+}
+
+/// Target-invariant tail shared across all targets of a `(provider, slice)` pair.
+#[derive(Serialize)]
+struct SliceProviderTail<'a> {
     slice_decl: &'a SliceDecl,
     provider_contributions: &'a [crate::BundleContribution],
     provider_required_config_keys: &'a [String],
+    operations: &'a [&'a OperationDecl],
+    published_values: &'a [&'a PublishedValueDecl],
+    streams: &'a [&'a StreamDecl],
+    views: &'a [&'a ViewDecl],
+    activation_roots: &'a [&'a ActivationRoot],
+    shapes: &'a [&'a ShapeDecl],
+    enums: &'a [&'a EnumDecl],
+}
+
+/// Pre-sorted slice-scoped items reused across all `(provider, target)` digests of one slice.
+pub(crate) struct SliceDigestInputs<'a> {
+    package_id: &'a str,
+    slice_decl: &'a SliceDecl,
     operations: Vec<&'a OperationDecl>,
     published_values: Vec<&'a PublishedValueDecl>,
     streams: Vec<&'a StreamDecl>,
@@ -30,6 +48,115 @@ struct TargetSchemaProjection<'a> {
     activation_roots: Vec<&'a ActivationRoot>,
     shapes: Vec<&'a ShapeDecl>,
     enums: Vec<&'a EnumDecl>,
+}
+
+impl<'a> SliceDigestInputs<'a> {
+    pub(crate) fn new(schema: &'a ModuleSchema, slice_decl: &'a SliceDecl) -> Self {
+        let slice_name = slice_decl.name.as_str();
+        let mut operations: Vec<&OperationDecl> = schema
+            .operations
+            .iter()
+            .filter(|op| op.slice == slice_name)
+            .collect();
+        operations.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut published_values: Vec<&PublishedValueDecl> = schema
+            .published_values
+            .iter()
+            .filter(|pv| pv.slice == slice_name)
+            .collect();
+        published_values.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut streams: Vec<&StreamDecl> = schema
+            .streams
+            .iter()
+            .filter(|st| st.slice == slice_name)
+            .collect();
+        streams.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut views: Vec<&ViewDecl> = schema
+            .views
+            .iter()
+            .filter(|v| v.slice == slice_name)
+            .collect();
+        views.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut activation_roots: Vec<&ActivationRoot> = schema
+            .activation_roots
+            .iter()
+            .filter(|r| r.slice == slice_name)
+            .collect();
+        activation_roots.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let reached = reachable_types(schema, &[slice_name]);
+        let mut shapes = reached.shapes;
+        shapes.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut enums = reached.enums;
+        enums.sort_by(|a, b| a.name.cmp(&b.name));
+
+        Self {
+            package_id: &schema.package_id,
+            slice_decl,
+            operations,
+            published_values,
+            streams,
+            views,
+            activation_roots,
+            shapes,
+            enums,
+        }
+    }
+
+    pub(crate) fn write_provider_tail(
+        &self,
+        provider: &ProviderDecl,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        buf.clear();
+        let tail = SliceProviderTail {
+            slice_decl: self.slice_decl,
+            provider_contributions: &provider.contributions,
+            provider_required_config_keys: &provider.required_config_keys,
+            operations: &self.operations,
+            published_values: &self.published_values,
+            streams: &self.streams,
+            views: &self.views,
+            activation_roots: &self.activation_roots,
+            shapes: &self.shapes,
+            enums: &self.enums,
+        };
+        serde_json::to_writer(buf, &tail)
+            .map_err(|e| format!("failed to serialize schema projection: {e}"))
+    }
+
+    pub(crate) fn digest_with_tail(
+        &self,
+        provider: &ProviderDecl,
+        target_support: &TargetSupport,
+        tail_json: &[u8],
+        prefix_buf: &mut Vec<u8>,
+    ) -> Result<String, String> {
+        prefix_buf.clear();
+        let prefix = TargetSchemaPrefix {
+            schema_version: 1,
+            package_id: self.package_id,
+            provider: &provider.name,
+            slice: &self.slice_decl.name,
+            target: target_support.target,
+            target_support,
+        };
+        serde_json::to_writer(&mut *prefix_buf, &prefix)
+            .map_err(|e| format!("failed to serialize schema projection: {e}"))?;
+        debug_assert_eq!(prefix_buf.last(), Some(&b'}'));
+        debug_assert_eq!(tail_json.first(), Some(&b'{'));
+        if let Some(last) = prefix_buf.last_mut() {
+            *last = b',';
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&*prefix_buf);
+        hasher.update(&tail_json[1..]);
+        Ok(hex_lower(&hasher.finalize()))
+    }
 }
 
 /// Computes the 64-hex SHA-256 `target_schema_digest` projected strictly onto
@@ -60,70 +187,11 @@ pub fn target_schema_digest(
                 schema.package_id
             )
         })?;
-
-    let mut operations: Vec<&OperationDecl> = schema
-        .operations
-        .iter()
-        .filter(|op| op.slice == slice_name)
-        .collect();
-    operations.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut published_values: Vec<&PublishedValueDecl> = schema
-        .published_values
-        .iter()
-        .filter(|pv| pv.slice == slice_name)
-        .collect();
-    published_values.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut streams: Vec<&StreamDecl> = schema
-        .streams
-        .iter()
-        .filter(|st| st.slice == slice_name)
-        .collect();
-    streams.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut views: Vec<&ViewDecl> = schema
-        .views
-        .iter()
-        .filter(|v| v.slice == slice_name)
-        .collect();
-    views.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut activation_roots: Vec<&ActivationRoot> = schema
-        .activation_roots
-        .iter()
-        .filter(|r| r.slice == slice_name)
-        .collect();
-    activation_roots.sort_by(|a, b| a.id.cmp(&b.id));
-
-    let reached = reachable_types(schema, &[slice_name]);
-    let mut shapes = reached.shapes;
-    shapes.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut enums = reached.enums;
-    enums.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let projection = TargetSchemaProjection {
-        schema_version: 1,
-        package_id: &schema.package_id,
-        provider: provider_name,
-        slice: slice_name,
-        target,
-        target_support,
-        slice_decl,
-        provider_contributions: &provider.contributions,
-        provider_required_config_keys: &provider.required_config_keys,
-        operations,
-        published_values,
-        streams,
-        views,
-        activation_roots,
-        shapes,
-        enums,
-    };
-
-    let bytes = serde_json::to_vec(&projection)
-        .map_err(|e| format!("failed to serialize schema projection: {e}"))?;
-    Ok(sha256_hex(&bytes))
+    let inputs = SliceDigestInputs::new(schema, slice_decl);
+    let mut tail_buf = Vec::with_capacity(1024);
+    let mut prefix_buf = Vec::with_capacity(256);
+    inputs.write_provider_tail(provider, &mut tail_buf)?;
+    inputs.digest_with_tail(provider, target_support, &tail_buf, &mut prefix_buf)
 }
 
 /// Inputs hashed for `target_impl_digest` (LLP 1172.008 E7).

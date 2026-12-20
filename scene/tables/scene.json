@@ -131,10 +131,18 @@
       "aliases": [
         "img"
       ],
-      "uikit": "image",
+      "uikit": {
+        "feature": "accessibility",
+        "element": true,
+        "traits": [
+          "image"
+        ],
+        "implicit": true,
+        "source": "https://developer.apple.com/documentation/uikit/uiaccessibilitytraits/image"
+      },
+      "appkit": "implicit",
       "name_from": "author",
-      "control": false,
-      "feature": "images"
+      "control": false
     },
     {
       "name": "alert",
@@ -916,6 +924,11 @@
       "word": "vertical",
       "uikit": "",
       "source": "A vertical separator moves left and right. A horizontal separator moves up and down."
+    },
+    {
+      "name": "customRadioGroup",
+      "uikit": "",
+      "source": "A radio group with appearance: none keeps its individual buttons even when each button has a platform face."
     }
   ],
   "relations": [
@@ -1284,7 +1297,7 @@
       "from": [
         "Control:File"
       ],
-      "role": "none",
+      "role": "button",
       "drawn_by_role": true,
       "flags": [
         "pressable",
@@ -1442,6 +1455,11 @@
       "presented": [
         "appkit"
       ],
+      "uikit_refusal": {
+        "key": "host.ios.unpresented-iframe",
+        "description": "an `iframe`",
+        "guidance": "Use Contract content or an app-owned widget. For hosted pages, see “Build a widget” in `modules/AUTHORING.md`."
+      },
       "uikit_catalogue": "native"
     },
     {
@@ -1667,12 +1685,19 @@
       },
       "rows": "entries",
       "order_flags": {
-        "backGuarded": 31
+        "backGuarded": 31,
+        "presenterLive": 30
       },
       "native_fields": [
         [
           "presented_stack",
           "u32"
+        ],
+        [
+          "back_withheld",
+          "u32",
+          [0, 1],
+          "The navigation root withholds the Mac Back command."
         ]
       ],
       "key": [
@@ -1737,12 +1762,23 @@
     {
       "name": "Site",
       "rows": "sites",
+      "geometry_fields": [
+        ["resize", "u32", [0, 1]],
+        ["intersect", "u32", [0, 1]],
+        ["observer_root", "u32", [0, 1]],
+        ["margin_percent", "u32", [0, 15]],
+        ["margin", "f32", {"repeat": 4}],
+        ["content_x", "f32"],
+        ["content_y", "f32"],
+        ["content_width", "f32"],
+        ["content_height", "f32"]
+      ],
       "native_fields": [
         [
           "grouped_edges",
           "u32",
-          [0, 15],
-          "LLP 1263.004. Bit 0 requests a grouped row separator. Bits 1 and 2 reserve the top and bottom edges for the author. Bit 3 requests the native list size on an image."
+          [0, 31],
+          "LLP 1263.004. Bit 0 requests a grouped row separator. Bits 1 and 2 reserve the top and bottom edges for the author. Bit 3 requests the native list size on an image. Bit 4 marks a generated swipe to delete."
         ]
       ],
       "key": [
@@ -1870,6 +1906,10 @@
       "name": "PaintOrder",
       "rows": "stacking",
       "presented": true,
+      "raises_unless": {
+        "rank": 1,
+        "isolated": 0
+      },
       "key": [
         "node"
       ],
@@ -2357,9 +2397,15 @@
           "u32",
           [
             0,
-            1
+            2
           ],
-          "LLP 1253.000 D5. Style the source of a Markdown text area."
+          "LLP 1253.000 D5. 0 for plain source, 1 for Markdown, 2 for Markdown with paragraph breaks on Return."
+        ],
+        [
+          "selection_change",
+          "u32",
+          [0, 1],
+          "Report the multiline editor's UTF-16 selection with its source text."
         ],
         [
           "content_sizing",
@@ -2375,6 +2421,15 @@
             7
           ],
           "LLP 1253.000 D3. Disable smart quotes (1), smart dashes (2) or text replacement (4)."
+        ],
+        [
+          "search",
+          "u32",
+          [
+            0,
+            1
+          ],
+          "An authored search input (`input type=\"search\"`), independent of keyboard or return-key overrides."
         ],
         [
           "secure",
@@ -2400,6 +2455,8 @@
           "dark",
           "u32"
         ],
+        ["scroll_margin_top", "f32"],
+        ["scroll_margin_bottom", "f32"],
         [
           "placeholder",
           "str"
@@ -2641,6 +2698,14 @@
         [
           "owner",
           "u32"
+        ],
+        [
+          "stop_always",
+          "u32",
+          [
+            0,
+            1
+          ]
         ],
         [
           "x_align",
@@ -2895,6 +2960,24 @@
           "u32",
           [0, 3],
           "LLP 1263.001 D1. The route (bit 0) and its named scroll (bit 1) use default backgrounds that can yield to an attached sidebar or inspector."
+        ],
+        [
+          "selected_detent",
+          "u32",
+          null,
+          "LLP 1212 D3. Requested stop in declaration order, one based. Zero leaves UIKit in control."
+        ],
+        [
+          "detent_request",
+          "u32",
+          null,
+          "LLP 1212 D3. Optional request number for repeating the same stop."
+        ],
+        [
+          "sheet_grabber",
+          "u32",
+          [0, 2],
+          "LLP 1212 D3. Sheet grabber visibility, 0 automatic, 1 visible, 2 hidden."
         ],
         [
           "title",
@@ -3248,7 +3331,7 @@
         ]
       ],
       "rules": {
-        "flags": "bit 0 selected, bit 1 disabled, bit 2 search role (UISearchTab); spec is NUL-delimited title\\0sfSymbol\\0badge"
+        "flags": "bit 0 selected, bit 1 disabled, bit 2 search role (UISearchTab), bit 3 untitled (aria-label supplies the name). The spec carries title, icon and badge in order, each prefixed by its UTF-8 byte count and a colon."
       }
     },
     {
@@ -3634,6 +3717,14 @@
     {
       "name": "ScrollExtent",
       "rows": "scroll_extents",
+      "native_fields": [
+        [
+          "drag_start",
+          "u32",
+          [0, 1],
+          "Report the start of a user drag on this scroller (LLP 1172.002 E7)."
+        ]
+      ],
       "presented": true,
       "key": [
         "node"
@@ -3796,6 +3887,26 @@
             0,
             1
           ]
+        ],
+        [
+          "wheel",
+          "u32",
+          [
+            0,
+            2
+          ]
+        ],
+        [
+          "history",
+          "u32",
+          [
+            0,
+            3
+          ]
+        ],
+        [
+          "history_visit",
+          "u64"
         ],
         [
           "text",
@@ -4213,6 +4324,9 @@
       "rows": "text_selections",
       "feature": "native",
       "presented": true,
+      "raises_unless": {
+        "enabled": 0
+      },
       "key": [
         "node"
       ],
@@ -4313,6 +4427,7 @@
     {
       "name": "BorderPattern",
       "rows": "border_patterns",
+      "accent_shift": 27,
       "presented": true,
       "key": [
         "node"
@@ -4329,7 +4444,7 @@
         ]
       ],
       "rules": {
-        "styles": "Low to high bytes carry the top, right, bottom and left kernel border style tags. Zero for a solid or absent side. Omit the row when all four are zero."
+        "styles": "Each byte starts with the pattern tag for one side in top, right, bottom, left order. Zero means solid or absent. Native layouts reserve bits 27 through 31 for the accent on the background and those four sides. Omit a zero word."
       }
     },
     {
@@ -4617,6 +4732,71 @@
           "Base64-encoded little-endian MarkdownRun records over the displayed text, in UTF-16 units (LLP 1186.005 D1)."
         ]
       ]
+    },
+    {
+      "name": "AudioPlayback",
+      "rows": "audio_playback",
+      "feature": "audio",
+      "presented": true,
+      "key": ["node"],
+      "fields": [
+        ["node", "u32"],
+        ["volume", "f32", [0.0, 1.0]],
+        ["rate", "f32", [0.25, 4.0]]
+      ],
+      "rules": {
+        "node": "Marks a VideoMedia row as foreground audio without a picture or controls."
+      }
+    },
+    {
+      "name": "Hatch",
+      "rows": "hatches",
+      "feature": "hatches",
+      "presented": true,
+      "key": [
+        "node"
+      ],
+      "fields": [
+        [
+          "node",
+          "u32"
+        ],
+        [
+          "payload",
+          "str"
+        ]
+      ],
+      "rules": {
+        "payload": "hatch name NUL dataset_json (LLP 1075.003.000)"
+      },
+      "raises": {
+        "uikit": "View",
+        "appkit": "View",
+        "painted": "Nothing",
+        "android": "Nothing"
+      }
+    },
+    {
+      "name": "ParagraphLinks",
+      "rows": "paragraph_links",
+      "feature": "native",
+      "presented": true,
+      "key": [
+        "node"
+      ],
+      "fields": [
+        [
+          "node",
+          "u32"
+        ],
+        [
+          "links",
+          "str"
+        ]
+      ],
+      "rules": {
+        "links": "One line per visible HTTP or HTTPS link, with its UTF-16 start, length and destination separated by colons. Only the first two colons delimit fields."
+      }
     },
     {
       "name": "ColourRoles",
@@ -5358,8 +5538,8 @@
       ]
     }
   ],
-  "core_version": 220,
-  "typography_version": 222,
+  "core_version": 241,
+  "typography_version": 242,
   "uikit_decoration": {
     "none": [],
     "underline": [
@@ -5373,8 +5553,10 @@
       "strikethroughStyle"
     ]
   },
-  "native_version": 237,
-  "admission_version": 238,
+  "audio_version_bit": 65536,
+  "hatches_version_bit": 131072,
+  "native_version": 295,
+  "admission_version": 296,
   "field_traits": {
     "content": [
       [
@@ -5829,7 +6011,35 @@
     [
       "intrinsic-size",
       39
+    ],
+    [
+      "scroll-drag-start",
+      40
+    ],
+    [
+      "toggle",
+      41
+    ],
+    [
+      "selection-change",
+      44
+    ],
+    [
+      "range-replacement",
+      45
+    ],
+    [
+      "wheel",
+      46
+    ],
+    [
+      "history-swipe",
+      47
     ]
+  ],
+  "geometry_events": [
+    ["resize", 42],
+    ["intersect", 43]
   ],
   "native_field_events": [],
   "native_commands": {
@@ -5867,6 +6077,7 @@
     "scrollbar_width": "indicators",
     "scroll_snap_type": "snap",
     "scroll_snap_align": "snap",
+    "scroll_snap_stop": "snap",
     "glass_tint": "material",
     "box_shadow": "shadows",
     "background_image": "gradients",
@@ -6002,8 +6213,8 @@
   },
   "vector_version": 225,
   "typography_vector_version": 226,
-  "native_vector_version": 239,
-  "admission_vector_version": 240,
+  "native_vector_version": 297,
+  "admission_vector_version": 298,
   "vector_kinds": [
     {
       "name": "Svg",

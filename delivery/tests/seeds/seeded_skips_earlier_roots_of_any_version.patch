@@ -1,0 +1,11 @@
+--- a/delivery/src/store.rs
++++ b/delivery/src/store.rs
+@@ -307,7 +307,7 @@
+             // root is the anchor, and a publication can leave the entry out (LLP 1172.014 E3).
+             let earlier = |(back, root): (usize, &&[u8])| {
+                 exact_trust::parse_root(root).is_ok_and(|(_, root)| {
+-                    Some(root.version) == trust.root_version.checked_sub(back as u64 + 1)
++                    trust.root_version.checked_sub(back as u64 + 1).is_some()
+                         && (&root.domain, &root.channel) == (&trust.domain, &trust.channel)
+                 })
+             };

@@ -122,25 +122,34 @@ impl BalancedLines {
                 if forced[i] != forced[j - 1] {
                     return Poll::Ready(f64::INFINITY);
                 }
-                let indent = if i == 0 {
-                    p.settings.indent.to_f64()
-                } else {
-                    0.
-                };
+                let indent = (i == 0).then(|| p.settings.indent.to_f64()).unwrap_or(0.);
+                let start = (i > 0)
+                    .then(|| p.flow.index(candidates[i - 1].byte()))
+                    .unwrap_or(0);
+                let b = candidates[j - 1];
+                if paint.is_none() {
+                    let cells = p.flow.index(b.byte()) - start;
+                    if let Some((needed, limit)) =
+                        paint::fast::simple_budget(cells, synchronous, budget)
+                    {
+                        if let Some((_, used)) = paint::fast::simple_ltr_line_used(
+                            p.as_ref(),
+                            start,
+                            b,
+                            indent,
+                            shaper.capabilities(),
+                            limit,
+                        ) {
+                            return if budget.charge(needed) {
+                                Poll::Ready(indent + used)
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                    }
+                }
                 let job = paint.get_or_insert_with(|| {
-                    let start = if i == 0 {
-                        0
-                    } else {
-                        p.flow.index(candidates[i - 1].byte())
-                    };
-                    let mut job = PaintJob::new(
-                        p.as_ref(),
-                        start,
-                        candidates[j - 1],
-                        LayoutUnit::ZERO,
-                        indent,
-                        0.,
-                    );
+                    let mut job = PaintJob::new(p.as_ref(), start, b, LayoutUnit::ZERO, indent, 0.);
                     job.synchronous = synchronous;
                     job
                 });
@@ -170,11 +179,9 @@ impl BalancedLines {
         self.chosen = Some(j);
         let b = self.candidates[j - 1];
         let job = self.paint.get_or_insert_with(|| {
-            let indent = if self.start == 0 {
-                p.settings.indent.to_f64()
-            } else {
-                0.
-            };
+            let indent = (self.start == 0)
+                .then(|| p.settings.indent.to_f64())
+                .unwrap_or(0.);
             let mut job = PaintJob::new(
                 p.as_ref(),
                 self.start,

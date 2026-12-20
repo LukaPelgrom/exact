@@ -12,7 +12,11 @@ path = "src/main.rs"
 [dependencies]
 exact-static-web = { path = "../../web" }
 exact-js-ts-build = { path = "../../js/ts-build" }
+exact-js-ibex = { path = "../../js/ibex" }
+exact-pkg-notifications = { path = "../../modules/packages/notifications" }
+exact-pkg-media = { path = "../../modules/packages/media" }
 exact-pkg-clipboard = { path = "../../modules/packages/clipboard" }
+exact-pkg-background = { path = "../../modules/packages/background" }
 exact-module-schema = { path = "../../modules/schema" }
 exact-apple-stamp = { path = "../stamp" }
 exact-vector = { path = "../../vector" }
@@ -30,6 +34,7 @@ exact-core-link = { path = "../../engine/core-link" }
 exact-engine-origin = { path = "../../engine/origin" }
 exact-origin-state = { path = "../../engine/origin-state" }
 contract = { path = "../../contract/cli" }
+contract-types = { path = "../../contract/types" }
 exact-op = { path = "../../cli/op" }
 exact-session-host = { path = "../../session/host" }
 exact-diag = { path = "../../diag" }
@@ -47,7 +52,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 exact-trust = { path = "../../trust" }
-exact-js-ibex = { path = "../../js/ibex" }
+exact-js-ibex-compile = { path = "../../js/ibex-compile" }
 exact-collection-api = { path = "../../store/collection-api" }
 exact-collection-door = { path = "../../engine/api/collections" }
 exact-partition-writer = { path = "../../engine/partition-writer" }

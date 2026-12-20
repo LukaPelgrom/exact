@@ -1,6 +1,7 @@
 //! @ref LLP 1038 D2/D3 — the table and launch slot; generated paths use the standard URL encoders.
 
 use super::*;
+pub(crate) use contract_syntax::inline::routes::is_stack_list;
 
 /// Metadata from a declarative `routes` block used to synthesize `NavigationKey`,
 /// `NavigationBack`, and `NavigationScroll` when not authored explicitly (LLP 1212 D2/D3).
@@ -13,7 +14,7 @@ pub(crate) struct DeclaredRoutesMeta {
 
 impl DeclaredRoutesMeta {
     pub(crate) fn from_file(file: &File) -> Option<Self> {
-        let routes = file.routes.as_ref()?;
+        let routes = contract_syntax::inline::routes::declared_router(file)?;
         let back_field = routes
             .fields
             .iter()
@@ -35,16 +36,6 @@ impl DeclaredRoutesMeta {
                     .map(|f| (r.name.clone(), f.value.clone()))
             })
             .collect();
-        let declarative = back_field.is_some()
-            || !scrolls.is_empty()
-            || routes.fields.iter().any(|f| f.name == "shell")
-            || routes
-                .rows
-                .iter()
-                .any(|r| r.component.is_some() || r.presentation.is_some());
-        if !declarative {
-            return None;
-        }
         Some(Self {
             slot: routes.slot.clone(),
             back: back_field.unwrap_or_default(),
@@ -154,16 +145,6 @@ pub(crate) fn entry_id_expr(entry_var: &str, span: Span) -> Expr {
     )
 }
 
-pub(crate) fn is_stack_list(list: &Expr, slot: &str) -> bool {
-    match list {
-        Expr::Call(f, args, _) => {
-            f == "stack" && matches!(args.as_slice(), [Expr::Ident(name, _)] if name == slot)
-        }
-        Expr::Member(_, field, _) => field == "stack",
-        _ => false,
-    }
-}
-
 pub(crate) fn route_arm_match(cond: &Expr) -> Option<String> {
     let Expr::Binary(contract_syntax::BinOp::Eq, l, r, _) = cond else {
         return None;
@@ -217,6 +198,10 @@ impl Lowerer<'_> {
                 Some("modal-on-compact") => exact_plan::RoutePresentation::ModalOnCompact,
                 _ => exact_plan::RoutePresentation::Push,
             };
+            if let Some(size) = row.fields.iter().find(|f| f.name == "sizing") {
+                self.b
+                    .route_sheet_size(id, matches!(&size.value, Expr::Str(s, _) if s == "form"));
+            }
             let detents = row
                 .fields
                 .iter()
@@ -227,6 +212,23 @@ impl Lowerer<'_> {
                 })
                 .unwrap_or("");
             self.b.set_route_presentation(id, presentation, detents);
+            let mut undimmed = "";
+            let mut edge_attached = false;
+            let mut scroll_expands = None;
+            let mut width_follows = None;
+            for field in &row.fields {
+                match (field.name.as_str(), &field.value) {
+                    ("undimmed", Expr::Str(stop, _)) => undimmed = stop,
+                    ("edgeAttached", Expr::Bool(edge, _)) => edge_attached = *edge,
+                    ("scrollExpands", Expr::Bool(expand, _)) => scroll_expands = Some(*expand),
+                    ("widthFollowsPreferredContentSize", Expr::Bool(follow, _)) => {
+                        width_follows = Some(*follow)
+                    }
+                    _ => {}
+                }
+            }
+            self.b
+                .route_sheet_options(id, undimmed, edge_attached, scroll_expands, width_follows);
             if row.split {
                 let width = row
                     .fields
@@ -504,12 +506,24 @@ impl Lowerer<'_> {
     ) -> Result<Ty, LowerError> {
         use contract_types::routes::PathPart;
         use exact_plan::{Opcode, Stdlib};
+        let lower = |e: contract_types::TypeError| LowerError {
+            id: e.id,
+            message: e.message,
+            span: e.span,
+        };
         let parts = contract_types::routes::expand_path(args, span, scope, &self.types.shapes)
-            .map_err(|e| LowerError {
-                id: e.id,
-                message: e.message,
-                span: e.span,
-            })?;
+            .map_err(lower)?;
+        let reservations = if self.cx.reserve_literals {
+            contract_types::routes::reservations(
+                self.types.shapes.routes.as_ref().unwrap(),
+                args,
+                span,
+            )
+            .map_err(lower)?
+        } else {
+            Vec::new()
+        };
+        let base = *locals;
         for (i, part) in parts.iter().enumerate() {
             match part {
                 PathPart::Text(s) => {
@@ -522,17 +536,76 @@ impl Lowerer<'_> {
                     {
                         asm.call(Stdlib::ToString);
                     }
-                    asm.call(match part {
-                        PathPart::Segment(_) => Stdlib::EncodeRouteSegment,
-                        _ => Stdlib::EncodeURIComponent,
-                    });
+                    if matches!(part, PathPart::Segment(_)) {
+                        if !reservations.is_empty() {
+                            let value = next_local(locals, span)?;
+                            asm.bind_local();
+                            self.guard_segment(asm, base, value, &reservations);
+                        }
+                        asm.call(Stdlib::EncodeRouteSegment);
+                    } else {
+                        asm.call(Stdlib::EncodeURIComponent);
+                    }
                 }
             }
             if i != 0 {
                 asm.simple(Opcode::Concat);
             }
         }
+        while *locals > base {
+            asm.drop_local();
+            *locals -= 1;
+        }
         Ok(Ty::String)
+    }
+
+    // Check each conjunction at its last argument. Bound values let multiple
+    // reservations inspect the same argument without evaluating it again.
+    fn guard_segment(
+        &mut self,
+        asm: &mut Asm,
+        base: u16,
+        value: u16,
+        rows: &[contract_types::routes::Reservation<'_>],
+    ) {
+        let mut ends = Vec::new();
+        for row in rows {
+            if row
+                .last()
+                .is_none_or(|&(i, _)| i != usize::from(value - base))
+            {
+                continue;
+            }
+            let mut conditions = Vec::new();
+            for (i, literal) in row {
+                let slot = base + *i as u16;
+                asm.load_local(slot)
+                    .str(self.b.str(literal))
+                    .simple(exact_plan::Opcode::Eq);
+                if slot != value {
+                    let no = asm.label();
+                    asm.jump_if_false(no);
+                    conditions.push(no);
+                }
+            }
+            for no in conditions.into_iter().rev() {
+                let end = asm.label();
+                asm.jump(end).place(no).bool(false).place(end);
+            }
+            // Empty has no URL spelling. The normal segment encoder
+            // refuses the call before any navigation.
+            let free = asm.label();
+            let end = asm.label();
+            asm.jump_if_false(free)
+                .str(self.b.str(""))
+                .jump(end)
+                .place(free);
+            ends.push(end);
+        }
+        asm.load_local(value);
+        for end in ends.into_iter().rev() {
+            asm.place(end);
+        }
     }
 }
 
@@ -599,7 +672,7 @@ fn route_policy(
             // Checked by types (`pages=`, `width=`, `minWidth=`, `minPane=`, `maxPane=`,
             // `empty=`, `pending=`, `window=`, `detents=`) or `scroll=`.
             (
-                "pages" | "scroll" | "detents" | "width" | "minWidth" | "minPane" | "maxPane"
+                "pages" | "scroll" | "detents" | "sizing" | "undimmed" | "edgeAttached" | "scrollExpands" | "widthFollowsPreferredContentSize" | "width" | "minWidth" | "minPane" | "maxPane"
                 | "empty" | "pending" | "window",
                 _,
             ) => {
@@ -609,7 +682,7 @@ fn route_policy(
             ("activate", _) => "`activate` is a word: idle, never or interaction".to_owned(),
             ("paint", _) => "`paint` is a word: settled or boot".to_owned(),
             (other, _) => format!(
-                "a route has no field `{other}`: it takes `render=`, `activate=`, `paint=`, `pages=`, `scroll=`, `detents=`, `width=`, `minWidth=`, `minPane=`, `maxPane=`, `empty=`, `pending=`, or `window=`"
+                "a route has no field `{other}`: it takes `render=`, `activate=`, `paint=`, `pages=`, `scroll=`, `detents=`, `sizing=`, `undimmed=`, `edgeAttached=`, `scrollExpands=`, `widthFollowsPreferredContentSize=`, `width=`, `minWidth=`, `minPane=`, `maxPane=`, `empty=`, `pending=`, or `window=`"
             ),
         };
         return err(
@@ -868,6 +941,25 @@ impl NavPlace {
                 format!("`navigationPresentation` is on a `{tag}` with no `navigationKey`, which is no route, so no host presents it: it is drawn in place, and on iOS what it draws at the screen's top sits under the status bar, where its buttons get no touches. A sheet is a route: write `navigationKey` (the entry's id, `${{e.id}}`) and `navigationPresentation` on the stack's child that draws this; or pass the id into this component and write `navigationKey` here beside it (docs/recipes/edit-sheet.md)"),
                 a.span,
             );
+        }
+        let selection = attrs.iter().find(|a| a.name == "navigationSelectedDetent");
+        if let Some(a) = attrs.iter().find(|a| a.name == "navigationDetentRequest") {
+            if selection.is_none() {
+                return err(
+                    "lower-attr-value",
+                    "navigationDetentRequest needs navigationSelectedDetent on the same route",
+                    a.span,
+                );
+            }
+        }
+        if let Some(a) = selection {
+            if !self.is_route(attrs) {
+                return err(
+                    "lower-attr-value",
+                    "navigationSelectedDetent belongs on the keyed root of a sheet route",
+                    a.span,
+                );
+            }
         }
         // A sheet opens at one of its own heights, which its route says; a
         // list the compiler cannot read is given the benefit of the doubt

@@ -3,21 +3,21 @@
 //! Derives window deduplication keys once in `location/` using the same path + `identity`
 //! query-parameter equivalence relation as `route::replace_entity` (`LLP 1212` D1).
 use crate::declared::{with_table_typed, Declared, DeclaredParam};
-use crate::{Destination, Location, Redirect, RedirectTable, Refusal};
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use crate::{Redirect, RedirectTable, Refusal};
+use alloc::{format, string::String};
 
 /// Inbound deep-link / Handoff / `openWindow` window targeting policy (`LLP 1212.000` D3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowPolicy {
     /// Navigate the active window; explicit `openWindow(...)` spawns a new window.
     #[default]
-    Current,
+    Current = 0,
     /// Deduplicate by canonical entity identity (path params + `identity` query params).
-    Reuse,
+    Reuse = 1,
     /// Deduplicate singleton utility windows by route name (`exact:route:<name>`).
-    Single,
+    Single = 2,
     /// Always spawn a fresh rooted window.
-    New,
+    New = 3,
 }
 
 impl WindowPolicy {
@@ -31,12 +31,7 @@ impl WindowPolicy {
     }
 
     pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::Current => 0,
-            Self::Reuse => 1,
-            Self::Single => 2,
-            Self::New => 3,
-        }
+        self as u32
     }
 }
 
@@ -104,21 +99,18 @@ fn canonical_entity_key_inner(
     webpage_origin: Option<&str>,
     raw: &str,
 ) -> Result<Option<String>, Refusal> {
-    with_table_typed(rows, params, queries, typed_params, |table, _, _| {
-        let redirect_table = if redirects.is_empty() {
-            None
-        } else {
-            Some(RedirectTable::new(table, redirects)?)
-        };
+    with_table_typed(rows, params, queries, typed_params, |table, _| {
+        let redirect_table = (!redirects.is_empty())
+            .then(|| RedirectTable::new(table, redirects))
+            .transpose()?;
         let base = raw.split('#').next().unwrap_or(raw);
-        let opened = if let Some(rt) = &redirect_table {
-            match rt.resolve(base) {
+        let mut opened = match &redirect_table {
+            Some(rt) => match rt.resolve(base) {
                 Ok(resolved) => resolved.location,
                 Err(error) if error.reason == crate::Reason::UnknownRoute => table.open(base)?,
                 Err(error) => return Err(error),
-            }
-        } else {
-            table.open(base)?
+            },
+            None => table.open(base)?,
         };
         let route_idx = rows
             .iter()
@@ -130,59 +122,38 @@ fn canonical_entity_key_inner(
                     "no route matches this location",
                 )
             })?;
-        let policy = policy_override.unwrap_or_else(|| {
-            policies
-                .get(route_idx)
-                .copied()
-                .unwrap_or(WindowPolicy::Current)
-        });
+        let policy =
+            policy_override.unwrap_or_else(|| policies.get(route_idx).copied().unwrap_or_default());
         match policy {
             WindowPolicy::Current | WindowPolicy::New => Ok(None),
             WindowPolicy::Single => Ok(Some(format!("exact:route:{}", rows[route_idx].name))),
             WindowPolicy::Reuse => {
                 let pattern = rows[route_idx].pattern;
-                let path_names: Vec<&str> = pattern
-                    .split('/')
-                    .filter_map(|seg| seg.strip_prefix(':'))
-                    .collect();
-                let mut kept = BTreeMap::new();
-                for (name, val) in &opened.destination.params {
-                    if path_names.contains(&name.as_str()) {
-                        kept.insert(name.clone(), val.clone());
-                        continue;
-                    }
-                    let decl = typed_params
-                        .iter()
-                        .find(|p| p.route_index == route_idx && p.name == name);
-                    if let Some(d) = decl {
-                        if d.identity {
-                            let is_default =
-                                d.default_value.is_some_and(|def| def == val.spelling());
-                            if !is_default {
-                                kept.insert(name.clone(), val.clone());
-                            }
-                        }
-                    }
-                }
-                let stripped = Location {
-                    destination: Destination {
-                        route: opened.destination.route.clone(),
-                        params: kept,
-                    },
-                    context: None,
-                    outlets: BTreeMap::new(),
-                    fragment: None,
-                };
-                let spelled = table.url(&stripped)?;
-                let key = match webpage_origin
+                let mut buf = [0u8; 24];
+                opened.destination.params.retain(|name, val| {
+                    crate::model::parts(pattern).any(|s| s.strip_prefix(':') == Some(name.as_str()))
+                        || typed_params
+                            .iter()
+                            .find(|p| p.route_index == route_idx && p.name == name)
+                            .is_some_and(|d| {
+                                d.identity
+                                    && !d
+                                        .default_value
+                                        .is_some_and(|def| def == val.as_str(&mut buf))
+                            })
+                });
+                opened.context = None;
+                opened.outlets.clear();
+                opened.fragment = None;
+                let spelled = table.url(&opened)?;
+                let origin = webpage_origin
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.trim_end_matches('/'))
-                {
+                    .map(|s| s.trim_end_matches('/'));
+                Ok(Some(match origin {
                     Some(origin) => format!("{origin}{spelled}"),
                     None => format!("exact:entity:{}:{spelled}", rows[route_idx].name),
-                };
-                Ok(Some(key))
+                }))
             }
         }
     })

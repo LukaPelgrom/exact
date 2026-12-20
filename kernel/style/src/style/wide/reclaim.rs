@@ -55,9 +55,35 @@
 
 use super::{WideValue, WIDE_CAP};
 use crate::style::ColorValue;
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::ThreadId;
+
+/// Hash key sharing the slot's [`Arc<WideValue>`] so `by_text` keeps no second copy of `text`.
+struct TextKey(Arc<WideValue>);
+
+impl Borrow<str> for TextKey {
+    fn borrow(&self) -> &str {
+        &self.0.text
+    }
+}
+
+impl PartialEq for TextKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.text == other.0.text
+    }
+}
+
+impl Eq for TextKey {}
+
+impl Hash for TextKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.text.hash(state);
+    }
+}
 
 const SLOT_BITS: u32 = 12;
 const SLOT_MASK: u16 = (1 << SLOT_BITS) - 1;
@@ -82,10 +108,11 @@ struct Slot {
     minted: u64,
 }
 
+#[derive(Default)]
 pub(in crate::style) struct Table {
     slots: Vec<Slot>,
     free: Vec<u16>,
-    by_text: HashMap<Box<str>, u16>,
+    by_text: HashMap<TextKey, u16>,
     holders: HashMap<u64, Box<WideMark>>,
     next_holder: u64,
     /// Interns so far (and refusals, so a full table's recent slots age).
@@ -101,8 +128,6 @@ pub(in crate::style) struct Table {
     /// A mark changed, or interns passed, since the last sweep: it may now
     /// free something.
     stirred: bool,
-    /// Slots holding a colour.
-    live: usize,
     /// Colours refused because every slot was held.
     refusals: u64,
     /// The table has refused since it last admitted a new colour: the
@@ -110,27 +135,17 @@ pub(in crate::style) struct Table {
     told: bool,
 }
 
-static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
-    Mutex::new(Table {
-        slots: Vec::new(),
-        free: Vec::new(),
-        by_text: HashMap::new(),
-        holders: HashMap::new(),
-        next_holder: 0,
-        interns: 0,
-        holder_threads: HashMap::new(),
-        batches: HashMap::new(),
-        opened: HashMap::new(),
-        next_batch: 0,
-        stirred: false,
-        live: 0,
-        refusals: 0,
-        told: false,
-    })
-});
+#[derive(Default)]
+struct Registry {
+    slots: Mutex<Table>,
+    // The writer publishes the live count under the slot lock after each change.
+    live: AtomicUsize,
+}
+
+static TABLE: LazyLock<Registry> = LazyLock::new(Registry::default);
 
 pub(in crate::style) fn table() -> Result<MutexGuard<'static, Table>, ()> {
-    TABLE.lock().map_err(|_| ())
+    TABLE.slots.lock().map_err(|_| ())
 }
 
 thread_local! {
@@ -203,9 +218,24 @@ impl Table {
         }
     }
 
-    /// Intern `value`: its id, or `None` when every slot is held.
-    pub(in crate::style) fn intern(&mut self, value: WideValue) -> Option<u16> {
-        if let Some(&slot) = self.by_text.get(&value.text) {
+    fn compact_map<K: Eq + Hash, V>(map: &mut HashMap<K, V>, force: bool) {
+        if map.is_empty() {
+            map.shrink_to_fit();
+        } else {
+            let len = map.len();
+            if force || (map.capacity() > 64 && len.saturating_mul(3) < map.capacity()) {
+                map.shrink_to(len.max(16));
+            }
+        }
+    }
+
+    /// Intern by canonical text, allocating `WideValue` only on a miss.
+    pub(in crate::style) fn intern_by(
+        &mut self,
+        text: String,
+        make: impl FnOnce(Box<str>) -> WideValue,
+    ) -> Option<u16> {
+        if let Some(&slot) = self.by_text.get(text.as_str()) {
             self.mint(slot);
             return Some(id(slot, self.slots[usize::from(slot)].generation));
         }
@@ -223,17 +253,17 @@ impl Table {
                 (self.slots.len() - 1) as u16
             }
             None => {
-                self.refuse(&value.text);
+                self.refuse(&text);
                 return None;
             }
         };
+        let value = Arc::new(make(text.into_boxed_str()));
         self.told = false;
-        let text = value.text.clone();
         let s = &mut self.slots[usize::from(slot)];
-        s.value = Some(Arc::new(value));
+        s.value = Some(Arc::clone(&value));
         let generation = s.generation;
-        self.by_text.insert(text, slot);
-        self.live += 1;
+        self.by_text.insert(TextKey(value), slot);
+        TABLE.live.store(self.by_text.len(), Ordering::Release);
         self.mint(slot);
         Some(id(slot, generation))
     }
@@ -258,16 +288,20 @@ impl Table {
             .chain(self.opened.values())
             .map(|&began| (began - 1).max(span))
             .fold(self.interns.saturating_sub(GRACE), u64::min);
+        let mut freed = 0usize;
         for (i, s) in self.slots.iter_mut().enumerate() {
             let Some(value) = &s.value else { continue };
             if held.has(i as u16) || s.minted > recent {
                 continue;
             }
-            self.by_text.remove(&value.text);
-            self.live -= 1;
+            self.by_text.remove(value.text.as_ref());
+            freed += 1;
             s.value = None;
             s.generation = (s.generation + 1) & 0x0f;
             self.free.push(i as u16);
+        }
+        if freed > 0 {
+            Self::compact_map(&mut self.by_text, freed >= 64);
         }
     }
 
@@ -295,7 +329,7 @@ impl Table {
 
 /// How many slots hold a colour now.
 pub fn used() -> usize {
-    table().map_or(0, |t| t.live)
+    TABLE.live.load(Ordering::Acquire)
 }
 
 /// How many new colours the table has refused because every slot was held:
@@ -339,9 +373,15 @@ impl WideMark {
         self.set(slot & SLOT_MASK);
     }
 
+    /// Whether no slot is marked.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
     /// The slots marked, to mark again later without visiting.
     pub fn slots(&self) -> Vec<u16> {
-        let mut out = Vec::new();
+        let count: u32 = self.0.iter().map(|w| w.count_ones()).sum();
+        let mut out = Vec::with_capacity(count as usize);
         for (i, &word) in self.0.iter().enumerate() {
             let mut w = word;
             while w != 0 {
@@ -411,7 +451,7 @@ impl Holder {
     /// Whether the table holds any wide colour: none, and a holder's mark
     /// needs no visit (it can hold no id).
     pub fn needed() -> bool {
-        table().is_ok_and(|t| !t.by_text.is_empty())
+        used() != 0
     }
 }
 
@@ -422,6 +462,9 @@ impl Drop for Holder {
             if let Some(on) = self.thread {
                 t.holder_gone(on);
             }
+            Table::compact_map(&mut t.holders, false);
+            Table::compact_map(&mut t.holder_threads, false);
+            Table::compact_map(&mut t.batches, false);
             t.stirred = true;
         }
     }
@@ -449,6 +492,7 @@ impl Drop for Batch {
     fn drop(&mut self) {
         if let Ok(mut t) = table() {
             if t.opened.remove(&self.0).is_some() {
+                Table::compact_map(&mut t.opened, false);
                 t.stirred = true;
             }
         }
@@ -490,7 +534,7 @@ impl Keep {
     pub fn of(colors: impl FnOnce(&mut WideMark)) -> Keep {
         let mut mark = WideMark::default();
         colors(&mut mark);
-        if mark == WideMark::default() {
+        if mark.is_empty() {
             return Keep { _held: None };
         }
         let id = table().map_or(u64::MAX, |mut t| t.register(mark));

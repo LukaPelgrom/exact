@@ -105,6 +105,13 @@ pub(super) fn rewrite_component_outcomes(c: &mut Component, shapes: &[ShapeDecl]
             rewrite_outcome_expr(k, &mut ctx);
         }
     }
+    for q in &mut c.sequences {
+        let options = q.options.iter_mut().map(|(_, value, _)| value);
+        let play = std::iter::once(&mut q.tracks).chain(options);
+        for e in q.gate.iter_mut().chain(&mut q.key).chain(play) {
+            rewrite_outcome_expr(e, &mut ctx);
+        }
+    }
     rewrite_outcome_nodes(&mut c.view, &mut ctx);
 
     // Only hoist `when cond` into `derive __gate_<r>` for gated resources actually observed

@@ -158,3 +158,108 @@ mod expiry;
 
 #[path = "tests/refresh.rs"]
 mod refresh;
+
+#[test]
+fn rfc_9207_rejects_a_different_or_duplicate_issuer_before_exchange() {
+    struct NoExchange;
+    impl TokenTransport for NoExchange {
+        fn exchange(&self, _: &Url, _: &str) -> Result<TokenResponse, AuthError> {
+            panic!("unexpected exchange")
+        }
+    }
+    for (issuer, expected) in [
+        ("https%3A%2F%2Fother.test", AuthError::IssuerMismatch),
+        ("https%3A%2F%2Fissuer.test%2F", AuthError::IssuerMismatch),
+        (
+            "https%3A%2F%2Fissuer.test&iss=https%3A%2F%2Fissuer.test",
+            AuthError::InvalidCallback,
+        ),
+    ] {
+        let backend = OAuthMemoryStore::new();
+        let mut session = AuthSessionController::new(settings(), &backend, NoExchange).unwrap();
+        let step = session.begin_sign_in().unwrap();
+        assert!(step.authorize_url.contains("code_challenge_method=S256"));
+        let callback = format!(
+            "fixture://login/callback?state={}&code=fixture-code&iss={issuer}",
+            step.state
+        );
+        assert_eq!(
+            session
+                .complete_callback(step.nonce_generation, &callback)
+                .unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn resource_follows_the_code_and_refresh_but_prompt_stays_in_the_browser() {
+    struct Provider;
+    impl TokenTransport for Provider {
+        fn exchange(&self, _: &Url, form: &str) -> Result<TokenResponse, AuthError> {
+            assert!(!form.contains("prompt"));
+            assert_eq!(
+                form.matches("resource=https%3A%2F%2Fapi.example%2Fnotes")
+                    .count(),
+                1
+            );
+            TokenResponse::from_json(br#"{"access_token":"fixture-access","refresh_token":"fixture-refresh","token_type":"Bearer","subject":"alice","issuer":"https://issuer.test"}"#)
+        }
+    }
+    let mut config = settings();
+    config
+        .authorization_endpoint
+        .push_str("?resource=https%3A%2F%2Fapi.example%2Fnotes&prompt=login");
+    let backend = OAuthMemoryStore::new();
+    let mut session = AuthSessionController::new(config, &backend, Provider).unwrap();
+    let step = session.begin_sign_in().unwrap();
+    assert!(step.authorize_url.contains("prompt=login"));
+    let callback = format!(
+        "fixture://login/callback?state={}&code=fixture-code&iss=https%3A%2F%2Fissuer.test",
+        step.state
+    );
+    session
+        .complete_callback(step.nonce_generation, &callback)
+        .unwrap();
+    assert_eq!(session.refresh_access().unwrap(), Refreshed::Committed);
+}
+
+fn slot_keys(s: &str, slot: u8) -> [String; 2] {
+    let (mut a, mut r) = ([0u8; 32], [0u8; 32]);
+    [
+        slot_key(&mut a, false, s, slot).into(),
+        slot_key(&mut r, true, s, slot).into(),
+    ]
+}
+
+fn access_tag(metadata: &str, access: &str) -> String {
+    tagged_access(metadata, access)[..64].to_owned()
+}
+
+#[test]
+fn user_info_binds_a_standard_bearer_to_the_configured_provider() {
+    let token = br#"{"access_token":"fixture-access","token_type":"Bearer","id_token":"ignored"}"#;
+    assert!(TokenResponse::from_json(token).is_err());
+    let user_info = |body: &[u8], identity: &[u8]| {
+        TokenResponse::with_user_info(body, "https://issuer.test", |bearer| {
+            assert_eq!(bearer, "fixture-access");
+            Ok(identity.to_vec())
+        })
+    };
+    let reply = user_info(token, br#"{"sub":"alice"}"#).unwrap();
+    assert_eq!(reply.0.subject, "alice");
+    assert_eq!(reply.0.issuer, "https://issuer.test");
+    for profile in [
+        r#"{"sub":"alice","iss":"https://other.test"}"#,
+        r#"{"sub":"alice","sub":"bob"}"#,
+        r#"{"sub":"fixture-access"}"#,
+        r#"{"sub":""}"#,
+        r#"{"email":"a@example.org"}"#,
+    ] {
+        assert!(user_info(token, profile.as_bytes()).is_err());
+    }
+    let conflict = br#"{"access_token":"fixture-access","token_type":"Bearer","subject":"bob"}"#;
+    assert!(user_info(conflict, br#"{"sub":"alice"}"#).is_err());
+    let bad = br#"{"access_token":"fixture-access\n","token_type":"Bearer"}"#;
+    assert!(TokenResponse::with_user_info(bad, "https://issuer.test", |_| unreachable!()).is_err());
+}

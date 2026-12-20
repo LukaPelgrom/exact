@@ -332,8 +332,7 @@ fn model_pause_holds_the_senders_press(app: Fixture, seed: PauseSeed) -> Result<
 }
 
 fn check_compiler_refusals(check: &str) {
-    // A child's mutation is a root row of its use's own, lifted only where
-    // no view unmounts it, so no view pauses it; a child's task is refused.
+    // A root timer or send cannot follow the lifetime of a conditional use.
     for (kind, source, id, message) in [
         (
             "mutation",
@@ -343,16 +342,16 @@ fn check_compiler_refusals(check: &str) {
         ),
         (
             "task",
-            "component A\n  view\n    Sheet()\ncomponent Sheet\n  state n = 0\n  task reveal mount\n    after(1, bump)\n  action bump\n    n = n + 1\n  view\n    text \"x\"\n",
-            "type-child-resource",
-            "only the root, the root file's first component (`A`), may declare a `task`: a timer is the app's; `Sheet` is a child",
+            "component A\n  state on = true\n  view\n    if on\n      Sheet()\ncomponent Sheet\n  state n = 0\n  task reveal mount\n    after(1, bump)\n  action bump\n    n = n + 1\n  view\n    text \"x\"\n",
+            "syntax-child-request-place",
+            "`Sheet` owns task `reveal`",
         ),
     ] {
         let file = contract_syntax::parse(source).unwrap();
         let error = contract_types::check(&file, contract_lower::tags::style)
             .err()
             .unwrap_or_else(|| {
-                panic!("compiler admitted a child {kind}; reopen owner pause ({check})")
+                panic!("compiler admitted a child {kind} under `if`. Reopen owner pause ({check})")
             });
         assert_eq!(error.id, id);
         assert!(error.message.starts_with(message), "{}", error.message);

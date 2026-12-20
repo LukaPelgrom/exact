@@ -10,6 +10,6 @@ platform = "linux"
 
 package = "exact-session"
 
-paths = ["session", "cli", "apps/notes", "tools/browser/launch.mjs"]
+paths = ["session", "cli", "apps/notes", "apps/hello/app.json", "web/tests/fixtures/pointer-rows.contract", "tools/browser/launch.mjs"]
 
 reason = "Deliberately slow launch and the real web host compare handle and blocking answers and refusals byte for byte; every handle seed and the hostless acceptance remain blocking."

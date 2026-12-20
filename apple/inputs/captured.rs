@@ -51,124 +51,76 @@ pub unsafe extern "C" fn exact_links_list_seek(raw: *mut c_void) {
 }
 
 #[cfg(not(exact_apple_canvas))]
-fn create<E: Engine>(engine: Result<E, String>, open: bool) -> *mut c_void {
+fn create<E: Engine>(_: u64, engine: Result<E, String>, open: bool) -> *mut c_void {
     let session = engine
         .and_then(|engine| Session::prepare(engine, open))
         .unwrap_or_else(Session::failed);
     Box::into_raw(Box::new(session)).cast()
 }
 
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
-/// When `PAIR` is true, forwards `links.row_pairs` onto the engine; image companions pass
-/// `PAIR = false` so the discarded inner engine skips duplicate row pairing (`LLP 1251.000`).
 #[cfg(not(exact_apple_canvas))]
-pub unsafe fn unstyled_engine_with<const PAIR: bool>(
-    (bytes, len): (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: Option<Measure>,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    #[cfg(not(exact_core_product))]
-    let reg = Registry::take(links);
-    #[cfg(exact_core_product)]
-    let _ = links;
-    if bytes.is_null() || len == 0 {
-        return Err("empty plan; embed a compiled plan".into());
-    }
-    let measure = measure.ok_or("missing text measurer; supply the platform callback")?;
-    #[allow(unused_mut)]
-    let mut engine = exact_apple_session::core_engine(
-        slice::from_raw_parts(bytes, len),
-        id,
-        Box::new(PlatformMeasure(measure)),
-        viewport,
-    )?;
-    #[cfg(all(not(exact_core_product), not(target_os = "android")))]
-    reg.configure::<PAIR>(&mut engine);
-    Ok(engine)
+macro_rules! engine_factory {
+    ($with:ident, $engine:ident, $callback:ty, |$measure:ident| $platform:expr;
+        $($name:ident => $pair:literal),+) => {
+        /// # Safety
+        /// Plan bytes and callback are live. Links transfers exactly once.
+        /// Image companions pass `PAIR = false` because they pair rows themselves (LLP 1251.000).
+        pub unsafe fn $with<const PAIR: bool>(
+            (bytes, len): (*const u8, usize),
+            id: u64,
+            viewport: Viewport,
+            $measure: $callback,
+            links: *mut c_void,
+        ) -> Result<exact_apple_session::CoreEngine, String> {
+            #[cfg(not(exact_core_product))]
+            let reg = Registry::take(links);
+            #[cfg(exact_core_product)]
+            let _ = links;
+            if bytes.is_null() || len == 0 {
+                return Err("empty plan; embed a compiled plan".into());
+            }
+            #[allow(unused_mut)]
+            let mut engine = exact_apple_session::$engine(
+                slice::from_raw_parts(bytes, len),
+                id,
+                Box::new($platform),
+                viewport,
+            )?;
+            #[cfg(all(not(exact_core_product), not(target_os = "android")))]
+            reg.configure::<PAIR>(&mut engine);
+            Ok(engine)
+        }
+
+        $(
+            /// # Safety
+            /// Plan bytes and callback are live. Links transfers exactly once.
+            pub unsafe fn $name(
+                plan: (*const u8, usize),
+                id: u64,
+                viewport: Viewport,
+                measure: $callback,
+                links: *mut c_void,
+            ) -> Result<exact_apple_session::CoreEngine, String> {
+                $with::<$pair>(plan, id, viewport, measure, links)
+            }
+        )+
+    };
 }
 
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
 #[cfg(not(exact_apple_canvas))]
-pub unsafe fn unstyled_engine(
-    plan: (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: Option<Measure>,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    unstyled_engine_with::<false>(plan, id, viewport, measure, links)
+engine_factory! {
+    unstyled_engine_with, core_engine, Option<Measure>, |measure| PlatformMeasure(
+        measure.ok_or("missing text measurer; supply the platform callback")?
+    );
+    unstyled_engine => false,
+    unstyled_engine_paired => true
 }
 
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
 #[cfg(not(exact_apple_canvas))]
-pub unsafe fn unstyled_engine_paired(
-    plan: (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: Option<Measure>,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    unstyled_engine_with::<true>(plan, id, viewport, measure, links)
-}
-
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
-#[cfg(not(exact_apple_canvas))]
-pub unsafe fn styled_engine_with<const PAIR: bool>(
-    (bytes, len): (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: StyledMeasure,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    #[cfg(not(exact_core_product))]
-    let reg = Registry::take(links);
-    #[cfg(exact_core_product)]
-    let _ = links;
-    if bytes.is_null() || len == 0 {
-        return Err("empty plan; embed a compiled plan".into());
-    }
-    #[allow(unused_mut)]
-    let mut engine = exact_apple_session::core_styled_engine(
-        slice::from_raw_parts(bytes, len),
-        id,
-        Box::new(PlatformStyledMeasure(measure)),
-        viewport,
-    )?;
-    #[cfg(all(not(exact_core_product), not(target_os = "android")))]
-    reg.configure::<PAIR>(&mut engine);
-    Ok(engine)
-}
-
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
-#[cfg(not(exact_apple_canvas))]
-pub unsafe fn styled_engine(
-    plan: (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: StyledMeasure,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    styled_engine_with::<false>(plan, id, viewport, measure, links)
-}
-
-/// # Safety
-/// Plan bytes and callback are live. Links transfers exactly once.
-#[cfg(not(exact_apple_canvas))]
-pub unsafe fn styled_engine_paired(
-    plan: (*const u8, usize),
-    id: u64,
-    viewport: Viewport,
-    measure: StyledMeasure,
-    links: *mut c_void,
-) -> Result<exact_apple_session::CoreEngine, String> {
-    styled_engine_with::<true>(plan, id, viewport, measure, links)
+engine_factory! {
+    styled_engine_with, core_styled_engine, StyledMeasure, |measure| PlatformStyledMeasure(measure);
+    styled_engine => false,
+    styled_engine_paired => true
 }
 
 pub fn capture_shown<E: ShownInputs>(session: &mut Session<E>) -> *mut ShownIdentity {
@@ -358,41 +310,6 @@ pub fn live_alert_target(engine: &exact_apple_session::CoreEngine, target: Targe
     engine.live_alert_target(target)
 }
 
-#[cfg(not(exact_apple_canvas))]
-macro_rules! constructors {
-    ($prefix:literal, $($name:ident: $suffix:literal, $factory:ident, $measure:ty $(, $select:path)?);+ $(;)?) => {
-        $(
-            /// # Safety
-            /// Nonempty plan bytes must be readable for `len` bytes during this call, and a supplied
-            /// measurement callback must remain callable on the session thread until the session is freed.
-            /// Transfer an owned registry from this archive exactly once (or null for core products).
-            #[export_name = concat!($prefix, $suffix)]
-            pub unsafe extern "C" fn $name(
-                bytes: *const u8,
-                len: usize,
-                id: u64,
-                width: f32,
-                height: f32,
-                font: f32,
-                measure: $measure,
-                links: *mut c_void,
-            ) -> *mut c_void {
-                #[cfg(exact_core_product)]
-                let open = links.is_null();
-                #[cfg(not(exact_core_product))]
-                let open = if links.is_null() {
-                    true
-                } else {
-                    (*links.cast::<Registry>()).open_at_creation
-                };
-                create($factory(
-                    (bytes, len), id, Viewport { width, height, font }, measure, links,
-                )$(.and_then($select))?, open)
-            }
-        )+
-    };
-}
-
 macro_rules! shown_entries {
     ($prefix:literal, $e:ty) => {
         #[cfg(exact_native)]
@@ -409,10 +326,11 @@ macro_rules! shown_entries {
                 Ok((Verdict::Dropped | Verdict::WrongSession | Verdict::StaleGeneration, _)) => true,
                 Ok((verdict, recorded)) => {
                     *ran = recorded;
-                    session.record(match verdict {
+                    let result = match verdict {
                         Verdict::Accepted | Verdict::Idle => Ok(()),
-                        v => Err(format!("turn {v:?}; inspect the engine record")),
-                    })
+                        v => session.engine().and_then(|e| Err(e.engine.turn_error(v))),
+                    };
+                    session.record(result)
                 }
                 Err(error) => session.record(Err(error)),
             }
@@ -554,65 +472,21 @@ macro_rules! host_entries {
                 e.engine.set_list_placement(true, pixel);
             }
         }
-        /// # Safety
-        /// Session is live and exclusive; `min` and `max` are writable.
-        #[export_name = concat!($prefix, "scroll_quiet")]
-        pub unsafe extern "C" fn scroll_quiet(
-            raw: *mut c_void,
-            node: u32,
-            min: *mut f64,
-            max: *mut f64,
-        ) -> bool {
-            let s = &mut *raw.cast::<Session<$e>>();
-            let Some((lo, hi)) = s
-                .engine()
-                .ok()
-                .and_then(|e| e.engine.scroll_quiet_interval(node))
-            else {
-                return false;
-            };
-            *min = lo;
-            *max = hi;
-            true
-        }
+        crate::entries::scroll_entries!(
+            $prefix, Session<$e>, all(), scroll_quiet, scroll_interactive, take_renewed
+        );
         /// # Safety
         /// Supply the live, exclusive session for this constructor family
-        /// and a null or writable pointer for each placement output.
+        /// and a null or writable end tolerance.
         #[cfg(exact_host_appkit)]
-        #[export_name = concat!($prefix, "list_placement_v2")]
-        pub unsafe extern "C" fn list_placement(raw: *mut c_void, node: u32, shift: *mut f64, end_slack: *mut f64) -> usize {
+        #[export_name = concat!($prefix, "list_rows")]
+        pub unsafe extern "C" fn list_rows(raw: *mut c_void, node: u32, end_slack: *mut f64) -> usize {
             let s = &mut *raw.cast::<Session<$e>>();
-            let placement = s.engine().ok().and_then(|e| e.engine.list_placement(node)).unwrap_or_default();
-            if !shift.is_null() {
-                *shift = placement.shift;
-            }
+            let rows = s.engine().ok().and_then(|e| e.engine.list_rows(node)).unwrap_or_default();
             if !end_slack.is_null() {
-                *end_slack = placement.end_slack;
+                *end_slack = rows.end_slack;
             }
-            placement.count
-        }
-        /// # Safety
-        /// Session is live and exclusive.
-        #[export_name = concat!($prefix, "scroll_interactive")]
-        pub unsafe extern "C" fn scroll_interactive(raw: *mut c_void, active: bool) {
-            let s = &mut *raw.cast::<Session<$e>>();
-            if let Ok(e) = s.engine() {
-                e.engine.set_scroll_interactive(active);
-            }
-        }
-        /// # Safety
-        /// Session is live and exclusive; `emit` may be called for each renewed node id.
-        #[export_name = concat!($prefix, "take_renewed")]
-        pub unsafe extern "C" fn take_renewed(
-            raw: *mut c_void,
-            context: *mut c_void,
-            emit: extern "C" fn(*mut c_void, u32),
-        ) {
-            let s = &mut *raw.cast::<Session<$e>>();
-            let Ok(e) = s.engine() else { return };
-            for id in e.engine.take_renewed_views() {
-                emit(context, id);
-            }
+            rows.count
         }
 
         /// Report host-decoded natural image sizes to a captured CoreEngine session (`LLP 1252`).
@@ -632,50 +506,17 @@ macro_rules! host_entries {
             if n == 0 {
                 return true;
             }
-            if records.is_null() || (arena.is_null() && len != 0) {
-                return s.record(Err(
-                    "image size records and source arena must be present; report the shown source"
-                        .into(),
-                ));
-            }
-            let recs = slice::from_raw_parts(records, n);
-            let bytes = if len == 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(arena, len)
+            let decoded = match exact_apple_session::decode_image_sizes(records, n, arena, len) {
+                Ok(d) => d,
+                Err(msg) => return s.record(Err(msg.into())),
             };
-            let verdict = match s.engine() {
-                Ok(loaded) => {
-                    let mut decoded = Vec::with_capacity(n);
-                    for r in recs {
-                        let Some(source) = bytes
-                            .get(r.source_offset as usize..)
-                            .and_then(|b| b.get(..r.source_count as usize))
-                            .and_then(|b| core::str::from_utf8(b).ok())
-                        else {
-                            return s.record(Err(
-                                "image size source is outside its UTF-8 arena; report the shown source"
-                                    .into(),
-                            ));
-                        };
-                        decoded.push(exact_apple_session::ImageSize {
-                            session: r.session,
-                            revision: r.revision,
-                            node: r.node,
-                            generation: r.generation,
-                            width: r.width,
-                            height: r.height,
-                            source: source.into(),
-                        });
-                    }
-                    let v = exact_apple_session::CoreEngine::image_sizes(&mut loaded.engine, &decoded);
-                    if v == Verdict::Accepted {
-                        let _ = loaded.engine.run();
-                    }
-                    Ok(v)
+            let verdict = s.engine().map(|loaded| {
+                let v = exact_apple_session::CoreEngine::image_sizes(&mut loaded.engine, &decoded);
+                if v == Verdict::Accepted {
+                    let _ = loaded.engine.run();
                 }
-                Err(e) => Err(e),
-            };
+                v
+            });
             match verdict {
                 Ok(Verdict::Accepted | Verdict::Idle | Verdict::Dropped | Verdict::WrongSession | Verdict::StaleGeneration) => true,
                 Ok(v) => s.record(Err(format!("image sizes {v:?}; report the shown source"))),
@@ -683,83 +524,6 @@ macro_rules! host_entries {
             }
         }
 
-        #[export_name = concat!($prefix, "carrier_poll")]
-        unsafe extern "C" fn carrier_poll(
-            raw: *mut c_void,
-            context: *mut c_void,
-            start: extern "C" fn(*mut c_void, *mut c_void),
-            abort: extern "C" fn(*mut c_void, u64),
-        ) {
-            let s = &mut *raw.cast::<Session<$e>>();
-            s.advance_live_clock();
-            let e = s.engine().expect("transport session did not boot; recreate it with a valid plan");
-            for ticket in e.take_cancelled() {
-                abort(context, ticket);
-            }
-            for request in e.take_work() {
-                start(context, Box::into_raw(Box::new(request)).cast());
-            }
-        }
-
-        #[export_name = concat!($prefix, "carrier_deliver")]
-        unsafe extern "C" fn carrier_deliver(raw: *mut c_void, request: *const c_void, reply: *mut c_void, len: *mut usize) -> *const u8 {
-            let s = &mut *raw.cast::<Session<$e>>();
-            s.advance_live_clock();
-            let reply = *Box::from_raw(reply.cast::<Reply>());
-            let value = match s.engine() {
-                Ok(e) => format!("{:?}", e.deliver(&(*request.cast::<Work<Exchange>>()).capability, reply)),
-                Err(e) => e,
-            };
-            let bytes = s.output(value);
-            *len = bytes.len();
-            bytes.as_ptr()
-        }
-
-        #[export_name = concat!($prefix, "carrier_open_kept")]
-        unsafe extern "C" fn carrier_open_kept(
-            raw: *mut c_void,
-            url: *const u8,
-            url_len: usize,
-            kept: *const u8,
-            kept_len: usize,
-        ) -> bool {
-            let s = &mut *raw.cast::<Session<$e>>();
-            let Ok(original) = std::str::from_utf8(if url.is_null() || url_len == 0 {
-                b"/"
-            } else {
-                slice::from_raw_parts(url, url_len)
-            }) else {
-                return false;
-            };
-            let kept_slice = if kept.is_null() || kept_len == 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(kept, kept_len)
-            };
-            let settle = s.settler();
-            let stripped = exact_apple_session::strip_app_scheme(original);
-            let result = s.engine().and_then(|e| {
-                e.open_kept(&stripped, kept_slice)
-                    .map_err(|err| format!("unknown location {original}: {err:?}; open exact3:///"))?;
-                settle(e);
-                Ok(())
-            });
-            s.record(result)
-        }
-
-        #[export_name = concat!($prefix, "carrier_take_kept")]
-        unsafe extern "C" fn carrier_take_kept(raw: *mut c_void, len: *mut usize) -> *const u8 {
-            let s = &mut *raw.cast::<Session<$e>>();
-            let Some(bytes) = s.engine().ok().and_then(|e| e.take_kept()) else {
-                *len = 0;
-                return ptr::null();
-            };
-            let mut boxed = bytes.into_boxed_slice();
-            *len = boxed.len();
-            let ptr = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
-            ptr
-        }
     }
 }
 
@@ -781,90 +545,25 @@ macro_rules! host {
             pub type E = Selected<$clock, $shown>;
             exact_apple_session::core_entries!($prefix, E);
             host_entries!($prefix, E);
+            session_transport!(
+                $prefix, Session<E>, carrier_poll, carrier_deliver, carrier_open_kept, carrier_take_kept
+            );
             exact_apple_session::drive_entries!($prefix, E);
             exact_apple_session::window_entries!($prefix, E);
             #[cfg(exact_native)]
             exact_apple_session::viewport_entries!($prefix, E);
             $(enable!($extra, $prefix $(, $flag)?);)*
             #[cfg(not(exact_apple_canvas))]
-            constructors!($prefix,
-                plain: "create", unstyled_engine_paired, Option<Measure>;
-                styled: "create_styled", styled_engine_paired, StyledMeasure;
-                plain_scroll: "create_inputs", unstyled_engine_paired, Option<Measure>;
-                styled_scroll: "create_styled_inputs", styled_engine_paired, StyledMeasure;
+            exact_apple_session::input_constructors!(@archive $prefix, create, registry = not(exact_core_product);
+                pub plain: "create", unstyled_engine_paired, Option<Measure>;
+                pub styled: "create_styled", styled_engine_paired, StyledMeasure;
+                pub plain_scroll: "create_inputs", unstyled_engine_paired, Option<Measure>;
+                pub styled_scroll: "create_styled_inputs", styled_engine_paired, StyledMeasure;
             );
             #[cfg(all(exact_core_product, not(exact_apple_canvas)))]
-            #[export_name = concat!($prefix, "create_in_app")]
-            #[allow(clippy::too_many_arguments)]
-            pub unsafe extern "C" fn create_in_app(
-                app_raw: *mut c_void,
-                id: u64,
-                primary: bool,
-                rooted: bool,
-                width: f32,
-                height: f32,
-                font: f32,
-                measure: Option<Measure>,
-                links: *mut c_void,
-                initial_url: *const u8,
-                initial_url_len: usize,
-                wake_ctx: *mut c_void,
-                wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-                wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-            ) -> *mut c_void {
-                let open_default = links.is_null();
-                let res = exact_apple_session::window::build_core_in_app(
-                    app_raw,
-                    id,
-                    primary,
-                    rooted,
-                    Viewport { width, height, font },
-                    measure,
-                    initial_url,
-                    initial_url_len,
-                    wake_ctx,
-                    wake_fn,
-                    wake_drop,
-                )
-                .and_then(|(engine, initial)| prepare_window(engine, initial.as_deref(), open_default));
-                Box::into_raw(Box::new(res.unwrap_or_else(Session::failed))).cast()
-            }
-            #[cfg(all(exact_core_product, not(exact_apple_canvas)))]
-            #[export_name = concat!($prefix, "create_styled_in_app")]
-            #[allow(clippy::too_many_arguments)]
-            pub unsafe extern "C" fn create_styled_in_app(
-                app_raw: *mut c_void,
-                id: u64,
-                primary: bool,
-                rooted: bool,
-                width: f32,
-                height: f32,
-                font: f32,
-                measure: StyledMeasure,
-                links: *mut c_void,
-                initial_url: *const u8,
-                initial_url_len: usize,
-                wake_ctx: *mut c_void,
-                wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-                wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-            ) -> *mut c_void {
-                let open_default = links.is_null();
-                let res = exact_apple_session::window::build_core_styled_in_app(
-                    app_raw,
-                    id,
-                    primary,
-                    rooted,
-                    Viewport { width, height, font },
-                    measure,
-                    initial_url,
-                    initial_url_len,
-                    wake_ctx,
-                    wake_fn,
-                    wake_drop,
-                )
-                .and_then(|(engine, initial)| prepare_window(engine, initial.as_deref(), open_default));
-                Box::into_raw(Box::new(res.unwrap_or_else(Session::failed))).cast()
-            }
+            exact_apple_session::window_entries!(
+                @constructors $prefix, all(), create_in_app, create_styled_in_app
+            );
         }
     }
 }
@@ -933,30 +632,7 @@ exact_apple_session::native_input_installers!(
 );
 
 #[cfg(exact_native)]
-pub fn deliver_dialog_commands(
-    commands: Vec<DialogCommand>,
-    context: *mut c_void,
-    receive: extern "C" fn(*mut c_void, u32, bool),
-) -> Result<(), String> {
-    if commands.iter().any(|command| {
-        !matches!(
-            command.action,
-            DialogAction::ShowModal | DialogAction::Close
-        )
-    }) {
-        return Err(
-            "dialog acknowledgement returned a popover action; publish ShowModal or Close".into(),
-        );
-    }
-    for command in commands {
-        receive(
-            context,
-            command.target,
-            command.action == DialogAction::ShowModal,
-        );
-    }
-    Ok(())
-}
+pub use exact_apple_session::captured_session::{deliver_dialog_commands, DialogReceiver};
 
 #[cfg(exact_native)]
 pub fn select_dialog_carrier(
@@ -972,66 +648,12 @@ pub(crate) mod dialogs {
 
     type DialogSession = Session<Selected<{ !cfg!(feature = "shown-archive") }, true>>;
 
-    macro_rules! constructor {
-        ($name:ident, $factory:ident, $measure:ty) => {
-            #[cfg(not(exact_apple_canvas))]
-            #[no_mangle]
-            pub(crate) unsafe extern "C" fn $name(
-                bytes: *const u8,
-                len: usize,
-                id: u64,
-                width: f32,
-                height: f32,
-                font: f32,
-                measure: $measure,
-                links: *mut c_void,
-            ) -> *mut c_void {
-                #[cfg(exact_core_product)]
-                let open = links.is_null();
-                #[cfg(not(exact_core_product))]
-                let open = if links.is_null() {
-                    true
-                } else {
-                    (*links.cast::<ArchiveRegistry>()).open_at_creation
-                };
-                create(
-                    $factory(
-                        (bytes, len),
-                        id,
-                        Viewport {
-                            width,
-                            height,
-                            font,
-                        },
-                        measure,
-                        links,
-                    )
-                    .and_then(select_dialog_carrier),
-                    open,
-                )
-            }
-        };
-    }
-
-    constructor!(
-        exact_clock_shown_create_dialogs,
-        unstyled_engine_paired,
-        Option<Measure>
-    );
-    constructor!(
-        exact_clock_shown_create_inputs_dialogs,
-        unstyled_engine_paired,
-        Option<Measure>
-    );
-    constructor!(
-        exact_clock_shown_create_styled_dialogs,
-        styled_engine_paired,
-        StyledMeasure
-    );
-    constructor!(
-        exact_clock_shown_create_styled_inputs_dialogs,
-        styled_engine_paired,
-        StyledMeasure
+    #[cfg(not(exact_apple_canvas))]
+    exact_apple_session::input_constructors!(@archive "exact_clock_shown_", create, registry = not(exact_core_product);
+        pub(crate) exact_clock_shown_create_dialogs: "create_dialogs", unstyled_engine_paired, Option<Measure>, select_dialog_carrier;
+        pub(crate) exact_clock_shown_create_inputs_dialogs: "create_inputs_dialogs", unstyled_engine_paired, Option<Measure>, select_dialog_carrier;
+        pub(crate) exact_clock_shown_create_styled_dialogs: "create_styled_dialogs", styled_engine_paired, StyledMeasure, select_dialog_carrier;
+        pub(crate) exact_clock_shown_create_styled_inputs_dialogs: "create_styled_inputs_dialogs", styled_engine_paired, StyledMeasure, select_dialog_carrier;
     );
 
     #[no_mangle]
@@ -1039,7 +661,7 @@ pub(crate) mod dialogs {
         raw: *mut c_void,
         ack: *const Acknowledgement,
         context: *mut c_void,
-        receive: extern "C" fn(*mut c_void, u32, bool),
+        receive: DialogReceiver,
     ) -> bool {
         let session = &mut *raw.cast::<DialogSession>();
         let result = session.engine().and_then(|loaded| {
@@ -1082,11 +704,11 @@ pub fn select_back_guard_carrier(
 mod back_guards {
     use super::*;
 
-    constructors!("exact_clock_shown_",
-        plain: "create_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;
-        styled: "create_styled_back_guards", styled_engine_paired, StyledMeasure, select_back_guard_carrier;
-        plain_scroll: "create_inputs_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;
-        styled_scroll: "create_styled_inputs_back_guards", styled_engine_paired, StyledMeasure, select_back_guard_carrier;
+    exact_apple_session::input_constructors!(@archive "exact_clock_shown_", create, registry = not(exact_core_product);
+        pub plain: "create_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;
+        pub styled: "create_styled_back_guards", styled_engine_paired, StyledMeasure, select_back_guard_carrier;
+        pub plain_scroll: "create_inputs_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;
+        pub styled_scroll: "create_styled_inputs_back_guards", styled_engine_paired, StyledMeasure, select_back_guard_carrier;
     );
 }
 

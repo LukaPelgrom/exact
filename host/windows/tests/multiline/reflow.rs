@@ -4,50 +4,16 @@ mod composition;
 mod dense;
 #[path = "reflow/jumps.rs"]
 mod jumps;
+#[path = "../field/layout.rs"]
+mod layout;
 
 use super::*;
+use layout::{await_paint, draw_at, finish};
 use std::time::Duration;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-fn await_paint(hwnd: HWND, deadline: Instant) -> Result<()> {
-    unsafe {
-        while !GetUpdateRect(hwnd, None, false).as_bool() {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis();
-            assert!(remaining > 0, "missing repaint after shaping");
-            MsgWaitForMultipleObjectsEx(None, remaining as u32, QS_PAINT, MWMO_INPUTAVAILABLE);
-        }
-        ValidateRect(Some(hwnd), None).ok()?;
-    }
-    Ok(())
-}
-
 fn draw(hwnd: HWND, line: &Line, store: &Store) -> Result<usize> {
     draw_at(hwnd, line, store, RECTANGLE, 96)
-}
-
-fn draw_at(hwnd: HWND, line: &Line, store: &Store, area: RECT, dpi: u32) -> Result<usize> {
-    let shaped = match line.draw(store, area, dpi, 0) {
-        Err(e) if e.code() == TS_E_NOLAYOUT => finish(hwnd, line, store, area, dpi)?,
-        result => result?,
-    };
-    unsafe {
-        GdiFlush().ok()?;
-    }
-    Ok(shaped)
-}
-
-fn finish(hwnd: HWND, line: &Line, store: &Store, area: RECT, dpi: u32) -> Result<usize> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "layout did not converge");
-        await_paint(hwnd, deadline)?;
-        match line.draw(store, area, dpi, 0) {
-            Err(e) if e.code() == TS_E_NOLAYOUT => (),
-            result => return result,
-        }
-    }
 }
 
 #[test]
@@ -284,7 +250,32 @@ fn seeded_uncertain_arrows_still_require_layout() -> Result<()> {
         ("\u{202b}end!", 5..5, false, both),
         ("ab🦊", 4..4, false, both),
         ("e\u{301}x", 2..2, false, &[Motion::Left]),
-        ("be\u{301}", 1..1, false, both),
+        ("be\u{301}", 1..1, false, &[Motion::Left]),
+        ("be\u{200d}", 1..1, false, both),
+        ("x\u{1100}\u{1161}", 1..1, true, both),
+        ("x가\u{11a8}", 1..1, true, both),
+        ("xक्\u{200d}ष", 1..1, true, both),
+        ("xক্\u{200c}", 1..1, true, both),
+        ("xक्", 3..3, true, both),
+        ("xক্\u{200c}", 4..4, true, both),
+        ("xस्त्र", 6..6, true, both),
+        ("\u{202e}বাংলা", 6..6, true, both),
+        ("xक\u{9be}", 1..1, true, both),
+        ("\u{202e}किताब", 1..1, true, both),
+        ("\u{202d}বাংলা", 1..1, true, both),
+        ("x한\u{302e}", 1..1, true, both),
+        ("가\u{11a8}", 2..2, true, both),
+        ("\u{202e}서울", 1..1, true, both),
+        ("xא\u{301}y", 1..1, true, both),
+        ("xש\u{5b8}\u{5b8}y", 1..1, false, both),
+        ("xك\u{10ef0}y", 1..1, true, both),
+        ("be\u{301}\u{200c}", 1..1, true, both),
+        ("\u{202e}e\u{301}", 1..1, true, both),
+        ("\u{202e}42", 1..1, true, both),
+        ("\u{202d}٤٢", 1..1, true, both),
+        ("1️⃣2", 0..0, true, both),
+        ("۱\u{651}۲", 0..0, true, both),
+        (marks.as_str(), 0..0, true, both),
         ("\u{600}ab", 2..2, false, &[Motion::Left]),
         ("\u{202e}abc", 3..3, false, both),
         ("\u{202d}אב", 2..2, false, both),
@@ -1246,6 +1237,7 @@ fn seeded_restore_uses_the_logical_width_even_with_a_fixed_clip() -> Result<()> 
 #[test]
 #[ignore = "needs an interactive Windows desktop with TSF"]
 fn seeded_visible_edit_does_not_wait_for_an_offscreen_paragraph() -> Result<()> {
+    let _desktop = isolated::enter()?;
     let window = window()?;
     let hwnd = window.0;
     show(hwnd)?;
@@ -1412,6 +1404,7 @@ fn seeded_movement_can_enter_an_unmeasured_neighbor() -> Result<()> {
 #[ignore = "needs an interactive Windows desktop"]
 fn seeded_queued_keys_load_only_the_neighbor_they_enter() -> Result<()> {
     use Motion::*;
+    let _desktop = isolated::enter()?;
     let window = window()?;
     let hwnd = window.0;
     show(hwnd)?;

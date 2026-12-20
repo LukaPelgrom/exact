@@ -37,13 +37,15 @@ final class Transport: ExactOAuthTransport, @unchecked Sendable {
   }
 
   /// Answers every sign-in at once with `state` transformed by `returned`.
-  func answerSignIns(refreshToken: String, returned: @escaping @Sendable (String) -> String) {
+  func answerSignIns(
+    accessToken: String = "a", refreshToken: String?,
+    returned: @escaping @Sendable (String) -> String
+  ) {
     lock.withLock {
       signInReply = { state in
         let held = Held<SignInReply>()
-        held.answer(
-          .success((TokenBundle(accessToken: "a", expiresAtSecs: 1), refreshToken, returned(state)))
-        )
+        let bundle = TokenBundle(accessToken: accessToken, expiresAtSecs: 1)
+        held.answer(.success((bundle, refreshToken, returned(state))))
         return held
       }
     }
@@ -57,7 +59,7 @@ let unreserved = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
 
 @main
 struct Probe {
-  static func main() async {
+  static func main() async throws {
     let checks = Checks()
     // RFC 7636 Appendix B.
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -84,11 +86,11 @@ struct Probe {
       "constant-time comparison misjudged equality")
 
     // The transport is given the S256 challenge of the verifier it redeems, and a fresh state.
+    let args = ExactOauth_SignInArgs(issuer: "https://issuer.example")
     let transport = Transport()
     let session = ExactOAuthSession(transport: transport)
     transport.answerSignIns(refreshToken: "r1", returned: { $0 })
-    let signedIn = try? await session.signIn(
-      context: context(), args: ExactOauth_SignInArgs(issuer: "https://issuer.example"))
+    let signedIn = try? await session.signIn(context: context(), args: args)
     let call = transport.lock.withLock { transport.signIns.first }
     checks.that(signedIn?.accessToken == "a", "a sign-in whose state matched was refused")
     checks.that(
@@ -101,8 +103,7 @@ struct Probe {
     transport.answerSignIns(refreshToken: "forged", returned: { $0 + "x" })
     var error: Error?
     do {
-      _ = try await mismatched.signIn(
-        context: context(), args: ExactOauth_SignInArgs(issuer: "https://issuer.example"))
+      _ = try await mismatched.signIn(context: context(), args: args)
     } catch let e { error = e }
     checks.that(code(error) == "StateMismatch", "a sign-in whose state differed was accepted")
     error = nil
@@ -144,13 +145,50 @@ struct Probe {
     } catch let e { error = e }
     checks.that(code(error) == "NoRefreshToken", "a fenced refresh stored its rotated token")
 
+    for (refresh, expected) in [(nil, "a"), ("", "a"), ("r", "r")] {
+      let provider = Transport()
+      provider.answerSignIns(refreshToken: refresh, returned: { $0 })
+      let login = ExactOAuthSession(transport: provider)
+      _ = try await login.signIn(context: context(), args: args)
+      let first = try await login.signOut(options: .init())
+      let second = try await login.signOut(options: .init())
+      checks.that(
+        provider.lock.withLock { provider.revoked } == [expected],
+        "two sign-outs must revoke only the expected token for refreshToken=\(String(describing: refresh))"
+      )
+      checks.that(
+        first.revoked && !second.revoked,
+        "only the first sign-out should report revocation")
+    }
+
+    let bare = Transport()
+    bare.answerSignIns(accessToken: "", refreshToken: nil, returned: { $0 })
+    let emptySession = ExactOAuthSession(transport: bare)
+    _ = try await emptySession.signIn(context: context(), args: args)
+    let nothing = try await emptySession.signOut(options: .init())
+    checks.that(
+      bare.lock.withLock { bare.revoked.isEmpty } && !nothing.revoked,
+      "a sign-out with no token sent a revocation")
+
+    let provider = Transport()
+    provider.answerSignIns(refreshToken: "r", returned: { $0 })
+    let login = ExactOAuthSession(transport: provider)
+    _ = try await login.signIn(context: context(), args: args)
+    async let renewed = login.refresh(context: context(), args: ExactOauth_RefreshArgs())
+    await until { provider.refreshCalls() >= 1 }
+    provider.heldRefresh(0).answer(.success((TokenBundle(accessToken: "b", expiresAtSecs: 2), "")))
+    _ = try await renewed
+    let result = try await login.signOut(options: .init())
+    checks.that(
+      provider.lock.withLock { provider.revoked } == ["r"] && result.revoked,
+      "an empty replacement refresh token displaced the stored one")
+
     // A sign-in in flight when the session is destroyed ends refused; later calls are refused.
     let doomed = ExactOAuthSession(transport: transport)
     let held = Held<SignInReply>()
     transport.lock.withLock { transport.signInReply = { _ in held } }
     let pending = Task {
-      try await doomed.signIn(
-        context: context(), args: ExactOauth_SignInArgs(issuer: "https://issuer.example"))
+      try await doomed.signIn(context: context(), args: args)
     }
     await until { held.waiting }
     await doomed.destroy(sessionId: 1)

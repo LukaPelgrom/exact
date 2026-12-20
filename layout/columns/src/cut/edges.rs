@@ -1,11 +1,16 @@
 use super::*;
 
+fn in_flow(ctx: &StepContext<'_>, id: FragmentId) -> bool {
+    let s = ctx.tree.style(ctx.arena.borrow(id).node);
+    s.float == FloatSide::None && !positioned(s)
+}
+
 /// The break property a box carries at its block-start (`side` 0) or
 /// block-end edge, with what its first or last in-flow child carries there
 /// (CSS Fragmentation 3 §3.1): a forced value wins, then avoid.
 pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> ColumnBreak {
     let mut value = ColumnBreak::Auto;
-    let mut frag = ctx.arena.get(id);
+    let mut frag = ctx.arena.borrow(id);
     let mut current = Some(frag.node);
     for _ in 0..MAX_DEPTH {
         let Some(node) = current else { break };
@@ -20,15 +25,12 @@ pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> 
             break;
         }
         let edge = {
-            let in_flow = |c: &&PlacedChild| {
-                let style = ctx.tree.style(ctx.arena.get(c.fragment).node);
-                style.float == FloatSide::None && !positioned(style)
-            };
-            let mut items = frag.children.iter().filter(in_flow);
             let edge = if side == 0 {
-                items.next()
+                frag.children.iter().find(|c| in_flow(ctx, c.fragment))
             } else {
-                items.last()
+                (0..frag.children.len())
+                    .rev()
+                    .find_map(|i| frag.children.get(i).filter(|c| in_flow(ctx, c.fragment)))
             };
             if let Some(edge) = edge {
                 let style = ctx.tree.style(node);
@@ -42,15 +44,19 @@ pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> 
                     // A forced edge on any parallel item at this row edge
                     // is an edge of the row as a whole.
                     if ctx.tree.parent(node) == Some(ctx.node)
-                        && frag.children.iter().filter(in_flow).any(|item| {
-                            (one_row || item.offset.y == edge.offset.y)
-                                && ctx
-                                    .tree
-                                    .style(ctx.arena.get(item.fragment).node)
-                                    .column_style()
-                                    .breaks[side]
-                                    == ColumnBreak::Force
-                        })
+                        && frag
+                            .children
+                            .iter()
+                            .filter(|c| in_flow(ctx, c.fragment))
+                            .any(|item| {
+                                (one_row || item.offset.y == edge.offset.y)
+                                    && ctx
+                                        .tree
+                                        .style(ctx.arena.borrow(item.fragment).node)
+                                        .column_style()
+                                        .breaks[side]
+                                        == ColumnBreak::Force
+                            })
                     {
                         return ColumnBreak::Force;
                     }
@@ -59,7 +65,7 @@ pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> 
             edge.map(|c| c.fragment)
         };
         if let Some(id) = edge {
-            frag = ctx.arena.get(id);
+            frag = ctx.arena.borrow(id);
             current = Some(frag.node);
         }
     }
@@ -70,9 +76,10 @@ pub(super) fn edge_break(ctx: &StepContext<'_>, id: FragmentId, side: usize) -> 
 /// its side of the break. The preceding sibling's margin is discarded.
 pub(super) fn following_margin(
     ctx: &StepContext<'_>,
-    mut frag: std::rc::Rc<Fragment>,
+    id: FragmentId,
     own: U,
 ) -> Result<U, LayoutRefusal> {
+    let mut frag = ctx.arena.borrow(id);
     let (mut positive, mut negative) = (own.max(Z), own.min(Z));
     for _ in 0..MAX_DEPTH {
         let style = ctx.tree.style(frag.node);
@@ -85,16 +92,13 @@ pub(super) fn following_margin(
         {
             break;
         }
-        let Some(c) = frag.children.iter().find(|c| {
-            let s = ctx.tree.style(ctx.arena.get(c.fragment).node);
-            !positioned(s) && s.float == FloatSide::None
-        }) else {
+        let Some(c) = frag.children.iter().find(|c| in_flow(ctx, c.fragment)) else {
             break;
         };
         if c.offset.y != Z {
             break;
         }
-        let child = ctx.arena.get(c.fragment);
+        let child = ctx.arena.borrow(c.fragment);
         let s = ctx.tree.style(child.node);
         let width = frag.size.width
             - frag.padding.left

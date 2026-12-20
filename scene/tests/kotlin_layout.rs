@@ -1,7 +1,7 @@
 #![cfg(exact_scene_colours)]
 
 #[allow(dead_code)]
-#[path = "../build.rs"]
+#[path = "../images/generator/build.rs"]
 mod generator;
 
 use exact_scene::*;

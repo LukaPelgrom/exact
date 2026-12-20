@@ -14,10 +14,12 @@ pub(super) const BYTE_CAP: usize = 4 * 1024 * 1024;
 const LEAD: usize = 128;
 const REFILL_AT: usize = 64;
 
-pub(super) type Rows = Map<Vec<u8>, Arc<Held>>;
+pub(super) type KeyBytes = Arc<[u8]>;
+pub(super) type Rows = Map<KeyBytes, Arc<Held>>;
 
 pub(super) struct Held {
-    pub key: Vec<u8>,
+    pub key: KeyBytes,
+    pub position: KeyBytes,
     pub generation: u64,
     pub value: Presented,
     /// A later commit that keeps a summary keeps the field's bytes held here.
@@ -26,7 +28,7 @@ pub(super) struct Held {
 }
 
 impl Held {
-    pub fn new(key: Vec<u8>, record: PrimaryRecord, buffer: &mut Vec<u8>) -> Result<Self, Refusal> {
+    pub fn new(key: KeyBytes, position: &KeyBytes, record: PrimaryRecord) -> Result<Self, Refusal> {
         let value = Presented {
             at: Located {
                 identity: record.identity,
@@ -34,14 +36,15 @@ impl Held {
             },
             row: record.body,
         };
-        buffer.clear();
-        value.write(buffer).map_err(|_| Refusal::DamagedStore)?;
+        let bytes = value.encoded_size();
+        u32::try_from(bytes).map_err(|_| Refusal::DamagedStore)?;
         Ok(Self {
             key,
+            position: position.clone(),
             generation: record.generation,
             value,
             apart: record.apart,
-            bytes: buffer.len(),
+            bytes,
         })
     }
 }
@@ -56,7 +59,7 @@ pub struct View {
     forward: bool,
     limited: bool,
     pub(super) rows: Arc<Rows>,
-    pub(super) keys: Arc<Map<Vec<u8>, Vec<u8>>>,
+    pub(super) keys: Arc<Rows>,
 }
 
 impl View {
@@ -84,7 +87,7 @@ impl View {
             .rows
             .values()
             .enumerate()
-            .find(|(_, row)| row.value.at.identity == at.identity)?;
+            .find(|(_, r)| r.value.at.identity == at.identity)?;
         let forward = demand.velocity_rows_per_second >= 0.0;
         if forward != self.forward {
             return None;
@@ -107,7 +110,7 @@ impl View {
     }
 }
 
-type Slot = (Vec<u8>, u64);
+type Slot = (KeyBytes, u64);
 
 pub(super) fn read(
     reader: &Reader<'_, '_, impl Store>,
@@ -187,51 +190,51 @@ pub(super) fn read(
     };
     let sides = [side(false, amounts[0])?, side(true, amounts[1])?];
     let visible = [0, 1].map(|i| amounts[i].min(sides[i].positions.len()));
-    let lengths = [0, 1].map(|side| {
-        let extra = if side == usize::from(forward) {
+    let lengths = [0, 1].map(|s| {
+        let extra = if s == usize::from(forward) {
             LEAD
         } else {
             visible.iter().sum::<usize>() + 1
         };
-        sides[side]
+        sides[s]
             .target
-            .unwrap_or_else(|| visible[side].saturating_add(extra))
-            .max(visible[side])
-            .min(sides[side].positions.len())
-            .min(ROW_CAP.max(visible[side]))
+            .unwrap_or_else(|| visible[s].saturating_add(extra))
+            .max(visible[s])
+            .min(sides[s].positions.len())
+            .min(ROW_CAP.max(visible[s]))
     });
-    let slots = |counts: [usize; 2]| {
-        std::iter::once(&center).chain(
-            sides
-                .iter()
-                .zip(counts)
-                .flat_map(|(side, count)| side.positions.iter().take(count)),
-        )
+    let slots = |[before, after]: [usize; 2]| {
+        std::iter::once(&center)
+            .chain(&sides[0].positions[..before])
+            .chain(&sides[1].positions[..after])
     };
-    let mut bodies = reader.gather(slots(lengths).cloned(), held)?;
-    let anchor = bodies.get(&center.0).ok_or(Refusal::DamagedStore)?;
+    let mut bodies = reader.gather(slots(lengths), held)?;
+    let anchor = bodies.get(&*center.0).ok_or(Refusal::DamagedStore)?;
     let origin = (anchor.value.at.clone(), anchor.bytes);
     let sizes = [0, 1].map(|i| {
-        sides[i]
-            .positions
+        sides[i].positions[..lengths[i]]
             .iter()
-            .take(lengths[i])
-            .map(|(pos, _)| bodies[pos].bytes)
+            .map(|(pos, _)| bodies[&**pos].bytes)
             .collect::<Vec<_>>()
     });
     let count = trim(visible, &sizes, origin.1, forward)?;
     let low = edge(&bodies, &sides[0], &center, count[0], false);
     let high = edge(&bodies, &sides[1], &center, count[1], true);
-    let mut rows = Rows::new();
-    for pos in slots(count) {
-        rows.insert(
-            pos.0.clone(),
-            bodies.remove(&pos.0).ok_or(Refusal::DamagedStore)?,
-        );
-    }
+    let rows = if bodies.len() == 1 + count[0] + count[1] {
+        bodies
+    } else {
+        let mut rows = Rows::new();
+        for pos in slots(count) {
+            rows.insert(
+                pos.0.clone(),
+                bodies.remove(&*pos.0).ok_or(Refusal::DamagedStore)?,
+            );
+        }
+        rows
+    };
     let keys = rows
-        .iter()
-        .map(|(position, held)| (held.key.clone(), position.clone()))
+        .values()
+        .map(|row| (row.key.clone(), row.clone()))
         .collect();
     Ok(View {
         head,
@@ -261,7 +264,10 @@ fn local_anchor(
             }
             rows.iter()
                 .find(|(_, row)| row.value.at.identity == at.identity)
-                .or_else(|| rows.range((Bound::Included(&cut), Bound::Unbounded)).next())
+                .or_else(|| {
+                    rows.range((Bound::Included(cut.as_slice()), Bound::Unbounded))
+                        .next()
+                })
                 .or_else(|| {
                     (view.high.state == EdgeState::End)
                         .then(|| rows.iter().next_back())
@@ -293,8 +299,7 @@ fn extend(
     } else {
         None
     };
-    let range = rows.range(side_bounds(center, forward));
-    let mut range = range;
+    let mut range = rows.range(side_bounds(center, forward));
     let mut positions: Vec<_> = std::iter::from_fn(|| {
         if forward {
             range.next()
@@ -373,7 +378,7 @@ fn edge(rows: &Rows, side: &Side, center: &Slot, count: usize, forward: bool) ->
     } else {
         &side.positions[count - 1]
     };
-    let position = rows[&outer.0].value.at.position.clone();
+    let position = rows[&*outer.0].value.at.position.clone();
     Edge {
         state: EdgeState::Loaded,
         cut: if forward {
@@ -396,7 +401,7 @@ fn trim(
         + sizes
             .iter()
             .zip(visible)
-            .map(|(sizes, n)| sizes[..n].iter().sum::<usize>())
+            .map(|(s, n)| s[..n].iter().sum::<usize>())
             .sum::<usize>();
     if rows > ROW_CAP || bytes > BYTE_CAP {
         let (actual, limit) = if rows > ROW_CAP {

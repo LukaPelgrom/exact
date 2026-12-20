@@ -7,6 +7,7 @@ import UIKit
 
 private let pressDuration: CFTimeInterval = 0.12
 private let maxGhostPixels: CGFloat = 2048.0
+private let pressEaseOutTiming = CAMediaTimingFunction(name: .easeOut)
 
 @inline(__always)
 private func outerShadowLayers<T: UIView>(_: T, _: UInt32) -> [CALayer] { [] }
@@ -32,15 +33,17 @@ final class MotionHost: NSObject {
     var generation: UInt32
     var parentId: Int64
     var runToken: UInt64
-    var attachedAt: CFTimeInterval
+    let attachedAt: CFTimeInterval
+    var lastWire: String
     var enterSpecs: [MotionAnimSpec]
     var exitSpecs: [MotionAnimSpec]
-    var keys: [String]
-    var completedSpecs: Set<Int>
-    var pendingDelayedSpecs: Set<Int>
-    var specStartTimes: [Int: CFTimeInterval]
-    var pausedTimes: [Int: Double]
-    var committedPose: MotionPose
+    var keys: [String] = []
+    var completedSpecs: Set<Int> = []
+    var pendingDelayedSpecs: Set<Int> = []
+    // Every spec starts at attachedAt until it resumes from a pause.
+    var specStartTimes: [Int: CFTimeInterval] = [:]
+    var pausedTimes: [Int: Double] = [:]
+    var committedPose = MotionPose()
     var superseded: Set<PoseChannel> = []
     var hasPercentTranslate: Bool
     var hasBackgroundTrack: Bool
@@ -111,19 +114,14 @@ final class MotionHost: NSObject {
 
   static func detach(from view: SessionView) {
     guard let host = attached(to: view) else { return }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for id in Array(host.pressStates.keys) {
-      host.retirePress(id, departing: false, on: view)
+    withoutMotionActions {
+      for id in Array(host.pressStates.keys) { host.retirePress(id, departing: false, on: view) }
+      for id in Array(host.animStates.keys) { host.retireKeyframes(id, departing: false, on: view) }
+      for ghost in host.activeGhosts.values {
+        ghost.layer.removeAllAnimations()
+        ghost.layer.removeFromSuperlayer()
+      }
     }
-    for id in Array(host.animStates.keys) {
-      host.retireKeyframes(id, departing: false, on: view)
-    }
-    for ghost in host.activeGhosts.values {
-      ghost.layer.removeAllAnimations()
-      ghost.layer.removeFromSuperlayer()
-    }
-    CATransaction.commit()
     host.activeGhosts.removeAll()
     host.pressStates.removeAll()
     host.animStates.removeAll()
@@ -150,14 +148,17 @@ final class MotionHost: NSObject {
 
   func reapplyTransforms(_ revision: SceneRevision, on session: SessionView) {
     self.session = session
+    guard !animStates.isEmpty || !pressStates.isEmpty else { return }
     var ids = Set<UInt32>()
-    for row in revision.transforms {
+    for row in revision.transforms where animStates[row.node] != nil || pressStates[row.node] != nil
+    {
       ids.insert(row.node)
     }
     // A gesture can give up a rotated pose without a replacement box row.
     for r in revision.removals
     where r.table == SceneTable.transform.rawValue || r.table == SceneTable.gesture.rawValue {
-      ids.insert(UInt32(truncatingIfNeeded: r.key))
+      let id = UInt32(truncatingIfNeeded: r.key)
+      if animStates[id] != nil || pressStates[id] != nil { ids.insert(id) }
     }
     guard !ids.isEmpty else { return }
     for id in ids {
@@ -172,12 +173,11 @@ final class MotionHost: NSObject {
           applyPoseTransform(anim.committedPose, for: id, on: session)
         } else if hadTransform {
           let base = baseTransform(for: id, on: session)
-          CATransaction.begin()
-          CATransaction.setDisableActions(true)
-          session.views[id]?.layer.transform = base
-          paintLayerFor(id, on: session)?.transform = base
-          syncBoxShadowTransformHook(session, id, base)
-          CATransaction.commit()
+          withoutMotionActions {
+            session.views[id]?.layer.transform = base
+            paintLayerFor(id, on: session)?.transform = base
+            syncBoxShadowTransformHook(session, id, base)
+          }
         }
       }
       guard let press = pressStates[id] else { continue }
@@ -250,15 +250,12 @@ final class MotionHost: NSObject {
     let sourceLayer = view?.layer ?? paintLayer!
     let styleLayer = paintLayer ?? sourceLayer
 
-    var maxEnd: Double = 0
-    for spec in state.exitSpecs where !spec.paused && (!spec.infinite || spec.durationMs == 0) {
-      let active =
-        (spec.durationMs == 0 || (!spec.infinite && spec.iterations == 0))
-        ? 0.0 : Double(spec.durationMs) * Double(spec.iterations)
-      let end = Double(spec.delayMs) + active
-      if end > maxEnd { maxEnd = end }
-    }
-    if maxEnd <= 0 { return }
+    guard
+      state.exitSpecs.contains(where: { spec in
+        guard !spec.paused, !spec.infinite || spec.durationMs == 0 else { return false }
+        return Double(spec.delayMs) + Double(spec.durationMs) * Double(spec.iterations) > 0
+      })
+    else { return }
 
     let bounds = sourceLayer.bounds
     let presented = sourceLayer.presentation()
@@ -292,18 +289,16 @@ final class MotionHost: NSObject {
     {
       let savedViewOp = view?.layer.opacity
       let savedPaintOp = paintLayer?.opacity
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      view?.layer.opacity = 1
-      paintLayer?.opacity = 1
-      if exitHasBg { styleLayer.backgroundColor = nil }
-      CATransaction.commit()
+      withoutMotionActions {
+        view?.layer.opacity = 1
+        paintLayer?.opacity = 1
+        if exitHasBg { styleLayer.backgroundColor = nil }
+      }
 
       let format = UIGraphicsImageRendererFormat()
       format.scale = renderScale
       format.opaque = false
-      let renderer = UIGraphicsImageRenderer(size: bounds.size, format: format)
-      let image = renderer.image { ctx in
+      let image = UIGraphicsImageRenderer(size: bounds.size, format: format).image { ctx in
         if let view, liveOpacity == 1, savedViewOp == 1, !exitHasBg,
           drawExitShadows(
             view, over: paintLayer, from: presented, bounds: bounds, in: ctx.cgContext)
@@ -315,12 +310,11 @@ final class MotionHost: NSObject {
       }
       ghost.contents = image.cgImage
 
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      if let savedViewOp { view?.layer.opacity = savedViewOp }
-      if let savedPaintOp { paintLayer?.opacity = savedPaintOp }
-      if exitHasBg { styleLayer.backgroundColor = savedBg }
-      CATransaction.commit()
+      withoutMotionActions {
+        if let savedViewOp { view?.layer.opacity = savedViewOp }
+        if let savedPaintOp { paintLayer?.opacity = savedPaintOp }
+        if exitHasBg { styleLayer.backgroundColor = savedBg }
+      }
     }
     if exitHasBg {
       ghost.backgroundColor = savedBg
@@ -344,99 +338,46 @@ final class MotionHost: NSObject {
       exitRestTransform.axisY = 0
       exitRestTransform.axisZ = 1
     }
-    let exitRestBgPair = restingBackgroundPair(for: id, on: session)
+    let basis = KeyframeBasis(
+      size: bounds.size, alpha: restAlpha, transform: exitRestTransform,
+      background: restingBackgroundPair(for: id, on: session))
 
     CATransaction.begin()
     CATransaction.setCompletionBlock { [weak self, weak ghost] in
-      let finish: () -> Void = {
-        MainActor.assumeIsolated {
-          self?.activeGhosts.removeValue(forKey: ghostId)
-          ghost?.removeAllAnimations()
-          ghost?.removeFromSuperlayer()
-        }
-      }
-      if Thread.isMainThread {
-        finish()
-      } else {
-        DispatchQueue.main.async(execute: finish)
+      finishMotionOnMain {
+        self?.activeGhosts.removeValue(forKey: ghostId)
+        ghost?.removeAllAnimations()
+        ghost?.removeFromSuperlayer()
       }
     }
     var initialExitPose = MotionPose()
     for (idx, spec) in state.exitSpecs.enumerated()
     where !spec.paused && !(spec.infinite && spec.durationMs > 0) {
-      let exitDelayDelegate = makeExitDelayDelegate(
-        spec,
-        index: idx,
-        ghost: ghost,
-        size: bounds.size,
-        restingAlpha: restAlpha,
-        restingTransform: liveTransform,
-        restTransform: exitRestTransform,
-        restingBg: savedBg,
-        restingBgPair: exitRestBgPair,
-        isDark: isDark
-      )
+      let delegate = makeExitDelayDelegate(
+        spec, index: idx, ghost: ghost, basis: basis, restingTransform: liveTransform,
+        restingBg: savedBg, isDark: isDark)
       let outcome = attachSingleKeyframeSpec(
-        spec,
-        index: idx,
-        initialLocalTime: 0.0,
-        nodeId: id,
-        runToken: 0,
-        layers: [ghost],
-        bgLayer: ghost,
-        size: bounds.size,
-        restingAlpha: restAlpha,
-        restTransform: exitRestTransform,
-        restingBg: savedBg,
-        isDark: isDark,
-        isExit: true,
-        exitDelayDelegate: exitDelayDelegate
-      )
+        spec, index: idx, initialLocalTime: 0, nodeId: id, runToken: 0, layers: [ghost],
+        bgLayer: ghost, basis: basis, restingBg: savedBg, isDark: isDark, isExit: true,
+        exitDelayDelegate: delegate)
+      let progress: Double
       switch outcome {
-      case .delayedZeroActive:
-        if spec.fillMode == 2 || spec.fillMode == 3 {
-          let forwards = (spec.direction == 0 || spec.direction == 2)
-          let p = forwards ? 0.0 : 1.0
-          initialExitPose.merge(
-            sampleSpec(
-              spec,
-              atProgress: p,
-              size: bounds.size,
-              restingAlpha: restAlpha,
-              restTransform: exitRestTransform,
-              restingBgPair: exitRestBgPair
-            )
-          )
-        }
-      case .completedImmediately:
-        if spec.fillMode == 1 || spec.fillMode == 3 {
-          Self.pruneGhostKeys(ghost, before: idx, keyPaths: Self.animatedKeyPaths(of: spec))
-          let p = Self.finalDirectedProgress(
-            direction: spec.direction, iterations: spec.iterations, infinite: spec.infinite
-          )
-          initialExitPose.merge(
-            sampleSpec(
-              spec,
-              atProgress: p,
-              size: bounds.size,
-              restingAlpha: restAlpha,
-              restTransform: exitRestTransform,
-              restingBgPair: exitRestBgPair
-            )
-          )
-        }
+      case .delayedZeroActive where spec.fillsBefore:
+        progress = spec.initialProgress
+      case .completedImmediately where spec.fillsAfter:
+        Self.pruneGhostKeys(ghost, before: idx, keyPaths: Self.animatedKeyPaths(of: spec))
+        progress = Self.finalDirectedProgress(spec)
       default:
-        break
+        continue
       }
+      initialExitPose.merge(sampleSpec(spec, atProgress: progress, basis: basis))
     }
     if !initialExitPose.isEmpty {
       if let op = initialExitPose.opacity {
         ghost.opacity = Float(min(max(CGFloat(op), 0), 1))
       }
       if initialExitPose.hasTransform {
-        ghost.transform = makeTransform(
-          for: initialExitPose, restTransform: exitRestTransform
-        )
+        ghost.transform = makeTransform(for: initialExitPose, restTransform: exitRestTransform)
       }
       if let bg = initialExitPose.background {
         ghost.backgroundColor = packedCGColor(isDark ? bg.1 : bg.0)
@@ -500,22 +441,21 @@ final class MotionHost: NSObject {
     }
     clearPaintAnimations(paintLayer)
     pruneGhosts(attachedTo: view.layer, paintLayer: paintLayer)
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    view.layer.transform = CATransform3DIdentity
-    view.alpha = 1
-    view.layer.opacity = 1
-    view.layer.backgroundColor = nil
-    if let paintLayer {
-      paintLayer.transform = CATransform3DIdentity
-      paintLayer.opacity = 1
-      paintLayer.backgroundColor = nil
-      #if APPEARANCE
-        session.paintCache.removeValue(forKey: ObjectIdentifier(paintLayer))
-      #endif
+    withoutMotionActions {
+      view.layer.transform = CATransform3DIdentity
+      view.alpha = 1
+      view.layer.opacity = 1
+      view.layer.backgroundColor = nil
+      if let paintLayer {
+        paintLayer.transform = CATransform3DIdentity
+        paintLayer.opacity = 1
+        paintLayer.backgroundColor = nil
+        #if APPEARANCE
+          session.paintCache.removeValue(forKey: ObjectIdentifier(paintLayer))
+        #endif
+      }
+      syncBoxShadowTransformHook(session, id, CATransform3DIdentity)
     }
-    syncBoxShadowTransformHook(session, id, CATransform3DIdentity)
-    CATransaction.commit()
   }
 
   func clearShadowPress(_ id: UInt32, on session: SessionView) {
@@ -597,7 +537,9 @@ final class MotionHost: NSObject {
         }
       }
       applyPressVisual(id, row: row, pressed: true, animated: false, on: session)
-    } else {
+    } else if control.layer.animation(forKey: "exact.press.transform") != nil
+      || control.layer.animation(forKey: "exact.press.opacity") != nil
+    {
       inheritPressRelease(
         from: control.layer, to: paintLayerFor(id, on: session),
         shadows: outerShadowLayers(session, id)
@@ -632,12 +574,9 @@ final class MotionHost: NSObject {
     let now = CACurrentMediaTime()
     for (idx, spec) in state.enterSpecs.enumerated() {
       guard !spec.paused, !state.completedSpecs.contains(idx) else { continue }
-      let dur = Double(spec.durationMs) / 1000.0
-      let delay = Double(spec.delayMs) / 1000.0
-      let isZeroActive = dur == 0.0 || (!spec.infinite && spec.iterations == 0.0)
-      if spec.infinite && !isZeroActive { continue }
-      let activeDur = isZeroActive ? 0.0 : (dur * Double(spec.iterations))
-      let endSec = max(delay + activeDur, 0.0)
+      let active = spec.activeDuration
+      guard active.isFinite else { continue }
+      let endSec = max(Double(spec.delayMs) / 1000 + active, 0)
       let start = state.specStartTimes[idx] ?? state.attachedAt
       if now >= start + endSec {
         handleEnterSpecCompleted(
@@ -658,83 +597,78 @@ final class MotionHost: NSObject {
     flushElapsedEnterSpecs(for: id, on: session, reapplyPress: false)
     let paintLayer = paintLayerFor(id, on: session)
     let dur: CFTimeInterval = (animated && !isReduceMotionEnabled) ? pressDuration : 0
-    let timing = CAMediaTimingFunction(name: .easeOut)
+    let timing = pressEaseOutTiming
     let committed = animStates[id]?.committedPose
     let gesture =
       row.flags & MotionPressFlag.hasOpacity != 0 && committed?.opacity == nil
       ? gestureMotionPose(session, id) : nil
 
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-
-    if row.flags & MotionPressFlag.hasOpacity != 0 {
-      let restAlpha =
-        committed?.opacity.map { CGFloat($0) }
-        ?? gesture?.alpha ?? restingAlpha(for: id, on: session)
-      let targetAlpha = pressedAlpha(restAlpha, pressed ? row : nil)
-      let targetFloat = Float(targetAlpha)
-      let oldViewOp = view.layer.presentation()?.opacity ?? view.layer.opacity
-      view.alpha = targetAlpha
-      animatePressProp(
-        on: view.layer, keyPath: "opacity", key: "exact.press.opacity",
-        from: oldViewOp, to: targetFloat, duration: dur, timing: timing
-      )
-      if let paintLayer {
-        let oldPaintOp = paintLayer.presentation()?.opacity ?? paintLayer.opacity
-        paintLayer.opacity = targetFloat
+    withoutMotionActions {
+      if row.flags & MotionPressFlag.hasOpacity != 0 {
+        let restAlpha =
+          committed?.opacity.map { CGFloat($0) }
+          ?? gesture?.alpha ?? restingAlpha(for: id, on: session)
+        let targetAlpha = pressedAlpha(restAlpha, pressed ? row : nil)
+        let targetFloat = Float(targetAlpha)
+        let oldViewOp = view.layer.presentation()?.opacity ?? view.layer.opacity
+        view.alpha = targetAlpha
         animatePressProp(
-          on: paintLayer, keyPath: "opacity", key: "exact.press.opacity",
-          from: oldPaintOp, to: targetFloat, duration: dur, timing: timing
-        )
+          on: view.layer, keyPath: "opacity", key: "exact.press.opacity",
+          from: oldViewOp, to: targetFloat, duration: dur, timing: timing)
+        if let paintLayer {
+          let oldPaintOp = paintLayer.presentation()?.opacity ?? paintLayer.opacity
+          paintLayer.opacity = targetFloat
+          animatePressProp(
+            on: paintLayer, keyPath: "opacity", key: "exact.press.opacity",
+            from: oldPaintOp, to: targetFloat, duration: dur, timing: timing)
+        }
+      }
+
+      if row.flags & MotionPressFlag.hasScale != 0 {
+        let size = targetBoundsSize(for: id, view: view, on: session)
+        let restTransform =
+          gesture?.transform ?? restingTransform(for: id, size: size, on: session)
+        let target = makeTransform(
+          for: committed ?? MotionPose(), restTransform: restTransform, press: pressed ? row : nil)
+        let start = view.layer.presentation()?.transform ?? view.layer.transform
+        view.layer.transform = target
+        paintLayer?.transform = target
+        syncBoxShadowTransformHook(session, id, target)
+        let fromVal = NSValue(caTransform3D: start)
+        let toVal = NSValue(caTransform3D: target)
+        @MainActor func animate(_ layer: CALayer) {
+          animatePressProp(
+            on: layer, keyPath: "transform", key: "exact.press.transform",
+            from: fromVal, to: toVal, duration: dur, timing: timing)
+        }
+        animate(view.layer)
+        if let paintLayer { animate(paintLayer) }
+        for layer in outerShadowLayers(session, id) { animate(layer) }
+      }
+
+      if row.flags & MotionPressFlag.hasBg != 0 {
+        let bgLayer = paintLayer ?? view.layer
+        let oldBg = bgLayer.presentation()?.backgroundColor ?? bgLayer.backgroundColor
+        let targetBg: CGColor?
+        if pressed {
+          targetBg = resolvePackedColor(row.bg_light, row.bg_dark, for: view, on: session).cgColor
+        } else if let cbg = committed?.background {
+          targetBg = resolvePackedColor(cbg.0, cbg.1, for: view, on: session).cgColor
+        } else {
+          targetBg = restingBackgroundColor(for: id, view: view, on: session)
+        }
+        bgLayer.backgroundColor = targetBg
+        if dur > 0, let fromColor = oldBg ?? UIColor.clear.cgColor as CGColor?,
+          let toColor = targetBg ?? UIColor.clear.cgColor as CGColor?
+        {
+          animatePressProp(
+            on: bgLayer, keyPath: "backgroundColor", key: "exact.press.backgroundColor",
+            from: fromColor, to: toColor, duration: dur, timing: timing)
+        } else {
+          bgLayer.removeAnimation(forKey: "exact.press.backgroundColor")
+        }
       }
     }
-
-    if row.flags & MotionPressFlag.hasScale != 0 {
-      let size = targetBoundsSize(for: id, view: view, on: session)
-      let restTransform = gesture?.transform ?? restingTransform(for: id, size: size, on: session)
-      let target = makeTransform(
-        for: committed ?? MotionPose(), restTransform: restTransform, press: pressed ? row : nil)
-      let start = view.layer.presentation()?.transform ?? view.layer.transform
-      view.layer.transform = target
-      paintLayer?.transform = target
-      syncBoxShadowTransformHook(session, id, target)
-      func animate(_ layer: CALayer) {
-        animatePressProp(
-          on: layer, keyPath: "transform", key: "exact.press.transform",
-          from: NSValue(caTransform3D: start), to: NSValue(caTransform3D: target),
-          duration: dur, timing: timing
-        )
-      }
-      animate(view.layer)
-      if let paintLayer { animate(paintLayer) }
-      for layer in outerShadowLayers(session, id) { animate(layer) }
-    }
-
-    if row.flags & MotionPressFlag.hasBg != 0 {
-      let bgLayer = paintLayer ?? view.layer
-      let oldBg = bgLayer.presentation()?.backgroundColor ?? bgLayer.backgroundColor
-      let targetBg: CGColor?
-      if pressed {
-        targetBg = resolvePackedColor(row.bg_light, row.bg_dark, for: view, on: session).cgColor
-      } else if let cbg = committed?.background {
-        targetBg = resolvePackedColor(cbg.0, cbg.1, for: view, on: session).cgColor
-      } else {
-        targetBg = restingBackgroundColor(for: id, view: view, on: session)
-      }
-      bgLayer.backgroundColor = targetBg
-      if dur > 0, let fromColor = oldBg ?? UIColor.clear.cgColor as CGColor?,
-        let toColor = targetBg ?? UIColor.clear.cgColor as CGColor?
-      {
-        animatePressProp(
-          on: bgLayer, keyPath: "backgroundColor", key: "exact.press.backgroundColor",
-          from: fromColor, to: toColor, duration: dur, timing: timing
-        )
-      } else {
-        bgLayer.removeAnimation(forKey: "exact.press.backgroundColor")
-      }
-    }
-
-    CATransaction.commit()
   }
 
   private func retirePress(_ id: UInt32, departing: Bool, on session: SessionView) {
@@ -755,73 +689,30 @@ final class MotionHost: NSObject {
 
   // MARK: - Part B: CSS Keyframe Animations
 
-  private func recomputeCommittedPose(
-    for state: AnimState,
-    size: CGSize,
-    restingAlpha: CGFloat,
-    restTransform: MotionRestTransform,
-    restingBgPair: (UInt32, UInt32)?
-  ) -> MotionPose {
+  private func completed(_ spec: MotionAnimSpec, at index: Int, in state: AnimState) -> Bool {
+    state.reducedMotion
+      ? !spec.infinite || spec.durationMs == 0
+      : state.completedSpecs.contains(index)
+  }
+
+  private func committedPose(for state: AnimState, basis: KeyframeBasis) -> MotionPose {
     var pose = MotionPose()
-    for (idx, spec) in state.enterSpecs.enumerated() {
-      if spec.stops.isEmpty { continue }
-      if state.reducedMotion {
-        if spec.paused {
-          let localT = state.pausedTimes[idx] ?? 0.0
-          if let p = Self.directedProgress(spec, atLocalTime: localT) {
-            pose.merge(
-              sampleSpec(
-                spec, atProgress: p, size: size, restingAlpha: restingAlpha,
-                restTransform: restTransform, restingBgPair: restingBgPair
-              ))
-          }
-        } else if (!spec.infinite || spec.durationMs == 0)
-          && (spec.fillMode == 1 || spec.fillMode == 3)
-        {
-          let p = Self.finalDirectedProgress(
-            direction: spec.direction, iterations: spec.iterations, infinite: spec.infinite
-          )
-          pose.merge(
-            sampleSpec(
-              spec, atProgress: p, size: size, restingAlpha: restingAlpha,
-              restTransform: restTransform, restingBgPair: restingBgPair
-            ))
-        }
-        continue
-      }
+    for (idx, spec) in state.enterSpecs.enumerated() where !spec.stops.isEmpty {
+      let progress: Double
       if spec.paused {
-        let localT = state.pausedTimes[idx] ?? 0.0
-        if let p = Self.directedProgress(spec, atLocalTime: localT) {
-          pose.merge(
-            sampleSpec(
-              spec, atProgress: p, size: size, restingAlpha: restingAlpha,
-              restTransform: restTransform, restingBgPair: restingBgPair
-            ))
-        }
+        guard let paused = Self.directedProgress(spec, atLocalTime: state.pausedTimes[idx] ?? 0)
+        else { continue }
+        progress = paused
+      } else if completed(spec, at: idx, in: state) {
+        guard spec.fillsAfter else { continue }
+        progress = Self.finalDirectedProgress(spec)
+      } else if !state.reducedMotion && state.pendingDelayedSpecs.contains(idx) && spec.fillsBefore
+      {
+        progress = spec.initialProgress
+      } else {
         continue
       }
-      if state.completedSpecs.contains(idx) {
-        if spec.fillMode == 1 || spec.fillMode == 3 {
-          let p = Self.finalDirectedProgress(
-            direction: spec.direction, iterations: spec.iterations, infinite: spec.infinite
-          )
-          pose.merge(
-            sampleSpec(
-              spec, atProgress: p, size: size, restingAlpha: restingAlpha,
-              restTransform: restTransform, restingBgPair: restingBgPair
-            ))
-        }
-      } else if state.pendingDelayedSpecs.contains(idx) {
-        if spec.fillMode == 2 || spec.fillMode == 3 {
-          let forwards = (spec.direction == 0 || spec.direction == 2)
-          let p = forwards ? 0.0 : 1.0
-          pose.merge(
-            sampleSpec(
-              spec, atProgress: p, size: size, restingAlpha: restingAlpha,
-              restTransform: restTransform, restingBgPair: restingBgPair
-            ))
-        }
-      }
+      pose.merge(sampleSpec(spec, atProgress: progress, basis: basis))
     }
     if state.superseded.contains(.opacity) { pose.opacity = nil }
     if state.superseded.contains(.translate) { pose.translate = nil }
@@ -847,17 +738,7 @@ final class MotionHost: NSObject {
     var heldByCompleted = false
     for (idx, spec) in state.enterSpecs.enumerated() {
       guard specTouches(spec, channel: channel) else { continue }
-      let isCompletedFill: Bool
-      if state.reducedMotion {
-        isCompletedFill =
-          !spec.paused && (!spec.infinite || spec.durationMs == 0)
-          && (spec.fillMode == 1 || spec.fillMode == 3)
-      } else {
-        isCompletedFill =
-          !spec.paused && state.completedSpecs.contains(idx)
-          && (spec.fillMode == 1 || spec.fillMode == 3)
-      }
-      if isCompletedFill {
+      if !spec.paused && spec.fillsAfter && completed(spec, at: idx, in: state) {
         heldByCompleted = true
       } else if spec.paused || state.pendingDelayedSpecs.contains(idx)
         || (!state.reducedMotion && !state.completedSpecs.contains(idx))
@@ -873,7 +754,7 @@ final class MotionHost: NSObject {
   ) -> Bool {
     for j in (specIndex + 1)..<state.enterSpecs.count {
       let later = state.enterSpecs[j]
-      if state.completedSpecs.contains(j) && (later.fillMode == 1 || later.fillMode == 3)
+      if state.completedSpecs.contains(j) && later.fillsAfter
         && specTouches(later, channel: channel)
       {
         return true
@@ -923,7 +804,7 @@ final class MotionHost: NSObject {
       return Self.directedProgress(spec, atLocalTime: state.pausedTimes[idx] ?? 0.0) != nil
     }
     if state.completedSpecs.contains(idx) {
-      return spec.fillMode == 1 || spec.fillMode == 3
+      return spec.fillsAfter
     }
     return false
   }
@@ -940,7 +821,7 @@ final class MotionHost: NSObject {
     state.keys.removeAll { key in
       guard let (idx, keyPath) = Self.parseKeyframeKey(key),
         idx < overridingIndex,
-        overridden.contains(keyPath)
+        overridden.contains(String(keyPath))
       else { return false }
       removeKeyframe(key, view: view, paintLayer: paintLayer)
       return true
@@ -971,7 +852,7 @@ final class MotionHost: NSObject {
     state.pendingDelayedSpecs.remove(specIndex)
 
     let spec = state.enterSpecs[specIndex]
-    if spec.fillMode == 1 || spec.fillMode == 3 {
+    if spec.fillsAfter {
       clearSupersededIfNotOverridden(specIndex: specIndex, spec: spec, in: &state)
     }
 
@@ -979,46 +860,36 @@ final class MotionHost: NSObject {
     let view = session.views[nodeId]
     let paintLayer = paintLayerFor(nodeId, on: session)
     let size = targetBoundsSize(for: nodeId, view: view, on: session)
-    let restAlpha = restingAlpha(for: nodeId, on: session)
-    let restTransform = restingTransform(for: nodeId, size: size, on: session)
-    let restBgPair = restingBackgroundPair(for: nodeId, on: session)
+    let basis = KeyframeBasis(
+      size: size, alpha: restingAlpha(for: nodeId, on: session),
+      transform: restingTransform(for: nodeId, size: size, on: session),
+      background: restingBackgroundPair(for: nodeId, on: session))
     let oldPose = state.committedPose
-    let newPose = recomputeCommittedPose(
-      for: state,
-      size: size,
-      restingAlpha: restAlpha,
-      restTransform: restTransform,
-      restingBgPair: restBgPair
-    )
-    state.committedPose = newPose
+    state.committedPose = committedPose(for: state, basis: basis)
 
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for key in state.keys where key.hasPrefix(prefix) {
-      removeKeyframe(key, view: view, paintLayer: paintLayer)
+    withoutMotionActions {
+      for key in state.keys where key.hasPrefix(prefix) {
+        removeKeyframe(key, view: view, paintLayer: paintLayer)
+      }
+      state.keys.removeAll { $0.hasPrefix(prefix) }
+      if spec.fillsAfter {
+        pruneOverriddenEarlierKeys(
+          overridingIndex: specIndex, spec: spec, state: &state, view: view, paintLayer: paintLayer)
+      }
+      animStates[nodeId] = state
+      applyPose(
+        state.committedPose, replacing: oldPose, for: nodeId, view: view, paintLayer: paintLayer,
+        restTransform: basis.transform, isDark: isDarkScheme(for: view, on: session), on: session)
     }
-    state.keys.removeAll { $0.hasPrefix(prefix) }
-    if spec.fillMode == 1 || spec.fillMode == 3 {
-      pruneOverriddenEarlierKeys(
-        overridingIndex: specIndex, spec: spec, state: &state, view: view, paintLayer: paintLayer
-      )
-    }
-    animStates[nodeId] = state
-    applyPoseTransition(
-      from: oldPose,
-      to: newPose,
-      for: nodeId,
-      view: view,
-      paintLayer: paintLayer,
-      size: size,
-      restTransform: restTransform,
-      isDark: isDarkScheme(for: view, on: session),
-      on: session
-    )
-    CATransaction.commit()
 
-    if reapplyPress, let press = pressStates[nodeId], press.isPressed {
-      applyPressVisual(nodeId, row: press.row, pressed: true, animated: false, on: session)
+    reapplyPressedIfNeeded(nodeId, enabled: reapplyPress, on: session)
+  }
+
+  private func reapplyPressedIfNeeded(
+    _ id: UInt32, enabled: Bool = true, on session: SessionView
+  ) {
+    if enabled, let press = pressStates[id], press.isPressed {
+      applyPressVisual(id, row: press.row, pressed: true, animated: false, on: session)
     }
   }
 
@@ -1032,9 +903,32 @@ final class MotionHost: NSObject {
     let wire = stringBytes {
       exact_snapshot_side_text(snapshot.raw, SceneTable.keyframeanim.rawValue, UInt64(id), $0)
     }
-    guard let decoded = MotionWire.decode(wire) else {
-      retireKeyframes(id, departing: false, on: session)
-      return
+    let enterSpecs: [MotionAnimSpec]
+    let exitSpecs: [MotionAnimSpec]
+    let hasPct: Bool
+    let hasBgTrack: Bool
+    let wireUnchanged: Bool
+    if let prev = animStates[id], prev.lastWire == wire {
+      enterSpecs = prev.enterSpecs
+      exitSpecs = prev.exitSpecs
+      hasPct = prev.hasPercentTranslate
+      hasBgTrack = prev.hasBackgroundTrack
+      wireUnchanged = true
+    } else {
+      guard let decoded = MotionWire.decode(wire) else {
+        retireKeyframes(id, departing: false, on: session)
+        return
+      }
+      enterSpecs = decoded.enter
+      exitSpecs = decoded.exit
+      hasPct = enterSpecs.contains { spec in
+        spec.stops.contains { s in
+          if let t = s.translate { return t.2 != 0 || t.3 != 0 }
+          return false
+        }
+      }
+      hasBgTrack = enterSpecs.contains { spec in spec.stops.contains { $0.background != nil } }
+      wireUnchanged = false
     }
     let gen = snapshot.node(id)?.generation ?? 0
     let parentId = snapshot.parent(id)
@@ -1045,34 +939,77 @@ final class MotionHost: NSObject {
     let size = targetBoundsSize(for: id, view: view, on: session)
     let isDark = isDarkScheme(for: view, on: session)
     let reduced = isReduceMotionEnabled
-    let hasPct = decoded.enter.contains { spec in
-      spec.stops.contains { s in
-        if let t = s.translate { return t.2 != 0 || t.3 != 0 }
-        return false
-      }
-    }
-    let hasBgTrack = decoded.enter.contains { spec in
-      spec.stops.contains { $0.background != nil }
-    }
     let restEffect = (snapshot.row(id, .effect) as ExactSceneEffect?)?.opacity
     let restBgPair = restingBackgroundPair(for: id, on: session)
     let resting = authoredTransform(for: id, size: size, on: session)
 
     flushElapsedEnterSpecs(for: id, on: session)
 
+    func basis() -> KeyframeBasis {
+      KeyframeBasis(
+        size: size, alpha: restingAlpha(for: id, on: session),
+        transform: restingTransform(for: id, size: size, on: session), background: restBgPair)
+    }
+
+    func transition(from old: MotionPose, to pose: MotionPose, resting: MotionRestTransform) {
+      applyPose(
+        pose, replacing: old, for: id, view: view, paintLayer: paintLayer,
+        restTransform: resting, isDark: isDark, on: session)
+    }
+
+    func targetLayers() -> [CALayer] {
+      var layers: [CALayer] = []
+      if let view { layers.append(view.layer) }
+      if let paintLayer { layers.append(paintLayer) }
+      return layers
+    }
+
+    // A delayed or immediately completed spec requires a new sample of the committed pose.
+    func attach(
+      _ idx: Int, at time: Double, to state: inout AnimState, layers: [CALayer],
+      backgroundLayer: CALayer, basis: KeyframeBasis, background: CGColor?
+    ) -> Bool {
+      let spec = state.enterSpecs[idx]
+      let outcome = attachSingleKeyframeSpec(
+        spec, index: idx, initialLocalTime: time, nodeId: id, runToken: state.runToken,
+        layers: layers, bgLayer: backgroundLayer, basis: basis, restingBg: background,
+        isDark: isDark, isExit: false)
+      let holdsPose: Bool
+      switch outcome {
+      case .running(let added):
+        state.keys.append(contentsOf: added)
+        return false
+      case .delayedZeroActive(let added):
+        state.pendingDelayedSpecs.insert(idx)
+        state.keys.append(contentsOf: added)
+        holdsPose = spec.fillsBefore
+      case .completedImmediately:
+        state.completedSpecs.insert(idx)
+        holdsPose = spec.fillsAfter
+      case .paused, .none:
+        return false
+      }
+      if holdsPose && !state.superseded.isEmpty {
+        clearSupersededIfNotOverridden(specIndex: idx, spec: spec, in: &state)
+      }
+      return true
+    }
+
     if var existing = animStates[id] {
       existing.generation = gen
       existing.parentId = parentId
-      existing.exitSpecs = decoded.exit
+      existing.lastWire = wire
+      existing.exitSpecs = exitSpecs
       let sizeUnchanged = !existing.hasPercentTranslate || existing.lastSize == size
       let layersUnchanged =
         existing.lastViewLayerId == viewLayerId && existing.lastPaintLayerId == paintLayerId
       let schemeUnchanged = !existing.hasBackgroundTrack || existing.isDark == isDark
       let sameSpecsModuloPaused =
-        existing.enterSpecs.count == decoded.enter.count
-        && zip(existing.enterSpecs, decoded.enter).allSatisfy {
-          Self.sameSpecIgnoringPaused($0, $1)
-        }
+        wireUnchanged
+        || (existing.enterSpecs.count == enterSpecs.count
+          && zip(existing.enterSpecs, enterSpecs).allSatisfy {
+            Self.sameSpecIgnoringPaused($0, $1)
+          })
 
       if sameSpecsModuloPaused && layersUnchanged && existing.reducedMotion == reduced {
         let preSupersedePose = existing.committedPose
@@ -1093,7 +1030,7 @@ final class MotionHost: NSObject {
         }
         updateRestingTransform(resting, in: &existing)
 
-        if existing.enterSpecs == decoded.enter
+        if (wireUnchanged || existing.enterSpecs == enterSpecs)
           && (existing.keys.isEmpty || (sizeUnchanged && schemeUnchanged))
         {
           let needsResizeRecompute = existing.keys.isEmpty && !sizeUnchanged
@@ -1101,47 +1038,27 @@ final class MotionHost: NSObject {
           existing.isDark = isDark
           let restTransform = restingTransform(for: id, size: size, on: session)
           if needsResizeRecompute {
-            let restAlpha = restingAlpha(for: id, on: session)
-            existing.committedPose = recomputeCommittedPose(
-              for: existing,
-              size: size,
-              restingAlpha: restAlpha,
-              restTransform: restTransform,
-              restingBgPair: restBgPair
-            )
+            let resized = KeyframeBasis(
+              size: size, alpha: restingAlpha(for: id, on: session),
+              transform: restTransform, background: restBgPair)
+            existing.committedPose = committedPose(for: existing, basis: resized)
           }
           animStates[id] = existing
           if !preSupersedePose.isEmpty || !existing.committedPose.isEmpty {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            applyPoseTransition(
-              from: preSupersedePose,
-              to: existing.committedPose,
-              for: id,
-              view: view,
-              paintLayer: paintLayer,
-              size: size,
-              restTransform: restTransform,
-              isDark: isDark,
-              on: session
-            )
-            CATransaction.commit()
+            withoutMotionActions {
+              transition(from: preSupersedePose, to: existing.committedPose, resting: restTransform)
+            }
           }
-          if let press = pressStates[id], press.isPressed {
-            applyPressVisual(id, row: press.row, pressed: true, animated: false, on: session)
-          }
+          reapplyPressedIfNeeded(id, on: session)
           return
         } else if !reduced {
-          // Only `paused` toggled and/or size/appearance changed with running specs:
-          // preserve `completedSpecs` and elapsed progress on running specs!
-          var targetLayers: [CALayer] = []
-          if let v = view { targetLayers.append(v.layer) }
-          if let pl = paintLayer { targetLayers.append(pl) }
-          if let primaryBg = paintLayer ?? view?.layer, !targetLayers.isEmpty {
+          // Preserve elapsed time and completed fills across pause, resize and appearance changes.
+          if let primaryBg = paintLayer ?? view?.layer {
+            let layers = targetLayers()
             let now = CACurrentMediaTime()
             let oldSpecs = existing.enterSpecs
             let reattachRunning = !sizeUnchanged || !schemeUnchanged
-            existing.enterSpecs = decoded.enter
+            existing.enterSpecs = enterSpecs
             existing.lastSize = size
             existing.isDark = isDark
             if reattachRunning {
@@ -1156,7 +1073,7 @@ final class MotionHost: NSObject {
             }
 
             var toAttach: [(Int, Double)] = []
-            for (idx, newSpec) in decoded.enter.enumerated() {
+            for (idx, newSpec) in enterSpecs.enumerated() {
               let oldSpec = oldSpecs[idx]
               if !oldSpec.paused && newSpec.paused {
                 let elapsed = max(now - (existing.specStartTimes[idx] ?? existing.attachedAt), 0.0)
@@ -1181,102 +1098,34 @@ final class MotionHost: NSObject {
               }
             }
 
-            let restAlpha = restingAlpha(for: id, on: session)
-            let restTransform = restingTransform(for: id, size: size, on: session)
-            let restBg = restingBackgroundColor(for: id, view: view, on: session)
-            var newPose = recomputeCommittedPose(
-              for: existing,
-              size: size,
-              restingAlpha: restAlpha,
-              restTransform: restTransform,
-              restingBgPair: restBgPair
-            )
+            let rest = basis()
+            let background = restingBackgroundColor(for: id, view: view, on: session)
+            var pose = committedPose(for: existing, basis: rest)
 
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if !preSupersedePose.isEmpty || !newPose.isEmpty {
-              applyPoseTransition(
-                from: preSupersedePose,
-                to: newPose,
-                for: id,
-                view: view,
-                paintLayer: paintLayer,
-                size: size,
-                restTransform: restTransform,
-                isDark: isDark,
-                on: session
-              )
-            }
-            var poseChangedAfterAttach = false
-            for (idx, localTime) in toAttach {
-              let outcome = attachSingleKeyframeSpec(
-                decoded.enter[idx],
-                index: idx,
-                initialLocalTime: localTime,
-                nodeId: id,
-                runToken: existing.runToken,
-                layers: targetLayers,
-                bgLayer: primaryBg,
-                size: size,
-                restingAlpha: restAlpha,
-                restTransform: restTransform,
-                restingBg: restBg,
-                isDark: isDark,
-                isExit: false
-              )
-              switch outcome {
-              case .running(let added):
-                existing.keys.append(contentsOf: added)
-              case .delayedZeroActive(let added):
-                existing.pendingDelayedSpecs.insert(idx)
-                existing.keys.append(contentsOf: added)
-                if decoded.enter[idx].fillMode == 2 || decoded.enter[idx].fillMode == 3 {
-                  clearSupersededIfNotOverridden(
-                    specIndex: idx, spec: decoded.enter[idx], in: &existing
-                  )
+            withoutMotionActions {
+              if !preSupersedePose.isEmpty || !pose.isEmpty {
+                transition(from: preSupersedePose, to: pose, resting: rest.transform)
+              }
+              var poseChanged = false
+              for (idx, time) in toAttach {
+                if attach(
+                  idx, at: time, to: &existing, layers: layers, backgroundLayer: primaryBg,
+                  basis: rest, background: background)
+                {
+                  poseChanged = true
                 }
-                poseChangedAfterAttach = true
-              case .completedImmediately:
-                existing.completedSpecs.insert(idx)
-                if decoded.enter[idx].fillMode == 1 || decoded.enter[idx].fillMode == 3 {
-                  clearSupersededIfNotOverridden(
-                    specIndex: idx, spec: decoded.enter[idx], in: &existing
-                  )
-                }
-                poseChangedAfterAttach = true
-              case .paused, .none:
-                break
+              }
+              pruneAllOverriddenEarlierKeys(state: &existing, view: view, paintLayer: paintLayer)
+              if poseChanged {
+                let finalPose = committedPose(for: existing, basis: rest)
+                transition(from: pose, to: finalPose, resting: rest.transform)
+                pose = finalPose
               }
             }
-            pruneAllOverriddenEarlierKeys(state: &existing, view: view, paintLayer: paintLayer)
-            if poseChangedAfterAttach {
-              let finalPose = recomputeCommittedPose(
-                for: existing,
-                size: size,
-                restingAlpha: restAlpha,
-                restTransform: restTransform,
-                restingBgPair: restBgPair
-              )
-              applyPoseTransition(
-                from: newPose,
-                to: finalPose,
-                for: id,
-                view: view,
-                paintLayer: paintLayer,
-                size: size,
-                restTransform: restTransform,
-                isDark: isDark,
-                on: session
-              )
-              newPose = finalPose
-            }
-            CATransaction.commit()
 
-            existing.committedPose = newPose
+            existing.committedPose = pose
             animStates[id] = existing
-            if let press = pressStates[id], press.isPressed {
-              applyPressVisual(id, row: press.row, pressed: true, animated: false, on: session)
-            }
+            reapplyPressedIfNeeded(id, on: session)
             return
           }
         }
@@ -1285,139 +1134,38 @@ final class MotionHost: NSObject {
       clearEnterAnimations(existing, id: id, on: session)
     }
 
-    var targetLayers: [CALayer] = []
-    if let v = view { targetLayers.append(v.layer) }
-    if let pl = paintLayer { targetLayers.append(pl) }
-    let token = nextRunToken
+    var state = AnimState(
+      generation: gen, parentId: parentId, runToken: nextRunToken,
+      attachedAt: CACurrentMediaTime(), lastWire: wire, enterSpecs: enterSpecs,
+      exitSpecs: exitSpecs, hasPercentTranslate: hasPct, hasBackgroundTrack: hasBgTrack,
+      lastSize: size, lastViewLayerId: viewLayerId, lastPaintLayerId: paintLayerId,
+      lastRestingEffect: restEffect, lastRestingBg: restBgPair, lastRestingTransform: resting,
+      isDark: isDark, reducedMotion: reduced)
     nextRunToken &+= 1
-    let attachNow = CACurrentMediaTime()
-    guard let primaryBg = paintLayer ?? view?.layer, !targetLayers.isEmpty else {
-      animStates[id] = AnimState(
-        generation: gen,
-        parentId: parentId,
-        runToken: token,
-        attachedAt: attachNow,
-        enterSpecs: decoded.enter,
-        exitSpecs: decoded.exit,
-        keys: [],
-        completedSpecs: [],
-        pendingDelayedSpecs: [],
-        specStartTimes: [:],
-        pausedTimes: [:],
-        committedPose: MotionPose(),
-        hasPercentTranslate: hasPct,
-        hasBackgroundTrack: hasBgTrack,
-        lastSize: size,
-        lastViewLayerId: viewLayerId,
-        lastPaintLayerId: paintLayerId,
-        lastRestingEffect: restEffect,
-        lastRestingBg: restBgPair,
-        lastRestingTransform: resting,
-        isDark: isDark,
-        reducedMotion: reduced
-      )
+    guard let primaryBg = paintLayer ?? view?.layer else {
+      animStates[id] = state
       return
     }
 
-    let restAlpha = restingAlpha(for: id, on: session)
-    let restTransform = restingTransform(for: id, size: size, on: session)
-    let restBg = restingBackgroundColor(for: id, view: view, on: session)
-
-    var keys: [String] = []
-    var completedSpecs = Set<Int>()
-    var pendingDelayedSpecs = Set<Int>()
-    var specStartTimes: [Int: CFTimeInterval] = [:]
-    var pausedTimes: [Int: Double] = [:]
-
-    if reduced {
-      for (idx, spec) in decoded.enter.enumerated() where spec.paused {
-        pausedTimes[idx] = 0.0
-      }
-    } else if !decoded.enter.isEmpty {
-      for (idx, spec) in decoded.enter.enumerated() {
-        let outcome = attachSingleKeyframeSpec(
-          spec,
-          index: idx,
-          initialLocalTime: 0.0,
-          nodeId: id,
-          runToken: token,
-          layers: targetLayers,
-          bgLayer: primaryBg,
-          size: size,
-          restingAlpha: restAlpha,
-          restTransform: restTransform,
-          restingBg: restBg,
-          isDark: isDark,
-          isExit: false
-        )
-        switch outcome {
-        case .running(let added):
-          specStartTimes[idx] = attachNow
-          keys.append(contentsOf: added)
-        case .delayedZeroActive(let added):
-          specStartTimes[idx] = attachNow
-          pendingDelayedSpecs.insert(idx)
-          keys.append(contentsOf: added)
-        case .completedImmediately:
-          specStartTimes[idx] = attachNow
-          completedSpecs.insert(idx)
-        case .paused:
-          pausedTimes[idx] = 0.0
-        case .none:
-          break
-        }
+    let rest = basis()
+    if !reduced && !enterSpecs.isEmpty {
+      let layers = targetLayers()
+      let background = restingBackgroundColor(for: id, view: view, on: session)
+      for idx in enterSpecs.indices {
+        _ = attach(
+          idx, at: 0, to: &state, layers: layers, backgroundLayer: primaryBg,
+          basis: rest, background: background)
       }
     }
-
-    var state = AnimState(
-      generation: gen,
-      parentId: parentId,
-      runToken: token,
-      attachedAt: attachNow,
-      enterSpecs: decoded.enter,
-      exitSpecs: decoded.exit,
-      keys: keys,
-      completedSpecs: completedSpecs,
-      pendingDelayedSpecs: pendingDelayedSpecs,
-      specStartTimes: specStartTimes,
-      pausedTimes: pausedTimes,
-      committedPose: MotionPose(),
-      hasPercentTranslate: hasPct,
-      hasBackgroundTrack: hasBgTrack,
-      lastSize: size,
-      lastViewLayerId: viewLayerId,
-      lastPaintLayerId: paintLayerId,
-      lastRestingEffect: restEffect,
-      lastRestingBg: restBgPair,
-      lastRestingTransform: resting,
-      isDark: isDark,
-      reducedMotion: reduced
-    )
-    state.committedPose = recomputeCommittedPose(
-      for: state,
-      size: size,
-      restingAlpha: restAlpha,
-      restTransform: restTransform,
-      restingBgPair: restBgPair
-    )
+    state.committedPose = committedPose(for: state, basis: rest)
 
     if !state.completedSpecs.isEmpty || !state.committedPose.isEmpty {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      pruneAllOverriddenEarlierKeys(state: &state, view: view, paintLayer: paintLayer)
-      if !state.committedPose.isEmpty {
-        applyPose(
-          state.committedPose,
-          for: id,
-          view: view,
-          paintLayer: paintLayer,
-          size: size,
-          restTransform: restTransform,
-          isDark: isDark,
-          on: session
-        )
+      withoutMotionActions {
+        pruneAllOverriddenEarlierKeys(state: &state, view: view, paintLayer: paintLayer)
+        if !state.committedPose.isEmpty {
+          transition(from: MotionPose(), to: state.committedPose, resting: rest.transform)
+        }
       }
-      CATransaction.commit()
     }
 
     animStates[id] = state
@@ -1426,27 +1174,12 @@ final class MotionHost: NSObject {
   private func clearEnterAnimations(_ state: AnimState, id: UInt32, on session: SessionView) {
     let view = session.views[id]
     let paintLayer = paintLayerFor(id, on: session)
-    for key in state.keys {
-      removeKeyframe(key, view: view, paintLayer: paintLayer)
-    }
-    if !state.committedPose.isEmpty {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      if state.committedPose.opacity != nil {
-        let restAlpha = restingAlpha(for: id, on: session)
-        view?.alpha = restAlpha
-        paintLayer?.opacity = Float(restAlpha)
-      }
-      if state.committedPose.hasTransform {
-        let base = baseTransform(for: id, on: session)
-        view?.layer.transform = base
-        paintLayer?.transform = base
-        syncBoxShadowTransformHook(session, id, base)
-      }
-      if state.committedPose.background != nil, let bgLayer = paintLayer ?? view?.layer {
-        bgLayer.backgroundColor = restingBackgroundColor(for: id, view: view, on: session)
-      }
-      CATransaction.commit()
+    for key in state.keys { removeKeyframe(key, view: view, paintLayer: paintLayer) }
+    guard !state.committedPose.isEmpty else { return }
+    withoutMotionActions {
+      restoreReleasedChannels(
+        from: state.committedPose, to: MotionPose(), for: id, view: view,
+        paintLayer: paintLayer, on: session)
     }
   }
 

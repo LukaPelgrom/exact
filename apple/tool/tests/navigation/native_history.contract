@@ -1,0 +1,18 @@
+routes nav:
+  home "/":
+    detail "/detail"
+    detour "/detour"
+component App:
+  action show:
+    nav = push(nav, "/detail")
+  view:
+    main width="100%" height="100%" position="relative" navigationBack="back":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 justify-content="center" align-items="center":
+          if e.name == "home":
+            button press=show width="100%" min-height=72:
+              text "Show detail"
+          elif e.name == "detail":
+            text "Detail screen"
+          else:
+            text "Detour"

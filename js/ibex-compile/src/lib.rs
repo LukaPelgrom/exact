@@ -129,6 +129,11 @@ impl<'a> BundleInput<'a> {
     }
 }
 
+/// The native bundler checks the same source limit before scanning dependencies.
+pub fn max_bundle_source_bytes() -> usize {
+    CompileOptions::default().limits.max_source_bytes
+}
+
 /// Compile an admitted ES bundle into verified `ibex3` `.ibc` bytecode whose entry returns
 /// the frozen ES module exports namespace object directly (`return_module_namespace = true`).
 pub fn compile_bundle(

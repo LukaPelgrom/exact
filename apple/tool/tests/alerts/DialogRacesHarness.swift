@@ -90,6 +90,7 @@ func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -
 
 final class DialogCommandBridge {
   var queued: [(UInt32, Bool)] = []
+  var popovers: [(UInt32, UInt32, UInt32, UInt32, UInt32)] = []
   var stacks: [[UInt32]] = []
   var nextDecision: ExactSceneNativeDecision?
 }
@@ -98,12 +99,16 @@ func takeDialogCommands(
   _ session: UnsafeMutableRawPointer,
   _ ack: UnsafeMutablePointer<ExactSceneAcknowledgement>,
   _ ctx: UnsafeMutableRawPointer?,
-  _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, Bool) -> Void
+  _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32) -> Void
 ) -> Bool {
   let bridge = Unmanaged<DialogCommandBridge>.fromOpaque(session).takeUnretainedValue()
   let items = bridge.queued
   bridge.queued.removeAll()
-  for (node, opens) in items { recv(ctx, node, opens) }
+  for (node, opens) in items { recv(ctx, node, opens ? 1 : 2, 0, 0, 0) }
+  for (node, code, generation, source, mount) in bridge.popovers {
+    recv(ctx, node, code, generation, source, mount)
+  }
+  bridge.popovers.removeAll()
   return true
 }
 
@@ -292,6 +297,41 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       await drain()
     }
 
+    if shouldRun("commanded_popover_follows_its_source") {
+      registerSheet(60, kind: 3)
+      var anchors: [(UInt32, CGRect)] = []
+      for (i, node) in [UInt32(61), 62].enumerated() {
+        let view = UIView(frame: CGRect(x: 40 + 200 * CGFloat(i), y: 120, width: 44, height: 44))
+        host.addSubview(view)
+        host.views[node] = view
+        s.nodes[node] = ExactSceneNode(
+          node: node, generation: 1, kind: SceneKind.button.rawValue, flags: 0, width: 44,
+          height: 44)
+        anchors.append((node, view.frame))
+      }
+      anchors.append((0, CGRect(x: host.bounds.midX, y: host.bounds.midY, width: 1, height: 1)))
+      d.refresh(replaced: [], animated: false)
+      var ack = ExactSceneAcknowledgement()
+      bridge.popovers = [(60, 4, 2, 61, 1), (60, 4, 1, 62, 2)]
+      _ = d.acknowledge(host.session!, &ack)
+      check(rootVC.presentedViewController == nil, "A stale panel or source must stay closed")
+      for (node, frame) in anchors {
+        bridge.popovers = [(60, 4, 1, node, node == 0 ? 0 : 1)]
+        _ = d.acknowledge(host.session!, &ack)
+        await waitShown(60)
+        let pop = d.controllers[60]?.popoverPresentationController
+        check(
+          rootVC.presentedViewController === d.controllers[60] && pop?.sourceView === host
+            && pop?.sourceRect == frame,
+          "Expected source \(node) at \(frame), got \(String(describing: pop?.sourceRect))"
+        )
+        bridge.popovers = [(60, 5, 1, 0, 0)]
+        _ = d.acknowledge(host.session!, &ack)
+        let hidden = await waitUntil { rootVC.presentedViewController == nil && !d.moving }
+        check(hidden, "hidePopover must dismiss the popover")
+      }
+    }
+
     if shouldRun("retain_content") {
       registerSheet(10, kind: 1)
       registerSheet(99, kind: 0)
@@ -309,6 +349,31 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
       _ = await waitUntil {
         sheetVC.viewIfLoaded?.window != nil && sheetVC.transitionCoordinator == nil
           && !sheetVC.isBeingPresented
+      }
+
+      check(d.coversAccessibility(of: rootVC), "The open sheet must hide its presenter")
+      let originalHeight = sheetVC.view.bounds.height
+      d.close(10)
+      let closed = await waitUntil {
+        sheetVC.presentingViewController == nil && sheetVC.transitionCoordinator == nil
+      }
+      check(closed, "The sheet must finish closing before it reopens")
+      // UIKit can clear the modal flag on dismissal when accessibility is active.
+      sheetVC.view.accessibilityViewIsModal = false
+      d.show(10, animated: false)
+      await waitShown(10)
+      check(
+        abs(sheetVC.view.bounds.height - originalHeight) < 1,
+        "Reopening a sheet must restore its content height")
+      check(d.coversAccessibility(of: rootVC), "The reopened sheet must hide its presenter")
+
+      for growth: CGFloat in [80, 0] {
+        s.nodes[10]!.height = Float(240 + growth)
+        d.refresh(replaced: [], reframed: [10], animated: false)
+        let resized = await waitUntil {
+          abs(sheetVC.view.bounds.height - originalHeight - growth) < 1
+        }
+        check(resized, "An open sheet must follow a change of \(growth) points in content height")
       }
 
       let childView = UILabel(frame: CGRect(x: 12, y: 12, width: 100, height: 24))

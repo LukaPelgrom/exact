@@ -1,7 +1,10 @@
 component App:
   state count = 0
   state hot = ""
+  state outer = false
   state showing = true
+  action setOuter(over: bool):
+    outer = over
   action moved(id: string, over: bool):
     count = count + 1
     hot = over ? id : ""
@@ -12,11 +15,14 @@ component App:
       button hover=moved("first") testId="first":
         text "First"
       if showing:
-        button hover=moved("second") testId="second":
-          text "Second"
+        column hover=setOuter:
+          button hover=moved("second") testId="second":
+            text "Second"
+          text "Panel" testId="panel"
       button press=removeSecond testId="remove":
         text "Remove the second target"
       text count.toString() testId="count"
       text hot testId="hot"
+      text outer.toString() testId="outer"
       for i in range(8) key=i:
         text "Retained" testId="retained"

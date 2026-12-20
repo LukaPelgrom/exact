@@ -231,10 +231,7 @@ fn control(plan: &Plan, site: usize, node: &NodesRow) -> Option<Option<Kind>> {
 /// asks for the verdict.
 fn literal_type<'a>(plan: &'a Plan, site: usize) -> Option<&'a str> {
     let binding = props::binding(plan, site, PropId::Type)?;
-    let mut code = exact_plan::bytecode::instructions(plan.code(binding.expr));
-    let (text, end) = (code.next()?.ok()?, code.next()?.ok()?);
-    (text.op == Opcode::Str && end.op == Opcode::Return && code.next().is_none())
-        .then(|| plan.str(exact_plan::StrId(text.args[0] as u32)))
+    crate::plan::literal_string(plan, binding.expr)
 }
 
 fn model(plan: &Plan, site: usize) -> Vec<exact_plan::BindingsRow> {
@@ -388,24 +385,8 @@ impl<'a> ColdS0<'a> {
             }
             let ops = active::walk(plan, vec![s.init]);
             if ops.iter().any(|ins| {
-                matches!(
-                    ins.op,
-                    Opcode::LoadSlot
-                        | Opcode::LoadDerive
-                        | Opcode::LoadResource
-                        | Opcode::PendingResource
-                        | Opcode::HasMoreResource
-                        | Opcode::CappedResource
-                        | Opcode::PendingMoreResource
-                        | Opcode::FailedMoreResource
-                        | Opcode::FailureMoreResource
-                        | Opcode::FailedResource
-                        | Opcode::FailureResource
-                        | Opcode::CurrentResource
-                        | Opcode::PendingMutation
-                        | Opcode::FailedMutation
-                        | Opcode::FailureMutation
-                )
+                matches!(ins.op, Opcode::LoadSlot | Opcode::LoadDerive)
+                    || active::reads_request_state(ins.op)
             }) {
                 continue;
             }
@@ -428,23 +409,9 @@ impl<'a> ColdS0<'a> {
                     .get(ins.args[0] as usize)
                     .copied()
                     .unwrap_or(false),
-                Opcode::LoadResource
-                | Opcode::PendingResource
-                | Opcode::HasMoreResource
-                | Opcode::CappedResource
-                | Opcode::PendingMoreResource
-                | Opcode::FailedMoreResource
-                | Opcode::FailureMoreResource
-                | Opcode::FailedResource
-                | Opcode::FailureResource
-                | Opcode::CurrentResource
-                | Opcode::PendingMutation
-                | Opcode::FailedMutation
-                | Opcode::FailureMutation
-                | Opcode::LoadParam
-                | Opcode::LoadItem
-                | Opcode::LoadIndex
-                | Opcode::LoadBound => false,
+                Opcode::LoadParam | Opcode::LoadItem | Opcode::LoadIndex | Opcode::LoadBound => {
+                    false
+                }
                 Opcode::LoadDerive => {
                     let Some(d) = self.plan.derives.get(ins.args[0] as usize) else {
                         return false;
@@ -452,23 +419,10 @@ impl<'a> ColdS0<'a> {
                     d.owner.is_none() && !d.unsettled
                 }
                 Opcode::Call => !Stdlib::from_wire(ins.args[0] as u8).is_some_and(|f| {
-                    matches!(
-                        f,
-                        Stdlib::PerformanceNow
-                            | Stdlib::SearchParam
-                            | Stdlib::Fragment
-                            | Stdlib::SharedFiles
-                            | Stdlib::Frame
-                            | Stdlib::Measure
-                            | Stdlib::RangeFrame
-                            | Stdlib::ElementFromPoint
-                            | Stdlib::ElementsFromPoint
-                            | Stdlib::QuerySelectorAll
-                            | Stdlib::Top
-                            | Stdlib::Stack
-                    )
+                    active::reads_host_or_url(f)
+                        || matches!(f, Stdlib::Top | Stdlib::Stack | Stdlib::Depth)
                 }),
-                _ => true,
+                op => !active::reads_request_state(op),
             })
     }
 
@@ -480,40 +434,26 @@ impl<'a> ColdS0<'a> {
         eval_run(&steps, self.plan, &mut S0Scope(self)).ok()
     }
 
-    fn absent(&self, mut parent: Option<NodesId>, mut arm: Option<ArmsId>) -> bool {
-        loop {
-            if let Some(arm_id) = arm {
-                let reg_id = self.plan.arm(arm_id).region;
-                let region = self.plan.region(reg_id);
-                if self.plan.route_arm(reg_id.0).is_none()
-                    && matches!(region.kind, RegionKind::When | RegionKind::Match)
-                {
-                    if let Some(arm_idx) = region.arms.iter().position(|a| a == arm_id) {
-                        if let Some(val) = self.eval(region.subject) {
-                            let unmatched = match (region.kind, val) {
-                                (RegionKind::When, Value::Bool(cond)) => {
-                                    (arm_idx == 0 && !cond) || (arm_idx == 1 && cond)
-                                }
-                                (RegionKind::Match, Value::Option(None)) => arm_idx == 0,
-                                (RegionKind::Match, Value::Option(Some(_))) => arm_idx == 1,
-                                _ => false,
-                            };
-                            if unmatched {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                parent = region.parent;
-                arm = region.arm;
-            } else if let Some(pid) = parent {
-                let node = self.plan.node(pid);
-                parent = node.parent;
-                arm = node.arm;
-            } else {
+    fn absent(&self, arm: Option<ArmsId>) -> bool {
+        self.plan.arm_path(arm).any(|(arm, id)| {
+            let region = self.plan.region(id);
+            if self.plan.route_arm(id.0).is_some()
+                || !matches!(region.kind, RegionKind::When | RegionKind::Match)
+            {
                 return false;
             }
-        }
+            let Some(index) = region.arms.iter().position(|a| a == arm) else {
+                return false;
+            };
+            // Arm zero is the true or some branch. Test the opposite arm.
+            match (region.kind, self.eval(region.subject)) {
+                (RegionKind::When, Some(Value::Bool(cond))) => index == usize::from(cond),
+                (RegionKind::Match, Some(Value::Option(value))) => {
+                    index == usize::from(value.is_some())
+                }
+                _ => false,
+            }
+        })
     }
 }
 
@@ -524,7 +464,7 @@ fn classify(plan: &Plan) -> Admission {
     let cold_s0 = ColdS0::new(plan);
     let in_doc = |parent: Option<NodesId>, arm: Option<ArmsId>| {
         (plan.facts.route_arms.is_none() || crate::regions::included(plan, parent, arm))
-            && !cold_s0.as_ref().is_some_and(|s0| s0.absent(parent, arm))
+            && !cold_s0.as_ref().is_some_and(|s0| s0.absent(arm))
     };
     // Each control: its one binding to state is its value or checked, loading directly a
     // root slot that no other control binds.
@@ -587,7 +527,7 @@ fn classify(plan: &Plan) -> Admission {
             controls.insert(site, None);
             continue;
         };
-        if crate::admission::repeated(plan, node.parent, node.arm) {
+        if plan.repeated(node.arm) {
             facts.entry("repeated").or_insert(bound_at);
         }
         if owners.insert(slot, site).is_some() {
@@ -1029,12 +969,7 @@ mod tests {
         std::fs::write(dir.path().join("app.json"), manifest).unwrap();
         let source = format!("routes nav\n  home \"/\"\ncomponent App\n  state a = false\n  state b = false\n  state saved = false\n  action edit(v: bool)\n    a = v\n  action other(v: bool)\n    b = v\n  action save\n    saved = a\n  view\n    column\n      input type=\"checkbox\" checked=a change=edit aria-label=\"A\"\n      input type=\"checkbox\" checked={second} aria-label=\"B\"\n      button \"Save\" press=save\n");
         std::fs::write(dir.path().join("app.contract"), source).unwrap();
-        let built = crate::build(&crate::Build {
-            app: dir.path().into(),
-            out: dir.path().join("site"),
-            development: false,
-            fragment: None,
-        });
+        let built = crate::build(&crate::tests::options(dir.path(), &dir.path().join("site")));
         assert_eq!(built.exit_code, 0, "{:?}", built.findings);
         built.text
     }

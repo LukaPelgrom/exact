@@ -5,6 +5,7 @@
 //! differently, keeps its own match.
 
 use crate::ast::{Attr, EnumMatchArm, Expr, Node, TemplatePart, ViewMatchArm};
+use crate::stack::Stack;
 
 /// The names a node or an expression binds over one list or operand under
 /// it: a `for`'s item and position over its body, a `match`'s `some(x)` or
@@ -68,6 +69,7 @@ pub enum ScopedChildLists<'a> {
 impl<'a> Iterator for ScopedChildLists<'a> {
     type Item = (&'a [Node], Binds<'a>);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Fixed { items, front, back } => {
@@ -86,6 +88,7 @@ impl<'a> Iterator for ScopedChildLists<'a> {
 }
 
 impl DoubleEndedIterator for ScopedChildLists<'_> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
             Self::Fixed { items, front, back } => {
@@ -151,12 +154,14 @@ pub struct ChildLists<'a>(ScopedChildLists<'a>);
 impl<'a> Iterator for ChildLists<'a> {
     type Item = &'a [Node];
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(list, _)| list)
     }
 }
 
 impl DoubleEndedIterator for ChildLists<'_> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.next_back().map(|(list, _)| list)
     }
@@ -312,32 +317,34 @@ impl Node {
     /// and in source order otherwise.
     pub fn walk(nodes: &[Node]) -> Walk<'_> {
         Walk {
-            stack: vec![nodes.iter()],
+            stack: Stack::new(nodes),
         }
     }
 }
 
+const NODE_WALK_INLINE: usize = 8;
+const EXPR_WALK_INLINE: usize = 6;
+
 /// The iterator [`Node::walk`] returns.
 pub struct Walk<'a> {
-    stack: Vec<std::slice::Iter<'a, Node>>,
+    stack: Stack<&'a [Node], NODE_WALK_INLINE>,
 }
 
 impl<'a> Iterator for Walk<'a> {
     type Item = &'a Node;
 
+    #[inline]
     fn next(&mut self) -> Option<&'a Node> {
-        while let Some(top) = self.stack.last_mut() {
-            if let Some(node) = top.next() {
-                for list in node.child_lists().rev() {
-                    if !list.is_empty() {
-                        self.stack.push(list.iter());
-                    }
-                }
-                return Some(node);
-            }
-            self.stack.pop();
+        let (node, rest) = self.stack.pop()?.split_first()?;
+        if !rest.is_empty() {
+            self.stack.push(rest);
         }
-        None
+        for list in node.child_lists().rev() {
+            if !list.is_empty() {
+                self.stack.push(list);
+            }
+        }
+        Some(node)
     }
 }
 
@@ -361,6 +368,7 @@ impl Expr {
         std::iter::from_fn(move || self.next_operand(&mut at))
     }
 
+    #[inline]
     fn next_operand(&self, at: &mut usize) -> Option<(&Expr, Binds<'_>)> {
         let mut binds = Binds::NONE;
         let operand: &Expr = match self {
@@ -554,14 +562,17 @@ impl Expr {
     /// This expression and every one under it, each before its operands
     /// and in source order otherwise.
     pub fn walk(&self) -> impl Iterator<Item = &Expr> {
-        let mut stack = vec![self];
-        std::iter::from_fn(move || {
-            let e = stack.pop()?;
-            let at = stack.len();
-            stack.extend(e.operands());
-            stack[at..].reverse();
-            Some(e)
-        })
+        let mut parents = Stack::<_, EXPR_WALK_INLINE>::new((self, 0));
+        std::iter::once(self).chain(std::iter::from_fn(move || {
+            while let Some((parent, at)) = parents.last_mut() {
+                if let Some((child, _)) = parent.next_operand(at) {
+                    parents.push((child, 0));
+                    return Some(child);
+                }
+                parents.pop();
+            }
+            None
+        }))
     }
 }
 
@@ -672,5 +683,65 @@ mod tests {
         }
         binders(d, &mut bound);
         assert_eq!(bound, ["v", "x", "i"]);
+    }
+
+    #[test]
+    fn deep_node_and_expr_walks_overflow_in_preorder() {
+        let mut src = String::from("component App\n  view\n");
+        let depth = NODE_WALK_INLINE + 6;
+        for d in 0..depth {
+            let indent = "  ".repeat(d + 2);
+            src.push_str(&format!("{indent}if true\n"));
+            src.push_str(&format!("{indent}  box\n"));
+        }
+        let leaf_indent = "  ".repeat(depth + 2);
+        src.push_str(&format!("{leaf_indent}text \"leaf\"\n"));
+        for d in (0..depth).rev() {
+            let indent = "  ".repeat(d + 2);
+            src.push_str(&format!("{indent}else\n"));
+            src.push_str(&format!("{indent}  span\n"));
+        }
+        let file = parse(&src).expect("deep view parses");
+        let walked = tags(&file.components[0].view);
+        let mut expected = Vec::new();
+        fn rec_nodes(nodes: &[Node], out: &mut Vec<String>) {
+            for n in nodes {
+                match n {
+                    Node::Element { tag, .. } => out.push(tag.clone()),
+                    Node::When { .. } => out.push("if".into()),
+                    _ => {}
+                }
+                for list in n.child_lists() {
+                    rec_nodes(list, out);
+                }
+            }
+        }
+        rec_nodes(&file.components[0].view, &mut expected);
+        assert_eq!(walked, expected);
+
+        let mut expr = String::from("x0");
+        for i in 1..=(EXPR_WALK_INLINE + 8) {
+            expr = format!("({expr} + x{i})");
+        }
+        let expr_file = parse(&format!("component App\n  derive d = {expr}\n")).expect("parses");
+        let root = &expr_file.components[0].derives[0].expr;
+        let walked_idents: Vec<&str> = root
+            .walk()
+            .filter_map(|e| match e {
+                Expr::Ident(n, _) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut expected_idents = Vec::new();
+        fn rec_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
+            if let Expr::Ident(n, _) = e {
+                out.push(n.as_str());
+            }
+            for child in e.operands() {
+                rec_expr(child, out);
+            }
+        }
+        rec_expr(root, &mut expected_idents);
+        assert_eq!(walked_idents, expected_idents);
     }
 }

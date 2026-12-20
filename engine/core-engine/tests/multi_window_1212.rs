@@ -112,6 +112,14 @@ component App:
     assert_eq!(text(&mut first), "Inactive");
     assert_eq!(text(&mut second), "Key");
 
+    // A focus-only reader loses focus before stop and stays idle until start.
+    assert!(!first.set_window_visibility(false, true).unwrap());
+    assert_eq!(first.set_window_focus(true), Verdict::Accepted);
+    assert!(first.take_revision().unwrap().is_none());
+    assert!(first.set_window_visibility(true, false).unwrap());
+    take_and_ack(&mut first);
+    assert_eq!(text(&mut first), "Key");
+
     // A page without the field never subscribes, even with a live exactPage row.
     let unread = app(&SOURCE
         .replace("hasFocus: bool, ", "")
@@ -148,6 +156,25 @@ component App:
         take_and_ack(&mut window);
         assert_eq!(text(&mut window), expected);
         assert_eq!(window.set_window_page(true, kept, count), Verdict::Accepted);
+        assert!(window.take_revision().unwrap().is_none());
+    }
+
+    // Backgrounding preserves the restore count. A late focus sample must leave it hidden.
+    assert_eq!(window.set_window_page(true, false, 3), Verdict::Accepted);
+    take_and_ack(&mut window);
+    for (focused, hidden, expected) in [
+        (false, false, "visible live 3 idle"),
+        (true, true, "hidden live 3 idle"),
+        (true, false, "visible live 3 key"),
+    ] {
+        assert!(window.set_window_visibility(focused, hidden).unwrap());
+        take_and_ack(&mut window);
+        assert_eq!(text(&mut window), expected);
+        if hidden {
+            assert_eq!(window.set_window_focus(true), Verdict::Accepted);
+            assert!(window.take_revision().unwrap().is_none());
+        }
+        assert!(!window.set_window_visibility(focused, hidden).unwrap());
         assert!(window.take_revision().unwrap().is_none());
     }
 }

@@ -187,6 +187,7 @@ fn svg_of(
     icon: &forma::Icon,
     home: Home,
     paths: Option<&mut Vec<std::path::PathBuf>>,
+    reads: Option<&mut crate::LowerReads>,
 ) -> Result<Option<crate::icon_svg::Svg>, String> {
     let file = match (&icon.svg, home.root) {
         (None, _) => return Ok(None),
@@ -202,6 +203,19 @@ fn svg_of(
     let bytes = home
         .read(file)
         .map_err(|why| format!("`{}`: {why}", icon.name))?;
+    if let Some(reads) = reads {
+        use crate::cx::AssetRead;
+        let path = home.svg(file).expect("an SVG has a root");
+        let digest = crate::cx::digest(&bytes);
+        reads.assets.push(match (home.package, home.root) {
+            (Some(_), Some(root)) => AssetRead::PackageIcon {
+                path,
+                root: root.to_owned(),
+                digest,
+            },
+            _ => AssetRead::Svg(path, Some(digest)),
+        });
+    }
     String::from_utf8(bytes)
         .map_err(|e| e.to_string())
         .and_then(|t| Ok((t.len(), crate::icon_svg::read(&t)?)))
@@ -220,7 +234,7 @@ fn svg_of(
 /// (`describe`'s icon entry, LLP 1121 stage 9 C), its SVG read as the build
 /// reads it ([`svg_of`], under `home`); one the build refuses draws as none.
 pub fn draws(icon: &forma::Icon, root: &Path, home: Home) -> Vec<(String, Option<&'static str>)> {
-    let svg = svg_of(icon, home, None).ok().flatten();
+    let svg = svg_of(icon, home, None, None).ok().flatten();
     targets(Some(root), None)
         .into_iter()
         .map(|t| {
@@ -323,7 +337,7 @@ pub(crate) fn declare<'a>(
             span: at,
         };
         let home = home(icon);
-        let svg = match svg_of(icon, home, cx.icon_paths.as_mut()) {
+        let svg = match svg_of(icon, home, cx.icon_paths.as_mut(), cx.reads.as_mut()) {
             Ok(svg) => svg,
             Err(why) => {
                 errors.push(refuse("forma-icon-svg", why));

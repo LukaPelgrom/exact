@@ -26,6 +26,8 @@ pub enum TransitionProperty {
     Property(Property),
     /// `border-color`, CSS's shorthand for the four sides' colours.
     BorderColor,
+    /// CSS `filter`. Only the web plays it; the engine has no slot for it.
+    Filter,
 }
 
 impl TransitionProperty {
@@ -44,6 +46,7 @@ impl TransitionProperty {
                     | Property::BorderBottomColor
                     | Property::BorderLeftColor
             ),
+            TransitionProperty::Filter => false,
         }
     }
 
@@ -52,6 +55,7 @@ impl TransitionProperty {
         match name {
             "all" => Some(TransitionProperty::All),
             "border-color" => Some(TransitionProperty::BorderColor),
+            "filter" => Some(TransitionProperty::Filter),
             // A path's `d` transitions (LLP 1055.000 D15); no keyframe names it.
             "d" => Some(TransitionProperty::Property(Property::D)),
             name => Property::from_author_name(name).map(TransitionProperty::Property),
@@ -64,6 +68,7 @@ impl TransitionProperty {
             TransitionProperty::All => "all",
             TransitionProperty::Property(p) => p.css_name(),
             TransitionProperty::BorderColor => "border-color",
+            TransitionProperty::Filter => "filter",
         }
     }
 }
@@ -381,9 +386,22 @@ impl Running {
         }
     }
 
+    /// Sample value and completion without computing easing slope velocity.
+    #[inline]
+    pub fn sample_value(&self, now: f64) -> (Value, bool) {
+        let s = self.sample_inner(now, false);
+        (s.value, s.done)
+    }
+
     /// Sample at `now`. Before `start` (in the delay) the value is `from`;
     /// while pending, at the time it began.
+    #[inline]
     pub fn sample(&self, now: f64) -> RunningSample {
+        self.sample_inner(now, true)
+    }
+
+    #[inline(always)]
+    fn sample_inner(&self, now: f64, with_velocity: bool) -> RunningSample {
         let now = self.pending.unwrap_or(now);
         match &self.curve {
             Curve::Easing { easing, duration } => {
@@ -401,18 +419,22 @@ impl Running {
                         done: true,
                     };
                 }
-                let input = (now - self.start) / duration;
-                let progress = easing.progress(input);
-                // Velocity by a central difference over one sample step; only
-                // a spring started from this value reads it.
-                let step = 1.0 / crate::spring::SAMPLE_RATE;
-                let before = easing.progress(((now - self.start) - step).max(0.0) / duration);
-                let after = easing.progress(((now - self.start) + step).min(*duration) / duration);
-                let slope = (after - before) / (2.0 * step);
-                let distance = self.to - self.from;
+                let progress = easing.progress((now - self.start) / duration);
+                let velocity = if with_velocity {
+                    // Velocity by a central difference over one sample step; only
+                    // a spring started from this value reads it.
+                    let step = 1.0 / crate::spring::SAMPLE_RATE;
+                    let before = easing.progress(((now - self.start) - step).max(0.0) / duration);
+                    let after =
+                        easing.progress(((now - self.start) + step).min(*duration) / duration);
+                    let slope = (after - before) / (2.0 * step);
+                    (self.to - self.from).map(|d| d * slope)
+                } else {
+                    Value::ZERO
+                };
                 RunningSample {
                     value: self.from.lerp(self.to, progress),
-                    velocity: distance.map(|d| d * slope),
+                    velocity,
                     done: false,
                 }
             }
@@ -429,8 +451,6 @@ impl Running {
                     };
                 }
                 let elapsed = now - self.start;
-                let displacement = self.from - self.to;
-                let (moved, speed) = spring(config, displacement, *velocity, elapsed);
                 if elapsed >= *settle {
                     return RunningSample {
                         value: self.to,
@@ -438,6 +458,7 @@ impl Running {
                         done: true,
                     };
                 }
+                let (moved, speed) = spring(config, self.from - self.to, *velocity, elapsed);
                 RunningSample {
                     value: self.to + moved,
                     velocity: speed,
@@ -468,11 +489,14 @@ impl Running {
         let displacement = self.from - self.to;
         let count = (duration * crate::spring::SAMPLE_RATE).round() as usize;
         let mut values = Vec::with_capacity(count + 1);
-        for n in 0..count {
-            let t = n as f64 / crate::spring::SAMPLE_RATE;
-            values.push(self.to + spring(config, displacement, *velocity, t).0);
-        }
-        values.push(self.to);
+        let to = self.to;
+        config.push_component_frames(
+            displacement.components(),
+            velocity.components(),
+            count,
+            |c| values.push(to + Value::four(c[0], c[1], c[2], c[3])),
+        );
+        values.push(to);
         Some((duration, values))
     }
 
@@ -529,15 +553,10 @@ fn settle_time(
 /// A spring's displacement and velocity per component at `t`. A component
 /// neither displaced nor moving stays exactly zero, and costs nothing.
 fn spring(config: &SpringConfig, displacement: Value, velocity: Value, t: f64) -> (Value, Value) {
-    let (d, v) = (displacement.components(), velocity.components());
-    let (mut moved, mut speed) = ([0.0; 4], [0.0; 4]);
-    for i in 0..4 {
-        if d[i] == 0.0 && v[i] == 0.0 {
-            continue;
-        }
-        let s = config.sample(d[i], v[i], t);
-        (moved[i], speed[i]) = (s.displacement, s.velocity);
-    }
-    let value = |c: [f64; 4]| Value::four(c[0], c[1], c[2], c[3]);
-    (value(moved), value(speed))
+    let (moved, speed) =
+        config.sample_components(displacement.components(), velocity.components(), t);
+    (
+        Value::four(moved[0], moved[1], moved[2], moved[3]),
+        Value::four(speed[0], speed[1], speed[2], speed[3]),
+    )
 }

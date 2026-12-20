@@ -1,3 +1,4 @@
+import {pinModules} from './support/reply-script.mjs';
 import {beforeAll,afterAll,describe,test,expect} from 'bun:test';
 import {readFileSync,writeFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -9,14 +10,18 @@ const once=(s,a,b)=>{if(s.split(a).length!==2)throw Error('shop probe requires o
 const cardMapping='resources[0].value.map((a0,a1)=>[a0[0],(($parsed(a0,1)!==null)?$fixed($parsed(a0,1),2):"-")])';
 const countedCard=cardMapping.slice(0,-1).replace('=>[','=>($work.calls++,[')+'))';
 describe('routed source turn costs',()=>{
- let temp,browser,server,html,release,served,n,invalidRow=false,requests=0;
+ const modules=new Map();
+ let temp,browser,server,html,releaseDir,release,served,n,invalidRow=false,requests=0;
  beforeAll(async()=>{
   temp=mkdtempSync(resolve(tmpdir(),'exact-shop-turn-'));
   const run=Bun.spawn(['cargo','test','-q','-p','exact-static-web','--test','turn','turn_fixture_publications'],{env:{...process.env,EXACT_TURN_OUTPUT:temp},stdout:'inherit',stderr:'inherit'});
   expect(await run.exited).toBe(0);
-  html=readFileSync(resolve(temp,'dev/turn-shop/index.html'),'utf8');release=readFileSync(resolve(temp,'release/turn-shop/index.html'),'utf8');
+  html=readFileSync(resolve(temp,'dev/turn-shop/index.html'),'utf8');
+  releaseDir=resolve(temp,'release/turn-shop');
+  release=readFileSync(resolve(releaseDir,'index.html'),'utf8');
   server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(req){
    const path=new URL(req.url).pathname;
+   if(modules.has(path))return new Response(modules.get(path),{headers:{'content-type':'text/javascript'}});
    if(path==='/products'){requests++;return Response.json(Array.from({length:n},(_,id)=>({id,price:id===0&&invalidRow?'invalid':`${id}.50`})))}
    if(path==='/cart'){requests++;return Response.json({id:0,price:'0.50'})}
    return new Response(served.replaceAll('https://turn.example',server.url.origin),{headers:{'content-type':'text/html'}});
@@ -42,10 +47,24 @@ describe('routed source turn costs',()=>{
   s=once(s,'node=document.createElement(row.tag);node.dataset.k=row.key;','node=document.createElement(row.tag);node.dataset.k=row.key;shopWrites++;domCalls+=2;');
   return once(s,'const r=document.currentScript.parentElement;',`${probe}const r=document.currentScript.parentElement;`);
  }
+ function measured(source,dir){
+  // Release can move both timed functions into the shared route module.
+  const timer=`const nativeTurn=turn,nativeDeliver=deliver;let scriptDepth=0;const timed=body=>{const start=performance.now();scriptDepth++;try{return body()}finally{if(--scriptDepth===0)document.body.scriptMs=(document.body.scriptMs||0)+performance.now()-start}};turn=(...args)=>timed(()=>nativeTurn(...args));deliver=(...args)=>timed(()=>nativeDeliver(...args));`;
+  const inline='const r=document.currentScript.parentElement;',library='function regionLibrary($c){';
+  if(source.includes(inline))return once(source,inline,inline+timer);
+  let owners=0;
+  modules.clear();
+  const page=pinModules(source,dir,modules,text=>{
+   if(text.includes(library)){owners++;text=once(text,library,library+timer)}
+   return text.replaceAll('https://turn.example',server.url.origin);
+  });
+  expect(owners).toBe(1);
+  return page;
+ }
  async function run(size,action,{seed=s=>s,releasing=false,hide=false,retry=false,invalid=false,releaseSource=release}={}){
   n=size;invalidRow=invalid;served=seed(releasing?releaseSource:instrument(html));
   // Time only app script, including every turn caused by a reply.
-  served=once(served,'const r=document.currentScript.parentElement;',`const r=document.currentScript.parentElement;const nativeTurn=turn,nativeDeliver=deliver;let scriptDepth=0;const timed=body=>{const start=performance.now();scriptDepth++;try{return body()}finally{if(--scriptDepth===0)r.scriptMs=(r.scriptMs||0)+performance.now()-start}};turn=(...args)=>timed(()=>nativeTurn(...args));deliver=(...args)=>timed(()=>nativeDeliver(...args));`);
+  served=measured(served,releaseSource===release?releaseDir:resolve(process.env.EXACT_SHOP_RELEASE_BEFORE,'..'));
   const {targetId,sessionId}=await browser.page(),send=(m,p={})=>browser.cdp.send(m,p,sessionId);
   const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value};
   try{

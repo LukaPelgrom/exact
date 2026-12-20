@@ -129,6 +129,10 @@ export function createCameraMediaSession(context = {}) {
         const objectUrl = URLObj.createObjectURL(blob);
         createdObjectUrls.add(objectUrl);
         return objectUrl;
+      } catch (err) {
+        if (typeof err?.code === "string") throw err;
+        // The browser refuses with a `DOMException`, whose `code` is a legacy number.
+        throw makeError("CameraUnavailable", `camera capture failed: ${err?.message ?? err}`);
       } finally {
         // `capturing` admits one capture at a time, so this is the only stream in flight.
         activeCaptureStream = null;

@@ -11,11 +11,62 @@ fn rows(p: &Plan) -> Option<paint::PaintRows> {
     (unit.paint.unwrap().prepare)(p, unit.parse, unit.metric, DYNAMIC.style_column)
 }
 
-fn reader<'a>(paint: &'a paint::PaintRows, core: &'a CoreSession) -> Reader<'a> {
+fn reader<'a>(plan: &'a Plan, paint: &'a paint::PaintRows, core: &'a CoreSession) -> Reader<'a> {
     Reader {
+        plan,
         windows: None,
         paint: Some(paint),
         core,
+    }
+}
+
+#[test]
+fn preview_keeps_column_rotations_in_paint() {
+    use native_tables::NativeTables;
+    const PREVIEW: NativeTables = {
+        let mut tables = NativeTables::PREVIEW;
+        tables.host = Some(AdmissionHost::Portable);
+        tables
+    };
+    let preview = Links {
+        native: Some(&PREVIEW),
+        ..DYNAMIC
+    };
+    let p = plan(
+        r#"component App:
+  view:
+    column rotate=0 testId="flat":
+      column rotate="30deg" testId="turned":
+        text "Hello" testId="hello"
+"#,
+    );
+    let bounds = Constraints::new(320 * 64, 640 * 64);
+    let session = boot_selected(&p, 1, bounds, "/", 0., preview).unwrap();
+    assert!(session.target("hello").is_some());
+    for (name, degrees) in [("flat", 0.), ("turned", 30.)] {
+        let id = session.target(name).unwrap();
+        let declaration = session.node_site(id).unwrap().0;
+        let row = session.reader().get(id).unwrap();
+        let paint = session
+            .style_reader()
+            .paint(declaration, &row, [0.; 2])
+            .unwrap();
+        let Some(paint::Rotation::Axis(axis, angle)) = paint.rotation else {
+            panic!("{name} lost its rotation");
+        };
+        assert_eq!((axis, angle), ([0., 0., 1.], degrees));
+    }
+    let ordinary = DYNAMIC
+        .admit_on(AdmissionHost::Portable, &p, |_, _| {})
+        .unwrap();
+    assert_eq!(ordinary.missing["style.rotate"], 2);
+
+    for attr in ["rotate=angle", r#"gesture="pan" rotate="x 30deg""#] {
+        let p = plan(&format!(
+            "component App:\n  state angle = 0\n  view:\n    column {attr}\n"
+        ));
+        let report = preview.admit(&p).unwrap();
+        assert!(report.missing.contains_key("value.style.rotate"), "{attr}");
     }
 }
 
@@ -38,7 +89,7 @@ fn paint_rows_isolate_choices_and_empty_declarations() {
         })
         .unwrap();
     let [a, b] = sites.map(|site| core.reader().get(site).unwrap());
-    let read = reader(&paint, &core);
+    let read = reader(&p, &paint, &core);
     let first = read.paint(1, &a, [0.; 2]).unwrap();
     assert_eq!((first.scale, first.opacity), (Some(1.5), Some(0.25)));
     assert_eq!(read.paint(66, &a, [0.; 2]).unwrap().opacity, Some(0.5));
@@ -70,7 +121,7 @@ fn paint_rows_resolve_regional_choices_and_root_relative_corners() {
         paint.regional_choice(&p, id, field, Literal::Number(0.5)),
         None
     );
-    assert!(paint.reads_body(id));
+    assert!(paint.reads_body(&p, id));
     let mut core = CoreSession::new(1);
     let site = core
         .turn(|turn| {
@@ -80,7 +131,7 @@ fn paint_rows_resolve_regional_choices_and_root_relative_corners() {
         })
         .unwrap();
     let node = core.reader().get(site).unwrap();
-    let result = reader(&paint, &core).paint(id, &node, [0.; 2]).unwrap();
+    let result = reader(&p, &paint, &core).paint(id, &node, [0.; 2]).unwrap();
     assert_eq!(result.opacity, Some(0.75));
     assert_eq!(result.corners, [[core.body_font().points(); 2]; 4]);
 }
@@ -110,7 +161,7 @@ fn paint_rows_read_dynamic_and_inline_values_from_the_mount() {
         })
         .unwrap();
     let node = core.reader().get(site).unwrap();
-    let result = reader(&paint, &core).paint(0, &node, [0.; 2]).unwrap();
+    let result = reader(&p, &paint, &core).paint(0, &node, [0.; 2]).unwrap();
     assert_eq!(result.opacity, Some(0.375));
     assert_eq!(result.translate, Some([3., 5.]));
 }
@@ -126,7 +177,7 @@ fn paint_rows_keep_the_last_operand_for_each_field() {
     let mut core = CoreSession::new(1);
     let site = core.turn(|turn| turn.create_text("")).unwrap();
     let node = core.reader().get(site).unwrap();
-    let result = reader(&paint, &core).paint(0, &node, [0.; 2]).unwrap();
+    let result = reader(&p, &paint, &core).paint(0, &node, [0.; 2]).unwrap();
     assert_eq!(result.opacity, Some(0.75));
     assert_eq!(result.scale, None);
 }
@@ -191,6 +242,23 @@ fn paint_rows_reuse_the_operation_range_for_repeated_guards() {
 }
 
 #[test]
+fn translation_borrows_the_plan_when_checking_for_paint() {
+    for (style, needs_session) in [("", false), (" opacity=0.5", true)] {
+        let mut p = plan(&format!("component App\n  view\n    view{style}\n"));
+        p.strings.push("x".repeat(128 * 1024));
+        let (_, bytes) = state::work_tests::allocation_work(|| {
+            let result = translate(&p, Constraints::new(640, 640), DYNAMIC);
+            if needs_session {
+                assert!(result.unwrap_err().contains("host style rows"));
+            } else {
+                result.unwrap();
+            }
+        });
+        assert!(bytes < 128 * 1024, "translation allocated {bytes} bytes");
+    }
+}
+
+#[test]
 fn layout_only_rows_do_not_call_the_paint_parser() {
     let p = plan(
         "component App:\n  state wide = true\n  view:\n    view:\n      if wide:\n        view width=(wide ? 24 : 12) height=16\n",
@@ -227,9 +295,8 @@ fn regional_paint_rows_share_choices_across_repeated_declarations() {
             rows(&p).unwrap();
         })
     };
-    let single = allocations(1);
-    let repeated = allocations(512);
-    assert!(repeated <= single + 4, "{single} vs {repeated}");
+    assert_eq!(allocations(1), 0);
+    assert_eq!(allocations(512), 0);
 
     let p = build(8);
     let paint = rows(&p).unwrap();
@@ -256,6 +323,66 @@ fn regional_paint_rows_share_choices_across_repeated_declarations() {
             None
         );
     }
+}
+
+#[test]
+fn regional_paint_keeps_key_ranges_and_exact_spellings() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder, BindingKind, BindingsRow, RegionKind};
+    let mut b = PlanBuilder::new(1, 1);
+    let flag = b.primitive(exact_plan::TypeKind::Bool);
+    let yes = b.constant(&Value::Bool(true));
+    let slot = b.slot("enabled", flag, yes);
+    let unit = b.constant(&Value::Unit);
+    b.region(RegionKind::When, None, None, 0, yes, unit, 2);
+    b.theme_entry("ink", "", "#001122");
+    b.theme_entry("accent", "", "#334455");
+    let field = StyleId::BackgroundColor as u16;
+    for (i, pair) in [["ink", "#001122"], ["accent", "é"], ["", "ink"]]
+        .iter()
+        .enumerate()
+    {
+        let mut asm = Asm::new();
+        let no = asm.label();
+        let end = asm.label();
+        asm.load_slot(slot)
+            .jump_if_false(no)
+            .str(b.str(pair[0]))
+            .jump(end)
+            .place(no)
+            .str(b.str(pair[1]))
+            .place(end);
+        let binding = BindingsRow {
+            kind: BindingKind::Style,
+            id: field,
+            expr: b.code(asm),
+            written: true,
+        };
+        b.node(0, None, None, i as u32 + 1, &[binding], &[], None);
+    }
+    let p = b.finish().unwrap();
+    let rows = (paint::BOUND.prepare)(
+        &p,
+        |_, _, v| {
+            let color = match v.as_str()? {
+                "ink" => 1,
+                "accent" | "é" => 2,
+                _ => 3,
+            };
+            Some(Declaration::Paint(paint::PaintOp::background([color; 2])))
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let find = |node, s: &str| rows.choice_index(&p, node, field, &Value::str(s));
+    assert_eq!(find(0, "#001122"), Some(0));
+    assert_eq!(find(0, "ink"), Some(1));
+    assert_eq!(find(1, "#334455"), Some(0));
+    assert_eq!(find(1, "é"), Some(0));
+    assert_eq!(find(1, "ink"), None);
+    assert_eq!(find(2, ""), Some(0));
+    assert_eq!(find(2, "#001122"), Some(1));
+    assert_eq!(find(3, "ink"), None);
 }
 
 #[test]
@@ -293,4 +420,134 @@ component App:
     // arm also drops the inner helper's parameter.
     assert_eq!(alternatives("fill(tone)", fixed).unwrap(), expected);
     assert_eq!(alternatives(choice, "tone"), None);
+}
+
+#[test]
+fn fixed_scale_read_does_not_shift_dynamic_opacity_choice_index() {
+    let p = plan(
+        r##"component App
+  state dim = false
+  state x = 1
+  view
+    view
+      view scale=1.5 background-color="#112233"
+      view scale=2 opacity=(x / 2)
+      view background-color=(dim ? "#445566" : "#778899") opacity=(x / 2)
+"##,
+    );
+    let field = StyleId::Opacity as u16;
+    let run = |read_fixed_first: bool| {
+        let paint = rows(&p).unwrap();
+        let mut core = CoreSession::new(1);
+        let site = core.turn(|turn| turn.create_text("")).unwrap();
+        if read_fixed_first {
+            let empty = core.reader().get(site).unwrap();
+            let first = reader(&p, &paint, &core).paint(1, &empty, [0.; 2]).unwrap();
+            assert_eq!(first.scale.map(f32::to_bits), Some(1.5f32.to_bits()));
+            assert_eq!(first.background, [0x112233ff; 2]);
+            let third = reader(&p, &paint, &core).paint(3, &empty, [0.; 2]).unwrap();
+            assert_eq!(third.opacity, None);
+        }
+        assert_eq!(
+            paint.choice_index(&p, 2, field, &Value::Number(0.375)),
+            Some(0)
+        );
+        assert_eq!(
+            paint.choice_index(&p, 3, field, &Value::Number(0.625)),
+            Some(1)
+        );
+        assert_eq!(
+            paint.choice_index(&p, 2, field, &Value::Number(0.375)),
+            Some(0)
+        );
+        let sites = core
+            .turn(|turn| {
+                let a = turn.create_text("a")?;
+                let b = turn.create_text("b")?;
+                paint.publish_host_style(&p, 2, field, &Value::Number(0.375), turn, a)?;
+                paint.publish_host_style(&p, 3, field, &Value::Number(0.625), turn, b)?;
+                Ok([a, b])
+            })
+            .unwrap();
+        let [a, b] = sites.map(|s| core.reader().get(s).unwrap());
+        assert_eq!(a.properties.style_choice(field), Some(0));
+        assert_eq!(b.properties.style_choice(field), Some(1));
+        // Grow the operation storage while the original choices are still mounted.
+        for i in 1..=256 {
+            let value = Value::Number(f64::from(i) / 257.);
+            assert_eq!(paint.choice_index(&p, 2, field, &value), Some(i + 1));
+        }
+        let read = reader(&p, &paint, &core);
+        let r1 = read.paint(1, &a, [0.; 2]).unwrap();
+        let r2 = read.paint(2, &a, [0.; 2]).unwrap();
+        let r3 = read.paint(3, &b, [0.; 2]).unwrap();
+        (
+            r1.scale.map(f32::to_bits),
+            r1.background,
+            r2.scale.map(f32::to_bits),
+            r2.opacity.map(f32::to_bits),
+            r3.opacity.map(f32::to_bits),
+        )
+    };
+    let read_first = run(true);
+    let publish_first = run(false);
+    assert_eq!(read_first, publish_first);
+    assert_eq!(
+        read_first,
+        (
+            Some(1.5f32.to_bits()),
+            [0x112233ff; 2],
+            Some(2.0f32.to_bits()),
+            Some(0.375f32.to_bits()),
+            Some(0.625f32.to_bits()),
+        )
+    );
+}
+
+#[test]
+fn corner_literal_scan_borrows_and_repeated_reads_reuse_scratch() {
+    let p = plan(&format!(
+        "component App\n  state dim = false\n  view\n    view\n{}",
+        "      view border-radius=\"12px 12px 12px 12px\" opacity=(dim ? 0.25 : 1)\n".repeat(512)
+    ));
+    assert_eq!(
+        state::work_tests::allocations(|| {
+            rows(&p).unwrap();
+        }),
+        0
+    );
+    let paint = rows(&p).unwrap();
+    let mut core = CoreSession::new(1);
+    let site = core.turn(|turn| turn.create_text("")).unwrap();
+    let node = core.reader().get(site).unwrap();
+    let read = reader(&p, &paint, &core);
+    let allocs = state::work_tests::allocations(|| {
+        for id in 1..=512 {
+            let inputs = read.paint(id, &node, [0.; 2]).unwrap();
+            assert_eq!(inputs.corners, [[12.; 2]; 4]);
+        }
+    });
+    assert!(allocs < 64, "repeated reads allocated {allocs} times");
+}
+
+#[test]
+fn dynamic_colour_hits_borrow_the_lookup_text() {
+    let p = plan(
+        r##"component App
+  state ink = "#112233"
+  view
+    view background-color=(ink == "" ? "#123456" : ink)
+"##,
+    );
+    let paint = rows(&p).unwrap();
+    let field = StyleId::BackgroundColor as u16;
+    let value = Value::str("#445566");
+    let lookup = || paint.choice_index(&p, 0, field, &value).unwrap();
+    let index = lookup();
+    let hits = state::work_tests::allocations(|| {
+        for _ in 0..512 {
+            assert_eq!(lookup(), index);
+        }
+    });
+    assert_eq!(hits, 0);
 }

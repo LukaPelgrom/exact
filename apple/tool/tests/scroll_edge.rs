@@ -107,7 +107,8 @@ fn ios_plain_scroll_compiles_without_scroll_edge_host() {
     }
 }
 
-const STUB_C: &str = r#"
+const STUB_C: &str = concat!(
+    r#"
 #include "Session.h"
 #include "Clock.h"
 #include <stdlib.h>
@@ -329,17 +330,6 @@ double exact_clock_now(void) { return 0.0; }
 void *exact_snapshot_create(void) { return &g_scene; }
 bool exact_snapshot_admits_canvas(void) { return false; }
 bool exact_snapshot_apply(void *s, const void *r) { (void)s; (void)r; return true; }
-const uint32_t *exact_snapshot_grid_update(
-    void *s, const void *revision, double scale, const uint32_t *dirty, size_t len, size_t *count
-) {
-    (void)s; (void)revision; (void)scale; (void)dirty; (void)len;
-    *count = 0;
-    return NULL;
-}
-ExactPixelRect exact_snapshot_pixel_rect(const void *s, int64_t parent, ExactPixelRect rect) {
-    (void)s; (void)parent;
-    return rect;
-}
 const ExactSceneHeader *exact_snapshot_header(const void *s) { (void)s; return &g_scene.header; }
 const ExactSceneNode *exact_snapshot_node(const void *s, uint32_t id) {
     (void)s;
@@ -412,7 +402,9 @@ bool exact_snapshot_accepts_target(const void *s, uint32_t node, uint32_t genera
     (void)s; (void)node; (void)generation;
     return true;
 }
-"#;
+"#,
+    include_str!("support/snapshot_grid.c")
+);
 
 const PROBE_HARNESS_SWIFT: &str = r#"
 import Foundation
@@ -898,6 +890,7 @@ fn compile_real_session_probe(dir: &Path, name: &str, host_swift: &Path) -> Path
         root().join("apple/swift/ApplierTake.swift"),
         root().join("apple/swift/ApplierApply.swift"),
         root().join("apple/swift/Snapshot.swift"),
+        root().join("apple/scene/SceneReads.swift"),
         root().join("apple/swift/Reports.swift"),
         root().join("apple/swift/FieldCommands.swift"),
         root().join("apple/swift/Reveal.swift"),

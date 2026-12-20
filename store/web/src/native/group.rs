@@ -1,4 +1,5 @@
-use super::{change_header, crc32, damage, u32_at, u64_at, Refusal, COPY_LIMIT, UNIT, VERSION};
+use super::{crc32, damage, u32_at, u64_at, version_kind, Refusal, COPY_LIMIT, UNIT, VERSION};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const FIRST: &[u8; 8] = b"ExGroup2";
@@ -24,28 +25,18 @@ pub struct Ids {
 /// identities at 36 and 52, and a CRC-32 of the unit in its last four bytes. The engine's
 /// headers are in its segments' frames (LLP 1172.026.004.002.003 §4).
 pub fn log_first(store: u128, file: u64) -> Vec<u8> {
-    let mut b = super::header(2);
-    b[11] = 12;
-    let sum = super::checksum(&[&b[..12]]);
-    b[12..16].copy_from_slice(&sum.to_le_bytes());
-    b.resize(UNIT, 0);
-    b[36..52].copy_from_slice(&store.to_le_bytes());
-    b[52..60].copy_from_slice(&file.to_le_bytes());
-    let sum = crc32(&[&b[..UNIT - 4]]);
-    b[UNIT - 4..].copy_from_slice(&sum.to_le_bytes());
-    b
+    super::file_header(2, UNIT, store, file, false)
 }
 
 /// Checks a log file's first unit: this store's file `file`, as `log_first` writes it.
 pub fn log_view(b: &[u8], store: u128, file: u64) -> Result<(), Refusal> {
-    let mut out = b
+    let out = b
         .get(..UNIT)
-        .ok_or_else(|| damage("missing initial log unit"))?
-        .to_vec();
-    if u32_at(&out, UNIT - 4) != Some(crc32(&[&out[..UNIT - 4]])) {
+        .ok_or_else(|| damage("missing initial log unit"))?;
+    if u32_at(out, UNIT - 4) != Some(crc32(&[&out[..UNIT - 4]])) {
         return Err(damage("invalid native log header"));
     }
-    if change_header(&mut out, VERSION, 1)? != 2 {
+    if version_kind(out, VERSION)? != 2 {
         return Err(damage("expected native log"));
     }
     if out[36..52] != store.to_le_bytes() || out[52..60] != file.to_le_bytes() {
@@ -289,8 +280,8 @@ pub struct Segment {
 
 impl Segment {
     fn new(p: &Packet) -> Self {
-        let mut logical = p.data[ENGINE..ENGINE + ENGINE_HEADER].to_vec();
-        logical.resize(UNIT, 0);
+        let mut logical = vec![0; UNIT];
+        logical[..ENGINE_HEADER].copy_from_slice(&p.data[ENGINE..ENGINE + ENGINE_HEADER]);
         Self {
             number: u32_at(&p.data, NUMBER).unwrap_or(0),
             frame: p.primary(),
@@ -301,11 +292,12 @@ impl Segment {
     }
     /// An empty segment the root describes, whose frame no write reached.
     pub fn empty(number: u32, frame: usize, epoch: u64, first: u64) -> Result<Self, Refusal> {
-        let mut engine = crate::format::header(2).to_vec();
-        engine.extend(epoch.to_le_bytes());
-        engine.extend(first.to_le_bytes());
-        engine.extend(super::checksum(&[&engine[16..]]).to_le_bytes());
-        engine.resize(UNIT, 0);
+        let mut engine = vec![0; UNIT];
+        engine[..16].copy_from_slice(&crate::format::header_bytes(2));
+        engine[16..24].copy_from_slice(&epoch.to_le_bytes());
+        engine[24..32].copy_from_slice(&first.to_le_bytes());
+        let sum = super::checksum(&[&engine[16..32]]).to_le_bytes();
+        engine[32..36].copy_from_slice(&sum);
         Ok(Self {
             number,
             frame,
@@ -342,25 +334,27 @@ pub struct Replay {
 impl Replay {
     /// Every segment's records, oldest first.
     pub fn records(&self) -> Vec<(usize, usize)> {
-        self.segments
-            .iter()
-            .flat_map(|s| s.records.clone())
-            .collect()
+        let total = self.segments.iter().map(|s| s.records.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for s in &self.segments {
+            out.extend_from_slice(&s.records);
+        }
+        out
     }
 }
 
 #[derive(Clone)]
-struct Packet {
+struct Packet<'a> {
     tag: [u8; 8],
     session: u64,
     origin: usize,
     /// The record's offset in its segment's view; none for a host frame.
     logical: Option<usize>,
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
     end: usize,
 }
 
-impl Packet {
+impl Packet<'_> {
     fn host(&self) -> bool {
         self.logical.is_none()
     }
@@ -377,7 +371,7 @@ impl Packet {
     }
 }
 
-fn packet(b: &[u8], ids: &Ids, chain: Chain, start: usize) -> Option<Packet> {
+fn packet<'a>(b: &'a [u8], ids: &Ids, chain: Chain, start: usize) -> Option<Packet<'a>> {
     #[cfg(any(test, feature = "observe"))]
     let (any, lengths) = (chain == Chain::ForeignFrames, chain != Chain::AnyLength);
     #[cfg(not(any(test, feature = "observe")))]
@@ -389,21 +383,21 @@ fn packet(b: &[u8], ids: &Ids, chain: Chain, start: usize) -> Option<Packet> {
         return None;
     }
     let mut pos = start;
-    let mut take = |mut out: &mut [u8]| {
-        while !out.is_empty() {
-            let old = pos;
-            let (pad, size) = part(&mut pos, out.len(), start);
-            if b.get(old..old + pad)?.iter().any(|&x| x != 0) {
-                return None;
-            }
-            out.split_off_mut(..size)?
-                .copy_from_slice(b.get(old + pad..pos)?);
+    let mut take = |count| {
+        let old = pos;
+        let (pad, _) = part(&mut pos, count, start);
+        if b.get(old..old + pad)?.iter().any(|&x| x != 0) {
+            return None;
         }
-        Some(())
+        b.get(old + pad..pos)
     };
     // A tag can straddle a unit boundary: it is read through the continuation word.
     let mut header = [0; FRAME];
-    take(&mut header)?;
+    let mut rest = &mut header[..];
+    while !rest.is_empty() {
+        let bytes = take(rest.len())?;
+        rest.split_off_mut(..bytes.len())?.copy_from_slice(bytes);
+    }
     let tag: [u8; 8] = header[..8].try_into().ok()?;
     if ![FIRST, MORE, FLOOR].contains(&&tag) {
         return None;
@@ -417,34 +411,43 @@ fn packet(b: &[u8], ids: &Ids, chain: Chain, start: usize) -> Option<Packet> {
     if n > MAX_FRAME || n > b.len() - start || (tag == *FLOOR) != (n == 0) {
         return None;
     }
-    let mut data = vec![0; n];
-    take(&mut data)?;
     let raw = u64_at(&header, 48)?;
     let logical = match raw {
         HOST_OFFSET => None,
         _ => Some(usize::try_from(raw).ok()?),
     };
+    if logical.is_none() && (n != HOST || !start.is_multiple_of(UNIT)) {
+        return None;
+    }
+    let first = if n == 0 { &[][..] } else { take(n)? };
+    let mut data = if first.len() == n {
+        Cow::Borrowed(first)
+    } else {
+        let mut bytes = Vec::with_capacity(n);
+        bytes.extend_from_slice(first);
+        while bytes.len() < n {
+            bytes.extend_from_slice(take(n - bytes.len())?);
+        }
+        Cow::Owned(bytes)
+    };
     if u32_at(&header, 60)? != crc32(&[&header[..60], &data]) {
         return None;
     }
-    match logical {
-        // A host frame fills its unit from a boundary, a segment's kind first.
-        None if tag == *FLOOR
-            || n != HOST
-            || !start.is_multiple_of(UNIT)
-            || data[0] != SEGMENT
-            || data[COPY] > 1
-            || data[2..8].iter().any(|&x| x != 0)
-            || data[NUMBER + 4..ENGINE].iter().any(|&x| x != 0)
-            || data[ENGINE + ENGINE_HEADER..].iter().any(|&x| x != 0) =>
+    if let Some(at) = logical {
+        if lengths && tag != *FLOOR && !one_record(at, &data) {
+            return None;
+        }
+    } else {
+        // A host frame fills one unit from a boundary, so its data is contiguous.
+        if first[0] != SEGMENT
+            || first[COPY] > 1
+            || first[2..8].iter().any(|&x| x != 0)
+            || first[NUMBER + 4..ENGINE].iter().any(|&x| x != 0)
+            || first[ENGINE + ENGINE_HEADER..].iter().any(|&x| x != 0)
         {
             return None;
         }
-        Some(at) if lengths && tag != *FLOOR && !one_record(at, &data) => return None,
-        _ => {}
-    }
-    if logical.is_none() {
-        data.truncate(ENGINE + ENGINE_HEADER);
+        data = Cow::Borrowed(&first[..ENGINE + ENGINE_HEADER]);
     }
     Some(Packet {
         tag,
@@ -509,9 +512,9 @@ pub fn replay(b: &[u8], ids: &Ids, from: usize, until: Option<usize>) -> Result<
 }
 
 /// A group read at a place: its frames, where it continues, and whether it is whole.
-struct Read {
+struct Read<'a> {
     session: u64,
-    records: Vec<Packet>,
+    records: Vec<Packet<'a>>,
     next: usize,
     whole: bool,
     copied: bool,
@@ -527,16 +530,16 @@ struct At {
 /// Reads a record at its primary or group copy. A host frame is read at its original
 /// position even where the rest of the group was read from its copy.
 #[allow(clippy::too_many_arguments)]
-fn item(
-    b: &[u8],
+fn item<'a>(
+    b: &'a [u8],
     ids: &Ids,
     chain: Chain,
     base: usize,
     o: usize,
     at: At,
     session: Option<u64>,
-    hosts: &mut BTreeMap<usize, Option<Packet>>,
-) -> Option<(usize, Packet)> {
+    hosts: &mut BTreeMap<usize, Option<Packet<'a>>>,
+) -> Option<(usize, Packet<'a>)> {
     let tag = if o == 0 && at.place == at.origin {
         FIRST
     } else {
@@ -586,14 +589,14 @@ fn item(
     fits(p).then(|| (unit - base + 2 * UNIT, p.clone()))
 }
 
-fn group_at(
-    b: &[u8],
+fn group_at<'a>(
+    b: &'a [u8],
     ids: &Ids,
     chain: Chain,
     at: At,
     session: Option<u64>,
-    named: Option<Packet>,
-) -> Result<Option<Read>, Refusal> {
+    named: Option<Packet<'a>>,
+) -> Result<Option<Read<'a>>, Refusal> {
     let bad = || damage("a group's copy disagrees with its primary");
     // The walk's named segment frame, already read, is its first group's first frame.
     let mut hosts = BTreeMap::new();
@@ -608,7 +611,7 @@ fn group_at(
     // A copy is read only where its own frames place it: at their aligned end, as far past
     // `place` as `place` is past the group's origin. The copy's frames read while finding
     // it are kept with their next offsets, so each is summed once.
-    let mut kept: Vec<(usize, Packet)> = Vec::new();
+    let mut kept: Vec<(usize, Packet<'a>)> = Vec::new();
     let copy = (1..=PROBE)
         .map(|k| at.place + k * UNIT)
         .take_while(|&c| c < b.len())
@@ -634,7 +637,7 @@ fn group_at(
         return Ok(None);
     };
     let copy = copy.map(|c| c.0);
-    let (mut records, mut offset, mut equal) = (Vec::new(), 0, true);
+    let (mut records, mut offset, mut equal) = (Vec::with_capacity(kept.len().max(1)), 0, true);
     // The walks advance together while both supply frames: equal records have
     // equal framed lengths and a host frame skips the same two units in both.
     let mut first = primary;
@@ -695,7 +698,7 @@ fn floor_at(b: &[u8], ids: &Ids, chain: Chain, place: usize, session: u64, logic
 
 /// The segment frame at `from`, from its primary or its copy: the group it lies in and the
 /// charge before it there.
-fn named_frame(b: &[u8], ids: &Ids, chain: Chain, from: usize) -> Option<(At, Packet)> {
+fn named_frame<'a>(b: &'a [u8], ids: &Ids, chain: Chain, from: usize) -> Option<(At, Packet<'a>)> {
     [(from, false), (from + UNIT, true)]
         .into_iter()
         .find_map(|(at, copy)| {
@@ -783,7 +786,7 @@ pub fn replay_by(
                 }
                 seg.logical.resize(l, 0);
                 seg.records.push((l, p.data.len()));
-                seg.logical.extend(p.data);
+                seg.logical.extend_from_slice(&p.data);
             }
             if named.is_some() && segments.first().is_none_or(|s| Some(s.frame) != named) {
                 return Err(damage(NO_SEGMENT));

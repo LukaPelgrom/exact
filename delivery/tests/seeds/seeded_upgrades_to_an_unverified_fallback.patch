@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -635,10 +635,7 @@
+@@ -723,10 +723,7 @@
              });
              if let Some((active, receipt)) = boot.active.zip(active_receipt) {
                  if !self.compatible(active, &receipt, schema) {

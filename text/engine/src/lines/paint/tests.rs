@@ -250,6 +250,7 @@ fn inline_piece_work_counts_each_cell_ancestry_visit_and_piece() {
                     job.poll(p.as_ref(), &mut shaper, &mut Budget::new(1))
                 {
                     assert_eq!(line.pieces.len(), depth as usize);
+                    assert_eq!(job.direct_ltr, !duplicate_observation);
                     // One alignment lookup a piece; the seed looks up at
                     // every cell of every box and is refused.
                     let lookups = if duplicate_observation {
@@ -267,13 +268,16 @@ fn inline_piece_work_counts_each_cell_ancestry_visit_and_piece() {
                         job.piece_steps,
                         started.elapsed()
                     );
-                    return (job.piece_steps, job.piece_steps <= limit);
+                    return (line, job.piece_steps);
                 }
                 assert_eq!(job.steps - before, STEPS_PER_CHARGE);
             }
         };
-        assert_eq!(paint(false), (limit, true));
-        assert_eq!(paint(true), (limit + cells * depth as usize, false));
+        let (direct, steps) = paint(false);
+        let (reference, repeated) = paint(true);
+        assert_eq!(direct, reference);
+        assert_eq!(steps, limit);
+        assert_eq!(repeated, limit + cells * depth as usize);
     }
 }
 
@@ -312,5 +316,155 @@ fn sparse_directional_marks_only_reserve_their_own_ranges() {
             257,
             "reserved for ordinary letters"
         );
+    }
+}
+
+struct MultiGlyphShaper;
+
+impl Shaper for MultiGlyphShaper {
+    fn shape(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
+        let mut glyphs = Vec::new();
+        for (rel, ch) in request.paragraph[request.target.clone()].char_indices() {
+            let cluster = (request.target.start + rel) as u32;
+            if ch == 'Z' {
+                glyphs.extend((0..2 * STEPS_PER_CHARGE + 1).map(|i| Glyph {
+                    id: i as u32,
+                    cluster,
+                    advance: 0.125,
+                    x_offset: 0.,
+                    y_offset: 0.,
+                }));
+            } else if ch == 'W' {
+                glyphs.push(Glyph {
+                    id: 1,
+                    cluster,
+                    advance: 4.5,
+                    x_offset: 0.,
+                    y_offset: 0.,
+                });
+                glyphs.push(Glyph {
+                    id: 2,
+                    cluster,
+                    advance: 3.5,
+                    x_offset: 0.25,
+                    y_offset: -0.5,
+                });
+            } else {
+                glyphs.push(Glyph {
+                    id: ch as u32,
+                    cluster,
+                    advance: 6.,
+                    x_offset: 0.,
+                    y_offset: 0.,
+                });
+            }
+        }
+        let n = glyphs.len();
+        ShapedRun {
+            font: request.font,
+            glyphs: glyphs.into_boxed_slice(),
+            unsafe_to_break: Some(vec![false; n]),
+            unsafe_to_concat: Some(vec![false; n]),
+        }
+    }
+
+    fn metrics(&mut self, _font: FontId) -> FontMetrics {
+        DeterministicShaper { em: 16. }.metrics(_font)
+    }
+
+    fn fallback(
+        &mut self,
+        text: &str,
+        style: &FontStyle,
+        _lang: Lang,
+    ) -> Vec<(Range<usize>, FontId)> {
+        vec![(0..text.len(), style.font)]
+    }
+
+    fn word_boundaries(&mut self, _text: &str, _lang: Lang) -> Option<Segmentation> {
+        None
+    }
+
+    fn capabilities(&self) -> ShaperCapabilities {
+        ShaperCapabilities {
+            range_in_context: true,
+            unsafe_to_break: true,
+            unsafe_to_concat: true,
+        }
+    }
+}
+
+#[test]
+fn direct_ltr_and_slot_glyphs_match_full_state_machine() {
+    let long_prose = format!("  {}  ", "alpha Wbeta gamma delta ".repeat(14));
+    let split_cluster = format!("{}Zabc", "x".repeat(STEPS_PER_CHARGE + 1));
+    let long_code = format!("    let x = \"{}\";  ", "Wxyz ".repeat(35));
+    for (text, white_space, align) in [
+        (long_prose.as_str(), WhiteSpace::Normal, TextAlign::Start),
+        (long_prose.as_str(), WhiteSpace::Normal, TextAlign::Left),
+        (split_cluster.as_str(), WhiteSpace::Normal, TextAlign::Start),
+        ("Z", WhiteSpace::Normal, TextAlign::Left),
+        (long_prose.as_str(), WhiteSpace::Normal, TextAlign::Center),
+        (long_code.as_str(), WhiteSpace::PreWrap, TextAlign::Start),
+    ] {
+        let mut shaper = MultiGlyphShaper;
+        let style = TextStyle {
+            white_space,
+            text_align: align,
+            ..Default::default()
+        };
+        let p = Prepared::new(
+            &Items::plain(text),
+            &[style],
+            Settings::default(),
+            &mut shaper,
+        )
+        .unwrap();
+        let b = *p.breaks.last().unwrap();
+        let mut run = |force_slow: bool| {
+            let mut job = PaintJob::new(p.as_ref(), 0, b, LayoutUnit::ZERO, 12.5, 4096.);
+            job.lookup_every_cell = force_slow;
+            let mut peak = 0usize;
+            loop {
+                let before = job.steps;
+                let emitted = job.glyphs.len();
+                let poll = job.poll(p.as_ref(), &mut shaper, &mut Budget::new(1));
+                let count = match &poll {
+                    Poll::Ready((line, _)) => line.glyphs.len(),
+                    Poll::Pending => job.glyphs.len(),
+                };
+                assert!(
+                    count - emitted <= STEPS_PER_CHARGE,
+                    "painted {} glyphs in one charge",
+                    count - emitted
+                );
+                peak = peak.max(job.steps - before);
+                if let Poll::Ready(out) = poll {
+                    let direct = matches!(job.phase, Phase::DirectLtr(_));
+                    let expected = !force_slow
+                        && white_space == WhiteSpace::Normal
+                        && align != TextAlign::Center;
+                    assert_eq!(direct, expected);
+                    return (out, peak, job.direct_ltr, job.order.is_empty());
+                }
+            }
+        };
+        let ((fast_line, fast_used), fast_peak, direct_ltr, order_empty) = run(false);
+        let ((slow_line, slow_used), _, _, _) = run(true);
+        assert_eq!(
+            fast_line, slow_line,
+            "line mismatch for {white_space:?} {align:?}"
+        );
+        assert_eq!(fast_used.to_bits(), slow_used.to_bits());
+        assert!(
+            fast_peak <= STEPS_PER_CHARGE,
+            "peak {fast_peak} exceeded bound"
+        );
+        if white_space == WhiteSpace::Normal && align == TextAlign::Center {
+            assert!(
+                direct_ltr && order_empty,
+                "uniform LTR Center skips order allocation"
+            );
+        }
     }
 }

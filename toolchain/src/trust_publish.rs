@@ -182,25 +182,21 @@ fn open_directory_confined_inner(path: &Path, create: bool) -> Result<File> {
     current.ok_or_else(|| refuse("toolchain.origin-invalid", "empty directory path"))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn trust_refused(msg: impl ToString) -> crate::Refusal {
+    refuse("toolchain.trust-refused", msg)
 }
 
 fn sorted_key_lines(pubkeys: &[[u8; 32]]) -> Result<Vec<(String, String)>> {
     let mut map = BTreeMap::new();
     for pubkey in pubkeys {
         let kid = digest(pubkey);
-        let pub_hex = hex_encode(pubkey);
+        let pub_hex = crate::release::signature_hex(pubkey);
         if map.insert(kid, pub_hex).is_some() {
-            return Err(refuse(
-                "toolchain.trust-refused",
-                "duplicate public key in trust role key set",
-            ));
+            return Err(trust_refused("duplicate public key in trust role key set"));
         }
     }
     if map.is_empty() {
-        return Err(refuse(
-            "toolchain.trust-refused",
+        return Err(trust_refused(
             "trust role key set must contain at least one key",
         ));
     }
@@ -208,11 +204,9 @@ fn sorted_key_lines(pubkeys: &[[u8; 32]]) -> Result<Vec<(String, String)>> {
 }
 
 fn sign_envelope(payload: &str, signers: &[&Ed25519KeyPair]) -> Result<Vec<u8>> {
+    use std::fmt::Write as _;
     if signers.is_empty() {
-        return Err(refuse(
-            "toolchain.trust-refused",
-            "at least one signer key is required",
-        ));
+        return Err(trust_refused("at least one signer key is required"));
     }
     let mut sigs = BTreeMap::new();
     for signer in signers {
@@ -224,22 +218,15 @@ fn sign_envelope(payload: &str, signers: &[&Ed25519KeyPair]) -> Result<Vec<u8>> 
         })?;
         let kid = digest(&pubkey);
         let sig = signer.sign(payload.as_bytes());
-        sigs.insert(kid, hex_encode(sig.as_ref()));
+        sigs.insert(kid, crate::release::signature_hex(sig.as_ref()));
     }
-    let mut out = String::with_capacity(payload.len() + 256);
+    let mut out = String::with_capacity(payload.len() + 6 + sigs.len() * 200);
     out.push_str(payload);
     out.push_str("\n---\n");
     for (kid, sig_hex) in sigs {
-        out.push_str(&format!("sig {kid} {sig_hex}\n"));
+        let _ = writeln!(out, "sig {kid} {sig_hex}");
     }
     Ok(out.into_bytes())
-}
-
-fn format_freshness(freshness: FreshnessPolicy) -> String {
-    match freshness {
-        FreshnessPolicy::Automated { max_age_secs } => format!("automated:{max_age_secs}"),
-        FreshnessPolicy::SignedHead { max_age_secs } => format!("signed-head:{max_age_secs}"),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -258,37 +245,56 @@ fn format_root_payload(
     timestamp_threshold: u8,
     timestamp_pubkeys: &[[u8; 32]],
 ) -> Result<String> {
+    use std::fmt::Write as _;
     let rk = sorted_key_lines(root_pubkeys)?;
     let tk = sorted_key_lines(targets_pubkeys)?;
     let sk = sorted_key_lines(timestamp_pubkeys)?;
-    let mut out = String::new();
-    out.push_str("exact-trust-v1:root\n");
-    out.push_str(&format!("domain {domain}\n"));
-    out.push_str(&format!("channel {channel}\n"));
-    out.push_str(&format!("version {version}\n"));
-    out.push_str(&format!("issued_at {issued_at}\n"));
-    out.push_str(&format!("expires_at {expires_at}\n"));
-    out.push_str(&format!("freshness {}\n", format_freshness(freshness)));
-    out.push_str(&format!("max_targets_validity {max_targets_validity}\n"));
-    out.push_str(&format!("root_threshold {root_threshold}\n"));
-    out.push_str(&format!("root_keys {}\n", rk.len()));
-    for (kid, pub_hex) in rk {
-        out.push_str(&format!("{kid} {pub_hex}\n"));
-    }
-    out.push_str(&format!("targets_threshold {targets_threshold}\n"));
-    out.push_str(&format!("targets_keys {}\n", tk.len()));
-    for (kid, pub_hex) in tk {
-        out.push_str(&format!("{kid} {pub_hex}\n"));
-    }
-    out.push_str(&format!("timestamp_threshold {timestamp_threshold}\n"));
-    out.push_str(&format!("timestamp_keys {}\n", sk.len()));
-    for (kid, pub_hex) in sk {
-        out.push_str(&format!("{kid} {pub_hex}\n"));
+    let mut out = String::with_capacity(384 + (rk.len() + tk.len() + sk.len()) * 132);
+    let (fresh_kind, fresh_age) = match freshness {
+        FreshnessPolicy::Automated { max_age_secs } => ("automated", max_age_secs),
+        FreshnessPolicy::SignedHead { max_age_secs } => ("signed-head", max_age_secs),
+    };
+    let _ = write!(
+        out,
+        "exact-trust-v1:root\ndomain {domain}\nchannel {channel}\nversion {version}\nissued_at {issued_at}\nexpires_at {expires_at}\nfreshness {fresh_kind}:{fresh_age}\nmax_targets_validity {max_targets_validity}\n"
+    );
+    for (role, threshold, keys) in [
+        ("root", root_threshold, rk),
+        ("targets", targets_threshold, tk),
+        ("timestamp", timestamp_threshold, sk),
+    ] {
+        let _ = writeln!(
+            out,
+            "{role}_threshold {threshold}\n{role}_keys {}",
+            keys.len()
+        );
+        for (kid, pub_hex) in keys {
+            let _ = writeln!(out, "{kid} {pub_hex}");
+        }
     }
     if out.ends_with('\n') {
         out.pop();
     }
     Ok(out)
+}
+
+fn trust_state_for_root(
+    root: exact_trust::RootMetadata,
+    root_bytes: &[u8],
+    time_floor: u64,
+) -> TrustState {
+    TrustState {
+        domain: root.domain,
+        channel: root.channel,
+        root_version: root.version,
+        root_bytes: root_bytes.to_vec(),
+        timestamp_seq_floor: 0,
+        timestamp_sha256: None,
+        timestamp_floor_keys: None,
+        targets_seq_floor: 0,
+        targets_sha256: [0u8; 32],
+        time_floor,
+    }
 }
 
 fn pubkeys_of(keys: &[&Ed25519KeyPair]) -> Result<Vec<[u8; 32]>> {
@@ -343,12 +349,7 @@ pub fn init_root(
         &RingEd25519Verifier,
         VerifierPolicy::default(),
     )
-    .map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("generated root failed verification: {e}"),
-        )
-    })?;
+    .map_err(|e| trust_refused(format!("generated root failed verification: {e}")))?;
     Ok(envelope)
 }
 
@@ -356,24 +357,15 @@ pub fn init_root(
 /// own `issued_at`, independent of the local wall clock, so backward clock jumps
 /// never block rotating a compromised or expired root.
 pub fn verify_prior_root_self_signed(prev_root_bytes: &[u8]) -> Result<exact_trust::RootMetadata> {
-    let (_, meta) = exact_trust::parse_root(prev_root_bytes).map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("previous root invalid: {e}"),
-        )
-    })?;
+    let (_, meta) = exact_trust::parse_root(prev_root_bytes)
+        .map_err(|e| trust_refused(format!("previous root invalid: {e}")))?;
     verify_root_self_signature(
         prev_root_bytes,
         Some(meta.issued_at),
         &RingEd25519Verifier,
         VerifierPolicy::default(),
     )
-    .map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("previous root failed verification: {e}"),
-        )
-    })
+    .map_err(|e| trust_refused(format!("previous root failed verification: {e}")))
 }
 
 /// Authenticates a previously issued root for rotation: verifies structure,
@@ -386,13 +378,10 @@ pub fn verify_prior_root_for_rotation(
 ) -> Result<exact_trust::RootMetadata> {
     let meta = verify_prior_root_self_signed(prev_root_bytes)?;
     if meta.issued_at > now.saturating_add(exact_trust::CLOCK_SKEW_SECS) {
-        return Err(refuse(
-            "toolchain.trust-refused",
-            format!(
-                "previous root issued_at {} is ahead of clock {now}",
-                meta.issued_at
-            ),
-        ));
+        return Err(trust_refused(format!(
+            "previous root issued_at {} is ahead of clock {now}",
+            meta.issued_at
+        )));
     }
     Ok(meta)
 }
@@ -442,18 +431,8 @@ pub fn rotate_root(
     combined.extend_from_slice(old_root_signers);
     combined.extend_from_slice(new_root_signers);
     let next_envelope = sign_envelope(&payload, &combined)?;
-    let prior_state = TrustState {
-        domain: prev.domain,
-        channel: prev.channel,
-        root_version: prev.version,
-        root_bytes: prev_root_bytes.to_vec(),
-        timestamp_seq_floor: 0,
-        timestamp_sha256: None,
-        timestamp_floor_keys: None,
-        targets_seq_floor: 0,
-        targets_sha256: [0u8; 32],
-        time_floor: prev.issued_at.min(issued_at),
-    };
+    let time_floor = prev.issued_at.min(issued_at);
+    let prior_state = trust_state_for_root(prev, prev_root_bytes, time_floor);
     verify_root_chain(
         &prior_state,
         Some(issued_at),
@@ -462,10 +441,10 @@ pub fn rotate_root(
         VerifierPolicy::default(),
     )
     .map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("rotated root chain failed verification: {}", e.error),
-        )
+        trust_refused(format!(
+            "rotated root chain failed verification: {}",
+            e.error
+        ))
     })?;
     Ok(next_envelope)
 }
@@ -519,12 +498,7 @@ pub fn sign_targets_and_timestamp_with_options(
         &RingEd25519Verifier,
         VerifierPolicy::default(),
     )
-    .map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("trust root invalid: {e}"),
-        )
-    })?;
+    .map_err(|e| trust_refused(format!("trust root invalid: {e}")))?;
     let validity = match root.freshness {
         FreshnessPolicy::Automated { .. } => root.max_targets_validity,
         FreshnessPolicy::SignedHead { max_age_secs } => root.max_targets_validity.min(max_age_secs),
@@ -545,7 +519,8 @@ pub fn sign_targets_and_timestamp_with_options(
         head.core_sha256,
     );
     if let Some(qhash) = qualification_sha256 {
-        payload.push_str(&format!("\nqualification_sha256 {qhash}"));
+        payload.push_str("\nqualification_sha256 ");
+        payload.push_str(qhash);
     }
     let targets_bytes = sign_envelope(&payload, targets_signers)?;
     let timestamp_bytes = match root.freshness {
@@ -567,18 +542,8 @@ pub fn sign_targets_and_timestamp_with_options(
         }
         FreshnessPolicy::SignedHead { .. } => None,
     };
-    let state = TrustState {
-        domain: root.domain,
-        channel: root.channel,
-        root_version: root.version,
-        root_bytes: root_bytes.to_vec(),
-        timestamp_seq_floor: 0,
-        timestamp_sha256: None,
-        timestamp_floor_keys: None,
-        targets_seq_floor: 0,
-        targets_sha256: [0u8; 32],
-        time_floor: root.issued_at.min(now),
-    };
+    let time_floor = root.issued_at.min(now);
+    let state = trust_state_for_root(root, root_bytes, time_floor);
     let vr = verify_root_chain(
         &state,
         Some(now),
@@ -586,12 +551,7 @@ pub fn sign_targets_and_timestamp_with_options(
         &RingEd25519Verifier,
         VerifierPolicy::default(),
     )
-    .map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("root check failed: {}", e.error),
-        )
-    })?;
+    .map_err(|e| trust_refused(format!("root check failed: {}", e.error)))?;
     if let Err(err) = verify_release(
         &vr,
         Some(now),
@@ -612,10 +572,9 @@ pub fn sign_targets_and_timestamp_with_options(
                 head.sequence
             );
         } else {
-            return Err(refuse(
-                "toolchain.trust-refused",
-                format!("generated targets/timestamp failed verification: {err}"),
-            ));
+            return Err(trust_refused(format!(
+                "generated targets/timestamp failed verification: {err}"
+            )));
         }
     }
     Ok((targets_bytes, timestamp_bytes))
@@ -628,17 +587,12 @@ fn verify_expired_repair_bundle(
     now: u64,
 ) -> Result<()> {
     if !verify_targets_against_root(targets_bytes, root) {
-        return Err(refuse(
-            "toolchain.trust-refused",
+        return Err(trust_refused(
             "repaired targets failed signature verification against root",
         ));
     }
-    let (_, targets_meta) = exact_trust::parse_targets(targets_bytes).map_err(|e| {
-        refuse(
-            "toolchain.trust-refused",
-            format!("repaired targets invalid: {e}"),
-        )
-    })?;
+    let (_, targets_meta) = exact_trust::parse_targets(targets_bytes)
+        .map_err(|e| trust_refused(format!("repaired targets invalid: {e}")))?;
     let validity = match root.freshness {
         FreshnessPolicy::Automated { .. } => root.max_targets_validity,
         FreshnessPolicy::SignedHead { max_age_secs } => root.max_targets_validity.min(max_age_secs),
@@ -648,8 +602,7 @@ fn verify_expired_repair_bundle(
         || targets_meta.expires_at < targets_meta.issued_at
         || targets_meta.expires_at - targets_meta.issued_at > validity
     {
-        return Err(refuse(
-            "toolchain.trust-refused",
+        return Err(trust_refused(
             "repaired targets violate root domain, channel, or validity policy",
         ));
     }

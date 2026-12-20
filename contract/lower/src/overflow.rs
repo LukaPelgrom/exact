@@ -121,6 +121,16 @@ impl<'a> Overflow<'a> {
                 .is_none_or(|y| !matches!(y, "visible" | "hidden" | "clip"))
         })
     }
+
+    /// Whether every case keeps a vertical scroll port free of horizontal
+    /// scrolling (`x` clipped and `y` scrolling).
+    pub(crate) fn clipped_vertical(&self) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|case| matches!(*case, (Some("hidden" | "clip"), Some("auto" | "scroll"))))
+    }
 }
 
 #[cfg(test)]

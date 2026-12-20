@@ -8,7 +8,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::Arc,
 };
 
 const MAX_STOPS: usize = 16;
@@ -41,10 +41,10 @@ impl Refusal {
     }
 }
 
-type Proof = Result<Rc<[f64]>, Refusal>;
+type Proof = Result<Arc<[f64]>, Refusal>;
 
 #[derive(Clone, Default)]
-pub(crate) struct Stops(Rc<BTreeMap<SlotsId, Proof>>);
+pub(crate) struct Stops(Arc<BTreeMap<SlotsId, Proof>>);
 
 impl Stops {
     pub(crate) fn collect(plan: &Plan, map: &contract::SourceMap, entry: &Path) -> Self {
@@ -84,7 +84,7 @@ impl Stops {
             }
         }
         let mut sources = Sources::new(map, entry);
-        Self(Rc::new(
+        Self(Arc::new(
             stores
                 .into_iter()
                 .map(|(id, stores)| (id, prove(plan, id, &delivered, &stores, &mut sources)))
@@ -97,7 +97,7 @@ impl Stops {
         plan: &Plan,
         code: Code,
         continuous: bool,
-    ) -> Result<Option<Rc<[f64]>>, String> {
+    ) -> Result<Option<Arc<[f64]>>, String> {
         match direct_read(plan, code) {
             Some((Opcode::LoadSlot, id)) => self
                 .0
@@ -131,13 +131,8 @@ pub(crate) fn binds_numeric_state(plan: &Plan, code: Code) -> bool {
 }
 
 pub(crate) fn direct_read(plan: &Plan, code: Code) -> Option<(Opcode, u32)> {
-    let mut ops = instructions(plan.code(code));
-    let read = ops.next()?.ok()?;
-    if ops.next()?.ok()?.op == Opcode::Return && ops.next().is_none() {
-        Some((read.op, read.args[0] as u32))
-    } else {
-        None
-    }
+    let read = crate::plan::direct(plan, code)?;
+    Some((read.op, read.args[0] as u32))
 }
 
 fn prove(

@@ -1,5 +1,10 @@
 use super::*;
-use crate::native::{FinishRefreshError, ForeignRefreshFlight, OAuthEdge, UnboundOAuthEdge};
+use crate::native::{
+    FinishRefreshError, ForeignRefreshFlight, OAuthEdge, OAuthNativeHost, SignOutOptions,
+    UnboundOAuthEdge,
+};
+use exact_module_door::lease::HostCoordinatorRegistry;
+use exact_module_door::{Binding, DoorError, ModuleDoor, PermissionState, SessionGrants};
 use exact_module_schema::codegen::generate_typescript_dts;
 
 struct TestOAuthEdge {
@@ -12,6 +17,8 @@ struct TestOAuthEdge {
     events: Vec<String>,
     seen_logout_urls: Vec<String>,
     emit_id_token: bool,
+    /// When set, sign-in and refresh each return an ID token carrying these claims.
+    id_claims: Option<Json>,
     fail_end_session: bool,
     destroyed: bool,
 }
@@ -28,6 +35,7 @@ impl TestOAuthEdge {
             events: Vec::new(),
             seen_logout_urls: Vec::new(),
             emit_id_token: false,
+            id_claims: None,
             fail_end_session: false,
             destroyed: false,
         }
@@ -58,13 +66,15 @@ impl OAuthEdge for TestOAuthEdge {
         params.insert("state".into(), expected_state.into());
         params.insert("code".into(), format!("auth-code-{}", self.exchange_count));
         params.insert("iss".into(), self.issuer.clone());
-        let id_token = self.emit_id_token.then(|| {
-            make_jwt(&json!({
-                "iss": self.issuer,
-                "aud": "notes-app",
-                "sub": format!("user-{}", self.exchange_count),
-                "exp": now_unix_secs + 3600,
-            }))
+        let id_token = self.id_claims.as_ref().map(make_jwt).or_else(|| {
+            self.emit_id_token.then(|| {
+                make_jwt(&json!({
+                    "iss": self.issuer,
+                    "aud": "notes-app",
+                    "sub": format!("user-{}", self.exchange_count),
+                    "exp": now_unix_secs + 3600,
+                }))
+            })
         });
         let tokens = TokenSet {
             access_token: format!("access-tok-{}", self.exchange_count),
@@ -87,7 +97,7 @@ impl OAuthEdge for TestOAuthEdge {
         Ok(TokenSet {
             access_token: format!("access-tok-rot-{n}"),
             refresh_token: Some(format!("refresh-tok-rot-{n}")),
-            id_token: None,
+            id_token: self.id_claims.as_ref().map(make_jwt),
             expires_at_secs: now_unix_secs + 3600,
             rotation_epoch: 0,
         })
@@ -217,6 +227,68 @@ fn pkce_rfc7636_vector_oauth_flow_refresh_and_ts_codegen() {
         .unwrap()
         .unwrap();
     assert!(logout.contains("https://idp.example/logout"));
+}
+
+#[test]
+fn seeded_refresh_preserves_omitted_tokens_within_one_login() {
+    let mut client = OAuthClient::new(sample_config());
+    let id = |exp: i64| {
+        Some(make_jwt(&json!({
+            "iss": "https://idp.example",
+            "aud": "client-123",
+            "sub": "user-1",
+            "exp": exp,
+        })))
+    };
+    let response = |access: &str, refresh: Option<&str>, id_token| TokenSet {
+        access_token: access.into(),
+        refresh_token: refresh.map(str::to_owned),
+        id_token,
+        expires_at_secs: 3600,
+        rotation_epoch: 0,
+    };
+    client
+        .store_tokens(response("a", Some("r1"), id(100)), None, 0)
+        .unwrap();
+    let rotated = client
+        .store_refreshed_tokens(response("b", Some("r2"), None), 90)
+        .unwrap();
+    assert_eq!(rotated.id_token, id(100));
+    let renewed = client
+        .store_refreshed_tokens(response("c", None, id(200)), 150)
+        .unwrap()
+        .clone();
+    assert_eq!(renewed.id_token, id(200));
+    assert_eq!(renewed.refresh_token.as_deref(), Some("r2"));
+
+    let expired = response("refused", Some("r3"), id(100));
+    assert!(matches!(
+        client.store_refreshed_tokens(expired, 300),
+        Err(OAuthError::TokenExpired { .. })
+    ));
+    assert_eq!(client.tokens(), Some(&renewed));
+
+    let stored = client
+        .store_refreshed_tokens(response("d", None, None), 300)
+        .unwrap();
+    assert_eq!(stored.access_token, "d");
+    assert_eq!(stored.rotation_epoch, 4);
+    assert_eq!(stored.refresh_token, renewed.refresh_token);
+    assert_eq!(stored.id_token, renewed.id_token);
+
+    let next_login = client
+        .store_tokens(response("e", None, None), None, 300)
+        .unwrap();
+    assert_eq!(next_login.refresh_token, None);
+    assert_eq!(next_login.id_token, None);
+
+    client.complete_revocation(true).unwrap();
+    let late = response("late", Some("r4"), id(500));
+    assert_eq!(
+        client.store_refreshed_tokens(late, 300),
+        Err(OAuthError::NoRefreshToken)
+    );
+    assert!(client.tokens().is_none());
 }
 
 #[test]
@@ -571,7 +643,7 @@ fn oauth_csprng_pkce_epoch_fencing_revocation_origin_and_queue_cancel_no_deadloc
         host.refresh_coalesced(&mut door, &mut coords, 1, None),
         Err(DoorError::Busy { .. })
     ));
-    let fresh1 = host
+    let mut fresh1 = host
         .edge_mut()
         .exchange_refresh(
             flight1.token_endpoint(),
@@ -579,12 +651,12 @@ fn oauth_csprng_pkce_epoch_fencing_revocation_origin_and_queue_cancel_no_deadloc
             1_700_000_000,
         )
         .unwrap();
+    fresh1.refresh_token = None;
     host.finish_refresh(&mut door, &mut coords, flight1, Ok(fresh1))
         .unwrap();
-    // Call 3 must NOT deadlock on a ghost queued waiter from call 2.
-    assert!(host
-        .refresh_coalesced(&mut door, &mut coords, 1, None)
-        .is_ok());
+    // Call 3 must acquire the lease and reuse the refresh token (RFC 6749 §6).
+    host.refresh_coalesced(&mut door, &mut coords, 1, None)
+        .unwrap();
 
     // 3. In-flight refresh completing after sign_out() CANNOT resurrect credentials (auth_epoch fence).
     let stale_flight = host
@@ -934,6 +1006,9 @@ fn seeded_sign_out_end_session_validates_origin_carries_hint_and_state_after_rev
     let mut coords = HostCoordinatorRegistry::default();
     host.sign_in(&mut door, &mut coords, 1, &cfg.issuer)
         .unwrap();
+    host.set_clock(1_700_004_000);
+    host.refresh_coalesced(&mut door, &mut coords, 1, None)
+        .unwrap();
     let outcome = host
         .sign_out_with(SignOutOptions {
             end_session: true,
@@ -1208,4 +1283,157 @@ fn regression_authorize_encodes_query_blocks_reserved_overrides_handles_fragment
         "local tokens must be cleared even when remote revocation fails"
     );
     assert_eq!(host.login_id(), None);
+}
+
+const NOTES_ISSUER: &str = "https://idp.exact.example";
+
+fn alice() -> Json {
+    json!({
+        "iss": NOTES_ISSUER,
+        "sub": "alice",
+        "aud": ["notes-app", "api"],
+        "exp": 1_700_003_600i64,
+    })
+}
+
+/// `alice()` with `claim` replaced, or removed when `value` is null.
+fn alice_with(claim: &str, value: Json) -> Json {
+    let mut claims = alice();
+    if value.is_null() {
+        claims.as_object_mut().unwrap().remove(claim);
+    } else {
+        claims[claim] = value;
+    }
+    claims
+}
+
+/// A host signed in to a provider whose sign-in returns `sign_in_claims` as its ID token.
+struct SignedIn {
+    host: OAuthNativeHost<TestOAuthEdge>,
+    door: ModuleDoor,
+    coords: HostCoordinatorRegistry,
+}
+
+impl SignedIn {
+    fn new(session_id: u64, sign_in_claims: Option<Json>) -> Self {
+        let origin = Origin::new("https", "idp.exact.example", 443);
+        let mut grants = SessionGrants::default();
+        grants
+            .url_origins
+            .insert("net.fetch".into(), vec![origin.clone()]);
+        let mut door =
+            ModuleDoor::new(session_id, 1, Target::Ios, vec![schema()], grants, false).unwrap();
+        door.bind_package(
+            PACKAGE_ID,
+            "default",
+            Binding::Real,
+            BTreeSet::from(["protocol".into()]),
+            true,
+            PermissionState::Granted,
+        )
+        .unwrap();
+        let cfg = ProviderConfig {
+            issuer: NOTES_ISSUER.into(),
+            authorization_endpoint: format!("{NOTES_ISSUER}/authorize"),
+            token_endpoint: format!("{NOTES_ISSUER}/token"),
+            revocation_endpoint: Some(format!("{NOTES_ISSUER}/revoke")),
+            end_session_endpoint: Some(format!("{NOTES_ISSUER}/logout")),
+            client_id: "notes-app".into(),
+            redirect_uri: "exactapp://auth/cb".into(),
+            require_rfc9207_iss: true,
+            allow_lan_dev_http: false,
+        };
+        let mut edge = TestOAuthEdge::new(NOTES_ISSUER);
+        edge.id_claims = sign_in_claims;
+        let mut host = OAuthNativeHost::new(cfg, edge, BTreeSet::from([origin]), 1_700_000_000);
+        let mut coords = HostCoordinatorRegistry::default();
+        host.sign_in(&mut door, &mut coords, 1, NOTES_ISSUER)
+            .unwrap();
+        Self { host, door, coords }
+    }
+
+    /// Refreshes against a provider that answers with `claims` as the ID token, or with none.
+    fn refresh(&mut self, claims: Option<Json>) -> Result<Json, DoorError> {
+        self.host.edge_mut().id_claims = claims;
+        self.host
+            .refresh_coalesced(&mut self.door, &mut self.coords, 1, None)
+    }
+
+    /// Asserts that each of `refused` is refused as `InvalidIdToken` and leaves the tokens be.
+    fn assert_refuses(&mut self, refused: impl IntoIterator<Item = Json>) {
+        let login = self.host.login_id().unwrap();
+        let epoch = self.host.rotation_epoch();
+        let bearer = self
+            .host
+            .authorize_retry_after_401(login)
+            .unwrap()
+            .to_string();
+        for claims in refused {
+            let result = self.refresh(Some(claims.clone()));
+            assert!(
+                matches!(&result, Err(DoorError::Custom { code, .. }) if code == "InvalidIdToken"),
+                "{claims}: {result:?}"
+            );
+            assert_eq!(self.host.rotation_epoch(), epoch, "{claims}");
+            assert_eq!(self.host.authorize_retry_after_401(login).unwrap(), bearer);
+        }
+    }
+
+    /// The `id_token_hint` that signing out sends to the provider's logout endpoint.
+    fn logout_hint(mut self) -> String {
+        self.host
+            .sign_out_with(SignOutOptions {
+                end_session: true,
+                post_logout_redirect_uri: None,
+            })
+            .unwrap();
+        let url = self.host.edge().seen_logout_urls.last().unwrap();
+        let hint = url.split_once("id_token_hint=").unwrap().1;
+        hint.split('&').next().unwrap().to_string()
+    }
+}
+
+// OpenID Connect Core 1.0 §12.2: a refreshed ID token repeats the `sub` of the original
+// authentication's ID token and includes its audiences.
+#[test]
+fn seeded_refresh_refuses_an_id_token_for_another_subject() {
+    let mut session = SignedIn::new(201, Some(alice()));
+
+    // The same subject is accepted with a wider audience, with no ID token, and with the
+    // original audience again.
+    let wider = alice_with("aud", json!(["reports", "api", "notes-app"]));
+    session.refresh(Some(wider)).unwrap();
+    session.refresh(None).unwrap();
+    session.refresh(Some(alice())).unwrap();
+
+    session.assert_refuses([
+        alice_with("sub", json!("mallory")),
+        alice_with("sub", Json::Null),
+    ]);
+    assert_eq!(session.logout_hint(), make_jwt(&alice()));
+
+    // A login that began without an ID token is held to the first one a refresh returns, and
+    // the next sign-in starts over.
+    let mallory = alice_with("sub", json!("mallory"));
+    let mut later = SignedIn::new(202, None);
+    later.refresh(Some(alice())).unwrap();
+    later.assert_refuses([mallory.clone()]);
+    later.host.edge_mut().id_claims = Some(mallory.clone());
+    later
+        .host
+        .sign_in(&mut later.door, &mut later.coords, 1, NOTES_ISSUER)
+        .unwrap();
+    later.refresh(Some(mallory)).unwrap();
+}
+
+#[test]
+fn seeded_refresh_refuses_an_id_token_without_an_original_audience() {
+    let mut session = SignedIn::new(203, Some(alice()));
+    session.refresh(None).unwrap();
+    session.assert_refuses([
+        alice_with("aud", json!("notes-app")),
+        alice_with("aud", json!(["notes-app"])),
+        alice_with("aud", json!(["notes-app", "reports"])),
+    ]);
+    assert_eq!(session.logout_hint(), make_jwt(&alice()));
 }

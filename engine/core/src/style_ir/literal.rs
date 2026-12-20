@@ -68,21 +68,41 @@ fn length(property: P, n: f64, signed: bool) -> Option<V> {
     }
 }
 
-/// Pixel line heights must fit the nonnegative fixed-point leading on a text run.
+/// Literal and bound pixel line heights use the same grid as measured text.
 pub fn pixel_line_height(px: f32) -> Option<V> {
-    length(P::LINE_HEIGHT, f64::from(px), false)
+    crate::layout_seam::point_units(px).ok().map(V::Length)
 }
 
-/// A line height in rem, before the host supplies its body size.
-pub fn rem_line_height(number: &str) -> Option<V> {
+fn text_number(number: &str) -> Option<f32> {
     // Rust accepts a trailing decimal point, including before an exponent. CSS requires a digit.
     if number.split(['e', 'E']).next()?.ends_with('.') {
         return None;
     }
-    let n: f64 = number.parse().ok()?;
+    let n = number.parse::<f64>().ok()?;
+    (n.abs() <= f64::from(f32::MAX)).then_some(n as f32)
+}
+
+/// A line height in rem, before the host supplies its body size.
+pub fn rem_line_height(number: &str) -> Option<V> {
+    let n = text_number(number)?;
     // The kernel first resolves relative lengths at the initial CSS font size.
-    let n = n as f32;
     (n >= 0. && (n * 16.).is_finite()).then_some(V::Rem(n.to_bits()))
+}
+
+fn letter_spacing(text: &str) -> Option<V> {
+    let css = text.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
+    if css.eq_ignore_ascii_case("normal") {
+        return Some(V::Factor(0));
+    }
+    let units: [(&str, fn(u32) -> V); 3] = [("rem", V::Rem), ("em", V::Em), ("px", V::Factor)];
+    for (unit, make) in units {
+        if let Some((number, suffix)) = css.split_at_checked(css.len().saturating_sub(unit.len())) {
+            if suffix.eq_ignore_ascii_case(unit) {
+                return Some(make(text_number(number)?.to_bits()));
+            }
+        }
+    }
+    None
 }
 
 fn literal_colour(s: &str) -> Option<u32> {
@@ -132,6 +152,13 @@ pub fn basis_points(s: &str) -> Option<i32> {
     base.checked_mul(scale)
 }
 
+fn keyword(s: &str, words: &[&str]) -> Option<V> {
+    words
+        .iter()
+        .position(|&word| word == s)
+        .map(|i| V::Keyword(i as u16))
+}
+
 /// A literal's value where every link is held: what reads a plan to generate a
 /// product's links, and no product, asks this.
 pub fn value(property: P, value: Literal<'_>) -> Option<V> {
@@ -156,10 +183,7 @@ pub fn value_in(
         let Literal::Str(s) = value else {
             return None;
         };
-        return ["none", "hidden", "solid", "inset", "dotted", "dashed"]
-            .iter()
-            .position(|&v| v == s)
-            .map(|n| V::Keyword(n as u16));
+        return keyword(s, &["none", "hidden", "solid", "inset", "dotted", "dashed"]);
     }
     if property.border_width_side().is_some() {
         let n = match value {
@@ -174,32 +198,11 @@ pub fn value_in(
         };
         return (n >= 0. && (n as f32).is_finite()).then_some(V::Factor((n as f32).to_bits()));
     }
-    if matches!(
-        property,
-        P::LEFT
-            | P::RIGHT
-            | P::TOP
-            | P::BOTTOM
-            | P::MARGIN_TOP
-            | P::MARGIN_RIGHT
-            | P::MARGIN_BOTTOM
-            | P::MARGIN_LEFT
-    ) {
-        let n = match value {
-            Literal::Number(n) => n,
-            Literal::Str("auto") => return Some(V::Auto),
-            Literal::Str(s) if s.ends_with('%') => {
-                return basis_points(s.strip_suffix('%')?).map(V::Percent);
-            }
-            Literal::Str(s) if s.ends_with("rem") => {
-                let n: f32 = s.strip_suffix("rem")?.parse().ok()?;
-                return n.is_finite().then_some(V::Rem(n.to_bits()));
-            }
-            Literal::Str(s) => s.strip_suffix("px")?.parse().ok()?,
-            Literal::Bool(_) => return None,
-        };
-        return length(property, n, true);
-    }
+    let signed = property.margin_side().is_some()
+        || matches!(property, P::LEFT | P::RIGHT | P::TOP | P::BOTTOM);
+    let intrinsic = matches!(property, P::WIDTH | P::HEIGHT | P::FLEX_BASIS);
+    let sizing = intrinsic || property.limit().is_some();
+    let padding = property == P::PADDING || property.padding_side().is_some();
     match (property, value) {
         (P::SHORTHAND, Literal::Bool(value)) => Some(V::Keyword(u16::from(value))),
         (P::WEIGHT, Literal::Str("-exact-heading-title-weight")) => Some(V::HeadingWeight),
@@ -245,109 +248,39 @@ pub fn value_in(
             Some(V::Factor((n as f32).to_bits()))
         }
         (P::LINE_HEIGHT, Literal::Str(s)) => (names?.rem_line_height)(s.strip_suffix("rem")?),
-        (
-            P::WIDTH
-            | P::HEIGHT
-            | P::MIN_WIDTH
-            | P::MIN_HEIGHT
-            | P::MAX_WIDTH
-            | P::MAX_HEIGHT
-            | P::FLEX_BASIS
-            | P::FONT_SIZE
-            | P::PADDING
-            | P::PAD_TOP
-            | P::PAD_RIGHT
-            | P::PAD_BOTTOM
-            | P::PAD_LEFT
-            | P::ROW_GAP
-            | P::COLUMN_GAP
-            | P::GAP
-            | P::BORDER,
-            Literal::Number(n),
-        ) => length(property, n, false),
-        (
-            P::WIDTH
-            | P::HEIGHT
-            | P::MIN_WIDTH
-            | P::MIN_HEIGHT
-            | P::MAX_WIDTH
-            | P::MAX_HEIGHT
-            | P::FLEX_BASIS,
-            Literal::Str("auto"),
-        ) => Some(V::Auto),
-        (P::WIDTH | P::HEIGHT | P::FLEX_BASIS, Literal::Str(s))
-            if s.trim().eq_ignore_ascii_case("min-content") =>
+        (_, value)
+            if signed
+                || sizing
+                || padding
+                || matches!(
+                    property,
+                    P::FONT_SIZE | P::ROW_GAP | P::COLUMN_GAP | P::GAP | P::BORDER
+                ) =>
         {
-            Some(V::Keyword(0))
+            match value {
+                Literal::Number(n) => length(property, n, signed),
+                Literal::Str("auto") if signed || sizing => Some(V::Auto),
+                Literal::Str(s) if (signed || sizing || padding) && s.ends_with('%') => {
+                    basis_points(s.strip_suffix('%')?).map(V::Percent)
+                }
+                Literal::Str(s) if s.ends_with("rem") => {
+                    let n: f32 = s.strip_suffix("rem")?.parse().ok()?;
+                    (n.is_finite() && (signed || n >= 0.)).then_some(V::Rem(n.to_bits()))
+                }
+                Literal::Str(s) if intrinsic && !s.ends_with("px") => {
+                    ["min-content", "max-content", "fit-content"]
+                        .iter()
+                        .position(|w| s.trim().eq_ignore_ascii_case(w))
+                        .map(|i| V::Keyword(i as u16))
+                }
+                Literal::Str(s) => length(property, s.strip_suffix("px")?.parse().ok()?, signed),
+                Literal::Bool(_) => None,
+            }
         }
-        (P::WIDTH | P::HEIGHT | P::FLEX_BASIS, Literal::Str(s))
-            if s.trim().eq_ignore_ascii_case("max-content") =>
-        {
-            Some(V::Keyword(1))
+        (P::LETTER_SPACING, Literal::Number(n)) if (n as f32).is_finite() => {
+            Some(V::Factor((n as f32).to_bits()))
         }
-        (P::WIDTH | P::HEIGHT | P::FLEX_BASIS, Literal::Str(s))
-            if s.trim().eq_ignore_ascii_case("fit-content") =>
-        {
-            Some(V::Keyword(2))
-        }
-        (
-            P::WIDTH
-            | P::HEIGHT
-            | P::MIN_WIDTH
-            | P::MIN_HEIGHT
-            | P::MAX_WIDTH
-            | P::MAX_HEIGHT
-            | P::FLEX_BASIS
-            | P::PADDING
-            | P::PAD_TOP
-            | P::PAD_RIGHT
-            | P::PAD_BOTTOM
-            | P::PAD_LEFT,
-            Literal::Str(s),
-        ) if s.ends_with('%') => basis_points(s.strip_suffix('%')?).map(V::Percent),
-        (
-            P::WIDTH
-            | P::HEIGHT
-            | P::MIN_WIDTH
-            | P::MIN_HEIGHT
-            | P::MAX_WIDTH
-            | P::MAX_HEIGHT
-            | P::FLEX_BASIS
-            | P::FONT_SIZE
-            | P::PADDING
-            | P::PAD_TOP
-            | P::PAD_RIGHT
-            | P::PAD_BOTTOM
-            | P::PAD_LEFT
-            | P::ROW_GAP
-            | P::COLUMN_GAP
-            | P::GAP
-            | P::BORDER,
-            Literal::Str(s),
-        ) if s.ends_with("rem") => {
-            let n: f32 = s.strip_suffix("rem")?.parse().ok()?;
-            (n.is_finite() && n >= 0.).then_some(V::Rem(n.to_bits()))
-        }
-        (
-            P::WIDTH
-            | P::HEIGHT
-            | P::MIN_WIDTH
-            | P::MIN_HEIGHT
-            | P::MAX_WIDTH
-            | P::MAX_HEIGHT
-            | P::FLEX_BASIS
-            | P::FONT_SIZE
-            | P::PADDING
-            | P::PAD_TOP
-            | P::PAD_RIGHT
-            | P::PAD_BOTTOM
-            | P::PAD_LEFT
-            | P::ROW_GAP
-            | P::COLUMN_GAP
-            | P::GAP
-            | P::BORDER,
-            Literal::Str(s),
-        ) => length(property, s.strip_suffix("px")?.parse().ok()?, false),
+        (P::LETTER_SPACING, Literal::Str(s)) => letter_spacing(s),
         (P::COLOR, Literal::Str(s)) => {
             if let Some(c) = literal_colour(s) {
                 return Some(V::Color(c));
@@ -374,21 +307,21 @@ pub fn value_in(
             "rtl" => Direction::Rtl,
             _ => return None,
         })),
-        (P::JUSTIFY | P::ALIGN_CONTENT, Literal::Str(s)) => [
-            "normal",
-            "start",
-            "end",
-            "center",
-            "flex-start",
-            "flex-end",
-            "space-between",
-            "space-around",
-            "space-evenly",
-            "stretch",
-        ]
-        .iter()
-        .position(|&word| word == s)
-        .map(|i| V::Keyword(i as u16)),
+        (P::JUSTIFY | P::ALIGN_CONTENT, Literal::Str(s)) => keyword(
+            s,
+            &[
+                "normal",
+                "start",
+                "end",
+                "center",
+                "flex-start",
+                "flex-end",
+                "space-between",
+                "space-around",
+                "space-evenly",
+                "stretch",
+            ],
+        ),
         (P::ALIGN_SELF | P::JUSTIFY_ITEMS, Literal::Str(s)) => [
             "auto",
             "normal",
@@ -405,15 +338,9 @@ pub fn value_in(
         .filter(|&i| property == P::ALIGN_SELF || i != 0)
         .map(|v| V::Keyword(v as u16)),
         (P::OVERFLOW_X | P::OVERFLOW_Y, Literal::Str(s)) => {
-            ["visible", "hidden", "scroll", "auto", "clip"]
-                .iter()
-                .position(|&v| v == s)
-                .map(|v| V::Keyword(v as u16))
+            keyword(s, &["visible", "hidden", "scroll", "auto", "clip"])
         }
-        (P::WRAP, Literal::Str(s)) => ["nowrap", "wrap", "wrap-reverse"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
+        (P::WRAP, Literal::Str(s)) => keyword(s, &["nowrap", "wrap", "wrap-reverse"]),
         (P::ALIGN, Literal::Str(s)) => Some(V::Align(match s {
             "start" => Align::Start,
             "flex-start" => Align::FlexStart,
@@ -424,14 +351,10 @@ pub fn value_in(
             "baseline" => Align::Baseline,
             _ => return None,
         })),
-        (P::WHITE_SPACE, Literal::Str(s)) => ["normal", "pre-wrap", "nowrap", "pre-line", "pre"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::TEXT_OVERFLOW, Literal::Str(s)) => ["clip", "ellipsis"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
+        (P::WHITE_SPACE, Literal::Str(s)) => {
+            keyword(s, &["normal", "pre-wrap", "nowrap", "pre-line", "pre"])
+        }
+        (P::TEXT_OVERFLOW, Literal::Str(s)) => keyword(s, &["clip", "ellipsis"]),
         (P::TEXT_DECORATION_LINE, Literal::Str(s)) => match s {
             "none" => Some(V::Keyword(0)),
             "underline" => Some(V::Keyword(1)),
@@ -454,61 +377,49 @@ pub fn value_in(
             "large" => 3,
             _ => return None,
         })),
-        (P::FIELD_SIZING, Literal::Str(s)) => match s {
-            "fixed" => Some(V::Keyword(0)),
-            "content" => Some(V::Keyword(1)),
-            _ => None,
-        },
+        (P::FIELD_SIZING, Literal::Str(s)) => keyword(s, &["fixed", "content"]),
         (P::SCROLLBAR_WIDTH, Literal::Str(s)) => scrollbar_width(s).map(V::Keyword),
         (P::SCROLL_SNAP_TYPE, Literal::Str(s)) => scroll_snap_type(s).map(V::Keyword),
+        (P::SCROLL_SNAP_STOP, Literal::Str(s)) => keyword(s, &["normal", "always"]),
         (P::SCROLL_SNAP_ALIGN, Literal::Str(s)) => scroll_snap_align(s).map(V::Keyword),
         (P::ASPECT_RATIO, Literal::Number(n)) if n.is_finite() && n >= 0. => {
             Some(V::Ratio(ratio_bits(n, 1.)))
         }
         (P::ASPECT_RATIO, Literal::Str(s)) => aspect_ratio(s),
-        (P::OVERFLOW_WRAP, Literal::Str(s)) => ["normal", "break-word", "anywhere"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::HYPHENS, Literal::Str(s)) => ["none", "manual", "auto"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::TEXT_BOX_TRIM, Literal::Str(s)) => ["none", "trim-start", "trim-end", "trim-both"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::TEXT_BOX_EDGE, Literal::Str(s)) => [
-            "auto",
-            "text",
-            "cap",
-            "ex",
-            "text-alphabetic",
-            "cap-alphabetic",
-            "ex-alphabetic",
-        ]
-        .iter()
-        .position(|&word| word == s)
-        .map(|i| V::Keyword(i as u16)),
-        (P::TEXT_WRAP_STYLE, Literal::Str(s)) => ["auto", "balance"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::TEXT_TRANSFORM, Literal::Str(s)) => ["none", "uppercase", "lowercase", "capitalize"]
-            .iter()
-            .position(|&word| word == s)
-            .map(|i| V::Keyword(i as u16)),
-        (P::FONT_FAMILY, Literal::Str(s)) => match s.trim() {
-            "system-ui" => Some(V::Keyword(0)),
-            "ui-sans-serif" => Some(V::Keyword(1)),
-            "sans-serif" => Some(V::Keyword(2)),
-            "ui-serif" => Some(V::Keyword(3)),
-            "serif" => Some(V::Keyword(4)),
-            "ui-monospace" => Some(V::Keyword(5)),
-            "monospace" => Some(V::Keyword(6)),
-            "ui-rounded" => Some(V::Keyword(7)),
-            _ => None,
-        },
+        (P::OVERFLOW_WRAP, Literal::Str(s)) => keyword(s, &["normal", "break-word", "anywhere"]),
+        (P::HYPHENS, Literal::Str(s)) => keyword(s, &["none", "manual", "auto"]),
+        (P::TEXT_BOX_TRIM, Literal::Str(s)) => {
+            keyword(s, &["none", "trim-start", "trim-end", "trim-both"])
+        }
+        (P::TEXT_BOX_EDGE, Literal::Str(s)) => keyword(
+            s,
+            &[
+                "auto",
+                "text",
+                "cap",
+                "ex",
+                "text-alphabetic",
+                "cap-alphabetic",
+                "ex-alphabetic",
+            ],
+        ),
+        (P::TEXT_WRAP_STYLE, Literal::Str(s)) => keyword(s, &["auto", "balance"]),
+        (P::TEXT_TRANSFORM, Literal::Str(s)) => {
+            keyword(s, &["none", "uppercase", "lowercase", "capitalize"])
+        }
+        (P::FONT_FAMILY, Literal::Str(s)) => keyword(
+            s.trim(),
+            &[
+                "system-ui",
+                "ui-sans-serif",
+                "sans-serif",
+                "ui-serif",
+                "serif",
+                "ui-monospace",
+                "monospace",
+                "ui-rounded",
+            ],
+        ),
         _ => None,
     }
 }
@@ -534,15 +445,10 @@ pub fn scroll_snap_type(s: &str) -> Option<u16> {
     if first.eq_ignore_ascii_case("none") && second.is_none() {
         return Some(0);
     }
-    let axis = if first.eq_ignore_ascii_case("x") {
-        1
-    } else if first.eq_ignore_ascii_case("y") {
-        2
-    } else if first.eq_ignore_ascii_case("both") {
-        3
-    } else {
-        return None;
-    };
+    let axis = ["x", "y", "both"]
+        .iter()
+        .position(|k| first.eq_ignore_ascii_case(k))? as u16
+        + 1;
     match second {
         None => Some(axis + 3),
         Some(w) if w.eq_ignore_ascii_case("proximity") => Some(axis + 3),
@@ -554,17 +460,10 @@ pub fn scroll_snap_type(s: &str) -> Option<u16> {
 /// CSS Scroll Snap 1 §6.1 `scroll-snap-align` as schema discriminant `0..=15`.
 pub fn scroll_snap_align(s: &str) -> Option<u16> {
     let word = |w: &str| {
-        if w.eq_ignore_ascii_case("none") {
-            Some(0u8)
-        } else if w.eq_ignore_ascii_case("start") {
-            Some(1)
-        } else if w.eq_ignore_ascii_case("end") {
-            Some(2)
-        } else if w.eq_ignore_ascii_case("center") {
-            Some(3)
-        } else {
-            None
-        }
+        ["none", "start", "end", "center"]
+            .iter()
+            .position(|k| w.eq_ignore_ascii_case(k))
+            .map(|i| i as u8)
     };
     let mut parts = s.split_ascii_whitespace();
     let block = word(parts.next()?)?;
@@ -575,24 +474,10 @@ pub fn scroll_snap_align(s: &str) -> Option<u16> {
     if parts.next().is_some() {
         return None;
     }
-    if block == inline {
-        return Some(u16::from(block));
-    }
-    Some(match (block, inline) {
-        (0, 1) => 4,
-        (0, 2) => 5,
-        (0, 3) => 6,
-        (1, 0) => 7,
-        (1, 2) => 8,
-        (1, 3) => 9,
-        (2, 0) => 10,
-        (2, 1) => 11,
-        (2, 3) => 12,
-        (3, 0) => 13,
-        (3, 1) => 14,
-        (3, 2) => 15,
-        _ => return None,
-    })
+    SNAP_ALIGN_TABLE
+        .iter()
+        .position(|&pair| pair == (block, inline))
+        .map(|i| i as u16)
 }
 
 // Keep a decimal ratio such as 1.4 as 14 / 10 when both scaled
@@ -621,41 +506,37 @@ fn ratio_bits(w: f64, h: f64) -> [u32; 2] {
 }
 
 /// CSS Box Sizing 4 `aspect-ratio`: `auto || <ratio>`.
-fn aspect_ratio(css: &str) -> Option<super::StyleValue> {
-    let mut tokens = css.split_ascii_whitespace().peekable();
-    let mut parts: [Option<&str>; 6] = [None; 6];
+fn aspect_ratio<'a>(css: &'a str) -> Option<super::StyleValue> {
+    let mut parts = [""; 6];
     let mut len = 0usize;
-    for raw in &mut tokens {
-        let mut rest = raw;
+    let mut push = |tok: &'a str| -> Option<()> {
+        *parts.get_mut(len)? = tok;
+        len += 1;
+        Some(())
+    };
+    for mut rest in css.split_ascii_whitespace() {
         while !rest.is_empty() {
-            if let Some(slash) = rest.find('/') {
-                if slash > 0 {
-                    if len >= parts.len() {
-                        return None;
-                    }
-                    parts[len] = Some(&rest[..slash]);
-                    len += 1;
+            if let Some((head, tail)) = rest.split_once('/') {
+                if !head.is_empty() {
+                    push(head)?;
                 }
-                if len >= parts.len() {
-                    return None;
-                }
-                parts[len] = Some("/");
-                len += 1;
-                rest = &rest[slash + 1..];
+                push("/")?;
+                rest = tail;
             } else {
-                if len >= parts.len() {
-                    return None;
-                }
-                parts[len] = Some(rest);
-                len += 1;
+                push(rest)?;
                 break;
             }
         }
     }
+    let number = |s: &str| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|n| (*n as f32).is_finite() && *n >= 0.0)
+    };
     let mut i = 0;
     let (mut auto, mut ratio) = (false, None);
     while i < len {
-        let token = parts[i]?;
+        let token = parts[i];
         i += 1;
         if token.eq_ignore_ascii_case("auto") {
             if auto {
@@ -667,17 +548,12 @@ fn aspect_ratio(css: &str) -> Option<super::StyleValue> {
         if ratio.is_some() {
             return None;
         }
-        let w = token
-            .parse::<f64>()
-            .ok()
-            .filter(|n| (*n as f32).is_finite() && *n >= 0.0)?;
-        let h = if i < len && parts[i] == Some("/") {
+        let w = number(token)?;
+        let h = if i < len && parts[i] == "/" {
             i += 1;
-            let next = parts.get(i).copied().flatten()?;
+            let next = *parts.get(i).filter(|_| i < len)?;
             i += 1;
-            next.parse::<f64>()
-                .ok()
-                .filter(|n| (*n as f32).is_finite() && *n >= 0.0)?
+            number(next)?
         } else {
             1.0
         };
@@ -691,8 +567,11 @@ fn aspect_ratio(css: &str) -> Option<super::StyleValue> {
     }
 }
 
-/// `(snap_x, snap_y, mandatory)` for a packed `ScrollSnapType` discriminant `0..=6`.
+pub const SNAP_STOP_ALWAYS: u8 = 1 << 3;
+
+/// `(snap_x, snap_y, mandatory)` from the type bits of the packed snap state.
 pub fn scroll_snap_type_axes(code: u8) -> (bool, bool, bool) {
+    let code = code & 7;
     (
         matches!(code, 1 | 3 | 4 | 6),
         matches!(code, 2 | 3 | 5 | 6),
@@ -700,27 +579,28 @@ pub fn scroll_snap_type_axes(code: u8) -> (bool, bool, bool) {
     )
 }
 
+const SNAP_ALIGN_TABLE: [(u8, u8); 16] = [
+    (0, 0),
+    (1, 1),
+    (2, 2),
+    (3, 3),
+    (0, 1),
+    (0, 2),
+    (0, 3),
+    (1, 0),
+    (1, 2),
+    (1, 3),
+    (2, 0),
+    (2, 1),
+    (2, 3),
+    (3, 0),
+    (3, 1),
+    (3, 2),
+];
+
 /// Alignment along `vertical` (block) or horizontal (inline): `0=none, 1=start, 2=end, 3=center`.
 pub fn scroll_snap_align_along(code: u8, vertical: bool) -> u8 {
-    const TABLE: [(u8, u8); 16] = [
-        (0, 0),
-        (1, 1),
-        (2, 2),
-        (3, 3),
-        (0, 1),
-        (0, 2),
-        (0, 3),
-        (1, 0),
-        (1, 2),
-        (1, 3),
-        (2, 0),
-        (2, 1),
-        (2, 3),
-        (3, 0),
-        (3, 1),
-        (3, 2),
-    ];
-    let (block, inline) = TABLE[(code as usize).min(15)];
+    let (block, inline) = SNAP_ALIGN_TABLE[(code as usize).min(15)];
     if vertical {
         block
     } else {

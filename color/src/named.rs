@@ -152,14 +152,47 @@ const NAMED: [(&str, [u8; 3]); 148] = [
     ("yellowgreen", [154, 205, 50]),
 ];
 
+const LETTER_BOUNDS: [(u8, u8); 26] = {
+    let mut bounds = [(0u8, 0u8); 26];
+    let mut i = 0;
+    while i < NAMED.len() {
+        let letter = (NAMED[i].0.as_bytes()[0] - b'a') as usize;
+        let start = i as u8;
+        while i < NAMED.len() && NAMED[i].0.as_bytes()[0] - b'a' == letter as u8 {
+            i += 1;
+        }
+        bounds[letter] = (start, i as u8);
+    }
+    bounds
+};
+
 /// The colour a CSS colour keyword names.
 pub(crate) fn named(text: &str) -> Option<[u8; 3]> {
-    if text.len() > 20 || !text.is_ascii() {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 20 {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
-    NAMED
-        .binary_search_by(|(name, _)| (*name).cmp(lower.as_str()))
+    let first = bytes[0] | 0x20;
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let (start, end) = LETTER_BOUNDS[(first - b'a') as usize];
+    let bucket = &NAMED[start as usize..end as usize];
+    if bucket.is_empty() {
+        return None;
+    }
+    if bucket.len() <= 5 {
+        for &(name, rgb) in bucket {
+            if name.len() == bytes.len() && name.as_bytes().eq_ignore_ascii_case(bytes) {
+                return Some(rgb);
+            }
+        }
+        return None;
+    }
+    let mut lower = [0; 20];
+    let key = super::ascii_key(text, &mut lower)?;
+    bucket
+        .binary_search_by(|(name, _)| name.as_bytes().cmp(key))
         .ok()
-        .map(|i| NAMED[i].1)
+        .map(|i| bucket[i].1)
 }

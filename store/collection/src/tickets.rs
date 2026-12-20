@@ -19,13 +19,11 @@ struct Book {
 
 type Live = Map<u64, (Ticket, SpanKeys)>;
 type Removals = Map<Vec<u8>, u64>;
-type Stamps = Map<Vec<u8>, (u64, Option<u64>)>;
 
 impl Book {
     fn prune(&mut self) {
         let Some(capture) = oldest(&self.live) else {
-            self.removed.clear();
-            self.stamps.clear();
+            *self = Book::default();
             return;
         };
         while self
@@ -39,13 +37,15 @@ impl Book {
                 .unwrap_or_else(|| crate::invariant("old removal"));
             self.removed.remove(&key);
         }
+        if self.stamps.is_empty() {
+            (self.removed, self.stamps) = (Removals::new(), Set::new());
+        }
     }
 
-    fn remove(&mut self, key: Vec<u8>, stamp: u64, original: Option<u64>) {
-        if let Some(prior) = original {
+    fn remove(&mut self, key: Vec<u8>, stamp: u64) {
+        if let Some(prior) = self.removed.insert(key.clone(), stamp) {
             self.stamps.remove(&(prior, key.clone()));
         }
-        self.removed.insert(key.clone(), stamp);
         self.stamps.add((stamp, key));
     }
 }
@@ -97,6 +97,9 @@ impl Tickets {
             book.prune();
             !book.live.is_empty()
         });
+        if self.books.is_empty() {
+            self.books = Map::new();
+        }
     }
 
     pub(crate) fn covers(
@@ -114,14 +117,14 @@ impl Tickets {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.books.clear();
+        self.books = Map::new();
     }
 }
 
 #[derive(Default)]
 pub(crate) struct TicketEdits {
     retirements: Map<CollectionId, Option<Spans>>,
-    removed: Map<CollectionId, Stamps>,
+    removed: Map<CollectionId, Removals>,
 }
 
 impl TicketEdits {
@@ -167,7 +170,7 @@ impl TicketEdits {
         }
     }
 
-    pub(crate) fn record(&mut self, tickets: &Tickets, id: CollectionId, key: Vec<u8>, stamp: u64) {
+    pub(crate) fn record(&mut self, tickets: &Tickets, id: CollectionId, key: &[u8], stamp: u64) {
         if tickets
             .books
             .get(&id)
@@ -176,11 +179,13 @@ impl TicketEdits {
         {
             return;
         }
-        let prior = self.stamp(tickets, id, &key);
-        if prior.is_none_or(|(prior, _)| stamp > prior) {
+        if self
+            .stamp(tickets, id, key)
+            .is_none_or(|prior| stamp > prior)
+        {
             self.removed
-                .get_or_insert(id, Stamps::new)
-                .insert(key, (stamp, prior.and_then(|(_, original)| original)));
+                .get_or_insert(id, Removals::new)
+                .insert(key.to_vec(), stamp);
         }
     }
 
@@ -192,10 +197,10 @@ impl TicketEdits {
         capture: u64,
     ) -> bool {
         self.stamp(tickets, id, key)
-            .is_some_and(|(stamp, _)| stamp > capture)
+            .is_some_and(|stamp| stamp > capture)
     }
 
-    fn stamp(&self, tickets: &Tickets, id: CollectionId, key: &[u8]) -> Option<(u64, Option<u64>)> {
+    fn stamp(&self, tickets: &Tickets, id: CollectionId, key: &[u8]) -> Option<u64> {
         #[cfg(debug_assertions)]
         tickets
             .visits
@@ -203,11 +208,8 @@ impl TicketEdits {
         self.removed
             .get(&id)
             .and_then(|map| map.get(key))
+            .or_else(|| tickets.books.get(&id)?.removed.get(key))
             .copied()
-            .or_else(|| {
-                let stamp = *tickets.books.get(&id)?.removed.get(key)?;
-                Some((stamp, Some(stamp)))
-            })
     }
 
     pub(crate) fn publish(self, tickets: &mut Tickets) {
@@ -230,9 +232,9 @@ impl TicketEdits {
                 .get_mut(&id)
                 .unwrap_or_else(|| crate::invariant("staged remove book"));
             if let Some(capture) = oldest(&book.live) {
-                for (key, (stamp, original)) in removes {
+                for (key, stamp) in removes {
                     if stamp > capture {
-                        book.remove(key, stamp, original);
+                        book.remove(key, stamp);
                     }
                 }
             }

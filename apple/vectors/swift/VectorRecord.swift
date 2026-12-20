@@ -53,16 +53,10 @@ public struct VectorRecord {
   /// The transform from user units into a box of `size` (SVG 2 §8.2).
   public func viewBoxTransform(_ size: CGSize) -> CGAffineTransform {
     guard let vb = viewBox, vb.width > 0, vb.height > 0 else { return .identity }
-    var sx = size.width / vb.width
-    var sy = size.height / vb.height
-    var ax: CGFloat = 0
-    var ay: CGFloat = 0
+    var (sx, sy, ax, ay) = (size.width / vb.width, size.height / vb.height, CGFloat(0), CGFloat(0))
     if let (x, y) = align {
       let s = slice ? max(sx, sy) : min(sx, sy)
-      sx = s
-      sy = s
-      ax = CGFloat(x) / 2
-      ay = CGFloat(y) / 2
+      (sx, sy, ax, ay) = (s, s, CGFloat(x) / 2, CGFloat(y) / 2)
     }
     let tx = -vb.minX * sx + (size.width - vb.width * sx) * ax
     let ty = -vb.minY * sy + (size.height - vb.height * sy) * ay
@@ -98,8 +92,16 @@ private struct Reader {
     defer { at += 1 }
     return data[at]
   }
-  mutating func u16() throws -> UInt16 { UInt16(try u8()) | UInt16(try u8()) << 8 }
-  mutating func u32() throws -> UInt32 { UInt32(try u16()) | UInt32(try u16()) << 16 }
+  mutating func u16() throws -> UInt16 {
+    guard at + 2 <= data.count else { throw VectorRecordError.truncated }
+    defer { at += 2 }
+    return UInt16(littleEndian: data.loadUnaligned(fromByteOffset: at, as: UInt16.self))
+  }
+  mutating func u32() throws -> UInt32 {
+    guard at + 4 <= data.count else { throw VectorRecordError.truncated }
+    defer { at += 4 }
+    return UInt32(littleEndian: data.loadUnaligned(fromByteOffset: at, as: UInt32.self))
+  }
   mutating func f() throws -> CGFloat {
     let value = CGFloat(Float(bitPattern: try u32()))
     guard value.isFinite else { throw VectorRecordError.nonFinite }
@@ -136,10 +138,11 @@ extension VectorRecord {
     else {
       throw VectorRecordError.budgetExceeded
     }
-    var depths = Array(repeating: 0, count: record.nodes.count)
+    var depths: [Int] = []
     var totalSegments = 0
     for (i, node) in record.nodes.enumerated() {
       if let p = node.parent {
+        if depths.isEmpty { depths = Array(repeating: 0, count: record.nodes.count) }
         depths[i] = depths[p] + 1
         guard depths[i] <= runtimeMaxDepth else { throw VectorRecordError.budgetExceeded }
       }
@@ -217,31 +220,40 @@ extension VectorRecord {
       }
       if bits & 2 != 0 { node.opacity = Float(try r.f()) }
       if kind != 0 {
-        var s = VectorShape(path: CGMutablePath(), fill: try r.paint(rowCount: rowCount))
-        if bits & 32 != 0 { s.fillOpacity = try r.f() }
-        s.evenOdd = bits & 4 != 0
+        let fill = try r.paint(rowCount: rowCount)
+        let fillOpacity: CGFloat = bits & 32 != 0 ? try r.f() : 1
+        var (stroke, dashes): (VectorPaint, [CGFloat]) = (.none, [])
+        var (width, miter, dashOffset, strokeOpacity) = (
+          CGFloat(1), CGFloat(4), CGFloat(0), CGFloat(1)
+        )
+        var (cap, join) = (CGLineCap.butt, CGLineJoin.miter)
         if bits & 8 != 0 {
-          s.stroke = try r.paint(rowCount: rowCount)
-          s.width = try r.f()
-          guard s.width >= 0 else { throw VectorRecordError.budgetExceeded }
-          s.cap = [CGLineCap.butt, .round, .square][Int(min(try r.u8(), 2))]
-          s.join = [CGLineJoin.miter, .round, .bevel][Int(min(try r.u8(), 2))]
-          s.miter = try r.f()
-          guard s.miter >= 1 else { throw VectorRecordError.budgetExceeded }
+          stroke = try r.paint(rowCount: rowCount)
+          width = try r.f()
+          guard width >= 0 else { throw VectorRecordError.budgetExceeded }
+          let c = try r.u8()
+          cap = c == 0 ? .butt : (c == 1 ? .round : .square)
+          let j = try r.u8()
+          join = j == 0 ? .miter : (j == 1 ? .round : .bevel)
+          miter = try r.f()
+          guard miter >= 1 else { throw VectorRecordError.budgetExceeded }
           if bits & 16 != 0 {
             let n = Int(try r.u8())
             guard n * 4 + 4 <= r.remaining else { throw VectorRecordError.truncated }
-            s.dashes = try (0..<n).map { _ in
+            dashes = try (0..<n).map { _ in
               let d = try r.f()
               guard d >= 0 else { throw VectorRecordError.budgetExceeded }
               return d
             }
-            s.dashOffset = try r.f()
+            dashOffset = try r.f()
           }
-          if bits & 64 != 0 { s.strokeOpacity = try r.f() }
+          if bits & 64 != 0 { strokeOpacity = try r.f() }
         }
-        let (builtPath, pathLen) = try path(kind, &r)
-        s.path = builtPath
+        let (builtPath, pathLen) = try path(kind, &r, !dashes.isEmpty)
+        var s = VectorShape(
+          path: builtPath, fill: fill, fillOpacity: fillOpacity, evenOdd: bits & 4 != 0,
+          stroke: stroke, strokeOpacity: strokeOpacity, width: width, cap: cap, join: join,
+          miter: miter, dashes: dashes, dashOffset: dashOffset)
         if !s.dashes.isEmpty {
           let period = s.dashes.reduce(0, +)
           guard period >= minDashPeriod,
@@ -290,61 +302,51 @@ extension VectorRecord {
 
   /// The shape's outline: segments, or an ellipse or rect drawn as SVG 2
   /// §10 draws it (start point and direction included, so dashes agree).
-  private static func path(_ kind: UInt8, _ r: inout Reader) throws -> (CGPath, CGFloat) {
+  private static func path(_ kind: UInt8, _ r: inout Reader, _ measure: Bool) throws -> (
+    CGPath, CGFloat
+  ) {
     let p = CGMutablePath()
     var length: CGFloat = 0
     switch kind {
     case 1:
       let n = Int(try r.u16())
       guard n <= r.remaining else { throw VectorRecordError.truncated }
-      let verbs = try (0..<n).map { _ in try r.u8() }
-      var cx: CGFloat = 0
-      var cy: CGFloat = 0
-      var sx: CGFloat = 0
-      var sy: CGFloat = 0
-      for v in verbs {
-        switch v {
+      let verbStart = r.at
+      r.at += n
+      var (cx, cy, sx, sy): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+      for idx in verbStart..<(verbStart + n) {
+        switch r.data[idx] {
         case 0:
-          let nx = try r.f()
-          let ny = try r.f()
+          let (nx, ny) = (try r.f(), try r.f())
           p.move(to: CGPoint(x: nx, y: ny))
-          cx = nx
-          cy = ny
-          sx = nx
-          sy = ny
+          (cx, cy, sx, sy) = (nx, ny, nx, ny)
         case 1:
-          let nx = try r.f()
-          let ny = try r.f()
+          let (nx, ny) = (try r.f(), try r.f())
           p.addLine(to: CGPoint(x: nx, y: ny))
-          length += hypot(nx - cx, ny - cy)
-          cx = nx
-          cy = ny
+          if measure { length += hypot(nx - cx, ny - cy) }
+          (cx, cy) = (nx, ny)
         case 2:
           let c1 = CGPoint(x: try r.f(), y: try r.f())
           let c2 = CGPoint(x: try r.f(), y: try r.f())
           let end = CGPoint(x: try r.f(), y: try r.f())
           p.addCurve(to: end, control1: c1, control2: c2)
-          length +=
-            hypot(c1.x - cx, c1.y - cy) + hypot(c2.x - c1.x, c2.y - c1.y)
-            + hypot(end.x - c2.x, end.y - c2.y)
-          cx = end.x
-          cy = end.y
+          if measure {
+            length +=
+              hypot(c1.x - cx, c1.y - cy) + hypot(c2.x - c1.x, c2.y - c1.y)
+              + hypot(end.x - c2.x, end.y - c2.y)
+          }
+          (cx, cy) = (end.x, end.y)
         case 3:
           p.closeSubpath()
-          length += hypot(sx - cx, sy - cy)
-          cx = sx
-          cy = sy
-        default: throw VectorRecordError.verb(v)
+          if measure { length += hypot(sx - cx, sy - cy) }
+          (cx, cy) = (sx, sy)
+        case let v: throw VectorRecordError.verb(v)
         }
       }
     case 2:
-      let cx = try r.f()
-      let cy = try r.f()
-      let rx = try r.f()
-      let ry = try r.f()
-      length = 2 * .pi * hypot(rx, ry)
-      let kx = rx * kappa
-      let ky = ry * kappa
+      let (cx, cy, rx, ry) = (try r.f(), try r.f(), try r.f(), try r.f())
+      if measure { length = 2 * .pi * hypot(rx, ry) }
+      let (kx, ky) = (rx * kappa, ry * kappa)
       p.move(to: CGPoint(x: cx + rx, y: cy))
       p.addCurve(
         to: CGPoint(x: cx, y: cy + ry), control1: CGPoint(x: cx + rx, y: cy + ky),
@@ -360,24 +362,16 @@ extension VectorRecord {
         control2: CGPoint(x: cx + rx, y: cy - ky))
       p.closeSubpath()
     case 3:
-      let x = try r.f()
-      let y = try r.f()
-      let w = try r.f()
-      let h = try r.f()
-      let rx = try r.f()
-      let ry = try r.f()
-      length = 2 * (max(0, w) + max(0, h))
+      let (x, y, w, h, rx, ry) = (try r.f(), try r.f(), try r.f(), try r.f(), try r.f(), try r.f())
+      if measure { length = 2 * (max(0, w) + max(0, h)) }
       if rx <= 0 || ry <= 0 {
-        p.addLines(between: [
-          CGPoint(x: x, y: y), CGPoint(x: x + w, y: y), CGPoint(x: x + w, y: y + h),
-          CGPoint(x: x, y: y + h),
-        ])
+        p.move(to: CGPoint(x: x, y: y))
+        p.addLine(to: CGPoint(x: x + w, y: y))
+        p.addLine(to: CGPoint(x: x + w, y: y + h))
+        p.addLine(to: CGPoint(x: x, y: y + h))
         p.closeSubpath()
       } else {
-        let kx = rx * kappa
-        let ky = ry * kappa
-        let rr = x + w
-        let b = y + h
+        let (kx, ky, rr, b) = (rx * kappa, ry * kappa, x + w, y + h)
         p.move(to: CGPoint(x: x + rx, y: y))
         p.addLine(to: CGPoint(x: rr - rx, y: y))
         p.addCurve(

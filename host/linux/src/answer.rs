@@ -95,11 +95,8 @@ pub struct Answer {
 }
 
 impl Answer {
-    #[cfg(all(
-        target_os = "linux",
-        any(test, feature = "queries", feature = "providers")
-    ))]
-    pub(crate) fn key(&self) -> u64 {
+    /// The key passed to `Calls::cancel` if this call retires before its reply.
+    pub fn key(&self) -> u64 {
         self.call
     }
 

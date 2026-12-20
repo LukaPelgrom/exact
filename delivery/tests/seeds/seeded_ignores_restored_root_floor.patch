@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -692,9 +692,6 @@
+@@ -780,9 +780,6 @@
      }
 
      fn upgrade_trust(&self, mut trust: TrustState, boot: &BootRecord) -> Result<TrustState> {

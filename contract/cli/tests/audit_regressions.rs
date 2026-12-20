@@ -41,16 +41,25 @@ impl Drop for TempDir {
     }
 }
 
-#[test]
-fn static_data_json_invalid_escape_before_utf8_returns_structured_error() {
-    let dir = TempDir::new("json-utf8-esc");
-    dir.write("bad.json", "\"\\é\"");
+fn assert_invalid_json_string(json: &str) {
+    let dir = TempDir::new("json-escape");
+    dir.write("bad.json", json);
     let entry = dir.write(
         "app.contract",
         "data s: string from \"./bad.json\"\ncomponent App:\n  view:\n    text s\n",
     );
-    let err = contract::compile_path(&entry).expect_err("invalid escape before UTF-8 must fail");
+    let err = contract::compile_path(&entry).expect_err("invalid JSON escape must fail");
     assert_eq!(err.id, "data-invalid-json", "{err}");
+}
+
+#[test]
+fn static_data_json_invalid_escape_before_utf8_returns_structured_error() {
+    assert_invalid_json_string(r#""\é""#);
+}
+
+#[test]
+fn static_data_json_unicode_escape_refuses_a_sign() {
+    assert_invalid_json_string(r#""\u+041""#);
 }
 
 #[cfg(unix)]

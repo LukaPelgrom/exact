@@ -288,34 +288,15 @@ fn exercise(limit: usize) -> Result<()> {
             e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 .map(Step::Invoke)
         };
-        // Combined search can return a GIF with the same name as the emoji.
-        let tab = "navigation-menu-item-container-emoji/";
-        until("Emoji tab", &|| {
-            let Some(root) = panel()? else {
-                return Ok(Step::Waiting);
-            };
-            let Some(button) = find(&root, &item, tab, "")? else {
-                return Ok(Step::Waiting);
-            };
-            if button.CurrentName()?.to_string().contains("Selected") {
-                return Ok(Step::Ready);
-            }
-            action(button)
-        })?;
-        wait("Emoji search box", &|| {
-            let Some(root) = panel()? else {
-                return Ok(false);
-            };
-            Ok(find(&root, &item, tab, "Selected")?.is_some() && search(&root, "")?)
-        })?;
-        for (key, prefix) in [(VK_F, "f"), (VK_O, "fo"), (VK_X, "fox")] {
-            press(key);
-            wait(prefix, &|| {
+        // Search from the first panel. Only an emoji item can commit the result below.
+        for (key, prefix) in [(VK_F, ""), (VK_O, "f"), (VK_X, "fo")] {
+            wait(&format!("Emoji search {prefix:?}"), &|| {
                 let Some(root) = panel()? else {
                     return Ok(false);
                 };
                 search(&root, prefix)
             })?;
+            press(key);
         }
 
         let target = store.edit_target().unwrap();

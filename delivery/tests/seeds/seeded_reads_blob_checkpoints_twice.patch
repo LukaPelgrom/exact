@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -428,6 +428,7 @@
+@@ -488,6 +488,7 @@
              return Err(Error::StaleTrust);
          }
          self.check_stage_trust(&boot, &trust, &stage)?;

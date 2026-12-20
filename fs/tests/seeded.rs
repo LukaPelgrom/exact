@@ -9,6 +9,20 @@ use exact_grants::GrantSet;
 use std::fs::File;
 use std::sync::Arc;
 
+#[cfg(not(windows))]
+#[test]
+fn seeded_deep_path_returns_to_root_once() {
+    let root = format!("/{}{}", "dir/".repeat(17), "../".repeat(17));
+    assert_eq!(
+        exact_fs::normalize(&root).unwrap(),
+        std::path::Path::new("/")
+    );
+    assert!(matches!(
+        exact_fs::normalize(&format!("{root}..")),
+        Err(FsError::OutsideRoot(_))
+    ));
+}
+
 fn make_app_dirs() -> (tempfile::TempDir, AppDirectories) {
     let dir = tempfile::tempdir().unwrap();
     for sub in ["data", "cache", "tmp"] {
@@ -21,6 +35,43 @@ fn make_app_dirs() -> (tempfile::TempDir, AppDirectories) {
     )
     .unwrap();
     (dir, dirs)
+}
+
+#[cfg(unix)]
+#[test]
+fn realpath_keeps_the_namespace_root_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = FsRoots {
+        bundle: Some(dir.path().to_owned()),
+        ..FsRoots::default()
+    };
+    let grants = GrantSet::parse("fs.read bundle:/").unwrap();
+    let ctx = FsContext {
+        roots: Some(&roots),
+        ..FsContext::new(&grants)
+    };
+    let expected = format!("{}/", dir.path().canonicalize().unwrap().display());
+    assert_eq!(
+        run_with_context(&ctx, FsOp::Realpath, "bundle:/", None, None).unwrap(),
+        FsResult::Text(expected)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_invalid_destination_refuses_the_app_write_before_creating_a_file() {
+    let (dir, dirs) = make_app_dirs();
+    let grants = GrantSet::parse("fs.write app:/").unwrap();
+    let result = run(
+        &grants,
+        Some(&dirs),
+        FsOp::WriteFile,
+        "app:/data/note",
+        Some("home:/other"),
+        Some(b"text"),
+    );
+    assert!(matches!(result, Err(FsError::OutsideRoot(_))), "{result:?}");
+    assert!(!dir.path().join("data/note").exists());
 }
 
 /// W1: two sessions in one process pass distinct `FsRoots` (`home:/` and `bundle:/`) and never
@@ -446,4 +497,45 @@ fn windows_fs_sources_keep_cross_platform_contract() {
         clear_pos < sync_pos,
         "self.temp.clear() must precede self.parent.sync_all()"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_with_one_descriptor_free() {
+    // Limit only the child so other tests can keep opening files.
+    const CHILD: &str = "EXACT_FS_STAGE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"ulimit -n 64 && exec "$0" --exact stage_with_one_descriptor_free"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
+    let (dir, dirs) = make_app_dirs();
+    let grants = GrantSet::parse("fs.write app:/").unwrap();
+    let mut fds = Vec::new();
+    loop {
+        match File::open("/dev/null") {
+            Ok(fd) => fds.push(fd),
+            Err(e) if e.raw_os_error() == Some(libc::EMFILE) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    drop(fds.pop().unwrap());
+    let result = dirs.stage(&grants, "app:/data/a");
+    drop(fds);
+    assert!(result.is_err());
+    assert!(std::fs::read_dir(dir.path().join("data"))
+        .unwrap()
+        .next()
+        .is_none());
 }

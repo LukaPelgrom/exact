@@ -8,7 +8,7 @@ pub const PROBES: &[Probe] = &[
         swift: "oauth.swift",
         support: &["IdentitySupport.swift"],
         rust_core: None,
-        checks: 16,
+        checks: 24,
     },
     Probe {
         name: "sign-in-google",
@@ -291,5 +291,29 @@ pub const SEEDS: &[Seed] = &[
             ("        if !webSession.start() {\n          clearInFlight()\n", "        if !webSession.start() {\n"),
         ],
         message: "a failed start left the session busy",
+    },
+    Seed {
+        tag: "oauth-access-revocation",
+        probe: "oauth",
+        dir: "oauth",
+        file: "ExactOAuth.swift",
+        edits: &[("st.refreshToken ?? st.fallbackAccessToken", "st.refreshToken")],
+        message: "two sign-outs must revoke only the expected token",
+    },
+    Seed {
+        tag: "oauth-empty-replacement",
+        probe: "oauth",
+        dir: "oauth",
+        file: "ExactOAuth.swift",
+        edits: &[("if let nextRefresh, !nextRefresh.isEmpty", "if let nextRefresh")],
+        message: "an empty replacement refresh token displaced the stored one",
+    },
+    Seed {
+        tag: "oauth-empty-revocation",
+        probe: "oauth",
+        dir: "oauth",
+        file: "ExactOAuth.swift",
+        edits: &[("if let issuer, let token, !token.isEmpty", "if let issuer, let token")],
+        message: "a sign-out with no token sent a revocation",
     },
 ];

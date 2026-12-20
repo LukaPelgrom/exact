@@ -2,7 +2,7 @@
 //! the job, its components walked by the plan and cut by the cutter; each written part as
 //! format 1's run image; the output's table; and the publication, which syncs each run
 //! file the job appended to and then writes the root slot.
-use crate::format::{boundary, file_error, header, ENTRY_HEADER, UNIT};
+use crate::format::{boundary, file_error, header_bytes, ENTRY_HEADER, UNIT};
 use crate::maintenance::Job;
 use crate::run::{BlockBuilder, Tree, BLOCK_BYTES};
 use crate::{advance, log, manifest, publish, required_writer, Manifest, WebStore};
@@ -233,7 +233,7 @@ impl Encoder {
     pub(crate) fn new(wide: Rc<crate::format::Wide>) -> Self {
         let tree = Tree::part(wide.clone());
         Self {
-            bytes: header(3),
+            bytes: header_bytes(3).to_vec(),
             block: BlockBuilder::default(),
             tree,
             wide,
@@ -248,9 +248,8 @@ impl Encoder {
     fn end_block(&mut self) -> Result<(), Refusal> {
         if !self.block.bytes.is_empty() {
             let at = self.bytes.len() as u64;
-            let block = std::mem::take(&mut self.block);
-            let bytes = block.finish_part(at, &mut self.tree, Some(&self.wide))?;
-            self.bytes.extend(bytes);
+            self.block
+                .finish_part_into(at, &mut self.tree, Some(&self.wide), &mut self.bytes)?;
         }
         Ok(())
     }
@@ -301,20 +300,19 @@ impl Encoder {
         last: u64,
     ) -> Result<(Vec<u8>, Part, Vec<super::relocate::Named>), Refusal> {
         self.end_block()?;
+        self.block.bytes = Vec::new();
         loop {
             let at = self.bytes.len() as u64;
-            match self.tree.page(at) {
-                Some(page) => self.bytes.extend(page),
-                None => break,
+            if !self.tree.write_page_into(at, &mut self.bytes) {
+                break;
             }
         }
         let shape = (self.part.rows, self.part.deletes);
         let at = self.bytes.len() as u64;
-        let (footer, checksum) = self
+        let checksum = self
             .tree
-            .footer(at, shape, self.max_key, last)
+            .write_footer_into(at, shape, self.max_key, last, &mut self.bytes)
             .ok_or(Refusal::Full)?;
-        self.bytes.extend(footer);
         self.part.trailing_deletes = self.run;
         self.part.length = u32::try_from(self.bytes.len()).map_err(|_| Refusal::Full)?;
         self.part.checksum = checksum;
@@ -928,10 +926,15 @@ impl Parts {
         for f in self.files.values_mut().filter(|f| !f.values) {
             f.referenced = 0;
         }
-        let (mut reached, mut held) = (Vec::new(), std::collections::BTreeSet::new());
+        let (mut reached, mut held) = (
+            std::collections::BTreeMap::<u32, u64>::new(),
+            std::collections::BTreeSet::new(),
+        );
         for at in 0..self.list.len() {
             let parts = self.load(files, at)?;
-            reached.extend(parts.iter().map(|p| (p.file, u64::from(p.length))));
+            for p in parts.iter() {
+                *reached.entry(p.file).or_default() += u64::from(p.length);
+            }
             let io = PageIo {
                 parts: self,
                 files,
@@ -947,8 +950,10 @@ impl Parts {
                 }
                 _ => pages,
             };
-            reached.extend(pages.iter().map(|r| (r.file, PAGE as u64)));
-            held.extend(pages.iter().map(|r| (r.file, r.offset)));
+            for r in &pages {
+                *reached.entry(r.file).or_default() += PAGE as u64;
+                held.insert((r.file, r.offset));
+            }
         }
         // Counted when the root that names the page is written (`hold`).
         #[cfg(any(test, feature = "observe"))]

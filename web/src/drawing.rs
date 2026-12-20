@@ -168,21 +168,6 @@ impl Drawings {
             || plan.facts.media.enabled()
     }
 
-    pub(crate) fn on_route(
-        &self,
-        plan: &Plan,
-        runner: &exact_core_engine::DevStyleSnapshot,
-    ) -> bool {
-        if !self.enabled() {
-            return false;
-        }
-        let mut route = Plan::new(plan);
-        route.facts.route_arms = Some(crate::regions::selection(plan, runner));
-        route.nodes.iter().any(|node| {
-            self.admits(plan, &node) && crate::regions::included(&route, node.parent, node.arm)
-        })
-    }
-
     pub(crate) fn admits(&self, plan: &Plan, node: &NodesRow) -> bool {
         node.node_type == NodeType::Canvas as u8
             && node.surface.is_some_and(|id| {
@@ -190,6 +175,20 @@ impl Drawings {
                 self.by_name.contains_key(plan.str(surface.name))
             })
     }
+}
+
+pub(crate) fn route_draws(plan: &Plan, runner: &exact_core_engine::DevStyleSnapshot) -> bool {
+    let drawings = &plan.facts.drawings;
+    let worlds = &plan.facts.worlds;
+    if !drawings.enabled() && !worlds.enabled() {
+        return false;
+    }
+    let mut route = Plan::new(plan);
+    route.facts.route_arms = Some(crate::regions::selection(plan, runner));
+    route.nodes.iter().any(|node| {
+        (drawings.admits(plan, &node) || worlds.admits(plan, &node))
+            && crate::regions::included(&route, node.parent, node.arm)
+    })
 }
 
 pub(crate) fn codes<'a>(plan: &'a Plan<'_>, node: &NodesRow) -> impl Iterator<Item = Code> + 'a {

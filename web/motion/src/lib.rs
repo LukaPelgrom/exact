@@ -20,7 +20,48 @@ use exact_motion::{
     Change, Engine, EngineError, HoldEnd, HoldToken, LayoutCause, Property, SpringDescriptor,
     TransformHold, Transitions, Value, VelocityTracker,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+
+// Spring and hold records use the height slot for any non-compositor property.
+fn property_index(property: Property) -> f64 {
+    f64::from((property as u8).min(Property::Height as u8))
+}
 
 /// The compositor properties the seam feeds, in the page's order.
 pub const TARGETS: [Property; 4] = [
@@ -34,12 +75,13 @@ pub const TARGETS: [Property; 4] = [
 /// one pan contact's samples.
 pub struct Motion {
     engine: Engine,
-    holds: BTreeMap<u64, HoldToken>,
-    playing: BTreeMap<(u64, Property), (SpringDescriptor, f64)>,
+    holds: FastMap<u64, HoldToken>,
+    playing: FastMap<(u64, Property), (SpringDescriptor, f64)>,
+    playing_extra: bool,
     pan: Option<(u32, VelocityTracker)>,
     /// Transform pairs by their translate serial.
-    pairs: BTreeMap<u64, TransformHold>,
-    enabled_translate: BTreeSet<u64>,
+    pairs: FastMap<u64, TransformHold>,
+    enabled_translate: FastSet<u64>,
     /// Session-scoped Gesture Program runtime (`LLP 1215.001`).
     gestures: GestureRuntime,
 }
@@ -58,11 +100,12 @@ impl Motion {
         engine.set_lowered(true);
         Motion {
             engine,
-            holds: BTreeMap::new(),
-            playing: BTreeMap::new(),
+            holds: FastMap::default(),
+            playing: FastMap::default(),
+            playing_extra: false,
             pan: None,
-            pairs: BTreeMap::new(),
-            enabled_translate: BTreeSet::new(),
+            pairs: FastMap::default(),
+            enabled_translate: FastSet::default(),
             gestures: GestureRuntime::new(),
         }
     }
@@ -118,7 +161,7 @@ impl Motion {
         now: f64,
     ) -> Result<(), EngineError> {
         self.seek(now)?;
-        let enabled = self.enabled_translate.remove(&node);
+        let enabled = !self.enabled_translate.is_empty() && self.enabled_translate.remove(&node);
         let [x, y, px, py, scale, rotate, opacity] = values;
         let targets = [
             Value::four(x, y, px, py),
@@ -133,6 +176,7 @@ impl Motion {
                     property,
                     value,
                     velocity: if property == Property::Translate
+                        && velocity.is_some()
                         && (enabled || self.engine.target(node, property) != Some(value))
                     {
                         velocity
@@ -190,9 +234,29 @@ impl Motion {
     pub fn remove(&mut self, node: u64) {
         let _ = self.gestures.detach_node(node, &mut self.engine);
         self.engine.remove(node);
-        self.enabled_translate.remove(&node);
-        self.playing.retain(|(n, _), _| *n != node);
-        self.holds.retain(|_, token| token.node() != node);
+        if !self.enabled_translate.is_empty() {
+            self.enabled_translate.remove(&node);
+        }
+        if !self.playing.is_empty() {
+            if self.playing_extra {
+                let mut any_extra = false;
+                self.playing.retain(|(n, prop), _| {
+                    let keep = *n != node;
+                    if keep && *prop > Property::Height {
+                        any_extra = true;
+                    }
+                    keep
+                });
+                self.playing_extra = any_extra;
+            } else {
+                for property in TARGETS.into_iter().chain([Property::Height]) {
+                    self.playing.remove(&(node, property));
+                }
+            }
+        }
+        if !self.holds.is_empty() {
+            self.holds.retain(|_, token| token.node() != node);
+        }
     }
 
     /// Registers a validated [`GestureProgram`] (`LLP 1215.001`).
@@ -305,7 +369,9 @@ impl Motion {
         else {
             return Ok(None);
         };
-        self.holds.retain(|_, token| self.engine.has_hold(*token));
+        if !self.holds.is_empty() {
+            self.holds.retain(|_, token| self.engine.has_hold(*token));
+        }
         self.holds.insert(start.token.serial(), start.token);
         // A curve crossing its target is cancelled on takeover too.
         self.playing.remove(&(node, property));
@@ -327,10 +393,14 @@ impl Motion {
         else {
             return Ok(None);
         };
-        self.holds.retain(|_, token| self.engine.has_hold(*token));
-        self.pairs.retain(|_, p| {
-            self.engine.has_hold(p.translate().token) || self.engine.has_hold(p.scale().token)
-        });
+        if !self.holds.is_empty() {
+            self.holds.retain(|_, token| self.engine.has_hold(*token));
+        }
+        if !self.pairs.is_empty() {
+            self.pairs.retain(|_, p| {
+                self.engine.has_hold(p.translate().token) || self.engine.has_hold(p.scale().token)
+            });
+        }
         let (t, s) = (pair.translate(), pair.scale());
         for start in [t, s] {
             self.holds.insert(start.token.serial(), start.token);
@@ -422,7 +492,6 @@ impl Motion {
     pub fn lower(&mut self, now: f64, out: &mut Vec<f64>) -> Result<(), EngineError> {
         self.seek(now)?;
         let now = self.engine.now();
-        let index = |p: Property| TARGETS.iter().position(|t| *t == p).unwrap_or(4) as f64;
         for p in self.engine.frame() {
             let key = (p.node, p.property);
             if self.engine.is_held(p.node, p.property) {
@@ -437,12 +506,16 @@ impl Motion {
                     let Some(frames) = self.engine.spring_frames(p.node, p.property) else {
                         continue;
                     };
+                    if p.property > Property::Height {
+                        self.playing_extra = true;
+                    }
                     self.playing
                         .insert(key, (descriptor, frames.start + frames.duration));
-                    out.extend([
+                    out.reserve(7 + frames.values.len() * 4);
+                    out.extend_from_slice(&[
                         1.0,
                         p.node as f64,
-                        index(p.property),
+                        property_index(p.property),
                         now,
                         (frames.start - now).max(0.0),
                         frames.duration,
@@ -451,13 +524,17 @@ impl Motion {
                     // Four numbers a frame: translate's lengths and
                     // percentages; one of them for the rest.
                     for v in &frames.values {
-                        out.extend([v.x, v.y, v.z, v.w]);
+                        out.extend_from_slice(&[v.x, v.y, v.z, v.w]);
                     }
                 }
                 None => {
                     if let Some((previous, end)) = self.playing.remove(&key) {
                         if now < end || p.value != previous.target {
-                            out.extend([2.0, p.node as f64, index(p.property)]);
+                            out.extend_from_slice(&[
+                                2.0,
+                                p.node as f64,
+                                property_index(p.property),
+                            ]);
                         }
                     }
                 }

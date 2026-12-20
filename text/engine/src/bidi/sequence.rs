@@ -12,27 +12,27 @@ fn as_strong(c: C) -> C {
         c
     }
 }
-pub(super) async fn resolve(
-    seq: &[usize],
-    types: &[C],
+pub(super) async fn resolve_in_place(
+    t: &mut [C],
+    seq: Option<&[usize]>,
     original: &[C],
     chars: &[char],
     level: u8,
     (eos, initial): (C, C),
     work: &mut crate::work::Work,
-) -> Vec<C> {
-    let mut t = crate::work::collect(work, seq.iter().map(|&i| types[i])).await;
+) {
+    let idx_at = |i| seq.map_or(i, |s| s[i]);
     // W1–W3 use the original strong class until the European digits resolve.
     let mut prev = initial;
     let mut strong = initial;
-    for c in &mut t {
+    for c in t.iter_mut() {
         charge!(work);
         if *c == NSM {
             *c = if isolate(prev) || prev == PDI {
                 ON
             } else {
                 prev
-            }
+            };
         }
         prev = *c;
         match *c {
@@ -68,8 +68,9 @@ pub(super) async fn resolve(
             t[start..i].fill(EN)
         }
     }
-    strong = if initial == AL { R } else { initial };
-    for c in &mut t {
+    let init_strong = if initial == AL { R } else { initial };
+    strong = init_strong;
+    for c in t.iter_mut() {
         charge!(work);
         match *c {
             ET | CS | ES => *c = ON,
@@ -80,35 +81,45 @@ pub(super) async fn resolve(
     }
     let embed = direction(level);
     // N0 visits matched pairs by opening position, including nested pairs.
-    let mut stack = vec![];
-    let mut pairs = alloc::collections::BTreeMap::new();
-    for (i, &idx) in seq.iter().enumerate() {
+    let mut stack = [(0usize, '\0'); 63];
+    let mut stack_len = 0usize;
+    let mut pairs = crate::work::Parts::default();
+    for i in 0..t.len() {
         charge!(work);
         if t[i] != ON {
             continue;
         }
-        if let Some((partner, kind)) = bidi_bracket(chars[idx]) {
+        let ch = chars[idx_at(i)];
+        if let Some((partner, kind)) = char_bidi_bracket(ch) {
             match kind {
                 BidiBracketType::Open => {
-                    if stack.len() == 63 {
-                        pairs.clear();
+                    if stack_len == 63 {
+                        pairs.discard(work).await;
+                        pairs = Default::default();
                         break;
                     }
-                    stack.push((i, canonical(partner)))
+                    // Record the opening order now. A zero end marks an unmatched opener.
+                    stack[stack_len] = (pairs.len(), canonical(partner));
+                    pairs.push((i, 0));
+                    stack_len += 1;
                 }
                 BidiBracketType::Close => {
-                    if let Some(j) = stack.iter().rposition(|&(_, c)| c == canonical(chars[idx])) {
-                        pairs.insert(stack[j].0, i);
-                        stack.truncate(j)
+                    let target = canonical(ch);
+                    if let Some(j) = stack[..stack_len].iter().rposition(|&(_, c)| c == target) {
+                        pairs.get_mut(stack[j].0).1 = i;
+                        stack_len = j;
                     }
                 }
             }
         }
     }
     let mut cursor = 0;
-    let mut preceding = as_strong(if initial == AL { R } else { initial });
-    for (open, close) in pairs {
+    let mut preceding = as_strong(init_strong);
+    for &(open, close) in pairs.iter() {
         charge!(work);
+        if close == 0 {
+            continue;
+        }
         for &c in &t[cursor..open] {
             charge!(work);
             if matches!(as_strong(c), R | L) {
@@ -137,7 +148,7 @@ pub(super) async fn resolve(
             for pos in [open, close] {
                 t[pos] = c;
                 let mut j = pos + 1;
-                while j < t.len() && original[seq[j]] == NSM {
+                while j < t.len() && original[idx_at(j)] == NSM {
                     charge!(work);
                     t[j] = c;
                     j += 1
@@ -145,6 +156,7 @@ pub(super) async fn resolve(
             }
         }
     }
+    pairs.discard(work).await;
     i = 0;
     while i < t.len() {
         charge!(work);
@@ -157,15 +169,10 @@ pub(super) async fn resolve(
             charge!(work);
             i += 1
         }
-        let before = if start > 0 {
-            as_strong(t[start - 1])
-        } else if initial == AL {
-            R
-        } else {
-            initial
-        };
+        let before = start
+            .checked_sub(1)
+            .map_or(init_strong, |p| as_strong(t[p]));
         let after = as_strong(t.get(i).copied().unwrap_or(eos));
         t[start..i].fill(if before == after { before } else { embed });
     }
-    t
 }

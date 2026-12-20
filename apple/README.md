@@ -30,17 +30,19 @@ from it. In an app with a timer, the session clock is the device's monotonic clo
 leeway is the timers' declared tolerance or a tenth of the wait. The development host keeps
 a seek clock that only `clock` moves, and carries the wake unarmed.
 
-An acknowledgment runs in a before-waiting observer, after layout, once no
-layer under a navigation bar differs from its presentation (`barsMoving()`):
-UIKit's bar chrome can still move after a pop's `didShow`, and the answer is
-the settled window. `barsMoving()` skips entire refresh-control subtrees (when
-pull-to-refresh is linked) and live session-owned views hosted in the bar, even
-during finite fades; for other layers, standing infinite animations suppress
-only that layer's comparison while descendants are still checked.
+A before-waiting observer acknowledges each revision after layout. During a
+noninteractive push the destination can show new data and run field commands
+while its bar moves. The observer acknowledges Back once the outgoing bar items
+disappear, which can happen after UIKit calls `didShow`. Other visible bars must also
+settle. `barsMoving()` skips refresh controls and live session views hosted
+in the bar, even during finite fades. For other layers, an animation that
+repeats forever exempts only that layer. The observer still checks its children.
 The next revision is taken only after that acknowledgement. Entries supply the
 navigation controllers in visit order. Covered controllers remain alive and
-have input/accessibility disabled. The bar's completed pop posts Back from
-`didShow`, grouped by the same outlet rule as presentation. Entry content uses its outlet's visible safe
+have input/accessibility disabled. For an animated Back tap, `willShow` posts Back
+when the transition matches the top two entries of the same stack. The returning
+page can take input as soon as its revision arrives. A swipe waits for `didShow`
+because it can still cancel. Entry content uses its outlet's visible safe
 area. UIKit's pushed controllers extend beneath the bar by default; the applier
 places content in their safe area and resizes the engine to that content rectangle.
 
@@ -341,7 +343,7 @@ next output, so a later quiet take cannot report it as a failed apply.
   changed/completed/cancelled observations coalesced per platform turn, through
   the API's posted `Event::Observed` record and value arena.
   The Back gesture needs begin/cancel/complete observations, a disabled-input
-  interval and the same completed `didShow` authority used by the bar.
+  interval and a completed `didShow` before it can post Back.
   The interface supplies navigation completion/cancellation observations; the
   host must preserve each outlet's identity when reporting them.
 - Sheets and scrolling beyond a native container need their platform adapters;

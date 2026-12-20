@@ -7,6 +7,6 @@ gate = false
 
 package = "exact-scene"
 
-paths = ["scene/tables", "apps"]
+paths = ["scene/images", "scene/tables", "apps"]
 
 reason = "Full exact-scene suite including cfg_matrix and kotlin_layout checks."

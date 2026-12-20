@@ -88,7 +88,7 @@ fn row_set(items: &[Item]) -> Vec<(PathBuf, Outcome, usize)> {
 /// The findings as a set, without the spelling of each file's path, which
 /// is its first spelling and so depends on order.
 fn finding_set(items: &[Item], records: &[&Diagnostic]) -> Vec<String> {
-    let mut set: Vec<String> = findings(items, records, &None)
+    let mut set: Vec<String> = findings(items, &rows(items), records, &None)
         .iter()
         .map(|d| format!("{} {:?}", d.id, d.actual))
         .collect();
@@ -155,7 +155,7 @@ fn every_derived_output_is_a_function_of_the_items() {
             .sum();
         assert_eq!(not_applied, c.skipped + c.failed);
 
-        let found = findings(&items, &records, &None);
+        let found = findings(&items, &rows_of, &records, &None);
         let reported_rows = rows_of
             .iter()
             .filter(|r| r.outcome.reason().is_some())
@@ -171,7 +171,7 @@ fn every_derived_output_is_a_function_of_the_items() {
             .iter()
             .filter(|r| matches!(r.outcome, Outcome::Applied(_)))
             .count();
-        assert_eq!(artifacts(&items).len(), applied_rows);
+        assert_eq!(artifacts(&rows_of).len(), applied_rows);
 
         let before = (c, row_set(&items), finding_set(&items, &records));
         let verdict = rule(&items, &records);
@@ -186,7 +186,7 @@ fn every_derived_output_is_a_function_of_the_items() {
             "shuffled, the same rows, counts and findings"
         );
         assert_eq!(
-            Verdict::of(&findings(&items, &records, &None), false),
+            Verdict::of(&findings(&items, &rows(&items), &records, &None), false),
             verdict
         );
     }

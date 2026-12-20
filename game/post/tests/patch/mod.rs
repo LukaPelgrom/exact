@@ -118,6 +118,17 @@ impl Game for Scene {
             });
             v.post(bloom);
         }
+        #[cfg(test)]
+        if case.order == 10 {
+            v.post(Grade {
+                exposure: -15.,
+                saturation: 1.09,
+                ..Grade::default()
+            });
+            v.post(bloom);
+            v.post(tone);
+            return;
+        }
         if case.order == 3 {
             v.post(tone);
         }

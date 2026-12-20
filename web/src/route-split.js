@@ -149,8 +149,7 @@ function routeSplitKeep(pane){
   const n=Number(value);
   return n>0&&Number.isFinite(n)?n:0;
 }
-/*}else{*//*}split-bound*/function routeSplitRoot(key){return String(nav.stack[0][0])===key;}
-function routeSplitRemember(node,row){
+/*}else{*//*}split-bound*/function routeSplitRemember(node,row){
   /*split-modal{*/const modal=row.attrs['data-route-modal'];
   if(modal!==undefined)routeSplitModals.set(node,modal);/*}else{*//*}split-modal*/
   /*split-decl{*/if(row.attrs['data-route-top']!==undefined&&row.key)routeSplitNodes.set(node,row);/*}else{*//*}split-decl*/

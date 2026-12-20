@@ -58,19 +58,55 @@ pub(crate) fn zero(buffer: &ProtocolObject<dyn MTLBuffer>) -> Result<(), &'stati
     Ok(())
 }
 
+#[inline]
 pub(crate) fn write(
     buffer: &ProtocolObject<dyn MTLBuffer>,
     offset: usize,
     bytes: &[u8],
 ) -> Result<(), &'static str> {
+    write_rows(
+        buffer,
+        offset,
+        bytes.len(),
+        bytes,
+        bytes.len(),
+        bytes.len(),
+        1,
+    )
+}
+
+#[inline]
+pub(crate) fn write_rows(
+    buffer: &ProtocolObject<dyn MTLBuffer>,
+    offset: usize,
+    pitch: usize,
+    src: &[u8],
+    src_pitch: usize,
+    row: usize,
+    count: usize,
+) -> Result<(), &'static str> {
+    if count == 0 || row == 0 {
+        return Ok(());
+    }
     let len = buffer.length();
-    assert!(offset <= len && bytes.len() <= len - offset);
-    // SAFETY: D2 belt ownership gives the CPU this disjoint range until commit.
+    let dst_bytes = pitch.checked_mul(count).expect("row staging overflow");
+    let src_end = (count - 1)
+        .checked_mul(src_pitch)
+        .and_then(|n| n.checked_add(row));
+    assert!(row <= pitch && row <= src_pitch && offset <= len && dst_bytes <= len - offset);
+    assert!(src_end.is_some_and(|n| n <= src.len()));
+    let base = contents(buffer)?.as_ptr();
+    // SAFETY: validated bounds; `base` points to disjoint staging storage owned until commit.
     unsafe {
-        contents(buffer)?
-            .as_ptr()
-            .add(offset)
-            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+        let dst = base.add(offset);
+        if pitch == src_pitch && row == pitch {
+            dst.copy_from_nonoverlapping(src.as_ptr(), dst_bytes);
+        } else {
+            for y in 0..count {
+                dst.add(y * pitch)
+                    .copy_from_nonoverlapping(src.as_ptr().add(y * src_pitch), row);
+            }
+        }
     }
     Ok(())
 }
@@ -83,7 +119,12 @@ pub(crate) fn read(
 ) -> Result<Vec<u8>, &'static str> {
     assert!(row <= pitch && height <= buffer.length() / pitch);
     let base = contents(buffer)?.as_ptr();
-    let mut bytes = Vec::with_capacity(row * height);
+    let total = row * height;
+    if row == pitch {
+        // SAFETY: D2 completion covers each initialized row in this retained buffer.
+        return Ok(unsafe { std::slice::from_raw_parts(base, total) }.to_vec());
+    }
+    let mut bytes = Vec::with_capacity(total);
     for y in 0..height {
         // SAFETY: D2 completion covers each initialized row in this retained buffer. Padding is never read.
         bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(y * pitch), row) });
@@ -267,17 +308,8 @@ pub(crate) fn draw(
                     IndexFormat::Uint16 => (MTLIndexType::UInt16, 2),
                     IndexFormat::Uint32 => (MTLIndexType::UInt32, 4),
                 };
-                // A zero-instance draw never fetches indices; its unused wire span can exceed the slice.
-                let count = if i.start == i.end {
-                    0
-                } else {
-                    (v.end - v.start) as usize
-                };
-                let offset = if count == 0 {
-                    o
-                } else {
-                    o + v.start as usize * width
-                };
+                let count = (v.end - v.start) as usize;
+                let offset = o + v.start as usize * width;
                 if *base == 0 && i.start == 0 {
                     enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
                         primitive,
@@ -311,10 +343,8 @@ pub(crate) fn draw(
                     IndexFormat::Uint16 => MTLIndexType::UInt16,
                     IndexFormat::Uint32 => MTLIndexType::UInt32,
                 };
-                let (ind_buf, ind_off) = match indirect_clamped {
-                    Some((buf, off)) => (buf, off),
-                    None => (&**resources.buffer(h.index), *o as usize),
-                };
+                let (ind_buf, ind_off) =
+                    indirect_clamped.unwrap_or_else(|| (&**resources.buffer(h.index), *o as usize));
                 enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
                     primitive, ty, idx_buf, idx_off, ind_buf, ind_off,
                 );
@@ -329,17 +359,13 @@ pub(crate) fn copy_image(
     src: &ProtocolObject<dyn MTLTexture>,
     dst: &ProtocolObject<dyn MTLTexture>,
 ) {
-    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-    let size = MTLSize {
-        width: src.width(),
-        height: src.height(),
-        depth: 1,
+    let region = Rect {
+        x: 0,
+        y: 0,
+        width: src.width() as u32,
+        height: src.height() as u32,
     };
-    // SAFETY: D2 checks equal extents and formats, a single sample and slice,
-    // and blit-capable textures on the same device. Only mip zero is copied.
-    unsafe {
-        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(src, 0, 0, origin, size, dst, 0, 0, origin)
-    }
+    copy_region(blit, src, &region, dst, [0, 0]);
 }
 
 pub(crate) fn copy_region(

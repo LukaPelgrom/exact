@@ -112,11 +112,11 @@ pub(crate) fn compile_in(
         .next()
         .ok_or("missing Metal compiler version")?
         .into();
-    let names = (0..sources.len())
-        .map(|i| format!("entry{i}"))
-        .collect::<Vec<_>>();
-    for (name, msl) in names.iter().zip(sources) {
-        fs::write(dir.join(format!("{name}.metal")), msl).map_err(|e| e.to_string())?;
+    let metal: Vec<_> = (0..sources.len())
+        .map(|i| format!("entry{i}.metal"))
+        .collect();
+    for (file, msl) in metal.iter().zip(sources) {
+        fs::write(dir.join(file), msl).map_err(|e| e.to_string())?;
     }
     let platform = if target == MetalTarget::MacOs {
         "macos"
@@ -129,23 +129,20 @@ pub(crate) fn compile_in(
         MetalTarget::VisionOsSimulator => format!("--target=air64-apple-xros{min_os}-simulator"),
         _ => format!("-m{deployment}-version-min={min_os}"),
     };
-    let mut args = vec!["metal", &lang, &deployment, "-fpreserve-invariance"];
+    let mut args = Vec::with_capacity(sources.len() + 6);
+    args.extend(["metal", &lang, &deployment, "-fpreserve-invariance"]);
     if math_mode == MetalMathMode::Safe {
         args.push("-fno-fast-math");
     }
-    let metal = names
-        .iter()
-        .map(|n| format!("{n}.metal"))
-        .collect::<Vec<_>>();
-    let air = names.iter().map(|n| format!("{n}.air")).collect::<Vec<_>>();
     args.push("-c");
     args.extend(metal.iter().map(String::as_str));
     xcrun(dir, sdk, &args, env)?;
     let mut libraries = Vec::with_capacity(sources.len());
-    for (name, air) in names.iter().zip(&air) {
-        let library = format!("{name}.metallib");
-        xcrun(dir, sdk, &["metallib", air, "-o", &library], env)?;
-        libraries.push(fs::read(dir.join(library)).map_err(|e| e.to_string())?);
+    for i in 0..sources.len() {
+        let air = format!("entry{i}.air");
+        let library = format!("entry{i}.metallib");
+        xcrun(dir, sdk, &["metallib", &air, "-o", &library], env)?;
+        libraries.push(fs::read(dir.join(&library)).map_err(|e| e.to_string())?);
     }
     let abi = MetalAbi {
         manifest_version: MANIFEST_VERSION,

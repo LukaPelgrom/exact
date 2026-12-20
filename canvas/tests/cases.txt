@@ -159,6 +159,15 @@ strokeStyle = g
 globalCompositeOperation = "copy"
 globalCompositeOperation = "xor"
 
+## a flat ellipse strokes through each quarter turn
+ellipse(50, 50, 0, 20, 0, 0, 6.283185307179586)
+stroke()
+beginPath()
+ellipse(50, 50, 20, 0, 0.5, 0.3, -6.283185307179586, true)
+ellipse(50, 50, 0, 20, 0, 0.3, 4, false)
+ellipse(50, 50, 0, 0, 0, 0, 3)
+stroke()
+
 ## arcTo nearly doubles back to the corner
 moveTo(0, 50)
 arcTo(100, 50, 0, 50.0000001, 5)
@@ -231,6 +240,61 @@ fontStretch = "expanded"
 fontStretch = "wide"
 ? fontStretch => expanded
 
+## font reads and writes family names as Chrome does
+font = "12px 'Serif', 'Inherit', 'default', --a, '-1a', '-', 'Math', -webkit-body, 'Arial'"
+? font => 12px "Serif", "Inherit", "default", "--a", "-1a", "-", "Math", -webkit-body, Arial
+font = "12px 'Open Sans"
+? font => 12px "Open Sans"
+font = "12px a inherit, default b"
+? font => 12px "a inherit", "default b"
+font = "12px a.b"
+font = "12px 'a'b"
+font = "12px serif font"
+? font => 12px "a inherit", "default b"
+
+## font keeps named faces distinct from generic families
+font = "12px serif"
+font = "12px 'serif'"
+? font => 12px "serif"
+font = "12px serif"
+? font => 12px serif
+font = "700.5 10pt 'serif', serif"
+font = "constructor 'serif'"
+? font => 700 13.3333px "serif", serif
+font = "12px 'serif', SERIF, 'math', 'sans-serif', UI-SERIF, 'revert-rule', -WEBKIT-BODY"
+? font => 12px "serif", serif, "math", "sans-serif", UI-SERIF, "revert-rule", -webkit-body
+save()
+font = "12px revert-rule"
+font = "12px -webkit-body font"
+? font => 12px "serif", serif, "math", "sans-serif", UI-SERIF, "revert-rule", -webkit-body
+font = "12px/2'Arial', Times/**/New Roman, a b"
+? font => 12px Arial, "Times New Roman", a b
+restore()
+? font => 12px "serif", serif, "math", "sans-serif", UI-SERIF, "revert-rule", -webkit-body
+
+## font distinguishes CSS escapes from string delimiters
+font = "12px '\\73 erif', \\73 erif, '\\62 c', a\\.b, \\31 a, a\\ b, 'a\\'b', 'a\\\\b'"
+? font => 12px "serif", serif, bc, "a.b", "1a", "a b", "a'b", "a\\b"
+fillText("A", 0, 0)
+font = "12px 'a\\\r\nb', '\\a x', '\\7f', '\\0', \\D800, \\110000, \\000041B, \\31 a, '\\41\nb'"
+? font => 12px ab, "\a x", "\7f ", �, �, �, AB, "1 a", Ab
+font = "12px'Open Sans  "
+? font => 12px "Open Sans  "
+font = "12px 'a\nb'"
+font = "12px a\\\fb"
+? font => 12px "Open Sans  "
+font = "12px last\\ "
+? font => 12px "last "
+font = "12px last\\"
+? font => 12px last�
+font = "12px 'last\\"
+? font => 12px last
+
+## font holds its size to 10000px, as Chrome does
+font = "20000px serif"
+? font => 10000px serif
+fillText("A", 0, 0)
+
 ## stage 2: letterSpacing and wordSpacing take lengths with units
 ? letterSpacing => 0px
 letterSpacing = "2px"
@@ -243,6 +307,49 @@ letterSpacing = "bad"
 ? letterSpacing => 1em
 wordSpacing = "-1.5px"
 ? wordSpacing => -1.5px
+
+## font and spacing read and write numbers as CSS does
+font = "0 serif"
+? font => 0px serif
+font = "1e2 12px serif"
+? font => 100 12px serif
+font = "500.6 12px serif"
+? font => 500 12px serif
+font = "1.px serif"
+font = "12px/1. serif"
+font = "12px/-1e-2 serif"
+font = "12px/-3% serif"
+? font => 500 12px serif
+font = "400.24 12px serif"
+? font => 12px serif
+font = "400.25 12px serif"
+? font => 400 12px serif
+font = "700.6 12px serif"
+? font => 700 12px serif
+font = "1e-7px serif"
+? font => 1.00000e-7px serif
+font = "1.23456789e-25px serif"
+? font => 1.23457e-25px serif
+font = "10pt serif"
+? font => 13.3333px serif
+letterSpacing = "1E-1em"
+? letterSpacing => 0.1em
+wordSpacing = "-2e+0px"
+? wordSpacing => -2px
+fillText("a b", 0, 0)
+font = "100.0625px serif"
+? font => 100.063px serif
+letterSpacing = "3px"
+letterSpacing = "1.em"
+? letterSpacing => 3px
+wordSpacing = "1.px"
+? wordSpacing => -2px
+letterSpacing = "-100.0625px"
+? letterSpacing => -100.063px
+wordSpacing = "999999.5px"
+? wordSpacing => 1.00000e+6px
+wordSpacing = "-1e500px"
+? wordSpacing => -3.40282e+38px
 
 ## stage 2: shadows ignore invalid values
 ? shadowColor => rgba(0, 0, 0, 0)

@@ -48,14 +48,6 @@ fn fixture_directory(name: &str) -> PathBuf {
         .join(format!("{name}-{}", std::process::id()))
 }
 
-fn names(simulator: bool) -> (&'static str, &'static str, &'static str) {
-    if simulator {
-        ("simulator", "iphonesimulator", "cache:apple-simulator")
-    } else {
-        ("device", "iphoneos", "cache:apple-device")
-    }
-}
-
 pub(super) fn declared(name: &str) -> bool {
     std::env::var("EXACT_HOURLY_PREBUILT")
         .is_ok_and(|names| names.split_whitespace().any(|candidate| candidate == name))
@@ -122,6 +114,18 @@ impl Catalogue {
         recipes: Vec<Vec<String>>,
         read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<Self> {
+        // Cargo replaces build.rustflags even for empty global overrides.
+        // Check before lookup so a cached archive cannot change the session ABI.
+        let triple = target(simulator).replace('-', "_").to_ascii_uppercase();
+        let target_flags = format!("CARGO_TARGET_{triple}_RUSTFLAGS");
+        for name in ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", &target_flags] {
+            if std::env::var_os(name).is_some_and(|value| name != target_flags || !value.is_empty())
+            {
+                return Err(Failure::environment(format!(
+                    "unset {name} before building the Apple catalogue. It overrides the flags that select the session calling convention."
+                )));
+            }
+        }
         let packages = recipes
             .iter()
             .map(|args| package(args))
@@ -132,13 +136,13 @@ impl Catalogue {
             .collect::<Result<BTreeSet<_>>>()?;
         let inputs = inputs::Inputs::load(names(simulator).1, &packages, &targets, &recipes, read)?;
         let mut hash = Sha256::new();
-        inputs::frame(&mut hash, b"apple-catalogue-v1");
+        frame(&mut hash, b"apple-catalogue-v1");
         let entries = recipes
             .into_iter()
             .map(|args| {
                 let archive = archive_path(&root(), &args)?;
                 let key = inputs.key(package(&args)?, recipe_target(&args)?, &args);
-                inputs::frame(&mut hash, key.as_bytes());
+                frame(&mut hash, key.as_bytes());
                 Ok(Entry { args, archive, key })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1149,10 +1153,10 @@ impl ReadFiles {
                 }
             }
         }
-        let configs = self.cargo_home_configs.borrow().clone();
-        for (name, bytes) in configs {
-            let file = frozen.join(&name);
-            fs::write(&file, &bytes)
+        let configs = self.cargo_home_configs.borrow();
+        for (name, bytes) in configs.iter() {
+            let file = frozen.join(name);
+            fs::write(&file, bytes)
                 .map_err(|error| format!("write frozen CARGO_HOME config: {error}"))?;
             fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o444))
                 .map_err(|error| format!("protect frozen CARGO_HOME config: {error}"))?;
@@ -1260,10 +1264,8 @@ pub(super) fn host_artifacts(outputs: &[String]) -> Result<HostInputs> {
     let [examples, session, development] = outputs else {
         return Err("expected Cargo records of the three host recipes".into());
     };
-    let check = cargo_messages(examples)
-        .filter(|row| {
-            row["reason"] == "compiler-artifact" && row["target"]["name"] == "input-check"
-        })
+    let check = core_product::artifacts(examples, "input-check")
+        .filter(|row| row["target"]["name"] == "input-check")
         .find_map(|row| row["executable"].as_str().map(PathBuf::from));
     let archive = |messages, library| {
         core_product::artifact_archive(messages, library).ok_or(format!(
@@ -1378,14 +1380,14 @@ fn publish_wrapper(directory: &Path, digest: &str, bytes: &[u8]) -> std::io::Res
 }
 
 fn archive_fresh(archive: &Path, output: &str) -> Option<bool> {
-    cargo_messages(output)
-        .find(|message| {
-            message["reason"] == "compiler-artifact"
-                && message["filenames"].as_array().is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| name.as_str().map(Path::new) == Some(archive))
-                })
+    let needle = archive.file_name()?.to_str()?;
+    core_product::artifacts(output, needle)
+        .find(|row| {
+            row["filenames"].as_array().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str().map(Path::new) == Some(archive))
+            })
         })
         .and_then(|message| message["fresh"].as_bool())
 }

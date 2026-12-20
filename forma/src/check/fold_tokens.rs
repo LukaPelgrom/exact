@@ -4,9 +4,10 @@ use super::*;
 impl<'a> Checker<'a> {
     /// Token `i`'s value for `tuple`, folded once; refusals reported.
     pub(super) fn value(&mut self, mut i: usize, tuple: usize) -> Option<Value> {
+        // Each depth guard is zero-sized, so the vector needs no allocation.
         let mut levels = Vec::new();
         let folded = loop {
-            if let Some(v) = self.memo.get(&(i, tuple)) {
+            if let Some(v) = &self.memo[i * self.tuples + tuple] {
                 break v.clone();
             }
             let Some(level) = self.enter(i, tuple) else {
@@ -14,15 +15,14 @@ impl<'a> Checker<'a> {
             };
             levels.push(level);
             let t = &self.design.tokens[i];
-            let digits = self.digits(tuple);
-            let chosen = self.select(t, &digits, false);
+            let chosen = self.select(t, tuple, false);
             self.selected[i].insert(chosen);
             if self.traced {
                 self.selected_by_tuple.insert((i, tuple), [chosen, chosen]);
             }
             let value = match chosen {
                 Some(w) if t.whens[w].conds.iter().any(|(a, _)| self.under(a)) => {
-                    let base = self.select(t, &digits, true);
+                    let base = self.select(t, tuple, true);
                     self.selected[i].insert(base);
                     if self.traced {
                         self.selected_by_tuple.insert((i, tuple), [base, chosen]);
@@ -46,7 +46,7 @@ impl<'a> Checker<'a> {
             }
             let token = self.stack.pop().expect("one token per level");
             self.at.pop();
-            self.memo.insert((token, tuple), folded.clone());
+            self.memo[token * self.tuples + tuple] = Some(folded.clone());
         }
         folded
     }
@@ -60,8 +60,7 @@ impl<'a> Checker<'a> {
         {
             return None;
         }
-        matches!(css::parse(value).ok()?.as_slice(), [css::Item::Ident(name)] if name == value)
-            .then_some(j)
+        css::is_single_ident(value).then_some(j)
     }
 
     fn enter(&mut self, i: usize, tuple: usize) -> Option<crate::bound::Deeper> {
@@ -87,7 +86,7 @@ impl<'a> Checker<'a> {
         let Some(level) = crate::bound::deeper() else {
             let (id, why) = crate::bound::too_deep();
             self.at(&t.name, id, why);
-            self.memo.insert((i, tuple), None);
+            self.memo[i * self.tuples + tuple] = Some(None);
             return None;
         };
         self.stack.push(i);
@@ -98,7 +97,10 @@ impl<'a> Checker<'a> {
     /// A value no tuple selects is still checked (folded at the first).
     pub(super) fn unselected(&mut self, i: usize) {
         let t = &self.design.tokens[i];
-        let tuples: usize = self.radix.iter().product();
+        if t.whens.is_empty() && self.selected[i].contains(&None) {
+            return;
+        }
+        let tuples = self.tuples;
         for which in std::iter::once(None).chain((0..t.whens.len()).map(Some)) {
             if self.selected[i].contains(&which) {
                 continue;
@@ -107,19 +109,15 @@ impl<'a> Checker<'a> {
             // checked against the value it would keep there.
             let conds = which.map_or(&[][..], |w| &t.whens[w].conds[..]);
             let tuple = (0..tuples)
-                .find(|&n| {
-                    let digits = self.digits(n);
-                    conds.iter().all(|c| self.holds(c, &digits))
-                })
+                .find(|&n| conds.iter().all(|c| self.holds_at(c, n)))
                 .unwrap_or(0);
-            let digits = self.digits(tuple);
             self.stack.push(i);
             self.at.push(None);
             let folded = match which {
                 // A hidden `when` on an axis `under scheme=dark` is checked
                 // as one: its light side against the value it would keep.
                 Some(w) if t.whens[w].conds.iter().any(|(a, _)| self.under(a)) => {
-                    let base = self.select(t, &digits, true);
+                    let base = self.select(t, tuple, true);
                     self.under_value(i, tuple, w, base).map(Value::Color)
                 }
                 Some(w) => self.fold_kind(tuple, &t.whens[w].value, self.kinds[i]),
@@ -139,7 +137,9 @@ impl<'a> Checker<'a> {
     /// shows (a discarded `light-dark()` side) moves nothing.
     pub(super) fn influence(&mut self, tuples: usize) {
         let design = self.design;
-        let baseline = self.memo.clone();
+        if design.dials.is_empty() {
+            return;
+        }
         let errors = self.errors.len();
         // Only a token that reads a dial, or names one that does, can move
         // with it (the names each fold read): refolded alone, each probe
@@ -155,6 +155,7 @@ impl<'a> Checker<'a> {
         // Mark each token's visit with the dial's index, avoiding a cleared visit table
         // for every dial.
         let mut moving = vec![usize::MAX; n];
+        let mut saved: Vec<Option<Option<Value>>> = Vec::new();
         for (d, dial) in design.dials.iter().enumerate() {
             #[cfg(test)]
             let readers = &influence_tests::every_token(&readers, n);
@@ -165,6 +166,9 @@ impl<'a> Checker<'a> {
                     reach.push(i);
                     todo.extend(&named_by[i]);
                 }
+            }
+            if reach.is_empty() {
+                continue;
             }
             // Refolded in the design's order, as every token was: a token's names folded
             // before it (a chain read from its far end passed the depth bound).
@@ -212,40 +216,48 @@ impl<'a> Checker<'a> {
                 }
                 _ => Vec::new(),
             };
+            saved.clear();
+            saved.reserve(reach.len() * tuples);
+            for &i in &reach {
+                let row_base = i * tuples;
+                for tuple in 0..tuples {
+                    saved.push(self.memo[row_base + tuple].take());
+                }
+            }
             for other in others {
                 if other == value {
                     continue;
                 }
                 self.dials.insert(dial.name.value.as_str(), (d, other));
                 for &i in &reach {
+                    let row_base = i * tuples;
                     for tuple in 0..tuples {
-                        self.memo.remove(&(i, tuple));
+                        self.memo[row_base + tuple] = None;
                     }
                 }
-                for &i in &reach {
+                for (ri, &i) in reach.iter().enumerate() {
                     if self.refused[i] {
                         continue;
                     }
+                    let saved_row = ri * tuples;
                     for tuple in 0..tuples {
                         // A probe the fold refuses is no evidence either way.
-                        let base = baseline.get(&(i, tuple)).cloned().flatten();
-                        if self.value(i, tuple).is_some_and(|v| Some(v) != base) {
+                        let base = saved[saved_row + tuple].as_ref().and_then(Option::as_ref);
+                        if self.value(i, tuple).is_some_and(|v| base != Some(&v)) {
                             self.used[i].insert(d);
                         }
                     }
                 }
             }
             self.dials.insert(dial.name.value.as_str(), (d, value));
-            for &i in &reach {
+            for (ri, &i) in reach.iter().enumerate() {
+                let row_base = i * tuples;
+                let saved_row = ri * tuples;
                 for tuple in 0..tuples {
-                    match baseline.get(&(i, tuple)) {
-                        Some(v) => drop(self.memo.insert((i, tuple), v.clone())),
-                        None => drop(self.memo.remove(&(i, tuple))),
-                    }
+                    self.memo[row_base + tuple] = saved[saved_row + tuple].take();
                 }
             }
         }
-        self.memo = baseline;
         self.errors.truncate(errors);
     }
 
@@ -443,12 +455,16 @@ impl<'a> Checker<'a> {
             return;
         };
         for e in exports {
-            let key = self
+            let role_hit = self
                 .role_key(&e.value)
-                .map_or(e.value.clone(), |(_, row)| row.to_ascii_lowercase());
+                .map(|(_, row)| row.to_ascii_lowercase());
+            let has = match &role_hit {
+                Some(k) => self.names.contains_key(k),
+                None => self.names.contains_key(&e.value),
+            };
             // An icon may be exported too: generated bindings name it (D12).
             let icon = self.icons.contains(e.value.as_str());
-            if !self.names.contains_key(&key) && !icon {
+            if !has && !icon {
                 self.at(
                     e,
                     "forma-unknown-token",

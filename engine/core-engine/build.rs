@@ -1,13 +1,31 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(exact_mac_markdown)");
+    println!("cargo:rustc-check-cfg=cfg(exact_selection_events)");
+    println!("cargo:rustc-check-cfg=cfg(exact_geometry_observers)");
+    println!("cargo:rustc-check-cfg=cfg(exact_literal_timers)");
+    println!("cargo:rustc-check-cfg=cfg(exact_apple_markdown)");
     println!("cargo:rustc-check-cfg=cfg(exact_sdui)");
     println!("cargo:rustc-check-cfg=cfg(exact_back_fence_active)");
-    let no_std = env::var_os("CARGO_CFG_EXACT_CORE_NO_STD").is_some();
-    let explicit = env::var_os("CARGO_CFG_EXACT_BACK_FENCE").is_some()
-        || env::var_os("CARGO_CFG_EXACT_DIALOGS").is_some();
-    if !no_std && explicit {
+    println!("cargo:rustc-check-cfg=cfg(exact_text_root)");
+    println!("cargo:rustc-check-cfg=cfg(exact_engine_development)");
+    let enabled = |name: &str| env::var_os(format!("CARGO_CFG_EXACT_{name}")).is_some();
+    let no_std = enabled("CORE_NO_STD");
+    let product = enabled("CORE_PRODUCT");
+    let development = env::var_os("CARGO_FEATURE_DEVELOPMENT").is_some();
+    let general = !no_std && !product;
+    println!("cargo:rustc-check-cfg=cfg(exact_markdown_runs)");
+    if enabled("APPLE_MARKDOWN") || (general && enabled("TIER2_TEXT")) {
+        println!("cargo:rustc-cfg=exact_markdown_runs");
+    }
+    if general && development {
+        println!("cargo:rustc-cfg=exact_engine_development");
+    }
+    // The general native engine accepts every plan. Release archives select their handlers.
+    if general && enabled("NATIVE") {
+        println!("cargo:rustc-cfg=exact_selection_events");
+    }
+    if !no_std && (enabled("BACK_FENCE") || enabled("DIALOGS")) {
         println!("cargo:rustc-cfg=exact_back_fence_active");
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
@@ -44,6 +62,8 @@ fn sides_visit() -> String {
                 Some("vectors") => "#[cfg(exact_vectors)] ".into(),
                 Some("sdui") => "#[cfg(any(not(target_os = \"android\"), exact_sdui))] ".into(),
                 Some("tier2_text") => "#[cfg(exact_tier2_text)] ".into(),
+                Some("audio") => "#[cfg(exact_audio)] ".into(),
+                Some("hatches") => "#[cfg(exact_hatches)] ".into(),
                 Some(other) => panic!("map the scene feature {other} to its selection"),
             }
         };

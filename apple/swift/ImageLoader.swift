@@ -31,8 +31,10 @@ final class ImageLoader {
     var revalidating: ImageDiskCache.CachedEntry?
     var retryCount = 0
     var inSession = false
-    var detached = false
-    var lastCacheDemand: (pixels: CGSize, fit: UInt32, scale: CGFloat)?
+    var noStore = false
+    // Keep the gap visible until headers arrive, even if another view has joined.
+    var detachedDemand: Demand?
+    var detached: Bool { detachedDemand != nil && demands.isEmpty }
   }
   let session: URLSession
   let diskCache: ImageDiskCache
@@ -126,11 +128,6 @@ final class ImageLoader {
       statsLock.unlock()
     #endif
   }
-  func cachedAssetImage(named name: String, pixels: CGSize) -> CGImage? {
-    dispatchPrecondition(condition: .onQueue(.main))
-    let (cacheKey, _) = assetKey(name, pixels)
-    return lookupDecoded(cacheKey)?.image.cgImage
-  }
   func assetKey(_ name: String, _ pixels: CGSize) -> (NSString, Int) {
     let styleRaw = UITraitCollection.current.userInterfaceStyle.rawValue
     let rawMax = max(1, Int(ceil(max(pixels.width, pixels.height))))
@@ -191,8 +188,6 @@ final class ImageLoader {
       return ticket
     }
     if let flight = flights[url] {
-      flight.detached = false
-      flight.lastCacheDemand = (pixels, fit, scale)
       flight.demands[ticket] = demand
       refreshPriority(flight)
       decodeNext(url, flight)
@@ -213,7 +208,6 @@ final class ImageLoader {
     let flight = Flight()
     flight.trackedPriority = priority
     flight.inSession = delivered?.contains(url as NSURL) == true
-    flight.lastCacheDemand = (pixels, fit, scale)
     flight.demands[ticket] = demand
     flights[url] = flight
     beforeLookup(url)
@@ -226,36 +220,10 @@ final class ImageLoader {
   // One decode per key at a time: picks the highest-priority pending demand first (`LLP 1240.003` D1).
   func decodeNext(_ url: URL, _ flight: Flight) {
     guard flights[url] === flight, !flight.decoding, let data = flight.data else { return }
-    if flight.demands.isEmpty {
-      if flight.detached, flight.statusError == nil, !flight.fromDisk,
-        let cached = flight.lastCacheDemand
-      {
-        flight.detached = false
-        flight.decoding = true
-        let response = flight.response
-        let cacheKey = self.key(url, cached.pixels, cached.fit, cached.scale)
-        flight.decodeJobId = scheduler.enqueue(priority: .prefetch) {
-          let result = Result {
-            try Self.decode(data, pixels: cached.pixels, fit: cached.fit, scale: cached.scale)
-          }
-          if case .success = result {
-            self.diskCache.store(url, response: response, data: data)
-          }
-          DispatchQueue.main.async {
-            flight.decoding = false
-            flight.decodeJobId = nil
-            if case .success(let loaded) = result {
-              self.failureBackoff.clear(url)
-              self.remember(loaded, cacheKey)
-              if (self.delivered?.count ?? 0) < 1024 {
-                self.rememberDelivery(url)
-              }
-            }
-            self.decodeNext(url, flight)
-          }
-        }
-        return
-      }
+    let cacheOnly = flight.detached && flight.statusError == nil && !flight.fromDisk
+    let fallback = cacheOnly ? flight.detachedDemand : nil
+    flight.detachedDemand = nil
+    guard !flight.demands.isEmpty || cacheOnly else {
       if !flight.cancellationPosted { flights.removeValue(forKey: url) }
       return
     }
@@ -263,20 +231,21 @@ final class ImageLoader {
     #if DEVELOPMENT
       beforeDecode?(url)
     #endif
-    guard let first = flight.demands.values.max(by: { $0.priority < $1.priority }) else {
+    let best = flight.demands.values.max { $0.priority < $1.priority }
+    guard let first = best ?? fallback else {
       flight.decoding = false
       return
     }
     let key = self.key(url, first)
     let statusError = flight.statusError
     let priority = first.priority
-    let fromDisk = flight.fromDisk
+    let store = !flight.fromDisk && !flight.noStore && statusError == nil
     let response = flight.response
     let work = {
       let result = Result {
         try Self.decode(data, pixels: first.pixels, fit: first.fit, scale: first.scale)
       }.mapError { statusError ?? $0 }
-      if !fromDisk, statusError == nil, case .success = result {
+      if store, case .success = result {
         self.diskCache.store(url, response: response, data: data)
       }
       DispatchQueue.main.async {
@@ -285,8 +254,7 @@ final class ImageLoader {
         let tickets = flight.demands.compactMap { ticket, demand in
           self.key(url, demand) == key ? ticket : nil
         }
-        // Waiters that all cancelled during the decode leave nothing in the cache.
-        if !tickets.isEmpty {
+        if cacheOnly || !tickets.isEmpty {
           let accepted = result
           #if DEVELOPMENT
             if case .success(let image) = accepted {
@@ -295,10 +263,11 @@ final class ImageLoader {
           #endif
           if case .success(let loaded) = accepted {
             self.failureBackoff.clear(url)
-            self.remember(loaded, key)
-            // Further URLs use normal HTTP freshness after decoded eviction.
-            if statusError == nil, (self.delivered?.count ?? 0) < 1024 {
-              self.rememberDelivery(url)
+            if !flight.noStore {
+              self.remember(loaded, key)
+              if statusError == nil, (self.delivered?.count ?? 0) < 1024 {
+                self.rememberDelivery(url)
+              }
             }
           } else if let err = statusError {
             if self.scheduleTransientRetryIfEligible(
@@ -312,7 +281,12 @@ final class ImageLoader {
                 now: ProcessInfo.processInfo.systemUptime)
             }
           }
-          for ticket in tickets { flight.demands.removeValue(forKey: ticket)?.done(accepted) }
+          for ticket in tickets {
+            guard let demand = flight.demands.removeValue(forKey: ticket) else { continue }
+            // A callback may request this URL again before decodeNext retires the flight.
+            if flight.noStore && flight.demands.isEmpty { self.flights.removeValue(forKey: url) }
+            demand.done(accepted)
+          }
         }
         self.decodeNext(url, flight)
       }
@@ -354,9 +328,12 @@ final class ImageLoader {
       guard let self, let flight, self.flights[url] === flight else { return }
       flight.cancellationPosted = false
       if flight.demands.isEmpty {
-        if !speculative && flight.shouldPreserveInFlight(activeDetached: self.detachedFlightCount())
+        if !speculative, !flight.noStore,
+          flight.shouldPreserveInFlight(activeDetached: self.detachedFlightCount())
         {
-          flight.detached = true
+          flight.detachedDemand = Demand(
+            pixels: demand.pixels, fit: demand.fit, scale: demand.scale, priority: .prefetch
+          ) { _ in }
           refreshPriority(flight)
           return
         }

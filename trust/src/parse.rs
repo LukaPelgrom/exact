@@ -1,8 +1,9 @@
 //! Strict fixed UTF-8 line-record parser and serializer for `trust/` roles.
 use crate::{
-    hex_decode, hex_encode, key_id, FreshnessPolicy, PublicKeyEntry, RoleKeys, RootMetadata,
-    TargetsMetadata, TimestampMetadata, TrustError, DEFAULT_AUTOMATED_MAX_AGE, MAX_ROLE_KEYS,
-    MAX_SIGNED_HEAD_AGE, ROOT_LIMIT, TARGETS_LIMIT, TIMESTAMP_LIMIT,
+    hex_decode, hex_encode_32, sha256_bytes, write_hex, FreshnessPolicy, PublicKeyEntry, RoleKeys,
+    RootMetadata, TargetsMetadata, TimestampMetadata, TrustError, DEFAULT_AUTOMATED_MAX_AGE,
+    MAX_ROLE_KEYS, MAX_SIGNED_HEAD_AGE, MAX_SIGS_PER_ROLE, ROOT_LIMIT, TARGETS_LIMIT,
+    TIMESTAMP_LIMIT,
 };
 use std::fmt::Write;
 
@@ -44,7 +45,8 @@ pub fn parse_envelope<'a>(
     let (payload, sig_block) = text
         .split_once("\n---\n")
         .ok_or_else(|| malformed(role, "missing signature separator"))?;
-    let mut signatures = Vec::new();
+    let est_sigs = sig_block.lines().take(MAX_SIGS_PER_ROLE).count();
+    let mut signatures = Vec::with_capacity(est_sigs);
     for line in sig_block.lines() {
         let rest = line
             .strip_prefix("sig ")
@@ -52,11 +54,11 @@ pub fn parse_envelope<'a>(
         let (kid, sig_hex) = rest
             .split_once(' ')
             .ok_or_else(|| malformed(role, "signature missing fields"))?;
-        if hex_decode::<32>(kid).is_none() {
+        if kid.len() != 64 || !kid.bytes().all(|b| crate::hex_nibble(b).is_some()) {
             return Err(malformed(role, "invalid key_id hex"));
         }
         let sig = hex_decode::<64>(sig_hex).ok_or_else(|| malformed(role, "invalid sig hex"))?;
-        if signatures.len() >= MAX_ROLE_KEYS * 2 {
+        if signatures.len() >= MAX_SIGS_PER_ROLE {
             return Err(malformed(role, "too many signature entries"));
         }
         // Retain all signature copies up to the cap so a bogus earlier copy for a
@@ -77,11 +79,12 @@ pub fn parse_envelope<'a>(
 }
 
 pub fn encode_envelope(payload: &str, signatures: &[SignatureEntry]) -> String {
-    let mut out = String::with_capacity(payload.len() + signatures.len() * 200 + 8);
+    let mut out = String::with_capacity(payload.len() + signatures.len() * 199 + 5);
     out.push_str(payload);
     out.push_str("\n---\n");
     for sig in signatures {
-        let _ = writeln!(out, "sig {} {}", sig.key_id, hex_encode(&sig.signature));
+        out.push_str("sig ");
+        write_hex_line(&mut out, &sig.key_id, &sig.signature);
     }
     out
 }
@@ -136,6 +139,19 @@ impl<'a> Lines<'a> {
         hex_decode::<32>(self.field(key)?).ok_or_else(|| malformed(self.role, "invalid sha256 hex"))
     }
 
+    fn ident_pair(
+        &mut self,
+        k1: &str,
+        k2: &str,
+        detail: &'static str,
+    ) -> Result<(String, String), TrustError> {
+        let (a, b) = (self.field(k1)?, self.field(k2)?);
+        if !valid_ident(a) || !valid_ident(b) {
+            return Err(malformed(self.role, detail));
+        }
+        Ok((a.to_string(), b.to_string()))
+    }
+
     fn finish(mut self) -> Result<(), TrustError> {
         if self.iter.next().is_some() {
             return Err(malformed(self.role, "unexpected trailing field"));
@@ -175,18 +191,18 @@ impl<'a> Lines<'a> {
                 .ok_or_else(|| malformed(self.role, "malformed key entry"))?;
             let public_key = hex_decode::<32>(pub_hex)
                 .ok_or_else(|| malformed(self.role, "invalid pubkey hex"))?;
-            let derived = key_id(&public_key);
-            if kid != derived {
+            let derived = hex_encode_32(&sha256_bytes(&public_key));
+            if kid.as_bytes() != &derived {
                 return Err(malformed(self.role, "key_id does not match sha256(pubkey)"));
             }
-            if keys.last().is_some_and(|prev| prev.key_id >= derived) {
+            if keys.last().is_some_and(|prev| prev.key_id.as_str() >= kid) {
                 return Err(malformed(
                     self.role,
                     "keys must be strictly sorted and unique",
                 ));
             }
             keys.push(PublicKeyEntry {
-                key_id: derived,
+                key_id: kid.to_string(),
                 public_key,
             });
         }
@@ -198,11 +214,7 @@ pub fn parse_root(bytes: &[u8]) -> Result<(Envelope<'_>, RootMetadata), TrustErr
     let env = parse_envelope(bytes, "root", ROOT_LIMIT)?;
     let mut lines = Lines::new("root", env.payload);
     lines.exact("exact-trust-v1:root")?;
-    let domain = lines.field("domain")?.to_string();
-    let channel = lines.field("channel")?.to_string();
-    if !valid_ident(&domain) || !valid_ident(&channel) {
-        return Err(malformed("root", "invalid domain or channel"));
-    }
+    let (domain, channel) = lines.ident_pair("domain", "channel", "invalid domain or channel")?;
     let version = lines.u64_field("version")?;
     if version == 0 {
         return Err(malformed("root", "root version must be >= 1"));
@@ -265,7 +277,9 @@ pub fn parse_root(bytes: &[u8]) -> Result<(Envelope<'_>, RootMetadata), TrustErr
 }
 
 pub fn serialize_root(meta: &RootMetadata) -> String {
-    let mut out = String::new();
+    let key_lines = meta.root.keys.len() + meta.targets.keys.len() + meta.timestamp.keys.len();
+    let mut out =
+        String::with_capacity(320 + meta.domain.len() + meta.channel.len() + key_lines * 132);
     let _ = writeln!(out, "exact-trust-v1:root");
     let _ = writeln!(out, "domain {}", meta.domain);
     let _ = writeln!(out, "channel {}", meta.channel);
@@ -293,11 +307,18 @@ pub fn serialize_root(meta: &RootMetadata) -> String {
     out
 }
 
+fn write_hex_line(out: &mut String, key: &str, bytes: &[u8]) {
+    out.push_str(key);
+    out.push(' ');
+    write_hex(out, bytes);
+    out.push('\n');
+}
+
 fn write_role_keys(out: &mut String, t_key: &str, k_key: &str, role: &RoleKeys) {
     let _ = writeln!(out, "{t_key} {}", role.threshold);
     let _ = writeln!(out, "{k_key} {}", role.keys.len());
     for entry in &role.keys {
-        let _ = writeln!(out, "{} {}", entry.key_id, hex_encode(&entry.public_key));
+        write_hex_line(out, &entry.key_id, &entry.public_key);
     }
 }
 
@@ -305,22 +326,14 @@ pub fn parse_targets(bytes: &[u8]) -> Result<(Envelope<'_>, TargetsMetadata), Tr
     let env = parse_envelope(bytes, "targets", TARGETS_LIMIT)?;
     let mut lines = Lines::new("targets", env.payload);
     lines.exact("exact-trust-v1:targets")?;
-    let domain = lines.field("domain")?.to_string();
-    let channel = lines.field("channel")?.to_string();
-    if !valid_ident(&domain) || !valid_ident(&channel) {
-        return Err(malformed("targets", "invalid domain or channel"));
-    }
+    let (domain, channel) = lines.ident_pair("domain", "channel", "invalid domain or channel")?;
     let sequence = lines.u64_field("sequence")?;
     let issued_at = lines.u64_field("issued_at")?;
     let expires_at = lines.u64_field("expires_at")?;
     if expires_at <= issued_at {
         return Err(malformed("targets", "expires_at must exceed issued_at"));
     }
-    let target = lines.field("target")?.to_string();
-    let commit = lines.field("commit")?.to_string();
-    if !valid_ident(&target) || !valid_ident(&commit) {
-        return Err(malformed("targets", "invalid target or commit"));
-    }
+    let (target, commit) = lines.ident_pair("target", "commit", "invalid target or commit")?;
     let manifest_sha256 = lines.hex32_field("manifest_sha256")?;
     let manifest_bytes = lines.u64_field("manifest_bytes")?;
     let mut core_sha256 = None;
@@ -363,7 +376,15 @@ pub fn parse_targets(bytes: &[u8]) -> Result<(Envelope<'_>, TargetsMetadata), Tr
 }
 
 pub fn serialize_targets(meta: &TargetsMetadata) -> String {
-    let mut out = String::new();
+    let extra = usize::from(meta.core_sha256.is_some()) * 80
+        + usize::from(meta.qualification_sha256.is_some()) * 90;
+    let mut out = String::with_capacity(
+        260 + meta.domain.len()
+            + meta.channel.len()
+            + meta.target.len()
+            + meta.commit.len()
+            + extra,
+    );
     let _ = writeln!(out, "exact-trust-v1:targets");
     let _ = writeln!(out, "domain {}", meta.domain);
     let _ = writeln!(out, "channel {}", meta.channel);
@@ -372,13 +393,13 @@ pub fn serialize_targets(meta: &TargetsMetadata) -> String {
     let _ = writeln!(out, "expires_at {}", meta.expires_at);
     let _ = writeln!(out, "target {}", meta.target);
     let _ = writeln!(out, "commit {}", meta.commit);
-    let _ = writeln!(out, "manifest_sha256 {}", hex_encode(&meta.manifest_sha256));
+    write_hex_line(&mut out, "manifest_sha256", &meta.manifest_sha256);
     let _ = writeln!(out, "manifest_bytes {}", meta.manifest_bytes);
     if let Some(core) = meta.core_sha256 {
-        let _ = writeln!(out, "core_sha256 {}", hex_encode(&core));
+        write_hex_line(&mut out, "core_sha256", &core);
     }
     if let Some(qual) = meta.qualification_sha256 {
-        let _ = writeln!(out, "qualification_sha256 {}", hex_encode(&qual));
+        write_hex_line(&mut out, "qualification_sha256", &qual);
     }
     out.pop();
     out
@@ -388,11 +409,7 @@ pub fn parse_timestamp(bytes: &[u8]) -> Result<(Envelope<'_>, TimestampMetadata)
     let env = parse_envelope(bytes, "timestamp", TIMESTAMP_LIMIT)?;
     let mut lines = Lines::new("timestamp", env.payload);
     lines.exact("exact-trust-v1:timestamp")?;
-    let domain = lines.field("domain")?.to_string();
-    let channel = lines.field("channel")?.to_string();
-    if !valid_ident(&domain) || !valid_ident(&channel) {
-        return Err(malformed("timestamp", "invalid domain or channel"));
-    }
+    let (domain, channel) = lines.ident_pair("domain", "channel", "invalid domain or channel")?;
     let timestamp_seq = lines.u64_field("timestamp_seq")?;
     let issued_at = lines.u64_field("issued_at")?;
     let expires_at = lines.u64_field("expires_at")?;
@@ -417,7 +434,7 @@ pub fn parse_timestamp(bytes: &[u8]) -> Result<(Envelope<'_>, TimestampMetadata)
 }
 
 pub fn serialize_timestamp(meta: &TimestampMetadata) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(240 + meta.domain.len() + meta.channel.len());
     let _ = writeln!(out, "exact-trust-v1:timestamp");
     let _ = writeln!(out, "domain {}", meta.domain);
     let _ = writeln!(out, "channel {}", meta.channel);
@@ -425,7 +442,7 @@ pub fn serialize_timestamp(meta: &TimestampMetadata) -> String {
     let _ = writeln!(out, "issued_at {}", meta.issued_at);
     let _ = writeln!(out, "expires_at {}", meta.expires_at);
     let _ = writeln!(out, "targets_sequence {}", meta.targets_sequence);
-    let _ = writeln!(out, "targets_sha256 {}", hex_encode(&meta.targets_sha256));
-    out.pop();
+    out.push_str("targets_sha256 ");
+    write_hex(&mut out, &meta.targets_sha256);
     out
 }

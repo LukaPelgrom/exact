@@ -196,6 +196,30 @@ export function validateIdTokenClaims(
 }
 
 /**
+ * Refuses a refreshed ID token unless it repeats the `iss` and `sub` of `original`, the ID token
+ * of the login's original authentication, and its `aud` includes every audience of the original
+ * (OpenID Connect Core 1.0 §12.2).
+ */
+function assertRefreshedIdTokenMatches(original, refreshed) {
+  const first = decodeJwtPayload(original);
+  const next = decodeJwtPayload(refreshed);
+  if (next.iss !== first.iss) {
+    throw makeError("IssuerMismatch", "refreshed ID token iss claim differs from the original's");
+  }
+  if (next.sub !== first.sub) {
+    throw makeError("InvalidIdToken", "refreshed ID token sub claim differs from the original's");
+  }
+  const audiences = (claims) => [].concat(claims.aud ?? []);
+  const nextAudiences = audiences(next);
+  if (!audiences(first).every((audience) => nextAudiences.includes(audience))) {
+    throw makeError(
+      "InvalidIdToken",
+      "refreshed ID token aud claim lacks an audience of the original's"
+    );
+  }
+}
+
+/**
  * Refuses any destination whose origin no `net.fetch` grant admits; no request is made. Returns
  * the validated URL as an immutable string: the caller posts to it, never to an object a caller
  * could change after the check.
@@ -434,6 +458,10 @@ function createDefaultBrowserTransport(context, grants) {
       signal
     );
     const data = await untilAborted(resp.json(), signal);
+    return { ...tokenSet(data, issuer), returnedState, issuer };
+  }
+
+  function tokenSet(data, issuer) {
     const nowSecs = Math.floor(Date.now() / 1000);
     if (data.id_token != null) {
       validateIdTokenClaims(data.id_token, {
@@ -447,8 +475,6 @@ function createDefaultBrowserTransport(context, grants) {
       refreshToken: data.refresh_token ?? null,
       idToken: data.id_token ?? null,
       expiresAtSecs: nowSecs + Number(data.expires_in ?? 3600),
-      returnedState,
-      issuer,
     };
   }
 
@@ -485,7 +511,7 @@ function createDefaultBrowserTransport(context, grants) {
       }
     },
 
-    async refresh({ refreshToken }) {
+    async refresh({ issuer, refreshToken }) {
       if (typeof fetchFn !== "function" || !tokenEndpoint || !clientId) {
         throw makeError("Unavailable", "OAuth refresh endpoint or fetch is unavailable");
       }
@@ -495,14 +521,7 @@ function createDefaultBrowserTransport(context, grants) {
         { grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken },
         "RefreshFailed"
       );
-      const data = await resp.json();
-      const nowSecs = Math.floor(Date.now() / 1000);
-      return {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token ?? null,
-        idToken: data.id_token ?? null,
-        expiresAtSecs: nowSecs + Number(data.expires_in ?? 3600),
-      };
+      return tokenSet(await resp.json(), issuer);
     },
 
     async revoke({ token }) {
@@ -604,6 +623,9 @@ export function createOAuthSession(context = {}) {
   let accessToken = null;
   let refreshToken = null;
   let idToken = null;
+  // The ID token of this login's original authentication: sign-in's, or else the first one a
+  // refresh returned. Each refreshed ID token is compared with it.
+  let originalIdToken = null;
   let loginId = null;
   let rotationEpoch = 0;
   let authEpoch = 0;
@@ -702,6 +724,7 @@ export function createOAuthSession(context = {}) {
         accessToken = outcome.accessToken ?? null;
         refreshToken = outcome.refreshToken ?? null;
         idToken = outcome.idToken ?? null;
+        originalIdToken = idToken;
         loginId = generateRandomToken(cryptoObj);
         rotationEpoch += 1;
         return {
@@ -715,7 +738,11 @@ export function createOAuthSession(context = {}) {
       }
     },
 
-    /** Coalesces concurrent refresh calls onto a single rotating token exchange fenced by `authEpoch`. */
+    /**
+     * Coalesces concurrent refresh calls onto a single rotating token exchange fenced by
+     * `authEpoch`. A refreshed ID token that does not match the login's original one is refused
+     * and nothing from its response is stored.
+     */
     async refresh() {
       ensureAlive();
       if (inFlightRefresh) {
@@ -741,6 +768,9 @@ export function createOAuthSession(context = {}) {
           if (authEpoch !== capturedEpoch || activeRefreshFlightId !== flightId) {
             throw makeError("AuthEpochStale", "refresh superseded by signOut or new signIn");
           }
+          if (outcome.idToken && originalIdToken) {
+            assertRefreshedIdTokenMatches(originalIdToken, outcome.idToken);
+          }
           if (outcome.accessToken) {
             accessToken = outcome.accessToken;
           }
@@ -749,6 +779,7 @@ export function createOAuthSession(context = {}) {
           }
           if (outcome.idToken) {
             idToken = outcome.idToken;
+            originalIdToken = originalIdToken || outcome.idToken;
           }
           rotationEpoch += 1;
           return {
@@ -773,11 +804,12 @@ export function createOAuthSession(context = {}) {
       activeSignIn?.abort(superseded);
       transport.cancel?.(superseded);
       const currentIssuer = issuer;
-      const currentToken = refreshToken;
+      const currentToken = refreshToken || accessToken;
       const currentIdToken = idToken;
       accessToken = null;
       refreshToken = null;
       idToken = null;
+      originalIdToken = null;
       loginId = null;
       inFlightRefresh = null;
       activeRefreshFlightId = null;
@@ -931,6 +963,7 @@ export function createOAuthSession(context = {}) {
       accessToken = null;
       refreshToken = null;
       idToken = null;
+      originalIdToken = null;
       loginId = null;
       inFlightRefresh = null;
       activeRefreshFlightId = null;

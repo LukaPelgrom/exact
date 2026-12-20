@@ -9,7 +9,9 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,6 +25,7 @@ pub(super) struct Snapshot {
 pub(super) struct CheckerWork {
     pub(super) allow_ts_extensions: bool,
     pub(super) env_reads: BTreeSet<String>,
+    pub(super) storage: bool,
     pub(super) mounts: SourceMounts,
     bytes: u64,
     expands_types: bool,
@@ -50,7 +53,7 @@ impl Snapshot {
 }
 
 /// Stage only the entry module, its transitively reachable modules and assets,
-/// and the `package.json` metadata needed to resolve them (LLP 1184).
+/// and the `package.json` metadata needed to resolve them (LLP 1172.005 E17).
 pub fn copy(req: &BuildRequest<'_>) -> Result<Snapshot, BuildError> {
     stage(req.app_dir, req.entry_file, req.dep_root, None, None)
 }
@@ -58,40 +61,68 @@ pub fn copy(req: &BuildRequest<'_>) -> Result<Snapshot, BuildError> {
 /// Bind a whole package on the first probe. A missing subpath in a nearer
 /// installation must never pull individual files from a different version.
 #[derive(Default)]
-pub(super) struct PackageRoots(BTreeMap<PathBuf, PathBuf>);
+pub(super) struct PackageRoots {
+    unscoped: HashMap<OsString, PathBuf>,
+    scoped: HashMap<OsString, HashMap<OsString, PathBuf>>,
+}
 
 impl PackageRoots {
-    fn package(rel: &Path) -> Option<PathBuf> {
+    fn package_parts(rel: &Path) -> Option<(&OsStr, Option<&OsStr>)> {
         let mut parts = rel.strip_prefix("node_modules").ok()?.components();
         let Component::Normal(first) = parts.next()? else {
             return None;
         };
-        let mut package = PathBuf::from(first);
-        if first.to_string_lossy().starts_with('@') {
+        if first.as_encoded_bytes().starts_with(b"@") {
             let Component::Normal(name) = parts.next()? else {
                 return None;
             };
-            package.push(name);
+            Some((first, Some(name)))
+        } else {
+            Some((first, None))
         }
-        Some(package)
     }
 
     fn select(&mut self, app: &Path, rel: &Path, probes: &mut Option<&mut BTreeSet<PathBuf>>) {
-        let Some(package) = Self::package(rel) else {
+        let Some((first, second)) = Self::package_parts(rel) else {
             return;
         };
-        if self.0.contains_key(&package) {
+        let already = match second {
+            None => self.unscoped.contains_key(first),
+            Some(name) => self
+                .scoped
+                .get(first)
+                .is_some_and(|inner| inner.contains_key(name)),
+        };
+        if already {
             return;
         }
+        let mut candidate = PathBuf::new();
         for ancestor in app.ancestors() {
-            let modules = ancestor.join("node_modules");
-            let candidate = modules.join(&package);
+            candidate.clear();
+            candidate.push(ancestor);
+            candidate.push("node_modules");
+            candidate.push(first);
+            if let Some(name) = second {
+                candidate.push(name);
+            }
             if let Some(paths) = probes {
-                paths.insert(candidate.clone());
+                if !paths.contains(&candidate) {
+                    paths.insert(candidate.clone());
+                }
             }
             if candidate.is_dir() {
-                if let Ok(root) = modules.canonicalize() {
-                    self.0.insert(package, root);
+                if let Ok(root) = ancestor.join("node_modules").canonicalize() {
+                    match second {
+                        None => {
+                            self.unscoped.insert(first.to_os_string(), root);
+                        }
+                        Some(name) => {
+                            self.scoped
+                                .entry(first.to_os_string())
+                                .or_default()
+                                .insert(name.to_os_string(), root);
+                        }
+                    }
                 }
                 break;
             }
@@ -99,7 +130,15 @@ impl PackageRoots {
     }
 
     pub(super) fn root(&self, rel: &Path) -> Option<&Path> {
-        self.0.get(&Self::package(rel)?).map(PathBuf::as_path)
+        let (first, second) = Self::package_parts(rel)?;
+        match second {
+            None => self.unscoped.get(first).map(PathBuf::as_path),
+            Some(name) => self
+                .scoped
+                .get(first)
+                .and_then(|inner| inner.get(name))
+                .map(PathBuf::as_path),
+        }
     }
 }
 
@@ -158,7 +197,9 @@ pub(super) fn stage(
         dep_root,
         roots,
         stage: stage.path().to_path_buf(),
-        staged: BTreeSet::new(),
+        staged: HashSet::new(),
+        checked_pkg_dirs: HashSet::new(),
+        json_cache: HashMap::new(),
         locals: BTreeMap::new(),
         work: CheckerWork {
             mounts,
@@ -166,6 +207,8 @@ pub(super) fn stage(
         },
         queue: VecDeque::new(),
         probes,
+        arena: Allocator::default(),
+        probe_buf: PathBuf::new(),
     };
 
     let entry_rel = normalize_relative(Path::new(entry))
@@ -197,62 +240,87 @@ struct Stager<'a> {
     dep_root: Option<PathBuf>,
     roots: Option<&'a mut PackageRoots>,
     stage: PathBuf,
-    staged: BTreeSet<PathBuf>,
+    staged: HashSet<PathBuf>,
+    checked_pkg_dirs: HashSet<PathBuf>,
+    json_cache: HashMap<PathBuf, Option<Value>>,
     locals: BTreeMap<String, bool>,
     work: CheckerWork,
     queue: VecDeque<(PathBuf, ModuleRefs)>,
     probes: Option<&'a mut BTreeSet<PathBuf>>,
+    arena: Allocator,
+    probe_buf: PathBuf,
 }
 
 impl Stager<'_> {
-    fn source_location(&self, rel: &Path) -> Option<(PathBuf, &Path)> {
+    fn resolve_source_into(&self, rel: &Path, out: &mut PathBuf) -> Option<&Path> {
+        out.clear();
         let mut comps = rel.components();
         let first = comps.next()?;
         if first.as_os_str() == "node_modules" {
             if let Some(roots) = &self.roots {
-                let root = roots.root(rel)?;
-                return Some((root.join(comps.as_path()), root));
+                let modules = roots.root(rel)?;
+                // Local packages can link back into the app. Hoisting grants access
+                // only to the selected node_modules directory in an ancestor.
+                let root = if modules.starts_with(&self.app) {
+                    self.app.as_path()
+                } else {
+                    modules
+                };
+                out.push(modules);
+                out.push(comps.as_path());
+                return Some(root);
             }
             if let Some(dep_root) = &self.dep_root {
-                return Some((dep_root.join(comps.as_path()), dep_root.as_path()));
+                out.push(dep_root);
+                out.push(comps.as_path());
+                return Some(dep_root.as_path());
             }
         }
         if is_reserved_top_level(rel) {
             return None;
         }
-        if let Some(mounted) = self.work.mounts.resolve(rel) {
-            return Some(mounted);
+        if let Some(root) = self.work.mounts.resolve_into(rel, out) {
+            return Some(root);
         }
-        Some((self.app.join(rel), self.app.as_path()))
+        out.push(&self.app);
+        out.push(rel);
+        Some(self.app.as_path())
     }
 
-    fn probe(&mut self, rel: &Path) -> Option<PathBuf> {
+    fn probe_into(&mut self, rel: &Path) -> bool {
         if let Some(roots) = &mut self.roots {
             roots.select(&self.app, rel, &mut self.probes);
         }
-        let (src, _) = self.source_location(rel)?;
-        if let Some(paths) = &mut self.probes {
-            paths.insert(src.clone());
+        let mut buf = std::mem::take(&mut self.probe_buf);
+        let found = self.resolve_source_into(rel, &mut buf).is_some();
+        if found {
+            if let Some(paths) = &mut self.probes {
+                if !paths.contains(&buf) {
+                    paths.insert(buf.clone());
+                }
+            }
         }
-        Some(src)
+        self.probe_buf = buf;
+        found
     }
 
     /// Check whether `rel` is a file (or a symlink that does not target a directory).
     fn is_existing_file(&mut self, rel: &Path) -> bool {
-        let Some(src) = self.probe(rel) else {
+        if !self.probe_into(rel) {
             return false;
-        };
-        match fs::metadata(&src) {
+        }
+        match fs::metadata(&self.probe_buf) {
             Ok(meta) => meta.file_type().is_file(),
-            Err(_) => fs::symlink_metadata(&src).is_ok_and(|meta| meta.file_type().is_symlink()),
+            Err(_) => fs::symlink_metadata(&self.probe_buf)
+                .is_ok_and(|meta| meta.file_type().is_symlink()),
         }
     }
 
     fn is_existing_dir(&mut self, rel: &Path) -> bool {
-        let Some(src) = self.probe(rel) else {
+        if !self.probe_into(rel) {
             return false;
-        };
-        fs::metadata(&src).is_ok_and(|meta| meta.file_type().is_dir())
+        }
+        fs::metadata(&self.probe_buf).is_ok_and(|meta| meta.file_type().is_dir())
     }
 
     fn stage_app_package_jsons(&mut self, entry_rel: &Path) -> Result<(), BuildError> {
@@ -301,7 +369,8 @@ impl Stager<'_> {
     /// stripping input `sourceMappingURL` directives on JS/TS sources.
     /// Queue only the references, so resolving a module never reopens its staged copy.
     fn stage_file(&mut self, rel: &Path) -> Result<Option<ModuleRefs>, BuildError> {
-        let Some((source, root)) = self.source_location(rel) else {
+        let mut source = PathBuf::new();
+        let Some(root) = self.resolve_source_into(rel, &mut source) else {
             return Err(bundle_error(format!(
                 "input {:?} is outside the staged sources",
                 rel.display()
@@ -327,7 +396,8 @@ impl Stager<'_> {
         }
         if let Ok(source_type) = SourceType::from_path(&dest) {
             let text = fs::read_to_string(&canonical)?;
-            let (cleaned, refs) = scan_module(text, source_type)?;
+            self.arena.reset();
+            let (cleaned, refs) = scan_module(&self.arena, text, source_type)?;
             fs::write(&dest, &cleaned)?;
             self.work.account(cleaned.len());
             self.work.expands_types |= refs.expands_types;
@@ -343,6 +413,7 @@ impl Stager<'_> {
         while let Some((rel, refs)) = self.queue.pop_front() {
             if !rel.starts_with("node_modules") {
                 self.work.env_reads.extend(refs.env_reads);
+                self.work.storage |= refs.storage;
             }
             let dir = rel.parent().unwrap_or_else(|| Path::new(""));
             for path_ref in refs.reference_paths {
@@ -391,11 +462,15 @@ impl Stager<'_> {
 
     fn stage_enclosing_package_jsons(&mut self, rel: &Path) -> Result<(), BuildError> {
         let mut cur = rel.parent();
+        let mut pkg = PathBuf::new();
         while let Some(dir) = cur {
-            if dir.as_os_str().is_empty() {
+            if dir.as_os_str().is_empty() || self.checked_pkg_dirs.contains(dir) {
                 break;
             }
-            let pkg = dir.join("package.json");
+            self.checked_pkg_dirs.insert(dir.to_path_buf());
+            pkg.clear();
+            pkg.push(dir);
+            pkg.push("package.json");
             if self.is_existing_file(&pkg) {
                 self.stage_file_raw(&pkg)?;
             }
@@ -405,19 +480,45 @@ impl Stager<'_> {
     }
 
     fn stage_candidates_for_path(&mut self, base: &Path) -> Result<(), BuildError> {
-        for candidate in module_file_candidates(base) {
-            if self.is_existing_file(&candidate) {
-                self.enqueue_file(&candidate)?;
+        if self.is_existing_file(base) {
+            self.enqueue_file(base)?;
+        }
+        let raw = base.to_string_lossy();
+        let mut cand = String::with_capacity(raw.len() + 8);
+        cand.push_str(&raw);
+        let base_len = cand.len();
+        for ext in SOURCE_EXTENSIONS {
+            cand.truncate(base_len);
+            cand.push_str(ext);
+            let p = Path::new(&cand);
+            if self.is_existing_file(p) {
+                self.enqueue_file(p)?;
+            }
+        }
+        for (from, replacements) in ESM_EXT_SUBSTITUTIONS {
+            if let Some(stem) = raw.strip_suffix(from) {
+                let stem_len = stem.len();
+                for ext in *replacements {
+                    cand.truncate(stem_len);
+                    cand.push_str(ext);
+                    let p = Path::new(&cand);
+                    if self.is_existing_file(p) {
+                        self.enqueue_file(p)?;
+                    }
+                }
             }
         }
         if self.is_existing_dir(base) {
-            let pkg_json = base.join("package.json");
-            if self.is_existing_file(&pkg_json) {
+            let mut idx_buf = base.to_path_buf();
+            idx_buf.push("package.json");
+            if self.is_existing_file(&idx_buf) {
+                let pkg_json = idx_buf.clone();
                 self.stage_package_manifest_targets(base, &pkg_json, None)?;
             }
-            for index in directory_index_candidates(base) {
-                if self.is_existing_file(&index) {
-                    self.enqueue_file(&index)?;
+            for name in DIRECTORY_INDEX_NAMES {
+                idx_buf.set_file_name(name);
+                if self.is_existing_file(&idx_buf) {
+                    self.enqueue_file(&idx_buf)?;
                 }
             }
         }
@@ -426,18 +527,24 @@ impl Stager<'_> {
 
     fn resolve_package_import(&mut self, from_dir: &Path, spec: &str) -> Result<(), BuildError> {
         let mut dir = Some(from_dir);
+        let mut pkg_json = PathBuf::new();
         while let Some(cur) = dir {
-            let pkg_json = cur.join("package.json");
+            pkg_json.clear();
+            pkg_json.push(cur);
+            pkg_json.push("package.json");
             if self.is_existing_file(&pkg_json) {
                 self.stage_file_raw(&pkg_json)?;
-                if let Some(json) = self.read_json(&pkg_json) {
-                    if let Some(imports) = json.get("imports").and_then(Value::as_object) {
-                        for target in collect_subpath_map_targets(imports, spec) {
-                            if target.starts_with('.') {
-                                self.resolve_relative(cur, &target)?;
-                            } else {
-                                self.resolve_bare_specifier(cur, &target, false)?;
-                            }
+                let targets = self.read_json(&pkg_json).and_then(|json| {
+                    json.get("imports")
+                        .and_then(Value::as_object)
+                        .map(|imports| collect_subpath_map_targets(imports, spec))
+                });
+                if let Some(targets) = targets {
+                    for target in targets {
+                        if target.starts_with('.') {
+                            self.resolve_relative(cur, &target)?;
+                        } else {
+                            self.resolve_bare_specifier(cur, &target, false)?;
                         }
                     }
                 }
@@ -464,37 +571,44 @@ impl Stager<'_> {
         }
 
         // Walk ancestor `node_modules` directories from `from_dir` up to stage root.
-        let mut search_dirs = Vec::new();
+        let mut dir_buf = PathBuf::new();
         let mut cur = Some(from_dir);
-        while let Some(dir) = cur {
-            search_dirs.push(dir.to_path_buf());
-            if dir.as_os_str().is_empty() {
-                break;
-            }
-            cur = dir.parent();
-        }
-
-        for ancestor in &search_dirs {
-            let pkg_dir = ancestor.join("node_modules").join(pkg_name);
-            if self.is_existing_dir(&pkg_dir) {
+        while let Some(ancestor) = cur {
+            dir_buf.clear();
+            dir_buf.push(ancestor);
+            dir_buf.push("node_modules");
+            dir_buf.push(pkg_name);
+            if self.is_existing_dir(&dir_buf) {
+                let pkg_dir = dir_buf.clone();
                 self.stage_package_entry(&pkg_dir, subpath)?;
                 break;
             }
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            cur = ancestor.parent();
         }
 
         // Look up `@types/<mangled>` for type checking when a bare package is imported
         // or referenced via `/// <reference types="..." />`.
-        let types_name = types_package_name(pkg_name);
         if types_only || !pkg_name.starts_with("@types/") {
-            for ancestor in &search_dirs {
-                let types_dir = ancestor
-                    .join("node_modules")
-                    .join("@types")
-                    .join(&types_name);
-                if self.is_existing_dir(&types_dir) {
+            let types_name = types_package_name(pkg_name);
+            let mut cur = Some(from_dir);
+            while let Some(ancestor) = cur {
+                dir_buf.clear();
+                dir_buf.push(ancestor);
+                dir_buf.push("node_modules");
+                dir_buf.push("@types");
+                dir_buf.push(types_name.as_ref());
+                if self.is_existing_dir(&dir_buf) {
+                    let types_dir = dir_buf.clone();
                     self.stage_package_entry(&types_dir, subpath)?;
                     break;
                 }
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                cur = ancestor.parent();
             }
         }
         Ok(())
@@ -519,9 +633,12 @@ impl Stager<'_> {
                     }
                 }
                 None => {
-                    for index in directory_index_candidates(pkg_dir) {
-                        if self.is_existing_file(&index) {
-                            self.enqueue_file(&index)?;
+                    let mut idx_buf = pkg_dir.to_path_buf();
+                    idx_buf.push("index.ts");
+                    for name in DIRECTORY_INDEX_NAMES {
+                        idx_buf.set_file_name(name);
+                        if self.is_existing_file(&idx_buf) {
+                            self.enqueue_file(&idx_buf)?;
                         }
                     }
                 }
@@ -537,35 +654,38 @@ impl Stager<'_> {
         subpath: Option<&str>,
     ) -> Result<bool, BuildError> {
         self.stage_file_raw(pkg_json)?;
-        let Some(json) = self.read_json(pkg_json) else {
-            return Ok(false);
-        };
-        let mut targets = Vec::new();
-        if let Some(exports) = json.get("exports") {
-            let key = match subpath {
-                Some(sub) => format!("./{sub}"),
-                None => ".".to_owned(),
+        let targets = {
+            let Some(json) = self.read_json(pkg_json) else {
+                return Ok(false);
             };
-            targets.extend(collect_exports_targets(exports, &key));
-        }
-        if subpath.is_none() {
-            for field in ["module", "main", "types", "typings", "browser"] {
-                match json.get(field) {
-                    Some(Value::String(s)) => targets.push(s.clone()),
-                    Some(Value::Object(map)) if field == "browser" => {
-                        for val in map.values() {
-                            if let Some(s) = val.as_str() {
-                                targets.push(s.to_owned());
+            let mut targets = Vec::new();
+            if let Some(exports) = json.get("exports") {
+                let key = match subpath {
+                    Some(sub) => Cow::Owned(format!("./{sub}")),
+                    None => Cow::Borrowed("."),
+                };
+                targets.extend(collect_exports_targets(exports, &key));
+            }
+            if subpath.is_none() {
+                for field in ["module", "main", "types", "typings", "browser"] {
+                    match json.get(field) {
+                        Some(Value::String(s)) => targets.push(s.clone()),
+                        Some(Value::Object(map)) if field == "browser" => {
+                            for val in map.values() {
+                                if let Some(s) = val.as_str() {
+                                    targets.push(s.to_owned());
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        if let Some(types_versions) = json.get("typesVersions") {
-            targets.extend(collect_types_versions_targets(types_versions, subpath));
-        }
+            if let Some(types_versions) = json.get("typesVersions") {
+                targets.extend(collect_types_versions_targets(types_versions, subpath));
+            }
+            targets
+        };
         let mut staged_any = false;
         for target in targets {
             let cleaned = target.trim_start_matches("./");
@@ -580,10 +700,15 @@ impl Stager<'_> {
         Ok(staged_any)
     }
 
-    fn read_json(&self, rel: &Path) -> Option<Value> {
-        let dest = self.stage.join(rel);
-        let text = fs::read_to_string(dest).ok()?;
-        serde_json::from_str(&text).ok()
+    fn read_json(&mut self, rel: &Path) -> Option<&Value> {
+        if !self.json_cache.contains_key(rel) {
+            let dest = self.stage.join(rel);
+            let parsed = fs::read_to_string(dest)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+            self.json_cache.insert(rel.to_path_buf(), parsed);
+        }
+        self.json_cache.get(rel).and_then(Option::as_ref)
     }
 }
 
@@ -623,6 +748,11 @@ impl SourceMounts {
         };
         let json: Value = serde_json::from_slice(&bytes)
             .map_err(|e| bundle_error(format!("repair app.json: {e}")))?;
+        if json["env"].as_array().is_some_and(|keys| !keys.is_empty()) {
+            if let Some(paths) = &mut probes {
+                paths.extend([".env.local", ".env"].map(|file| app.join(file)));
+            }
+        }
         let Some(sources) = json.pointer("/typescript/sources") else {
             return Ok(Self::default());
         };
@@ -667,9 +797,20 @@ impl SourceMounts {
     }
 
     pub(super) fn resolve(&self, rel: &Path) -> Option<(PathBuf, &Path)> {
+        let mut path = PathBuf::new();
+        let root = self.resolve_into(rel, &mut path)?;
+        Some((path, root))
+    }
+
+    fn resolve_into(&self, rel: &Path, out: &mut PathBuf) -> Option<&Path> {
+        if self.0.is_empty() {
+            return None;
+        }
         let mut parts = rel.components();
         let root = self.0.get(parts.next()?.as_os_str().to_str()?)?;
-        Some((root.join(parts.as_path()), root))
+        out.push(root);
+        out.push(parts.as_path());
+        Some(root)
     }
 }
 
@@ -688,25 +829,20 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 fn normalize_relative(path: &Path) -> Option<PathBuf> {
-    let mut parts = Vec::new();
+    let mut out = PathBuf::with_capacity(path.as_os_str().len());
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(part) => parts.push(part),
+            Component::Normal(part) => out.push(part),
             Component::ParentDir => {
-                parts.pop()?;
+                if !out.pop() {
+                    return None;
+                }
             }
             Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for part in parts {
-        out.push(part);
-    }
-    Some(out)
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 fn strip_query_and_fragment(spec: &str) -> &str {
@@ -736,11 +872,11 @@ fn split_package_specifier(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn types_package_name(pkg_name: &str) -> String {
+fn types_package_name(pkg_name: &str) -> Cow<'_, str> {
     if let Some(rest) = pkg_name.strip_prefix('@') {
-        rest.replace('/', "__")
+        Cow::Owned(rest.replace('/', "__"))
     } else {
-        pkg_name.to_owned()
+        Cow::Borrowed(pkg_name)
     }
 }
 
@@ -749,50 +885,29 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     ".json",
 ];
 
-fn module_file_candidates(base: &Path) -> Vec<PathBuf> {
-    let mut out = vec![base.to_path_buf()];
-    let raw = base.to_string_lossy();
-    for ext in SOURCE_EXTENSIONS {
-        out.push(PathBuf::from(format!("{raw}{ext}")));
-    }
-    // TypeScript ESM extension substitution: `./foo.js` -> `./foo.ts`, `./foo.tsx`, `./foo.d.ts`,
-    // `./foo.mjs` -> `./foo.mts`/`./foo.d.mts`, `./foo.cjs` -> `./foo.cts`/`./foo.d.cts`.
-    for (from, replacements) in [
-        (".js", &[".ts", ".tsx", ".d.ts"][..]),
-        (".jsx", &[".tsx", ".ts", ".d.ts"][..]),
-        (".mjs", &[".mts", ".d.mts", ".d.ts"][..]),
-        (".cjs", &[".cts", ".d.cts", ".d.ts"][..]),
-        (".d.ts", &[".js", ".mjs", ".cjs"][..]),
-        (".d.mts", &[".mjs"][..]),
-        (".d.cts", &[".cjs"][..]),
-    ] {
-        if let Some(stem) = raw.strip_suffix(from) {
-            for ext in replacements {
-                out.push(PathBuf::from(format!("{stem}{ext}")));
-            }
-        }
-    }
-    out
-}
+const ESM_EXT_SUBSTITUTIONS: &[(&str, &[&str])] = &[
+    (".js", &[".ts", ".tsx", ".d.ts"]),
+    (".jsx", &[".tsx", ".ts", ".d.ts"]),
+    (".mjs", &[".mts", ".d.mts", ".d.ts"]),
+    (".cjs", &[".cts", ".d.cts", ".d.ts"]),
+    (".d.ts", &[".js", ".mjs", ".cjs"]),
+    (".d.mts", &[".mjs"]),
+    (".d.cts", &[".cjs"]),
+];
 
-fn directory_index_candidates(dir: &Path) -> Vec<PathBuf> {
-    [
-        "index.ts",
-        "index.tsx",
-        "index.mts",
-        "index.cts",
-        "index.d.ts",
-        "index.d.mts",
-        "index.d.cts",
-        "index.js",
-        "index.jsx",
-        "index.mjs",
-        "index.cjs",
-    ]
-    .into_iter()
-    .map(|name| dir.join(name))
-    .collect()
-}
+const DIRECTORY_INDEX_NAMES: &[&str] = &[
+    "index.ts",
+    "index.tsx",
+    "index.mts",
+    "index.cts",
+    "index.d.ts",
+    "index.d.mts",
+    "index.d.cts",
+    "index.js",
+    "index.jsx",
+    "index.mjs",
+    "index.cjs",
+];
 
 fn collect_exports_targets(exports: &Value, key: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -896,6 +1011,7 @@ fn collect_types_versions_targets(types_versions: &Value, subpath: Option<&str>)
 struct ModuleRefs {
     expands_types: bool,
     env_reads: BTreeSet<String>,
+    storage: bool,
     specifiers: Vec<String>,
     runtime_locals: BTreeSet<String>,
     reference_paths: Vec<String>,
@@ -925,18 +1041,40 @@ impl<'a> Visit<'a> for ModuleRefs {
         walk::walk_ts_type(self, it);
     }
 
-    fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'a>) {
-        if let Expression::StaticMemberExpression(env) = &it.object {
-            if env.property.name == "env" && matches!(env.object, Expression::ImportMeta(_)) {
-                self.env_reads.insert(it.property.name.to_string());
-                return;
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        // Assignment targets skip this visitor. Deletion also needs a reference,
+        // so visit the target's children without accepting it as a read.
+        if let Expression::UnaryExpression(unary) = expr {
+            if unary.operator.is_delete() {
+                return walk::walk_expression(self, unary.argument.get_inner_expression());
             }
         }
-        if it.property.name == "env" && matches!(it.object, Expression::ImportMeta(_)) {
-            // A bare env object cannot be replaced by a public literal.
+        if let Expression::StaticMemberExpression(read) = expr {
+            if let Expression::StaticMemberExpression(env) = &read.object {
+                if !read.optional
+                    && !env.optional
+                    && env.property.name == "env"
+                    && matches!(env.object, Expression::ImportMeta(_))
+                {
+                    self.env_reads.insert(read.property.name.to_string());
+                    return;
+                }
+            }
+            if read.property.name == "storage" && matches!(read.object, Expression::ImportMeta(_)) {
+                self.storage = true;
+            }
+        }
+        if expr.as_member_expression().is_some_and(|member| {
+            matches!(
+                member.object().get_inner_expression(),
+                Expression::ImportMeta(_)
+            ) && member
+                .static_property_name()
+                .is_some_and(|name| name == "env")
+        }) {
             self.env_reads.insert(String::new());
         }
-        walk::walk_static_member_expression(self, it);
+        walk::walk_expression(self, expr);
     }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
@@ -998,9 +1136,12 @@ impl<'a> Visit<'a> for ModuleRefs {
     }
 }
 
-fn scan_module(mut text: String, ty: SourceType) -> Result<(String, ModuleRefs), BuildError> {
-    let arena = Allocator::default();
-    let parsed = Parser::new(&arena, &text, ty).parse();
+fn scan_module(
+    arena: &Allocator,
+    mut text: String,
+    ty: SourceType,
+) -> Result<(String, ModuleRefs), BuildError> {
+    let parsed = Parser::new(arena, &text, ty).parse();
     let strip_map = text.contains("sourceMappingURL");
     if strip_map && !parsed.diagnostics.is_empty() {
         return Err(bundle_error(

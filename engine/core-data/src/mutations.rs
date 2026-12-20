@@ -1,8 +1,5 @@
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use exact_plan::{MutationMode, SlotsId};
 
@@ -29,7 +26,7 @@ impl Send {
 /// assembled) and its number among all sends.
 #[derive(Clone)]
 #[cfg_attr(debug_assertions, derive(Debug))]
-struct Pending {
+pub(crate) struct Pending {
     source: exact_plan::StrId,
     fetch: Option<usize>,
     work: Result<Work, Failure>,
@@ -40,38 +37,121 @@ struct Pending {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Due {
     Then(usize),
+    Completion(usize, exact_plan::ActionsId),
     Queue(usize),
     Timer(usize),
     Poll(usize),
     LiveTime,
 }
 
+impl Due {
+    pub fn is_mutation(self) -> bool {
+        matches!(self, Self::Then(_) | Self::Completion(..) | Self::Queue(_))
+    }
+
+    pub fn action(self, plan: &Plan) -> Option<exact_plan::ActionsId> {
+        match self {
+            Self::Then(i) => plan.mutations[i].then,
+            Self::Completion(_, id) => Some(id),
+            Self::Timer(i) => Some(plan.timers[i].action),
+            _ => None,
+        }
+    }
+}
+
 /// Only the host-send root includes the call encoder in a product.
 #[inline(never)]
 fn host_call(target: &str, source: &str, args: Vec<Value>) -> Work {
     Work::Call(Call {
+        forced: false,
         target: target.into(),
         source: source.into(),
-        args: Value::list(args).to_bytes(),
+        args: encode_list(&args),
     })
+}
+
+// F is zero in a product without failure arms. Such a mutation keeps just
+// the original answer bit, including in the staged copy of its row.
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+struct Completion {
+    seq: u64,
+    action: exact_plan::ActionsId,
+    error: Option<Value>,
+}
+
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+struct Completions<const F: usize>([VecDeque<Completion>; F]);
+
+impl<const F: usize> Default for Completions<F> {
+    fn default() -> Self {
+        Self(core::array::from_fn(|_| VecDeque::new()))
+    }
 }
 
 #[derive(Clone, Default)]
 #[cfg_attr(debug_assertions, derive(Debug))]
-pub(crate) struct Mutation {
-    active: Vec<(Capability, u64)>,
-    waiting: VecDeque<Rc<Pending>>,
-    follow: bool,
-    armed: Option<(u64, Due)>,
-    deferred: bool,
+pub(crate) struct Mutation<const F: usize> {
+    pub(crate) active: Vec<(Capability, u64)>,
+    pub(crate) waiting: VecDeque<Rc<Pending>>,
+    pub(crate) follow: bool,
+    completions: Completions<F>,
+    pub(crate) armed: Option<(u64, Due)>,
+    pub(crate) deferred: bool,
     concluded: u64,
     failure: Option<Failure>,
 }
 
-impl Mutation {
-    /// A send concluded: a newer conclusion stands in parallel mode, any in the others.
-    fn conclude(&mut self, parallel: bool, seq: u64, failure: Option<Failure>) -> bool {
-        let newest = !parallel || seq >= self.concluded;
+impl<const F: usize> Mutation<F> {
+    fn compact_idle(&mut self) {
+        if self.active.is_empty() && self.active.capacity() > 8 {
+            self.active = Vec::new();
+        }
+        if self.waiting.is_empty() && self.waiting.capacity() > 8 {
+            self.waiting = VecDeque::new();
+        }
+        if let Some(q) = self
+            .completions
+            .0
+            .first_mut()
+            .filter(|q| q.is_empty() && q.capacity() > 8)
+        {
+            *q = VecDeque::new();
+        }
+    }
+
+    fn front(&self) -> Option<&Completion> {
+        self.completions.0.first()?.front()
+    }
+
+    pub(super) fn next_failure(&self) -> Option<&Value> {
+        self.front()?.error.as_ref()
+    }
+
+    pub(crate) fn take_sequence(&mut self, cap: Capability) -> Option<u64> {
+        let index = self.active.iter().position(|(live, _)| *live == cap)?;
+        Some(self.active.remove(index).1)
+    }
+
+    // Each accepted failure gets its own action. In parallel mode only the
+    // highest send number publishes its result to the shared status cells.
+    fn conclude(&mut self, plan: &Plan, index: usize, seq: u64, failure: Option<Failure>) -> bool {
+        let row = &plan.mutations[index];
+        if let Some(queue) = self.completions.0.first_mut() {
+            if let Some(failed) = plan.failure_action(index) {
+                if let Some(action) = failure.as_ref().map(|_| failed).or(row.then) {
+                    queue.push_back(Completion {
+                        seq,
+                        action,
+                        error: failure.as_ref().map(|e| e.report().clone()),
+                    });
+                    self.follow = true;
+                }
+            }
+        }
+        self.follow |= failure.is_none() && row.then.is_some();
+        let newest = row.mode != MutationMode::Parallel || seq >= self.concluded;
         if newest {
             self.concluded = seq;
             self.failure = failure;
@@ -83,44 +163,48 @@ impl Mutation {
     pub(crate) fn canonical_encode(&self, ticket_map: &mut BTreeMap<u64, u64>, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.active.len() as u64).to_le_bytes());
         for (cap, _) in &self.active {
-            let next = ticket_map.len() as u64;
-            let mapped = *ticket_map.entry(cap.ticket()).or_insert(next);
-            out.extend_from_slice(&mapped.to_le_bytes());
+            push_ticket(ticket_map, cap.ticket(), out);
         }
         out.extend_from_slice(&(self.waiting.len() as u64).to_le_bytes());
         for pending in &self.waiting {
             out.extend_from_slice(&pending.source.0.to_le_bytes());
             out.push(u8::from(pending.work.is_ok()));
         }
-        out.push(u8::from(self.follow));
+        if let Some(queue) = self.completions.0.first().filter(|q| !q.is_empty()) {
+            out.push(2);
+            out.extend_from_slice(&(queue.len() as u64).to_le_bytes());
+            for Completion { seq, error, .. } in queue {
+                out.push(u8::from(*seq == self.concluded));
+                out.extend_from_slice(&error.as_ref().unwrap_or(&Value::NONE).to_bytes());
+            }
+        } else {
+            out.push(u8::from(self.follow));
+        }
         out.push(u8::from(self.armed.is_some()));
         out.push(u8::from(self.deferred));
-        match &self.failure {
-            None => out.push(0),
-            Some(f) => {
-                out.push(1);
-                let bytes = f.report().to_bytes();
-                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                out.extend_from_slice(&bytes);
-            }
-        }
+        push_opt_bytes(
+            out,
+            self.failure
+                .as_ref()
+                .map(|f| f.report().to_bytes())
+                .as_deref(),
+        );
     }
 }
 
 #[derive(Default)]
-pub struct MutationChanges {
-    rows: BTreeMap<usize, Mutation>,
+pub struct MutationChanges<const F: usize> {
+    rows: BTreeMap<usize, Mutation<F>>,
     opens: Vec<(usize, Pending)>,
     opening: BTreeMap<usize, usize>,
     drops: Vec<Capability>,
     refresh_writers: BTreeMap<usize, usize>,
-    assigned: BTreeSet<usize>,
     sent: u64,
     pub value: Option<(SlotsId, Value)>,
     pub refresh: Vec<usize>,
 }
 
-impl MutationChanges {
+impl<const F: usize> MutationChanges<F> {
     pub fn flags(&self) -> impl Iterator<Item = (usize, bool, Option<Failure>)> + '_ {
         self.rows.iter().map(|(&i, row)| {
             (
@@ -135,7 +219,7 @@ impl MutationChanges {
     /// failure reconciles only targets whose last writer has gone.
     fn adjust_refreshes<const S: bool, const C: bool, const M: bool, const P: bool>(
         &mut self,
-        data: &Data<S, C, M, P>,
+        data: &Data<S, C, M, P, F>,
         plan: &Plan,
         index: usize,
         delta: isize,
@@ -160,54 +244,46 @@ impl MutationChanges {
     }
 }
 
-impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED: bool>
-    Data<SENDS, CALLS, MEMBERS, PAGINATED>
+impl<
+        const SENDS: bool,
+        const CALLS: bool,
+        const MEMBERS: bool,
+        const PAGINATED: bool,
+        const F: usize,
+    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F>
 {
+    fn staged<'r>(
+        &self,
+        rows: &'r mut BTreeMap<usize, Mutation<F>>,
+        index: usize,
+    ) -> &'r mut Mutation<F> {
+        rows.entry(index)
+            .or_insert_with(|| self.mutations[index].clone())
+    }
+
     fn refresh_count(&self, resource: usize) -> usize {
         #[cfg(all(test, debug_assertions))]
         self.refresh_reads.set(self.refresh_reads.get() + 1);
         self.refresh_writers[resource]
     }
 
-    /// Removes a spent send and returns its number.
-    pub(crate) fn remove_mutation(&mut self, index: usize, cap: Capability) -> u64 {
-        let active = &mut self.mutations[index].active;
-        let seq = active
-            .iter()
-            .find(|(live, _)| *live == cap)
-            .map_or(0, |a| a.1);
-        active.retain(|(live, _)| *live != cap);
-        seq
-    }
-
-    pub(crate) fn due(&self) -> Option<(f64, Due)> {
-        let (at, due) = self.due.first()?;
-        Some((f64::from_bits(at), due))
-    }
-
-    pub(crate) fn defer(&mut self, index: usize, deferred: bool) -> bool {
+    pub(crate) fn finish_follow(&mut self, index: usize, now: f64) {
         let row = &mut self.mutations[index];
-        if row.deferred == deferred || (deferred && row.armed.is_none()) {
-            return false;
+        if let Some(queue) = row.completions.0.first_mut() {
+            queue.pop_front();
+            let more = !queue.is_empty();
+            row.compact_idle();
+            self.set_follow(index, more, now);
         }
-        row.deferred = deferred;
-        self.due.set(index, if deferred { None } else { row.armed });
-        true
     }
 
-    pub(crate) fn waiting(&self, index: usize) -> usize {
-        self.mutations[index].waiting.len()
-    }
-
-    pub(crate) fn set_follow(&mut self, index: usize, armed: bool, now: f64) {
-        let mut row = core::mem::take(&mut self.mutations[index]);
-        row.follow = armed;
-        self.install_row(index, row, now);
-    }
-
-    pub(crate) fn install_row(&mut self, index: usize, mut row: Mutation, now: f64) {
+    pub(crate) fn install_row(&mut self, index: usize, mut row: Mutation<F>, now: f64) {
+        row.compact_idle();
         let desired = if row.follow {
-            Some(Due::Then(index))
+            Some(match row.front() {
+                Some(c) => Due::Completion(index, c.action),
+                None => Due::Then(index),
+            })
         } else if row.active.is_empty() && !row.waiting.is_empty() {
             Some(Due::Queue(index))
         } else {
@@ -227,71 +303,47 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         &self,
         plan: &Plan,
         sends: Vec<Send>,
-        assigned: BTreeSet<usize>,
+        assigned: Vec<usize>,
+        writes: &mut Vec<(SlotsId, Value)>,
         head: Option<usize>,
         landed: Option<(Capability, Answer)>,
-    ) -> Result<MutationChanges, CoreFault> {
+    ) -> Result<MutationChanges<F>, CoreFault> {
+        let mut rows = BTreeMap::new();
         let mut result = MutationChanges {
             sent: self.sent,
             ..MutationChanges::default()
         };
-        for &(target, seq, ref cause) in self.pending_failures() {
+        for &(target, seq, ref cause) in &self.pending_failures {
             let Target::Mutation { index, .. } = target else {
                 continue;
             };
             result.adjust_refreshes(self, plan, index, -1, Some(false))?;
-            let mut candidate = result
-                .rows
-                .remove(&index)
-                .unwrap_or_else(|| self.mutations[index].clone());
-            candidate.conclude(
-                plan.mutations[index].mode == MutationMode::Parallel,
-                seq,
-                Some(cause.clone()),
-            );
-            result.rows.insert(index, candidate);
+            let candidate = self.staged(&mut rows, index);
+            candidate.conclude(plan, index, seq, Some(cause.clone()));
         }
         if let Some((cap, value)) = landed {
             let Some(Target::Mutation { index, .. }) = self.target(cap) else {
                 return Err(CoreFault::InvalidPlan);
             };
             let row = &plan.mutations[index];
-            let mut candidate = result
-                .rows
-                .remove(&index)
-                .unwrap_or_else(|| self.mutations[index].clone());
-            let seq = candidate
-                .active
-                .iter()
-                .find(|(live, _)| *live == cap)
-                .map(|a| a.1)
-                .ok_or(CoreFault::InvalidPlan)?;
-            candidate.active.retain(|(live, _)| *live != cap);
-            candidate.follow |= value.is_ok() && row.then.is_some();
-            if candidate.conclude(
-                row.mode == MutationMode::Parallel,
-                seq,
-                value.as_ref().err().cloned(),
-            ) {
-                result.value = value
-                    .as_ref()
-                    .ok()
-                    .map(|answer| (row.slot, Value::some(answer.clone())));
+            let candidate = self.staged(&mut rows, index);
+            let seq = candidate.take_sequence(cap).ok_or(CoreFault::InvalidPlan)?;
+            let (answer, cause) = match value {
+                Ok(value) => (Some(value), None),
+                Err(cause) => (None, Some(cause)),
+            };
+            result.adjust_refreshes(self, plan, index, -1, Some(answer.is_some()))?;
+            if candidate.conclude(plan, index, seq, cause) {
+                result.value = answer.map(|value| (row.slot, Value::some(value)));
             }
-            result.adjust_refreshes(self, plan, index, -1, Some(value.is_ok()))?;
-            result.rows.insert(index, candidate);
         }
         if let Some(index) = head {
-            let mut candidate = result
-                .rows
-                .remove(&index)
-                .unwrap_or_else(|| self.mutations[index].clone());
+            let candidate = self.staged(&mut rows, index);
             let next = candidate
                 .waiting
                 .pop_front()
                 .ok_or(CoreFault::InvalidPlan)?;
-            result.start(self, plan, index, &mut candidate, Rc::unwrap_or_clone(next))?;
-            result.rows.insert(index, candidate);
+            result.start(self, plan, index, candidate, Rc::unwrap_or_clone(next))?;
         }
         for Send {
             index,
@@ -325,11 +377,12 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
             } else {
                 return Err(CoreFault::InvalidPlan);
             };
-            let mut candidate = result
-                .rows
-                .remove(&index)
-                .unwrap_or_else(|| self.mutations[index].clone());
+            let candidate = self.staged(&mut rows, index);
             let staged = result.opening.get(&index).copied().unwrap_or(0);
+            let completed = candidate.completions.0.first().map_or(0, VecDeque::len);
+            if completed >= OUTSTANDING {
+                return Err(CoreFault::BudgetExceeded);
+            }
             result.sent = result
                 .sent
                 .checked_add(1)
@@ -353,10 +406,11 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
                     }
                     candidate.waiting.push_back(Rc::new(pending));
                     result.adjust_refreshes(self, plan, index, delta, None)?;
-                    result.rows.insert(index, candidate);
                     continue;
                 }
-                MutationMode::Parallel if candidate.active.len() + staged >= OUTSTANDING => {
+                MutationMode::Parallel
+                    if completed + candidate.active.len() + staged >= OUTSTANDING =>
+                {
                     return Err(CoreFault::BudgetExceeded);
                 }
                 MutationMode::Newest => {
@@ -370,26 +424,34 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
                 _ => {}
             }
             result.adjust_refreshes(self, plan, index, delta, None)?;
-            result.start(self, plan, index, &mut candidate, pending)?;
-            result.rows.insert(index, candidate);
+            result.start(self, plan, index, candidate, pending)?;
         }
         for index in assigned {
-            let mut row = result
-                .rows
-                .remove(&index)
-                .unwrap_or_else(|| self.mutations[index].clone());
+            let row = self.staged(&mut rows, index);
+            // The front stays reserved while its handler runs. Clearing it
+            // acknowledges only that failure, even through a helper action.
+            if let Some(c) = row.front().filter(|c| !row.follow && c.error.is_some()) {
+                let slot = plan.mutations[index].slot;
+                let before = writes.len();
+                writes.retain(|(id, value)| !(*id == slot && *value == Value::NONE));
+                if writes.len() != before {
+                    if c.seq == row.concluded {
+                        row.failure = None;
+                    }
+                    continue;
+                }
+            }
             row.failure = None;
             if plan.mutations[index].mode == MutationMode::Newest {
-                if !row.active.is_empty() || result.opening.remove(&index).is_some() {
+                if result.opening.remove(&index).is_some() || !row.active.is_empty() {
                     result.adjust_refreshes(self, plan, index, -1, None)?;
                 }
                 result
                     .drops
                     .extend(row.active.drain(..).map(|(cap, _)| cap));
-                result.assigned.insert(index);
             }
-            result.rows.insert(index, row);
         }
+        result.rows = rows;
         Ok(result)
     }
 
@@ -397,38 +459,30 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         &mut self,
         plan: &Plan,
         turn: &mut Turn<'_>,
-        changes: MutationChanges,
-        prepared: &mut Prepared,
+        mut changes: MutationChanges<F>,
+        prepared: &mut Prepared<F>,
     ) -> Result<(), CoreFault> {
-        let MutationChanges {
-            mut rows,
-            assigned,
-            opens,
-            drops,
-            refresh_writers,
-            sent: changes_sent,
-            ..
-        } = changes;
-        let changes_sent = changes_sent.max(prepared.sent);
-        prepared.cancelled.try_reserve(drops.len() + opens.len())?;
-        prepared.sends.try_reserve(opens.len())?;
-        for cap in drops {
+        prepared
+            .cancelled
+            .try_reserve(changes.drops.len() + changes.opens.len())?;
+        prepared.sends.try_reserve(changes.opens.len())?;
+        for cap in changes.drops {
             prepared.retire(turn, cap)?;
         }
-        for (index, pending) in opens {
+        for (index, pending) in changes.opens {
             let work = pending.work.map_err(|_| CoreFault::InvalidPlan)?;
-            let row = &plan.mutations[index];
-            let candidate = rows.get_mut(&index).ok_or(CoreFault::InvalidPlan)?;
-            if row.mode == MutationMode::Newest {
+            let candidate = changes.rows.get_mut(&index).ok_or(CoreFault::InvalidPlan)?;
+            if plan.mutations[index].mode == MutationMode::Newest {
                 for (old, _) in candidate.active.drain(..) {
                     prepared.retire(turn, old)?;
                 }
             }
             let capability = prepared.issue(turn)?;
-            if assigned.contains(&index) {
-                prepared.retire(turn, capability)?;
-            } else {
+            // Assigning a newest slot withdraws its pending opens.
+            if changes.opening.contains_key(&index) {
                 candidate.active.push((capability, pending.seq));
+            } else {
+                prepared.retire(turn, capability)?;
             }
             let target = Target::Mutation {
                 source: pending.source,
@@ -438,22 +492,22 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
             prepared.sends.push((capability, target, work));
         }
         prepared.cancelled.sort_unstable();
-        prepared.mutations = rows;
-        prepared.refresh_writers = refresh_writers;
-        prepared.sent = changes_sent;
+        prepared.mutations = changes.rows;
+        prepared.refresh_writers = changes.refresh_writers;
+        prepared.sent = changes.sent.max(prepared.sent);
         Ok(())
     }
 }
 
-impl MutationChanges {
+impl<const F: usize> MutationChanges<F> {
     /// A send starts: it is released, or, when its request cannot be assembled, it is a
     /// writer that ends failed in this turn, as a failed reply would end it.
     fn start<const S: bool, const C: bool, const M: bool, const P: bool>(
         &mut self,
-        data: &Data<S, C, M, P>,
+        data: &Data<S, C, M, P, F>,
         plan: &Plan,
         index: usize,
-        candidate: &mut Mutation,
+        candidate: &mut Mutation<F>,
         pending: Pending,
     ) -> Result<(), CoreFault> {
         let cause = match &pending.work {
@@ -466,8 +520,7 @@ impl MutationChanges {
             }
             Err(cause) => cause.clone(),
         };
-        let parallel = plan.mutations[index].mode == MutationMode::Parallel;
-        candidate.conclude(parallel, pending.seq, Some(cause));
+        candidate.conclude(plan, index, pending.seq, Some(cause));
         self.adjust_refreshes(data, plan, index, -1, Some(false))
     }
 }

@@ -1,4 +1,15 @@
-use exact_piece_table::{ceilings, source_lines, transition, validate};
+use exact_piece_table::{ceilings, is_counted, source_lines, transition, validate};
+
+#[test]
+fn production_java_counts_and_java_fixtures_do_not() {
+    assert!(is_counted("shell/java/Activity.java"));
+    assert_eq!(
+        source_lines("shell/java/Activity.java", "class Activity {\n}\n"),
+        2
+    );
+    assert!(!is_counted("shell/tests/jvm/Activity.java"));
+    assert!(!is_counted("shell/java/tests/Activity.java"));
+}
 
 #[test]
 fn rust_source_counts_strings_and_code_after_comments() {
@@ -86,4 +97,19 @@ fn a_fold_is_exact_and_isolated() {
             .unwrap_err()
             .contains("piece[leaf]"));
     }
+}
+
+#[test]
+fn rust_source_fast_paths_handle_slashes_quotes_and_raw_strings() {
+    let text = concat!(
+        "    // indented comment\n",
+        "\t  \n",
+        "let x = a / b;\n",
+        "let s = \"hello\"; // inline\n",
+        "/* single line block */\n",
+        "/* block */ let y = 1;\n",
+        "let r = r#\"line1\n\n    // not a comment\n\"#;\n",
+        "let s = \"line1\n    path/file\n\";\n",
+    );
+    assert_eq!(source_lines("p/src/lib.rs", text), 9);
 }

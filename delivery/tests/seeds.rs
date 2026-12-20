@@ -459,7 +459,76 @@ const SEEDS: &[(&str, &str, &str)] = &[
         "host_session::crash_marker_slot_outlives_its_session_and_follows_its_arming",
         "a retained slot writes after its session is gone",
     ),
+    (
+        "seeded_host_streams_published_metadata_strictly",
+        "host_session::streamed_updates_accept_a_root_rotation_the_store_already_holds",
+        "an interrupted update must resume past its accepted root",
+    ),
+    (
+        "seeded_host_bundles_published_metadata_strictly",
+        "host_session::bundled_updates_accept_a_root_rotation_the_store_already_holds",
+        "a release after the rotation must install",
+    ),
+    (
+        "seeded_skips_roots_only_after_a_rotation",
+        "store::tests::one_published_root_chain_serves_every_install_that_holds_one_of_its_roots",
+        "3 served [2 3]: expected ok",
+    ),
+    (
+        "seeded_finds_the_held_root_by_version",
+        "store::tests::one_published_root_chain_serves_every_install_that_holds_one_of_its_roots",
+        "3 served [3e 4]: expected VersionJump",
+    ),
+    (
+        "seeded_skips_earlier_roots_of_any_version",
+        "store::tests::one_published_root_chain_serves_every_install_that_holds_one_of_its_roots",
+        "3 served [1 3 4]: expected VersionJump",
+    ),
+    (
+        "seeded_skips_earlier_roots_of_any_owner",
+        "store::tests::one_published_root_chain_serves_every_install_that_holds_one_of_its_roots",
+        "3 served [2d 3 4]: expected DomainMismatch",
+    ),
+    (
+        "seeded_skips_unparsed_earlier_roots",
+        "store::tests::one_published_root_chain_serves_every_install_that_holds_one_of_its_roots",
+        "3 served [garbage 3 4]: expected Malformed",
+    ),
 ];
+
+fn apply(root: &Path, patch: &Path, flags: &[&str]) -> Result<(), String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("LC_ALL", "C")
+        .args(["apply", "--verbose"])
+        .args(flags)
+        .arg(patch)
+        .output()
+        .unwrap();
+    let log = transcript(&output);
+    if !output.status.success() || log.contains("(offset ") {
+        return Err(format!(
+            "{} must apply at its recorded lines\n{log}",
+            patch.display()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn delivery_patches_match_source() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut failures = Vec::new();
+    for entry in fs::read_dir(root.join("delivery/tests/seeds")).unwrap() {
+        let patch = entry.unwrap().path();
+        if patch.extension().is_some_and(|ext| ext == "patch") {
+            if let Err(error) = apply(root, &patch, &["--check"]) {
+                failures.push(error);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
 
 #[test]
 #[ignore = "compiles each source mutation"]
@@ -470,20 +539,22 @@ fn seeded_delivery_behavior() {
     for dir in ["delivery/src", "delivery/tests", "trust/src"] {
         copy(&source.join(dir), &root.join(dir));
     }
+    fs::create_dir_all(root.join("layout/api/tests/support")).unwrap();
     for path in [
         "Cargo.lock",
         "delivery/Cargo.toml",
+        "layout/api/tests/support/allocations.rs",
         "trust/Cargo.toml",
         "rust-toolchain.toml",
     ] {
         fs::copy(source.join(path), root.join(path)).unwrap();
     }
     let manifest = fs::read_to_string(source.join("Cargo.toml")).unwrap();
-    let package = manifest.split_once("[workspace.package]\n").unwrap().1;
-    let package = package.split("\n[").next().unwrap();
+    let shared = manifest.split_once("[workspace.package]\n").unwrap().1;
+    let shared = shared.split("\n[profile.").next().unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        format!("[workspace]\nresolver = \"2\"\nmembers = [\"delivery\", \"trust\"]\n[workspace.package]\n{package}\n"),
+        format!("[workspace]\nresolver = \"2\"\nmembers = [\"delivery\", \"trust\"]\n[workspace.package]\n{shared}\n"),
     ).unwrap();
 
     let build_root = source.join("target/delivery-seeds");
@@ -532,38 +603,9 @@ fn seeded_delivery_behavior() {
             continue;
         }
         let patch = root.join(format!("delivery/tests/seeds/{name}.patch"));
-        let apply = |reverse: bool| {
-            Command::new("git")
-                .current_dir(root)
-                .env("LC_ALL", "C")
-                .args(["apply", "--verbose"])
-                .args(reverse.then_some("--reverse"))
-                .arg(&patch)
-                .output()
-                .unwrap()
-        };
-        let applied = apply(false);
-        if !applied.status.success() {
-            failures.push(format!(
-                "{name}: cannot apply mutation\n{}",
-                transcript(&applied)
-            ));
-            continue;
-        }
-        let applied = transcript(&applied);
-        let mutated = (!applied.contains("(offset ")).then(|| test(Some(case)));
-        let restored = apply(true);
-        assert!(
-            restored.status.success() && !transcript(&restored).contains("(offset "),
-            "{name}: cannot restore source\n{}",
-            transcript(&restored)
-        );
-        let Some(mutated) = mutated else {
-            failures.push(format!(
-                "{name}: mutation applied with an offset\n{applied}"
-            ));
-            continue;
-        };
+        apply(root, &patch, &[]).unwrap();
+        let mutated = test(Some(case));
+        apply(root, &patch, &["--reverse"]).unwrap();
         let reading = transcript(&mutated);
         if mutated.status.success()
             || !reading.contains("0 passed; 1 failed")
@@ -572,7 +614,7 @@ fn seeded_delivery_behavior() {
         {
             failures.push(format!("{name}: expected refusal {reason:?}\n{reading}"));
         } else {
-            println!("{name}: refused with {reason}");
+            println!("{name} -> {case} failed with {reason}");
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

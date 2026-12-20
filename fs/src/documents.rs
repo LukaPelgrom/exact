@@ -8,6 +8,23 @@ use std::{fs::File, sync::Arc};
 
 pub const DOCUMENT_PREFIX: &str = "doc:/";
 
+/// Pin a user-selected local directory for a document lease. Open each
+/// component from its parent handle so no junction can redirect the walk.
+#[cfg(windows)]
+pub fn open_local_directory(path: &std::path::Path) -> std::io::Result<File> {
+    use crate::{windows_directory::Directory, windows_path::NativePath};
+    let path = std::path::absolute(path)?;
+    let text = path
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("Choose a folder with a Unicode path."))?;
+    let path = NativePath::parse(text, false)?;
+    let mut directory = Directory::selected_drive(path.drive)?;
+    for name in &path.parts {
+        directory = directory.child(name, false)?;
+    }
+    Ok(directory.0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentAccess {
     Read,

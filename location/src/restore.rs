@@ -1,6 +1,6 @@
 use crate::model::refuse;
 use crate::*;
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
 
 fn has_fragment(v: &Location) -> bool {
     v.fragment.is_some() || v.outlets.values().any(has_fragment)
@@ -13,11 +13,8 @@ impl Location {
     pub fn serialize(&self, routes: &Routes) -> Result<Vec<u8>, Refusal> {
         routes.validate(self)?;
         let v2 = has_fragment(self);
-        let mut bytes = if v2 {
-            b"ELV\x02".to_vec()
-        } else {
-            b"ELV\x01".to_vec()
-        };
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(if v2 { b"ELV\x02" } else { b"ELV\x01" });
         write_location(self, v2, &mut bytes);
         Ok(bytes)
     }
@@ -30,11 +27,11 @@ impl Routes<'_> {
             nodes: 0,
             v2: false,
         };
-        match reader.take(4)? {
-            b"ELV\x01" => reader.v2 = false,
-            b"ELV\x02" => reader.v2 = true,
+        reader.v2 = match reader.take(4)? {
+            b"ELV\x01" => false,
+            b"ELV\x02" => true,
             _ => return Err(invalid()),
-        }
+        };
         let value = reader.location(0)?;
         if reader.pos != bytes.len() {
             return Err(invalid());
@@ -60,29 +57,26 @@ fn write_destination(d: &Destination, out: &mut Vec<u8>) {
     for (k, v) in &d.params {
         write_text(k, out);
         match v {
-            Parameter::Text(s) => {
-                out.push(0);
+            Parameter::Text(s) | Parameter::Enum(s) => {
+                out.push(if matches!(v, Parameter::Text(_)) {
+                    0
+                } else {
+                    5
+                });
                 write_text(s, out);
             }
-            Parameter::Uint(n) => {
-                out.push(1);
+            Parameter::Uint(n) | Parameter::SafeUint(n) => {
+                out.push(if matches!(v, Parameter::Uint(_)) {
+                    1
+                } else {
+                    3
+                });
                 out.extend_from_slice(&n.to_le_bytes());
             }
-            Parameter::Bool(b) => {
-                out.push(2);
-                out.push(u8::from(*b));
-            }
-            Parameter::SafeUint(n) => {
-                out.push(3);
-                out.extend_from_slice(&n.to_le_bytes());
-            }
+            Parameter::Bool(b) => out.extend_from_slice(&[2, u8::from(*b)]),
             Parameter::SafeInt(n) => {
                 out.push(4);
                 out.extend_from_slice(&n.to_le_bytes());
-            }
-            Parameter::Enum(s) => {
-                out.push(5);
-                write_text(s, out);
             }
         }
     }
@@ -121,20 +115,28 @@ impl Reader<'_> {
     fn byte(&mut self) -> Result<u8, Refusal> {
         Ok(self.take(1)?[0])
     }
+    fn flag(&mut self) -> Result<bool, Refusal> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid()),
+        }
+    }
     fn number(&mut self) -> Result<u64, Refusal> {
         let bytes = self.take(8)?.try_into().map_err(|_| invalid())?;
         Ok(u64::from_le_bytes(bytes))
     }
     fn count(&mut self) -> Result<usize, Refusal> {
-        let count = usize::try_from(self.number()?).map_err(|_| invalid())?;
-        if count > self.bytes.len().saturating_sub(self.pos) {
-            return Err(invalid());
-        }
-        Ok(count)
+        let n = usize::try_from(self.number()?).map_err(|_| invalid())?;
+        (n <= self.bytes.len().saturating_sub(self.pos))
+            .then_some(n)
+            .ok_or_else(invalid)
     }
     fn text(&mut self) -> Result<String, Refusal> {
         let len = self.count()?;
-        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| invalid())
+        core::str::from_utf8(self.take(len)?)
+            .map(ToOwned::to_owned)
+            .map_err(|_| invalid())
     }
     fn destination(&mut self) -> Result<Destination, Refusal> {
         self.nodes += 1;
@@ -152,15 +154,9 @@ impl Reader<'_> {
             let value = match self.byte()? {
                 0 => Parameter::Text(self.text()?),
                 1 => Parameter::Uint(self.number()?),
-                2 => Parameter::Bool(match self.byte()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(invalid()),
-                }),
+                2 => Parameter::Bool(self.flag()?),
                 3 => Parameter::SafeUint(self.number()?),
-                4 => Parameter::SafeInt(i64::from_le_bytes(
-                    self.take(8)?.try_into().map_err(|_| invalid())?,
-                )),
+                4 => Parameter::SafeInt(self.number()? as i64),
                 5 => Parameter::Enum(self.text()?),
                 _ => return Err(invalid()),
             };
@@ -179,11 +175,7 @@ impl Reader<'_> {
             ));
         }
         let destination = self.destination()?;
-        let context = match self.byte()? {
-            0 => None,
-            1 => Some(self.destination()?),
-            _ => return Err(invalid()),
-        };
+        let context = self.flag()?.then(|| self.destination()).transpose()?;
         let mut outlets = BTreeMap::new();
         for _ in 0..self.count()? {
             let name = self.text()?;
@@ -192,19 +184,13 @@ impl Reader<'_> {
                 return Err(invalid());
             }
         }
-        let fragment = if self.v2 {
-            match self.byte()? {
-                0 => None,
-                1 => {
-                    let raw = self.text()?;
-                    let encoded = crate::url::encode_fragment(&raw);
-                    if encoded.is_empty() || encoded != raw {
-                        return Err(invalid());
-                    }
-                    Some(raw)
-                }
-                _ => return Err(invalid()),
+        let fragment = if self.v2 && self.flag()? {
+            let raw = self.text()?;
+            let encoded = crate::url::encode_fragment(&raw);
+            if encoded.is_empty() || encoded != raw {
+                return Err(invalid());
             }
+            Some(raw)
         } else {
             None
         };

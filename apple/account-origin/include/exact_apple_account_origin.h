@@ -60,6 +60,7 @@ void exact_account_origin_answered(void *done, int32_t status, const uint8_t *he
                                    size_t headers_len, const uint8_t *body, size_t len);
 
 // The session view's entries for the shown mount; a view of a retired mount refuses each.
+bool exact_account_view_development_sites(void *view, const uint8_t *bytes, size_t len);
 bool exact_account_view_open(void *view, const uint8_t *url, size_t len);
 bool exact_account_view_resize(void *view, float width, float height, float font);
 bool exact_account_view_run(void *view);

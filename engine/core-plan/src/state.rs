@@ -1,9 +1,7 @@
 //! The graph selects one of two typed value locations per root slot. New
 //! payloads travel with the turn until its graph and scene have committed.
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 use crate::{support, translate};
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec, vec::Vec};
 use exact_core::demand::bindings::{Binding, Bindings, Candidate, Source};
 use exact_core::keyed::instances::{Context, Instances, LocalWrites};
 use exact_core::keyed::text::named_except;
@@ -19,7 +17,7 @@ use exact_core::{
 };
 use exact_core_eval::{check_value, Demand, ReadSite, Scope, Step, Trap};
 use exact_core_regions::mounted::{Bodies, EventError, Sites};
-use exact_plan::{ActionsId, DerivesId, EventKind, Opcode, Plan, SlotsId, Value};
+use exact_plan::{ActionsId, DerivesId, EventKind, Opcode, Plan, SlotsId, StrId, Value};
 use support::Field;
 
 mod append;
@@ -31,9 +29,14 @@ pub use list::{PLACEMENT_PIXEL, PLACES};
 mod mount;
 mod root_font;
 mod selection;
-pub use selection::{direct, needs_session};
+pub use selection::{direct, needs_session, plain_text_root};
 mod terminal_reload;
 pub use terminal_reload::{is_carryable_root_slot, types_compatible, CarryReport, TerminalCarry};
+
+/// Keep ordinary trims in place. After a burst, stage room for the survivors alone.
+fn compact_after_trim(capacity: usize, len: usize) -> bool {
+    len == 0 || (capacity > 64 && len * 4 < capacity)
+}
 
 pub const MAX_CLOCK: f64 = 9_007_199_254_740_991.;
 #[derive(Clone, Copy)]
@@ -60,12 +63,18 @@ enum Destination {
     Derive(SlotsId, exact_plan::TypesId, DerivesId),
 }
 struct MountedRegion {
-    links: crate::RegionLinks,
+    render: crate::RegionRender,
+    tree: &'static crate::RegionTree,
+    descriptions: Option<&'static crate::DescriptionMargins>,
+    kept_links: Option<crate::KeptLinks>,
+    #[cfg(not(exact_core_product))]
+    hostless_lists: bool,
+    uikit: bool,
     live: Instances<Value>,
     position: RegionPosition,
     row_names: core::cell::OnceCell<bool>,
     program: Box<dyn core::any::Any>,
-    reads: Subscriptions,
+    reads: Subscriptions<Value>,
     /// The kept occurrences, when the region is the root's only content, behind the link
     /// that keeps them.
     rows: Option<(crate::KeptLinks, Box<dyn core::any::Any>)>,
@@ -75,7 +84,7 @@ struct MountedRegion {
 enum RegionChange {
     Unread(LocalWrites<Value>),
     Whole {
-        reads: Subscriptions,
+        reads: Subscriptions<Value>,
         live: Instances<Value>,
         rows: Option<(crate::KeptLinks, Box<dyn core::any::Any>)>,
     },
@@ -88,6 +97,7 @@ struct State {
     #[cfg(test)]
     evaluations: usize,
     data: Option<Box<dyn exact_core_data::Book>>,
+    baked: BTreeMap<usize, data::Baked>,
     order_members: bool,
     schedule: bool,
     mutation_start: usize,
@@ -95,9 +105,7 @@ struct State {
     /// Opt-in multi-region anchor map (`parent SlotId -> SubArenaId`) for inline `<widget>`
     /// and `<remote>` regions (`LLP 1210.000` D2.1). Empty when unused (`P9`).
     anchored_sub_arenas: BTreeMap<SlotId, u32>,
-    routes: Option<exact_core_eval::routes::Routes>,
-    /// The route link, for its checks of a written router value; present with `routes`.
-    router: Option<crate::RouteLinks>,
+    routes: Option<(MountedRoutes, crate::RouteLinks)>,
     /// The evaluator the product linked; boot refuses a stateful plan without one.
     run: Option<crate::RunLink>,
     theme: Option<crate::ThemeLink>,
@@ -136,13 +144,20 @@ struct State {
     #[cfg(not(exact_core_no_std))]
     pending_direct_slots: Vec<(SlotsId, Value)>,
     #[cfg(not(exact_core_no_std))]
-    geometry_frames: hooks::ActionFrames,
+    geometry_frames: hooks::Geometry,
     #[cfg(not(exact_core_no_std))]
     running_action: core::cell::Cell<Option<u32>>,
     #[cfg(not(exact_core_no_std))]
     last_write_pcs: core::cell::RefCell<Vec<(SlotsId, u64)>>,
 }
+/// The route link installs the table and its destructor together.
+type MountedRoutes = Box<dyn core::borrow::Borrow<exact_core_eval::routes::Routes>>;
+
 impl State {
+    fn routing(&self) -> Option<(&exact_core_eval::routes::Routes, crate::RouteLinks)> {
+        let (routes, link) = self.routes.as_ref()?;
+        Some((routes.as_ref().borrow(), *link))
+    }
     fn columns<const SELECT: u32>(&self) -> Option<&'static crate::ColumnLink> {
         if SELECT & crate::CARRIED != 0 {
             self.columns
@@ -189,18 +204,24 @@ pub struct Session<const DATA: bool = true, const SELECT: u32 = { u32::MAX }> {
 pub type ActionError = exact_core::vm::action::ActionFault<ActionsId, EventError, Trap>;
 
 mod actions;
+use actions::resolve_action_prop;
+#[cfg(exact_host_appkit)]
+pub use actions::HistoryStep;
 mod columns;
 mod data;
 pub(crate) mod geometry;
 mod guards;
 #[cfg(not(exact_core_no_std))]
 pub mod hooks;
-pub use guards::TabGuardVerdict;
+pub use guards::{RouteOps, TabGuardVerdict};
 pub(crate) mod rows;
 pub(crate) mod scheduled;
 mod settlement;
 mod splits;
-pub use geometry::{geometry_keyboard, geometry_vertical_bar, geometry_view, NativeBand};
+pub use geometry::{
+    geometry_bar, geometry_chrome, geometry_hierarchy, geometry_keyboard, geometry_keyboard_guide,
+    geometry_keyboard_tracking, geometry_view, NativeBand,
+};
 pub use splits::OwnerBlock;
 mod timers;
 mod turns;
@@ -238,13 +259,14 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         crate::paint::Reader {
             windows: self.window_reader(),
             core: &self.core,
+            plan: &self.plan,
             paint: self.styles.as_ref().and_then(|s| s.paint()),
         }
     }
     /// Read the admitted router through Contract's settled router slot.
     pub fn route(&self) -> Option<(&exact_core_eval::routes::Routes, &Value)> {
         Some((
-            self.state.as_ref()?.routes.as_ref()?,
+            self.state.as_ref()?.routing()?.0,
             self.slot(self.plan.router?)?,
         ))
     }
@@ -303,6 +325,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             }
         }
         Some(&state.graph.slots[state.derives.get(id.0 as usize)?.as_ref()?.slot.0 as usize].value)
+    }
+    /// Read a repeated declaration and the test name from the same keyed row.
+    pub fn display_site(&self, id: SlotId) -> (Option<u32>, Option<&str>) {
+        let row = self.core.repeated_row(id);
+        let role = self.mounted.names.role(id).or_else(|| row?.text_role());
+        let name = role.and_then(|(_, name)| name);
+        (row.and_then(|r| r.declaration()), name)
     }
     pub fn role(&self, id: SlotId) -> Option<(bool, Option<&str>)> {
         let role = self
@@ -503,7 +532,9 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         }
         if let Some(region) = self.position() {
             let skip = self.unnamed_windows();
-            let omit = |id| skip.is_some_and(|w| w.total_count(id).is_some());
+            let omit = |id| {
+                SELECT & crate::WINDOWS != 0 && skip.is_some_and(|w| w.total_count(id).is_some())
+            };
             for (id, name, _) in named_except(&self.core, region.parent, omit) {
                 f(id, name);
             }
@@ -564,90 +595,23 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     ) -> Result<Vec<SlotsId>, ActionError> {
         let missing = ActionError::Event(EventError::UnknownTarget(target));
         self.sampled(now, missing, |s| {
-            // A component can bind more arguments on the way to its caller.
-            // Only the resolved action determines whether a press takes a record.
-            let (bound, mouse) = if kind == EventKind::Press {
-                (None, payload)
+            // Only the resolved action determines whether it takes a trailing record.
+            let input = payload.is_some() && matches!(kind, EventKind::Input | EventKind::Change);
+            let (action, mut args, context) = if kind == EventKind::Press {
+                s.press_invocation(target, payload)?
             } else {
-                (payload, None)
+                s.invocation(target, kind, payload)?
             };
-            let (action, mut args, context) = s.invocation(target, kind, bound)?;
-            if kind == EventKind::Press && args.len() < s.plan.action(action).params.len as usize {
-                args.push(mouse.unwrap_or_else(|| mouse_record(0, 0., 0.)));
+            if input && args.len() + 1 == s.plan.action(action).params.len as usize {
+                if let Some(value) = args.last().filter(|v| v.is_str()) {
+                    // A full value alone supplies neither a caret nor an insertion.
+                    args.push(crate::input_record(value, false, [0, 0], "none", "", None));
+                }
             }
             s.invoke(action, &args, context, |_, _| Ok(()))
         })
     }
 
-    /// Sample live time for a multi-argument event delivery (`LLP 1215.003` D3).
-    pub fn dispatch_at_args(
-        &mut self,
-        target: SlotId,
-        kind: EventKind,
-        extra_args: &[Value],
-        now: Option<f64>,
-    ) -> Result<Vec<SlotsId>, ActionError> {
-        let missing = ActionError::Event(EventError::UnknownTarget(target));
-        self.sampled(now, missing, |s| {
-            let (action, mut args, context) = s.invocation(target, kind, None)?;
-            let pointer = matches!(
-                kind,
-                EventKind::Pointerdown | EventKind::Pointermove | EventKind::Pointerup
-            );
-            if !pointer || args.len() < s.plan.action(action).params.len as usize {
-                args.extend_from_slice(extra_args);
-            }
-            s.invoke(action, &args, context, |_, _| Ok(()))
-        })
-    }
-
-    /// Dispatches a control `input`/`change` event, appending the typed scalar payload after
-    /// bound arguments and appending an optional trailing `InputEvent` record strictly when the
-    /// handler action's declared parameter count expects it (`LLP 1258.001` D1).
-    pub fn dispatch_control_event(
-        &mut self,
-        target: SlotId,
-        kind: EventKind,
-        payload: Value,
-        input_record: Value,
-        now: Option<f64>,
-    ) -> Result<Vec<SlotsId>, ActionError> {
-        let missing = ActionError::Event(EventError::UnknownTarget(target));
-        self.sampled(now, missing, |s| {
-            let (action, mut args, context) = s.invocation(target, kind, None)?;
-            let declared = s.plan.action(action).params.len as usize;
-            if declared > args.len() {
-                args.push(payload);
-            }
-            if declared > args.len() {
-                args.push(input_record);
-            }
-            s.invoke(action, &args, context, |_, _| Ok(()))
-        })
-    }
-
-    /// Dispatches `reorderdrop`, appending `(item, before)` and optionally `ReorderEvent`
-    /// only when the handler action declares the trailing record parameter (`LLP 1215.004` D3).
-    pub fn dispatch_reorder_drop(
-        &mut self,
-        target: SlotId,
-        item: Value,
-        before: Value,
-        record: Value,
-        now: Option<f64>,
-    ) -> Result<Vec<SlotsId>, ActionError> {
-        let missing = ActionError::Event(EventError::UnknownTarget(target));
-        self.sampled(now, missing, |s| {
-            let (action, mut args, context) = s.invocation(target, EventKind::Reorderdrop, None)?;
-            args.push(item);
-            args.push(before);
-            let declared = s.plan.action(action).params.len as usize;
-            if declared > args.len() {
-                args.push(record);
-            }
-            s.invoke(action, &args, context, |_, _| Ok(()))
-        })
-    }
     /// Run one turn at the sampled live time; a refused turn keeps the earlier time.
     fn sampled<T>(
         &mut self,
@@ -685,7 +649,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 exact_plan::NodesId(*id)
             })
             .or_else(|| self.core.declaration(target).map(exact_plan::NodesId));
-        let (mut action, mut args) = self
+        let (action, args) = self
             .mounted
             .invocation(
                 &self.plan,
@@ -697,47 +661,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 state.run,
             )
             .map_err(ActionError::Event)?;
-        // Resolve framed component action-prop placeholders (`LLP 1243.002` D1/D2):
-        // walk outward through enclosing `component_use_frames`, evaluating any curried
-        // arguments in the caller's lexical context and prepending them to `args`.
-        let mut depth = 0usize;
-        while let Some((def_id, prop_idx)) = self.plan.component_action_prop(action) {
-            if depth >= 16 {
-                return Err(ActionError::Event(EventError::Argument(Trap::CallDepth {
-                    pc: 0,
-                })));
-            }
-            depth += 1;
-            let Some((use_id, caller_context)) = snapshot.context.enclosing_component_use() else {
-                return Err(ActionError::UnknownAction(action));
-            };
-            let u = self.plan.component_use(exact_plan::ComponentUsesId(use_id));
-            if u.def != def_id {
-                snapshot.context = caller_context;
-                continue;
-            }
-            let Some(uf) = self.plan.use_frame(exact_plan::ComponentUsesId(use_id)) else {
-                return Err(ActionError::UnknownAction(action));
-            };
-            let Some(ua_id) = uf.action_args.iter().nth(prop_idx as usize) else {
-                return Err(ActionError::UnknownAction(action));
-            };
-            let ua = self.plan.component_use_action(ua_id);
-            snapshot.context = caller_context;
-            let mut combined = Vec::with_capacity(ua.curried.len as usize + args.len());
-            for arg_id in ua.curried.iter() {
-                let expr = self.plan.arg(arg_id).expr;
-                let steps = state.bodies.resolve(&self.plan, expr).map_err(|_| {
-                    ActionError::Event(EventError::Argument(Trap::Malformed { pc: 0 }))
-                })?;
-                let val = eval(state.run, &steps, &self.plan, &mut snapshot)
-                    .map_err(|t| ActionError::Event(EventError::Argument(t)))?;
-                combined.push(val);
-            }
-            combined.extend(args);
-            args = combined;
-            action = ua.target;
-        }
+        let (action, args) = resolve_action_prop(&self.plan, &mut snapshot, action, args)?;
         Ok((action, args, snapshot.context))
     }
 
@@ -821,16 +745,17 @@ impl MountedRegion {
         self.program.as_ref()
     }
 
-    /// Render every occurrence: one at a time when the region is the root's only keyed
-    /// content, so that each is kept, and through the whole render otherwise.
-    fn whole<const DATA: bool, const SELECT: u32>(
-        &self,
+    /// Mount and replay must choose the same renderer for a keyed region.
+    #[allow(clippy::too_many_arguments)]
+    fn whole<const DATA: bool>(
         p: &Plan,
+        render: crate::RegionRender,
+        source: &dyn core::any::Any,
         program: Option<&rows::Program<'_>>,
-        theme: Option<crate::ThemeLink>,
+        keyed: Option<u32>,
         image: &mut Image<'_, DATA>,
+        previous: &Instances<Value>,
         locals: &LocalWrites<Value>,
-        hook: &mut exact_core_regions::template::Hook<'_>,
     ) -> Result<
         (
             Vec<exact_core::keyed::tree::Node<Value>>,
@@ -839,32 +764,21 @@ impl MountedRegion {
         ),
         Trap,
     > {
-        let keyed = program
-            .filter(|_| self.rows.is_some())
-            .and_then(|k| Some((k, (k.links.rows)(k.program)?)));
-        match keyed {
-            Some((program, region)) => {
-                let mut live = Instances::default();
-                let (nodes, rows) = (program.links.fns.whole)(
-                    program, p, region, image, &self.live, locals, &mut live,
-                )?;
-                Ok((nodes, live, Some((program.links, rows))))
-            }
-            None => {
-                let (mut nodes, live) = (self.links.render)(
-                    self.program::<SELECT>(),
-                    p,
-                    image,
-                    &self.live,
-                    locals,
-                    hook,
-                )?;
-                if let Some(theme) = theme {
-                    (theme.rows)(p, &mut nodes);
-                }
-                Ok((nodes, live, None))
-            }
+        if let Some((program, region)) = program.zip(keyed) {
+            let mut live = Instances::default();
+            let (nodes, rows) =
+                (program.links.fns.whole)(program, p, region, image, previous, locals, &mut live)?;
+            return Ok((nodes, live, Some((program.links, rows))));
         }
+        let mut borrowed = program.and_then(|p| p.hook).map(rows::WindowHook::borrow);
+        let mut hook = borrowed
+            .as_mut()
+            .map(|s| &mut **s as &mut dyn exact_core_regions::template::Sole);
+        let (mut nodes, live) = render(source, p, image, previous, locals, &mut hook)?;
+        if let Some(theme) = image.state.theme {
+            (theme.rows)(p, &mut nodes);
+        }
+        Ok((nodes, live, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -872,26 +786,25 @@ impl MountedRegion {
         &self,
         plan: &Plan,
         program: Option<&rows::Program<'_>>,
-        theme: Option<crate::ThemeLink>,
         image: &mut Image<'_, DATA>,
         writes: &LocalWrites<Value>,
         turn: &mut Turn<'_>,
         sites: Option<&core::cell::RefCell<list::forest::Sites<'_>>>,
         publish: &crate::Repeated<'_>,
     ) -> Result<(RegionChange, usize), rows::Failure> {
-        use exact_core_regions::template::Sole;
-        let sites = if const { SELECT & crate::WINDOWS != 0 } {
-            sites
-        } else {
-            None
-        };
-        let (nodes, mut live, kept) = {
-            let mut sites = sites
-                .filter(|_| self.rows.is_none())
-                .map(|sites| sites.borrow_mut());
-            let mut hook = sites.as_deref_mut().map(|sites| sites as &mut dyn Sole);
-            self.whole::<DATA, SELECT>(plan, program, theme, image, writes, &mut hook)?
-        };
+        let keyed = program
+            .filter(|_| self.rows.is_some())
+            .and_then(|p| (p.links.rows)(p.program));
+        let (nodes, mut live, kept) = Self::whole(
+            plan,
+            self.render,
+            self.program::<SELECT>(),
+            program,
+            keyed,
+            image,
+            &self.live,
+            writes,
+        )?;
         turn.table_work().count(|count| {
             count.rows_rendered += nodes.len() as u64;
             count.bindings_run += rendered_fields(&nodes);
@@ -900,7 +813,7 @@ impl MountedRegion {
         let rendered = work_tests::subtree_size(&nodes);
         #[cfg(not(test))]
         let rendered = 0;
-        if let Some(sites) = sites {
+        if let Some(sites) = sites.filter(|_| SELECT & crate::WINDOWS != 0) {
             sites.borrow_mut().place(
                 turn,
                 self.position.parent,
@@ -910,7 +823,7 @@ impl MountedRegion {
                 image.siblings.as_deref(),
             )?;
         } else {
-            (self.links.tree.reconcile)(
+            (self.tree.reconcile)(
                 turn,
                 self.position.parent,
                 nodes,
@@ -965,7 +878,6 @@ impl MountedRegion {
             let (outer, count) = self.render_whole::<DATA, SELECT>(
                 plan,
                 Some(&program),
-                program.theme,
                 image,
                 &asked,
                 turn,
@@ -1048,17 +960,19 @@ fn install<const DATA: bool, const SELECT: u32>(
             state.stopped_key = true;
             continue;
         }
-        if name == "showModal" {
+        if matches!(name.as_str(), "showModal" | "close") {
             if let Some(id) = args.first().and_then(Value::as_str) {
                 state.open_modals.retain(|existing| existing != id);
-                state.open_modals.push(id.to_owned());
-            }
-        } else if name == "close" {
-            if let Some(id) = args.first().and_then(Value::as_str) {
-                state.open_modals.retain(|existing| existing != id);
+                if name == "showModal" {
+                    state.open_modals.push(id.to_owned());
+                }
             }
         }
         state.commands.push((name, args));
+    }
+    if DATA && !state.baked.is_empty() {
+        let changes = &prepared.candidate.changes;
+        state.baked.retain(|_, b| !changes.contains_key(&b.cell));
     }
     prepared.candidate.install(&mut state.graph);
     if const { SELECT & crate::TIMERS != 0 } && !timer_updates.is_empty() {
@@ -1103,24 +1017,21 @@ fn install<const DATA: bool, const SELECT: u32>(
     }
 }
 
-struct Image<'a, const DATA: bool> {
-    journal: Vec<String>,
+struct Image<'a, const DATA: bool, const SELECT: u32 = 0> {
+    turn: ActionIntents,
     context: Context<Value>,
     state: &'a State,
-    siblings: Option<Box<Siblings>>,
+    siblings: Option<Box<Siblings<Value>>>,
     deriving: u32,
     questions: Option<&'a BTreeMap<usize, exact_core_data::Question>>,
     changes: &'a BTreeMap<usize, Value>,
     reads: BTreeSet<usize>,
     params: &'a [Value],
     allowed: Option<(&'a Plan, exact_plan::WritesRange)>,
-    writes: Vec<(SlotsId, Value)>,
-    demands: BTreeMap<usize, Demand>,
-    sends: Vec<exact_core_data::Send>,
-    commands: Vec<(String, Vec<Value>)>,
-    did_reset: bool,
+    /// Number of nested calls through component bindings.
+    call_depth: u8,
 }
-impl<'a, const DATA: bool> Image<'a, DATA> {
+impl<'a, const DATA: bool, const SELECT: u32> Image<'a, DATA, SELECT> {
     fn new(state: &'a State, changes: &'a BTreeMap<usize, Value>) -> Self {
         Self {
             state,
@@ -1128,25 +1039,28 @@ impl<'a, const DATA: bool> Image<'a, DATA> {
             siblings: None,
             deriving: u32::MAX,
             questions: None,
-            journal: Vec::new(),
+            turn: Default::default(),
             changes,
             reads: BTreeSet::new(),
             params: &[],
             allowed: None,
-            writes: Vec::new(),
-            demands: BTreeMap::new(),
-            sends: Vec::new(),
-            commands: Vec::new(),
-            did_reset: false,
+            call_depth: 0,
         }
     }
+    fn read_cell(&mut self, cell: usize, pc: usize) -> Result<Value, Trap> {
+        self.state
+            .graph
+            .read(cell, self.changes, &mut self.reads)
+            .cloned()
+            .ok_or(Trap::Malformed { pc })
+    }
 }
-impl<const DATA: bool> Scope for Image<'_, DATA> {
-    fn siblings(&mut self) -> Option<(&mut Siblings, &mut BTreeSet<usize>)> {
+impl<const DATA: bool, const SELECT: u32> Scope for Image<'_, DATA, SELECT> {
+    fn siblings(&mut self) -> Option<(&mut Siblings<Value>, &mut BTreeSet<usize>)> {
         Some((self.siblings.as_deref_mut()?, &mut self.reads))
     }
     fn note_route_reset(&mut self) {
-        self.did_reset = true;
+        self.turn.did_reset = true;
     }
     #[cfg(not(exact_core_no_std))]
     fn geometry(
@@ -1158,7 +1072,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         if let Some(parts) = &mut self.siblings {
             parts.invalidate();
         }
-        hooks::eval_geometry(&self.state.geometry_frames, op, args, pc)
+        self.state.geometry_frames.read(op, args, pc)
     }
     fn reads(&mut self) -> Option<&mut BTreeSet<usize>> {
         Some(&mut self.reads)
@@ -1183,11 +1097,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
             )));
         }
         let cell = data::mutation_cell(self.state.mutation_start, index, false);
-        self.state
-            .graph
-            .read(cell, self.changes, &mut self.reads)
-            .cloned()
-            .ok_or(Trap::Malformed { pc })
+        self.read_cell(cell, pc)
     }
 
     fn resource_failure(&mut self, index: usize, pc: usize) -> Result<Value, Trap> {
@@ -1198,11 +1108,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
             .state
             .failure_cell(index)
             .ok_or(Trap::Malformed { pc })?;
-        self.state
-            .graph
-            .read(cell, self.changes, &mut self.reads)
-            .cloned()
-            .ok_or(Trap::Malformed { pc })
+        self.read_cell(cell, pc)
     }
 
     fn mutation_failure(&mut self, index: usize, pc: usize) -> Result<Value, Trap> {
@@ -1210,17 +1116,13 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
             return Err(Trap::Malformed { pc });
         }
         let cell = data::mutation_cell(self.state.mutation_start, index, true);
-        self.state
-            .graph
-            .read(cell, self.changes, &mut self.reads)
-            .cloned()
-            .ok_or(Trap::Malformed { pc })
+        self.read_cell(cell, pc)
     }
 
     fn send(
         &mut self,
         index: usize,
-        source: exact_plan::StrId,
+        source: StrId,
         args: Vec<Value>,
         pc: usize,
     ) -> Result<(), Trap> {
@@ -1233,7 +1135,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         {
             return Err(Trap::Malformed { pc });
         }
-        self.sends.push(exact_core_data::Send {
+        self.turn.sends.push(exact_core_data::Send {
             pc,
             index,
             source,
@@ -1241,23 +1143,48 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         });
         Ok(())
     }
-    fn command(
+    fn call_action_prop(
         &mut self,
-        name: exact_plan::StrId,
+        prop: ActionsId,
         args: Vec<Value>,
         pc: usize,
     ) -> Result<(), Trap> {
+        if const { SELECT & crate::COMPONENTS == 0 } {
+            return Err(Trap::Malformed { pc });
+        }
+        let (plan, _) = self.allowed.ok_or(Trap::Malformed { pc })?;
+        if self.call_depth >= 16 {
+            return Err(Trap::CallDepth { pc });
+        }
+        let mut callee = Image::<DATA, SELECT>::new(self.state, self.changes);
+        callee.questions = self.questions;
+        callee.context = self.context.clone();
+        let trap = |error| match error {
+            ActionError::Trap(t) | ActionError::Event(EventError::Argument(t)) => t,
+            _ => Trap::Malformed { pc },
+        };
+        // Each resolved frame encloses this one. The same turn can settle
+        // every local through the original caller’s frame chain.
+        callee.turn = core::mem::take(&mut self.turn);
+        callee.call_depth = self.call_depth + 1;
+        let (action, args) = resolve_action_prop(plan, &mut callee, prop, args).map_err(trap)?;
+        callee.evaluate(plan, action, &args).map_err(trap)?;
+        self.turn = callee.turn;
+        Ok(())
+    }
+    fn command(&mut self, name: StrId, args: Vec<Value>, pc: usize) -> Result<(), Trap> {
         let Some((plan, _)) = self.allowed else {
             return Err(Trap::Malformed { pc });
         };
-        self.commands.push((plan.str(name).to_owned(), args));
+        self.turn.commands.push((plan.str(name).to_owned(), args));
         Ok(())
     }
     fn demand(&mut self, index: usize, demand: Demand, pc: usize) -> Result<(), Trap> {
         if !DATA || self.allowed.is_none() {
             return Err(Trap::Malformed { pc });
         }
-        self.demands
+        self.turn
+            .demands
             .entry(index)
             .and_modify(|d| *d = d.merge(demand))
             .or_insert(demand);
@@ -1267,7 +1194,8 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         if let Some(parts) = &mut self.siblings {
             parts.invalidate();
         }
-        self.journal
+        self.turn
+            .journal
             .push(format!("router {intent} refused: {message}"));
     }
     fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
@@ -1295,7 +1223,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
                 .borrow_mut()
                 .push((slot, (u64::from(action) << 32) | pc as u64));
         }
-        self.writes.push((slot, value));
+        self.turn.writes.push((slot, value));
         Ok(())
     }
     fn clock(&mut self) -> Option<f64> {
@@ -1303,7 +1231,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         Some(self.state.now_ms)
     }
     fn routes(&self) -> Option<&exact_core_eval::routes::Routes> {
-        self.state.routes.as_ref()
+        Some(self.state.routing()?.0)
     }
     fn slot(&mut self, id: SlotsId, pc: usize) -> Result<Value, Trap> {
         let graph = &self.state.graph;
@@ -1317,10 +1245,7 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
                 .map(|(_, v)| v.clone())
                 .ok_or(Trap::BadScope { pc, depth: 0 });
         }
-        let value = graph
-            .read(index, self.changes, &mut self.reads)
-            .cloned()
-            .ok_or(Trap::Malformed { pc })?;
+        let value = self.read_cell(index, pc)?;
         #[cfg(not(exact_core_no_std))]
         if !self.changes.contains_key(&index) {
             if let Some((_, direct)) = self
@@ -1395,16 +1320,18 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         if !DATA {
             return Err(Trap::Malformed { pc });
         }
-        let plan = self.state.data.as_ref().ok_or(Trap::Malformed { pc })?;
-        let cell =
-            u32::try_from(plan.cell(i as usize, part)).map_err(|_| Trap::Malformed { pc })?;
+        let data = self.state.data.as_ref().ok_or(Trap::Malformed { pc })?;
+        let i = i as usize;
+        let cell = u32::try_from(data.cell(i, part)).map_err(|_| Trap::Malformed { pc })?;
         let value = self.slot(SlotsId(cell), pc)?;
         if matches!(part, exact_core_eval::ResourcePart::Value) {
-            if let Some(items) = plan.aggregate(
-                i as usize,
-                self.questions.and_then(|q| q.get(&(i as usize))),
-            ) {
+            if let Some(items) = data.aggregate(i, self.questions.and_then(|q| q.get(&i))) {
                 return Ok(items.clone());
+            }
+            if let Value::Unit = value {
+                if let Some(baked) = self.state.baked.get(&i) {
+                    return Ok(baked.read(self.state, i, true).clone());
+                }
             }
         }
         Ok(value)
@@ -1479,7 +1406,7 @@ mod settings_tests;
 mod update_wait_tests;
 
 /// Contract MouseEvent fields in declaration order. A non-pointer press uses zeroes.
-pub fn mouse_record(flags: u8, x: f64, y: f64) -> Value {
+pub fn mouse_record(flags: u8, x: f64, y: f64, detail: f64) -> Value {
     Value::record(vec![
         Value::Bool(flags & 1 != 0),
         Value::Bool(flags & 2 != 0),
@@ -1487,5 +1414,6 @@ pub fn mouse_record(flags: u8, x: f64, y: f64) -> Value {
         Value::Bool(flags & 8 != 0),
         Value::Number(x),
         Value::Number(y),
+        Value::Number(detail),
     ])
 }

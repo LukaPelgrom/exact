@@ -64,14 +64,15 @@ fn main_axis_stretch_fits_the_margin_box_at_both_budgets() {
             ..container()
         };
         parent.size[main] = Px(100.);
-        for (preferred, min, max) in [
-            (stretch, Auto, Auto),
-            (Px(0.), stretch, Auto),
-            (Px(120.), Auto, stretch),
+        for (preferred, min, max, basis) in [
+            (stretch, Auto, Auto, Auto),
+            (Px(0.), stretch, Auto, Auto),
+            (Px(120.), Auto, stretch, Auto),
+            (Px(20.), Auto, Auto, stretch),
         ] {
             let mut child = BoxStyle {
                 size: [Px(20.); 2],
-                flex_basis: Auto,
+                flex_basis: basis,
                 flex_shrink: 0.,
                 margin: [Px(5.); 4],
                 ..item(20.)
@@ -86,9 +87,36 @@ fn main_axis_stretch_fits_the_margin_box_at_both_budgets() {
                 assert_eq!(
                     [size.width, size.height][main],
                     px(90.),
-                    "{direction:?} {preferred:?} {min:?} {max:?} {budget}"
+                    "{direction:?} {preferred:?} {min:?} {max:?} {basis:?} {budget}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn stretch_basis_shrinks_in_proportion_to_the_content_box() {
+    use LengthValue::{Keyword, Px};
+    let parent = BoxStyle {
+        size: [Px(120.), Px(60.)],
+        ..container()
+    };
+    for sizing in [BoxSizing::ContentBox, BoxSizing::BorderBox] {
+        let child = BoxStyle {
+            box_sizing: sizing,
+            flex_basis: Keyword(SizeKeyword::Stretch),
+            margin: [Px(0.), Px(10.), Px(0.), Px(10.)],
+            padding: [Px(10.); 4],
+            ..item(30.)
+        };
+        // The 80 px and 120 px content bases share a 120 px deficit in a 2:3 ratio.
+        for budget in [1, u32::MAX] {
+            let (tree, root) = flat(parent.clone(), &[child.clone(), item(120.)]);
+            let (tree, _) = run(tree, root, ConstraintSpace::default(), flex_factory, budget);
+            let boxes = children(&tree);
+            assert_eq!(boxes[0].1.width, px(52.));
+            assert_eq!(boxes[1].1.width, px(48.));
+            assert_eq!(boxes[1].0.x, px(72.));
         }
     }
 }
@@ -136,5 +164,74 @@ fn nested_flex_keeps_its_stretch_minimum_when_a_baseline_requires_measurement() 
         tree.insert(Some(nested), item(10.));
         let (tree, _) = run(tree, root, ConstraintSpace::default(), flex_factory, budget);
         assert_eq!(children(&tree)[0].1.height, px(120.), "budget {budget}");
+    }
+}
+
+#[test]
+fn a_vertical_baseline_row_gives_a_nested_column_its_used_content_height() {
+    let solve = |wrap, budget| {
+        let mut tree = SimpleTree::default();
+        let writing = Writing {
+            mode: WritingMode::VerticalRl,
+            ..Default::default()
+        };
+        let root = tree.insert(
+            None,
+            BoxStyle {
+                writing,
+                size: [LengthValue::Px(100.), LengthValue::Px(200.)],
+                flex_wrap: wrap,
+                align_items: AlignItems::Baseline,
+                ..container()
+            },
+        );
+        let column = tree.insert(
+            Some(root),
+            BoxStyle {
+                size: [LengthValue::Px(160.), LengthValue::Px(40.)],
+                min_size: [LengthValue::Auto, LengthValue::Px(0.)],
+                flex_direction: FlexDirection::Column,
+                padding: [LengthValue::Percent(0.3); 4],
+                margin: [LengthValue::Percent(0.1); 4],
+                ..container()
+            },
+        );
+        tree.insert(
+            Some(column),
+            BoxStyle {
+                size: [
+                    LengthValue::Px(10.),
+                    LengthValue::Keyword(SizeKeyword::Stretch),
+                ],
+                flex_shrink: 0.,
+                ..container()
+            },
+        );
+        tree.insert(
+            Some(root),
+            BoxStyle {
+                writing,
+                size: [LengthValue::Px(20.); 2],
+                ..container()
+            },
+        );
+        let space = ConstraintSpace {
+            writing,
+            ..Default::default()
+        };
+        run(tree, root, space, flex_factory, budget).0
+    };
+    for wrap in [FlexWrap::Nowrap, FlexWrap::Wrap] {
+        let sliced = solve(wrap, 1);
+        let child =
+            |index: usize| sliced.fragments[index].children.get(0).unwrap().fragment.0 as usize;
+        let column = child(sliced.root.0 as usize);
+        let inner = &sliced.fragments[child(column)];
+        assert!(inner.size.height > LayoutUnit::ZERO);
+        assert_eq!(
+            inner.size.height,
+            sliced.fragments[column].size.height - px(60.)
+        );
+        assert_eq!(solve(wrap, u32::MAX), sliced);
     }
 }

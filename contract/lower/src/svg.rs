@@ -668,7 +668,7 @@ impl Lowerer<'_> {
         };
         let mut rm_ternary: Option<(&Expr, &Expr, Span)> = None;
         let base: Vec<Animation> = match short {
-            Some(s) if literal(&s.value) => Animations::parse(&text(&s.value))
+            Some(s) if literal(&s.value) => Animations::parse_for_longhands(&text(&s.value))
                 .map_err(|e| bad(s.span, format!("`animation`: {e}")))?
                 .0,
             Some(s) => match &s.value {
@@ -690,14 +690,12 @@ impl Lowerer<'_> {
         {
             let mut list = base;
             if let Some(names) = longs.iter().find(|a| a.name == "animation-name") {
-                let names: Vec<String> = items(&text(&names.value));
-                list = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| {
-                        let mut a = list.get(i).cloned().unwrap_or_default();
-                        a.name = n.clone();
-                        a
+                let mut shorthand = list.iter().cycle();
+                list = items(&text(&names.value))
+                    .into_iter()
+                    .map(|name| Animation {
+                        name,
+                        ..shorthand.next().cloned().unwrap_or_default()
                     })
                     .collect();
             }

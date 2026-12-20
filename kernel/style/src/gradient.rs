@@ -10,6 +10,8 @@
 
 pub use crate::style::wide::Lookup;
 use crate::style::{Color, ColorValue};
+use exact_motion::word::{split_top_level, strip_unit};
+use exact_num::{css_f32, css_f64, is_css_number};
 use std::fmt::Write as _;
 
 /// Most stops one gradient takes: a bound on what crosses to a native host.
@@ -215,27 +217,20 @@ impl BackgroundImage {
         if css.eq_ignore_ascii_case("none") {
             return Ok(Self(Vec::new()));
         }
-        let layers = split_top(css, ',');
-        // A comma inside a gradient is the gradient's: re-join the pieces
-        // into whole calls.
-        let mut calls: Vec<String> = Vec::new();
-        for piece in layers {
-            match calls.last_mut() {
-                Some(open) if open.matches('(').count() > open.matches(')').count() => {
-                    open.push(',');
-                    open.push_str(piece);
-                }
-                _ => calls.push(piece.to_string()),
+        let mut layers = [""; MAX_LAYERS];
+        let mut count = 0usize;
+        for piece in split_top_iter(css, ',') {
+            if count == MAX_LAYERS {
+                return Err("at most four background layers");
             }
+            layers[count] = piece;
+            count += 1;
         }
-        if calls.len() > MAX_LAYERS {
-            return Err("at most four background layers");
+        let mut out = Vec::with_capacity(count);
+        for &layer in &layers[..count] {
+            out.push(one_gradient(layer)?);
         }
-        calls
-            .iter()
-            .map(|c| one_gradient(c))
-            .collect::<Result<_, _>>()
-            .map(Self)
+        Ok(Self(out))
     }
 
     /// The parse for `mask-image` (LLP 1077 D2): one layer only.
@@ -272,37 +267,45 @@ impl BackgroundImage {
         if self.0.is_empty() {
             return "none".into();
         }
-        self.0
-            .iter()
-            .map(|g| g.text(mode))
-            .collect::<Vec<_>>()
-            .join(", ")
+        let mut out = String::with_capacity(self.0.len() * 64);
+        for (i, g) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            g.write_text(&mut out, mode);
+        }
+        out
     }
 }
 
 /// Why a value naming one of the [`REFUSED`] functions anywhere is not
 /// painted: what the literal text of a computed value already says.
 pub fn refused_function(css: &str) -> Option<&'static str> {
-    let lower = css.to_ascii_lowercase();
-    REFUSED
-        .iter()
-        .find(|(prefix, _)| {
-            lower.match_indices(prefix).any(|(i, _)| {
-                !lower[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
-            })
-        })
-        .map(|(_, why)| *why)
+    let bytes = css.as_bytes();
+    if !bytes.contains(&b'(') {
+        return None;
+    }
+    for &(prefix, why) in &REFUSED {
+        let p = prefix.as_bytes();
+        if bytes.len() < p.len() {
+            continue;
+        }
+        for i in 0..=bytes.len() - p.len() {
+            if bytes[i..i + p.len()].eq_ignore_ascii_case(p)
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'))
+            {
+                return Some(why);
+            }
+        }
+    }
+    None
 }
 
 /// One `*-gradient()` call.
 fn one_gradient(css: &str) -> Result<Gradient, &'static str> {
     let css = css.trim();
-    let lower = css.to_ascii_lowercase();
-    for (prefix, why) in REFUSED {
-        if lower.starts_with(prefix) {
+    for &(prefix, why) in &REFUSED {
+        if starts_with_ascii_ci(css, prefix) {
             return Err(why);
         }
     }
@@ -311,42 +314,46 @@ fn one_gradient(css: &str) -> Result<Gradient, &'static str> {
     if !css[close + 1..].trim().is_empty() {
         return Err(EXPECTED);
     }
-    let args = split_top(&css[open + 1..close], ',');
+    let mut args = split_top_iter(&css[open + 1..close], ',');
+    let first_arg = args.next().unwrap_or("");
     // `in …` may precede or follow the shape.
-    let words = split_top(args[0], ' ');
+    let mut words = collect_words(first_arg);
     let mut interpolation = None;
-    let mut prelude = args[0].to_string();
-    if let Some(i) = words.iter().position(|w| w.eq_ignore_ascii_case("in")) {
-        let (how, n) = exact_color::Interpolation::parse(&words[i..]).ok_or(
+    if let Some(i) = words
+        .as_slice()
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case("in"))
+    {
+        let (how, n) = exact_color::Interpolation::parse(&words.as_slice()[i..]).ok_or(
             "`in` names a color space to interpolate in, as `in oklch` or `in oklch longer hue`",
         )?;
         interpolation = Some(how);
-        prelude = words[..i]
-            .iter()
-            .chain(&words[i + n..])
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
+        words.remove_range(i, i + n);
     }
-    let (kind, first) = match lower[..open].trim_end() {
-        "linear-gradient" | "repeating-linear-gradient" => linear_prelude(&prelude)?,
-        "radial-gradient" => radial_prelude(&prelude)?,
-        "conic-gradient" => conic_prelude(&prelude)?,
-        _ => return Err(EXPECTED),
+    let name = css[..open].trim_end();
+    let repeating = name.eq_ignore_ascii_case("repeating-linear-gradient");
+    let (kind, first) = if repeating || name.eq_ignore_ascii_case("linear-gradient") {
+        linear_prelude_words(words.as_slice())?
+    } else if name.eq_ignore_ascii_case("radial-gradient") {
+        radial_prelude_words(words.as_slice())?
+    } else if name.eq_ignore_ascii_case("conic-gradient") {
+        conic_prelude_words(words.as_slice())?
+    } else {
+        return Err(EXPECTED);
     };
-    if interpolation.is_some() && !first && !prelude.trim().is_empty() {
+    if interpolation.is_some() && !first && !words.as_slice().is_empty() {
         return Err("`in` goes with the gradient's shape, before the first color stop");
     }
-    let first = first || interpolation.is_some();
+    let skip_first = first || interpolation.is_some();
     let conic = matches!(kind, GradientKind::Conic { .. });
-    let stops = stops(&args[usize::from(first)..], conic)?;
+    let stops = stops((!skip_first).then_some(first_arg), args, conic)?;
     if matches!(kind, GradientKind::Radial { .. })
         && stops.iter().any(|s| s.unit == StopUnit::Px && s.at < 0.0)
     {
         return Err("negative radial length stops are not implemented");
     }
     Ok(Gradient {
-        repeating: lower.starts_with("repeating-linear-gradient"),
+        repeating,
         kind,
         stops,
         interpolation,
@@ -365,7 +372,12 @@ impl Gradient {
     }
 
     fn text(&self, mode: ColorText) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(32 + self.stops.len() * 20);
+        self.write_text(&mut out, mode);
+        out
+    }
+
+    fn write_text(&self, out: &mut String, mode: ColorText) {
         let position = |out: &mut String, at: &[Length]| {
             for length in at {
                 let _ = match length {
@@ -398,11 +410,11 @@ impl Gradient {
                         out.push_str(EXTENTS[extent as usize].0);
                     }
                     RadialSize::Radii(radii) => {
-                        position(&mut out, if circle { &radii[..1] } else { &radii })
+                        position(out, if circle { &radii[..1] } else { &radii })
                     }
                 }
                 out.push_str(" at");
-                position(&mut out, &at);
+                position(out, &at);
             }
             GradientKind::Conic { from, at } => {
                 let _ = write!(
@@ -410,7 +422,7 @@ impl Gradient {
                     "conic-gradient(from {}deg at",
                     exact_num::Shortest32(from)
                 );
-                position(&mut out, &at);
+                position(out, &at);
             }
         }
         if let Some(how) = self.interpolation {
@@ -419,7 +431,7 @@ impl Gradient {
         }
         for stop in &self.stops {
             out.push_str(", ");
-            color_text(&mut out, stop.color, mode);
+            color_text(out, stop.color, mode);
             match stop.unit {
                 StopUnit::Auto => {}
                 StopUnit::Percent => {
@@ -431,7 +443,6 @@ impl Gradient {
             }
         }
         out.push(')');
-        out
     }
 
     /// Whether any stop is a `light-dark()` pair: what says an appearance
@@ -452,30 +463,32 @@ impl Gradient {
     /// `wide` (a retained gradient's captured values, LLP 1121 stage 4);
     /// any other colour as ever.
     pub fn resolved_with(&self, dark: bool, wide: Lookup<'_>) -> Vec<(f32, Color)> {
-        if let Some(ramp) = self.interpolated_with(dark, wide) {
-            return ramp
-                .into_iter()
-                .map(|(at, c, a)| (at, Color::from_linear_srgb(c, a)))
-                .collect();
+        if let Some(ramp) =
+            self.collect_interpolated(dark, wide, |at, c, a| (at, Color::from_linear_srgb(c, a)))
+        {
+            return ramp;
         }
-        let mut out: Vec<(f32, Color)> = self
-            .stops
-            .iter()
-            .map(|s| {
-                let c = match s.color {
-                    ColorValue::Wide(id) => {
-                        wide(id).map_or(Color::TRANSPARENT, |w| w.fallback().resolve(dark))
-                    }
-                    other => other.resolve(dark),
-                };
-                (s.at / 100.0, c)
-            })
-            .collect();
-        if let Some(&(_, c)) = out.first().filter(|s| s.0 > 0.0) {
-            out.insert(0, (0.0, c));
+        let resolve_color = |color: ColorValue| match color {
+            ColorValue::Wide(id) => {
+                wide(id).map_or(Color::TRANSPARENT, |w| w.fallback().resolve(dark))
+            }
+            other => other.resolve(dark),
+        };
+        let pad_start = self.stops.first().is_some_and(|s| s.at / 100.0 > 0.0);
+        let pad_end = self.stops.last().is_some_and(|s| s.at / 100.0 < 1.0);
+        let mut out =
+            Vec::with_capacity(self.stops.len() + usize::from(pad_start) + usize::from(pad_end));
+        for s in &self.stops {
+            let color = resolve_color(s.color);
+            if pad_start && out.is_empty() {
+                out.push((0.0, color));
+            }
+            out.push((s.at / 100.0, color));
         }
-        if let Some(&(_, c)) = out.last().filter(|s| s.0 < 1.0) {
-            out.push((1.0, c));
+        if pad_end {
+            if let Some(&(_, c)) = out.last() {
+                out.push((1.0, c));
+            }
         }
         out
     }
@@ -493,25 +506,24 @@ impl Gradient {
         wide: Lookup<'_>,
     ) -> Option<exact_color::Interpolation> {
         self.interpolation.or_else(|| {
-            let half = |c: ColorValue| match c {
-                ColorValue::Wide(id) => wide(id).map(|w| {
-                    let dark = dark && w.dark.is_some();
-                    (w.modern[usize::from(dark)], w.half(dark))
-                }),
-                _ => None,
-            };
-            let halves: Vec<_> = self.stops.iter().filter_map(|s| half(s.color)).collect();
-            if halves.iter().any(|(modern, _)| *modern) {
-                Some(exact_color::Interpolation::OKLAB)
-            } else {
-                halves
-                    .iter()
-                    .any(|(_, w)| w.missing.contains(&true))
-                    .then_some(exact_color::Interpolation {
-                        space: exact_color::MixSpace::Srgb,
-                        hue: exact_color::HueMethod::Shorter,
-                    })
+            let mut any_missing = false;
+            for s in &self.stops {
+                if let ColorValue::Wide(id) = s.color {
+                    if let Some(w) = wide(id) {
+                        let is_dark = dark && w.dark.is_some();
+                        if w.modern[usize::from(is_dark)] {
+                            return Some(exact_color::Interpolation::OKLAB);
+                        }
+                        if w.half(is_dark).missing.contains(&true) {
+                            any_missing = true;
+                        }
+                    }
+                }
             }
+            any_missing.then_some(exact_color::Interpolation {
+                space: exact_color::MixSpace::Srgb,
+                hue: exact_color::HueMethod::Shorter,
+            })
         })
     }
 
@@ -526,6 +538,15 @@ impl Gradient {
         dark: bool,
         lookup: Lookup<'_>,
     ) -> Option<Vec<(f32, [f64; 3], f64)>> {
+        self.collect_interpolated(dark, lookup, |at, v, a| (at, v, a))
+    }
+
+    fn collect_interpolated<T>(
+        &self,
+        dark: bool,
+        lookup: Lookup<'_>,
+        mut map: impl FnMut(f32, [f64; 3], f64) -> T,
+    ) -> Option<Vec<T>> {
         let how = self.interpolation_with(dark, lookup)?;
         let wide = |c: ColorValue| match c {
             ColorValue::Wide(id) => lookup(id).map(|w| w.half(dark)),
@@ -539,32 +560,86 @@ impl Gradient {
                 })
             }
         };
-        let stops: Vec<(f32, exact_color::Wide)> = self
-            .stops
-            .iter()
-            .filter_map(|s| Some((s.at / 100.0, wide(s.color)?)))
-            .collect();
+        const DUMMY_WIDE: exact_color::Wide = exact_color::Wide {
+            space: exact_color::Space::Srgb,
+            c: [0.0; 3],
+            alpha: 0.0,
+            missing: [false; 4],
+        };
+        let mut inline_stops = [(0.0f32, DUMMY_WIDE); 8];
+        let mut inline_len = 0usize;
+        let mut heap_stops: Vec<(f32, exact_color::Wide)> = Vec::new();
+        for s in &self.stops {
+            let Some(w) = wide(s.color) else {
+                continue;
+            };
+            let entry = (s.at / 100.0, w);
+            if heap_stops.is_empty() && inline_len < inline_stops.len() {
+                inline_stops[inline_len] = entry;
+                inline_len += 1;
+            } else {
+                if heap_stops.is_empty() {
+                    heap_stops.reserve(self.stops.len());
+                    heap_stops.extend_from_slice(&inline_stops[..inline_len]);
+                }
+                heap_stops.push(entry);
+            }
+        }
+        let stops: &[(f32, exact_color::Wide)] = if heap_stops.is_empty() {
+            &inline_stops[..inline_len]
+        } else {
+            &heap_stops
+        };
         const STEPS: usize = 16;
-        let mut out = Vec::with_capacity(stops.len() * STEPS + 2);
-        // Each segment takes its ends as an interpolation does: a component
-        // missing at one end is the other end's (CSS Color 4 §12.4). So a stop
-        // with one is two colours, the end of the segment before it and the
-        // start of the one after.
         let missing = |w: &exact_color::Wide| w.missing.contains(&true);
+        let mut exact_len = 0usize;
+        for (i, &(at, c)) in stops.iter().enumerate() {
+            let has_prev = i > 0;
+            let next = stops.get(i + 1);
+            if has_prev && missing(&c) {
+                exact_len += 1;
+            }
+            if next.is_some() || !has_prev || !missing(&c) {
+                exact_len += 1;
+            }
+            if let Some(&(end, n)) = next {
+                if end > at && (c != n || how.hue == exact_color::HueMethod::Longer) {
+                    exact_len += STEPS - 1;
+                }
+            }
+        }
+        if stops.first().is_some_and(|s| s.0 > 0.0) {
+            exact_len += 1;
+        }
+        if stops.last().is_some_and(|s| s.0 < 1.0) {
+            exact_len += 1;
+        }
+        let mut out = Vec::with_capacity(exact_len);
+        // Before the first stop and after the last, the line is that stop's
+        // colour (CSS Images 4 §3.5.2): its colour in the segment it ends,
+        // a missing component already the other end's.
+        let mut last = (0.0f32, [0.0f64; 3], 0.0f64);
+        let mut push_stop = |at: f32, v: [f64; 3], a: f64| {
+            if out.is_empty() && at > 0.0 {
+                out.push(map(0.0, v, a));
+            }
+            last = (at, v, a);
+            out.push(map(at, v, a));
+        };
         for (i, &(at, c)) in stops.iter().enumerate() {
             let previous = i.checked_sub(1).map(|p| stops[p].1);
             let next = stops.get(i + 1).map(|s| s.1);
             if let Some(p) = previous.filter(|_| missing(&c)) {
                 let (v, a) = exact_color::mix(&p, &c, 1.0, how);
-                out.push((at, v, a));
+                push_stop(at, v, a);
             }
             match next {
                 Some(n) if missing(&c) => {
                     let (v, a) = exact_color::mix(&c, &n, 0.0, how);
-                    out.push((at, v, a));
+                    push_stop(at, v, a);
                 }
                 None if previous.is_some() && missing(&c) => {}
-                _ => out.push((at, c.linear_srgb(), c.alpha)),
+                _ => push_stop(at, c.linear_srgb(), c.alpha),
             }
             let Some(&(end, n)) = stops.get(i + 1) else {
                 continue;
@@ -575,17 +650,11 @@ impl Gradient {
             for k in 1..STEPS {
                 let t = k as f64 / STEPS as f64;
                 let (v, a) = exact_color::mix(&c, &n, t, how);
-                out.push((at + (end - at) * t as f32, v, a));
+                push_stop(at + (end - at) * t as f32, v, a);
             }
         }
-        // Before the first stop and after the last, the line is that stop's
-        // colour (CSS Images 4 §3.5.2): its colour in the segment it ends,
-        // a missing component already the other end's.
-        if let Some(&first) = out.first().filter(|s| s.0 > 0.0) {
-            out.insert(0, (0.0, first.1, first.2));
-        }
-        if let Some(&last) = out.last().filter(|s| s.0 < 1.0) {
-            out.push((1.0, last.1, last.2));
+        if !out.is_empty() && last.0 < 1.0 {
+            out.push(map(1.0, last.1, last.2));
         }
         Some(out)
     }
@@ -646,7 +715,25 @@ impl Gradient {
 pub fn premultiplied_ramp(stops: &[(f32, Color)]) -> Vec<(f32, Color)> {
     const STEPS: usize = 8;
     let rgb = |c: Color, a: u8| Color::rgba(c.r(), c.g(), c.b(), a);
-    let mut out = Vec::with_capacity(stops.len() * 2);
+    let mut exact_len = 0usize;
+    for (i, &(_, c)) in stops.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| stops[p].1);
+        let next = stops.get(i + 1).map(|n| n.1);
+        exact_len += 1;
+        if c.a() == 0 {
+            let left = prev.or(next).map_or(c, |n| rgb(n, 0));
+            let right = next.map_or(left, |n| rgb(n, 0));
+            if right != left {
+                exact_len += 1;
+            }
+        }
+        if let Some(n) = next {
+            if c.a() != 0 && n.a() != 0 && c.a() != n.a() && rgb(c, 0) != rgb(n, 0) {
+                exact_len += STEPS - 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(exact_len);
     for (i, &(at, c)) in stops.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| stops[p].1);
         let next = stops.get(i + 1).map(|n| n.1);
@@ -812,64 +899,123 @@ fn matching(text: &str, open: usize) -> Option<usize> {
     None
 }
 
+fn split_top_iter(text: &str, sep: char) -> impl Iterator<Item = &str> {
+    split_top_level(text, sep)
+        .map(str::trim)
+        .filter(move |piece| sep != ' ' || !piece.is_empty())
+}
+
+enum Words<'a> {
+    Inline([&'a str; 12], usize),
+    Heap(Vec<&'a str>),
+}
+
+impl<'a> Words<'a> {
+    fn as_slice(&self) -> &[&'a str] {
+        match self {
+            Words::Inline(arr, len) => &arr[..*len],
+            Words::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn remove_range(&mut self, start: usize, end: usize) {
+        match self {
+            Words::Inline(arr, len) => {
+                let count = end - start;
+                arr.copy_within(end..*len, start);
+                *len -= count;
+            }
+            Words::Heap(vec) => {
+                vec.drain(start..end);
+            }
+        }
+    }
+}
+
+fn collect_words(text: &str) -> Words<'_> {
+    let mut arr = [""; 12];
+    let mut len = 0usize;
+    let mut iter = split_top_iter(text, ' ');
+    for word in &mut iter {
+        if len < arr.len() {
+            arr[len] = word;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&arr);
+            vec.push(word);
+            vec.extend(iter);
+            return Words::Heap(vec);
+        }
+    }
+    Words::Inline(arr, len)
+}
+
+#[inline]
+fn starts_with_ascii_ci(text: &str, prefix_lower: &str) -> bool {
+    text.len() >= prefix_lower.len()
+        && text.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
+}
+
 /// Split at `sep` outside parentheses, pieces trimmed; whitespace splits
 /// drop empty pieces.
 /// CSS components separated outside parenthesized functions.
 pub fn split_top(text: &str, sep: char) -> Vec<&str> {
-    let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if depth == 0 && (c == sep || (sep == ' ' && c.is_ascii_whitespace())) => {
-                out.push(text[start..i].trim());
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
+    split_top_iter(text, sep).collect()
+}
+
+/// A nonzero CSS number can round to zero in the stored `f32`.
+fn css_zero(word: &str) -> bool {
+    css_f64(word) == Some(0.0)
+}
+
+fn pixels(word: &str) -> Option<f32> {
+    match strip_unit(word, "px") {
+        Some(px) => css_f32(px),
+        None => css_zero(word).then_some(0.0),
     }
-    out.push(text[start..].trim());
-    if sep == ' ' {
-        out.retain(|s| !s.is_empty());
+}
+
+fn length(word: &str) -> Option<Length> {
+    match word.strip_suffix('%') {
+        Some(p) => css_f32(p).map(Length::Percent),
+        None => pixels(word).map(Length::Px),
     }
-    out
 }
 
 fn angle(token: &str) -> Option<f32> {
-    let lower = token.to_ascii_lowercase();
-    let (number, per_degree) = [
-        ("deg", 1.0),
-        ("grad", 0.9),
-        ("rad", 180.0 / std::f32::consts::PI),
-        ("turn", 360.0),
-    ]
-    .into_iter()
-    .find_map(|(unit, scale)| lower.strip_suffix(unit).map(|n| (n, scale)))
-    .unwrap_or((lower.as_str(), 0.0));
-    let n = exact_num::parse_f32(number).ok()?;
-    // A unitless angle is only zero.
-    let deg = if per_degree == 0.0 {
-        (n == 0.0).then_some(0.0)?
+    let (number, per_degree) = if let Some(n) = strip_unit(token, "deg") {
+        (n, 1.0)
+    } else if let Some(n) = strip_unit(token, "grad") {
+        (n, 0.9)
+    } else if let Some(n) = strip_unit(token, "rad") {
+        (n, 180.0 / std::f32::consts::PI)
+    } else if let Some(n) = strip_unit(token, "turn") {
+        (n, 360.0)
     } else {
-        n * per_degree
+        return css_zero(token).then_some(0.0);
     };
+    let deg = css_f32(number)? * per_degree;
     deg.is_finite().then_some(deg)
 }
 
 /// A linear gradient's direction, and whether the first argument was one.
-fn linear_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
-    let words = split_top(first, ' ');
+fn linear_prelude_words(words: &[&str]) -> Result<(GradientKind, bool), &'static str> {
     if words.first().is_some_and(|w| w.eq_ignore_ascii_case("to")) {
         let (mut x, mut y) = (None, None);
-        for w in &words[1..] {
-            match w.to_ascii_lowercase().as_str() {
-                "left" if x.is_none() => x = Some(false),
-                "right" if x.is_none() => x = Some(true),
-                "top" if y.is_none() => y = Some(false),
-                "bottom" if y.is_none() => y = Some(true),
-                _ => return Err(
+        for &w in &words[1..] {
+            if w.eq_ignore_ascii_case("left") && x.is_none() {
+                x = Some(false);
+            } else if w.eq_ignore_ascii_case("right") && x.is_none() {
+                x = Some(true);
+            } else if w.eq_ignore_ascii_case("top") && y.is_none() {
+                y = Some(false);
+            } else if w.eq_ignore_ascii_case("bottom") && y.is_none() {
+                y = Some(true);
+            } else {
+                return Err(
                     "a direction is `to` and a side or corner, as `to top` or `to bottom right`",
-                ),
+                );
             }
         }
         let direction =
@@ -891,8 +1037,7 @@ fn linear_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
 
 /// A conic gradient's start angle and centre, and whether the first
 /// argument was them.
-fn conic_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
-    let words = split_top(first, ' ');
+fn conic_prelude_words(words: &[&str]) -> Result<(GradientKind, bool), &'static str> {
     let (mut from, mut at) = (0.0, [Length::Percent(50.0); 2]);
     let starts = words
         .first()
@@ -920,9 +1065,8 @@ fn conic_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
 /// A radial gradient's shape, size and centre, and whether the first
 /// argument was them: `[<ending-shape> || <radial-size>] [at <position>]`
 /// (CSS Images 3 §3.2.1).
-fn radial_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
+fn radial_prelude_words(words: &[&str]) -> Result<(GradientKind, bool), &'static str> {
     const WHY: &str = "a radial gradient starts with circle or ellipse, an extent keyword or radii, and `at` a position";
-    let words = split_top(first, ' ');
     // A number starts a radius: a sign, then a digit or a `.` and a digit. A
     // colour may start with `-` (`-exact-system-blue`), never with a number.
     let radius = |w: &str| {
@@ -931,8 +1075,10 @@ fn radial_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
         w.starts_with(|c: char| c.is_ascii_digit())
     };
     let keyword = |w: &str| {
-        let w = w.to_ascii_lowercase();
-        matches!(w.as_str(), "circle" | "ellipse" | "at") || EXTENTS.iter().any(|(k, _)| *k == w)
+        w.eq_ignore_ascii_case("circle")
+            || w.eq_ignore_ascii_case("ellipse")
+            || w.eq_ignore_ascii_case("at")
+            || EXTENTS.iter().any(|(k, _)| w.eq_ignore_ascii_case(k))
     };
     let (mut circle, mut extent, mut at) = (None, None, [Length::Percent(50.0); 2]);
     if !words.first().is_some_and(|w| keyword(w) || radius(w)) {
@@ -943,37 +1089,41 @@ fn radial_prelude(first: &str) -> Result<(GradientKind, bool), &'static str> {
         };
         return Ok((kind, false));
     }
-    let mut radii: Vec<Length> = Vec::new();
+    let mut radii = [Length::Px(0.0); 3];
+    let mut radii_len = 0usize;
     let mut last_radius = None;
-    for (i, w) in words.iter().enumerate() {
-        let w = w.to_ascii_lowercase();
-        match w.as_str() {
-            "circle" | "ellipse" if circle.is_none() => circle = Some(w == "circle"),
-            "at" => {
-                at = position(&words[i + 1..])?;
-                break;
+    for (i, &w) in words.iter().enumerate() {
+        if circle.is_none() && w.eq_ignore_ascii_case("circle") {
+            circle = Some(true);
+        } else if circle.is_none() && w.eq_ignore_ascii_case("ellipse") {
+            circle = Some(false);
+        } else if w.eq_ignore_ascii_case("at") {
+            at = position(&words[i + 1..])?;
+            break;
+        } else if radius(w) {
+            if last_radius.is_some_and(|j| j + 1 != i) {
+                return Err(WHY);
             }
-            _ if radius(&w) => {
-                if last_radius.is_some_and(|j| j + 1 != i) {
-                    return Err(WHY);
-                }
-                last_radius = Some(i);
-                radii.push(match position(&[w.as_str(), "center"]) {
-                    Ok([Length::Px(n) | Length::Percent(n), _]) if n < 0.0 => {
-                        return Err("a radial gradient's radius is not negative")
-                    }
-                    Ok([length, _]) => length,
-                    Err(_) => return Err("a radial gradient's radius is px or % (or unitless zero); other lengths are not implemented"),
-                });
+            last_radius = Some(i);
+            let length = length(w).ok_or("a radial gradient's radius is px or % (or unitless zero); other lengths are not implemented")?;
+            if w.starts_with('-') && !css_zero(position_number(w)) {
+                return Err("a radial gradient's radius is not negative");
             }
-            _ => match EXTENTS.iter().find(|(k, _)| *k == w) {
-                Some((_, e)) if extent.is_none() => extent = Some(*e),
-                _ => return Err(WHY),
-            },
+            if radii_len < radii.len() {
+                radii[radii_len] = length;
+            }
+            radii_len += 1;
+        } else if let Some((_, e)) = EXTENTS.iter().find(|(k, _)| w.eq_ignore_ascii_case(k)) {
+            if extent.is_some() {
+                return Err(WHY);
+            }
+            extent = Some(*e);
+        } else {
+            return Err(WHY);
         }
     }
     let size =
-        match (radii.as_slice(), extent, circle) {
+        match (&radii[..radii_len.min(radii.len())], extent, circle) {
             ([], extent, _) => RadialSize::Extent(extent.unwrap_or(Extent::FarthestCorner)),
             (_, Some(_), _) => {
                 return Err("a radial gradient's size is an extent keyword or radii, not both")
@@ -1010,26 +1160,22 @@ fn position(words: &[&str]) -> Result<[Length; 2], &'static str> {
     const WHY: &str = "a position is one or two of left/center/right, top/center/bottom, px or %";
     // (horizontal?, vertical?) each keyword may stand for.
     let one = |w: &str| -> Option<(Length, bool, bool)> {
-        Some(match w.to_ascii_lowercase().as_str() {
-            "left" => (Length::Percent(0.0), true, false),
-            "right" => (Length::Percent(100.0), true, false),
-            "top" => (Length::Percent(0.0), false, true),
-            "bottom" => (Length::Percent(100.0), false, true),
-            "center" => (Length::Percent(50.0), true, true),
-            other => {
-                let length = if let Some(p) = other.strip_suffix('%') {
-                    Length::Percent(exact_num::parse_f32(p).ok()?)
-                } else if let Some(px) = other.strip_suffix("px") {
-                    Length::Px(exact_num::parse_f32(px).ok()?)
-                } else {
-                    (exact_num::parse_f32(other).ok()? == 0.0).then_some(Length::Px(0.0))?
-                };
-                match length {
-                    Length::Px(n) | Length::Percent(n) if !n.is_finite() => return None,
-                    _ => (length, true, true),
-                }
-            }
-        })
+        if w.eq_ignore_ascii_case("left") {
+            return Some((Length::Percent(0.0), true, false));
+        }
+        if w.eq_ignore_ascii_case("right") {
+            return Some((Length::Percent(100.0), true, false));
+        }
+        if w.eq_ignore_ascii_case("top") {
+            return Some((Length::Percent(0.0), false, true));
+        }
+        if w.eq_ignore_ascii_case("bottom") {
+            return Some((Length::Percent(100.0), false, true));
+        }
+        if w.eq_ignore_ascii_case("center") {
+            return Some((Length::Percent(50.0), true, true));
+        }
+        Some((length(w)?, true, true))
     };
     let center = Length::Percent(50.0);
     match words {
@@ -1055,78 +1201,110 @@ fn position(words: &[&str]) -> Result<[Length; 2], &'static str> {
 /// Stops with CSS's fix-up (CSS Images 3 §3.5.3): the first defaults to
 /// 0%, the last to 100%, a position before an earlier one moves up to it,
 /// and the rest share their gaps evenly.
-fn stops(args: &[&str], conic: bool) -> Result<Vec<Stop>, &'static str> {
+fn stops<'a>(
+    first_stop: Option<&'a str>,
+    rest: impl Iterator<Item = &'a str>,
+    conic: bool,
+) -> Result<Vec<Stop>, &'static str> {
     // A conic stop's position may be an angle: its share of the turn.
     let percent = |w: &str| -> Option<f32> {
         if let Some(p) = w.strip_suffix('%') {
-            return exact_num::parse_f32(p).ok();
+            return css_f32(p);
         }
         conic.then(|| angle(w)).flatten().map(|deg| deg / 3.6)
     };
-    let mut authored: Vec<(ColorValue, Option<f32>, StopUnit)> = Vec::new();
-    for arg in args {
-        let words = split_top(arg, ' ');
+    const DUMMY_STOP: Stop = Stop {
+        color: ColorValue::Fixed(Color::TRANSPARENT),
+        at: 0.0,
+        unit: StopUnit::Auto,
+    };
+    let mut inline = [DUMMY_STOP; 8];
+    let mut inline_len = 0usize;
+    let mut heap: Vec<Stop> = Vec::new();
+    let mut push_stop = |stop: Stop| {
+        if heap.is_empty() && inline_len < inline.len() {
+            inline[inline_len] = stop;
+            inline_len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(inline_len + 4);
+                heap.extend_from_slice(&inline[..inline_len]);
+            }
+            heap.push(stop);
+        }
+    };
+    let mut has_px = false;
+    for arg in first_stop.into_iter().chain(rest) {
+        let words_buf = collect_words(arg);
+        let words = words_buf.as_slice();
         let mut split = words.len();
         while split > 0
             && words.len() - split < 2
-            && (is_position(words[split - 1]) || (conic && angle(words[split - 1]).is_some()))
+            && (is_css_number(position_number(words[split - 1]))
+                || (conic && angle(words[split - 1]).is_some()))
         {
             split -= 1;
         }
         if split == 0 {
             return Err("colour hints (a lone position between stops) are not implemented");
         }
-        let color = words[..split].join(" ");
+        let joined;
+        let color_str = if split == 1 {
+            words[0]
+        } else {
+            joined = words[..split].join(" ");
+            &joined
+        };
         // As written first: `parse_light_dark` would take a `light-dark()`
         // of legacy colours as their bytes, losing a `none` or a hue.
-        let color = crate::style::wide::parse_written(&color)
-            .or_else(|| ColorValue::parse_light_dark(&color))
-            .or_else(|| Color::parse(&color).map(ColorValue::Fixed))
+        let color = crate::style::wide::parse_written(color_str)
+            .or_else(|| ColorValue::parse_light_dark(color_str))
+            .or_else(|| Color::parse(color_str).map(ColorValue::Fixed))
             .ok_or("a stop's colour is a CSS colour (hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`) or `light-dark(a, b)`")?;
         // LLP 1100 D3: nothing converts a profile's colour, so nothing mixes it.
         if matches!(color, ColorValue::Profiled(_)) {
             return Err("a color in a profile's space (`color(--name …)`) is drawn by the platform and never mixed: not in a gradient");
         }
         if split == words.len() {
-            authored.push((color, None, StopUnit::Auto));
+            push_stop(Stop {
+                color,
+                at: 0.0,
+                unit: StopUnit::Auto,
+            });
         }
-        for w in &words[split..] {
-            let lower = w.to_ascii_lowercase();
-            let w = lower.as_str();
+        for &w in &words[split..] {
             let (n, unit) = if let Some(n) = percent(w) {
                 if !(0.0..=100.0).contains(&n) {
                     return Err("a stop's position is from 0% to 100%; positions past the ends are not implemented");
                 }
                 (n, StopUnit::Percent)
             } else if !conic {
-                let n = if let Some(px) = w.strip_suffix("px") {
-                    exact_num::parse_f32(px).ok()
-                } else {
-                    exact_num::parse_f32(w).ok().filter(|n| *n == 0.0)
-                }.filter(|n| n.is_finite())
-                    .ok_or("a stop's position is a percentage or a px length (or unitless zero); other lengths are not implemented")?;
+                let n = pixels(w).ok_or("a stop's position is a percentage or a px length (or unitless zero); other lengths are not implemented")?;
+                has_px = true;
                 (n, StopUnit::Px)
             } else {
                 return Err("a conic stop's position is a percentage or an angle");
             };
-            authored.push((color, Some(n), unit));
+            push_stop(Stop { color, at: n, unit });
         }
     }
-    if authored.len() < 2 {
+    let len = if heap.is_empty() {
+        inline_len
+    } else {
+        heap.len()
+    };
+    if len < 2 {
         return Err("a gradient needs at least two colour stops");
     }
-    if authored.len() > MAX_STOPS {
+    if len > MAX_STOPS {
         return Err("a gradient takes at most 64 colour stops");
     }
-    let mut stops: Vec<Stop> = authored
-        .into_iter()
-        .map(|(color, at, unit)| Stop {
-            color,
-            at: at.unwrap_or(0.0),
-            unit,
-        })
-        .collect();
-    if !stops.iter().any(|s| s.unit == StopUnit::Px) {
+    let mut stops = if heap.is_empty() {
+        inline[..inline_len].to_vec()
+    } else {
+        heap
+    };
+    if !has_px {
         fix_up(&mut stops);
     }
     Ok(stops)
@@ -1164,13 +1342,10 @@ fn fix_up(stops: &mut [Stop]) {
     }
 }
 
-fn is_position(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    let number = lower
-        .strip_suffix('%')
-        .or_else(|| lower.strip_suffix("px"))
-        .unwrap_or(&lower);
-    exact_num::parse_f32(number).is_ok()
+fn position_number(word: &str) -> &str {
+    word.strip_suffix('%')
+        .or_else(|| strip_unit(word, "px"))
+        .unwrap_or(word)
 }
 
 #[cfg(test)]

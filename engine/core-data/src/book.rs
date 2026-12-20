@@ -1,7 +1,4 @@
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
 use core::any::Any;
 use exact_plan::SlotsId;
 
@@ -12,13 +9,25 @@ pub struct MutationEffects {
     prepared: Box<dyn Any>,
 }
 
+impl<const F: usize> From<MutationChanges<F>> for MutationEffects {
+    fn from(mut changes: MutationChanges<F>) -> Self {
+        Self {
+            flags: changes.flags().collect(),
+            value: changes.value.take(),
+            // Preparation needs every occurrence after demand combines equal targets.
+            refresh: changes.refresh.clone(),
+            prepared: Box::new(changes),
+        }
+    }
+}
+
 type Project =
     fn(&dyn Book, usize, usize, usize, Option<&BTreeMap<usize, Question>>) -> Option<Value>;
 
 /// A borrowed view keeps optional page operations out of the book's vtable.
 /// Only a paginated product supplies a projection reader.
 pub struct ResourceRows<'a> {
-    rows: &'a [Resource],
+    pub(crate) rows: &'a [Resource],
     slots: usize,
     project: Option<Project>,
 }
@@ -30,6 +39,21 @@ impl<'a> ResourceRows<'a> {
 }
 
 impl dyn Book {
+    /// Newly committed compiled answers, in declaration order.
+    pub fn take_baked(&self) -> impl Iterator<Item = (usize, &[Value])> {
+        self.resources()
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let baked = row.baked.as_ref()?;
+                baked
+                    .ready
+                    .replace(false)
+                    .then_some((i, baked.args.as_slice()))
+            })
+    }
+
     pub fn stand_in(&self, index: usize) -> &Value {
         &self.resources().rows[index].placeholder
     }
@@ -119,6 +143,8 @@ pub trait Book: Any {
     ) -> Option<usize>;
     fn reschedule_poll(&mut self, index: usize, nominal: f64, done: f64, cutoff: f64);
     fn set_follow(&mut self, index: usize, armed: bool, now: f64);
+    fn next_failure(&self, index: usize) -> Option<&Value>;
+    fn finish_follow(&mut self, index: usize, now: f64);
     fn defer(&mut self, index: usize, deferred: bool) -> bool;
     fn waiting(&self, index: usize) -> usize;
     fn binding(&self, index: usize) -> usize;
@@ -184,7 +210,7 @@ pub trait Book: Any {
         &self,
         plan: &Plan,
         sends: Vec<Send>,
-        writes: &[(SlotsId, Value)],
+        writes: &mut Vec<(SlotsId, Value)>,
         head: Option<usize>,
         landed: Option<(Capability, Answer)>,
     ) -> Result<Option<MutationEffects>, CoreFault>;
@@ -201,8 +227,13 @@ pub trait Book: Any {
     fn canonical_encode(&self, omit_cached: bool, out: &mut Vec<u8>) -> BTreeMap<u64, u64>;
 }
 
-impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED: bool> Book
-    for Data<SENDS, CALLS, MEMBERS, PAGINATED>
+impl<
+        const SENDS: bool,
+        const CALLS: bool,
+        const MEMBERS: bool,
+        const PAGINATED: bool,
+        const F: usize,
+    > Book for Data<SENDS, CALLS, MEMBERS, PAGINATED, F>
 {
     #[cfg(debug_assertions)]
     fn member_work(&self, index: usize) -> Option<(usize, usize)> {
@@ -210,11 +241,11 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
     }
     #[cfg(debug_assertions)]
     fn retained_work(&self) -> String {
-        let live: BTreeMap<_, _> = self.live.iter().collect();
         format!(
-            "tickets {} {live:?} retired {:?} pending {:?} sent {} mutations {:?} due {:?} writers {:?}",
+            "tickets {} {:?} retired {:?} pending {:?} sent {} mutations {:?} due {:?} writers {:?}",
             self.next,
-            self.retired.iter().collect::<Vec<_>>(),
+            self.live.iter().collect::<BTreeMap<_, _>>(),
+            self.retired.list(),
             self.pending_failures,
             self.sent,
             self.mutations,
@@ -224,7 +255,9 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
     }
 
     fn due(&self) -> Option<(f64, Due)> {
-        let mutation = if SENDS { Data::due(self) } else { None };
+        let mutation = SENDS
+            .then(|| self.due.first().map(|(at, due)| (f64::from_bits(at), due)))
+            .flatten();
         let poll = self.polls.as_ref().and_then(|p| p.due());
         [mutation, poll]
             .into_iter()
@@ -251,15 +284,33 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
     }
     fn set_follow(&mut self, index: usize, armed: bool, now: f64) {
         if SENDS {
-            Data::set_follow(self, index, armed, now);
+            let mut row = core::mem::take(&mut self.mutations[index]);
+            row.follow = armed;
+            self.install_row(index, row, now);
         }
     }
+    fn next_failure(&self, index: usize) -> Option<&Value> {
+        self.mutations[index].next_failure()
+    }
+    fn finish_follow(&mut self, index: usize, now: f64) {
+        Data::finish_follow(self, index, now);
+    }
     fn defer(&mut self, index: usize, deferred: bool) -> bool {
-        SENDS && Data::defer(self, index, deferred)
+        if !SENDS {
+            return false;
+        }
+        let row = &mut self.mutations[index];
+        if row.deferred == deferred || (deferred && row.armed.is_none()) {
+            return false;
+        }
+        row.deferred = deferred;
+        self.due
+            .set(index, (!deferred).then_some(row.armed).flatten());
+        true
     }
     fn waiting(&self, index: usize) -> usize {
         if SENDS {
-            Data::waiting(self, index)
+            self.mutations[index].waiting.len()
         } else {
             0
         }
@@ -298,21 +349,21 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         &mut self,
         page: Option<exact_plan::page::Page>,
     ) -> Option<exact_plan::page::Page> {
-        let facts = &mut self.host_facts.as_mut()?.facts;
+        let facts = &mut self.host_facts.as_mut()?.sample;
         core::mem::replace(&mut facts.window_page, page)
     }
     fn host_fact_rows(&self) -> &[usize] {
         self.host_facts.as_ref().map_or(&[], |h| &h.rows)
     }
     fn host_facts(&self) -> Option<&host_facts::HostFacts> {
-        self.host_facts.as_ref().map(|h| &h.facts)
+        self.host_facts.as_ref().map(|h| &h.sample)
     }
     fn replace_host_facts(
         &mut self,
         facts: host_facts::HostFacts,
     ) -> Option<host_facts::HostFacts> {
         let host = self.host_facts.as_mut()?;
-        (host.facts != facts).then(|| core::mem::replace(&mut host.facts, facts))
+        (host.sample != facts).then(|| core::mem::replace(&mut host.sample, facts))
     }
     #[cfg(not(exact_core_no_std))]
     fn enable_accounts(&mut self) -> String {
@@ -331,7 +382,7 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
             if self
                 .resources
                 .get(resource)
-                .is_some_and(|r| r.source == "exactAccount")
+                .is_some_and(|r| r.sample == SampleKind::Account)
             {
                 acc.cached = Some(value.clone());
             }
@@ -367,15 +418,38 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
     }
 
     fn cell(&self, index: usize, part: ResourcePart) -> usize {
-        Data::cell(self, index, part)
+        if PAGINATED && part as usize >= 4 {
+            let ordinal = self.resources[index].pages().expect("page cell").ordinal;
+            return pages::cell(self.local_slots, self.resources.len(), ordinal, part);
+        }
+        self.local_slots + index * 4 + part as usize
     }
 
     fn is_current(&self, index: usize) -> bool {
-        Data::is_current(self, index)
+        let row = &self.resources[index];
+        if PAGINATED {
+            if let Some(pages) = row.pages() {
+                return pages.current();
+            }
+        }
+        if MEMBERS {
+            if let Some(family) = row.family() {
+                return family.live.current();
+            }
+        }
+        row.held.is_current_asked(row.context)
     }
 
     fn question_current(&self, index: usize, question: &Question) -> bool {
-        Data::question_current(self, index, question)
+        let row = &self.resources[index];
+        match question {
+            Question::Sample(_) | Question::Baked { .. } => true,
+            Question::Close | Question::Unmount(_) => false,
+            Question::Family(update) | Question::Pages(update) => update.current,
+            Question::Reuse { args }
+            | Question::Rejected { args, .. }
+            | Question::Ask { args, .. } => row.held.is_current(args, row.context),
+        }
     }
 
     fn ask(
@@ -388,51 +462,50 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         prior: Option<&Question>,
         layout: Option<Value>,
     ) -> Result<Option<Question>, Trap> {
-        let sample = layout
-            .or_else(|| {
-                self.viewport
-                    .as_ref()
-                    .filter(|v| v.rows.binary_search(&index).is_ok())
-                    .and_then(|v| (v.project)(plan, self.resources[index].ty, &v.sample))
-            })
-            .or_else(|| {
-                self.terminal_surface
-                    .as_ref()
-                    .filter(|s| s.rows.binary_search(&index).is_ok())
-                    .and_then(|s| (s.project)(plan, self.resources[index].ty, &s.sample))
-            })
-            .or_else(|| {
-                self.host_facts
-                    .as_ref()
-                    .filter(|h| h.rows.binary_search(&index).is_ok())
-                    .and_then(|h| (h.project)(plan, &plan.resources[index], &h.facts))
-            })
-            .or_else(|| self.polls.as_ref().and_then(|p| p.value(index).cloned()));
+        let res = &self.resources[index];
+        let sample = layout.or_else(|| match res.sample {
+            SampleKind::None => None,
+            SampleKind::Viewport => self
+                .viewport
+                .as_ref()
+                .and_then(|v| (v.project)(plan, res.ty, &v.sample)),
+            SampleKind::TerminalSurface => self
+                .terminal_surface
+                .as_ref()
+                .and_then(|s| (s.project)(plan, res.ty, &s.sample)),
+            SampleKind::HostFact => self
+                .host_facts
+                .as_ref()
+                .and_then(|h| (h.project)(plan, &plan.resources[index], &h.sample)),
+            SampleKind::Poll(entry) => self.polls.as_ref().map(|p| p.entries[entry].value.clone()),
+            #[cfg(not(exact_core_no_std))]
+            SampleKind::Account => self.account.as_deref().and_then(|a| a.cached.clone()),
+            #[cfg(exact_core_no_std)]
+            SampleKind::Account => None,
+        });
         #[cfg(not(exact_core_no_std))]
-        let (sample, seal) = {
-            let sample = sample.or_else(|| {
-                self.account
-                    .as_deref()
-                    .filter(|_| self.resources[index].source == "exactAccount")
-                    .and_then(|a| a.cached.clone())
-            });
-            let seal = self.account.as_deref().map(|a| a.seal.as_str());
-            (sample, seal)
-        };
+        let seal = self.account.as_deref().map(|a| a.seal.as_str());
         #[cfg(exact_core_no_std)]
         let seal: Option<&str> = None;
-        self.resources[index]
-            .ask::<MEMBERS, PAGINATED>(plan, run, scope, demand, prior, sample, seal)
+        res.ask::<MEMBERS, PAGINATED>(plan, run, scope, demand, prior, sample, seal)
     }
 
     fn state(&self, cap: Capability) -> TicketState {
-        Data::state(self, cap)
+        if self.target(cap).is_some() {
+            TicketState::Live
+        } else if usize::try_from(cap.ticket).is_ok_and(|ticket| self.retired.contains(ticket)) {
+            TicketState::Cancelled
+        } else if cap.ticket > 0 && cap.ticket < self.next {
+            TicketState::Consumed
+        } else {
+            TicketState::Unknown
+        }
     }
 
     fn is_http(&self, target: Target) -> bool {
         match target {
             Target::Resource(index) | Target::Member { family: index, .. } => {
-                self.resources[index].is_http()
+                self.resources[index].fetch.is_some()
             }
             Target::Mutation { fetch, .. } => fetch.is_some(),
         }
@@ -461,7 +534,16 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
                 self.resources[index].decode::<PAGINATED>(plan, body, held)?
             }
             Target::Mutation { index, fetch, .. } => {
-                self.decode_mutation(plan, index, fetch.ok_or_else(Failure::unspecified)?, body)
+                let fetch = fetch.ok_or_else(Failure::unspecified)?;
+                self.fetch_link.and_then(|link| {
+                    (link.reply)(
+                        plan,
+                        &plan.fetches[fetch],
+                        plan.mutations[index].ty,
+                        body,
+                        None,
+                    )
+                })
             }
         };
         value.ok_or_else(|| self.body_failure(plan, target, body))
@@ -533,47 +615,46 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
     }
 
     fn body_failure(&self, plan: &Plan, target: Target, body: &[u8]) -> Failure {
-        let diagnostic = self.fetch_link.and_then(|link| link.failure);
-        let Some(diagnostic) = diagnostic else {
+        let Some(diagnostic) = self.fetch_link.and_then(|link| link.failure) else {
             return Failure::unspecified();
         };
         let row = match target {
-            Target::Resource(index) | Target::Member { family: index, .. } => {
-                self.resources[index].fetch.as_ref().map(|(row, _)| row)
+            Target::Resource(i) | Target::Member { family: i, .. } => {
+                self.resources[i].fetch.as_ref().map(|(r, _)| r)
             }
             Target::Mutation { fetch, .. } => fetch.and_then(|i| plan.fetches.get(i)),
         };
-        row.map_or_else(Failure::unspecified, |row| {
-            diagnostic(plan, row, self.reply_type(plan, target), body)
+        row.map_or_else(Failure::unspecified, |r| {
+            (diagnostic.decode)(plan, r, self.reply_type(plan, target), body)
         })
     }
 
     fn take_calls(&mut self) -> Vec<Issued> {
-        Data::take_calls(self)
+        core::mem::take(&mut self.issued)
     }
 
     fn take_http(&mut self) -> Vec<IssuedHttp> {
-        Data::take_http(self)
+        core::mem::take(&mut self.http)
     }
 
     fn take_cancelled(&mut self) -> Vec<u64> {
-        Data::take_cancelled(self)
+        core::mem::take(&mut self.cancelled)
     }
 
     fn take_events(&mut self) -> Events {
-        Data::take_events(self)
+        core::mem::take(&mut self.events)
     }
 
     fn reserve_failure(&mut self) -> Result<(), CoreFault> {
-        Data::reserve_failure(self)
+        Ok(self.pending_failures.try_reserve(1)?)
     }
 
     fn pending_failures(&self) -> &[(Target, u64, Failure)] {
-        Data::pending_failures(self)
+        &self.pending_failures
     }
 
     fn settled_failures(&mut self) {
-        Data::settled_failures(self);
+        self.pending_failures.clear();
     }
 
     fn spent(
@@ -582,45 +663,74 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         refused: Option<Failure>,
         outcome: Result<(), Option<&str>>,
     ) {
-        Data::spent(self, cap, refused, outcome);
+        let Some((_, target)) = self.live.remove(&cap.ticket) else {
+            return;
+        };
+        match target {
+            Target::Resource(index) => {
+                if let Some(cause) = refused {
+                    self.pending_failures.push((target, 0, cause));
+                } else if !PAGINATED || self.resources[index].pages().is_none() {
+                    let held = &mut self.resources[index].held;
+                    if outcome.is_ok() {
+                        held.answered = held.asked.clone();
+                    }
+                    #[cfg(not(exact_core_no_std))]
+                    {
+                        held.failure = outcome.err().flatten().map(Into::into);
+                    }
+                }
+                self.resources[index].held.active = None;
+                self.resources[index].held.in_flight_http = None;
+            }
+            Target::Member { .. } => {
+                if let Some(cause) = refused {
+                    self.pending_failures.push((target, 0, cause));
+                }
+            }
+            Target::Mutation { index, .. } => {
+                if let Some(cause) = refused {
+                    let seq = self.mutations[index].take_sequence(cap).unwrap_or(0);
+                    self.pending_failures.push((target, seq, cause));
+                }
+            }
+        }
     }
 
     fn mutations(
         &self,
         plan: &Plan,
         sends: Vec<Send>,
-        writes: &[(SlotsId, Value)],
+        writes: &mut Vec<(SlotsId, Value)>,
         head: Option<usize>,
         landed: Option<(Capability, Answer)>,
     ) -> Result<Option<MutationEffects>, CoreFault> {
         if !SENDS {
             return Ok(None);
         }
-        let assigned: alloc::collections::BTreeSet<_> = writes
-            .iter()
-            .filter_map(|(id, _)| self.mutation_by_slot.get(id).copied())
-            .collect();
+        let mut assigned = Vec::new();
+        if !self.mutation_by_slot.is_empty() {
+            assigned.extend(
+                writes
+                    .iter()
+                    .filter_map(|(id, _)| self.mutation_by_slot.get(id).copied()),
+            );
+            assigned.sort_unstable();
+            assigned.dedup();
+        }
         if assigned.is_empty()
             && head.is_none()
             && sends.is_empty()
             && landed.is_none()
             && !self
-                .pending_failures()
+                .pending_failures
                 .iter()
                 .any(|(t, _, _)| matches!(t, Target::Mutation { .. }))
         {
             return Ok(None);
         }
-        let mut changes = Data::mutations(self, plan, sends, assigned, head, landed)?;
-        let flags = changes.flags().collect();
-        let value = changes.value.take();
-        let refresh = changes.refresh.clone();
-        Ok(Some(MutationEffects {
-            flags,
-            value,
-            refresh,
-            prepared: Box::new(changes),
-        }))
+        let changes = Data::mutations(self, plan, sends, assigned, writes, head, landed)?;
+        Ok(Some(changes.into()))
     }
 
     fn prepare<'a>(
@@ -631,13 +741,9 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         mutations: Option<MutationEffects>,
         reads: &dyn Fn(usize) -> Option<RootReads<'a>>,
     ) -> Result<Box<dyn Any>, CoreFault> {
-        let bits = if let Some(mutations) = mutations {
-            *mutations
-                .prepared
-                .downcast::<MutationChanges>()
-                .map_err(|_| CoreFault::InvalidPlan)?
-        } else {
-            MutationChanges::default()
+        let bits = match mutations {
+            Some(m) => *m.prepared.downcast().map_err(|_| CoreFault::InvalidPlan)?,
+            None => MutationChanges::default(),
         };
         Ok(Box::new(Data::prepare(
             self, plan, turn, questions, bits, reads,
@@ -648,7 +754,7 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         Data::install(
             self,
             *prepared
-                .downcast::<Prepared>()
+                .downcast::<Prepared<F>>()
                 .expect("same source work book"),
             now,
         );
@@ -662,50 +768,21 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
             out.push(u8::from(row.held.closed));
             out.push(u8::from(row.held.unmounted));
             if !omit_cached {
-                match &row.held.asked {
-                    None => out.push(0),
-                    Some(args) => {
-                        out.push(1);
-                        let bytes = Value::list(args.clone()).to_bytes();
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
-                }
-                match &row.held.answered {
-                    None => out.push(0),
-                    Some(args) => {
-                        out.push(1);
-                        let bytes = Value::list(args.clone()).to_bytes();
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(&bytes);
-                    }
+                for args in [&row.held.asked, &row.held.answered] {
+                    push_opt_bytes(out, args.as_deref().map(encode_list).as_deref());
                 }
             }
-            match row.held.active {
-                None => out.push(0),
-                Some(cap) => {
-                    out.push(1);
-                    let next = ticket_map.len() as u64;
-                    let mapped = *ticket_map.entry(cap.ticket()).or_insert(next);
-                    out.extend_from_slice(&mapped.to_le_bytes());
-                }
+            out.push(u8::from(row.held.active.is_some()));
+            if let Some(cap) = row.held.active {
+                push_ticket(&mut ticket_map, cap.ticket(), out);
             }
-            match &row.held.failure {
-                None => out.push(0),
-                Some(msg) => {
-                    out.push(1);
-                    out.extend_from_slice(&(msg.len() as u64).to_le_bytes());
-                    out.extend_from_slice(msg.as_bytes());
-                }
-            }
-            if PAGINATED && row.pages().is_some() {
+            push_opt_bytes(out, row.held.failure.as_deref().map(str::as_bytes));
+            if let Some(pages) = PAGINATED.then(|| row.pages()).flatten() {
                 out.push(2);
-                row.pages().unwrap().canonical_encode(omit_cached, out);
-            } else if let Some(family) = row.family() {
+                pages.canonical_encode(omit_cached, out);
+            } else if let Some(set) = MEMBERS.then(|| row.family()).flatten() {
                 out.push(1);
-                family
-                    .live
-                    .canonical_encode(omit_cached, &mut ticket_map, out);
+                set.live.canonical_encode(omit_cached, &mut ticket_map, out);
             } else {
                 out.push(0);
             }
@@ -722,30 +799,25 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
         }
         out.extend_from_slice(&(self.pending_failures.len() as u64).to_le_bytes());
         for (target, _, failure) in &self.pending_failures {
-            match target {
-                Target::Resource(i) => {
-                    out.push(1);
-                    out.extend_from_slice(&(*i as u64).to_le_bytes());
-                }
-                Target::Member { family, id } => {
-                    out.push(2);
-                    out.extend_from_slice(&(*family as u64).to_le_bytes());
-                    out.extend_from_slice(&(*id as u64).to_le_bytes());
-                }
-                Target::Mutation { index, .. } => {
-                    out.push(3);
-                    out.extend_from_slice(&(*index as u64).to_le_bytes());
-                }
+            let (tag, a, b) = match *target {
+                Target::Resource(i) => (1u8, i as u64, None),
+                Target::Member { family, id } => (2, family as u64, Some(id as u64)),
+                Target::Mutation { index, .. } => (3, index as u64, None),
+            };
+            out.push(tag);
+            out.extend_from_slice(&a.to_le_bytes());
+            if let Some(b) = b {
+                out.extend_from_slice(&b.to_le_bytes());
             }
-            let bytes = failure.report().to_bytes();
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            out.extend_from_slice(&bytes);
+            push_bytes(out, &failure.report().to_bytes());
         }
-        if let Some((at, due)) = self.due() {
-            out.push(1);
+        let due = self.due();
+        out.push(u8::from(due.is_some()));
+        if let Some((at, due)) = due {
             out.extend_from_slice(&at.to_bits().to_le_bytes());
             let (tag, idx) = match due {
                 Due::Then(i) => (1u8, i as u64),
+                Due::Completion(i, _) => (6, i as u64),
                 Due::Queue(i) => (2, i as u64),
                 Due::Timer(i) => (3, i as u64),
                 Due::Poll(i) => (4, i as u64),
@@ -753,8 +825,6 @@ impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED:
             };
             out.push(tag);
             out.extend_from_slice(&idx.to_le_bytes());
-        } else {
-            out.push(0);
         }
         ticket_map
     }

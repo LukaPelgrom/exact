@@ -81,7 +81,10 @@ impl Lowerer<'_> {
                 if lower.ends_with(".woff2") {
                     return err(
                         "lower-font-format",
-                        format!("`{}` is WOFF2; v1 font sources are TTF or OTF", face.source),
+                        format!(
+                            "`{}` is WOFF2. Declare the TTF or OTF file and the web build will encode it as WOFF2",
+                            face.source
+                        ),
                         face.span,
                     );
                 }
@@ -157,8 +160,21 @@ impl Lowerer<'_> {
                 }
                 // `@font-face`'s `auto` descriptors are the file's own
                 // ranges: a static face is normal width at 400.
-                let axes = std::fs::read(&canonical)
-                    .map(|bytes| crate::font_axes::read(&bytes))
+                let bytes = std::fs::read(&canonical).ok();
+                if let Some(reads) = &mut self.cx.reads {
+                    if let Some(bytes) = &bytes {
+                        reads.assets.push(crate::cx::AssetRead::Local {
+                            path: full.clone(),
+                            resolved: canonical.clone(),
+                            digest: crate::cx::digest(bytes),
+                        });
+                    } else {
+                        // A failed read after a successful open says nothing about a later open.
+                        self.cx.reads = None;
+                    }
+                }
+                let axes = bytes
+                    .map(|b| crate::font_axes::read(&b))
                     .unwrap_or_default();
                 // An unread file is recorded with a length no file can have, so the
                 // write check never trusts its faces.
@@ -222,42 +238,109 @@ impl Lowerer<'_> {
         Ok(uses)
     }
 
-    /// `font-family`'s value with each family name replaced by its stack id,
-    /// resolved now. A runtime expression stays a string for the host to
-    /// resolve (LLP 1019 D2).
-    pub(super) fn family_stacks(&mut self, value: &Expr) -> Result<Expr, LowerError> {
-        if matches!(value, Expr::Str(s, _) if family_clear(s)) {
-            return Ok(value.clone());
+    /// Literal choices use compiled stack ids. The host resolves runtime strings
+    /// against installed and generic families (LLP 1019 D2).
+    pub(super) fn family_code(
+        &mut self,
+        a: &Attr,
+        scope: &Scope,
+        locals: u16,
+    ) -> Result<Code, LowerError> {
+        let mut value = a.value.clone();
+        fold_constant_families(&mut value);
+        // A choice can mix stack ids, string clears and missing class rows.
+        // A bare `none` still needs to fail the string check.
+        if !matches!(value, Expr::None(_)) && Self::literal_arms(&value) {
+            self.replace_arms(&mut value)?;
+            return self.expr_code(&value, scope, locals);
         }
-        let mut folded = value.clone();
-        fold_constant_families(&mut folded);
-        let mut bundled = None;
-        family_arms(&folded, &mut |name, span| {
+        let (code, ty) = self.typed_code(&value, scope, locals)?;
+        if !ty.is_string() && !matches!(&ty, Ty::Option(inner) if inner.is_string()) {
+            return err("lower-attr-type", "`font-family` needs a string", a.span);
+        }
+        self.check_runtime_family(&value, scope, Some(ty))?;
+        Ok(code)
+    }
+
+    /// An enum paired with an ordinary string widens to `string`. Check
+    /// each arm in its own scope while its members are still known.
+    fn check_runtime_family(
+        &self,
+        e: &Expr,
+        scope: &Scope,
+        ty: Option<Ty>,
+    ) -> Result<(), LowerError> {
+        let infer = |value| {
+            contract_types::infer(value, scope, &self.types.shapes).map_err(|e| LowerError {
+                id: e.id,
+                message: e.message,
+                span: e.span,
+            })
+        };
+        match e {
+            Expr::Str(name, span) => self.check_runtime_names(name, *span),
+            Expr::Ternary(_, yes, no, _) => {
+                self.check_runtime_family(yes, scope, None)?;
+                self.check_runtime_family(no, scope, None)
+            }
+            Expr::Match {
+                subject,
+                var,
+                some,
+                none,
+                ..
+            } => {
+                let mut inner = scope.clone();
+                inner.push_some_of(var, infer(subject)?);
+                self.check_runtime_family(some, &inner, None)?;
+                self.check_runtime_family(none, scope, None)
+            }
+            Expr::Let {
+                name, value, body, ..
+            } => {
+                let mut inner = scope.clone();
+                inner.push_let(name, 0, infer(value)?);
+                self.check_runtime_family(body, &inner, None)
+            }
+            _ => {
+                let ty = match ty {
+                    Some(ty) => ty,
+                    None => infer(e)?,
+                };
+                let ty = match ty {
+                    Ty::Option(inner) => *inner,
+                    ty => ty,
+                };
+                if let Ty::Enum(members) = ty {
+                    for member in members {
+                        self.check_runtime_names(&member, e.span())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_runtime_names(&self, value: &str, span: Span) -> Result<(), LowerError> {
+        for name in family_names(value, span)? {
             if self
                 .declared_fonts
                 .keys()
-                .any(|declared| declared.eq_ignore_ascii_case(name))
+                .any(|declared| declared.eq_ignore_ascii_case(&name))
             {
-                bundled = Some(span);
-            }
-        })?;
-        if !Self::literal_arms(&folded) {
-            if let Some(span) = bundled {
                 return err(
                     "lower-font-runtime-bundled",
                     "a runtime `font-family` string may name installed or generic families only; use a literal choice for a bundled font",
                     span,
                 );
             }
-            return Ok(folded);
         }
-        self.replace_arms(&mut folded)?;
-        Ok(folded)
+        Ok(())
     }
 
-    pub(super) fn literal_arms(e: &Expr) -> bool {
+    fn literal_arms(e: &Expr) -> bool {
         match e {
-            Expr::Str(..) => true,
+            Expr::Str(..) | Expr::None(_) => true,
             Expr::Ternary(_, yes, no, _) => Self::literal_arms(yes) && Self::literal_arms(no),
             Expr::Match { some, none, .. } => Self::literal_arms(some) && Self::literal_arms(none),
             Expr::Let { body, .. } => Self::literal_arms(body),
@@ -280,8 +363,10 @@ impl Lowerer<'_> {
 
     fn replace_arms(&mut self, e: &mut Expr) -> Result<(), LowerError> {
         match e {
+            // A missing class row leaves the inherited family in effect.
+            Expr::None(_) => {}
             // A clear stays a string so the runner retains its written bit.
-            Expr::Str(name, _) if name.trim().is_empty() || family_clear(name) => {}
+            Expr::Str(name, _) if family_clear(name) => {}
             Expr::Str(name, span) => {
                 // A quoted comma belongs to one family, not a cached list.
                 let cache_key = format!("\0{name}");
@@ -331,7 +416,7 @@ impl Lowerer<'_> {
                 self.replace_arms(none)?;
             }
             Expr::Let { body, .. } => self.replace_arms(body)?,
-            _ => unreachable!("family_arms admitted only these"),
+            _ => unreachable!("literal_arms admitted only these"),
         }
         Ok(())
     }
@@ -374,17 +459,17 @@ pub(super) fn font_uses<F>(
     for leaf in leaves {
         let mut folded = leaf.clone();
         fold_constant_families(&mut folded);
-        if let Expr::Str(text, _) = &folded {
+        if let Expr::Str(text, span) = &folded {
             if let Some((_, stacks)) = token_values(text) {
                 for stack in stacks {
                     let members =
                         exact_kernel_style::style::theme::typeface::family_members(&stack);
                     names.extend(members.into_iter().filter(|(f, _)| *f).map(|(_, m)| m));
                 }
-                continue;
+            } else {
+                names.extend(family_names(text, *span)?);
             }
         }
-        family_arms(&folded, &mut |name, _| names.push(name.to_string()))?;
     }
     let italic = match attrs.iter().find(|a| a.name == "font-style") {
         None => Some(false),
@@ -406,37 +491,16 @@ pub(super) fn font_uses<F>(
         .collect())
 }
 
-/// `font-family="inherit"` (or `unset`), as a reset writes it: a written
-/// clear, which names no family and passes a control's start (LLP 1104 D4).
+/// An empty family, `inherit` or `unset` clears the row but keeps its written bit (LLP 1104 D4).
 fn family_clear(s: &str) -> bool {
-    ["inherit", "unset"].contains(&s.trim().to_ascii_lowercase().as_str())
-}
-
-/// Visit the literal family names for validation, including ones beside
-/// runtime arms; the remaining string is resolved when it changes.
-fn family_arms(e: &Expr, visit: &mut dyn FnMut(&str, Span)) -> Result<(), LowerError> {
-    match e {
-        Expr::Str(name, _) if name.trim().is_empty() || family_clear(name) => Ok(()),
-        Expr::Str(name, span) => {
-            for member in family_names(name, *span)? {
-                visit(&member, *span);
-            }
-            Ok(())
-        }
-        Expr::Ternary(_, yes, no, _) => {
-            family_arms(yes, visit)?;
-            family_arms(no, visit)
-        }
-        Expr::Match { some, none, .. } => {
-            family_arms(some, visit)?;
-            family_arms(none, visit)
-        }
-        Expr::Let { body, .. } => family_arms(body, visit),
-        _ => Ok(()),
-    }
+    let s = s.trim();
+    s.is_empty() || s.eq_ignore_ascii_case("inherit") || s.eq_ignore_ascii_case("unset")
 }
 
 fn fold_constant_families(value: &mut Expr) {
+    if let Some(input) = values::enum_argument(value) {
+        *value = input.clone();
+    }
     match value {
         Expr::Template(parts, span)
             if parts.iter().all(|part| {
@@ -471,6 +535,9 @@ fn fold_constant_families(value: &mut Expr) {
 }
 
 fn family_names(value: &str, span: Span) -> Result<Vec<String>, LowerError> {
+    if family_clear(value) {
+        return Ok(Vec::new());
+    }
     exact_forma::family_names(value).map_err(|e| LowerError {
         id: e.id,
         message: e.message,

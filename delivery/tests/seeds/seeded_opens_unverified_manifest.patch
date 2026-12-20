@@ -1,12 +1,19 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -1020,7 +1020,8 @@
-         let directory = self.release_directory(digest)?;
-         let pin = pin(&directory)?;
-         drop(lock);
--        let manifest = Self::manifest_in(&directory, digest, release.manifest_bytes)?;
+@@ -1125,13 +1125,10 @@
+     fn load_pinned(
+         &self,
+-        release: Release,
++        _release: Release,
+         directory: Directory,
+         pin: record::Lock,
+     ) -> Result<Generation> {
+-        let manifest = Self::manifest_in(
+-            &directory,
+-            release.id.manifest_sha256,
+-            release.manifest_bytes,
+-        )?;
 +        let file = directory.open_file("manifest.json", false)?.ok_or(Error::StaleRelease)?;
 +        let manifest: BundleManifest = serde_json::from_reader(file)?;
-         let (_lock, current, binary) = self.lock_selection(None)?;
-         if current.activation != boot.activation
-             || self.launch_selection(&current, &binary) != selection
+         Ok(Generation::installed(&self.root, manifest.assets, pin))
+     }

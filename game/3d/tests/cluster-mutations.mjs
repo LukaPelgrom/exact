@@ -5,6 +5,9 @@ assertBunVersion();
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 const cases = [
+  ['nearer slice on equality', 'game/3d/src/clusters.wgsl', 'depth >= lit_boundary(11u)', 'depth > lit_boundary(11u)', 'cluster_slices', 'five_reads_choose_the_farther_slice_at_every_tie'],
+  ['sixth boundary read', 'game/3d/src/clusters.wgsl', 'let z = start +', 'let extra = lit_boundary(0u);\n    let z = start +', 'cluster_slices', 'five_reads_choose_the_farther_slice_at_every_tie'],
+  ['last endpoint read', 'game/3d/src/clusters.wgsl', 'let z = start +', 'let extra = lit_boundary(23u);\n    let z = start +', 'cluster_slices', 'five_reads_choose_the_farther_slice_at_every_tie'],
   ['zero range upload', 'game/3d/src/lamps.rs', 'if lamp.range == 0.0 || scope.is_some_and(|v| v != at.view)', 'if scope.is_some_and(|v| v != at.view)', 'cluster_revision', 'positive_zero_positive_range_changes_pixels'],
   ['positive-only range', 'game/3d/src/lamps.rs', '.all(|v| v.is_finite() && *v >= 0.0),', '.all(|v| v.is_finite() && *v >= 0.0) && *range > 0.0,', 'cluster_revision', 'positive_zero_positive_range_changes_pixels'],
   ['quarter-turn refusal', 'game/3d/src/lamps.rs', 'outer <= core::f32::consts::FRAC_PI_2', 'outer < core::f32::consts::FRAC_PI_2', 'cluster_revision', 'a_quarter_turn_outer_angle_is_legal'],

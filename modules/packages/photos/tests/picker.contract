@@ -1,0 +1,7 @@
+use pickMedia, PhotoAsset from "@exact/photos"
+component App:
+  mutation photos as shape PhotoAsset[]
+  action load:
+    send photos = pickMedia()
+  view:
+    button "Load" press=load

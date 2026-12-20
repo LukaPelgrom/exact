@@ -26,6 +26,9 @@ const BORDER_COLOR: u8 = Property::COUNT as u8 + 1;
 /// A path's `d` (LLP 1055.000 D15): its property's code, past the wire's.
 const PATH_D: u8 = Property::D as u8 + 1;
 
+/// CSS `filter`, after a path's `d`.
+const FILTER: u8 = PATH_D + 1;
+
 /// Round `n` up to a multiple of 8.
 pub const fn align8(n: usize) -> usize {
     (n + 7) & !7
@@ -365,6 +368,7 @@ impl<'a> Reader<'a> {
                 0 => TransitionProperty::All,
                 BORDER_COLOR => TransitionProperty::BorderColor,
                 PATH_D => TransitionProperty::Property(Property::D),
+                FILTER => TransitionProperty::Filter,
                 p => TransitionProperty::Property(
                     Property::from_wire(p - 1)
                         .filter(|p| *p != Property::ShadowColor)
@@ -702,6 +706,7 @@ impl Writer {
                 TransitionProperty::All => 0,
                 TransitionProperty::Property(p) => p as u8 + 1,
                 TransitionProperty::BorderColor => BORDER_COLOR,
+                TransitionProperty::Filter => FILTER,
             });
             self.f32(transition.duration as f32);
             self.f32(transition.delay as f32);
@@ -743,7 +748,24 @@ mod tests {
         // schema. The literal makes an accidental removal of that coupling a
         // test failure whenever the byte snapshot above is intentionally moved.
         // Recomputed when the schema changes; the digest test prints the value.
-        assert_eq!(SCHEMA_DIGEST, 0xe389068532634bd9);
+        assert_eq!(SCHEMA_DIGEST, 0xe91868fefe5f616a);
+    }
+
+    #[test]
+    fn filter_transition_round_trips_without_claiming_an_engine_property() {
+        let list = Transitions::parse("filter 250ms ease").unwrap();
+        let mut writer = Writer::new();
+        writer.transitions(&list);
+        let bytes = writer.into_vec();
+        assert_eq!(bytes[1], 30);
+        let decoded = Reader::new(&bytes).transitions().unwrap();
+        assert_eq!(decoded, list);
+        for property in Property::ALL
+            .into_iter()
+            .chain([Property::Layout, Property::D])
+        {
+            assert!(decoded.matching(property).is_none(), "{property:?}");
+        }
     }
 
     #[test]

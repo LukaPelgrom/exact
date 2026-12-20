@@ -52,25 +52,18 @@ extension ExactModuleContext {
         let context = AuthenticationAnchor(window)
       #endif
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) {
-        response, error in
+        @Sendable response, error in
         Task { @MainActor in
           if let error {
             reply.fail(error)
             return
           }
-          guard let response,
-            var result = URLComponents(url: response, resolvingAgainstBaseURL: false)
-          else {
-            reply.fail(ModuleCallError.declaredRefusal(reason: "Missing authorization response"))
-            return
+          do {
+            try reply.send(
+              Self.checkedAuthorizationResponse(response, callback: callback, state: token))
+          } catch {
+            reply.fail(error)
           }
-          let states = (result.queryItems ?? []).filter { $0.name == "state" }
-          result.query = nil
-          guard result.url == callback, states == [URLQueryItem(name: "state", value: token)] else {
-            reply.fail(ModuleCallError.declaredRefusal(reason: "Unmatched authorization response"))
-            return
-          }
-          reply.send(response)
         }
       }
       session.presentationContextProvider = context
@@ -79,5 +72,32 @@ extension ExactModuleContext {
         withExtendedLifetime(context) { session.cancel() }
       }
     }
+  }
+
+  static func checkedAuthorizationResponse(_ response: URL?, callback: URL, state: String) throws
+    -> URL
+  {
+    guard let response, var result = URLComponents(url: response, resolvingAgainstBaseURL: false)
+    else {
+      throw ModuleCallError.declaredRefusal(reason: "Missing authorization response")
+    }
+    guard result.percentEncodedFragment == nil else {
+      throw ModuleCallError.declaredRefusal(reason: "CallbackFragment")
+    }
+    let states = (result.queryItems ?? []).filter { $0.name == "state" }
+    guard states == [URLQueryItem(name: "state", value: state)] else {
+      throw ModuleCallError.declaredRefusal(
+        reason: states.count > 1 ? "DuplicateState" : "StateMismatch")
+    }
+    result.query = nil
+    guard result.url == callback else {
+      if let address = result.url?.absoluteString,
+        address == callback.absoluteString + "/" || callback.absoluteString == address + "/"
+      {
+        throw ModuleCallError.declaredRefusal(reason: "CallbackTrailingSlashMismatch")
+      }
+      throw ModuleCallError.declaredRefusal(reason: "CallbackMismatch")
+    }
+    return response
   }
 }

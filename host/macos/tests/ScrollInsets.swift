@@ -1,7 +1,7 @@
 let macosHasSnap = true
 
 let macosHasVisualEffects = false
-final class MacRowImages {}
+final class MacRowImages { var active = false }
 final class SceneTextView: NSView {}
 struct MacPointerTarget {
   let listens = false
@@ -23,8 +23,11 @@ typealias ExactSceneNode = (
   flags: UInt32, generation: UInt32, frame: CGRect, x: CGFloat, y: CGFloat
 )
 struct ExactScenePaint { var background_light: UInt32 = 0, background_dark: UInt32 = 0 }
-enum SceneTable { case paint }
-func packedNSColor(_ rgba: UInt32) -> NSColor { .clear }
+struct ExactSceneScrollPlacement {
+  var node, sequence, input_epoch, kind, run: UInt32
+  var total: Float
+}
+func macViewIsDark(_ view: NSView) -> Bool { false }
 struct PixelGrid {
   func snap(_ v: CGFloat) -> CGFloat { v.rounded() }
 }
@@ -35,10 +38,8 @@ enum SceneFlag {
   static let stickyTopHeader: UInt32 = 1 << 30
   static let nativeHover: UInt32 = 1, disabled: UInt32 = 2, scrollCompletion: UInt32 = 4
 }
-struct ExactSceneTarget {
-  let revision: UInt64, node: UInt32, generation: UInt32
-}
 final class Snapshot {
+  var entries: [InspectorEntry] = []
   var header = (revision: UInt64(1), session: UInt64(1), generation: UInt32(1))
   var generation: UInt32 = 1
   var frames: [UInt32: CGRect] = [:]
@@ -47,7 +48,16 @@ final class Snapshot {
   func children(_ id: UInt32) -> [UInt32] { childIds[id] ?? [] }
   func firstChild(_ id: UInt32) -> UInt32? { children(id).first }
   func parent(_ id: UInt32) -> Int { parents[id] ?? -1 }
-  func row(_ id: UInt32, _ table: SceneTable) -> ExactScenePaint? { nil }
+  /// Each row belongs to the node generation that published it: a new mount has its own planner.
+  var placements: [UInt32: (generation: UInt32, row: ExactSceneScrollPlacement)] = [:]
+  var refresh: ExactSceneRefresh?
+  func row<T>(_ id: UInt32, _ table: SceneTable) -> T? {
+    if table == .refresh { return refresh as? T }
+    if table == .chrome { return ExactSceneChrome(scroll: 8) as? T }
+    guard table == .scrollplacement, let held = placements[id], held.generation == generation
+    else { return nil }
+    return held.row as? T
+  }
   func node(_ id: UInt32) -> ExactSceneNode? {
     let rect = frames[id] ?? .zero
     if id == 34 { return (SceneFlag.nativeHover, generation, rect, rect.minX, rect.minY) }
@@ -59,61 +69,73 @@ final class Snapshot {
   func place(_ id: UInt32) -> Int? { Int(id) }
   func inert(_ id: UInt32) -> Bool { false }
 }
-func queryAppScrollQuiet(
-  _ raw: UnsafeMutableRawPointer, _ id: UInt32, _ lo: inout Double, _ hi: inout Double
-) -> Bool {
-  if id == 5 { return false }
-  lo = -.infinity
-  hi = .infinity
-  return true
+func appListPlacementRow(_ snapshot: Snapshot?, _ id: UInt32) -> ExactSceneScrollPlacement? {
+  snapshot?.row(id, .scrollplacement)
 }
-func appListPlacement(
-  _ raw: UnsafeMutableRawPointer, _ id: UInt32, _ shift: UnsafeMutablePointer<Double>?,
-  _ endSlack: UnsafeMutablePointer<Double>?
+func appListRows(
+  _ raw: UnsafeMutableRawPointer, _ id: UInt32, _ endSlack: UnsafeMutablePointer<Double>?
 ) -> Int {
   let host = Unmanaged<SessionView>.fromOpaque(raw).takeUnretainedValue()
-  shift?.pointee = host.anchorShift
   endSlack?.pointee = host.endSlack
   return host.rowCount
-}
-func setAppScrollInteractive(_ raw: UnsafeMutableRawPointer, _ active: Bool) {}
-func postAppNativeEvent(
-  _ raw: UnsafeMutableRawPointer, _ target: ExactSceneTarget,
-  _ kind: UInt32, _ value: String, _ snapshot: Snapshot
-) -> Bool { false }
-func postAppScrolled(
-  _ raw: UnsafeMutableRawPointer, _ identity: UInt64, _ generation: UInt32,
-  _ target: inout ExactSceneTarget, _ offset: Double, _ maximum: Double, _ completed: Bool
-) -> Bool {
-  let host = Unmanaged<SessionView>.fromOpaque(raw).takeUnretainedValue()
-  if host.full { return false }
-  if target.node == 33 { host.lastStrip = (offset, maximum) }
-  if target.node == 5 || target.node == 8 { host.changes.append(offset) }
-  if completed { host.ends.append(offset) }
-  return true
 }
 struct AppEditorIdle {
   var inputs = 0
   mutating func activity() { inputs += 1 }
 }
-final class SessionView {
+final class SessionView: NSView {
+  var pageZoom = MacPageZoom()
+  override var isFlipped: Bool { true }
+  var scrollActivity: [Bool] = []
+  var reportInteractive = false
+  var reportModes: [Bool] = []
+  let routeOwners = TestRouteOwners()
   var full = false
   var rowCount = 0
   var endSlack = 0.0
-  var anchorShift = 0.0
+  /// Core's keyed displacement of list 8, published as its placement request. Each node
+  /// generation starts a run from the shift at its first edit.
+  var anchorShift = 0.0 {
+    didSet {
+      if shiftGeneration != snapshot?.generation {
+        (shiftGeneration, shiftBase, run) = (snapshot?.generation, oldValue, run + 1)
+      }
+      publish(8, kind: 1, total: anchorShift - shiftBase)
+    }
+  }
+  var shiftGeneration: UInt32?
+  var shiftBase = 0.0
+  var run: UInt32 = 0
+  var sequence: UInt32 = 0
+  var placed: [MacPlaced] = []
+  /// The worker queue has no slot for a placement answer or notice.
+  var placedFull = false
+  /// Answers and reports in the order the session received them.
+  var wire: [String] = []
+  /// Publish a placement request for `node`, as core's scene table carries it. Without an
+  /// epoch it follows every gesture the host began.
+  func publish(_ node: UInt32, kind: UInt32, total: Double = 0, epoch: UInt32 = .max) {
+    guard let snapshot else { return }
+    sequence += 1
+    let row = ExactSceneScrollPlacement(
+      node: node, sequence: sequence, input_epoch: epoch, kind: kind, run: kind == 1 ? run : 0,
+      total: Float(total))
+    snapshot.placements[node] = (snapshot.generation, row)
+  }
   var editorIdle = AppEditorIdle()
   var rowRecycleAllowed = false
   var scrollReportsStorage: AnyObject?
-  var scrollGeometry: SessionView { self }
-  func schedule(_ host: SessionView, node: UInt32) {}
+  var deferredWrites = MacDeferredWrites()
+  let scrollGeometry = RecordingScrollGeometry()
   var hoveredNode: UInt32?
   var snapshot: Snapshot? = Snapshot()
-  var window: NSWindow?
+  var testWindow: NSWindow?
+  override var window: NSWindow? { super.window ?? testWindow }
   var session: UnsafeMutableRawPointer? { Unmanaged.passUnretained(self).toOpaque() }
   var views: [UInt32: NSView] = [:]
   var shadows: [UInt32: [NSView]] = [:]
-  func placement(_ id: UInt32, in snapshot: Snapshot) -> (NSView, CGRect, CGPoint) {
-    (views[id]!, snapshot.frames[id] ?? .zero, .zero)
+  func placement(_ id: UInt32, in snapshot: Snapshot) -> (NSView, CGRect, CGPoint, PixelGrid) {
+    (views[id]!, snapshot.frames[id] ?? .zero, .zero, PixelGrid())
   }
   var ends: [Double] = []
   var changes: [Double] = []
@@ -201,22 +223,18 @@ func snapMacScrollTarget(_ host: SessionView, _ id: UInt32, _ view: NSView, _ po
   scene.frames = [22: section.frame, 23: heading.frame]
   scene.childIds = [20: [22], 22: [23]]
   scene.parents = [22: 20, 23: 22]
-  applyMacSectionHeaders(host, scene, [20, 22, 23], PixelGrid(), changed: nil)
+  applyMacSectionHeaders(host, scene, [20, 22, 23], changed: nil)
   a.contentView.scrollToPosition(CGPoint(x: 0, y: 110))
   precondition(heading.frame.minY == 60 && shadow.frame.minY == 56)
   scene.childIds = [21: [22], 22: [23]]
   scene.parents[22] = 21
   b.flippedDoc.addSubview(section)
-  applyMacSectionHeaders(host, scene, [20, 21, 22], PixelGrid(), changed: [20, 21])
+  applyMacSectionHeaders(host, scene, [20, 21, 22], changed: [20, 21])
   b.contentView.scrollToPosition(CGPoint(x: 0, y: 160))
   a.contentView.scrollToPosition(CGPoint(x: 0, y: 210))
   precondition(
     heading.frame.minY == 110 && shadow.frame.minY == 106,
     "transfer failed at \(heading.frame.minY)")
-}
-
-extension MacWheelState {
-  fileprivate var latchedToSelf: Bool { dragging && !momentumChained }
 }
 
 @MainActor private func checkRoundedScrollClip(_ root: NSView) {
@@ -250,8 +268,9 @@ extension MacWheelState {
   precondition(hit(4, 3) && !hit(1, 32))
   scroll.applyRoundedClip(radius: 2, border: NSEdgeInsets())
   precondition(hit(1, 32))
+  scroll.fill = (0xff00_00ff, 0xff00_00ff)
   scroll.resetForRecycle(oldId: 101, newId: 102, host: nil)
-  precondition(scroll.layer?.mask == nil && hit(1, 1))
+  precondition(scroll.layer?.mask == nil && scroll.fill == (0, 0) && hit(1, 1))
 }
 
 @MainActor private func checkNestedWheels(in root: NSView) {
@@ -644,47 +663,6 @@ extension MacWheelState {
   }
 }
 
-@MainActor func checkFollowingListEnd() {
-  let host = SessionView()
-  let list = SceneScrollView(nodeId: 8, frame: NSMakeRect(0, 0, 320, 200))
-  list.host = host
-  host.views[8] = list
-  host.endSlack = 1
-  func update(_ rows: Int) {
-    host.rowCount = rows
-    list.updateExtent(CGSize(width: 320, height: CGFloat(rows * 20)))
-  }
-  func move(_ offset: CGFloat) { list.contentView.scrollToPosition(CGPoint(x: 0, y: offset)) }
-
-  update(0)
-  update(14)
-  precondition(list.mainAxis().offset == 80, "an empty chat lost its pin on first fill")
-  update(8)
-  update(12)
-  precondition(list.mainAxis().offset == 40, "the first overflow lost the pinned end")
-  update(16)
-  precondition(list.mainAxis().offset == 120, "an append lost the pinned end")
-  move(60)
-  update(18)
-  precondition(list.mainAxis().offset == 60, "an append interrupted reading")
-  move(160)
-  list.isLiveScrolling = true
-  update(20)
-  update(23)
-  precondition(list.mainAxis().offset == 160, "an append moved a live clip")
-  list.finishScrollSettle()
-  precondition(list.mainAxis().offset == 260, "consecutive appends lost the deferred end")
-  list.isLiveScrolling = true
-  update(25)
-  move(240)
-  list.finishScrollSettle()
-  precondition(list.mainAxis().offset == 240, "a reversal must cancel following")
-  move(300)
-  host.snapshot?.generation += 1
-  update(30)
-  precondition(list.mainAxis().offset == 300, "a replacement inherited the pin")
-}
-
 @MainActor func checkMeasuredListEnd() {
   let host = SessionView()
   let list = SceneScrollView(nodeId: 8, frame: NSMakeRect(0, 0, 320, 200))
@@ -861,13 +839,15 @@ extension MacWheelState {
   pane.contentView.scrollToPosition(.zero)
   owner.views[34] = nil
   row.removeFromSuperview()
-  for follows in [false, true] {
-    owner.endSlack = follows ? 1 : 0
+  // Only core's request moves a following list to its end, including its first overflow.
+  for (slack, requested) in [(0.0, false), (1.0, false), (1.0, true)] {
+    owner.endSlack = slack
     owner.rowCount = 10
     check(CGSize(width: 600, height: 400 - bar))
     owner.rowCount = 11
+    if requested { owner.publish(33, kind: 0) }
     check(CGSize(width: 600, height: 400 - bar + 12))
-    precondition(pane.mainAxis().offset == (follows ? 12 : 0), "wrong first overflow")
+    precondition(pane.mainAxis().offset == (requested ? 12 : 0), "wrong first overflow")
   }
   owner.endSlack = 0
   owner.rowCount = 0
@@ -1000,7 +980,6 @@ MainActor.assumeIsolated {
   NSApplication.shared.setActivationPolicy(.accessory)
   checkMovingRowHits()
   checkMeasuredListEnd()
-  checkFollowingListEnd()
   let frame = NSMakeRect(100, 100, 600, 400)
   let window = NSWindow(
     contentRect: frame, styleMask: [.titled, .resizable, .fullSizeContentView],
@@ -1032,7 +1011,7 @@ MainActor.assumeIsolated {
   scroll.updateExtent(CGSize(width: 600, height: 1200))
   scroll.setNavigationInsets(primary: true, creditLimit: NSEdgeInsets())
   precondition(scroll.contentView.bounds.minY == -bar)
-  host.window = window
+  host.testWindow = window
   let heading = SceneBoxView(frame: NSMakeRect(0, 20, 400, 32))
   scroll.flippedDoc.addSubview(heading)
   let snapshot = host.snapshot!
@@ -1041,7 +1020,7 @@ MainActor.assumeIsolated {
   snapshot.childIds = [3: [22], 22: [23]]
   snapshot.parents = [22: 3, 23: 22]
   host.views[23] = heading
-  applyMacSectionHeaders(host, snapshot, [3, 22, 23], PixelGrid(), changed: nil)
+  applyMacSectionHeaders(host, snapshot, [3, 22, 23], changed: nil)
   precondition(heading.frame.minY == 20)
   snapshot.parents[11] = 3
   var reveal = MacReveal()
@@ -1295,14 +1274,20 @@ MainActor.assumeIsolated {
   precondition(
     scroll.mainAxis().offset == still && host.ends.isEmpty, "a stationary gesture cannot snap")
   scroll.snapAxis = 0
+  host.scrollActivity.removeAll()
+  scroll.rowImages = MacRowImages()
   nc.post(name: start, object: scroll)
   let posted = host.scrollReports.postedCount
   scroll.contentView.scrollToPosition(CGPoint(x: 0, y: 230))
   host.flushMacScrollReports()
   precondition(host.scrollReports.postedCount == posted, "a quiet listener woke the engine")
   precondition(host.ends.isEmpty, "the list is still scrolling")
+  precondition(scroll.rowImages?.active == true)
+  precondition(host.scrollActivity == [true], "quiet scrolling must suspend idle relief")
   nc.post(name: end, object: scroll)
   nc.post(name: end, object: scroll)
+  precondition(scroll.rowImages?.active == false)
+  precondition(host.scrollActivity == [true, false], "settlement must resume relief once")
   precondition(host.ends == [230], "one end for motion inside a quiet interval")
   scroll.snapAxis = 2
   nc.post(name: start, object: scroll)
@@ -1324,6 +1309,8 @@ MainActor.assumeIsolated {
   root.layoutSubtreeIfNeeded()
   host.flushMacScrollReports()
   host.changes.removeAll()
+  host.scrollActivity.removeAll()
+  host.reportModes.removeAll()
   nc.post(name: start, object: other)
   other.contentView.scrollToPosition(CGPoint(x: 0, y: 70))
   scroll.contentView.scrollToPosition(CGPoint(x: 0, y: 170))
@@ -1338,7 +1325,14 @@ MainActor.assumeIsolated {
   // A busy loop can process the next input without ever going to sleep.
   CFRunLoopRunInMode(.defaultMode, 0, true)
   precondition(host.changes == [110], "other scroller posted \(host.changes)")
+  precondition(host.reportModes.last == true, "the worker lost the live sample")
+  precondition(!host.reportInteractive, "the live flag leaked past the batch")
+  // A script can settle a view that AppKit has already released.
+  scroll.finishScrollSettle()
+  precondition(
+    host.scrollActivity == [true, true, false], "a second settlement ended the other gesture")
   nc.post(name: end, object: other)
+  precondition(host.reportModes.last == false && host.scrollActivity == [true, true, false, false])
   let second = SceneScrollView(nodeId: 6, frame: root.bounds)
   second.host = host
   host.views[6] = second
@@ -1496,4 +1490,5 @@ MainActor.assumeIsolated {
   precondition(heading.frame == retired)
   checkHeaderTransfer()
   checkNestedWheels(in: root)
+  checkRefresh(in: root)
 }

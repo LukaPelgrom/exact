@@ -55,31 +55,37 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    OpenOptions::new()
+fn write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut file| file.write_all(bytes))
-        .map_err(io)
+        .map_err(io)?;
+    f.write_all(bytes).map_err(io)?;
+    if let Some(m) = mode {
+        f.set_permissions(Permissions::from_mode(m)).map_err(io)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_mode(path, bytes, None)
 }
 
 #[cfg(unix)]
 fn write_files(root: &Path, files: Files) -> Result<()> {
     // Every mode is set, the manifest's too, so none is left to the umask.
+    let mut last_dir = None;
     for (name, (content, exec)) in files {
         let path = root.join(name);
-        private_dir()
-            .recursive(true)
-            .create(path.parent().expect("a payload has a parent"))
-            .map_err(io)?;
-        write_private(&path, &content)?;
-        fs::set_permissions(
-            path,
-            Permissions::from_mode(if exec { 0o755 } else { 0o644 }),
-        )
-        .map_err(io)?;
+        let parent = path.parent().expect("a payload has a parent");
+        if last_dir.as_deref() != Some(parent) {
+            private_dir().recursive(true).create(parent).map_err(io)?;
+            last_dir = Some(parent.to_path_buf());
+        }
+        write_mode(&path, &content, Some(if exec { 0o755 } else { 0o644 }))?;
     }
     Ok(())
 }
@@ -133,10 +139,11 @@ impl Complete {
 #[cfg(unix)]
 fn stamps(root: &Path, dir: &Path, files: &mut BTreeMap<String, Stamp>) -> Result<()> {
     for entry in fs::read_dir(dir).map_err(|e| unread(dir, e))? {
-        let path = entry.map_err(|e| unread(dir, e))?.path();
-        if path == root.join(".complete.json") {
+        let entry = entry.map_err(|e| unread(dir, e))?;
+        if dir == root && entry.file_name() == ".complete.json" {
             continue;
         }
+        let path = entry.path();
         let m = fs::symlink_metadata(&path).map_err(|e| unread(&path, e))?;
         if m.is_dir() {
             stamps(root, &path, files)?;
@@ -239,17 +246,10 @@ pub fn fast(root: &Path, hash: &str) -> Result<bool> {
     stamps(root, root, &mut files)?;
     names(&files, &marker.files)?;
     let kept = |s: &Stamp| {
-        (
-            s.bytes,
-            s.mode & 0o111 != 0,
-            s.modified,
-            s.changed,
-            s.device,
-            s.inode,
-        )
+        let exec = s.mode & 0o111 != 0;
+        (s.bytes, exec, s.modified, s.changed, s.device, s.inode)
     };
-    let (was, is) = (marker.files.values().map(kept), files.values().map(kept));
-    Ok(marker.hash == hash && was.eq(is))
+    Ok(marker.hash == hash && marker.files.values().map(kept).eq(files.values().map(kept)))
 }
 
 const ENTRY: &str = "the entry is not a directory (it is a link, a file or absent)";
@@ -307,14 +307,13 @@ pub(crate) fn without_archive(root: &Path, hash: &str, target: &str) -> Result<O
     };
     let mut stamped = BTreeMap::new();
     stamps(root, root, &mut stamped)?;
+    let read_entry = |name, limit| {
+        let bytes = release::read(&root.join(name), limit, name, "toolchain.manifest-mismatch")?;
+        release::observe("hash", "installed", bytes.len());
+        Ok(bytes)
+    };
     let name = "manifest.json";
-    let bytes = release::read(
-        &root.join(name),
-        crate::LIMIT,
-        name,
-        "toolchain.manifest-mismatch",
-    )?;
-    release::observe("hash", "installed", bytes.len());
+    let bytes = read_entry(name, crate::LIMIT)?;
     if digest(&bytes) != expected {
         return Err(differs(name, "differs in bytes"));
     }
@@ -322,14 +321,7 @@ pub(crate) fn without_archive(root: &Path, hash: &str, target: &str) -> Result<O
     crate::validate_manifest(&manifest, target)?;
     let files = listed(stamped, &manifest)?;
     for (name, file) in &manifest.files {
-        let bytes = release::read(
-            &root.join(name),
-            file.bytes,
-            name,
-            "toolchain.manifest-mismatch",
-        )?;
-        release::observe("hash", "installed", bytes.len());
-        if digest(&bytes) != file.sha256 {
+        if digest(&read_entry(name, file.bytes)?) != file.sha256 {
             return Err(differs(name, "differs in bytes"));
         }
     }
@@ -373,11 +365,13 @@ pub fn sweep(cache: &Path) -> Result<()> {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
-        if name.starts_with('.') && name.ends_with(STAGE) && stale {
+        if name.starts_with('.')
+            && name.ends_with(STAGE)
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600))
+        {
             let _ = fs::remove_dir_all(entry.path());
         }
     }

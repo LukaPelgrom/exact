@@ -43,64 +43,45 @@ impl Default for DecodeBudget {
     }
 }
 
-impl DecodeBudget {
-    pub fn check_bytes(&self, len: usize) -> Result<(), BudgetError> {
-        if len > self.max_bytes {
-            return Err(BudgetError {
-                field: "max_bytes",
-                value: len,
-                limit: self.max_bytes,
-            });
-        }
+#[inline]
+fn check(field: &'static str, value: usize, limit: usize) -> Result<(), BudgetError> {
+    if value > limit {
+        Err(BudgetError {
+            field,
+            value,
+            limit,
+        })
+    } else {
         Ok(())
     }
+}
 
+impl DecodeBudget {
+    #[inline]
+    pub fn check_bytes(&self, len: usize) -> Result<(), BudgetError> {
+        check("max_bytes", len, self.max_bytes)
+    }
+
+    #[inline]
     pub fn check_text(&self, len: usize) -> Result<(), BudgetError> {
-        if len > self.max_text {
-            return Err(BudgetError {
-                field: "max_text",
-                value: len,
-                limit: self.max_text,
-            });
-        }
-        Ok(())
+        check("max_text", len, self.max_text)
     }
 
     /// Bounds an allocation against both `max_alloc_bytes` and `remaining_input * 64`
     /// with zero floor so tiny remainders cannot authorize oversized allocations.
+    #[inline]
     pub fn check_alloc(&self, bytes: usize, remaining_input: usize) -> Result<(), BudgetError> {
         let cap = self.max_alloc_bytes.min(remaining_input.saturating_mul(64));
-        if bytes > cap {
-            return Err(BudgetError {
-                field: "max_alloc_bytes",
-                value: bytes,
-                limit: cap,
-            });
-        }
-        Ok(())
+        check("max_alloc_bytes", bytes, cap)
     }
 
     pub fn check_items(&self, count: usize, remaining_input: usize) -> Result<(), BudgetError> {
         let cap = self.max_items.min(remaining_input);
-        if count > cap {
-            return Err(BudgetError {
-                field: "max_items",
-                value: count,
-                limit: cap,
-            });
-        }
-        Ok(())
+        check("max_items", count, cap)
     }
 
     pub fn check_depth(&self, depth: usize) -> Result<(), BudgetError> {
-        if depth > self.max_depth {
-            return Err(BudgetError {
-                field: "max_depth",
-                value: depth,
-                limit: self.max_depth,
-            });
-        }
-        Ok(())
+        check("max_depth", depth, self.max_depth)
     }
 
     /// Strict defaults for untrusted `Sandboxed` (`X3WD`) widget documents (LLP 1210.000 D2.2).
@@ -127,15 +108,7 @@ impl DecodeBudget {
 
     /// Begin a stateful cumulative tracking pass under this budget.
     pub const fn track(self) -> CumulativeBudget {
-        CumulativeBudget {
-            limits: self,
-            max_strings_bytes: self.max_alloc_bytes,
-            bytes_used: 0,
-            alloc_used: 0,
-            items_used: 0,
-            strings_used: 0,
-            depth: 0,
-        }
+        self.track_with_strings(self.max_alloc_bytes)
     }
 
     /// Begin a stateful tracking pass with a tighter aggregate string-byte cap.
@@ -170,6 +143,7 @@ impl CumulativeBudget {
         Ok(())
     }
 
+    #[inline]
     pub fn charge_alloc(
         &mut self,
         bytes: usize,
@@ -177,17 +151,12 @@ impl CumulativeBudget {
     ) -> Result<(), BudgetError> {
         self.limits.check_alloc(bytes, remaining_input)?;
         let next = self.alloc_used.saturating_add(bytes);
-        if next > self.limits.max_alloc_bytes {
-            return Err(BudgetError {
-                field: "max_alloc_bytes",
-                value: next,
-                limit: self.limits.max_alloc_bytes,
-            });
-        }
+        check("max_alloc_bytes", next, self.limits.max_alloc_bytes)?;
         self.alloc_used = next;
         Ok(())
     }
 
+    #[inline]
     pub fn charge_items(
         &mut self,
         count: usize,
@@ -195,27 +164,16 @@ impl CumulativeBudget {
     ) -> Result<(), BudgetError> {
         self.limits.check_items(count, remaining_input)?;
         let next = self.items_used.saturating_add(count);
-        if next > self.limits.max_items {
-            return Err(BudgetError {
-                field: "max_items",
-                value: next,
-                limit: self.limits.max_items,
-            });
-        }
+        check("max_items", next, self.limits.max_items)?;
         self.items_used = next;
         Ok(())
     }
 
+    #[inline]
     pub fn charge_string(&mut self, len: usize, remaining_input: usize) -> Result<(), BudgetError> {
         self.limits.check_text(len)?;
         let next_strings = self.strings_used.saturating_add(len);
-        if next_strings > self.max_strings_bytes {
-            return Err(BudgetError {
-                field: "max_strings_bytes",
-                value: next_strings,
-                limit: self.max_strings_bytes,
-            });
-        }
+        check("max_strings_bytes", next_strings, self.max_strings_bytes)?;
         self.charge_alloc(len, remaining_input)?;
         self.strings_used = next_strings;
         Ok(())

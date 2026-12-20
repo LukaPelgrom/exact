@@ -1,0 +1,11 @@
+check = "RUSTFLAGS='--cfg exact_native --cfg exact_native_views' cargo test -p exact-android --test native_views -- --ignored --nocapture --exact native_view_tests::jvm_native_view_host_suite_runs"
+
+unavailable_exit = 77
+
+gate = false
+
+package = "exact-android"
+
+paths = ["android/hybrid", "scene"]
+
+reason = "Run the native view host against Android framework doubles with event numbers from the Rust scene. The exact filter catches a missing native build flag as an empty test run."

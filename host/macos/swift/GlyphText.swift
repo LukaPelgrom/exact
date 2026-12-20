@@ -3,40 +3,29 @@ import CoreText
 import Foundation
 
 /// AppKit gestures, ink and accessibility for Tier-2 glyphs (LLP 1186.003 D4).
-final class MacGlyphTextView: SceneIdentifiedView, MacAccessibilityLeaf {
+final class MacGlyphTextView: SceneBitmapView, MacTextRaster, MacAccessibilityLeaf {
   weak var host: SessionView?
-  private var wireString: String = ""
-  private var ink: (UInt32, UInt32)?
+  private var wireString: String = "", ink: (UInt32, UInt32)?
   private var document = ExglWire.DecodedDocument.empty
   var decodedLines: [ExglWire.DecodedLine] { document.lines }
   private var sourceText: String { document.sourceText }
   private(set) var selectedRange: Range<Int>? {
-    didSet { if oldValue != selectedRange { needsDisplay = true } }
+    didSet { if oldValue != selectedRange { invalidateDisplay() } }
   }
   private var selectionAnchor: Int?
+  private var cachedGlyphBounds: (session: UnsafeMutableRawPointer, end: CGFloat, right: CGFloat)?
   var axHidden: Bool = false
 
-  override init(frame: NSRect) {
-    super.init(frame: frame)
-    wantsLayer = true
-    layerContentsRedrawPolicy = .onSetNeedsDisplay
-  }
-
-  required init?(coder: NSCoder) {
-    preconditionFailure("create MacGlyphTextView programmatically")
-  }
-
-  override var isFlipped: Bool { true }
-  override var isOpaque: Bool { false }
   /// Static text never enters the Tab key-view loop (`LLP 1252` D3.1).
   override var acceptsFirstResponder: Bool { false }
 
   private var isInsidePressableControl: Bool {
-    superview.map {
-      sequence(first: $0, next: \.superview).contains {
-        ($0 as? SceneBoxView).map { $0.isPressable && !$0.isDisabled } ?? false
-      }
-    } ?? false
+    var cur = superview
+    while let v = cur {
+      if let box = v as? SceneBoxView, box.isPressable && !box.isDisabled { return true }
+      cur = v.superview
+    }
+    return false
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
@@ -45,17 +34,13 @@ final class MacGlyphTextView: SceneIdentifiedView, MacAccessibilityLeaf {
   }
 
   func resetForRecycle(keeping wire: String? = nil) {
-    selectedRange = nil
-    selectionAnchor = nil
-    if wire == nil {
-      host = nil
-      ink = nil
-    }
+    (selectedRange, selectionAnchor) = (nil, nil)
+    if wire == nil { (host, ink, cachedGlyphBounds) = (nil, nil, nil) }
     // The wire includes font, positions and run paint. Only the selection belongs to the old row.
-    if wire != wireString {
-      wireString = ""
-      document = .empty
-      needsDisplay = true
+    if wire.map({ macSameUTF8($0, wireString) }) != true {
+      (wireString, document, cachedGlyphBounds) = ("", .empty, nil)
+      clearDisplay()
+      if window != nil && !isHiddenOrHasHiddenAncestor { needsDisplay = true }
     }
     axHidden = false
     if !axIdentifier.isEmpty { setAccessibilityIdentifier("") }
@@ -64,45 +49,39 @@ final class MacGlyphTextView: SceneIdentifiedView, MacAccessibilityLeaf {
 
   func apply(wire: String, lightInk: UInt32, darkInk: UInt32, hasInk: Bool, host: SessionView) {
     let nextInk = hasInk ? (lightInk, darkInk) : nil
-    let sameGlyphs = wire == wireString
+    let sameGlyphs = macSameUTF8(wire, wireString)
     if sameGlyphs && ink?.0 == nextInk?.0 && ink?.1 == nextInk?.1 && self.host === host { return }
-    self.host = host
-    ink = nextInk
+    if self.host !== host { cachedGlyphBounds = nil }
+    (self.host, ink) = (host, nextInk)
     if !sameGlyphs {
       let old = sourceText
-      wireString = wire
-      document = ExglWire.decodeWire(wire) ?? .empty
-      if selectedRange != nil || selectionAnchor != nil, !old.utf8.elementsEqual(sourceText.utf8) {
-        selectedRange = nil
-        selectionAnchor = nil
+      (wireString, document, cachedGlyphBounds) = (wire, ExglWire.decodeWire(wire) ?? .empty, nil)
+      if selectedRange != nil || selectionAnchor != nil, !macSameUTF8(old, sourceText) {
+        (selectedRange, selectionAnchor) = (nil, nil)
       }
     }
-    needsDisplay = true
+    invalidateDisplay()
   }
 
   override func mouseDown(with event: NSEvent) {
-    let pt = convert(event.locationInWindow, from: nil)
-    guard let offset = document.hitTestCharacter(at: pt) else {
+    guard let offset = document.hitTestCharacter(at: convert(event.locationInWindow, from: nil))
+    else {
       selectedRange = nil
       return
     }
     window?.makeFirstResponder(self)
     if event.clickCount >= 2 {
-      selectedRange = 0..<sourceText.utf8.count
-      selectionAnchor = nil
+      (selectedRange, selectionAnchor) = (0..<sourceText.utf8.count, nil)
       return
     }
-    selectionAnchor = offset
-    selectedRange = nil
+    (selectionAnchor, selectedRange) = (offset, nil)
   }
 
   override func mouseDragged(with event: NSEvent) {
     guard let anchor = selectionAnchor,
       let cur = document.hitTestCharacter(at: convert(event.locationInWindow, from: nil))
     else { return }
-    let lo = min(anchor, cur)
-    let hi = max(anchor, cur)
-    selectedRange = hi > lo ? lo..<hi : nil
+    selectedRange = anchor == cur ? nil : min(anchor, cur)..<max(anchor, cur)
   }
 
   @objc func copy(_ sender: Any?) {
@@ -115,37 +94,73 @@ final class MacGlyphTextView: SceneIdentifiedView, MacAccessibilityLeaf {
     if !sourceText.isEmpty { selectedRange = 0..<sourceText.utf8.count }
   }
 
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    needsDisplay = true
-  }
-
-  override func viewDidChangeBackingProperties() {
-    super.viewDidChangeBackingProperties()
-    if let scale = window?.backingScaleFactor { layer?.contentsScale = scale }
-    needsDisplay = true
-  }
-
-  override func draw(_ dirtyRect: NSRect) {
-    guard !decodedLines.isEmpty, let session = host?.session,
-      let ctx = NSGraphicsContext.current?.cgContext
-    else { return }
+  private func renderGlyphs(in ctx: CGContext, drawing: NSAppearance) {
+    guard !decodedLines.isEmpty, let session = host?.session else { return }
     if let sel = selectedRange {
-      let rects = document.selectionRects(for: sel)
-      if !rects.isEmpty {
-        ctx.saveGState()
+      ctx.saveGState()
+      drawing.performAsCurrentDrawingAppearance {
         ctx.setFillColor(NSColor.selectedTextBackgroundColor.cgColor)
-        for r in rects { ctx.fill(r) }
-        ctx.restoreGState()
       }
+      for rect in document.selectionRects(for: sel) { ctx.fill(rect) }
+      ctx.restoreGState()
     }
-    let inkCG =
-      ink.map { packedNSColor(macViewIsDark(self) ? $0.1 : $0.0).cgColor }
-      ?? macLabelInk(effectiveAppearance)
+    let dark = macAppearanceIsDark(drawing)
+    let inkCG = ink.map { packedCGColor(dark ? $0.1 : $0.0) } ?? macLabelInk(drawing)
     ExglWire.draw(
       decodedLines, in: ctx, origin: .zero, height: bounds.height,
       font: { macTier2FontRef(session, $0, $1) },
-      ink: { $0 == 0 ? inkCG : packedNSColor($0).cgColor })
+      ink: { $0 == 0 ? inkCG : packedCGColor($0) })
+  }
+
+  private func glyphEdge(_ session: UnsafeMutableRawPointer) -> CGFloat {
+    let full = bounds.width
+    guard selectedRange == nil else { return full }
+    if let cached = cachedGlyphBounds, cached.session == session {
+      return cached.end >= full ? full : cached.right
+    }
+    var maxLineEnd: CGFloat = 0
+    for line in decodedLines {
+      maxLineEnd = max(maxLineEnd, line.originX + line.used)
+      if maxLineEnd >= full { return full }
+    }
+    var right: CGFloat = 0
+    for line in decodedLines {
+      for run in line.runs where !run.glyphs.isEmpty {
+        guard run.decorations == 0, let ref = macTier2FontRef(session, run.faceIndex, run.sizeBits)
+        else { return full }
+        // A glyph can overhang its advance. Bound the ink at the rightmost origin in each run.
+        let face = Unmanaged<CTFont>.fromOpaque(ref).takeUnretainedValue()
+        let ink = CTFontGetBoundingRectsForGlyphs(
+          face, .horizontal, run.glyphs, nil, run.glyphs.count)
+        var origin: CGFloat = 0
+        for pt in run.positions where pt.x > origin { origin = pt.x }
+        right = max(right, origin + ink.maxX)
+      }
+    }
+    cachedGlyphBounds = (session, maxLineEnd, right)
+    return right
+  }
+
+  override func updateLayer() { updateLayer(allowDefer: true) }
+
+  func updateLayer(allowDefer: Bool) {
+    guard !decodedLines.isEmpty, let session = host?.session else { return clearDisplay() }
+    let drawing = macViewAppearance(self)
+    paintBitmap(drawing) { scale, space in
+      if allowDefer, deferMacScrollText(self) { return nil }
+      return autoreleasepool {
+        guard let ctx = textBitmap(glyphEdge(session), scale, space) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(ctx.height) / scale)
+        ctx.scaleBy(x: 1, y: -1)
+        renderGlyphs(in: ctx, drawing: drawing)
+        return ctx.makeImage()
+      }
+    }
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    renderGlyphs(in: ctx, drawing: macViewAppearance(self))
   }
 
   override func isAccessibilityElement() -> Bool { !axHidden }

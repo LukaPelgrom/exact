@@ -29,6 +29,7 @@ final class GestureShadow: CALayer {
 
 @MainActor final class GestureProbe {
     let hostSession = GestureInput()
+    var omitShadow = false
     let nodeId: UInt64
     let targetDepth: UInt32 = 0
     weak var view: UIView?
@@ -52,7 +53,7 @@ final class GestureShadow: CALayer {
     }
     func syncGestureShadow(_ host: GestureInput, _ id: UInt64, _ pose: CATransform3D) {
         host.shadow.setNeedsDisplay()
-        guard id == nodeId, !CommandLine.arguments.contains("--omit-gesture-shadow") else { return }
+        guard id == nodeId, !omitShadow else { return }
         host.shadow.transform = pose
     }
     // Gesture presenter

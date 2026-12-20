@@ -36,7 +36,7 @@ pub(crate) fn judged(
 }
 
 /// [`judged`] on a base whose folding is known.
-fn judged_on(base: &str, folding: Folding, members: &[&[Op]], vocab: &Vocab) -> Judged {
+pub(crate) fn judged_on(base: &str, folding: Folding, members: &[&[Op]], vocab: &Vocab) -> Judged {
     let mut at = Judged {
         text: base.to_string(),
         folding,

@@ -14,3 +14,8 @@ mod typesetter;
 pub use fonts::{BundledFaceSpec, Fonts, StackMember};
 pub use shaper::CoreTextShaper;
 pub use typesetter::CoreTextTypesetter;
+
+pub(crate) type FastBuildHasher =
+    std::hash::BuildHasherDefault<exact_layout::no_std_collections::DefaultHasher>;
+pub(crate) type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastHashSet<K> = std::collections::HashSet<K, FastBuildHasher>;

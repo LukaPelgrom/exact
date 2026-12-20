@@ -7,7 +7,7 @@ use crate::process::{capture, tail, Output};
 use crate::work::count_selection;
 use crate::{table_error, under, validate_path};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -339,12 +339,9 @@ impl Units {
             browser: settings.browser_limit.unwrap_or_else(default_browsers),
             ..Pools::default()
         };
-        for (limit, name) in
-            [(pools.simulator, "simulator_limit"), (pools.browser, "browser_limit")]
-        {
-            if limit == 0 {
-                return Err(format!("settings.{name} must be positive"));
-            }
+        if pools.simulator == 0 || pools.browser == 0 {
+            let name = if pools.simulator == 0 { "simulator_limit" } else { "browser_limit" };
+            return Err(format!("settings.{name} must be positive"));
         }
         if !(1..=30000).contains(&selection_margin_ms) {
             return Err("selection_margin_ms must be within 1..30000".into());
@@ -429,22 +426,18 @@ impl Units {
         #[cfg(test)]
         let work = crate::work::SelectionWork::default();
         if units.iter().any(|u| u.cargo_inputs) {
-            let listing = capture(
-                root,
-                &[
-                    "git",
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                    "--",
-                    ":(glob)**/Cargo.toml",
-                    ":(glob)**/Cargo.lock",
-                ],
-                &[],
-                deadline,
-            )?;
+            let args = [
+                "git",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ":(glob)**/Cargo.toml",
+                ":(glob)**/Cargo.lock",
+            ];
+            let listing = capture(root, &args, &[], deadline)?;
             let paths: BTreeSet<_> = listing
                 .split('\0')
                 .filter(|p| crate::lockfiles::input(p) && root.join(p).is_file())
@@ -458,20 +451,22 @@ impl Units {
                             under(p, prefix)
                         })
                     })
-                    .map(|p| p.to_string())
+                    .map(|p| (*p).to_string())
                     .collect();
                 unit.paths.extend(extra);
             }
         }
-        let dead: Vec<_> = units
-            .iter()
-            .flat_map(|unit| {
-                let dead = unit.paths.iter().filter(|p| *p != "." && !root.join(p).exists());
-                dead.map(|path| {
-                    format!("{}: path {path:?} does not exist; correct or remove it", unit.id)
-                })
-            })
-            .collect();
+        let (mut path_exists, mut dead) = (HashMap::new(), Vec::new());
+        for unit in &units {
+            for path in unit.paths.iter().filter(|p| *p != ".") {
+                if !*path_exists.entry(path.as_str()).or_insert_with(|| root.join(path).exists()) {
+                    dead.push(format!(
+                        "{}: path {path:?} does not exist; correct or remove it",
+                        unit.id
+                    ));
+                }
+            }
+        }
         if !dead.is_empty() {
             return Err(dead.join("\n"));
         }
@@ -616,6 +611,9 @@ impl Units {
                 format!("{path} is in no unit's paths and is not prose; declare its reader")
             })
         };
+        let mut seen = HashSet::new();
+        let changed_packages: Vec<_> =
+            owners.values().flatten().copied().filter(|p| seen.insert(*p)).collect();
         let mut selection = Selection { gate: Vec::new(), hourly: Vec::new(), widened };
         for (index, unit) in self.units.iter().enumerate() {
             let hit = changed.iter().any(|c| {
@@ -627,15 +625,17 @@ impl Units {
                 selection.gate.push(index);
             } else if hit || all {
                 selection.hourly.push((index, "declared gate = false".into()));
-            } else if let Some(package) = &unit.package {
+            } else if let Some(package) =
+                unit.package.as_ref().filter(|_| !changed_packages.is_empty())
+            {
                 let closure = self.closure(package);
-                if let Some(changed) = owners
-                    .values()
-                    .flatten()
+                if let Some(&changed_pkg) = changed_packages
+                    .iter()
                     .find(|o| closure.binary_search_by(|name| name.as_str().cmp(o)).is_ok())
                 {
-                    let reason =
-                        format!("depends on changed package {changed}; it does not block on that");
+                    let reason = format!(
+                        "depends on changed package {changed_pkg}; it does not block on that"
+                    );
                     selection.hourly.push((index, reason));
                 }
             }
@@ -647,15 +647,13 @@ impl Units {
 fn validate_product_resources(units: &[Unit], simulator_limit: usize) -> Result<(), String> {
     let mut publishers = BTreeMap::new();
     for unit in units {
-        if let Some(slots) = unit.simulator_slots {
-            if !(1..=simulator_limit).contains(&slots)
-                || !unit.exclusive.iter().any(|r| r == "simulator")
-            {
-                return Err(format!(
-                    "{}: simulator_slots requires simulator ownership within the configured limit",
-                    unit.id
-                ));
-            }
+        if unit.simulator_slots.is_some_and(|s| {
+            !(1..=simulator_limit).contains(&s) || !unit.exclusive.iter().any(|r| r == "simulator")
+        }) {
+            return Err(format!(
+                "{}: simulator_slots requires simulator ownership within the configured limit",
+                unit.id
+            ));
         }
         if unit.publishes.is_none() && unit.prebuilt.is_empty() {
             continue;
@@ -686,18 +684,12 @@ fn validate_product_resources(units: &[Unit], simulator_limit: usize) -> Result<
             if publisher.is_none_or(|p| p.hourly_host() != unit.hourly_host())
                 || unit.exclusive.contains(name)
             {
-                return Err(format!(
-                    "{}: prebuilt cache {name} needs one publisher on the same platform and shared ownership",
-                    unit.id
-                ));
+                return Err(format!("{}: prebuilt cache {name} needs one publisher on the same platform and shared ownership", unit.id));
             }
             // The daily run publishes an hourly cache its readers need; the hourly run never
             // reaches a daily publisher.
             if let Some(p) = publisher.filter(|p| p.daily && !unit.daily) {
-                return Err(format!(
-                    "{}: prebuilt cache {name} is published by {} in the daily tier but read in the hourly tier; declare the publisher hourly",
-                    unit.id, p.id
-                ));
+                return Err(format!("{}: prebuilt cache {name} is published by {} in the daily tier but read in the hourly tier; declare the publisher hourly", unit.id, p.id));
             }
         }
     }
@@ -791,9 +783,13 @@ pub(crate) fn visit(at: &str, value: &toml::Value, rows: &mut Vec<(String, toml:
 }
 
 fn parse_unit(file: &str, text: &str) -> Result<(Unit, bool), String> {
-    let unit = toml::from_str(text).map_err(|e| table_error(file, e))?;
-    let table: toml::Table = toml::from_str(text).map_err(|e| table_error(file, e))?;
-    Ok((unit, table.contains_key("requires")))
+    let unit: Unit = toml::from_str(text).map_err(|e| table_error(file, e))?;
+    let has_requires = !unit.requires.is_empty()
+        || (text.contains("requires") || text.contains('\\'))
+            && toml::from_str::<toml::Table>(text)
+                .map_err(|e| table_error(file, e))?
+                .contains_key("requires");
+    Ok((unit, has_requires))
 }
 
 fn decode_copy_unit(id: &str, row: &toml::Value) -> Result<Unit, String> {
@@ -824,40 +820,35 @@ pub(crate) fn check_schema(file: &str, text: &str) -> Result<(), String> {
 
 fn check_timing_inputs(unit: &Unit) -> Result<(), String> {
     use crate::hourly::timings::DATA;
-
-    let commands = std::iter::once(unit.check.as_str())
-        .chain(unit.prepare.as_deref())
-        .chain(unit.build_prepare.as_deref())
-        .chain(unit.tool_build.as_deref())
-        .chain(unit.requires.iter().map(String::as_str));
-    let references_file =
-        |command: &&str| DATA.iter().any(|path| command.contains(path.rsplit('/').next().unwrap()));
     let mut referenced = BTreeSet::new();
-    let mut add = |reference: &str| {
-        let path = Path::new(reference.trim_start_matches("./"));
-        referenced.extend(DATA.into_iter().filter(|file| path == Path::new(file)));
+    let mut add = |r: &str| {
+        let path = Path::new(r.trim_start_matches("./"));
+        referenced.extend(DATA.into_iter().filter(|f| path == Path::new(f)));
     };
-    for path in &unit.paths {
-        add(path);
-    }
-    for command in commands.filter(references_file) {
-        for word in shlex::Shlex::new(command) {
-            for reference in word.split(|ch: char| {
-                !(ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-'))
-            }) {
-                add(reference);
-            }
+    unit.paths.iter().for_each(|p| add(p));
+    let cmds = std::iter::once(unit.check.as_str())
+        .chain(
+            [unit.prepare.as_deref(), unit.build_prepare.as_deref(), unit.tool_build.as_deref()]
+                .into_iter()
+                .flatten(),
+        )
+        .chain(unit.requires.iter().map(String::as_str));
+    for cmd in cmds.filter(|c| DATA.iter().any(|p| c.contains(p.rsplit('/').next().unwrap()))) {
+        for word in shlex::Shlex::new(cmd) {
+            word.split(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+            })
+            .for_each(&mut add);
         }
     }
     let missing: Vec<_> = referenced
         .into_iter()
-        .filter(|path| !crate::receipt::declares_timing_input(unit, path))
+        .filter(|p| !crate::receipt::declares_timing_input(unit, p))
         .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("{}: name {} exactly in paths", unit.id, missing.join(", ")))
-    }
+    missing
+        .is_empty()
+        .then_some(())
+        .ok_or_else(|| format!("{}: name {} exactly in paths", unit.id, missing.join(", ")))
 }
 
 fn unit(
@@ -892,36 +883,19 @@ fn unit(
         _ if unit.check.trim().is_empty() => Some("check is empty"),
         (Some(true), _) if !measuring && unit.budget_ms.is_none_or(|b| b == 0 || b > 60000) => Some("a blocking row needs budget_ms within 1..60000"),
         (Some(true), _) if !measuring && unit.measured_ms.is_none() => Some("a blocking row needs measured_ms; run scripts/gate measure <row id>"),
-        (Some(true), _) if has_requires || unit.unavailable_exit.is_some() => {
-            Some("a blocking unit may not declare requires or unavailable_exit; install its tools everywhere or declare it hourly")
-        }
-        (Some(true), _) if unit.awaited.is_some() => {
-            Some("a blocking unit may not be awaited; fix it or declare it hourly")
-        }
-        (Some(true), _) if unit.daily => {
-            Some("a blocking unit may not be daily; drop daily or declare gate = false")
-        }
-        _ if unit.awaited.as_ref().is_some_and(|a| a.reason.trim().is_empty() || a.until.trim().is_empty()) => {
-            Some("awaited needs a nonempty reason and until: the recorded cause and the event that ends it")
-        }
-        _ if unit.awaited.as_ref().and_then(|a| a.diagnostic.as_ref()).is_some_and(|d| d.trim().is_empty() || d.contains(['\n', '\r'])) => {
-            Some("awaited diagnostic must be one nonempty output line")
-        }
+        (Some(true), _) if has_requires || unit.unavailable_exit.is_some() => Some("a blocking unit may not declare requires or unavailable_exit; install its tools everywhere or declare it hourly"),
+        (Some(true), _) if unit.awaited.is_some() => Some("a blocking unit may not be awaited; fix it or declare it hourly"),
+        (Some(true), _) if unit.daily => Some("a blocking unit may not be daily; drop daily or declare gate = false"),
+        _ if unit.awaited.as_ref().is_some_and(|a| a.reason.trim().is_empty() || a.until.trim().is_empty()) => Some("awaited needs a nonempty reason and until: the recorded cause and the event that ends it"),
+        _ if unit.awaited.as_ref().and_then(|a| a.diagnostic.as_ref()).is_some_and(|d| d.trim().is_empty() || d.contains(['\n', '\r'])) => Some("awaited diagnostic must be one nonempty output line"),
         _ if unit.requires.iter().any(|r| r.trim().is_empty()) => Some("requires must contain nonempty commands"),
         _ if unit.unavailable_exit.is_some_and(|c| !(1..=255).contains(&c)) => Some("unavailable_exit must be a nonzero shell exit code (1..255)"),
-        (None, _) => {
-            Some("has check and no gate; add gate = true (blocks) or gate = false (hourly)")
-        }
+        (None, _) => Some("has check and no gate; add gate = true (blocks) or gate = false (hourly)"),
         (_, None) if unit.paths.is_empty() => Some("a unit needs paths or package"),
-        (_, None) if unit.block_on_dependency_change => {
-            Some("block_on_dependency_change needs package")
-        }
+        (_, None) if unit.block_on_dependency_change => Some("block_on_dependency_change needs package"),
         _ => None,
     };
-    match refusal {
-        Some(refusal) => Err(format!("{id}: {refusal}")),
-        None => Ok(unit),
-    }
+    refusal.map_or(Ok(unit), |refusal| Err(format!("{id}: {refusal}")))
 }
 
 type Packages = (BTreeMap<String, Package>, PathBuf, PathBuf);
@@ -946,36 +920,38 @@ fn packages(
     )?;
     let metadata: Metadata =
         serde_json::from_str(&text).map_err(|e| format!("cargo metadata: {e}"))?;
-    let edges: BTreeMap<_, _> =
+    let edges: HashMap<_, _> =
         metadata.resolve.nodes.into_iter().map(|n| (n.id, n.dependencies)).collect();
-    let local = metadata.packages.into_iter().filter(|p| p.source.is_none());
-    let local: BTreeMap<_, _> = local.map(|p| (p.id.clone(), p)).collect();
+    let workspace_members: HashSet<_> = metadata.workspace_members.into_iter().collect();
+    let local: Vec<_> = metadata.packages.into_iter().filter(|p| p.source.is_none()).collect();
+    let id_to_name: HashMap<_, _> = local.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
     let relative = |path: &Path| path.strip_prefix(root).map(|p| p.to_string_lossy().into_owned());
     let mut packages = BTreeMap::new();
-    for (id, package) in &local {
+    for mut package in local {
         let directory = relative(Path::new(&package.manifest_path).parent().unwrap())
             .map_err(|_| format!("{}: a local package outside the repository", package.name))?;
-        let mut targets = package.targets.clone();
-        for target in &mut targets {
-            target.src_path =
-                relative(Path::new(&target.src_path)).unwrap_or(target.src_path.clone());
+        for target in &mut package.targets {
+            if let Ok(rel) = relative(Path::new(&target.src_path)) {
+                target.src_path = rel;
+            }
         }
-        let dependencies = edges.get(id).into_iter().flatten();
-        let dependencies =
-            dependencies.filter_map(|d| local.get(d).map(|p| p.name.clone())).collect();
-        let manifest: toml::Value = toml::from_str(
+        let dependencies = edges
+            .get(&package.id)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| id_to_name.get(d).cloned())
+            .collect();
+        let workspace_keys = parse_inherited_keys(
             &std::fs::read_to_string(&package.manifest_path).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let mut workspace_keys = BTreeSet::new();
-        inherited(&manifest, &mut workspace_keys);
         packages.insert(
-            package.name.clone(),
+            package.name,
             Package {
                 directory,
-                member: metadata.workspace_members.contains(id),
-                edition: package.edition.clone(),
-                targets,
+                member: workspace_members.contains(&package.id),
+                edition: package.edition,
+                targets: package.targets,
                 dependencies,
                 closure: OnceLock::new(),
                 workspace_keys,
@@ -994,24 +970,20 @@ fn declaration_paths(
     root: &Path,
     deadline: Option<Instant>,
 ) -> Result<(BTreeSet<String>, bool), String> {
-    let listing = capture(
-        root,
-        &[
-            "git",
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--deduplicate",
-            "-z",
-            "--",
-            "loop/tables/units",
-            "copied",
-            SETTINGS,
-        ],
-        &[],
-        deadline,
-    );
+    let args = [
+        "git",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+        "-z",
+        "--",
+        "loop/tables/units",
+        "copied",
+        SETTINGS,
+    ];
+    let listing = capture(root, &args, &[], deadline);
     match listing {
         Ok(listing) => Ok((listing.split_terminator('\0').map(str::to_string).collect(), true)),
         Err(error)
@@ -1033,14 +1005,15 @@ fn declaration_paths(
 fn standalone_declaration_paths(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut paths = BTreeSet::from([SETTINGS.to_string()]);
     for directory in ["loop/tables/units", "copied"] {
-        let entries = match std::fs::read_dir(root.join(directory)) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        match std::fs::read_dir(root.join(directory)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("{directory}: {e}"))?;
+                    paths.insert(format!("{directory}/{}", entry.file_name().to_string_lossy()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{directory}: {e}")),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("{directory}: {e}"))?;
-            paths.insert(format!("{directory}/{}", entry.file_name().to_string_lossy()));
         }
     }
     Ok(paths)
@@ -1098,23 +1071,24 @@ pub(crate) fn control(path: &str) -> bool {
             && !crate::hourly::timings::is_data(path))
 }
 
-fn inherited(value: &toml::Value, keys: &mut BTreeSet<String>) {
-    if let Some(table) = value.as_table() {
-        for (key, value) in table {
-            if key.ends_with("dependencies") {
-                keys.extend(
-                    value
-                        .as_table()
-                        .into_iter()
-                        .flat_map(|t| t.iter())
-                        .filter(|(_, v)| v.get("workspace").and_then(|v| v.as_bool()) == Some(true))
-                        .map(|(k, _)| k.clone()),
-                );
+fn parse_inherited_keys(text: &str) -> Result<BTreeSet<String>, toml::de::Error> {
+    fn collect(table: &toml::Table, keys: &mut BTreeSet<String>) {
+        for (name, value) in table {
+            let Some(table) = value.as_table() else { continue };
+            if name.ends_with("dependencies") {
+                for (key, dep) in table {
+                    if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                        keys.insert(key.clone());
+                    }
+                }
             } else {
-                inherited(value, keys);
+                collect(table, keys);
             }
         }
     }
+    let mut keys = BTreeSet::new();
+    collect(&toml::from_str(text)?, &mut keys);
+    Ok(keys)
 }
 
 #[cfg(test)]

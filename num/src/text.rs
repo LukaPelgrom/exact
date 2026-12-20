@@ -12,9 +12,17 @@
 //! half to even, as core does. The tests hold every text to core's.
 
 use crate::{Big, Format, F32, F64};
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::string::String;
 use core::cmp::Ordering;
 use core::fmt::{self, Write};
+
+const ZEROS: &str = "00000000000000000000000000000000";
+
+#[derive(Clone, Copy)]
+enum Tie {
+    Up,
+    Even,
+}
 
 /// An `f64` as `{}` writes it: `format!("{}", Shortest(v)) == format!("{v}")`.
 /// Width, fill and sign flags are not read.
@@ -89,26 +97,37 @@ impl fmt::Display for Fixed {
         let Some(d) = sign(v.to_bits(), &F64, f)? else {
             return Ok(());
         };
-        let digits = match d {
-            Some(d) => rounded(&d, frac),
-            None => String::new(),
+        let Some(d) = d else {
+            return zero(frac, f);
         };
+        if let Some(q) = rounded_fast(&d, frac) {
+            if q == 0 {
+                return zero(frac, f);
+            }
+            let mut buf = [0; 20];
+            return write_fixed_digits(ascii(q, &mut buf), frac, f);
+        }
+        let digits = rounded_big(&d, frac);
         if digits.is_empty() {
             return zero(frac, f);
         }
-        if digits.len() > frac {
-            let (int, fraction) = digits.split_at(digits.len() - frac);
-            f.write_str(int)?;
-            if frac > 0 {
-                f.write_char('.')?;
-                f.write_str(fraction)?;
-            }
-            Ok(())
-        } else {
-            f.write_str("0.")?;
-            zeros(frac - digits.len(), f)?;
-            f.write_str(&digits)
+        write_fixed_digits(&digits, frac, f)
+    }
+}
+
+fn write_fixed_digits(digits: &str, frac: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if digits.len() > frac {
+        let (int, fraction) = digits.split_at(digits.len() - frac);
+        f.write_str(int)?;
+        if frac > 0 {
+            f.write_char('.')?;
+            f.write_str(fraction)?;
         }
+        Ok(())
+    } else {
+        f.write_str("0.")?;
+        zeros(frac - digits.len(), f)?;
+        f.write_str(digits)
     }
 }
 
@@ -148,19 +167,34 @@ fn sign(bits: u64, f: &Format, out: &mut dyn Write) -> Result<Option<Option<Deco
     if negative {
         out.write_char('-')?;
     }
-    Ok(Some(match (field, frac) {
-        (0, 0) => None,
-        (0, _) => Some(Decoded {
+    Ok(Some(
+        (field != 0 || frac != 0).then(|| decode(field, frac, bias, f)),
+    ))
+}
+
+fn decode(field: u64, frac: u64, bias: i32, f: &Format) -> Decoded {
+    if field == 0 {
+        Decoded {
             mant: frac << 1,
             exp: -(bias + f.p as i32),
             subnormal: true,
-        }),
-        _ => Some(Decoded {
+        }
+    } else {
+        Decoded {
             mant: frac | (1 << f.p),
             exp: field as i32 - bias - f.p as i32,
             subnormal: false,
-        }),
-    }))
+        }
+    }
+}
+
+/// Shortest `(digits, exp)` for a positive finite nonzero `f64`, breaking exact
+/// halfway ties to the even shortest decimal (ECMA-262 Number::toString).
+pub(crate) fn shortest_f64_even(bits: u64) -> (u64, i32) {
+    let field = (bits >> F64.p) & 0x7ff;
+    let frac = bits & ((1u64 << F64.p) - 1);
+    let d = decode(field, frac, 1023, &F64);
+    shortest(&d, &F64, Tie::Even)
 }
 
 fn write(bits: u64, f: &Format, layout: Layout, out: &mut dyn Write) -> fmt::Result {
@@ -174,7 +208,7 @@ fn write(bits: u64, f: &Format, layout: Layout, out: &mut dyn Write) -> fmt::Res
             Layout::Exponential => "0e0",
         });
     };
-    let (digits, exp) = shortest(&d, f);
+    let (digits, exp) = shortest(&d, f, Tie::Up);
     let mut buf = [0; 20];
     let digits = ascii(digits, &mut buf);
     match layout {
@@ -204,8 +238,21 @@ pub(crate) fn ascii(mut v: u64, buf: &mut [u8; 20]) -> &str {
     core::str::from_utf8(&buf[i..]).unwrap_or_default()
 }
 
-fn zeros(n: usize, out: &mut dyn Write) -> fmt::Result {
-    (0..n).try_for_each(|_| out.write_char('0'))
+pub(crate) fn push_zeros(out: &mut String, mut n: usize) {
+    while n > 0 {
+        let take = n.min(ZEROS.len());
+        out.push_str(&ZEROS[..take]);
+        n -= take;
+    }
+}
+
+fn zeros(mut n: usize, out: &mut dyn Write) -> fmt::Result {
+    while n > 0 {
+        let take = n.min(ZEROS.len());
+        out.write_str(&ZEROS[..take])?;
+        n -= take;
+    }
+    Ok(())
 }
 
 fn zero(frac: usize, out: &mut dyn Write) -> fmt::Result {
@@ -252,28 +299,36 @@ fn exponential(digits: &str, exp: i32, out: &mut dyn Write) -> fmt::Result {
     out.write_str(ascii(u64::from(e.unsigned_abs()), &mut buf))
 }
 
-/// `round_half_even(mant × 2^exp × 10^frac)` in decimal, empty for zero.
-fn rounded(d: &Decoded, frac: usize) -> String {
-    if d.exp < 0 && frac <= 19 {
+/// Fast `u128` path for `round_half_even(mant × 2^exp × 10^frac)`, returning `Some(q)`
+/// whenever the rounded integer fits in `u64` without big-integer arithmetic.
+fn rounded_fast(d: &Decoded, frac: usize) -> Option<u64> {
+    if frac > 19 {
+        return None;
+    }
+    let pow10 = u128::from(10u64.pow(frac as u32));
+    if d.exp < 0 {
         // mant × 10^frac < 2^53 × 2^64 fits a u128.
-        let n = u128::from(d.mant) * u128::from(10u64.pow(frac as u32));
+        let n = u128::from(d.mant) * pow10;
         let s = d.exp.unsigned_abs();
-        let q = if s >= 120 {
+        if s >= 120 {
             Some(0)
         } else {
             let (q, rem, half) = (n >> s, n & ((1 << s) - 1), 1u128 << (s - 1));
             let up = rem > half || (rem == half && q & 1 == 1);
             u64::try_from(q + u128::from(up)).ok()
-        };
-        if let Some(q) = q {
-            let mut buf = [0; 20];
-            return if q == 0 {
-                String::new()
-            } else {
-                ascii(q, &mut buf).to_owned()
-            };
         }
+    } else if d.exp <= 10 {
+        let shifted = u128::from(d.mant) << (d.exp as u32);
+        shifted
+            .checked_mul(pow10)
+            .and_then(|v| u64::try_from(v).ok())
+    } else {
+        None
     }
+}
+
+/// Big-integer fallback for `round_half_even(mant × 2^exp × 10^frac)` in decimal, empty for zero.
+fn rounded_big(d: &Decoded, frac: usize) -> String {
     let mut num = Big::from_u64(d.mant);
     num.mul_pow10(frac as u32);
     let mut q = num.clone();
@@ -287,12 +342,11 @@ fn rounded(d: &Decoded, frac: usize) -> String {
         back.shl(s);
         let mut rem = num;
         rem.sub(&back);
-        rem.shl(1);
         let mut unit = Big::from_u64(1);
         unit.shl(s);
-        let order = rem.cmp(&unit);
-        if order == Ordering::Greater || (order == Ordering::Equal && q.0[0] & 1 == 1) {
-            q.add(&Big::from_u64(1));
+        let order = rem.cmp_twice(&unit);
+        if order == Ordering::Greater || (order == Ordering::Equal && q.low_limb() & 1 == 1) {
+            q.add_u32(1);
         }
     }
     let digits = q.to_decimal();
@@ -304,7 +358,7 @@ fn rounded(d: &Decoded, frac: usize) -> String {
 }
 
 /// The shortest digits and `exp`, the value being `0.digits × 10^exp`.
-fn shortest(d: &Decoded, f: &Format) -> (u64, i32) {
+fn shortest(d: &Decoded, f: &Format, tie: Tie) -> (u64, i32) {
     // An integer below 2^(p + 1) is its own shortest decimal.
     let integral = d.exp >= 0 || (d.exp > -64 && d.mant & ((1u64 << -d.exp) - 1) == 0);
     if integral {
@@ -318,22 +372,24 @@ fn shortest(d: &Decoded, f: &Format) -> (u64, i32) {
         if let Some(value) = value.filter(|v| *v < 1 << (f.p + 1)) {
             return trimmed(value, 0);
         }
-    } else if let Some(found) = places(d, f) {
+    } else if let Some(found) = places(d, f, tie) {
         return found;
     }
-    dragon(d, f)
+    dragon(d, f, tie)
 }
 
 /// `value × 10^-places` without trailing zeros, and its `exp`.
 fn trimmed(mut value: u64, places: i32) -> (u64, i32) {
-    let mut len = 0;
+    let mut stripped = 0;
+    while value.is_multiple_of(10) {
+        value /= 10;
+        stripped += 1;
+    }
+    let mut len = stripped;
     let mut rest = value;
     while rest > 0 {
         rest /= 10;
         len += 1;
-    }
-    while value.is_multiple_of(10) {
-        value /= 10;
     }
     (value, len - places)
 }
@@ -355,10 +411,10 @@ fn interval(d: &Decoded, f: &Format) -> (u64, u64, u64, i32) {
 /// and the digits Dragon keeps there. A non-integer's interval holds no
 /// integer, so Dragon's first stop is at one place or more; a decimal at
 /// `k` places is one at `k + 1` too, so a binary search finds the first.
-fn places(d: &Decoded, f: &Format) -> Option<(u64, i32)> {
+fn places(d: &Decoded, f: &Format, tie: Tie) -> Option<(u64, i32)> {
     let (mant, minus, plus, exp) = interval(d, f);
     let inclusive = d.mant & 1 == 0;
-    let at = |k| stop(mant, minus, plus, exp, inclusive, k);
+    let at = |k| stop(mant, minus, plus, exp, inclusive, k, tie);
     at(27)?;
     let (mut lo, mut hi) = (1, 27);
     while lo < hi {
@@ -376,7 +432,15 @@ fn places(d: &Decoded, f: &Format) -> Option<(u64, i32)> {
 /// Dragon's stopping test at `k` decimal places, in `u128`: whether the
 /// truncation (`down`) or the decimal above it (`up`) lies in the interval,
 /// and which of them Dragon keeps. `None` while neither does.
-fn stop(mant: u64, minus: u64, plus: u64, exp: i32, inclusive: bool, k: u32) -> Option<u128> {
+fn stop(
+    mant: u64,
+    minus: u64,
+    plus: u64,
+    exp: i32,
+    inclusive: bool,
+    k: u32,
+    tie: Tie,
+) -> Option<u128> {
     // value × 10^k = mant × 5^k / 2^t, and mant < 2^56, 5^27 < 2^63.
     let t = -(exp + k as i32);
     if t <= 0 {
@@ -399,13 +463,19 @@ fn stop(mant: u64, minus: u64, plus: u64, exp: i32, inclusive: bool, k: u32) -> 
         (false, false) => None,
         (true, false) => Some(q),
         (false, true) => Some(q + 1),
-        // The closer; a tie rounds up.
-        (true, true) => Some(q + u128::from(2 * rem >= scale)),
+        (true, true) => {
+            let twice = 2 * rem;
+            let up = match tie {
+                Tie::Up => twice >= scale,
+                Tie::Even => twice > scale || (twice == scale && (q & 1) == 1),
+            };
+            Some(q + u128::from(up))
+        }
     }
 }
 
-/// Core's Dragon `format_shortest`, on this crate's big integers.
-fn dragon(d: &Decoded, f: &Format) -> (u64, i32) {
+/// Core's Dragon `format_shortest`, on this crate's stack-backed big integers.
+fn dragon(d: &Decoded, f: &Format, tie: Tie) -> (u64, i32) {
     let inclusive = d.mant & 1 == 0;
     let (mant, minus, plus, exp) = interval(d, f);
     let rounding = if inclusive {
@@ -416,51 +486,41 @@ fn dragon(d: &Decoded, f: &Format) -> (u64, i32) {
     // `10^(k-1) < high <= 10^(k+1)`: core's `estimate_scaling_factor`.
     let nbits = 64 - (mant + plus - 1).leading_zeros() as i64;
     let mut k = (((nbits + exp as i64) * 1_292_913_986) >> 32) as i32;
-    let (mut mant, mut minus, mut plus) = (
-        Big::from_u64(mant),
-        Big::from_u64(minus),
-        Big::from_u64(plus),
-    );
+    let double_plus = plus == 2 * minus;
+    let (mut mant, mut minus) = (Big::from_u64(mant), Big::from_u64(minus));
     let mut scale = Big::from_u64(1);
     if exp < 0 {
         scale.shl(exp.unsigned_abs());
     } else {
         mant.shl(exp as u32);
         minus.shl(exp as u32);
-        plus.shl(exp as u32);
     }
     if k >= 0 {
         scale.mul_pow10(k as u32);
     } else {
         mant.mul_pow10(k.unsigned_abs());
         minus.mul_pow10(k.unsigned_abs());
-        plus.mul_pow10(k.unsigned_abs());
     }
-    let sum = |a: &Big, b: &Big| {
-        let mut s = a.clone();
-        s.add(b);
-        s
-    };
-    if scale.cmp(&sum(&mant, &plus)) < rounding {
+    let mut sum = Big::from_u64(0);
+    sum.set_sum(&mant, &minus, double_plus);
+    if scale.cmp(&sum) < rounding {
         k += 1;
     } else {
         mant.mul_add(10, 0);
         minus.mul_add(10, 0);
-        plus.mul_add(10, 0);
     }
-    let multiples: Vec<(u64, Big)> = [(8, 3), (4, 2), (2, 1), (1, 0)]
-        .into_iter()
-        .map(|(weight, shift)| {
-            let mut multiple = scale.clone();
-            multiple.shl(shift);
-            (weight, multiple)
-        })
-        .collect();
+    let mut m2 = scale.clone();
+    m2.shl(1);
+    let mut m4 = m2.clone();
+    m4.shl(1);
+    let mut m8 = m4.clone();
+    m8.shl(1);
+    let multiples = [(8u64, &m8), (4, &m4), (2, &m2), (1, &scale)];
     let (mut digits, mut len) = (0u64, 0);
     let (mut down, mut up);
     loop {
         let mut digit = 0;
-        for (weight, multiple) in &multiples {
+        for &(weight, multiple) in &multiples {
             if mant.cmp(multiple) != Ordering::Less {
                 mant.sub(multiple);
                 digit += weight;
@@ -469,24 +529,27 @@ fn dragon(d: &Decoded, f: &Format) -> (u64, i32) {
         digits = digits * 10 + digit;
         len += 1;
         down = mant.cmp(&minus) < rounding;
-        up = scale.cmp(&sum(&mant, &plus)) < rounding;
+        sum.set_sum(&mant, &minus, double_plus);
+        up = scale.cmp(&sum) < rounding;
         if down || up {
             break;
         }
         mant.mul_add(10, 0);
         minus.mul_add(10, 0);
-        plus.mul_add(10, 0);
     }
-    if up
-        && (!down || {
-            let mut twice = mant.clone();
-            twice.shl(1);
-            twice.cmp(&scale) != Ordering::Less
-        })
-    {
+    let round_up = up
+        && (!down
+            || match (mant.cmp_twice(&scale), tie) {
+                (Ordering::Greater, _) => true,
+                (Ordering::Equal, Tie::Up) => true,
+                (Ordering::Equal, Tie::Even) => (digits & 1) == 1,
+                (Ordering::Less, _) => false,
+            });
+    if round_up {
         // Core's round_up: all nines become 1 then zeros, one digit longer.
         digits += 1;
         if digits == 10u64.pow(len) {
+            digits = 1;
             k += 1;
         }
     }

@@ -1,93 +1,31 @@
 use super::*;
 
-macro_rules! constructor {
-    ($prefix:literal, $name:ident, $symbol:literal, $factory:ident, $measure:ty) => {
-        constructor!(@entry $prefix, $name, $symbol, $factory, $measure);
-    };
-    (@entry $prefix:literal, $name:ident, $symbol:literal, $factory:ident, $measure:ty $(, $select:path)?) => {
-        /// # Safety
-        /// Plan and callback follow exact_session_create. Links transfers once.
-        #[export_name = concat!($prefix, $symbol)]
-        pub unsafe extern "C" fn $name(
-            bytes: *const u8,
-            len: usize,
-            id: u64,
-            width: f32,
-            height: f32,
-            font: f32,
-            measure: $measure,
-            links: *mut c_void,
-        ) -> *mut c_void {
-            let open = if links.is_null() {
-                true
-            } else {
-                (*links.cast::<exact_apple_session::links::Registry>()).open_at_creation
-            };
-            SelectedSession::build_with_open(id, || {
-                captured::$factory(
-                    (bytes, len),
-                    id,
-                    Viewport {
-                        width,
-                        height,
-                        font,
-                    },
-                    measure,
-                    links,
-                )$(.and_then($select))?
-            }, Some(open))
-            .map_or(ptr::null_mut(), ImageSession::into_raw)
-        }
-    };
+fn create_image(id: u64, engine: Result<CoreEngine, String>, open: bool) -> *mut c_void {
+    ImageSession::build_with_open(id, || engine, Some(open))
+        .map_or(ptr::null_mut(), ImageSession::into_raw)
 }
 
 macro_rules! companion {
-    ($module:ident, $prefix:literal, $dispatch:expr; $($extra:ident),*) => {
+    ($module:ident, $prefix:literal; $($extra:ident),*) => {
         pub mod $module {
             use super::*;
             type SelectedSession = ImageSession;
-            const DISPATCH: Option<Dispatch> = $dispatch;
 
-            constructor!($prefix, exact_images_create, "create", unstyled_engine, Option<Measure>);
-            constructor!($prefix, exact_images_create_styled, "create_styled", styled_engine, StyledMeasure);
-            constructor!($prefix, exact_images_create_inputs, "create_inputs", unstyled_engine, Option<Measure>);
-            constructor!($prefix, exact_images_create_styled_inputs, "create_styled_inputs", styled_engine, StyledMeasure);
+            exact_apple_session::input_constructors!(@archive $prefix, create_image, registry = all();
+                pub exact_images_create: "create", captured::unstyled_engine, Option<Measure>;
+                pub exact_images_create_styled: "create_styled", captured::styled_engine, StyledMeasure;
+                pub exact_images_create_inputs: "create_inputs", captured::unstyled_engine, Option<Measure>;
+                pub exact_images_create_styled_inputs: "create_styled_inputs", captured::styled_engine, StyledMeasure;
+            );
 
-            /// # Safety
-            /// On the owning thread, pass a live, exclusive image session from this constructor family.
-            /// Release any returned revision with `exact_images_revision_release`.
-            #[export_name = concat!($prefix, "take")]
-            pub unsafe extern "C" fn exact_images_take(raw: *mut c_void) -> *mut c_void {
-                (*raw.cast::<SelectedSession>()).take(false)
-            }
-
-            /// # Safety
-            /// Pass a live image session from this constructor family, with exclusive access while
-            /// the owning thread collects the revision and its accessibility data.
-            /// Release any returned revision with `exact_images_revision_release`.
-            #[export_name = concat!($prefix, "take_accessible")]
-            pub unsafe extern "C" fn exact_images_take_accessible(raw: *mut c_void) -> *mut c_void {
-                (*raw.cast::<SelectedSession>()).take(true)
-            }
-
-            /// # Safety
-            /// On the owning thread, pass a live, exclusive image session from this constructor family.
-            /// Release any returned revision with `exact_images_revision_release`.
-            #[cfg(feature = "reports")]
-            #[export_name = concat!($prefix, "take_paired")]
-            pub unsafe extern "C" fn exact_images_take_paired(raw: *mut c_void) -> *mut c_void {
-                (*raw.cast::<SelectedSession>()).take_paired(false)
-            }
-
-            /// # Safety
-            /// Pass a live image session from this constructor family, with exclusive access while
-            /// the owning thread collects the revision and its accessibility data.
-            /// Release any returned revision with `exact_images_revision_release`.
-            #[cfg(feature = "reports")]
-            #[export_name = concat!($prefix, "take_accessible_paired")]
-            pub unsafe extern "C" fn exact_images_take_accessible_paired(raw: *mut c_void) -> *mut c_void {
-                (*raw.cast::<SelectedSession>()).take_paired(true)
-            }
+            entry!(@take $prefix;
+                exact_images_take => "take", take(false);
+                exact_images_take_accessible => "take_accessible", take(true);
+                #[cfg(feature = "reports")]
+                exact_images_take_paired => "take_paired", take_paired(false);
+                #[cfg(feature = "reports")]
+                exact_images_take_accessible_paired => "take_accessible_paired", take_paired(true);
+            );
 
             /// # Safety
             /// On the owning thread, pass null or transfer the image session pointer from this
@@ -113,6 +51,19 @@ macro_rules! companion {
                     Verdict::Accepted => Ok(()),
                     v => Err(format!("image acknowledgement {v:?}; acknowledge the revision presented")),
                 })
+            }
+
+            /// # Safety
+            /// The session and receipt are live. The receiver must not reenter the session.
+            #[export_name = concat!($prefix, "acknowledge_host_commands")]
+            pub unsafe extern "C" fn acknowledge_host_commands(
+                raw: *mut c_void, shown: *const Acknowledgement, context: *mut c_void,
+                receive: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
+            ) -> u32 {
+                let (Some(s), Some(ack)) = (raw.cast::<SelectedSession>().as_mut(), shown.as_ref()) else { return 0 };
+                let Some(inner) = s.images.command_receipt(*ack) else { return 0 };
+                let Ok(loaded) = s.base.engine() else { return 0 };
+                exact_apple_session::window::deliver_host_commands(&mut loaded.engine, Some(inner), context, receive)
             }
 
             /// # Safety
@@ -149,10 +100,7 @@ macro_rules! companion {
             #[export_name = concat!($prefix, "run")]
             pub unsafe extern "C" fn exact_images_run(raw: *mut c_void) -> bool {
                 let s = &mut *raw.cast::<SelectedSession>();
-                match s.run::<0>(DISPATCH, &mut false) {
-                    Ok(Verdict::WrongSession | Verdict::StaleGeneration | Verdict::Dropped) => true,
-                    result => s.base.record(result.map(|_| ())),
-                }
+                s.run_shown(&mut false)
             }
 
             /// # Safety
@@ -169,8 +117,33 @@ macro_rules! companion {
                 completed: bool,
             ) -> bool {
                 scroll_input::<0>(
-                    &mut *raw.cast::<SelectedSession>(), DISPATCH, session, target, offset, maximum, completed,
+                    &mut *raw.cast::<SelectedSession>(), session, target, offset, maximum, completed,
                 )
+            }
+
+            /// # Safety
+            /// The owning thread holds a live, exclusive image session and a readable,
+            /// aligned target outside it. Sequence zero reports a gesture epoch.
+            #[cfg(all(exact_native, any(feature = "reports", test)))]
+            #[export_name = concat!($prefix, "placed")]
+            pub unsafe extern "C" fn placed(
+                raw: *mut c_void, session: u64, publication_generation: u32, target: *const Target,
+                sequence: u32, epoch: u32, run: u32, applied: f64, offset: f64, cancelled: bool,
+            ) -> bool {
+                let s = &mut *raw.cast::<SelectedSession>();
+                if let Err(error) = s.drain::<0>(&mut false) {
+                    return s.base.record(Err(error));
+                }
+                // Ignore answers for a retired image revision. The displayed one can span several core revisions.
+                let mut target = *target;
+                let Some(revision) = s.images.inner_revision(target.revision) else {
+                    return true;
+                };
+                target.revision = revision;
+                let (record, value) = placement_observation(
+                    session, publication_generation, target, [sequence, epoch, run], applied, offset, cancelled,
+                );
+                s.base.post(Event::Observed { record, value }) && s.base.run()
             }
 
             $(entry!($extra, $prefix);)*
@@ -179,15 +152,25 @@ macro_rules! companion {
 }
 
 macro_rules! entry {
+    (@take $prefix:literal;
+        $($(#[$attr:meta])* $name:ident => $suffix:literal, $take:ident($accessible:literal);)+
+    ) => {$(
+        /// # Safety
+        /// Keep a live image session from this constructor family exclusive to the owning
+        /// thread while collecting the revision and any accessibility data.
+        /// Release any returned revision with `exact_images_revision_release`.
+        $(#[$attr])*
+        #[export_name = concat!($prefix, $suffix)]
+        pub unsafe extern "C" fn $name(raw: *mut c_void) -> *mut c_void {
+            (*raw.cast::<SelectedSession>()).$take($accessible)
+        }
+    )+};
     (shown, $prefix:literal) => {
         #[export_name = concat!($prefix, "run_shown")]
         unsafe extern "C" fn run_shown(raw: *mut c_void, ran: *mut bool) -> bool {
             let s = &mut *raw.cast::<SelectedSession>();
             *ran = false;
-            match s.run::<0>(DISPATCH, &mut *ran) {
-                Ok(Verdict::WrongSession | Verdict::StaleGeneration | Verdict::Dropped) => true,
-                result => s.base.record(result.map(|_| ())),
-            }
+            s.run_shown(&mut *ran)
         }
 
         /// # Safety
@@ -290,13 +273,12 @@ macro_rules! entry {
     };
     (dialogs, $prefix:literal) => {
         #[cfg(exact_native)]
-        constructor!(@entry $prefix, create_dialogs, "create_dialogs", unstyled_engine, Option<Measure>, captured::select_dialog_carrier);
-        #[cfg(exact_native)]
-        constructor!(@entry $prefix, create_inputs_dialogs, "create_inputs_dialogs", unstyled_engine, Option<Measure>, captured::select_dialog_carrier);
-        #[cfg(exact_native)]
-        constructor!(@entry $prefix, create_styled_dialogs, "create_styled_dialogs", styled_engine, StyledMeasure, captured::select_dialog_carrier);
-        #[cfg(exact_native)]
-        constructor!(@entry $prefix, create_styled_inputs_dialogs, "create_styled_inputs_dialogs", styled_engine, StyledMeasure, captured::select_dialog_carrier);
+        exact_apple_session::input_constructors!(@archive $prefix, create_image, registry = all();
+            pub create_dialogs: "create_dialogs", captured::unstyled_engine, Option<Measure>, captured::select_dialog_carrier;
+            pub create_inputs_dialogs: "create_inputs_dialogs", captured::unstyled_engine, Option<Measure>, captured::select_dialog_carrier;
+            pub create_styled_dialogs: "create_styled_dialogs", captured::styled_engine, StyledMeasure, captured::select_dialog_carrier;
+            pub create_styled_inputs_dialogs: "create_styled_inputs_dialogs", captured::styled_engine, StyledMeasure, captured::select_dialog_carrier;
+        );
 
         #[cfg(exact_native)]
         #[export_name = concat!($prefix, "acknowledge_dialogs")]
@@ -304,7 +286,7 @@ macro_rules! entry {
             raw: *mut c_void,
             ack: *const Acknowledgement,
             context: *mut c_void,
-            receive: extern "C" fn(*mut c_void, u32, bool),
+            receive: captured::DialogReceiver,
         ) -> bool {
             let session = &mut *raw.cast::<SelectedSession>();
             let result = session.base.engine().and_then(|loaded| {
@@ -338,7 +320,7 @@ macro_rules! entry {
         ) -> bool {
             let s = &mut *raw.cast::<SelectedSession>();
             *ran = false;
-            match s.drain::<0>(DISPATCH, &mut *ran) {
+            match s.drain::<0>(&mut *ran) {
                 Ok(()) => captured::run_wake(&mut s.base, *arm, now, &mut *ran),
                 Err(error) => s.base.record(Err(error)),
             }
@@ -357,7 +339,7 @@ macro_rules! entry {
             if s.shown != Some(shown) {
                 return Ok(Verdict::Dropped);
             }
-            s.drain::<0>(DISPATCH, &mut false)?;
+            s.drain::<0>(&mut false)?;
             let event = Event::Native {
                 target,
                 kind: exact_core_scene::NativeEvent::Activate,
@@ -365,8 +347,7 @@ macro_rules! entry {
                 value: String::new(),
             };
             run_captured(&mut s.base, |loaded| {
-                dispatch_shown(
-                    &s.images,
+                s.images.dispatch_shown(
                     &mut loaded.engine,
                     shown,
                     target,
@@ -382,15 +363,15 @@ macro_rules! entry {
         /// Session is live and exclusive. Runs posted inputs in front of the caller.
         pub unsafe fn drain_input(raw: *mut c_void) -> Result<(), String> {
             let s = &mut *raw.cast::<SelectedSession>();
-            s.drain::<0>(DISPATCH, &mut false)
+            s.drain::<0>(&mut false)
         }
     };
 }
 
 #[cfg(not(feature = "shown-archive"))]
-companion!(selected, "exact_images_clock_shown_", Some(dispatch_shown); shown, clock, resident, dialogs);
+companion!(selected, "exact_images_clock_shown_"; shown, clock, resident, dialogs);
 #[cfg(feature = "shown-archive")]
-companion!(selected, "exact_images_clock_shown_", Some(dispatch_shown); shown, dialogs);
+companion!(selected, "exact_images_clock_shown_"; shown, dialogs);
 
 type FieldSession = ImageSession;
 
@@ -451,12 +432,12 @@ pub(super) unsafe extern "C" fn exact_images_clock_shown_submit(
 
 mod back_guards {
     use super::*;
-    type SelectedSession = ImageSession;
-
-    constructor!(@entry "exact_images_clock_shown_", create, "create_back_guards", unstyled_engine, Option<Measure>, captured::select_back_guard_carrier);
-    constructor!(@entry "exact_images_clock_shown_", create_inputs, "create_inputs_back_guards", unstyled_engine, Option<Measure>, captured::select_back_guard_carrier);
-    constructor!(@entry "exact_images_clock_shown_", create_styled, "create_styled_back_guards", styled_engine, StyledMeasure, captured::select_back_guard_carrier);
-    constructor!(@entry "exact_images_clock_shown_", create_styled_inputs, "create_styled_inputs_back_guards", styled_engine, StyledMeasure, captured::select_back_guard_carrier);
+    exact_apple_session::input_constructors!(@archive "exact_images_clock_shown_", create_image, registry = all();
+        pub create: "create_back_guards", captured::unstyled_engine, Option<Measure>, captured::select_back_guard_carrier;
+        pub create_inputs: "create_inputs_back_guards", captured::unstyled_engine, Option<Measure>, captured::select_back_guard_carrier;
+        pub create_styled: "create_styled_back_guards", captured::styled_engine, StyledMeasure, captured::select_back_guard_carrier;
+        pub create_styled_inputs: "create_styled_inputs_back_guards", captured::styled_engine, StyledMeasure, captured::select_back_guard_carrier;
+    );
 }
 
 /// # Safety

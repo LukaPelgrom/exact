@@ -1076,13 +1076,25 @@ fn core_and_origin_archives_run_the_wrapper_snapshot() {
         &out.work,
         target,
         ("rust", "shown"),
-        (false, crate::selection::OriginCollection::Flat, false),
+        (
+            false,
+            crate::selection::OriginArchive {
+                collection: crate::selection::OriginCollection::Flat,
+                paged_code: false,
+            },
+            false,
+        ),
     )
     .unwrap();
     let origin = std::env::var_os("EXACT_HOURLY_PRIVATE_TARGET")
         .map_or(out.work.join("rust-origin"), |target| {
             PathBuf::from(target).join("rust-origin")
         });
+    assert!(command
+        .0
+        .get_envs()
+        .any(|(name, value)| name == "EXACT_ORIGIN_CODE"
+            && value == Some(std::ffi::OsStr::new("flat"))));
     snapshot_launched(&command, &super::root(), &origin, &origin);
 
     // The ratchet and `test host` read what `input-check` checks from Cargo's records of
@@ -1151,4 +1163,151 @@ fn host_inputs_are_read_from_cargo_records() {
         missing.to_string(),
         "expected Cargo records of the three host recipes"
     );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn outliner_functions(prefix: &str, salt: u64) -> String {
+    let mut src = String::new();
+    for i in 0..8u64 {
+        let k = salt + i * 17;
+        src.push_str(&format!(
+            "#[no_mangle]\n#[inline(never)]\npub extern \"C\" fn {prefix}_{i}(a: u64, b: u64, c: u64, d: u64) -> u64 {{\n\
+             let x = a.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(13) ^ b.wrapping_add(0x517c_c1b7_2722_0a95);\n\
+             let y = x.wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_right(17) ^ c.wrapping_sub(0x94d0_49bb_1331_11eb);\n\
+             let z = y.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(29) ^ d.wrapping_add({k});\n\
+             z ^ (z >> 31) ^ a.wrapping_add(b).wrapping_add(c)\n\
+             }}\n"
+        ));
+    }
+    src
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn macos_release_outliner_emits_outlined_functions_in_staticlib() {
+    let probe = Probe::new("macos-outliner-codegen");
+    fs::write(&probe.source, outliner_functions("probe", 0)).unwrap();
+
+    let bytes = catalogue::DeviceWrapper::read(&super::root()).unwrap();
+    let wrapper = catalogue::DeviceWrapper::publish(&probe.root.0, &probe.target, &bytes).unwrap();
+    let compile = |outline: bool, suffix: &str| {
+        let dir = probe.target.join(suffix);
+        let target = "aarch64-apple-darwin";
+        let mut args = rust_archive_in(target, dir.to_str().unwrap(), "probe");
+        args.extend(strings(&[
+            "--offline",
+            "--message-format=json",
+            "--config",
+            // Model optimized library code outside the device speed profile.
+            "profile.release.opt-level=2",
+        ]));
+        let mut flags = macos_release_flags(target, false).to_vec();
+        if !outline {
+            flags.retain(|flag| !flag.contains("machine-outliner"));
+        }
+        push_rustflags(&mut args, &flags);
+        let cargo = catalogue::archive_command(&mut args, &wrapper, suffix).unwrap();
+        let output = catalogue::run_recipe_command(&probe.root.0, cargo, "cargo", &args).unwrap();
+        let path = core_product::artifact_archive(&output, "probe").unwrap();
+        let path = path.to_str().unwrap();
+        let text: usize = run("size", &strings(&["-m", path]))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Section (__TEXT, __text):"))
+            .map(|rest| rest.trim().parse::<usize>().unwrap())
+            .sum();
+        assert!(text > 0, "no __text section in {path}");
+        // The SDK's nm need not understand the Rust toolchain's embedded bitcode.
+        let outlined_syms = run("nm", &strings(&["--no-llvm-bc", "-j", path]))
+            .unwrap()
+            .lines()
+            .filter(|symbol| symbol.starts_with("_OUTLINED_FUNCTION_"))
+            .count();
+        (text, outlined_syms)
+    };
+
+    let (outlined_text, outlined_syms) = compile(true, "outlined");
+    let (baseline_text, baseline_syms) = compile(false, "baseline");
+    assert!(
+        outlined_syms > baseline_syms,
+        "expected AArch64 machine outliner to emit outlined helpers (outlined={outlined_syms}, baseline={baseline_syms})"
+    );
+    assert!(
+        outlined_text < baseline_text,
+        "expected AArch64 machine outliner to shrink __text (outlined={outlined_text}, baseline={baseline_text})"
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn macos_release_outliner_exempts_speed_crates() {
+    let probe = Probe::new("macos-outliner-speed");
+    let root = &probe.root.0;
+    let mut manifest = String::from(
+        "[workspace]\n[package]\nname = 'probe'\nversion = '0.0.0'\nedition = '2021'\n[dependencies]\n",
+    );
+    let mut lock = String::from("version = 4\n");
+    let mut source = outliner_functions("cold", 101);
+    for (name, prefix, salt) in [
+        ("exact-layout-flex", "flex", 1),
+        ("exact-core-engine", "engine", 2),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let package = format!("name = '{name}'\nversion = '0.0.0'\n");
+        manifest.push_str(&format!("{name} = {{ path = '{name}' }}\n"));
+        lock.push_str(&format!("\n[[package]]\n{package}"));
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\n{package}edition = '2021'\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), outliner_functions(prefix, salt)).unwrap();
+        source.push_str(&format!("extern crate {};\n", name.replace('-', "_")));
+    }
+    lock.push_str(
+        "\n[[package]]\nname = 'probe'\nversion = '0.0.0'\n\
+         dependencies = ['exact-core-engine', 'exact-layout-flex']\n",
+    );
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::write(root.join("Cargo.lock"), lock).unwrap();
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+
+    let bytes = catalogue::DeviceWrapper::read(&super::root()).unwrap();
+    let wrapper = catalogue::DeviceWrapper::publish(root, &probe.target, &bytes).unwrap();
+    let outlined_callers = |wrapper: &catalogue::DeviceWrapper, suffix: &str| {
+        let dir = probe.target.join(suffix);
+        let target = "aarch64-apple-darwin";
+        let mut args = rust_archive_in(target, dir.to_str().unwrap(), "probe");
+        args.extend(strings(&["--offline", "--message-format=json"]));
+        push_rustflags(&mut args, macos_release_flags(target, false));
+        let cargo = catalogue::archive_command(&mut args, wrapper, suffix).unwrap();
+        let output = catalogue::run_recipe_command(root, cargo, "cargo", &args).unwrap();
+        let path = core_product::artifact_archive(&output, "probe").unwrap();
+        let path = path.to_str().unwrap();
+        let disasm = run(
+            "/usr/bin/objdump",
+            &strings(&["--no-show-raw-insn", "-dr", path]),
+        )
+        .unwrap();
+        let mut callers = std::collections::BTreeSet::new();
+        let mut current = None;
+        for line in disasm.lines() {
+            if let Some(symbol) = line.strip_suffix(':') {
+                current = ["cold", "engine", "flex"]
+                    .into_iter()
+                    .find(|name| symbol.contains(&format!("<_{name}_")));
+            } else if line.contains("OUTLINED_FUNCTION_") {
+                callers.extend(current);
+            }
+        }
+        callers.into_iter().collect::<Vec<_>>()
+    };
+
+    // Both speed crates must exhibit the regression without the wrapper.
+    assert_eq!(
+        outlined_callers(&probe.wrapper, "unprotected"),
+        ["cold", "engine", "flex"]
+    );
+    assert_eq!(outlined_callers(&wrapper, "guarded"), ["cold"]);
 }

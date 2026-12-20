@@ -1,9 +1,6 @@
 //! A sweep visits root derives, declared resources, then the member rows that
 //! existed at its start. Each read is of a value settled in this turn.
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Row {
@@ -12,8 +9,13 @@ enum Row {
     Member,
 }
 
-impl<const SENDS: bool, const CALLS: bool, const MEMBERS: bool, const PAGINATED: bool>
-    Data<SENDS, CALLS, MEMBERS, PAGINATED>
+impl<
+        const SENDS: bool,
+        const CALLS: bool,
+        const MEMBERS: bool,
+        const PAGINATED: bool,
+        const F: usize,
+    > Data<SENDS, CALLS, MEMBERS, PAGINATED, F>
 {
     fn producer<'a>(
         &self,
@@ -65,8 +67,9 @@ pub(super) fn order<
     const CALLS: bool,
     const MEMBERS: bool,
     const PAGINATED: bool,
+    const F: usize,
 >(
-    data: &Data<SENDS, CALLS, MEMBERS, PAGINATED>,
+    data: &Data<SENDS, CALLS, MEMBERS, PAGINATED, F>,
     plan: &Plan,
     edits: &mut [(usize, Box<Edit>)],
     roots: &dyn Fn(usize) -> Option<RootReads<'a>>,

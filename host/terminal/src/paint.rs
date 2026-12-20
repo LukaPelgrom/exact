@@ -14,7 +14,7 @@ use crate::raster::PixelRasterOverride;
 use crate::surface::SurfaceStore;
 use crate::{COLUMN, ROW};
 use exact_core_engine::{TerminalCompanion, TerminalNodeMeta};
-use exact_scene::{Kind, Paint, Snapshot, Text, TextColour, TextStyle};
+use exact_scene::{ClipRect, Kind, Paint, Snapshot, Text, TextColour, TextStyle};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -26,7 +26,8 @@ pub struct Painted {
     pub hits: Vec<(u32, CellRect)>,
     /// Editable field caret stops in the same frame as the hit boxes.
     pub fields: Vec<FieldHits>,
-    /// Scrollable containers: `(node, visible_rect, content_height_px)`.
+    /// Each scroller stores `(node, visible_hit_rect, maximum_offset_px)`.
+    /// Clipping the hit area leaves the scroll range unchanged.
     pub scrollers: Vec<(u32, CellRect, f32)>,
     /// Image nodes and their cell rects for kitty/iTerm2 emission.
     pub images: Vec<(u32, CellRect)>,
@@ -80,6 +81,17 @@ pub(crate) fn inner_content_rect(rect: CellRect, paint_row: Option<Paint>) -> Ce
             h: (rect.h - border_inset.0 - border_inset.2).max(0),
         }
     }
+}
+
+/// Layout measures the content bottom from the inner edge of the border.
+pub(crate) fn scroll_port(
+    snapshot: &Snapshot,
+    node: u32,
+    meta: Option<&TerminalNodeMeta>,
+) -> Option<(ClipRect, f32)> {
+    let bottom = meta?.content_bottom?;
+    let (port, _) = snapshot.row::<ClipRect>(node)?;
+    Some((*port, (bottom - port.height).max(0.0)))
 }
 
 fn rgba_to_rgb(rgba: u32) -> Option<Rgb> {
@@ -408,40 +420,18 @@ fn paint_node(
         _ => {}
     }
 
-    // Scroller clip & offset for children (defense-in-depth clamp to content bounds).
-    let is_scroll = flags & exact_scene::flag::SCROLLS != 0;
-    let (child_clip, child_dy) = if is_scroll {
-        let content_h = meta.and_then(|m| m.content_bottom).unwrap_or(wh);
-        out.scrollers.push((node_id, visible, content_h));
-        let max_off = (content_h - wh).max(0.0);
+    let child_dy = if flags & exact_scene::flag::SCROLLS != 0 {
+        let max_off = scroll_port(ctx.snapshot, node_id, meta).map_or(0.0, |(_, max)| max);
+        out.scrollers.push((node_id, visible, max_off));
         let scroll_off = ctx
             .scroll
             .get(&node_id)
             .copied()
             .unwrap_or(0.0)
             .clamp(0.0, max_off);
-        (visible, dy + scroll_off)
+        dy + scroll_off
     } else {
-        let border_inset = paint_row.map_or((0, 0, 0, 0), |p| {
-            (
-                i32::from(p.top > 0.0),
-                i32::from(p.right > 0.0),
-                i32::from(p.bottom > 0.0),
-                i32::from(p.left > 0.0),
-            )
-        });
-        let inner = if border_inset != (0, 0, 0, 0) {
-            CellRect {
-                x: rect.x + border_inset.3,
-                y: rect.y + border_inset.0,
-                w: (rect.w - border_inset.3 - border_inset.1).max(0),
-                h: (rect.h - border_inset.0 - border_inset.2).max(0),
-            }
-            .intersect(visible)
-        } else {
-            visible
-        };
-        (inner, dy)
+        dy
     };
 
     for &child in &item.children {
@@ -449,7 +439,7 @@ fn paint_node(
             ctx,
             out,
             child,
-            child_clip,
+            inner_visible,
             dx,
             child_dy,
             in_modal,
@@ -611,11 +601,8 @@ fn paint_text(
         let mut cx = rect.x + x_off;
         let mut glyphs = glyphs(start, row).peekable();
         while let Some(glyph) = glyphs.next() {
-            if ellipsis
-                && no_wrap
-                && cx + glyph.cols as i32 >= rect.x + rect.w
-                && glyphs.peek().is_some()
-            {
+            let over = cx + glyph.cols as i32 - (rect.x + rect.w);
+            if ellipsis && no_wrap && (over > 0 || over == 0 && glyphs.peek().is_some()) {
                 out.grid.put(cx, cy, "…", 1, base_style, clip);
                 break;
             }

@@ -1,6 +1,4 @@
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use alloc::string::{String, ToString};
 use exact_plan::Plan;
 include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
@@ -27,6 +25,9 @@ pub enum AdmissionHost {
     UIKit,
     AppKit,
     AndroidCanvas,
+    /// The standalone canvas with the windowed list consumer linked.
+    #[cfg(any(not(exact_core_product), exact_android_placement))]
+    AndroidHybrid,
 }
 
 impl AdmissionHost {
@@ -42,10 +43,23 @@ impl AdmissionHost {
         self == Self::UIKit || (self == Self::Portable && column == Some(crate::StyleColumn::Ios))
     }
 
+    pub fn presenter(self) -> Self {
+        match self {
+            #[cfg(any(not(exact_core_product), exact_android_placement))]
+            Self::AndroidHybrid => Self::AndroidCanvas,
+            other => other,
+        }
+    }
+
+    #[cfg(all(exact_native, exact_android_placement))]
+    const ANDROID: Self = Self::AndroidHybrid;
+    #[cfg(not(all(exact_native, exact_android_placement)))]
+    const ANDROID: Self = Self::AndroidCanvas;
+
     pub const CURRENT: Self = if cfg!(exact_host_appkit) {
         Self::AppKit
     } else if cfg!(exact_android_canvas) {
-        Self::AndroidCanvas
+        Self::ANDROID
     } else if cfg!(target_os = "ios") {
         Self::UIKit
     } else {

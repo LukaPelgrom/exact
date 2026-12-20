@@ -20,7 +20,7 @@ fn texts() -> Vec<(String, f64)> {
 }
 #[test]
 fn letter_spacing_admits_numeric_pixels_and_names_other_forms() {
-    for value in ["2", "-1", "0", "\"2px\""] {
+    for value in ["2", "-1", "0", "\"2px\"", "\"normal\""] {
         let plan = contract::compile(&format!(
             "component App\n  view\n    text \"A\" letter-spacing={value}\n"
         ))
@@ -32,15 +32,11 @@ fn letter_spacing_admits_numeric_pixels_and_names_other_forms() {
     }
 }
 #[test]
-fn spacing_frontend_refuses_normal_by_name() {
-    {
-        let value = "normal";
-        let error = contract::compile(&format!(
-            "component App\n  view\n    text \"A\" letter-spacing=\"{value}\"\n"
-        ))
-        .unwrap_err();
-        assert!(format!("{error:?}").contains("letter-spacing"), "{error}");
-    }
+fn spacing_frontend_names_the_property_for_an_unknown_keyword() {
+    let error =
+        contract::compile("component App\n  view\n    text \"A\" letter-spacing=\"normally\"\n")
+            .unwrap_err();
+    assert!(format!("{error:?}").contains("letter-spacing"), "{error}");
 }
 fn fixture() -> String {
     let mut s=String::from("routes nav\n  home \"/\"\nstyle Kern\n  letter-spacing=2\nstyle Empty\n  flex-shrink=0\ncomponent App\n  state stage = 0\n  action advance\n    stage = stage + 1\n  view\n    column align-items=\"start\"\n      button press=advance testId=\"advance\"\n        text \"Next\"\n");

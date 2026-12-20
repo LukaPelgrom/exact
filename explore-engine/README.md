@@ -33,8 +33,8 @@ also compares its verdict and control with the model. The selected lifecycle
 receiver is compared with the model for suspension. The clock contracts
 also exercise the clock door without the lifecycle receiver.
 
-The `owner-pause` contract checks that the compiler refuses child-owned
-mutations and tasks. On each listed fixture the model retries a child's
+The `owner-pause` contract checks that the compiler refuses a child's
+mutations and tasks under `if`. On each listed fixture the model retries a child's
 reply after its owner resumes, and the engine adapter refuses owner pause.
 The `owner-pause-without-child-work` contract pins the idle and root-owned
 fixtures. The adapter drives no `Life HiddenPaused` step at the boundary. After

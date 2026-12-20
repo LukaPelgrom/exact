@@ -241,75 +241,112 @@ fn pending_stop_prevents_spawn_and_takes_precedence_over_fast_completion() {
 }
 
 #[cfg(unix)]
+fn fixture_leader(token: &str) -> super::Group {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // A shell can exec its last external command and lose the token. A builtin keeps it.
+    let child = Command::new("sh")
+        .args(["-c", "read -r _", token])
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    super::Group(child, true, None, None)
+}
+
+#[cfg(unix)]
+#[test]
+fn reap_child_groups_keeps_the_record_until_the_leader_is_reaped() {
+    use super::*;
+
+    let groups = tempfile::tempdir().unwrap();
+    let mut leader = fixture_leader("fixture-leader");
+    let pid = leader.pgid();
+    let record = groups.path().join(pid.to_string());
+    let started = process_lstart(pid).unwrap();
+    std::fs::write(&record, format!("fixture-leader\t{started}\n")).unwrap();
+
+    // Hold the leader at exit so cleanup sees the group before the parent reaps it.
+    drop(leader.0.stdin.take());
+    let mut info = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+    };
+    assert_eq!(result, 0);
+    let pending = reap_child_groups_for(groups.path(), Duration::ZERO);
+    assert!(pending.is_err(), "cleanup released a group with an unreaped leader");
+    assert!(record.exists(), "cleanup lost the pending group");
+
+    leader.0.wait().unwrap();
+    leader.1 = false;
+    reap_child_groups_for(groups.path(), Duration::ZERO).unwrap();
+    assert!(!record.exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn reap_child_groups_verifies_identity_and_propagates_timeout() {
     use super::*;
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
 
     let groups = tempfile::tempdir().unwrap();
-    let mut unrelated = Command::new("sleep");
-    unrelated.arg("300").process_group(0);
-    let mut unrelated = unrelated.spawn().unwrap();
-    let pid = unrelated.id() as i32;
+    let mut leader = fixture_leader("fixture-leader");
+    let pid = leader.pgid();
     let record = groups.path().join(pid.to_string());
-    // Stale record whose token and start time do not match the live unrelated process.
-    std::fs::write(&record, "exact-watch-stale-999\tThu Jan  1 00:00:00 1970\n").unwrap();
-    reap_child_groups_for(groups.path(), Duration::from_secs(2)).unwrap();
-    assert!(!record.exists(), "stale record should be cleared");
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        0,
-        "reaper signaled an unrelated process whose PID matched a stale record"
-    );
-
-    // With a matching identity and a zero cleanup deadline, reaper fails and retains the record.
     let started = process_lstart(pid).unwrap();
-    std::fs::write(&record, format!("sleep 300\t{started}\n")).unwrap();
+    for stale in
+        [format!("other-leader\t{started}"), "fixture-leader\tThu Jan  1 00:00:00 1970".into()]
+    {
+        std::fs::write(&record, stale).unwrap();
+        reap_child_groups_for(groups.path(), Duration::from_secs(2)).unwrap();
+        assert!(!record.exists(), "stale record should be cleared");
+        assert!(!exited(&mut leader.0).unwrap(), "cleanup killed an unrelated leader");
+    }
+
+    std::fs::write(&record, format!("fixture-leader\t{started}\n")).unwrap();
     let err = reap_child_groups_for(groups.path(), Duration::ZERO).unwrap_err();
     assert!(err.starts_with("cleanup-failed:"), "{err}");
     assert!(record.exists(), "live group record must be kept when cleanup times out");
 
-    // With a normal deadline, reaper kills the verified group and removes the record.
-    reap_child_groups_for(groups.path(), Duration::from_secs(5)).unwrap();
-    let _ = unrelated.wait();
+    // Only the parent can reap the child. Keep its pipe open until cleanup ends or times out.
+    let pipe = leader.0.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let cleanup = scope.spawn(|| {
+            let _hold = pipe;
+            reap_child_groups_for(groups.path(), Duration::from_secs(5))
+        });
+        let status = leader.0.wait().unwrap();
+        leader.1 = false;
+        cleanup.join().unwrap().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    });
     assert!(!record.exists(), "reaped group record should be removed");
-    assert_ne!(unsafe { libc::kill(-pid, 0) }, 0, "verified group should be dead");
+    assert!(gone(-pid), "verified group should be dead");
 }
 
 #[cfg(unix)]
 #[test]
 fn leader_matches_reads_wide_ps_output_under_80_columns() {
     use super::*;
-    use std::os::unix::process::CommandExt;
 
-    // Spawn a process group leader with an exact-watch token well past column 80, matching Watch::start.
+    // Keep the terminal width local to this test when other fixtures run in parallel.
+    if std::env::var("COLUMNS").as_deref() != Ok("80") {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::leader_matches_reads_wide_ps_output_under_80_columns",
+            ])
+            .env("COLUMNS", "80")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
     let token = "exact-watch-wide-9876543210";
-    let mut watcher = Command::new("sh");
-    watcher
-        .args([
-            "-c",
-            "sleep 300",
-            "sh",
-            "01234567890123456789012345678901234567890123456789",
-            token,
-        ])
-        .process_group(0);
-    let mut watcher = watcher.spawn().unwrap();
-    let pid = watcher.id() as i32;
+    let watcher = fixture_leader(&format!("{}-{token}", "x".repeat(80)));
+    let pid = watcher.pgid();
     let started = process_lstart(pid).unwrap();
-
-    // Even when COLUMNS=80 is inherited, `ps -ww` must not truncate the token.
-    let prev = std::env::var_os("COLUMNS");
-    std::env::set_var("COLUMNS", "80");
-    let matched = leader_matches(pid, token, &started);
-    match prev {
-        Some(v) => std::env::set_var("COLUMNS", v),
-        None => std::env::remove_var("COLUMNS"),
-    }
-
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
-    let _ = watcher.wait();
-    assert_eq!(matched, Some(true), "leader_matches truncated args at 80 columns");
+    assert_eq!(group_matches(pid, token, &started), Some(true), "ps truncated the token");
 }

@@ -480,18 +480,11 @@ fn build_preview_file(base_file: &File, base_types: Option<&Types>, p: &PreviewD
     synth.tests.clear();
     synth.properties.clear();
 
-    let root_resources: Vec<_> = base_file
-        .components
-        .first()
-        .map(|orig_root| {
-            orig_root
-                .resources
-                .iter()
-                .filter(|r| r.name == contract_syntax::EXACT_RM_RESOURCE)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let root_resources = base_file
+        .media_viewport()
+        .map(|(_, r)| r.clone())
+        .into_iter()
+        .collect();
 
     let root = Component {
         name: "__PreviewRoot".to_string(),

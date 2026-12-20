@@ -198,7 +198,13 @@ fn diagnostic<'a>(
     }
     let mut error = BuildError::new(
         "contract-ts-typecheck",
-        format!("TypeScript type check failed:\n{}", messages.join("\n")),
+        format!(
+            "TypeScript type check failed:\n{}",
+            messages.join("\n").replace(
+                stage.to_string_lossy().as_ref(),
+                &req.app_dir.to_string_lossy()
+            )
+        ),
     );
     error.location = location;
     error

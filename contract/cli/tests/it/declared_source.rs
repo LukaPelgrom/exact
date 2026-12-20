@@ -30,6 +30,32 @@ component App:
 "#;
 
 #[test]
+fn stateless_fetch_grant_only_warns_outside_the_declared_origins() {
+    let app = super::diagnostics::App::new("fetch-grant-consumer");
+    let path = app.write("app.contract", APP);
+    for (target, count) in [
+        ("https://api.example.test", 0),
+        ("https://*.example.test", 0),
+        ("https:", 0),
+        ("https://api.example.test:444", 1),
+    ] {
+        app.write(
+            "app.ts",
+            &format!("export const grants = `clock\n  net.fetch {target}`;\nexport function loadOther() {{ return {{temperature_2m: 0}}; }}"),
+        );
+        let report = contract::check_path(&path);
+        assert!(report.ok, "{:?}", report.diagnostics);
+        assert_eq!(report.diagnostics.len(), count, "{target}");
+        let (compiled, warnings) =
+            contract::compile_path_for_build(&path, Default::default(), Some("ios"))
+                .unwrap()
+                .compiled;
+        compiled.unwrap();
+        assert_eq!(warnings.len(), count, "{target}");
+    }
+}
+
+#[test]
 fn a_declaration_is_written_to_the_plan_with_its_origin() {
     let plan = contract::compile(APP).unwrap();
     let row = plan.fetch_named("weather").expect("the declared row");
@@ -93,6 +119,108 @@ fn a_declaration_that_names_no_origin_or_disagrees_with_its_call_is_refused() {
     assert!(message.contains("body json"), "{message}");
 }
 
+/// A call's argument is typed by the declared parameter it fills: a member
+/// literal is that enum, and `none` or `[]` that option or list.
+#[test]
+fn a_call_argument_takes_its_declared_parameter_type() {
+    let enums = r#"type R = {
+  n: number,
+}
+
+source search(kind: enum<"a", "b">) -> R:
+  url "https://api.example.test/s?k={kind}"
+
+source save(kind: enum<"a", "b">) -> R:
+  url "https://api.example.test/save"
+  method "POST"
+  body json
+
+component App:
+  state q = "a"
+  resource r = search("a") as shape R
+  mutation m as shape R
+  action go:
+    send m = save("b")
+  view:
+    text `${r.n} ${q}`
+"#;
+    let typed = |param: &str, arg: &str| {
+        format!(
+            "type R = {{\n  n: number,\n}}\n\nsource search({param}) -> R:\n  url \"https://api.example.test/s\"\n  method \"POST\"\n  body json\n\ncomponent App:\n  resource r = search({arg}) as shape R\n  view:\n    text `${{r.n}}`\n"
+        )
+    };
+    let mut failed = Vec::new();
+    for src in [
+        enums.to_string(),
+        typed("tag: string?", "none"),
+        typed("ids: string[]", "[]"),
+        typed("ids: string[]?", "some([])"),
+    ] {
+        if let Err(e) = contract::compile(&src) {
+            failed.push(format!("{} {}", e.id, e.message));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // A literal that is no member, or a string that may be none, is refused.
+    for (from, to) in [
+        ("search(\"a\")", "search(\"z\")"),
+        ("search(\"a\")", "search(q)"),
+        ("save(\"b\")", "save(q)"),
+    ] {
+        let message = refused(&enums.replace(from, to));
+        assert!(message.contains("type-source-declared"), "{to}: {message}");
+    }
+}
+
+/// A state a later action fills can leave the argument's branches disagreeing.
+#[test]
+fn an_argument_whose_branches_disagree_after_a_write_is_refused() {
+    let src = r#"type R = {
+  n: number,
+}
+
+source search(kind: enum<"a", "b">) as shape R
+  url "https://api.example.test/s?k={kind}"
+
+component App
+  state pick = none
+  resource r = search(match pick { case some(v) => v, case none => "a" }) as shape R
+  action set(v)
+    pick = some(v)
+  view
+    column
+      button press=set(1)
+        text "Set"
+      text `${r.n}`
+"#;
+    let message = refused(src);
+    assert!(message.starts_with("type-branches"), "{message}");
+}
+
+/// A route's `pages=` call and a placeholder's call are typed the same way.
+#[test]
+fn pages_and_placeholder_calls_take_their_declared_parameter_types() {
+    let pages = |arg: &str| {
+        format!(
+            "source ids(kind: enum<\"a\", \"b\">) as shape string[]\n  url \"https://api.example.test/ids?k={{kind}}\"\n\nroutes nav\n  home \"/\"\n  item \"/item/:id\" render=build pages=ids({arg})\n\ncomponent App\n  view\n    text \"a\"\n"
+        )
+    };
+    let placeholder = |arg: &str| {
+        format!(
+            "type R = {{\n  n: number,\n}}\n\nsource search(kind: enum<\"a\", \"b\">) as shape R\n  url \"https://api.example.test/s?k={{kind}}\"\n\ncomponent App\n  resource r = search(\"a\") as shape R else search({arg})\n  view\n    text `${{r.n}}`\n"
+        )
+    };
+    for src in [pages("\"a\""), placeholder("\"b\"")] {
+        if let Err(e) = contract::compile(&src) {
+            panic!("{} {}\n{src}", e.id, e.message);
+        }
+    }
+    for src in [pages("\"z\""), pages("1"), placeholder("\"z\"")] {
+        let message = refused(&src);
+        assert!(message.contains("type-source-declared"), "{message}");
+    }
+}
+
 #[test]
 fn a_declaration_outside_the_root_file_is_refused() {
     let dir = std::env::temp_dir().join(format!("exact-declared-root-{}", std::process::id()));
@@ -114,5 +242,54 @@ fn a_declaration_outside_the_root_file_is_refused() {
 
 #[test]
 fn a_declaration_formats_unchanged() {
-    assert_eq!(contract_syntax::fmt::format(APP).unwrap(), APP);
+    for line in ["", "  refusal \"error\"\n", "  refusal none\n"] {
+        let source = APP.replace("  pointer", &format!("{line}  pointer"));
+        assert_eq!(contract_syntax::fmt::format(&source).unwrap(), source);
+    }
+    for name in ["échec", &"é".repeat(64), "two words"] {
+        let app = APP.replace("  pointer", &format!("  refusal \"{name}\"\n  pointer"));
+        let plan = contract::compile(&app).unwrap();
+        let weather = plan.fetch_named("weather").unwrap();
+        assert_eq!(plan.refusal_field(weather.source), Some(name));
+    }
+}
+
+#[test]
+fn refusal_must_name_one_http_member_at_its_declaration() {
+    let source = "source read() -> string:\n  url \"https://posts.example\"";
+    let api = "api demo:\n  url \"https://posts.example\"";
+    let app = "\ncomponent App:\n  view:\n    text \"ok\"\n";
+    for declaration in [
+        "refusal \"\"",
+        "refusal \"reason\"",
+        "refusal \"/error\"",
+        "refusal \"data.error\"",
+        "refusal \"a/b\"",
+        "refusal \"   \"",
+        "refusal \"constructor\"",
+        "refusal \"prototype\"",
+        "refusal \"__proto__\"",
+        "refusal \"a\u{7f}\"",
+        &format!("refusal \"{}\"", "a".repeat(129)),
+        &format!("refusal \"{}a\"", "é".repeat(64)),
+        "refusal 1",
+        "refusal error",
+        "refusal \"error\" \"code\"",
+        "refusal \"error\"\n  refusal \"detail\"",
+    ] {
+        for (prefix, suffix) in [
+            (source, ""),
+            (api, "\n  source read() -> string:\n    refusal none"),
+        ] {
+            let input = format!("{prefix}\n  {declaration}{suffix}{app}");
+            let Err(e) = contract::compile(&input) else {
+                panic!("{input}")
+            };
+            assert!(e.message.contains("refusal"), "{e:?}");
+            assert_eq!(e.span.line, declaration.lines().count() as u32 + 2, "{e:?}");
+        }
+    }
+    let remote = source.replace("-> string", "as remote X3RS");
+    assert!(refused(&format!("{api}\n  refusal none{app}")).contains("refusal"));
+    assert!(refused(&format!("{remote}\n  refusal \"error\"{app}")).contains("refusal"));
 }

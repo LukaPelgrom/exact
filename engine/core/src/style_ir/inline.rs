@@ -34,12 +34,37 @@ impl SelectorState {
         })
     }
 
+    pub(super) fn get(&self, input: Input) -> Option<u16> {
+        match input {
+            Input::Hover => (self.flags & FLAG_HOVER != 0).then_some(1),
+            Input::Focus => (self.flags & FLAG_FOCUS != 0).then_some(1),
+            Input::Last => (self.flags & FLAG_LAST != 0).then_some(1),
+            Input::Attribute(k) => self
+                .attrs
+                .as_deref()
+                .and_then(|[a]| a.iter().find_map(|&(key, val)| (key == k).then_some(val))),
+        }
+    }
+
+    pub(crate) fn changes(&self, change: super::StateChange) -> bool {
+        let (input, value) = change.into_input();
+        self.get(input) != value
+    }
+
     pub(super) fn matches(&self, s: Selector) -> bool {
-        (!s.hover || self.flags & FLAG_HOVER != 0)
-            && (!s.focus || self.flags & FLAG_FOCUS != 0)
-            && (!s.last_child || self.flags & FLAG_LAST != 0)
+        self.matches_with(s, None)
+    }
+
+    pub(super) fn matches_with(&self, s: Selector, prior: Option<(Input, Option<u16>)>) -> bool {
+        let read = |input| match prior {
+            Some((changed, old)) if input == changed => old,
+            _ => self.get(input),
+        };
+        (!s.hover || read(Input::Hover).is_some())
+            && (!s.focus || read(Input::Focus).is_some())
+            && (!s.last_child || read(Input::Last).is_some())
             && s.attribute
-                .is_none_or(|pair| self.attrs.as_deref().is_some_and(|[a]| a.contains(&pair)))
+                .is_none_or(|(key, value)| read(Input::Attribute(key)) == Some(value))
     }
 
     pub(super) fn set(&mut self, input: Input, value: Option<u16>) -> Result<bool, CoreFault> {
@@ -98,7 +123,7 @@ impl SelectorState {
 pub(crate) enum InlineStyle {
     #[default]
     Empty,
-    Owned(Box<[(u16, StyleOperand)]>),
+    Owned(Vec<(u16, StyleOperand)>),
     Shared(Rc<[(u16, StyleOperand)]>),
 }
 
@@ -132,7 +157,7 @@ impl InlineStyle {
         Ok(match self {
             Self::Empty => Self::Empty,
             Self::Shared(rc) => Self::Shared(rc.clone()),
-            Self::Owned(s) => Self::Owned(copy_slice(s)?.into_boxed_slice()),
+            Self::Owned(s) => Self::Owned(copy_slice(s)?),
         })
     }
 
@@ -148,6 +173,7 @@ impl InlineStyle {
         &mut self,
         p: StylePropId,
         value: Option<StyleOperand>,
+        initial: u8,
     ) -> Result<bool, CoreFault> {
         if let Some(v) = value {
             p.validate_operand(v)?;
@@ -167,7 +193,7 @@ impl InlineStyle {
                     Self::Shared(s) => {
                         let mut next = copy_slice(s)?;
                         next[i].1 = v;
-                        *self = Self::Owned(next.into_boxed_slice());
+                        *self = Self::Owned(next);
                     }
                     Self::Empty => unreachable!(),
                 }
@@ -176,22 +202,34 @@ impl InlineStyle {
             (Ok(i), None) => {
                 if slice.len() == 1 {
                     *self = Self::Empty;
+                } else if let Self::Owned(entries) = self {
+                    entries.remove(i);
                 } else {
                     let mut next = Vec::new();
                     next.try_reserve_exact(slice.len() - 1)?;
                     next.extend_from_slice(&slice[..i]);
                     next.extend_from_slice(&slice[i + 1..]);
-                    *self = Self::Owned(next.into_boxed_slice());
+                    *self = Self::Owned(next);
                 }
                 Ok(true)
             }
             (Err(i), Some(v)) => {
-                let mut next = Vec::new();
-                next.try_reserve_exact(slice.len() + 1)?;
-                next.extend_from_slice(&slice[..i]);
-                next.push((p.0, v));
-                next.extend_from_slice(&slice[i..]);
-                *self = Self::Owned(next.into_boxed_slice());
+                if let Self::Owned(entries) = self {
+                    entries.try_reserve(1)?;
+                    entries.insert(i, (p.0, v));
+                } else {
+                    let mut next = Vec::new();
+                    let count = if slice.is_empty() {
+                        usize::from(initial)
+                    } else {
+                        slice.len() + 1
+                    };
+                    next.try_reserve_exact(count)?;
+                    next.extend_from_slice(&slice[..i]);
+                    next.push((p.0, v));
+                    next.extend_from_slice(&slice[i..]);
+                    *self = Self::Owned(next);
+                }
                 Ok(true)
             }
             (Err(_), None) => Ok(false),

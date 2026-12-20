@@ -126,7 +126,10 @@ fn journey(source: &str, steps: &Value, ids: &[&str]) -> Value {
                 Reply::Response {
                     status: step["status"].as_u64().unwrap_or(200) as u16,
                     headers: vec![],
-                    body: serde_json::to_vec(&step["body"]).unwrap(),
+                    body: step["rawBody"].as_str().map_or_else(
+                        || serde_json::to_vec(&step["body"]).unwrap(),
+                        |text| text.as_bytes().to_vec(),
+                    ),
                 },
             );
             if step["late"] == true {
@@ -683,9 +686,7 @@ component Card(id: string):
 "#;
 const MOUNTED_APP: &str =
     r#"{"name":"Mounted","app":{"id":"dev.exact.web.mounted","name":"Mounted"}}"#;
-/// The published page of `source` with `manifest`, its requests at boot
-/// read first so that the steps name the instance's.
-fn mounted_page(source: &str, manifest: &str, development: bool) -> Value {
+fn mounted_html(source: &str, manifest: &str, development: bool) -> String {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("app.contract"), source).unwrap();
     std::fs::write(temp.path().join("app.json"), manifest).unwrap();
@@ -696,7 +697,11 @@ fn mounted_page(source: &str, manifest: &str, development: bool) -> Value {
         fragment: None,
     });
     assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-    let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+    std::fs::read_to_string(temp.path().join("site/index.html")).unwrap()
+}
+/// Read the requests at boot so the steps name the instance's request.
+fn mounted_page(source: &str, development: bool) -> Value {
+    let html = mounted_html(source, MOUNTED_APP, development);
     let booted = hostless(&json!({"html":html,"steps":[],"ids":MOUNTED_IDS})).unwrap();
     json!({"html":html,"steps":mounted_at(&booted["requests"]),"ids":MOUNTED_IDS})
 }
@@ -714,7 +719,7 @@ fn an_unmounted_instance_retires_on_the_web_as_on_the_engine() {
         assert_eq!(want["requests"].as_array().unwrap().len(), 3, "{want}");
         assert_eq!(want["cancellations"], 1, "{want}");
         assert_eq!(remounted(&want["frames"]), Vec::<String>::new(), "{want}");
-        let page = mounted_page(source, MOUNTED_APP, development);
+        let page = mounted_page(source, development);
         let html = page["html"].as_str().unwrap();
         assert_eq!(html.matches(STAND_IN_BACK).count(), 1, "{development}");
         assert_eq!(hostless(&page).unwrap(), want, "development: {development}");
@@ -729,7 +734,7 @@ fn kept_the_old_answer(found: &[String]) -> bool {
 fn seeded_web_unmount_that_keeps_the_old_answer_is_refused() {
     let want = journey(MOUNTED, &mounted_steps(0, 1), MOUNTED_IDS);
     for development in [false, true] {
-        let mut page = mounted_page(MOUNTED, MOUNTED_APP, development);
+        let mut page = mounted_page(MOUNTED, development);
         let html = page["html"].as_str().unwrap();
         assert_eq!(html.matches(STAND_IN_BACK).count(), 1, "the seed's anchor");
         page["html"] = json!(html.replace(STAND_IN_BACK, "this.kept="));
@@ -754,7 +759,7 @@ const KEYED_BACK: &str = "resources[i].value=this.initial()";
 fn seeded_a_keyed_page_retires_an_unmounted_instance_as_the_engine_does() {
     let source = keyed_mounted();
     for development in [false, true] {
-        let page = mounted_page(&source, MOUNTED_APP, development);
+        let page = mounted_page(&source, development);
         let html = page["html"].as_str().unwrap();
         assert_eq!(html.matches(KEYED_BACK).count(), 1, "{development}");
         assert_eq!(html.matches(STAND_IN_BACK).count(), 0, "{development}");
@@ -791,26 +796,62 @@ fn account_mounted() -> String {
     let source = MOUNTED.replace(anchor, &format!("{anchor}{account}"));
     format!("{shape}{source}")
 }
-/// The account runtime's two gate wrappers, each calling with the row.
-const ACCOUNT_GATE: &str = "gate.call(row,p0)";
+const ACCOUNT_GATE: &str = "gate.call(this,item)";
 #[test]
 fn seeded_an_account_wrapped_gate_puts_the_stand_in_back_on_remount() {
     let source = account_mounted();
     let manifest = include_str!("auth-cookie/app.json");
+    // Only the session is asked at boot. The component asks on confirmation.
+    let mut steps = mounted_steps(1, 2);
+    let session = json!({"reply":0,"headers":{"Exact-Login":"none","Cache-Control":"no-store"},"body":{"state":"signed-out","subject":"","error":""}});
+    steps.as_array_mut().unwrap().insert(0, session);
+    let page = |html: &str| json!({"html":html,"steps":steps,"ids":MOUNTED_IDS});
+    let run = |html: &str| {
+        let mut seen = hostless(&page(html)).unwrap();
+        assert_eq!(seen["requests"][0], "https://app.example/auth/session");
+        assert_eq!(seen["requests"][1], "https://cards.example/a");
+        seen["frames"].as_array_mut().unwrap().remove(0);
+        assert_eq!(seen["cancellations"], 1, "{seen}");
+        remounted(&seen["frames"])
+    };
     for development in [false, true] {
-        let page = mounted_page(&source, manifest, development);
-        let html = page["html"].as_str().unwrap();
-        assert_eq!(html.matches(ACCOUNT_GATE).count(), 2, "{development}");
+        let html = mounted_html(&source, manifest, development);
+        assert_eq!(html.matches(ACCOUNT_GATE).count(), 1, "{development}");
         assert_eq!(html.matches(STAND_IN_BACK).count(), 1, "{development}");
-        let seen = hostless(&page).unwrap();
-        let found = remounted(&seen["frames"]);
-        assert_eq!(found, Vec::<String>::new(), "{development}: {seen}");
-        assert_eq!(seen["cancellations"], 1, "{development}: {seen}");
-        // Seed: wrappers that call the gate without its row.
-        let mut seeded = page.clone();
-        seeded["html"] = json!(html.replace(ACCOUNT_GATE, "gate(p0)"));
-        let found = remounted(&hostless(&seeded).unwrap()["frames"]);
+        assert_eq!(run(&html), Vec::<String>::new(), "{development}");
+        // Account reset reads the mutation table even when the page never sends.
+        assert_eq!(html.matches(",mutations=[]").count(), 1, "{development}");
+        let seeded = html.replacen(",mutations=[]", "", 1);
+        let error = hostless(&page(&seeded)).unwrap_err();
+        assert!(
+            error.contains("ReferenceError") && error.contains("mutations"),
+            "{error}"
+        );
+
+        // Seed a wrapper that loses the row when calling its gate.
+        let found = run(&html.replace(ACCOUNT_GATE, "gate(item)"));
         assert!(kept_the_old_answer(&found), "{development}: {found:?}");
+    }
+}
+/// The login generation goes only to the account origin (LLP 1172.009 E5). The page
+/// double's `fetch` refuses a request to another origin that carries it, so a seeded runtime
+/// that sends it everywhere never asks the other origin.
+#[test]
+fn seeded_a_login_generation_sent_to_another_origin_is_refused() {
+    let source = account_mounted();
+    let manifest = include_str!("auth-cookie/app.json");
+    let session = json!({"reply":0,"headers":{"Exact-Login":"none","Cache-Control":"no-store"},"body":{"state":"signed-out","subject":"","error":""}});
+    let asked = |html: &str| {
+        let input = json!({"html":html,"steps":[session],"ids":MOUNTED_IDS});
+        hostless(&input).unwrap()["requests"].clone()
+    };
+    let guard = "if(url.origin!==accountOrigin){options.credentials='omit';return send();}";
+    for development in [false, true] {
+        let html = mounted_html(&source, manifest, development);
+        assert_eq!(html.matches(guard).count(), 1, "{development}");
+        let own = "https://app.example/auth/session";
+        assert_eq!(asked(&html), json!([own, "https://cards.example/a"]));
+        assert_eq!(asked(&html.replace(guard, "")), json!([own]));
     }
 }
 /// P9: a plan with no component-owned resource under a region arm has no
@@ -956,7 +997,7 @@ fn a_mounted_scalar_read_tracks_inputs_as_the_engine_does() {
     assert_eq!(expected["frames"][2]["got"], "b:");
     assert_eq!(expected["frames"][8]["got"], "b:remounted");
     for development in [false, true] {
-        let mut page = mounted_page(&source, MOUNTED_APP, development);
+        let mut page = mounted_page(&source, development);
         page["steps"] = steps.clone();
         assert_eq!(
             hostless(&page).unwrap(),
@@ -970,7 +1011,303 @@ fn a_mounted_scalar_read_tracks_inputs_as_the_engine_does() {
     let expected = journey(&same_url, &reuse, MOUNTED_IDS);
     assert_eq!(expected["cancellations"], 0);
     assert_eq!(expected["requests"].as_array().unwrap().len(), 2);
-    let mut page = mounted_page(&same_url, MOUNTED_APP, false);
+    let mut page = mounted_page(&same_url, false);
     page["steps"] = reuse;
     assert_eq!(hostless(&page).unwrap(), expected);
+}
+
+fn failure_frames(source: &str, steps: Value) -> Value {
+    let ids = ["why"];
+    let want = journey(source, &steps, &ids);
+    for development in [false, true] {
+        let html = mounted_html(source, MOUNTED_APP, development);
+        let page = json!({"html":html,"steps":steps,"ids":ids});
+        assert_eq!(hostless(&page).unwrap(), want, "development: {development}");
+    }
+    want["frames"].clone()
+}
+
+#[test]
+fn declared_http_failure_reason_matches_the_engine() {
+    let source = r#"api demo:
+  url "https://posts.example"
+  source add(url: string) -> string:
+    post "/posts"
+    body json
+
+component App:
+  mutation added as shape string
+  derive why = match failure(added) { case some(f) => `${f.code}|${f.reason}|${f.message}`, case none => "none" }
+  action go:
+    send added = demo.add("link")
+  view:
+    column:
+      button("Add", press=go, testId="add")
+      text(why, testId="why")
+"#;
+    let steps = json!([
+        {"press":"add"}, {"reply":0,"status":409,"body":{"reason":"duplicate_post","error":"private"}},
+        {"press":"add"}, {"reply":1,"status":409,"body":{"reason":"post_gone"}},
+        {"press":"add"}, {"reply":2,"status":409,"body":{"reason":4,"code":"private"}},
+        {"press":"add"}, {"reply":3,"status":409,"body":{"error":{"reason":"private"}}},
+        {"press":"add"}, {"reply":4,"status":409,"rawBody":r#"{"reason":"private"}x"#},
+        {"press":"add"}, {"reply":5,"body":"accepted"}
+    ]);
+    let frames = failure_frames(source, steps);
+    for (i, reason) in ["duplicate_post", "post_gone", "", "", ""]
+        .iter()
+        .enumerate()
+    {
+        let code = if reason.is_empty() { "error" } else { reason };
+        assert_eq!(frames[2 * i + 1]["why"], "none");
+        assert_eq!(
+            frames[2 * i + 2]["why"],
+            format!("{code}|{reason}|demo__add: HTTP 409 from https://posts.example")
+        );
+    }
+    assert_eq!(frames[12]["why"], "none");
+}
+
+#[test]
+fn declared_http_failure_reason_is_refused_on_an_event_stream() {
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(
+        app.path().join("app.json"),
+        include_str!("fixtures/live-replies/app.json"),
+    )
+    .unwrap();
+    let source = include_str!("fixtures/live-replies/app.contract").replace(
+        "  url \"/changes\"",
+        "  url \"/changes\"\n  refusal \"error\"",
+    );
+    let path = app.path().join("app.contract");
+    std::fs::write(&path, source).unwrap();
+    let Err(errors) = contract::compile_web_source(&path, None, true).0 else {
+        panic!("accepted stream refusal")
+    };
+    assert_eq!(errors[0].span.line, 5, "{errors:?}");
+    assert!(errors[0].message.contains("refusal none"), "{errors:?}");
+}
+
+const REFUSAL_READ: &str = r#"source read() -> string:
+  url "https://posts.example/posts"
+  refusal "error"
+  pointer "/data"
+
+component App:
+  resource post = read() as shape string
+  action again:
+    refresh post
+  view:
+    column:
+      button("Again", press=again, testId="again")
+      text(match failure(post) { case some(f) => `${f.code}|${f.reason}`, case none => post }, testId="why")
+"#;
+
+#[test]
+fn declared_http_failure_reason_skips_the_success_pointer() {
+    use exact_data_seam::{
+        decode_source_reply, failure::FailureCode, DataError, Outcome, Response,
+    };
+
+    let source = REFUSAL_READ;
+    let body = json!({"error":"gone","data":{"reason":"private"}});
+    let plan = contract::compile(source).unwrap();
+    let reply = Outcome::Response(Response {
+        status: 404,
+        headers: vec![],
+        body: serde_json::to_vec(&body).unwrap(),
+    });
+    assert_eq!(
+        decode_source_reply(&plan, plan.resources[0].ty, "read", reply),
+        Err(DataError::Failed(
+            FailureCode::Error,
+            "read: HTTP 404 from https://posts.example".into(),
+            "gone".into()
+        ))
+    );
+    let steps = json!([{"reply":0,"status":404,"body":body},
+        {"press":"again"},{"reply":1,"body":{"error":"ignored","data":1}},
+        {"press":"again"},{"reply":2,"body":{"error":"ignored","data":"accepted"}}]);
+    let frames = failure_frames(source, steps);
+    assert_eq!(frames[1]["why"], "gone|gone");
+    assert_eq!(frames[3]["why"], "shape|");
+    assert_eq!(frames[5]["why"], "accepted");
+}
+
+#[test]
+fn seeded_declared_http_failure_reason_uses_only_the_selected_string() {
+    let send = r#"api demo:
+  url "https://posts.example"
+  refusal "error"
+  source add() -> string:
+    post "/posts"
+    pointer "/data"
+  source edit() -> string:
+    patch "/posts"
+    refusal "code"
+  source remove() -> string:
+    delete "/posts"
+    refusal none
+
+component App:
+  mutation result as shape string
+  action add:
+    send result = demo.add()
+  action edit:
+    send result = demo.edit()
+  action remove:
+    send result = demo.remove()
+  view:
+    column:
+      button("Add", press=add, testId="add")
+      button("Edit", press=edit, testId="edit")
+      button("Remove", press=remove, testId="remove")
+      text(match failure(result) { case some(f) => `${f.code}|${f.reason}`, case none => "none" }, testId="why")
+"#;
+    let read = REFUSAL_READ.replace("  pointer \"/data\"\n", "");
+    let cases = [
+        (
+            r#"{"status":"error","error":"not_available"}"#,
+            "not_available",
+        ),
+        (r#"{"detail":"Not allowed."}"#, ""),
+        (r#"{"code":"not_available"}"#, ""),
+        (r#"{"reason":"not_available"}"#, "not_available"),
+        (
+            r#"{"status":"error","error":"Already there.","reason":"duplicate"}"#,
+            "duplicate",
+        ),
+        (r#"{"code":"unrelated","data":{"error":"nested"}}"#, ""),
+        (r#"{"reason":"","error":"closed"}"#, "closed"),
+        (r#"{"reason":42,"error":"busy"}"#, "busy"),
+        (r#"{"error":"closed","reason":"gone"}"#, "gone"),
+        (r#"{"error":"first","error":"last"}"#, "last"),
+        (
+            r#"{"reason":"first","error":"fallback","reason":null}"#,
+            "fallback",
+        ),
+        ("{}", ""),
+        ("", ""),
+        (r#"["x"]"#, ""),
+        (r#""x""#, ""),
+        (r#"{"error":23}"#, ""),
+        (r#"{"error":false}"#, ""),
+        (r#"{"error":{"reason":"nested"}}"#, ""),
+        (r#"{"error":["nested"]}"#, ""),
+        (r#"{"error":null}"#, ""),
+        (r#"{"error":""}"#, ""),
+        (r#"[{"error":"nested"}]"#, ""),
+        (r#"{"error":"invalid"}x"#, ""),
+    ];
+    let check = |source: &str, status: u16, field: &str| {
+        let configured = source.replace("refusal \"error\"", &format!("refusal \"{field}\""));
+        let plain = source
+            .lines()
+            .filter(|line| !line.trim().starts_with("refusal "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut steps = Vec::new();
+        let mut expected = Vec::new();
+        let mut renamed = Vec::new();
+        let mut ask = |button: &str, body: &str, reason: &str, key: &str| {
+            let reply = expected.len();
+            if reply > 0 || status == 409 {
+                steps.push(json!({"press":button}));
+                renamed.push(json!({"press":button}));
+            }
+            let answer = |raw: &str| json!({"reply":reply,"status":status,"rawBody":raw,"pollute":body=="{}"});
+            steps.push(answer(body));
+            let value = serde_json::from_str::<Value>(body).unwrap_or_default();
+            let builtin = value["reason"].as_str().is_some_and(|s| !s.is_empty());
+            renamed.push(if builtin || key.is_empty() {
+                answer(body)
+            } else {
+                let raw = body.replace(r#""reason":"#, r#""unused":"#);
+                answer(&raw.replace(&format!(r#""{key}":"#), r#""reason":"#))
+            });
+            let code = if reason.is_empty() { "error" } else { reason };
+            expected.push((steps.len(), format!("{code}|{reason}")));
+        };
+        let button = if status == 409 { "add" } else { "again" };
+        for (body, reason) in cases {
+            let named = body.replace(r#""error":"#, &format!(r#""{field}":"#));
+            ask(button, &named, reason, field);
+        }
+        if status == 409 {
+            for (body, _) in &cases[..5] {
+                let data: Value = serde_json::from_str(body).unwrap();
+                let reason = data["reason"].as_str();
+                let code = data["code"].as_str();
+                ask("edit", body, reason.or(code).unwrap_or(""), "code");
+                ask("remove", body, reason.unwrap_or(""), "");
+            }
+        }
+        let frames = failure_frames(&configured, json!(steps));
+        assert_eq!(frames, failure_frames(&plain, json!(renamed)), "{field}");
+        if status == 409 {
+            let html = mounted_html(&configured, MOUNTED_APP, true);
+            let inherited = r#"["demo__add"]:"\u0065\u0072\u0072\u006f\u0072""#;
+            for (from, to) in [
+                (
+                    "read('reason')||(field?read(field):'')",
+                    "(field?read(field):'')||read('reason')",
+                ),
+                ("Object.hasOwn(data,k)&&", ""),
+                ("JSON.parse(body)", "JSON.parse(body).data"),
+                ("typeof data[k]==='string'?data[k]", "true?String(data[k])"),
+                (inherited, r#"["demo__add"]:null"#),
+                (
+                    inherited,
+                    r#"["demo__add"]:"error",["demo__remove"]:"error""#,
+                ),
+            ] {
+                let page = json!({"html":html.replacen(from, to, 1), "steps":steps, "ids":["why"]});
+                assert_ne!(hostless(&page).unwrap()["frames"], frames, "{from} -> {to}");
+            }
+        }
+        for (index, want) in expected {
+            assert_eq!(frames[index]["why"], want, "{}", steps[index - 1]);
+        }
+    };
+    std::thread::scope(|scope| {
+        for field in ["error", "toString", "0", "échec"] {
+            let read = read.as_str();
+            scope.spawn(move || check(read, 404, field));
+        }
+        check(send, 409, "error");
+    });
+}
+
+#[test]
+fn refusal_named_like_a_route_launch_keeps_the_initial_inventory_request() {
+    let field = "data-exact-route-requests";
+    let source = include_str!("../../apps/web-fixture/delivery-turn/startup/app.contract")
+        .replacen("  url ", &format!("  refusal \"{field}\"\n  url "), 1)
+        .replace(r#"text "Mark""#, r#"text(match failure(loaded) { case some(f) => `${f.code}|${f.reason}`, case none => "none" }, testId="why")"#);
+    let steps = json!([{"reply":0,"status":404,"body":{(field):"x"}}]);
+    let native = journey(&source, &steps, &["why"]);
+    let url = "https://delivery.example/inventory";
+    assert_eq!(native["requests"], json!([url]));
+    assert_eq!(native["frames"][1]["why"], "x|x");
+}
+
+#[test]
+fn declared_http_failure_reason_preserves_template_hooks() {
+    for field in ["catch{kind='Shape'}", "function snapshot("] {
+        let read = REFUSAL_READ.replace("refusal \"error\"", &format!("refusal \"{field}\""));
+        let steps = json!([{"reply":0,"status":404,"body":{(field):"x"}}]);
+        let want = journey(&read, &steps, &["why"]);
+        assert_eq!(want["frames"][1]["why"], "x|x");
+        let transaction = read.replace(
+            "  resource post",
+            "  mutation added as shape string\n  resource post",
+        );
+        for (source, dev) in [(&read, false), (&read, true), (&transaction, false)] {
+            let html = mounted_html(source, MOUNTED_APP, dev);
+            let page = json!({"html":html,"steps":steps,"ids":["why"]});
+            assert_eq!(hostless(&page).unwrap(), want, "{field}");
+            assert!(!html.contains(&json!(field).to_string()));
+        }
+    }
 }

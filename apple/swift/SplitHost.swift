@@ -72,6 +72,7 @@ final class SplitHost {
     _ view: SessionView,
     outlet: UInt32,
     entries: [ExactSceneEntry],
+    animatePush: Bool = false,
     buildController: (ExactSceneEntry) -> UIViewController,
     makeNavController: (UInt32) -> UINavigationController
   ) -> Bool {
@@ -117,6 +118,7 @@ final class SplitHost {
       restore = carryEditor(detail, in: view)
     }
     defer { restore?() }
+    let canAnimate = animatePush && activeColumns[outlet] == activeCols
     activeColumns[outlet] = activeCols
     fallbackWidths[outlet] = specs
     for existing in Array(columnNavs.keys)
@@ -136,8 +138,18 @@ final class SplitHost {
           ?? makeNav(view: view, outlet: outlet, frame: frame, factory: makeNavController)
         columnNavs[k] = nav
       }
-      let visible = col == 1 ? searchDetailStack(nav, stack) ?? stack : stack
-      if nav.viewControllers != visible { nav.setViewControllers(visible, animated: false) }
+      let visible = view.columnStack(stack, on: nav, column: col)
+      guard nav.viewControllers != visible else { continue }
+      if canAnimate, col != 0, let entry = entries.last, entry.column == col,
+        let current = view.settledTop(nav)
+      {
+        if view.stagePop(visible, on: nav, from: current, outlet: outlet) { continue }
+        if let destination = view.singlePush(visible, on: nav), destination === stack.last {
+          view.pushAnimated(destination, entry, on: nav)
+          continue
+        }
+      }
+      nav.setViewControllers(visible, animated: false)
     }
     place(view, outlet, activeCols, frames)
     for col in activeCols {
@@ -149,15 +161,29 @@ final class SplitHost {
 
   func layoutColumns(_ view: SessionView, outlet: UInt32) {
     let secondary = nav(outlet: outlet, column: 1)
-    if activeColumns[outlet] == nil
-      || (activeColumns[outlet] == [0, 1]
-        && (secondary?.topViewController is EmptyDetail
-          || searchDetailBase(secondary?.topViewController) == 0))
+    let empty =
+      activeColumns[outlet] == [0, 1]
+      && (secondary?.topViewController is EmptyDetail
+        || searchDetailBase(secondary?.topViewController) == 0)
+    // With no selected visit the primary owns search in both sizes. A compact
+    // detail controller would displace that primary when UIKit collapses.
+    var searching = false
+    if let secondary, let primary = view.navigation[outlet],
+      let split = primary.splitViewController, split.viewController(for: .secondary) === secondary
     {
+      searching =
+        empty && primary.viewControllers.count == 1
+        && primary.topViewController?.navigationItem.searchController?.isActive == true
+      let compact = searching ? nil : secondary
+      if !split.isCollapsed && split.viewController(for: .compact) !== compact {
+        split.setViewController(compact, for: .compact)
+      }
+    }
+    if activeColumns[outlet] == nil || empty {
       // A projected detail needs a native stack, even before its first visit.
       guard
         let frames = emptyDetailFrames(
-          view, outlet: outlet,
+          view, outlet: outlet, searching: searching,
           projected: {
             engineSplitColumnFrames(view, activeCols: [0, 1], height: view.bounds.height)
           })
@@ -165,6 +191,7 @@ final class SplitHost {
         if secondary != nil { teardownSecondaryColumns(outlet: outlet) }
         return
       }
+      if frames.isEmpty { return }
       if secondary == nil {
         activeColumns[outlet] = [0, 1]
         let navigation = makeNav(
@@ -268,11 +295,11 @@ final class SplitHost {
   }
 }
 
-@inline(__always) private func emptyDetailFrames<T: UIView>(
-  _ host: T, outlet: UInt32, projected: () -> [CGRect]
+private func emptyDetailFrames<T: UIView>(
+  _ host: T, outlet: UInt32, searching: Bool, projected: () -> [CGRect]
 ) -> [CGRect]? { nil }
 
-@inline(__always) private func shareSplitColumns<T: UIViewController>(
+private func shareSplitColumns<T: UIViewController>(
   _ primary: T, _ secondary: T, _ frames: [CGRect]
 ) -> Bool { false }
 
@@ -284,14 +311,13 @@ final class SplitHost {
 }
 
 // Default zero-cost split column rect hook when `FoldHost.swift` is not linked (`P9`).
-@inline(__always)
-private func engineSplitColumnFrames<T: UIView>(
-  _: T, activeCols: [UInt32], height: CGFloat
-) -> [CGRect] { [] }
+private func engineSplitColumnFrames(_: some UIView, activeCols: [UInt32], height: CGFloat)
+  -> [CGRect]
+{ [] }
 
-@inline(__always) private func searchDetailStack<T: UINavigationController>(
+private func searchDetailStack<T: UINavigationController>(
   _ nav: T, _ pages: [UIViewController]
 ) -> [UIViewController]? { nil }
-@inline(__always) private func searchDetailBase<T: UIViewController>(_ controller: T?) -> UInt64? {
+private func searchDetailBase<T: UIViewController>(_ controller: T?) -> UInt64? {
   nil
 }

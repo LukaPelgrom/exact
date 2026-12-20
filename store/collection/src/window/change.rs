@@ -1,7 +1,7 @@
 use super::{Lease, View, Window};
 use crate::{
     storage::{
-        collection_prefix, family_key, marker, primary_from_position, primary_key, PrimaryRecord,
+        collection_prefix, marker, ordered_bytes, primary_from_position, primary_key, PrimaryRecord,
     },
     tickets::Tickets,
     Engine, ViewNotice, ViewObserver,
@@ -42,33 +42,37 @@ impl ViewObserver for Lease {
             }
             _ => return,
         };
-        let deltas = commit.into_iter().flat_map(|(input, _)| &input.deltas);
-        let updates = deltas.filter_map(|delta| match &delta.edit {
+        let cut = |cut: &Cut| collection.cut_key(&lease.selection_prefix, cut);
+        let (Ok(low), Ok(high)) = (cut(&lease.view.low.cut), cut(&lease.view.high.cut)) else {
+            return;
+        };
+        let deltas = commit.map_or(&[][..], |(input, _)| input.deltas.as_slice());
+        let updates = deltas.iter().filter_map(|delta| match &delta.edit {
             DeltaEdit::Mark(mark) if delta.collection == id => Some(&mark.span),
             DeltaEdit::Replace(page) if delta.collection == id => Some(&page.ticket.span),
             _ => None,
         });
-        let mut spans = mark.into_iter().chain(updates).peekable();
-        if spans.peek().is_some() {
+        let mut changed = false;
+        for span in mark.into_iter().chain(updates) {
+            changed = true;
+            if span.prefix == lease.selection_prefix
+                && matches!((cut(&span.lo), cut(&span.hi)), (Ok(a), Ok(b)) if a <= high && low <= b)
+            {
+                lease.coverage = true;
+                lease.refresh = true;
+                lease.points.clear();
+                lease.point_bytes = 0;
+                return;
+            }
+        }
+        if changed {
             update_tickets(lease, collection, tickets);
         }
-        let cut = |cut| collection.cut_key(&lease.selection_prefix, cut);
-        let (Ok(low), Ok(high)) = (cut(&lease.view.low.cut), cut(&lease.view.high.cut)) else {
-            return;
-        };
-        if spans.filter(|span| span.prefix == lease.selection_prefix).any(
-        |span| matches!((cut(&span.lo), cut(&span.hi)), (Ok(a), Ok(b)) if a <= high && low <= b),
-    ) {
-        lease.coverage = true;
-        lease.refresh = true;
-        lease.points.clear();
-        lease.point_bytes = 0;
-    }
         if lease.coverage {
             return;
         }
         let Some((_, batch)) = commit else { return };
-        let order = [family_key(id, 2, true), lease.selection.1.clone()].concat();
+        let order = [&ordered_bytes(id, 2)[..], &lease.selection.1].concat();
         let same_selection =
             lease.demand.collection == id && lease.demand.prefix == lease.selection_prefix;
         let tracked = match &lease.demand.anchor {
@@ -83,8 +87,8 @@ impl ViewObserver for Lease {
                     .then(|| primary_from_position(collection, position).expect("staged position"))
             })
             .collect();
-        let puts =
-            marker(collection).map(|mark| (mark.puts)(collection, &collection_prefix(id), batch));
+        let mark = marker(collection);
+        let puts = mark.map(|mark| (mark.puts)(collection, &collection_prefix(id), batch));
         for (key, value) in batch.entries() {
             if lease.view.keys.contains(key)
                 || entering.contains(key)
@@ -93,7 +97,7 @@ impl ViewObserver for Lease {
             {
                 lease.refresh = true;
                 lease.record(
-                    marker(collection),
+                    mark,
                     key,
                     value,
                     puts.as_ref().map_or_else(Vec::new, |puts| puts(key)),
@@ -196,10 +200,11 @@ impl Lease {
 }
 
 pub(super) fn diff(old: &View, next: &View) -> Edits {
-    let mut working: Vec<_> = old.rows.iter().collect();
+    let mut working = Vec::with_capacity(old.rows.len());
+    working.extend(old.rows.iter());
     let mut edits = Vec::new();
     for i in (0..working.len()).rev() {
-        if !next.keys.contains(&working[i].1.key) {
+        if !next.keys.contains(&*working[i].1.key) {
             let (_, row) = working.remove(i);
             edits.push(Edit::Delete(Delete {
                 index: i as u32,
@@ -208,10 +213,10 @@ pub(super) fn diff(old: &View, next: &View) -> Edits {
         }
     }
     for (pos, row) in next.rows.iter() {
-        if let Some(old_position) = old.keys.get(&row.key) {
-            if old.rows[old_position].value.at != row.value.at {
+        if let Some(previous) = old.keys.get(&*row.key) {
+            if previous.value.at != row.value.at {
                 let i = working
-                    .binary_search_by(|(other, _)| other.cmp(&old_position))
+                    .binary_search_by(|(other, _)| (*other).cmp(&previous.position))
                     .expect("retained position");
                 let (_, old) = working.remove(i);
                 let to = working.partition_point(|(other, _)| other < &pos);

@@ -70,18 +70,31 @@ def OutcomeOK : Outcome → Prop
 
 /-! ## Well-typed configurations -/
 
-/-- Every timer runs an action that exists and takes no parameters, and a
-gated one's gate and key are well typed (LLP 1092 D9). -/
+/-- Every timer runs an action that exists and takes no parameters, and
+its gate, key and delay are well typed. -/
 def TimersOK (p : Program) (timers : List Timer) : Prop :=
   ∀ tm ∈ timers, (∃ a, p.actions.find? (·.name == tm.action) = .some a ∧ a.params = []) ∧
-    ∀ e ∈ tm.gate.toList ++ tm.key.toList, ∃ u, HasTy p (compScope p) [] e u
+    ∀ e ∈ tm.gate.toList ++ tm.key.toList ++ tm.delay.toList, ∃ u, HasTy p (compScope p) [] e u
+
+theorem TimersOK.start {p slots timers} (hp : WellTyped p)
+    (ht : startTimers p slots = .ok timers) : TimersOK p timers := by
+  intro tm htm
+  obtain ⟨t, htk, ha, hg, hk, hd⟩ := startTimers_tasks ht tm htm
+  refine ⟨by rw [ha]; exact hp.taskActions t htk, ?_⟩
+  rw [hg, hk]
+  intro e he
+  rcases List.mem_append.mp he with h | h
+  · exact hp.taskGates t htk e h
+  · rw [hd e h]
+    obtain ⟨u, hu, _⟩ := hp.tasks t htk
+    exact ⟨u, hu⟩
 
 /-- The gate step keeps timers well formed: it moves only their deadlines. -/
 theorem TimersOK.gateStep {p : Program} {ts ts' slots st now} (h : TimersOK p ts)
     (hg : gateStep p slots st now ts = .ok ts') : TimersOK p ts' := fun tm' hm => by
-  obtain ⟨tm, htm, ha, hgate, hkey⟩ := gateStep_mem hg tm' hm
+  obtain ⟨tm, htm, ha, hgate, hkey, hdelay⟩ := gateStep_mem hg tm' hm
   obtain ⟨hact, hgk⟩ := h tm htm
-  exact ⟨by rw [ha]; exact hact, by rw [hgate, hkey]; exact hgk⟩
+  exact ⟨by rw [ha]; exact hact, by rw [hgate, hkey, hdelay]; exact hgk⟩
 
 /-- A well-typed configuration. Its slots are present and every derive and
 resource settled, unless nothing can run (no element, no timer: the
@@ -233,14 +246,30 @@ theorem gateStep_good {p : Program} (hp : WellTyped p) {slots st now ts}
         exact GoodW.bind (eval_sound_E hfn hE henv LocalsOK.nil hu) fun _ _ => trivial
     · split
       · trivial
-      · refine GoodW.bind (P := fun _ => True) ?_ fun _ _ => trivial
-        unfold gateKey
+      · refine GoodW.bind (P := fun _ => True) ?_ fun _ _ => ?_
+        · unfold gateKey
+          split
+          · trivial
+          · next k hkey =>
+            obtain ⟨u, hu⟩ := hg k (by simp [hkey])
+            exact GoodW.bind (eval_sound_E hfn hE henv LocalsOK.nil hu) fun v _ =>
+              GoodW.bind (rowKey_good hE v) fun _ _ => trivial
         split
         · trivial
-        · next k hkey =>
-          obtain ⟨u, hu⟩ := hg k (by simp [hkey])
-          exact GoodW.bind (eval_sound_E hfn hE henv LocalsOK.nil hu) fun v _ =>
-            GoodW.bind (rowKey_good hE v) fun _ _ => trivial
+        split
+        · trivial
+        refine GoodW.bind (P := fun _ => True) ?_ fun _ _ => trivial
+        unfold armInterval
+        split
+        · trivial
+        · next e hd =>
+          obtain ⟨u, hu⟩ := hg e (by simp [hd])
+          refine GoodW.bind (eval_sound_E hfn hE henv LocalsOK.nil hu) fun v _ => ?_
+          split
+          · split
+            · trivial
+            · exact ⟨trivial, by simp⟩
+          · exact ⟨trivial, by simp⟩
 
 /-! ## Actions -/
 
@@ -773,11 +802,7 @@ theorem boot_configOK {p : Program} (hp : WellTyped p) (o : Oracle) : ConfigOK p
   have hpres : SlotsPresent p slots := (initSlots_present hi).of_keys (lateSlots_keys hl)
   have hsettled := settle_settledOK N.resources SettledOK.empty hst
   have hcomp := settle_complete hst
-  have htimers₀ : TimersOK p timers := by
-    intro tm htm
-    obtain ⟨t, htk, ha, hg, hk⟩ := startTimers_tasks ht tm htm
-    refine ⟨by rw [ha]; exact hp.taskActions t htk, ?_⟩
-    rw [hg, hk]; exact hp.taskGates t htk
+  have htimers₀ := TimersOK.start hp ht
   split at hb
   · exact empty hb
   next timers' ht' =>

@@ -56,6 +56,7 @@ pub fn run(request: &Request) -> Outcome {
     let once = request.flag("once");
     let json_flag = request.flag("json");
     let port = request.integer("port").map(|p| p as u16);
+    let lan = request.flag("lan");
     let sim_arg = request.string("sim").map(str::to_string);
     let can_tty = !no_interactive && !once && !json_flag && terminal::interactive_tty();
 
@@ -80,6 +81,17 @@ pub fn run(request: &Request) -> Outcome {
         return run_once(&app, host, sim_arg.as_deref());
     }
 
+    let start_web = |inputs: &mut InputWatch| -> Result<DevServer, String> {
+        let mut server = DevServer::bind(app.clone(), port, lan)?;
+        let first = server.rebuild();
+        eprintln!("exact dev: serving {}", server.url());
+        if lan {
+            eprintln!("exact dev: replace 127.0.0.1 with this computer's LAN IPv4 address");
+        }
+        report_build(inputs, first);
+        Ok(server)
+    };
+
     // A save during startup must still be visible to the first poll.
     let mut inputs = InputWatch::new(&app);
     if host == Some("macos") {
@@ -93,15 +105,10 @@ pub fn run(request: &Request) -> Outcome {
     let mut server: Option<DevServer> = if host == Some("macos") {
         None
     } else {
-        let mut s = match DevServer::bind(app.clone(), port) {
-            Ok(s) => s,
+        match start_web(&mut inputs) {
+            Ok(server) => Some(server),
             Err(err) => return Outcome::refused(vec![refused(err, None)]),
-        };
-        let first = s.rebuild();
-        let url = s.url();
-        eprintln!("exact dev: serving {url}");
-        report_build(&mut inputs, first);
-        Some(s)
+        }
     };
 
     let mut term = if can_tty {
@@ -150,14 +157,8 @@ pub fn run(request: &Request) -> Outcome {
                     b'q' | 0x03 => break,
                     b'w' => {
                         if server.is_none() {
-                            match DevServer::bind(app.clone(), port) {
-                                Ok(mut s) => {
-                                    let first = s.rebuild();
-                                    let url = s.url();
-                                    eprintln!("exact dev: serving {url}");
-                                    report_build(&mut inputs, first);
-                                    server = Some(s);
-                                }
+                            match start_web(&mut inputs) {
+                                Ok(s) => server = Some(s),
                                 Err(err) => eprintln!("exact dev (web): {err}"),
                             }
                         }

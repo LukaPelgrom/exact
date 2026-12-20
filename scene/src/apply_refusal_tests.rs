@@ -245,6 +245,13 @@ fn every_refusal_after_decoding_leaves_snapshot_untouched() {
             r.texts[0].text_count = 2;
             r
         }),
+        ("E11b_split_utf8_scalar", "not UTF-8", {
+            let mut r = valid_mutating_delta();
+            r.texts[0].text_offset = r.utf8.len() as u32;
+            r.texts[0].text_count = 1;
+            r.utf8.extend_from_slice("é".as_bytes());
+            r
+        }),
         ("E12_duplicate_side_key", "Text 6 has two rows", {
             let mut r = valid_mutating_delta();
             let dup = r.texts[0];
@@ -262,6 +269,13 @@ fn every_refusal_after_decoding_leaves_snapshot_untouched() {
             let rem = Removal::new(5 | (1u64 << 32), Table::Node as u32);
             r.removals.push(rem);
             r.removals.push(rem);
+            r
+        }),
+        ("E13c_out_of_order_removals", "removes node 5 generation 1", {
+            let mut r = valid_mutating_delta();
+            for node in [5, 2, 5, 999] {
+                r.removals.push(Removal::new((1 << 32) | node, Table::Node as u32));
+            }
             r
         }),
         // After decoding: generations (E14-E15)
@@ -1003,7 +1017,6 @@ fn random_valid_and_refused_sequence_matches_clone_reference() {
                         .parents
                         .iter()
                         .filter(|(_, p)| actual.parents.contains_key(p))
-                        .map(|(&x, &p)| (x, p))
                         .collect();
                     if pairs.is_empty() {
                         r.labels.push(Label { node: 999_999, ..Label::default() });

@@ -43,6 +43,11 @@ pub(super) struct DirectedSet {
 }
 
 impl DirectedSet {
+    pub(super) fn give_back(&self) {
+        self.pages.give_back();
+        self.dir.give_back();
+    }
+
     #[cfg(debug_assertions)]
     pub(super) fn row_reads(&self) -> u64 {
         self.row_reads.get()

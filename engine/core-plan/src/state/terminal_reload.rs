@@ -5,13 +5,11 @@
 //! of reload code (P9).
 
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use crate::sites::{node_bindings, BindingKey};
 use alloc::collections::BTreeSet;
-use exact_core_data::{cell, terminal_reload as data_reload, terminal_surface};
+use exact_core_data::{terminal_reload as data_reload, terminal_surface};
 use exact_core_eval::{equivalent, ResourcePart};
-use exact_plan::{BindingKind, Plan, SlotsId, TypeKind, TypesId, Value};
+use exact_plan::{Plan, SlotsId, TypeKind, TypesId, Value};
 use exact_schema::PropId;
 
 /// Carried state snapshot extracted from a live terminal `Session` before staging a reload.
@@ -91,20 +89,12 @@ fn types_compatible_inner(
     }
     match o.kind {
         TypeKind::Number | TypeKind::Bool | TypeKind::Unit => true,
-        TypeKind::String => {
-            if o.fields.len != n.fields.len {
-                return false;
-            }
-            o.fields.iter().zip(n.fields.iter()).all(|(of, nf)| {
-                old_plan.str(old_plan.field(of).name) == new_plan.str(new_plan.field(nf).name)
-            })
-        }
         TypeKind::List | TypeKind::Option => match (o.elem, n.elem) {
             (Some(oe), Some(ne)) => types_compatible_inner(old_plan, oe, new_plan, ne, depth + 1),
             (None, None) => true,
             _ => false,
         },
-        TypeKind::Record => {
+        TypeKind::String | TypeKind::Record => {
             if o.fields.len != n.fields.len {
                 return false;
             }
@@ -112,7 +102,8 @@ fn types_compatible_inner(
                 let ofr = old_plan.field(of);
                 let nfr = new_plan.field(nf);
                 old_plan.str(ofr.name) == new_plan.str(nfr.name)
-                    && types_compatible_inner(old_plan, ofr.ty, new_plan, nfr.ty, depth + 1)
+                    && (o.kind == TypeKind::String
+                        || types_compatible_inner(old_plan, ofr.ty, new_plan, nfr.ty, depth + 1))
             })
         }
     }
@@ -124,41 +115,22 @@ pub(super) fn filter_open_modals(plan: &Plan, carried: &[String]) -> Vec<String>
         return Vec::new();
     }
     let mut literal_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut has_dynamic_dialog = false;
     for node in plan.nodes.iter() {
         let mut is_dialog = false;
-        let mut literal_id: Option<&str> = None;
+        let mut literal_id = None;
         let mut has_id_binding = false;
-        for b_id in node.bindings.iter() {
-            let b = plan.binding(b_id);
-            if b.kind != BindingKind::Prop {
-                continue;
-            }
-            if b.id == PropId::SemanticTag as u16 {
-                if let Some(Value::HeapStr(_) | Value::InlineStr(_)) =
-                    crate::literal_value(plan, &b)
-                {
-                    if crate::literal_value(plan, &b)
-                        .and_then(|v| v.as_str().map(|s| s == "dialog"))
-                        .unwrap_or(false)
-                    {
-                        is_dialog = true;
-                    }
-                }
-            } else if b.id == PropId::Id as u16 {
+        for b in node_bindings(plan, &node) {
+            let literal = || {
+                crate::direct(&plan.code_at(b.expr), exact_plan::Opcode::Str)
+                    .map(|id| plan.str(exact_plan::StrId(id)))
+            };
+            if b.is_prop(PropId::SemanticTag) {
+                is_dialog |= literal() == Some("dialog");
+            } else if b.is_prop(PropId::Id) {
                 has_id_binding = true;
-                if let Some(val) = crate::literal_value(plan, &b) {
-                    if let Some(s) = val.as_str() {
-                        for &c in carried
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .iter()
-                        {
-                            if s == c {
-                                literal_id = Some(c);
-                            }
-                        }
+                if let Some(id) = literal() {
+                    if carried.iter().any(|c| c == id) {
+                        literal_id = Some(id);
                     }
                 }
             }
@@ -167,19 +139,16 @@ pub(super) fn filter_open_modals(plan: &Plan, carried: &[String]) -> Vec<String>
             if let Some(id) = literal_id {
                 literal_ids.insert(id);
             } else if has_id_binding {
-                has_dynamic_dialog = true;
+                // A computed ID may still refer to any open modal.
+                return carried.to_vec();
             }
         }
     }
-    if has_dynamic_dialog {
-        carried.to_vec()
-    } else {
-        carried
-            .iter()
-            .filter(|id| literal_ids.contains(id.as_str()))
-            .cloned()
-            .collect()
-    }
+    carried
+        .iter()
+        .filter(|id| literal_ids.contains(id.as_str()))
+        .cloned()
+        .collect()
 }
 
 pub(super) fn match_carried_resource<'a>(
@@ -254,26 +223,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             if DATA {
                 if let Some(book) = state.data.as_deref() {
                     for settled in data_reload::extract_settled_resources(book) {
-                        let p_idx = cell(&self.plan, settled.index, ResourcePart::Pending);
-                        let f_idx = cell(&self.plan, settled.index, ResourcePart::Failed);
-                        let v_idx = cell(&self.plan, settled.index, ResourcePart::Value);
-                        let pending = state
-                            .graph
-                            .slots
-                            .get(p_idx)
-                            .is_none_or(|s| matches!(s.value, Value::Bool(true)));
-                        let failed = state
-                            .graph
-                            .slots
-                            .get(f_idx)
-                            .is_none_or(|s| matches!(s.value, Value::Bool(true)));
-                        if !pending && !failed {
-                            if let (Some(row), Some(val)) = (
-                                self.plan.resources.get(settled.index),
-                                state.graph.slots.get(v_idx).map(|s| s.value.clone()),
-                            ) {
-                                settled_resources.push((settled.source, settled.args, row.ty, val));
-                            }
+                        let i = settled.index;
+                        let flag =
+                            |part| state.graph.slots[book.cell(i, part)].value == Value::Bool(true);
+                        if !flag(ResourcePart::Pending) && !flag(ResourcePart::Failed) {
+                            let ty = self.plan.resources[i].ty;
+                            let value = state.resource_cell(i).clone();
+                            settled_resources.push((settled.source, settled.args, ty, value));
                         }
                     }
                 }
@@ -290,24 +246,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
 
     /// Return the number of queued app calls + HTTP requests currently buffered in `Data`.
     pub fn queued_terminal_work_count(&self) -> usize {
-        if !DATA {
-            return 0;
-        }
-        self.state
-            .as_ref()
-            .and_then(|s| s.data.as_deref())
-            .map_or(0, data_reload::queued_work_count)
+        self.data().map_or(0, data_reload::queued_work_count)
     }
 
     /// Return all currently live async ticket IDs in `Data.live` so the host can retire them
     /// cleanly via `CallHandler::on_cancelled` on reload commit (P14).
     pub fn drain_live_tickets(&self) -> Vec<u64> {
-        if !DATA {
-            return Vec::new();
-        }
-        self.state
-            .as_ref()
-            .and_then(|s| s.data.as_deref())
+        self.data()
             .map(data_reload::drain_live_tickets)
             .unwrap_or_default()
     }

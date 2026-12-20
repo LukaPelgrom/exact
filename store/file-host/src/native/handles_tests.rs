@@ -9,6 +9,19 @@ use super::list_tests::host_with;
 use super::*;
 use exact_store_api::{Bound, Operation, Range};
 
+#[test]
+fn vectored_reads_skip_empty_buffers_and_report_a_short_tail() {
+    let file = tempfile::tempfile().unwrap();
+    file.write_all_at(b"_ab", 0).unwrap();
+    let mut bytes = [0u8; 2];
+    let mut outs: Vec<&mut [u8]> = (0..64).map(|_| &mut [][..]).collect();
+    outs.extend(bytes.chunks_mut(1));
+    super::handles::read_vectored_at(&file, &mut outs, 1).unwrap();
+    assert_eq!((&*outs[64], &*outs[65]), (&b"a"[..], &b"b"[..]));
+    let err = super::handles::read_vectored_at(&file, &mut outs, 2).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
 /// The descriptors a handle holds between calls: the run files' cap, the live and frozen
 /// logs, the slots and the lease. A call adds at most one more for as long as it syncs a
 /// directory or reads a list page, so the handle's whole ceiling is one above this.

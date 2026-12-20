@@ -60,6 +60,11 @@ pub fn text(name: &str) -> Option<String> {
     of(name, crate::style::metrics::column()).map(css)
 }
 
+/// Whether `expr` names any base scale token.
+pub(crate) fn has_base(expr: &str) -> bool {
+    words(expr).any(is_base)
+}
+
 /// The base names `expr` reads, each a whole word of it, in order, each
 /// once: a length token's expression over base names the design leaves
 /// unset (LLP 1121 D11, stage 12 B2), which the compiler writes with each
@@ -106,9 +111,13 @@ pub fn substitute_with(expr: &str, mut base: impl FnMut(&str) -> Option<String>)
         match row(word) {
             Some(r) => {
                 let text = base(r.name)?;
-                match spaced(text.trim()) {
-                    false => out.push_str(text.trim()),
-                    true => out.push_str(&format!("({})", text.trim())),
+                let trimmed = text.trim();
+                if spaced(trimmed) {
+                    out.push('(');
+                    out.push_str(trimmed);
+                    out.push(')');
+                } else {
+                    out.push_str(trimmed);
                 }
             }
             None => out.push_str(word),
@@ -180,13 +189,18 @@ pub fn fold_lengths(text: &str, mut base: impl FnMut(&str) -> Option<String>) ->
         // colour, a platform colour whose asset is named `space.md`) is
         // kept whole, whatever its words, a base name inside one the
         // codec's to refuse.
-        if !is_length_item(part) || named_in(part).is_empty() {
+        if !is_length_item(part) || !has_base(part) {
             out.push_str(part);
             return Some(());
         }
         // A bare base name is no math function: `calc()` makes it one.
-        let px = fold(&format!("calc({})", substitute_with(part, &mut base)?))?;
-        out.push_str(&format!("{}px", exact_num::Shortest32(px)));
+        let mut calc = String::with_capacity(part.len() + 8);
+        calc.push_str("calc(");
+        calc.push_str(&substitute_with(part, &mut base)?);
+        calc.push(')');
+        let px = fold(&calc)?;
+        use std::fmt::Write as _;
+        let _ = write!(out, "{}px", exact_num::Shortest32(px));
         Some(())
     };
     let (mut depth, mut start) = (0u32, 0);

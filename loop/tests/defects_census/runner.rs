@@ -173,12 +173,14 @@ fn sole(records: &[Value]) -> &Value {
 
 #[test]
 fn seeded_command_without_witness_is_refused() {
-    let fixture = Fixture::new("echo clean", "retired owner");
-    fixture.refusal(&["--id", ID], "no witness for seed");
-    let records = fixture.records("candidate.jsonl");
-    let record = sole(&records);
-    assert_eq!((&record["exit"], &record["status"]), (&0.into(), &"refused".into()));
-    assert!(record["witness"].is_null());
+    for check in ["echo clean", &format!("printf 'test probe ... '; echo '{WITNESS}' >&2")] {
+        let fixture = Fixture::new(check, "retired owner");
+        fixture.refusal(&["--id", ID], "no witness for seed");
+        let records = fixture.records("candidate.jsonl");
+        let record = sole(&records);
+        assert_eq!((&record["exit"], &record["status"]), (&0.into(), &"refused".into()));
+        assert!(record["witness"].is_null());
+    }
 }
 
 #[test]

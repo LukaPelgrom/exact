@@ -1,3 +1,5 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Contract function rules
 
 ## Standard functions and intrinsics
@@ -81,9 +83,9 @@ others are called as functions.
 | `searchParam(entry, name)` | String | `searchParam(top(push(nav, "/item/7?tab=notes")), "tab")` is `"notes"` |
 | `fragment(entry)` | String: what the entry's location had after `#`, fragment-encoded as the browser's `hash` is, `""` when none. It is no part of the screen: `/item/7#moves` is the visit to `/item/7`, and a `push`, `replace` or `go` that changes only the fragment changes it on that visit. Written as `path("item", id) + "#moves"`, or `href="#moves"` on a `link` to the screen shown. Once the route's content has arrived, each host scrolls to the element with that `id` in the entry's route, as a browser scrolls to a fragment (`top`, or no such element: the route's top) | `fragment(top(push(nav, "/item/7#moves")))` is `"moves"` |
 | `sharedFiles(entry, name)` | `SharedFiles`: `{files: Picked[], dropped, pending}`, the files a received share carried, by the token in the entry's `name` parameter; `pending` counts those still being copied, and a token the host did not set this launch answers no files | `sharedFiles(top(nav), "files").files.length` is the count of shared files that have landed |
-| `t("key", name=value, …)` | Localized string; validates tables/placeholders | `t("greeting", name=user.name)` is the `greeting` string of the app's locale with `{name}` filled |
+| `t("key", name=value, …)` | Looks up text using the launch locale on iOS, Android, macOS and Linux, and the browser's language on the web. | `t("greeting", name=user.name)` is the `greeting` string of the app's locale with `{name}` filled |
 | `frame(id)` | `Geometry`, actions only; last layout where the viewer sees it, as `getBoundingClientRect`: in the viewport, every scroll offset and transform applied | `frame("card").height`, in an action, is the card's height as drawn |
-| `rangeFrame(id, start, end)` | `Geometry`, actions only; a textarea's UTF-16 range as `Range.getBoundingClientRect()` (on a `text markup="markdown"`, the union of the atom pills the range meets; see `contract vocab atoms`): collapsed, the caret's rectangle; unavailable past the text, while composing, or with no host reader (see `contract vocab decorations`) | `rangeFrame("composer", caret, caret)`, in an action, is where a mention popover goes |
+| `rangeFrame(id, start, end)` | `Geometry` (actions only). The web host reads `start` and `end` as UTF-16 offsets in a text control such as a `textarea` and returns the range's bounding rectangle. Equal offsets give the caret's rectangle. A missing control or a range past the text sets `unavailable`. Browsers without `createValueRange` measure a temporary text node and set `provisional`. | `rangeFrame("composer", caret, caret)`, in an action, is where a mention popover goes |
 | `measure("id")` | `Geometry`, actions only; literal id, the border box as if `height` were `auto`, other styles kept (padding, border, `min-height`, `max-height`, insets): 0 for a bare box whose children are all absolutely positioned (a navigation root); `frame` is the laid-out box | `measure("note").height`, in an action, is the note's natural height |
 | `elementFromPoint(x, y)` | `option<string>`, actions only; the `id` of the front-most of `frame`'s boxes at the viewport point, or of its nearest ancestor with one (DOM's `elementFromPoint(x, y)?.closest("[id]")?.id`): a box reaches as far as its `-exact-hit-slop`, ancestors' overflow clips apply, `pointer-events: none` and hidden boxes are passed over. The front modal's host-reported backdrop also hits where it accepts input, beneath later top-layer content | `elementFromPoint(x, y)`, in a pointer action, is `some("card-3")` over that card |
 | `elementsFromPoint(x, y)` | `string[]`, actions only; own ids of every hit box, including hit ancestors, front to back; id-less boxes skipped, with `elementFromPoint`'s clips, transforms and skips. The front modal's host-reported backdrop includes its own id once where it accepts input, beneath later top-layer content | `elementsFromPoint(e.clientX, e.clientY)` sees through an Inspect overlay |
@@ -149,17 +151,29 @@ Compiler intrinsics and special forms additionally include:
 | `pending(subject)` | Boolean. A resource or mutation request is in flight. A collection is opening. A named write has an admitted edit awaiting settlement. | `pending(saved)` is `true` from `send saved = …` until its reply |
 | `current(resourceOrCollection)` | Boolean. A resource shows an answer to its current call arguments. Placeholders and answers kept across a change of arguments or idleness (`when`) leave it false. A refresh of the same arguments, or a changed `with` value, leaves it true. A collection has a usable run for its current demand. | `if not current(detail)` shows "loading" for a newly selected item, and not after a refresh |
 | `failed(subject)` | Boolean. The subject names a resource, mutation, collection or named write. For a resource, its current request failed without an answer. | `failed(weather)` is `true` once the weather request fails |
-| `failure(subject)` | `option<Failure>` for a resource, mutation, collection or named write. It is `none` until a failure, then `some({ code, message, reason })`. For a resource, only a failed current request without an answer supplies a failure. `code` is the nonempty source `reason` when supplied, otherwise the infrastructure vocabulary below, the same on every host. `message` is the detail shown in `state.failed` and can differ by host. `reason` is the source error's string `reason` (a server refusal code such as `SLOT_FULL` or `E_RULE`), else `""`, on every host. | `match failure(weather)` with `case some(f)` reads `f.code`, `"offline"` with no connection |
+| `failure(subject)` | `option<Failure>` for a resource, mutation, collection or named write. It is `none` until a failure, then `some({ code, message, reason })`. For a resource, only a failed current request without an answer supplies a failure. `code` is the nonempty source `reason` when supplied, otherwise the infrastructure vocabulary below, the same on every host. `message` is the detail shown in `state.failed` and can differ by host. `reason` is the source's refusal string (a server refusal code such as `SLOT_FULL` or `E_RULE`), else `""`, on every host. | `match failure(weather)` with `case some(f)` reads `f.code`, `"offline"` with no connection |
 | `path("route", args…)` | Checked encoded route location | `path("item", "7")` is `"/item/7"` |
 | `empty(field=value, …)` | Resource placeholder's zero record with overrides | `resource days = loadDays() as shape Days else empty()` shows `Days`' zero until the answer |
 | `some(expr)` | Construct an option | `some(3)` is an `option<number>` holding 3 |
 | `DeclaredShape(field=value, …)` | Construct a record | `Day(key="mon", ml=0)` is a `Day` |
 | `base with { field: value, … }` | Update a record | `d with { ml: d.ml + 250 }` is `d` with `ml` changed |
 
-`failure(x).code` preserves a domain refusal code (`SLOT_FULL`, `E_RULE`, `E_OFFLINE`)
-when the source throws an error carrying that string as `reason`. Otherwise it uses
-one of six infrastructure words, by what reached the runner
-([`data/seam/src/failure.rs`](../../../data/seam/src/failure.rs)):
+`failure(x).code` preserves a nonempty string `reason` from a source error.
+A declared HTTP `source` or an `api` accepts one `refusal "field"` line.
+The name can include Unicode, as in `refusal "échec"`. Use 1 to 128 UTF-8
+bytes with at least one non-whitespace character. Dots, slashes, ASCII control
+characters and the names `reason`, `constructor`, `prototype` and `__proto__`
+are reserved. An `api` supplies a default. A source can override it or clear
+it with `refusal none`. Only a source accepts `none`. Clear any default on a
+source used by `event_streams`, which does not read error bodies. Binary
+`remote X3RS` sources reject `refusal`.
+
+On a status outside 200–299, Exact reads only the JSON object's own top-level
+members. A nonempty string in `reason` wins. Otherwise Exact tries the named
+field. A nonempty string supplies both `code` and `reason`. If neither qualifies,
+`code` is `"error"` and `reason` is `""`. Only successful replies use the
+`pointer` and result shape. Without a domain code, `failure(x).code` uses one of the six
+[infrastructure codes](../../../data/seam/src/failure.rs) below.
 
 | Code | When |
 | --- | --- |
@@ -171,9 +185,9 @@ one of six infrastructure words, by what reached the runner
 | `error` | Anything else: the source's own error (a TypeScript `throw` or rejection, a Rust source's `Err`), an aborted request, a host that cannot make it, a module over its time budget |
 
 "Let through" means the TypeScript module rethrew the `fetch` or storage
-rejection or did not catch it; an error the module makes of its own is
-`error`. An HTTP error status is an answer, never a failure: a module that
-throws on a 500 fails with `error`. A Rust source's own error is `error` on
+rejection or did not catch it. A module that calls `fetch` receives a
+response even for HTTP 500. If it throws without a reason, its code is
+`error`. A Rust source's own error is `error` on
 every host. A request the caller aborted is `error`. A response over its size
 limit (`exactIndependentHttp.maxResponseBytes`, else the host's 64 MiB; a
 stream's event or message over its ceiling) is `refused` on every host: the
@@ -190,12 +204,27 @@ leaves a later send's failure standing. A failed request retains its previous va
 does not retry, and does not run `then`. A synchronous throw that refuses the sending
 action still rolls that action back; only an admitted request's failure persists.
 
+A mutation can end with `on failed(e):` after the optional `then` clause. Indent
+the handler's actions beneath it. The handler runs once for each failure the
+mutation accepts, with `e` bound to that send's `Failure`. Late replies to
+cancelled or superseded sends and replies to a retired component do not run
+the handler. It cannot send the same mutation, even through an action it calls.
+
+Static web publication refuses `on failed(e):`. For a mutation named `saved`,
+use `if failed(saved):` in the view to show a retry button.
+
 Finite string parameters are written `enum<"draft", "published">`. Members must be
 quoted, distinct strings, with at least one member. A literal call argument must be a
 member; a dynamic argument must have a compatible declared enum type. Shapes may
 use enums too; a source answer outside the declared vocabulary fails its shape check.
 Generated TypeScript uses the corresponding string literal union. An enum's placeholder
 is its first member. Enums use ordinary string values at the data seam.
+
+A named string enum lists distinct quoted members after `=`, as in
+`enum Sort = "price-asc" | *"featured"`. The name `Sort` then stands for
+`enum<"price-asc", "featured">`. A `*` marks at most one member as the default; the
+placeholder is still the first member. Separate the members with `|` on one line, or
+indent one member per line. The first member on a line may take a leading `|`.
 
 `Router`, `Tab`, `Entry`, `Params`, and `SharedFiles` are introduced by routes. The compiler
 also declares `Geometry` (geometry reads), `Failure` (`failure(x)`'s
@@ -213,21 +242,27 @@ The Contract compiler accepts every function in the table above, while individua
 Exact 3 runtimes do not yet execute all of them:
 
 - **Native core evaluator (`engine/core-eval/` and `engine/core-plan/`):**
-  `t`, `rangeFrame`, `elementFromPoint`, `elementsFromPoint`, `querySelectorAll`,
+  `rangeFrame`, `elementFromPoint`, `elementsFromPoint`, `querySelectorAll`,
   and `sharedFiles` are not yet wired into the core evaluator; geometry hooks
   currently implement `frame` and `measure` only, and `formatTime`, `formatDate`,
   `formatNumber`, and `formatDay` currently accept the default `en-US` locale only.
-- **Static web compiler (`web/`):** refuses `sin`, `cos`, `depth`, `params`,
-  `formatNumber`, `formatDecimal`, `formatDay`, `calendarDiff`, `t`, `frame`,
-  `measure`, `rangeFrame`, `elementFromPoint`, `elementsFromPoint`, and
-  `sharedFiles` at compile time.
+- **Static web compiler (`web/`)** — For expressions that run in the browser,
+  the compiler refuses `sin`, `cos`, `depth`, `params`,
+  `formatDecimal`, `calendarDiff`, `elementFromPoint`,
+  `elementsFromPoint`, and `sharedFiles`.
+  Live `formatNumber` calls support all four styles, including an optional
+  fraction digit count for `"decimal"`. Like `formatTime`, `formatDate` and
+  `formatDay`, they require the default `en-US` format locale.
 
 ### Formatting by locale
 
-`formatTime`, `formatDate`, `formatDay` and `formatNumber` format in the locale of the
-strings table the app shows (`exactTime().resolvedLocale`, so `setLocale` moves them
-too), as `Intl` (ICU 78.1, CLDR 48) formats that locale: with a
-`de` table, `26.09.2026`, `September 2026`, `13:02`, `1.234,5`, `26 %`, `1.234,50 €`,
+`exactTime().resolvedLocale` names the strings table that `t` reads. All five
+`exact check` targets reject `setLocale` for switching languages at runtime.
+
+The compiler prepares locale data for `formatTime`, `formatDate`, `formatDay` and
+`formatNumber` (ICU 78.1, CLDR 48). The runtime limits above still apply.
+For example, the formats for a `de` table include
+`26.09.2026`, `September 2026`, `13:02`, `1.234,5`, `26 %`, `1.234,50 €`,
 `1,2 Mio.` and `Heute, 13:02`. An app with no tables, or with only `en` and `en-US`
 tables, prints the en-US forms above. The compiler bakes each table's data into the
 plan; a host carries none.
@@ -267,3 +302,20 @@ plan; a host carries none.
 | Action path | An action can reach at most eight writes in one turn. A branch contributes the larger arm and an action call contributes its callee's bound. Split a turn that needs more. |
 | Write status | `pending(result)` lasts until settlement. `failed(result)` tests whether the latest attempt was refused, and `failure(result)` supplies its reason. Use `current` on the collection itself. |
 | Write continuation | Use a named result and its status reads to show the outcome of a collection write. |
+
+## Authored tests
+
+In `app.test.contract`, both `exact test` and `exact verify` match outgoing HTTP
+requests by a nonempty URL prefix. The optional `method` restricts matches to
+`GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Matching starts at the test's first
+launch and continues through reloads. It includes requests that are still
+pending, requests the app cancelled and requests a fixture answered or failed.
+
+- `expect fetch "<prefix>" [method METHOD] times == N` counts all matches.
+  `N` is a whole number from 0 through 4294967295.
+- `expect fetch "<prefix>" [method METHOD] has header "<name>"` requires at
+  least one match. It checks the last matching request the app released,
+  regardless of reply order. Field names ignore ASCII case
+  ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)).
+  The check sees only the presence of the named field when the app releases
+  the request. It cannot compare or print the value.

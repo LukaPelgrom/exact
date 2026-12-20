@@ -37,7 +37,23 @@ fn menu_interaction_predicate_only_scans_when_a_provider_is_selected() {
             tier2_text: tier2,
             ..Default::default()
         };
+        let mut no_menus = String::new();
+        hooks.select_menus(&mut no_menus, &mut sources, true, false, false, false);
+        assert!(sources.is_empty() && !no_menus.contains("settleBarSelection"));
+        assert!(no_menus.contains("func bindButtonMenu"));
         hooks.select_menus(&mut plain, &mut sources, false, true, false, false);
+        assert!(!plain.contains("BarPop"));
+        assert_eq!(
+            sources,
+            [crate::root().join("apple/swift/ButtonMenu.swift")]
+        );
+        let mut routed = String::new();
+        sources.clear();
+        hooks.select_menus(&mut routed, &mut sources, true, true, false, false);
+        assert!(routed.contains("BarPop.settle(host, accepted)"));
+        for file in ["BarMenu.swift", "BarSelection.swift", "ButtonMenu.swift"] {
+            assert!(sources.iter().any(|s| s.ends_with(file)), "{file}");
+        }
         hooks.emit(&mut plain);
         assert!(plain.contains("func hasMenuInteraction(_ view: UIView) -> Bool { false }"));
         assert!(

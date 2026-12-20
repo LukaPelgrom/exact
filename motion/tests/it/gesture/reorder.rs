@@ -2,11 +2,14 @@
 
 use exact_motion::gesture::{
     format_reorder_drop_payload, GestureCommit, GestureCommitKind, GestureProgramEvent,
-    GestureRuntime, PointerPhase, ReorderDropCommit, ReorderHandleDesc, ReorderKeyDir,
-    ReorderListDesc, ReorderPhase, ReorderSlot, ReorderStepAction, COMMIT_WIRE_REORDER_DROP,
-    REORDER_AUTOSCROLL_SPEED, REORDER_HOLD_TIMEOUT_S,
+    GestureRuntime, LiftedVisual, PointerPhase, ReorderDropCommit, ReorderHandleDesc,
+    ReorderKeyDir, ReorderListDesc, ReorderPhase, ReorderSession, ReorderSlot, ReorderStepAction,
+    COMMIT_WIRE_REORDER_DROP, REORDER_AUTOSCROLL_SPEED, REORDER_HOLD_TIMEOUT_S,
 };
 use exact_motion::{Change, Engine, Property, Value};
+
+#[path = "../../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
 
 fn make_list(
     list_node: u64,
@@ -160,16 +163,21 @@ fn seeded_single_list_reorder_hysteresis_swipe_isolation_and_hold_snap() {
 
     // Hysteresis check: moving to content_y = 85 (just 1px past b's midpoint 84, inside 5px hysteresis)
     // must NOT flip gap yet!
-    let (_, h_evs) = rt.reorder_mut().step_pointer_root(
-        1,
-        PointerPhase::Move,
-        20.0,
-        185.0,
-        0.14,
-        &[],
-        8.0,
-        &mut engine,
-    );
+    let (h_evs, count, _, _) = allocations::measure(|| {
+        let (_, events) = rt.reorder_mut().step_pointer_root(
+            1,
+            PointerPhase::Move,
+            20.0,
+            185.0,
+            0.14,
+            &[],
+            8.0,
+            &mut engine,
+        );
+        assert!(rt.reorder().is_row_hidden(100, &engine));
+        events
+    });
+    assert_eq!(count, 0);
     assert!(
         h_evs.is_empty(),
         "hysteresis must suppress 1px midpoint jitter"
@@ -755,6 +763,9 @@ fn source_only_window_cannot_certify_a_drop_at_the_end() {
             commits(&events).is_empty(),
             "uncertified drop at {contact} with {mounted} mounted rows: {events:?}"
         );
+        if mounted == 0 {
+            assert_fades_out(reorder, &mut engine);
+        }
     }
 }
 
@@ -1134,13 +1145,34 @@ fn covered_source_fades_without_springing_to_zero() {
                 reorder.sync_lists(vec![list.clone()], handles.clone(), &mut engine, t);
             }
         }
-        engine.advance(0.13).unwrap();
+        reorder.advance(0.13, &mut engine);
         let visual = reorder.lifted_visual(&engine).unwrap();
         assert!(
             visual.opacity < 1. && visual.dx.abs() < 0.01,
             "covered source used as spring destination: {visual:?}"
         );
+        assert_fades_out(reorder, &mut engine);
     }
+}
+
+fn assert_fades_out(reorder: &mut ReorderSession, engine: &mut Engine) {
+    let opacity = last_lifted_frame(reorder, engine).opacity;
+    // Scale alone keeps the copy visible down to about 3% opacity.
+    assert!(opacity < 0.02, "the copy vanished at opacity {opacity}");
+}
+
+fn last_lifted_frame(reorder: &mut ReorderSession, engine: &mut Engine) -> LiftedVisual {
+    let start = engine.now();
+    let mut shown = reorder.lifted_visual(engine).expect("a lifted copy");
+    for frame in 1..=60 {
+        reorder.advance(start + f64::from(frame) / 60., engine);
+        let Some(visual) = reorder.lifted_visual(engine) else {
+            break;
+        };
+        shown = visual;
+    }
+    assert_eq!(reorder.phase(), ReorderPhase::Idle);
+    shown
 }
 
 #[test]
@@ -1458,3 +1490,4 @@ fn screen_reader_moves_only_offer_and_commit_known_gaps() {
 }
 
 mod clipping;
+mod landing;

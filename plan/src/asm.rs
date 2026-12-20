@@ -7,9 +7,9 @@
 //! [`Asm::finish`] is a code body ending in `Return`, the shape
 //! `Plan::check_code` verifies.
 
-use crate::bytes::Writer;
+use crate::bytes::{SmallStack, Writer};
 use crate::generated::{Opcode, Operand, Stdlib};
-use crate::{DerivesId, MutationsId, ResourcesId, SlotsId, StrId, TypesId};
+use crate::{ActionsId, DerivesId, MutationsId, ResourcesId, SlotsId, StrId, TypesId};
 use alloc::vec::Vec;
 
 /// A forward-jump label.
@@ -35,23 +35,57 @@ pub enum Arg {
     Idx(u32),
 }
 
+const INLINE_LABELS: usize = 4;
+
 /// Assembles one code body.
 #[derive(Debug, Default)]
 pub struct Asm {
     w: Writer,
-    labels: Vec<Option<u32>>,
-    patches: Vec<(usize, Label)>,
+    labels: SmallStack<Option<u32>, INLINE_LABELS>,
+    patches: SmallStack<(usize, usize), INLINE_LABELS>,
+}
+
+macro_rules! emit_wrapped {
+    ($($(#[$doc:meta])* $name:ident($arg:ty, $op:ident);)*) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            pub fn $name(&mut self, v: $arg) -> &mut Self {
+                self.emit(Opcode::$op, &v.0.to_le_bytes())
+            }
+        )*
+    };
+}
+
+macro_rules! emit_int {
+    ($($(#[$doc:meta])* $name:ident($arg:ty, $op:ident);)*) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            pub fn $name(&mut self, v: $arg) -> &mut Self {
+                self.emit(Opcode::$op, &v.to_le_bytes())
+            }
+        )*
+    };
 }
 
 impl Asm {
     /// Empty.
+    #[inline]
     pub fn new() -> Asm {
         Asm::default()
     }
 
     /// Current byte offset.
+    #[inline]
     pub fn position(&self) -> u32 {
         self.w.len() as u32
+    }
+
+    #[inline]
+    fn emit(&mut self, op: Opcode, tail: &[u8]) -> &mut Self {
+        self.w.push_op(op as u8, tail);
+        self
     }
 
     /// Emit `op` with `args`, which must match its declared operand layout.
@@ -63,7 +97,7 @@ impl Asm {
             "{op:?} takes {} operands",
             layout.len()
         );
-        self.w.u8(op as u8);
+        self.emit(op, &[]);
         for (operand, arg) in layout.iter().zip(args) {
             match (operand, arg) {
                 (Operand::U8, Arg::U8(v)) => self.w.u8(*v),
@@ -80,172 +114,126 @@ impl Asm {
     }
 
     /// Push a number.
+    #[inline]
     pub fn number(&mut self, n: f64) -> &mut Self {
-        self.op(Opcode::Number, &[Arg::F64(n)])
+        self.emit(Opcode::Number, &n.to_le_bytes())
     }
 
     /// Push a bool.
+    #[inline]
     pub fn bool(&mut self, b: bool) -> &mut Self {
-        self.op(Opcode::Bool, &[Arg::U8(b as u8)])
-    }
-
-    /// Push a string.
-    pub fn str(&mut self, s: StrId) -> &mut Self {
-        self.op(Opcode::Str, &[Arg::Str(s)])
-    }
-
-    /// Push a slot's value.
-    pub fn load_slot(&mut self, s: SlotsId) -> &mut Self {
-        self.op(Opcode::LoadSlot, &[Arg::Idx(s.0)])
-    }
-
-    /// Push a derive's value.
-    pub fn load_derive(&mut self, d: DerivesId) -> &mut Self {
-        self.op(Opcode::LoadDerive, &[Arg::Idx(d.0)])
-    }
-
-    /// Push a resource's value.
-    pub fn load_resource(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::LoadResource, &[Arg::Idx(r.0)])
-    }
-
-    /// Push an action parameter.
-    pub fn load_param(&mut self, i: u16) -> &mut Self {
-        self.op(Opcode::LoadParam, &[Arg::U16(i)])
-    }
-
-    /// Push the `for` item `depth` scopes out.
-    pub fn load_item(&mut self, depth: u16) -> &mut Self {
-        self.op(Opcode::LoadItem, &[Arg::U16(depth)])
-    }
-
-    /// Push the position of the `for` row `depth` scopes out.
-    pub fn load_index(&mut self, depth: u16) -> &mut Self {
-        self.op(Opcode::LoadIndex, &[Arg::U16(depth)])
-    }
-
-    /// Push the `match` binding `depth` scopes out.
-    pub fn load_bound(&mut self, depth: u16) -> &mut Self {
-        self.op(Opcode::LoadBound, &[Arg::U16(depth)])
-    }
-
-    /// Replace the record on top with its field `i`.
-    pub fn field(&mut self, i: u16) -> &mut Self {
-        self.op(Opcode::Field, &[Arg::U16(i)])
-    }
-
-    /// Build a record of type `ty` from the top `n` values (n = its field count).
-    pub fn record(&mut self, ty: TypesId) -> &mut Self {
-        self.op(Opcode::Record, &[Arg::Idx(ty.0)])
-    }
-
-    /// Build a list from the top `n` values.
-    pub fn list(&mut self, n: u32) -> &mut Self {
-        self.op(Opcode::List, &[Arg::U32(n)])
-    }
-
-    /// A native module's props (LLP 1024 D1): the top `n` (key, value)
-    /// pairs, keys in canonical order, as one JSON object string.
-    pub fn native_props(&mut self, n: u32) -> &mut Self {
-        self.op(Opcode::NativeProps, &[Arg::U32(n)])
+        self.emit(Opcode::Bool, &[b as u8])
     }
 
     /// Call a roster function; its arity's worth of arguments are on the stack.
+    #[inline]
     pub fn call(&mut self, f: Stdlib) -> &mut Self {
-        self.op(Opcode::Call, &[Arg::Enum(f as u8)])
+        self.emit(Opcode::Call, &[f as u8])
     }
 
-    /// Pop into a slot.
-    pub fn store_slot(&mut self, s: SlotsId) -> &mut Self {
-        self.op(Opcode::StoreSlot, &[Arg::Idx(s.0)])
+    emit_wrapped! {
+        /// Push a string.
+        str(StrId, Str);
+        /// Push a slot's value.
+        load_slot(SlotsId, LoadSlot);
+        /// Push a derive's value.
+        load_derive(DerivesId, LoadDerive);
+        /// Push a resource's value.
+        load_resource(ResourcesId, LoadResource);
+        /// Build a record of type `ty` from the top `n` values (n = its field count).
+        record(TypesId, Record);
+        /// Pop into a slot.
+        store_slot(SlotsId, StoreSlot);
+        /// Re-request a resource with its current arguments.
+        refresh(ResourcesId, Refresh);
+        /// Push whether a resource has a request in flight.
+        pending_resource(ResourcesId, PendingResource);
+        /// Push whether a mutation has a request in flight.
+        pending_mutation(MutationsId, PendingMutation);
+        /// Whether the mutation's most recent send failed.
+        failed_mutation(MutationsId, FailedMutation);
+        /// The mutation's most recent failure, or none.
+        failure_mutation(MutationsId, FailureMutation);
+        /// Push whether a resource's latest request for its current arguments failed.
+        failed_resource(ResourcesId, FailedResource);
+        /// Push `none`, or `some` of why a resource's latest request for its
+        /// current arguments failed (LLP 1109 D3).
+        failure_resource(ResourcesId, FailureResource);
+        /// Push whether a resource shows an answer to its current call arguments
+        /// (LLP 1161.001 D1).
+        current_resource(ResourcesId, CurrentResource);
+    }
+
+    emit_int! {
+        /// Push an action parameter.
+        load_param(u16, LoadParam);
+        /// Push the `for` item `depth` scopes out.
+        load_item(u16, LoadItem);
+        /// Push the position of the `for` row `depth` scopes out.
+        load_index(u16, LoadIndex);
+        /// Push the `match` binding `depth` scopes out.
+        load_bound(u16, LoadBound);
+        /// Replace the record on top with its field `i`.
+        field(u16, Field);
+        /// Build a list from the top `n` values.
+        list(u32, List);
+        /// A native module's props (LLP 1024 D1): the top `n` (key, value)
+        /// pairs, keys in canonical order, as one JSON object string.
+        native_props(u32, NativeProps);
+        /// Push a copy of local `i`.
+        load_local(u16, LoadLocal);
     }
 
     /// Emit a command with `n` arguments from the stack.
     pub fn command(&mut self, name: StrId, n: u16) -> &mut Self {
-        self.op(Opcode::Command, &[Arg::Str(name), Arg::U16(n)])
+        self.emit(Opcode::Command, &name.0.to_le_bytes());
+        self.w.u16(n);
+        self
+    }
+
+    /// Run the framed def's action prop `prop` with `n` arguments from the stack.
+    pub fn call_action_prop(&mut self, prop: ActionsId, n: u16) -> &mut Self {
+        self.emit(Opcode::CallActionProp, &prop.0.to_le_bytes());
+        self.w.u16(n);
+        self
     }
 
     /// Send a mutation to `source` with `n` arguments from the stack (LLP 1016).
     pub fn send(&mut self, m: MutationsId, source: StrId, n: u16) -> &mut Self {
-        self.op(
-            Opcode::Send,
-            &[Arg::Idx(m.0), Arg::Str(source), Arg::U16(n)],
-        )
-    }
-
-    /// Re-request a resource with its current arguments.
-    pub fn refresh(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::Refresh, &[Arg::Idx(r.0)])
-    }
-
-    /// Push whether a resource has a request in flight.
-    pub fn pending_resource(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::PendingResource, &[Arg::Idx(r.0)])
-    }
-
-    /// Push whether a mutation has a request in flight.
-    pub fn pending_mutation(&mut self, m: MutationsId) -> &mut Self {
-        self.op(Opcode::PendingMutation, &[Arg::Idx(m.0)])
-    }
-
-    /// Whether the mutation's most recent send failed.
-    pub fn failed_mutation(&mut self, m: MutationsId) -> &mut Self {
-        self.op(Opcode::FailedMutation, &[Arg::Idx(m.0)])
-    }
-
-    /// The mutation's most recent failure, or none.
-    pub fn failure_mutation(&mut self, m: MutationsId) -> &mut Self {
-        self.op(Opcode::FailureMutation, &[Arg::Idx(m.0)])
-    }
-
-    /// Push whether a resource's latest request for its current arguments failed.
-    pub fn failed_resource(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::FailedResource, &[Arg::Idx(r.0)])
-    }
-
-    /// Push `none`, or `some` of why a resource's latest request for its
-    /// current arguments failed (LLP 1109 D3).
-    pub fn failure_resource(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::FailureResource, &[Arg::Idx(r.0)])
-    }
-
-    /// Push whether a resource shows an answer to its current call arguments
-    /// (LLP 1161.001 D1).
-    pub fn current_resource(&mut self, r: ResourcesId) -> &mut Self {
-        self.op(Opcode::CurrentResource, &[Arg::Idx(r.0)])
+        self.emit(Opcode::Send, &m.0.to_le_bytes());
+        self.w.u32(source.0);
+        self.w.u16(n);
+        self
     }
 
     /// Pop into the locals stack.
     pub fn bind_local(&mut self) -> &mut Self {
-        self.simple(Opcode::BindLocal)
-    }
-
-    /// Push a copy of local `i`.
-    pub fn load_local(&mut self, i: u16) -> &mut Self {
-        self.op(Opcode::LoadLocal, &[Arg::U16(i)])
+        self.emit(Opcode::BindLocal, &[])
     }
 
     /// Pop the locals stack.
     pub fn drop_local(&mut self) -> &mut Self {
-        self.simple(Opcode::DropLocal)
+        self.emit(Opcode::DropLocal, &[])
     }
 
     /// A new unplaced label.
+    #[inline]
     pub fn label(&mut self) -> Label {
-        self.labels.push(None);
-        Label(self.labels.len() - 1)
+        Label(self.labels.push(None))
     }
 
     /// Place `label` here.
+    #[inline]
     pub fn place(&mut self, label: Label) -> &mut Self {
-        self.labels[label.0] = Some(self.position());
+        self.labels.set(label.0, Some(self.position()));
         self
     }
 
+    #[inline]
     fn jump_like(&mut self, op: Opcode, label: Label) -> &mut Self {
-        self.w.u8(op as u8);
-        self.patches.push((self.w.len(), label));
-        self.w.u32(0);
+        let patch_at = self.w.len() + 1;
+        self.emit(op, &[0; 4]);
+        self.patches.push((patch_at, label.0));
         self
     }
 
@@ -255,6 +243,7 @@ impl Asm {
     }
 
     /// Pop a bool; jump when false.
+    #[inline]
     pub fn jump_if_false(&mut self, label: Label) -> &mut Self {
         self.jump_like(Opcode::JumpIfFalse, label)
     }
@@ -275,16 +264,21 @@ impl Asm {
     }
 
     /// Emit an operand-free opcode.
+    #[inline]
     pub fn simple(&mut self, op: Opcode) -> &mut Self {
-        self.op(op, &[])
+        let layout = op.operands();
+        assert!(layout.is_empty(), "{op:?} takes {} operands", layout.len());
+        self.emit(op, &[])
     }
 
     /// Terminate with `Return` and resolve every jump.
+    #[inline]
     pub fn finish(mut self) -> Vec<u8> {
         self.w.u8(Opcode::Return as u8);
-        let mut bytes = self.w.into_vec();
-        for (at, label) in self.patches {
-            let target = self.labels[label.0].expect("every jumped-to label is placed");
+        let Asm { w, labels, patches } = self;
+        let mut bytes = w.into_vec();
+        for &(at, id) in patches.iter() {
+            let target = labels.get(id).expect("every jumped-to label is placed");
             bytes[at..at + 4].copy_from_slice(&target.to_le_bytes());
         }
         bytes
@@ -293,6 +287,6 @@ impl Asm {
     /// Whether the label is a `u32` jump target (`Jump*` operands are absolute
     /// offsets within the body).
     pub fn is_placed(&self, label: Label) -> bool {
-        self.labels[label.0].is_some()
+        self.labels.get(label.0).is_some()
     }
 }

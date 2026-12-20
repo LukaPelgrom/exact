@@ -1,6 +1,3 @@
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PaintField {
     Background,
@@ -71,88 +68,57 @@ impl PaintField {
 
 /// The physical side/corner order used by Paint. The schema supplies every field name.
 pub fn field<const VECTOR_METRICS: bool>(name: &str) -> Option<PaintField> {
-    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
-    const CORNERS: [&str; 4] = ["top_left", "top_right", "bottom_right", "bottom_left"];
-    if name == "background_color" {
-        Some(PaintField::Background)
-    } else if name == "background_image" {
-        Some(PaintField::Gradient)
-    } else if name == "box_shadow" {
-        Some(PaintField::Shadows)
-    } else if name == "tint_color" {
-        Some(PaintField::Tint)
-    } else if name == "z_index" {
-        Some(PaintField::ZIndex)
-    } else if name == "filter" {
-        Some(PaintField::ForegroundBlur)
-    } else if name == "press_haptic" {
-        Some(PaintField::PressHaptic)
-    } else if name == "opacity" {
-        Some(PaintField::Opacity)
-    } else if name == "symbol_rendering" {
-        Some(PaintField::SymbolRendering)
-    } else if name == "symbol_palette" {
-        Some(PaintField::SymbolPalette)
-    } else if name == "object_fit" {
-        Some(PaintField::ObjectFit)
-    } else if name == "fill" {
-        Some(PaintField::Fill)
-    } else if VECTOR_METRICS && name == "r" {
-        Some(PaintField::VectorMetric(0))
-    } else if VECTOR_METRICS && name == "stroke_width" {
-        Some(PaintField::VectorMetric(1))
-    } else if VECTOR_METRICS && name == "stroke_opacity" {
-        Some(PaintField::VectorMetric(2))
-    } else if name == "stroke" {
-        Some(PaintField::Stroke)
-    } else if name == "translate" {
-        Some(PaintField::Translate)
-    } else if name == "translate_percent" {
-        Some(PaintField::TranslatePercent)
-    } else if name == "translate_z" {
-        Some(PaintField::TranslateZ)
-    } else if name == "rotate" {
-        Some(PaintField::Rotate)
-    } else if name == "transform_origin" {
-        Some(PaintField::TransformOrigin)
-    } else if matches!(name, "transition" | "layout_transition") {
-        Some(PaintField::Transition)
-    } else if name == "scale" {
-        Some(PaintField::Scale)
-    } else if name == "color_scheme" {
-        Some(PaintField::ColorScheme)
-    } else if name == "accent_color" {
-        Some(PaintField::AccentColor)
-    } else if name == "caret_color" {
-        Some(PaintField::CaretColor)
-    } else if name == "glass_tint" {
-        Some(PaintField::GlassTint)
-    } else if name == "scroll_edge_effect" {
-        Some(PaintField::ScrollEdgeEffect)
-    } else if name == "press_opacity" {
-        Some(PaintField::PressOpacity)
-    } else if name == "press_opacity_to" {
-        Some(PaintField::PressOpacityTo)
-    } else if name == "press_scale" {
-        Some(PaintField::PressScale)
-    } else if name == "press_background_color" {
-        Some(PaintField::PressBackgroundColor)
-    } else if name == "animation" {
-        Some(PaintField::Animation)
-    } else if name == "exit_animation" {
-        Some(PaintField::ExitAnimation)
-    } else if name == "scroll_edge_effect_hidden" {
-        Some(PaintField::ScrollEdgeHidden)
-    } else if let Some(side) = name.strip_prefix("border_color_") {
-        SIDES
-            .iter()
-            .position(|&s| s == side)
-            .map(|i| PaintField::Border(i as u8))
-    } else {
-        let corner = name.strip_prefix("border_radius_")?;
-        CORNERS
-            .iter()
-            .position(|&s| s == corner)
-            .map(|i| PaintField::Corner(i as u8))
-    }
+    use PaintField::*;
+    Some(match name {
+        "background_color" => Background,
+        "background_image" => Gradient,
+        "box_shadow" => Shadows,
+        "tint_color" => Tint,
+        "z_index" => ZIndex,
+        "filter" => ForegroundBlur,
+        "press_haptic" => PressHaptic,
+        "opacity" => Opacity,
+        "symbol_rendering" => SymbolRendering,
+        "symbol_palette" => SymbolPalette,
+        "object_fit" => ObjectFit,
+        "fill" => Fill,
+        "r" if VECTOR_METRICS => VectorMetric(0),
+        "stroke_width" if VECTOR_METRICS => VectorMetric(1),
+        "stroke_opacity" if VECTOR_METRICS => VectorMetric(2),
+        "cx" if VECTOR_METRICS => VectorMetric(3),
+        "cy" if VECTOR_METRICS => VectorMetric(4),
+        "x" if VECTOR_METRICS => VectorMetric(5),
+        "y" if VECTOR_METRICS => VectorMetric(6),
+        "rx" if VECTOR_METRICS => VectorMetric(7),
+        "ry" if VECTOR_METRICS => VectorMetric(8),
+        "stroke" => Stroke,
+        "translate" => Translate,
+        "translate_percent" => TranslatePercent,
+        "translate_z" => TranslateZ,
+        "rotate" => Rotate,
+        "transform_origin" => TransformOrigin,
+        "transition" | "layout_transition" => Transition,
+        "scale" => Scale,
+        "color_scheme" => ColorScheme,
+        "accent_color" => AccentColor,
+        "caret_color" => CaretColor,
+        "glass_tint" => GlassTint,
+        "scroll_edge_effect" => ScrollEdgeEffect,
+        "press_opacity" => PressOpacity,
+        "press_opacity_to" => PressOpacityTo,
+        "press_scale" => PressScale,
+        "press_background_color" => PressBackgroundColor,
+        "animation" => Animation,
+        "exit_animation" => ExitAnimation,
+        "scroll_edge_effect_hidden" => ScrollEdgeHidden,
+        "border_color_top" => Border(0),
+        "border_color_right" => Border(1),
+        "border_color_bottom" => Border(2),
+        "border_color_left" => Border(3),
+        "border_radius_top_left" => Corner(0),
+        "border_radius_top_right" => Corner(1),
+        "border_radius_bottom_right" => Corner(2),
+        "border_radius_bottom_left" => Corner(3),
+        _ => return None,
+    })
 }

@@ -1,14 +1,46 @@
 //! Bundle-time literals without a global process shim (LLP 1209.001 D1).
-use crate::{BuildError, BuildMode};
-use std::collections::BTreeMap;
+use crate::{bundle_error, BuildError, BuildMode};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Explicit public configuration embedded in the bundle. Never supply secrets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PublicEnv(BTreeMap<String, String>);
+pub struct PublicEnv {
+    process: BTreeMap<String, String>,
+    settings: BTreeMap<String, Option<String>>,
+    contract_reads: BTreeSet<String>,
+}
 
 impl PublicEnv {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Manifest values are available only as import.meta.env.NAME.
+    pub fn for_app(
+        settings: BTreeMap<String, Option<String>>,
+        contract_reads: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            settings,
+            contract_reads: contract_reads.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn declarations<'a>(
+        &self,
+        reads: &BTreeSet<String>,
+        types: &'a str,
+    ) -> Result<Cow<'a, str>, BuildError> {
+        check_settings(&self.settings, reads, |key| {
+            self.contract_reads.contains(key)
+        })?;
+        let mut types = Cow::Borrowed(types);
+        if !self.settings.is_empty() {
+            declare_settings(types.to_mut(), &self.settings);
+        }
+        Ok(types)
     }
 
     /// Accept an ASCII identifier of at most 128 bytes and a value of at most
@@ -37,7 +69,7 @@ impl PublicEnv {
                 "reduce the public environment value to at most 4096 bytes",
             ));
         }
-        self.0.insert(key, value);
+        self.process.insert(key, value);
         Ok(())
     }
 
@@ -51,9 +83,13 @@ impl PublicEnv {
         Ok(env)
     }
 
-    /// Declared public keys in sorted order, excluding the built-in NODE_ENV.
+    /// Declared public keys, excluding the built-in NODE_ENV.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
+        let additional = self
+            .settings
+            .keys()
+            .filter(|key| *key != "NODE_ENV" && !self.process.contains_key(*key));
+        self.process.keys().chain(additional).map(String::as_str)
     }
 }
 
@@ -63,12 +99,59 @@ pub fn define_args(mode: BuildMode, public_env: &PublicEnv) -> Vec<String> {
         BuildMode::Release => "production",
         BuildMode::Development { .. } => "development",
     };
-    let public = public_env.0.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let public = public_env
+        .process
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()));
     std::iter::once(("NODE_ENV", mode))
         .chain(public)
         .map(|(key, value)| {
             let literal = serde_json::to_string(value).expect("strings serialize as JSON literals");
             format!("--define:process.env.{key}={literal}")
         })
+        .chain(setting_args(&public_env.settings))
         .collect()
+}
+
+pub(super) fn declare_settings(types: &mut String, settings: &BTreeMap<String, Option<String>>) {
+    types.push_str("\ndeclare global { interface ImportMeta { readonly env: {\n");
+    for key in settings.keys() {
+        types.push_str(&format!("readonly {key}?: string;\n"));
+    }
+    types.push_str("} } }\n");
+}
+
+pub(super) fn check_settings(
+    settings: &BTreeMap<String, Option<String>>,
+    reads: &BTreeSet<String>,
+    contract_read: impl Fn(&str) -> bool,
+) -> Result<(), BuildError> {
+    if reads.contains("") {
+        return Err(bundle_error(
+            "Read each public setting as import.meta.env.NAME",
+        ));
+    }
+    if let Some(key) = reads.iter().find(|key| !settings.contains_key(*key)) {
+        return Err(bundle_error(format!("Declare {key} in app.json env")));
+    }
+    if let Some(key) = settings
+        .keys()
+        .find(|key| !reads.contains(*key) && !contract_read(key))
+    {
+        return Err(bundle_error(format!(
+            "Remove unused {key} from app.json env"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn setting_args(
+    settings: &BTreeMap<String, Option<String>>,
+) -> impl Iterator<Item = String> + '_ {
+    settings.iter().map(|(key, value)| {
+        let literal = value
+            .as_ref()
+            .map_or_else(|| "undefined".into(), |v| serde_json::json!(v).to_string());
+        format!("--define:import.meta.env.{key}={literal}")
+    })
 }

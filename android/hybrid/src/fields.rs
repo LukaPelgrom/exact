@@ -6,7 +6,7 @@ use crate::delta::rgba_to_argb;
 use exact_scene::Snapshot;
 
 /// Bit shift / mask layout for the packed `FieldHints` trait word emitted inside
-/// `MASK_META_STR` (`scene/tables/scene.json`, `LLP 1246.000` D2).
+/// `MASK_META_STR` (`scene/tables/scene.json`, `LLP 1246.000` D2, `LLP 1245.001` D3).
 ///
 /// - bits `0..=2`  (3 bits): `capitalization` (`0..=3`)
 /// - bits `3..=5`  (3 bits): `keyboard` (`0..=7`)
@@ -16,6 +16,7 @@ use exact_scene::Snapshot;
 /// - bit  `16`     (1 bit):  `spelling_off` (`0..=1`)
 /// - bit  `17`     (1 bit):  `secure` (`0..=1`)
 /// - bit  `18`     (1 bit):  `placeholder_coloured` (`0..=1`)
+/// - bit  `19`     (1 bit):  `content_sizing` (`0..=1`)
 pub const CAP_MASK: u32 = 0x7;
 pub const KEYBOARD_SHIFT: u32 = 3;
 pub const KEYBOARD_MASK: u32 = 0x7;
@@ -27,6 +28,7 @@ pub const CORRECTION_OFF_BIT: u32 = 1 << 15;
 pub const SPELLING_OFF_BIT: u32 = 1 << 16;
 pub const SECURE_BIT: u32 = 1 << 17;
 pub const PLACEHOLDER_COLOURED_BIT: u32 = 1 << 18;
+pub const CONTENT_SIZING_BIT: u32 = 1 << 19;
 
 /// Unpacked editor traits carried over `delta_buf` (`MASK_META_STR`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct DecodedFieldHints {
     pub spelling_off: bool,
     pub secure: bool,
     pub placeholder_coloured: bool,
+    pub content_sizing: bool,
     pub placeholder_color: u32,
 }
 
@@ -54,23 +57,17 @@ pub const fn pack_traits(
     spelling_off: bool,
     secure: bool,
     placeholder_coloured: bool,
+    content_sizing: bool,
 ) -> u32 {
     (capitalization & CAP_MASK)
         | ((keyboard & KEYBOARD_MASK) << KEYBOARD_SHIFT)
         | ((returnkey & RETURNKEY_MASK) << RETURNKEY_SHIFT)
         | ((content & CONTENT_MASK) << CONTENT_SHIFT)
-        | if correction_off {
-            CORRECTION_OFF_BIT
-        } else {
-            0
-        }
-        | if spelling_off { SPELLING_OFF_BIT } else { 0 }
-        | if secure { SECURE_BIT } else { 0 }
-        | if placeholder_coloured {
-            PLACEHOLDER_COLOURED_BIT
-        } else {
-            0
-        }
+        | (correction_off as u32 * CORRECTION_OFF_BIT)
+        | (spelling_off as u32 * SPELLING_OFF_BIT)
+        | (secure as u32 * SECURE_BIT)
+        | (placeholder_coloured as u32 * PLACEHOLDER_COLOURED_BIT)
+        | (content_sizing as u32 * CONTENT_SIZING_BIT)
 }
 
 /// Unpack a `packed_traits` word and resolved ARGB placeholder colour.
@@ -85,6 +82,7 @@ pub const fn unpack_traits(packed: u32, placeholder_color: u32) -> DecodedFieldH
         spelling_off: packed & SPELLING_OFF_BIT != 0,
         secure: packed & SECURE_BIT != 0,
         placeholder_coloured: packed & PLACEHOLDER_COLOURED_BIT != 0,
+        content_sizing: packed & CONTENT_SIZING_BIT != 0,
         placeholder_color,
     }
 }
@@ -99,10 +97,21 @@ pub(crate) fn is_date(snapshot: &Snapshot, id: u32) -> bool {
     snapshot.item(id).map(|i| i.node.kind) == Some(exact_scene::Kind::Date as u32)
 }
 
+#[cfg(exact_native)]
+pub(crate) fn uses_insets(snapshot: &Snapshot, id: u32) -> bool {
+    snapshot.item(id).is_some_and(|item| {
+        item.node.kind == exact_scene::Kind::Text as u32
+            || item.node.flags & exact_scene::flag::FIELDMULTILINE != 0
+    })
+}
+
 /// Encode the optional self-framing `FieldHints` tail inside `MASK_META_STR`:
 /// - tag 2 carries the minimum and maximum in epoch days. An absent bound uses i32::MIN.
-/// - `0u8` when no `FieldHints` row exists (or under `not(exact_native)` / seeded drop).
+/// - `0u8` when both hints and insets are absent (or under `not(exact_native)` / seeded drop).
 /// - `1u8` + `packed_traits: u32` + `placeholder_color_argb: u32` when present.
+/// - Tag 3 adds the textarea's nonzero `FieldInsets` row after the two words.
+/// - Tag 4 carries just the insets for a text label.
+/// - Tags 5 and 6 add top and bottom scroll margins after the words of tags 1 and 3.
 /// When `h.coloured == 0`, `placeholder_color_argb` carries `dynamic_placeholder_argb` (when
 /// provided) or the node's effective-scheme fallback hint colour so `ExactFieldHost` honours
 /// local `color-scheme` scopes even when the host OS theme differs.
@@ -132,6 +141,9 @@ pub fn encode_field_hints(
             return;
         }
         if !seed_drop {
+            let edges = snapshot
+                .row::<exact_scene::FieldInsets>(node)
+                .filter(|_| uses_insets(snapshot, node));
             if let Some((h, _)) = snapshot.row::<exact_scene::FieldHints>(node) {
                 let coloured = h.coloured != 0;
                 let packed = pack_traits(
@@ -143,17 +155,35 @@ pub fn encode_field_hints(
                     h.spelling_off != 0,
                     h.secure != 0,
                     coloured,
+                    cfg!(exact_field_sizing) && h.content_sizing != 0,
                 );
                 let argb = if coloured {
                     rgba_to_argb(if dark { h.dark } else { h.light })
                 } else {
                     dynamic_placeholder_argb.unwrap_or(if dark { 0xFF94_A3B8 } else { 0xFF64_748B })
                 };
-                buf.push(1);
+                let margins = h.scroll_margin_top != 0. || h.scroll_margin_bottom != 0.;
+                buf.push(match (margins, edges.is_some()) {
+                    (false, false) => 1,
+                    (false, true) => 3,
+                    (true, false) => 5,
+                    (true, true) => 6,
+                });
                 buf.extend_from_slice(&packed.to_le_bytes());
                 buf.extend_from_slice(&argb.to_le_bytes());
-                return;
+                if margins {
+                    buf.extend_from_slice(&h.scroll_margin_top.to_le_bytes());
+                    buf.extend_from_slice(&h.scroll_margin_bottom.to_le_bytes());
+                }
+            } else {
+                buf.push(if edges.is_some() { 4 } else { 0 });
             }
+            if let Some((r, _)) = edges {
+                for edge in [r.top, r.right, r.bottom, r.left] {
+                    buf.extend_from_slice(&edge.to_le_bytes());
+                }
+            }
+            return;
         }
     }
     #[cfg(not(exact_native))]
@@ -162,7 +192,7 @@ pub fn encode_field_hints(
 }
 
 /// A UTF-8 byte count bounds the UTF-16 unit count, including surrogate pairs.
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", exact_android_open_url))]
 pub(crate) fn java_units<'a>(s: &str, buf: &'a mut [u16]) -> std::borrow::Cow<'a, [u16]> {
     if s.len() > buf.len() {
         return s.encode_utf16().collect::<Vec<_>>().into();
@@ -261,7 +291,7 @@ mod field_unit_tests {
 
     #[test]
     fn packed_traits_round_trip_and_preserve_transparent_colour() {
-        let packed = pack_traits(3, 7, 5, 38, true, true, true, true);
+        let packed = pack_traits(3, 7, 5, 38, true, true, true, true, true);
         let decoded = unpack_traits(packed, 0x0000_0000);
         assert_eq!(
             decoded,
@@ -274,9 +304,14 @@ mod field_unit_tests {
                 spelling_off: true,
                 secure: true,
                 placeholder_coloured: true,
+                content_sizing: true,
                 placeholder_color: 0,
             }
         );
+        let fixed = pack_traits(0, 0, 0, 0, false, false, false, false, false);
+        let growing = pack_traits(0, 0, 0, 0, false, false, false, false, true);
+        assert_eq!((fixed, growing), (0, 1 << 19));
+        assert!(!unpack_traits(fixed, 0).content_sizing);
     }
 
     #[test]

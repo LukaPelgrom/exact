@@ -143,6 +143,7 @@ impl crate::IntrinsicInput {
 }
 
 /// Total padding, border and gutter on the logical inline and block axes.
+#[inline]
 pub fn box_edges(
     style: &BoxStyle,
     inline: Option<LayoutUnit>,
@@ -157,6 +158,7 @@ pub fn box_edges(
 }
 
 /// The inset includes any gutter already reserved by this formatting context.
+#[inline]
 pub fn edge_extents(
     writing: Writing,
     [top, right, bottom, left]: [LayoutUnit; 4],
@@ -310,7 +312,7 @@ impl crate::ConstraintSpace {
             || self.orthogonal_flow
             || matches!(
                 style.display,
-                Display::InlineGrid | Display::InlineFlex | Display::InlineBlock
+                Display::InlineGrid | Display::InlineFlex | Display::InlineBlock | Display::Table
             );
         let automatic = match self.available[0] {
             Available::MinContent => sizes.min_content,
@@ -355,6 +357,7 @@ impl crate::ConstraintSpace {
     }
 
     /// Resolve a preferred size or limit to the border box (CSS Sizing 4 §3.2).
+    #[inline]
     pub fn border_size(
         &self,
         style: &BoxStyle,
@@ -363,6 +366,9 @@ impl crate::ConstraintSpace {
         edges: LayoutUnit,
         calc: &CalcTable,
     ) -> Result<Option<LayoutUnit>, UnitDiagnostic> {
+        if value == LengthValue::Auto {
+            return Ok(None);
+        }
         let basis = self.percent_basis[axis];
         if value.is_stretch() {
             if let Some(room) = self.stretch_fit[axis] {

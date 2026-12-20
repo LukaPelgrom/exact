@@ -196,6 +196,12 @@ test "plain tap on refusing action stays strict":
         "{:?}",
         failed.findings[2]
     );
+    let action = &failed.findings[5].message;
+    assert!(action.contains("Action `refuse`"), "{action}");
+    assert!(
+        action.contains("range requires a finite, nonnegative whole count"),
+        "{action}"
+    );
     for finding in &failed.findings[3..] {
         assert!(
             finding
@@ -332,9 +338,9 @@ test "each refused turn is reported once, even across reload":
 "#,
     )
     .unwrap();
-    let result = exact_test(&dir.0, "app.test.contract");
-    let rows = failures(&result);
-    assert_eq!(rows.len(), 2, "{:?}", result.findings);
+    let out = exact_test(&dir.0, "app.test.contract");
+    let rows = failures(&out);
+    assert_eq!(rows.len(), 2, "{:?}", out.findings);
     assert!(rows[0].1.is_empty(), "{rows:?}");
     assert_eq!(rows[1].1.len(), 3, "{rows:?}");
     for (message, turn) in rows[1].1.iter().zip([1, 2, 1]) {
@@ -343,4 +349,66 @@ test "each refused turn is reported once, even across reload":
             "{rows:?}"
         );
     }
+    let checkpoint = out.result["tests"][1]["checkpoint"].as_str().unwrap();
+    let trace = format!(
+        "open /; press refuse; press refuse; open /; press refuse -> checkpoint {checkpoint}"
+    );
+    assert_eq!(out.findings.len(), 3);
+    assert_eq!(out.findings[0].actual.as_ref(), Some(&trace));
+    for finding in &out.findings[1..] {
+        assert_eq!(finding.lost.as_deref(), Some("The test failed."));
+        assert!(finding.actual.is_none());
+    }
+}
+
+#[test]
+fn a_refused_test_step_reports_only_its_own_cause() {
+    let dir = Dir::fresh().unwrap();
+    std::fs::write(
+        dir.0.join("app.contract"),
+        r#"component App:
+  state query = ""
+  derive rows = range(query == "" ? 0 : 65537)
+  action expand:
+    query = "x"
+  view:
+    column:
+      input bind=query testId="query" aria-label="Query"
+      button "Expand" press=expand testId="expand"
+      button "Off" disabled=true press=expand testId="off"
+      text `Count ${rows.length}`
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.test.contract"),
+        r#"test "type":
+  type "query" "x"
+
+test "tap":
+  tap "expand"
+
+test "dropped after refusal":
+  tap "expand" expect refusal
+  tap "off"
+"#,
+    )
+    .unwrap();
+    let out = exact_test(&dir.0, "app.test.contract");
+    let rows = failures(&out);
+    assert_eq!(rows.len(), 3, "{:?}", out.findings);
+    for ((_, messages), step) in rows[..2].iter().zip(["Type", "Tap"]) {
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].starts_with(&format!("the Contract test's {step} was refused")),
+            "{messages:?}"
+        );
+        assert!(messages[0].contains("derive `rows`"), "{messages:?}");
+        assert!(
+            messages[0].contains("IterationLimit { pc: "),
+            "{messages:?}"
+        );
+        assert!(messages[0].contains("65,536 list steps"), "{messages:?}");
+    }
+    assert_eq!(rows[2].1, ["the Contract test's Tap was refused"]);
 }

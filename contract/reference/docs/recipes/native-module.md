@@ -1,67 +1,40 @@
 # Recipe: native modules and device packages in Swift
 
-Standard device capabilities ship as typed `@exact/*` packages declared under
-`modules/registry/declarations/` (13 beta packages: `auth-session`, `background`,
-`clipboard`, `device`, `keyboard`, `local-auth`, `local-server`, `media`,
-`notifications`, `oauth`, `photos`, `sign-in`, `webview`; LLP 1209.003 D1).
-Each native Apple capability slice implements the Swift 6 runtime boundary in
-`modules/apple-runtime/` (`CallContext`, `CallbackAuthority`, `ModuleHandleRef`,
-`ModuleCallError`), receiving an immutable `CallContext` (`sessionId`, `generation`,
-`owner`, `requestId`, `origin`, `userActivation`, `foreground`) instead of ambient
-global state (`P12`, `P14`).
+Check the [standard package operations](../../../../modules/PACKAGES.md#where-packages-run)
+before choosing a Swift implementation. The toolchain declares 13 packages
+under `modules/registry/declarations/`. LLP 1209.003 D1 describes the beta
+plan. Each host needs a working implementation for the operation it runs
+(LLP 1172.008 E7).
 
-A value a launch gives the app (an origin a test sets) is not a native module's: mark it
-`{ "name": "API_BASE_URL", "launch": true }` in app.json's `env` and read it in app.ts as
-`import.meta.env.API_BASE_URL`, which holds it before the module's first request. A launch
-sets it in the process's environment (`SIMCTL_CHILD_API_BASE_URL=…` on a simulator;
-`contract vocab env` has the rest). Android and the web read the build's value.
+On iOS, macOS, Android and Linux, the only standard package call available
+from Contract is `writeText` from `@exact/clipboard` as a statement. The
+web also supports selected calls such as `getInfo` from `@exact/device`.
+Check each target with `exact check <host>`. An import can pass a check
+without a host even when no host can run the operation.
 
-Declare device access in `app.json` and the activating source's `grants`
-([permissions](permissions.md)). `device.photos-add purpose.savePhoto` derives
-`NSPhotoLibraryAddUsageDescription` from that strings key. Grants derive
-entitlements too. Apple `infoPlist` and `entitlements` dictionaries refuse every
-key.
+## Add a Swift implementation
+
+If a [built-in](../../../../modules/BUILTINS.md) cannot handle the request,
+declare an [app-owned module](../../../../modules/AUTHORING.md) under
+`modules/<name>/module.contract` and list `local/<name>` in `packages` in
+`app.json`. Put shared Swift in the module's `apple/` directory and
+platform-specific files in `ios/` or `macos/`. Implement the generated
+method on a subclass of `ExactModule`. Build each target to check that
+the provider links (LLP 1172.008.003).
+
+## Copy text
+
+Add `"clipboard.write"` to `grants` in `app.json`. For the built-in
+command, call `copyText(value)` in an action. If the app already lists
+`@exact/clipboard` in `packages`, it can use the package operation on
+all five targets.
 
 ```contract
-type Thermal = {
-  state: string,
-}
+use writeText from "@exact/clipboard"
 
-component App
-  resource thermal = thermalState() as shape Thermal else empty()
-  action check
-    refresh thermal
-  view
-    column
-      if pending(thermal)
-        progress aria-label="Reading"
-      if failed(thermal)
-        text "Couldn't read the thermal state."
-      text thermal.state testId="thermal"
-      button press=check testId="check"
-        text "Check again"
+component App:
+  action copy:
+    writeText(text="Hello")
+  view:
+    button "Copy" press=copy
 ```
-
-```ts
-import type { Thermal } from './app.contract.d.ts';
-
-export const grants = '';
-
-// Export one named function per Contract source in `app.ts`
-// (or import a typed `@exact/*` package operation directly).
-export async function thermalState(): Promise<Thermal> {
-  return { state: 'unknown' };
-}
-```
-
-Every native slice enters through the generated registry (`P9`: an unused package
-costs 0 bytes and zero link work). Verify Contract and tests with `exact check` and
-`exact test`, and build Apple targets with `exact build ios` or `exact build macos`.
-
-
-## Copy text on the web
-
-Add `"clipboard.write"` to `grants` in `app.json` and call `copyText(value)`
-in an action. If the app already imports `writeText` from `"@exact/clipboard"`,
-it can call `writeText(text=value)`. Both use the same adapter. It writes the
-text captured at the call after the turn commits, while the page is in the foreground.

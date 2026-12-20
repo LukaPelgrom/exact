@@ -1,18 +1,18 @@
 check = "cargo run --offline --quiet -p exact-loop --bin exact-loop -- defects --platform web-firefox"
 # Count the shared commit window suite once (1343 s). The Firefox store checks need 208.5 s
-# plus 12 s of preparation.
+# plus 12 s of preparation. Allow 90 s to compare focus with Chromium.
 # Hourly derives the run deadline from the sum of its distinct candidates' effective phase allowances plus wrapper overhead.
-hourly_seconds = 1564.0
+hourly_seconds = 1654.0
 
 gate = false
 platform = "linux"
 whole_tables = true
 cargo_inputs = true
 
-builds = "Build the store publications, browser publishers and drawing fixture for both Firefox candidates."
+builds = "Build the store publications, browser publishers and drawing fixture for the Firefox checks."
 exclusive = ["browser", "build-directory", "bun-install"]
 requires = ["command -v bun"]
 
-paths = ["defects/defects.toml", "loop", "cli", "web", "apps/web-fixture/feed", "apps/web-fixture/turn-shop", "store/web-host", "store/api", "store/files", "store/memory", "store/web", "tools/browser", "package.json", "bun.lock"]
+paths = ["defects/defects.toml", "loop", "cli", "web", "apps/hello/app.json", "apps/web-fixture/feed", "apps/web-fixture/turn-shop", "store/web-host", "store/api", "store/files", "store/memory", "store/web", "tools/browser", "package.json", "bun.lock"]
 
 reason = "Re-run the active Firefox defect candidates and require their recorded refusal diagnostics."

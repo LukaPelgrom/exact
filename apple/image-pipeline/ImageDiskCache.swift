@@ -13,7 +13,7 @@ import UIKit
 /// (`no-store`, `must-revalidate`, `no-cache`, `Vary: *`, `Age`, `ETag`/`304`,
 /// `stale-while-revalidate`).
 final class ImageDiskCache: @unchecked Sendable {
-  static let encodedLimit = 16 * 1024 * 1024
+  static let encodedLimit = ImagePixels.encodedLimit
 
   struct EntryMeta {
     let url: String
@@ -87,8 +87,10 @@ final class ImageDiskCache: @unchecked Sendable {
     label: "exact.image.lookup", qos: .userInitiated, attributes: .concurrent)
   private let lock = NSLock()
   private var bytesUntilSweep: Int64 = 0
+  private var pendingWrites: [String: Int] = [:]
   private var activeLookups = 0
-  private var pendingLookups: [(URL, (CachedEntry?) -> Void)] = []
+  private var pendingLookups: [(URL, (CachedEntry?) -> Void)?] = []
+  private var lookupHead = 0
   private let maxConcurrentLookups = 4
 
   init(
@@ -116,6 +118,13 @@ final class ImageDiskCache: @unchecked Sendable {
   /// off-main without waiting on the main run loop.
   func lookupAsync(_ url: URL, completion: @escaping (CachedEntry?) -> Void) {
     lock.lock()
+    // A decoded image can leave memory before its encoded bytes reach disk.
+    // Wait for that URL's write without occupying a lookup slot.
+    if pendingWrites[url.absoluteString] != nil {
+      lock.unlock()
+      io.async { self.lookupAsync(url, completion: completion) }
+      return
+    }
     pendingLookups.append((url, completion))
     lock.unlock()
     drainLookups()
@@ -124,11 +133,21 @@ final class ImageDiskCache: @unchecked Sendable {
   private func drainLookups() {
     while true {
       lock.lock()
-      guard activeLookups < maxConcurrentLookups, !pendingLookups.isEmpty else {
+      guard activeLookups < maxConcurrentLookups, lookupHead < pendingLookups.count else {
         lock.unlock()
         return
       }
-      let (url, completion) = pendingLookups.removeFirst()
+      // Only slots strictly before the head have been cleared.
+      let (url, completion) = pendingLookups[lookupHead]!
+      pendingLookups[lookupHead] = nil
+      lookupHead += 1
+      if lookupHead == pendingLookups.count {
+        pendingLookups.removeAll(keepingCapacity: true)
+        lookupHead = 0
+      } else if lookupHead >= 64 && lookupHead * 2 >= pendingLookups.count {
+        pendingLookups.removeFirst(lookupHead)
+        lookupHead = 0
+      }
       activeLookups += 1
       lock.unlock()
       lookupQueue.async { [weak self] in
@@ -147,7 +166,7 @@ final class ImageDiskCache: @unchecked Sendable {
   }
 
   func lookup(_ url: URL) -> CachedEntry? {
-    readEntry(url, deferTouch: false)
+    io.sync { readEntry(url, deferTouch: false) }
   }
 
   private func readEntry(_ url: URL, deferTouch: Bool) -> CachedEntry? {
@@ -217,10 +236,20 @@ final class ImageDiskCache: @unchecked Sendable {
       let meta = Self.parseMeta(
         url: url.absoluteString, headers: headers, byteLen: data.count, nowWallMs: nowWallMs)
     else { return }
-    let target = entryURL(for: url.absoluteString)
+    enqueueWrite(meta, data)
+  }
+
+  private func enqueueWrite(_ meta: EntryMeta, _ data: Data) {
+    lock.lock()
+    pendingWrites[meta.url, default: 0] += 1
     io.async { [self] in
-      writeAtomic(target: target, meta: meta, body: data)
+      writeAtomic(target: entryURL(for: meta.url), meta: meta, body: data)
+      lock.lock()
+      pendingWrites[meta.url]? -= 1
+      if pendingWrites[meta.url] == 0 { pendingWrites.removeValue(forKey: meta.url) }
+      lock.unlock()
     }
+    lock.unlock()
   }
 
   func storeSync(
@@ -240,7 +269,6 @@ final class ImageDiskCache: @unchecked Sendable {
     nowWallMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
   ) {
     let headers = Self.extractHeaders(response)
-    let target = entryURL(for: url.absoluteString)
     guard
       let merged = Self.parseMeta(
         url: url.absoluteString,
@@ -249,12 +277,10 @@ final class ImageDiskCache: @unchecked Sendable {
         nowWallMs: nowWallMs,
         prior: existing.meta)
     else {
-      io.async { try? FileManager.default.removeItem(at: target) }
+      remove(url)
       return
     }
-    io.async { [self] in
-      writeAtomic(target: target, meta: merged, body: existing.data)
-    }
+    enqueueWrite(merged, existing.data)
   }
 
   func remove(_ url: URL) {
@@ -331,10 +357,25 @@ final class ImageDiskCache: @unchecked Sendable {
     }
   }
 
+  private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
   private func entryURL(for urlString: String) -> URL {
-    let digest = SHA256.hash(data: Data(urlString.utf8))
-    let hex = digest.map { String(format: "%02x", $0) }.joined()
-    return dir.appendingPathComponent("\(hex).exic")
+    var copy = urlString
+    let digest = copy.withUTF8 { SHA256.hash(data: UnsafeRawBufferPointer($0)) }
+    let filename = String(unsafeUninitializedCapacity: 69) { out in
+      var i = 0
+      for b in digest {
+        out[i] = Self.hexDigits[Int(b >> 4)]
+        out[i + 1] = Self.hexDigits[Int(b & 0x0F)]
+        i += 2
+      }
+      for byte in ".exic".utf8 {
+        out[i] = byte
+        i += 1
+      }
+      return i
+    }
+    return dir.appendingPathComponent(filename, isDirectory: false)
   }
 
   static func sanitizePartition(_ raw: String) -> String {
@@ -350,15 +391,62 @@ final class ImageDiskCache: @unchecked Sendable {
     return fields.map { (String(describing: $0.key), String(describing: $0.value)) }
   }
 
+  private typealias Bytes = UnsafeBufferPointer<UInt8>.SubSequence
+
+  private static func trimmed(_ bytes: Bytes, quotes: Bool = false) -> Bytes {
+    func skip(_ b: UInt8) -> Bool { b == 32 || b == 9 || (quotes && b == 34) }
+    var part = bytes
+    while let first = part.first, skip(first) { part.removeFirst() }
+    while let last = part.last, skip(last) { part.removeLast() }
+    return part
+  }
+
+  private static func matches(_ bytes: Bytes, _ lower: StaticString) -> Bool {
+    guard bytes.count == lower.utf8CodeUnitCount else { return false }
+    return lower.withUTF8Buffer { name in
+      bytes.elementsEqual(name) { b, expected in
+        (65...90).contains(b) ? b + 32 == expected : b == expected
+      }
+    }
+  }
+
+  private static func nextPart(_ bytes: inout Bytes) -> Bytes? {
+    guard !bytes.isEmpty else { return nil }
+    let end = bytes.firstIndex(of: UInt8(ascii: ",")) ?? bytes.endIndex
+    let part = bytes[..<end]
+    bytes = bytes[end...].dropFirst()
+    return part
+  }
+
+  static func noStore(_ response: HTTPURLResponse) -> Bool {
+    guard var value = response.value(forHTTPHeaderField: "Cache-Control") else { return false }
+    return value.withUTF8 { noStore($0[...]) }
+  }
+
+  private static func noStore(_ bytes: Bytes) -> Bool {
+    var parts = bytes
+    while let part = nextPart(&parts) {
+      if matches(trimmed(part), "no-store") { return true }
+    }
+    return false
+  }
+
+  private static func deltaMs(_ bytes: Bytes) -> Int64? {
+    guard !bytes.isEmpty else { return nil }
+    var seconds: UInt64 = 0
+    for b in bytes {
+      guard (48...57).contains(b) else { return nil }
+      // Continue validating the digits after saturation.
+      if seconds <= UInt64(Int64.max) / 1000 { seconds = seconds * 10 + UInt64(b - 48) }
+    }
+    return saturatingSecondsToMs(seconds)
+  }
+
   static func parseMeta(
-    url: String,
-    headers: [(String, String)],
-    byteLen: Int,
-    nowWallMs: Int64,
+    url: String, headers: [(String, String)], byteLen: Int, nowWallMs: Int64,
     prior: EntryMeta? = nil
   ) -> EntryMeta? {
     var hasCacheControl = false
-    var noStore = false
     var ccNoCache = false
     var ccMustRevalidate = false
     var ccImmutable = false
@@ -369,105 +457,80 @@ final class ImageDiskCache: @unchecked Sendable {
     var lastModified = prior?.lastModified
 
     for (rawName, rawVal) in headers {
-      let k = rawName.lowercased()
-      if k == "vary" {
-        for tok in rawVal.split(separator: ",") {
-          let t = tok.trimmingCharacters(in: .whitespaces).lowercased()
-          if t == "*" || t == "authorization" || t == "cookie" {
-            return nil
-          }
-        }
-      } else if k == "cache-control" {
-        hasCacheControl = true
-        for part in rawVal.split(separator: ",") {
-          let d = part.trimmingCharacters(in: .whitespaces)
-          let dl = d.lowercased()
-          if dl == "no-store" {
-            noStore = true
-          } else if dl == "no-cache" {
-            ccNoCache = true
-          } else if dl == "must-revalidate" {
-            ccMustRevalidate = true
-          } else if dl == "immutable" {
-            ccImmutable = true
-          } else if let eq = d.firstIndex(of: "=") {
-            let dk = d[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            let dv = d[d.index(after: eq)...].trimmingCharacters(
-              in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"")))
-            if dk == "no-cache" {
-              ccNoCache = true
-            } else if let ms = parseDeltaSecondsMs(dv) {
-              if dk == "max-age" {
-                ccMaxAgeMs = ms
-              } else if dk == "stale-while-revalidate" {
-                ccSwrMs = ms
+      var name = rawName
+      var value = rawVal
+      let accepted = name.withUTF8 { key in
+        value.withUTF8 { bytes in
+          if matches(key[...], "vary") {
+            var parts = bytes[...]
+            while let part = nextPart(&parts) {
+              let field = trimmed(part)
+              if matches(field, "*") || matches(field, "authorization") || matches(field, "cookie")
+              {
+                return false
+              }
+            }
+          } else if matches(key[...], "cache-control") {
+            if noStore(bytes[...]) { return false }
+            hasCacheControl = true
+            var parts = bytes[...]
+            while let part = nextPart(&parts) {
+              let eq = part.firstIndex(of: UInt8(ascii: "=")) ?? part.endIndex
+              let directive = trimmed(part[..<eq])
+              if matches(directive, "no-cache") {
+                ccNoCache = true
+              } else if eq == part.endIndex {
+                if matches(directive, "must-revalidate") { ccMustRevalidate = true }
+                if matches(directive, "immutable") { ccImmutable = true }
+              } else if let ms = deltaMs(trimmed(part[(eq + 1)...], quotes: true)) {
+                if matches(directive, "max-age") { ccMaxAgeMs = ms }
+                if matches(directive, "stale-while-revalidate") { ccSwrMs = ms }
+              }
+            }
+          } else if matches(key[...], "age") {
+            if let ms = deltaMs(trimmed(bytes[...])) { ageMs = ms }
+          } else {
+            let tag = matches(key[...], "etag")
+            if tag || matches(key[...], "last-modified") {
+              let part = trimmed(bytes[...])
+              if !part.isEmpty {
+                let text =
+                  part.count == bytes.count ? rawVal : String(decoding: part, as: UTF8.self)
+                if tag { etag = text } else { lastModified = text }
               }
             }
           }
+          return true
         }
-      } else if k == "age" {
-        if let ms = parseDeltaSecondsMs(rawVal.trimmingCharacters(in: .whitespaces)) {
-          ageMs = ms
-        }
-      } else if k == "etag" {
-        let t = rawVal.trimmingCharacters(in: .whitespaces)
-        if !t.isEmpty { etag = t }
-      } else if k == "last-modified" {
-        let t = rawVal.trimmingCharacters(in: .whitespaces)
-        if !t.isEmpty { lastModified = t }
       }
+      if !accepted { return nil }
     }
-    if noStore { return nil }
-    // RFC 9111 §4.3.4: a 304 response replaces supplied header fields and preserves omitted ones.
-    let noCache: Bool
-    let mustRevalidate: Bool
-    let immutable: Bool
-    let policyMaxAgeMs: Int64
-    let policySwrMs: Int64
+    // A 304 replaces supplied fields and preserves omitted ones (RFC 9111 §4.3.4).
     if let prior, !hasCacheControl {
-      noCache = prior.noCache
-      mustRevalidate = prior.mustRevalidate
-      immutable = prior.immutable
-      policyMaxAgeMs = prior.policyMaxAgeMs
-      policySwrMs = prior.policySwrMs
-    } else {
-      noCache = ccNoCache
-      mustRevalidate = ccMustRevalidate
-      immutable = ccImmutable
-      policyMaxAgeMs = ccMaxAgeMs
-      policySwrMs = ccSwrMs
+      ccNoCache = prior.noCache
+      ccMustRevalidate = prior.mustRevalidate
+      ccImmutable = prior.immutable
+      ccMaxAgeMs = prior.policyMaxAgeMs
+      ccSwrMs = prior.policySwrMs
     }
-    let effectiveMaxAge = saturatingSub(policyMaxAgeMs, ageMs)
-    let staleRemaining: Int64
-    let effectiveSwr: Int64
-    if mustRevalidate || noCache || policySwrMs == 0 {
-      staleRemaining = 0
-      effectiveSwr = 0
-    } else {
-      let staleTotal = saturatingAdd(policyMaxAgeMs, policySwrMs)
-      staleRemaining = saturatingSub(staleTotal, ageMs)
-      effectiveSwr = saturatingSub(staleRemaining, effectiveMaxAge)
-    }
+    let effectiveMaxAge = saturatingSub(ccMaxAgeMs, ageMs)
+    let staleRemaining =
+      ccMustRevalidate || ccNoCache || ccSwrMs == 0
+      ? 0 : saturatingSub(saturatingAdd(ccMaxAgeMs, ccSwrMs), ageMs)
     return EntryMeta(
       url: url,
       etag: etag,
       lastModified: lastModified,
       storedAtWallMs: nowWallMs,
       maxAgeMs: effectiveMaxAge,
-      swrMs: effectiveSwr,
-      mustRevalidate: mustRevalidate,
-      noCache: noCache,
-      immutable: immutable,
+      swrMs: saturatingSub(staleRemaining, effectiveMaxAge),
+      mustRevalidate: ccMustRevalidate,
+      noCache: ccNoCache,
+      immutable: ccImmutable,
       byteLen: byteLen,
-      policyMaxAgeMs: policyMaxAgeMs,
-      policySwrMs: policySwrMs,
+      policyMaxAgeMs: ccMaxAgeMs,
+      policySwrMs: ccSwrMs,
       staleRemainingMs: staleRemaining)
-  }
-
-  private static func parseDeltaSecondsMs(_ s: String) -> Int64? {
-    guard !s.isEmpty, s.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
-    guard let secs = UInt64(s) else { return Int64.max }
-    return saturatingSecondsToMs(secs)
   }
 
   private static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
@@ -513,67 +576,40 @@ final class ImageDiskCache: @unchecked Sendable {
 
   // Only a bundle lookup can fall back to a named UIKit asset.
   static func decodeAsset(_ name: String, appFile: Bool, bucket: Int) throws -> LoadedImage? {
-    func decode(_ source: CGImageSource?) throws -> LoadedImage {
-      let (cg, natural) = try decodeImage(source) {
+    func decode(_ source: CGImageSource?, scale: CGFloat = 1) throws -> LoadedImage {
+      let (cg, size) = try decodeImage(source) {
         min(CGFloat(bucket), max($0.width, $0.height))
       }
+      let natural = CGSize(width: size.width / scale, height: size.height / scale)
       return LoadedImage(cg, natural: natural, mode: .automatic)
     }
-    if appFile { return try decode(appImageSource(name)) }
+    if appFile {
+      let files = ImagePixels.AppFiles(home: NSHomeDirectory(), mac: nil)
+      return try decode(files.source(name))
+    }
+    if let source = try imageDataURL(name, limit: encodedLimit) { return try decode(source) }
+    // A computed source can supply a scheme absent from the plan.
+    let scheme = name.utf8.drop(while: { $0 == UInt8(ascii: " ") }).prefix(5)
+    if String(decoding: scheme, as: UTF8.self).lowercased() == "data:" {
+      throw URLError(.unsupportedURL)
+    }
+    if name.suffix(4).lowercased() == ".svg" {
+      for (suffix, scale) in [(".3x.png", 3), (".png", 1)] {
+        if let url = Bundle.main.url(
+          forResource: "ExactImages/\(name)\(suffix)", withExtension: nil)
+        {
+          return try decode(CGImageSourceCreateWithURL(url as CFURL, nil), scale: CGFloat(scale))
+        }
+      }
+    }
     guard let url = Bundle.main.url(forResource: name, withExtension: nil) else { return nil }
     return try? decode(CGImageSourceCreateWithURL(url as CFURL, nil))
-  }
-
-  // The host can preview its own files (LLP 1069.002 D7). Paths are literal filesystem
-  // components. Split on bytes so a combining mark cannot hide a separator.
-  private static func appImageSource(_ name: String) throws -> CGImageSource? {
-    let parts = name.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-      .map { String(decoding: $0, as: UTF8.self) }
-    guard parts.count >= 3, parts[0] == "app:",
-      !name.utf8.contains(0), !name.utf8.contains(UInt8(ascii: "\\")),
-      !name.utf8.contains(UInt8(ascii: "%")),
-      parts.dropFirst(2).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
-    else { throw CocoaError(.fileReadInvalidFileName) }
-
-    // Resolve the system's /var alias before opening anything inside the container.
-    guard let container = realpath(NSHomeDirectory(), nil) else {
-      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-    }
-    defer { free(container) }
-    let home = String(cString: container)
-    let root: String
-    switch parts[1] {
-    case "data": root = home + "/Library/Application Support/data/"
-    case "cache": root = home + "/Library/Caches/cache/"
-    case "tmp": root = home + "/tmp/"
-    default: throw CocoaError(.fileReadInvalidFileName)
-    }
-    let path = root + parts.dropFirst(2).joined(separator: "/")
-    guard let resolved = realpath(path, nil) else {
-      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-    }
-    defer { free(resolved) }
-    guard String(cString: resolved).utf8.starts(with: root.utf8) else {
-      throw CocoaError(.fileReadNoPermission)
-    }
-    // A component can change after realpath. Refuse links throughout the open and pass
-    // ImageIO bytes from that descriptor so it never reopens a mutable path.
-    let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
-    guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? file.close() }
-    var info = stat()
-    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-      info.st_size > 0, info.st_size <= encodedLimit,
-      let data = try file.read(upToCount: Int(info.st_size)), data.count == Int(info.st_size)
-    else { throw CocoaError(.fileReadCorruptFile) }
-    return CGImageSourceCreateWithData(data as CFData, nil)
   }
 
   static func decodeRemote(_ data: Data, pixels: CGSize, fit: UInt32, scale: CGFloat) throws
     -> LoadedImage
   {
-    let (cg, natural) = try ImagePixels.decode(data, pixels: pixels, fit: fit)
+    let (cg, natural) = try ImagePixels.decode(ImagePixels.source(data), pixels: pixels, fit: fit)
     if fit == 4 {
       let safeScale = (scale.isFinite && scale > 0) ? scale : 1.0
       let boxW = max(1, pixels.width.isFinite ? pixels.width : 1)
@@ -614,43 +650,31 @@ final class ImageDiskCache: @unchecked Sendable {
   }
 
   static func decodeExic(_ raw: Data) -> CachedEntry? {
-    guard raw.count >= 10,
-      raw[0] == 0x45, raw[1] == 0x58, raw[2] == 0x49, raw[3] == 0x43
+    guard raw.count >= 10, raw.starts(with: "EXIC".utf8) else { return nil }
+    let length = raw.withUnsafeBytes { bytes -> Int in
+      guard bytes.loadUnaligned(fromByteOffset: 4, as: UInt16.self).littleEndian == 1 else {
+        return 0
+      }
+      return Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 6, as: UInt32.self)))
+    }
+    guard length > 0, length <= raw.count - 10,
+      let text = String(data: raw.dropFirst(10).prefix(length), encoding: .utf8)
     else { return nil }
-    let ver = UInt16(raw[4]) | (UInt16(raw[5]) << 8)
-    guard ver == 1 else { return nil }
-    let metaLen =
-      Int(raw[6]) | (Int(raw[7]) << 8) | (Int(raw[8]) << 16) | (Int(raw[9]) << 24)
-    guard metaLen > 0, 10 + metaLen <= raw.count else { return nil }
-    let metaData = raw.subdata(in: 10..<(10 + metaLen))
-    guard let metaStr = String(data: metaData, encoding: .utf8) else { return nil }
-    let lines = metaStr.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    guard lines.count >= 7, lines[6].count >= 3,
-      let storedAt = Int64(lines[3]),
-      let maxAge = Int64(lines[4]),
-      let swr = Int64(lines[5])
+    let lines = text.split(separator: "\n", maxSplits: 10, omittingEmptySubsequences: false)
+    guard lines.count >= 7, lines[6].utf8.count == 3,
+      let storedAt = Int64(lines[3]), let maxAge = Int64(lines[4]), let swr = Int64(lines[5])
     else { return nil }
-    let body = raw.subdata(in: (10 + metaLen)..<raw.count)
-    let flags = Array(lines[6])
-    let clampedMaxAge = max(0, maxAge)
-    let clampedSwr = max(0, swr)
-    let policyMaxAge = lines.count >= 8 ? max(0, Int64(lines[7]) ?? clampedMaxAge) : clampedMaxAge
-    let policySwr = lines.count >= 9 ? max(0, Int64(lines[8]) ?? clampedSwr) : clampedSwr
-    let staleRemaining = lines.count >= 10 ? Int64(lines[9]).map { max(0, $0) } : nil
+    let flags = Array(lines[6].utf8)
+    guard flags.allSatisfy({ $0 == 48 || $0 == 49 }) else { return nil }
+    let body = raw.dropFirst(10 + length)
     let meta = EntryMeta(
-      url: lines[0],
-      etag: lines[1].isEmpty ? nil : lines[1],
-      lastModified: lines[2].isEmpty ? nil : lines[2],
-      storedAtWallMs: storedAt,
-      maxAgeMs: clampedMaxAge,
-      swrMs: clampedSwr,
-      mustRevalidate: flags[0] == "1",
-      noCache: flags[1] == "1",
-      immutable: flags[2] == "1",
-      byteLen: body.count,
-      policyMaxAgeMs: policyMaxAge,
-      policySwrMs: policySwr,
-      staleRemainingMs: staleRemaining)
+      url: String(lines[0]), etag: lines[1].isEmpty ? nil : String(lines[1]),
+      lastModified: lines[2].isEmpty ? nil : String(lines[2]),
+      storedAtWallMs: storedAt, maxAgeMs: maxAge, swrMs: swr,
+      mustRevalidate: flags[0] == 49, noCache: flags[1] == 49, immutable: flags[2] == 49,
+      byteLen: body.count, policyMaxAgeMs: lines.count > 7 ? Int64(lines[7]) : nil,
+      policySwrMs: lines.count > 8 ? Int64(lines[8]) : nil,
+      staleRemainingMs: lines.count > 9 ? Int64(lines[9]) : nil)
     return CachedEntry(meta: meta, data: body)
   }
 }

@@ -138,9 +138,9 @@ component App
           text "Add"
         link href="/about" testId="about"
           text "About"
-        if current.name == "about" and current.name != "home"
+        if current.name == "about" && current.name != "home"
           text "Unreachable" testId="and-dead"
-        if current.name == "home" and count == 1
+        if current.name == "home" && count == 1
           text "Live state" testId="and-live"
       else
         text "About" testId="route-name"
@@ -226,7 +226,7 @@ fn helper_publications() {
 }
 // A changing structural guard uses the transaction; the scalar counter stands alone.
 fn scalar_source() -> String {
-    let state_guard = "        if current.name == \"home\" and count == 1\n          text \"Live state\" testId=\"and-live\"\n";
+    let state_guard = "        if current.name == \"home\" && count == 1\n          text \"Live state\" testId=\"and-live\"\n";
     assert_eq!(SCALAR.matches(state_guard).count(), 1);
     SCALAR.replace(state_guard, "")
 }

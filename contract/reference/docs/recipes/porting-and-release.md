@@ -1,8 +1,9 @@
 # Recipe: porting an app, a release build, splitting the work
 
-**Name the app in `app.json` before the first build:** set `app.id` and `app.name`
-to the target bundle identifier and display name. Changing the bundle id makes the
-next native build cold and leaves the old app installed on simulators or devices.
+Before the first build, set `app.id` and `app.name` in `app.json`.
+To keep existing store listings, set `host.ios.bundleId` and
+`host.android.applicationId` to the registered identifiers. A new identifier
+leaves the old app installed on simulators or devices.
 Check target admission for each platform you ship with `exact check web`,
 `exact check ios`, `exact check macos`, and `exact check android`.
 
@@ -17,8 +18,8 @@ use per-app dead-stripped catalogue linking on macOS with Xcode (or a configured
 `EXACT_REMOTE_IOS_HOST`), and emit `PrivacyInfo.xcprivacy` and a sidecar symbol
 archive (`exact symbolicate <fault.json> --symbols <archive.json>`). For
 development-flavor simulator or device bundles, `exact build ios --sdk simulator`
-or `exact build ios --sdk device` stamps a prebuilt host (`--unsigned` when
-codesigning is unavailable; [mobile builds](mobile-build.md)). On macOS,
+or `exact build ios --sdk device --unsigned` stamps a prebuilt host.
+[Sign the device build externally](../../../../modules/AUTHORING.md#sign-a-development-build-for-your-iphone). On macOS,
 `exact build macos --release [--dmg] [--sign-identity <id>]` produces a native
 AppKit `.app` bundle (and optional `.dmg`). On the web, `exact build web --release`
 or `exact --static-web build . --out dist` publishes the static bundle.

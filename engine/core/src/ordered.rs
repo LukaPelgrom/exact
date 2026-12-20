@@ -4,7 +4,7 @@
 //! O(log n) keys; a range from a key visits O(log n + k) nodes. The tree is an AVL tree,
 //! so its height stays under 1.45 log2(n + 2).
 use alloc::{rc::Rc, vec::Vec};
-use core::{borrow::Borrow, cmp::Ordering};
+use core::{borrow::Borrow, cmp::Ordering, ops::ControlFlow};
 
 type Link<K, V> = Option<Rc<Node<K, V>>>;
 
@@ -84,7 +84,9 @@ impl<K, V> Ordered<K, V> {
 
     /// Every entry, in key order.
     pub fn iter(&self) -> Iter<'_, K, V> {
-        let mut iter = Iter { stack: Vec::new() };
+        let mut iter = Iter {
+            stack: Vec::with_capacity(usize::from(height(&self.root))),
+        };
         iter.descend(&self.root);
         iter
     }
@@ -98,6 +100,9 @@ impl<K, V> Ordered<K, V> {
         let mut link = &self.root;
         while let Some(node) = link {
             if node.key.borrow() >= from {
+                if stack.is_empty() {
+                    stack.reserve(usize::from(node.height));
+                }
                 stack.push(&**node);
                 link = &node.left;
             } else {
@@ -105,6 +110,47 @@ impl<K, V> Ordered<K, V> {
             }
         }
         Iter { stack }
+    }
+
+    /// Visit every entry in key order without allocating an iterator stack.
+    pub fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        fn walk<K, V>(link: &Link<K, V>, f: &mut impl FnMut(&K, &V)) {
+            if let Some(node) = link {
+                walk(&node.left, f);
+                f(&node.key, &node.value);
+                walk(&node.right, f);
+            }
+        }
+        walk(&self.root, &mut f);
+    }
+
+    /// Visit entries with keys at or after `from` in key order without allocating an iterator stack.
+    pub(crate) fn for_each_from<Q: Ord + ?Sized>(
+        &self,
+        from: &Q,
+        mut f: impl FnMut(&K, &V) -> ControlFlow<()>,
+    ) where
+        K: Borrow<Q>,
+    {
+        fn walk<K, V, Q: Ord + ?Sized>(
+            link: &Link<K, V>,
+            from: &Q,
+            f: &mut impl FnMut(&K, &V) -> ControlFlow<()>,
+        ) -> ControlFlow<()>
+        where
+            K: Borrow<Q>,
+        {
+            let Some(node) = link else {
+                return ControlFlow::Continue(());
+            };
+            if node.key.borrow() < from {
+                return walk(&node.right, from, f);
+            }
+            walk(&node.left, from, f)?;
+            f(&node.key, &node.value)?;
+            walk(&node.right, from, f)
+        }
+        let _ = walk(&self.root, from, &mut f);
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
@@ -130,11 +176,7 @@ impl<K, V> Ordered<K, V> {
 
     /// Whether two maps share their root: a copy no write has changed.
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        match (&self.root, &other.root) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
+        self.root.as_ref().map(Rc::as_ptr) == other.root.as_ref().map(Rc::as_ptr)
     }
 }
 
@@ -151,12 +193,9 @@ impl<K: Ord + Clone, V: Clone> Ordered<K, V> {
     where
         K: Borrow<Q>,
     {
-        if !self.contains_key(key) {
-            return false;
-        }
-        remove(&mut self.root, key);
-        self.len -= 1;
-        true
+        let removed = remove_if_present(&mut self.root, key);
+        self.len -= usize::from(removed);
+        removed
     }
 }
 
@@ -165,25 +204,25 @@ fn fix<K, V>(node: &mut Node<K, V>) {
 }
 
 fn rotate_right<K: Clone, V: Clone>(root: &mut Rc<Node<K, V>>) {
-    let mut left = Rc::make_mut(root).left.take().expect("a left child");
     let node = Rc::make_mut(root);
+    let mut left = node.left.take().expect("a left child");
     node.left = Rc::make_mut(&mut left).right.take();
     fix(node);
     let old = core::mem::replace(root, left);
-    let node = Rc::make_mut(root);
-    node.right = Some(old);
-    fix(node);
+    let new_root = Rc::get_mut(root).expect("unique rotated child");
+    new_root.right = Some(old);
+    fix(new_root);
 }
 
 fn rotate_left<K: Clone, V: Clone>(root: &mut Rc<Node<K, V>>) {
-    let mut right = Rc::make_mut(root).right.take().expect("a right child");
     let node = Rc::make_mut(root);
+    let mut right = node.right.take().expect("a right child");
     node.right = Rc::make_mut(&mut right).left.take();
     fix(node);
     let old = core::mem::replace(root, right);
-    let node = Rc::make_mut(root);
-    node.left = Some(old);
-    fix(node);
+    let new_root = Rc::get_mut(root).expect("unique rotated child");
+    new_root.left = Some(old);
+    fix(new_root);
 }
 
 fn balance<K: Clone, V: Clone>(root: &mut Rc<Node<K, V>>) {
@@ -231,43 +270,83 @@ fn insert<K: Ord + Clone, V: Clone>(link: &mut Link<K, V>, key: K, value: V) -> 
     added
 }
 
-/// Remove `key`, which the tree holds.
-fn remove<K: Ord + Clone, V: Clone, Q: Ord + ?Sized>(link: &mut Link<K, V>, key: &Q)
+fn join_children<K: Clone, V: Clone>(left: Link<K, V>, right: Link<K, V>) -> Link<K, V> {
+    match (left, right) {
+        (None, None) => None,
+        (Some(child), None) | (None, Some(child)) => Some(child),
+        (Some(left), Some(right)) => {
+            let mut right = Some(right);
+            let (key, value) = take_min(&mut right);
+            let mut root = Rc::new(Node {
+                key,
+                value,
+                height: 0,
+                left: Some(left),
+                right,
+            });
+            balance(&mut root);
+            Some(root)
+        }
+    }
+}
+
+/// Remove `key` from a shared subtree in a single pass, returning `None` (with zero copies)
+/// when `key` is absent.
+fn remove_shared<K: Ord + Clone, V: Clone, Q: Ord + ?Sized>(
+    link: &Link<K, V>,
+    key: &Q,
+) -> Option<Link<K, V>>
 where
     K: Borrow<Q>,
 {
-    let root = link.as_mut().expect("a present key");
-    match key.cmp(root.key.borrow()) {
-        Ordering::Less => {
-            remove(&mut Rc::make_mut(root).left, key);
-            balance(root);
-        }
-        Ordering::Greater => {
-            remove(&mut Rc::make_mut(root).right, key);
-            balance(root);
-        }
+    let node = link.as_ref()?;
+    let (left, right) = match key.cmp(node.key.borrow()) {
+        Ordering::Less => (remove_shared(&node.left, key)?, node.right.clone()),
+        Ordering::Greater => (node.left.clone(), remove_shared(&node.right, key)?),
+        Ordering::Equal => return Some(join_children(node.left.clone(), node.right.clone())),
+    };
+    let mut root = Rc::new(Node {
+        key: node.key.clone(),
+        value: node.value.clone(),
+        height: 0,
+        left,
+        right,
+    });
+    balance(&mut root);
+    Some(Some(root))
+}
+
+/// Remove `key` in a single pass, copying nothing when `key` is absent.
+fn remove_if_present<K: Ord + Clone, V: Clone, Q: Ord + ?Sized>(
+    link: &mut Link<K, V>,
+    key: &Q,
+) -> bool
+where
+    K: Borrow<Q>,
+{
+    let Some(root) = link.as_mut() else {
+        return false;
+    };
+    let Some(node) = Rc::get_mut(root) else {
+        let Some(next) = remove_shared(link, key) else {
+            return false;
+        };
+        *link = next;
+        return true;
+    };
+    let child = match key.cmp(node.key.borrow()) {
+        Ordering::Less => &mut node.left,
+        Ordering::Greater => &mut node.right,
         Ordering::Equal => {
-            let node = link.take().expect("a present key");
-            let Node { left, right, .. } = Rc::try_unwrap(node).unwrap_or_else(|n| (*n).clone());
-            *link = match (left, right) {
-                (None, None) => None,
-                (Some(child), None) | (None, Some(child)) => Some(child),
-                (Some(left), Some(right)) => {
-                    let mut right = Some(right);
-                    let (key, value) = take_min(&mut right);
-                    let mut root = Rc::new(Node {
-                        key,
-                        value,
-                        height: 0,
-                        left: Some(left),
-                        right,
-                    });
-                    balance(&mut root);
-                    Some(root)
-                }
-            };
+            *link = join_children(node.left.take(), node.right.take());
+            return true;
         }
+    };
+    let removed = remove_if_present(child, key);
+    if removed {
+        balance(root);
     }
+    removed
 }
 
 /// Remove the least entry of a nonempty subtree and return it.
@@ -309,87 +388,5 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 #[cfg(test)]
-mod tests {
-    extern crate std;
-    use super::*;
-    use alloc::collections::BTreeMap;
-
-    fn balanced<K, V>(link: &Link<K, V>) -> u8 {
-        let Some(node) = link else { return 0 };
-        let (l, r) = (balanced(&node.left), balanced(&node.right));
-        assert!(l.abs_diff(r) <= 1, "an unbalanced node");
-        assert_eq!(node.height, 1 + l.max(r), "a stale height");
-        node.height
-    }
-
-    /// Each operation agrees with an ordered map, and a copy taken before it is unchanged.
-    #[test]
-    fn agrees_with_an_ordered_map_and_copies_stand() {
-        let (mut map, mut model) = (Ordered::default(), BTreeMap::new());
-        let mut snapshots = Vec::new();
-        let mut seed = 7u64;
-        for step in 0..4_000u32 {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let key = (seed >> 33) % 512;
-            if seed >> 63 == 0 {
-                assert_eq!(map.insert(key, step), model.insert(key, step).is_none());
-            } else {
-                assert_eq!(map.remove(&key), model.remove(&key).is_some());
-            }
-            if step % 400 == 0 {
-                snapshots.push((map.clone(), model.clone()));
-            }
-            assert_eq!(map.len(), model.len());
-            balanced(&map.root);
-        }
-        for (map, model) in snapshots.iter().chain([&(map, model)]) {
-            let got: Vec<_> = map.iter().map(|(k, v)| (*k, *v)).collect();
-            let want: Vec<_> = model.iter().map(|(k, v)| (*k, *v)).collect();
-            assert_eq!(got, want);
-            for from in [0, 100, 511, 600] {
-                let got: Vec<_> = map.range_from(&from).map(|(k, _)| *k).collect();
-                let want: Vec<_> = model.range(from..).map(|(k, _)| *k).collect();
-                assert_eq!(got, want);
-            }
-        }
-    }
-
-    /// Cost law: each write to a copy makes at most height + 2 nodes (its path, the node
-    /// it adds and one a double rotation copies), at 1,000 and at 16,000 keys, and shares
-    /// every other node. The seed builds the copy over again, and
-    /// the same check refuses it.
-    #[test]
-    fn a_write_to_a_copy_copies_only_its_path() {
-        for seed in [false, true] {
-            let mut refused = 0;
-            for n in [1_000u64, 16_000] {
-                let mut map = Ordered::default();
-                for key in 0..n {
-                    map.insert(key * 2, ());
-                }
-                let before = map.clone();
-                let mut after = if seed {
-                    let mut rebuilt = Ordered::default();
-                    for (key, _) in before.iter() {
-                        rebuilt.insert(*key, ());
-                    }
-                    rebuilt
-                } else {
-                    before.clone()
-                };
-                after.insert(n + 1, ());
-                after.remove(&(n / 2 * 2));
-                let bound = 2 * (usize::from(height(&before.root)) + 2);
-                let made = after.copied_from(&before);
-                std::println!("{n} keys seed={seed}: {made} nodes made, bound {bound}");
-                if made > bound {
-                    refused += 1;
-                } else {
-                    assert_eq!(before.len() + 1 - 1, after.len());
-                }
-                assert!(before.contains_key(&(n / 2 * 2)), "the copy taken stands");
-            }
-            assert_eq!(refused, if seed { 2 } else { 0 }, "seed={seed}");
-        }
-    }
-}
+#[path = "ordered_tests.rs"]
+mod tests;

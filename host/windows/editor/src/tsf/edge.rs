@@ -1,41 +1,84 @@
 use exact_text_tables::{
-    bidi_class, grapheme_break_class, is_extended_pictographic, script, BidiClass::*,
-    GraphemeBreakClass, Script,
+    bidi_class, grapheme_break_class, indic_conjunct_break, is_extended_pictographic, script,
+    BidiClass::*,
+    GraphemeBreakClass,
+    IndicConjunctBreak::{Consonant, Linker},
+    Script::{Arabic, Cyrillic, Greek, Han, Hebrew, Hiragana, Katakana, Latin},
 };
 
-pub(super) fn letter_rtl(c: char) -> Option<bool> {
+// A precomposed Hangul syllable has bidi class L. A trailing jamo
+// can join it, so only cross a syllable that fills the grapheme.
+const HANGUL_SYLLABLES: std::ops::RangeInclusive<char> = '\u{ac00}'..='\u{d7a3}';
+
+// A digit resolves to L, EN or AN. All three have even levels
+// without overrides (UAX #9 W2, W7, I1 and I2). Its level can exceed
+// zero, so this step cannot establish the visual order of a selection.
+pub(super) fn step_rtl(mut chars: impl Iterator<Item = char>) -> Option<bool> {
+    let c = chars.next()?;
+    let digit = matches!(c, '0'..='9' | '٠'..='٩' | '۰'..='۹' | '０'..='９');
+    if digit || HANGUL_SYLLABLES.contains(&c) {
+        return chars.next().is_none().then_some(false);
+    }
+    cluster_rtl(c, chars)
+}
+
+fn cluster_rtl(c: char, chars: impl Iterator<Item = char>) -> Option<bool> {
+    if matches!(c, '\u{900}'..='\u{9ff}') && indic_conjunct_break(c) == Consonant {
+        let base_script = script(c);
+        // A Devanagari or Bengali vowel sign can paint before its base.
+        // Cross a consonant pair joined under UAX #29 GB9c as a unit.
+        let mut rest = chars.peekable();
+        let mut take = |test: fn(char) -> bool| {
+            rest.next_if(|&m| script(m) == base_script && test(m))
+                .is_some()
+        };
+        if take(|m| indic_conjunct_break(m) == Linker)
+            && !take(|m| indic_conjunct_break(m) == Consonant)
+        {
+            return None;
+        }
+        take(|m| matches!(m, '\u{93e}'..='\u{94c}' | '\u{9be}'..='\u{9cc}'));
+        take(|m| matches!(m, '\u{901}'..='\u{903}' | '\u{981}'..='\u{983}'));
+        return rest.next().is_none().then_some(false);
+    }
+    letter_rtl(c, chars)
+}
+
+// Nonspacing marks inherit the direction of the letter (UAX #9 W1).
+fn letter_rtl(c: char, mut chars: impl Iterator<Item = char>) -> Option<bool> {
     if !c.is_alphabetic() || grapheme_break_class(c) != GraphemeBreakClass::Other {
         return None;
     }
     match (bidi_class(c), script(c)) {
-        (
-            L,
-            Script::Latin
-            | Script::Greek
-            | Script::Cyrillic
-            | Script::Han
-            | Script::Hiragana
-            | Script::Katakana,
-        ) => Some(false),
-        (R | AL, Script::Hebrew | Script::Arabic) => Some(true),
+        (L, Latin | Greek | Cyrillic | Han | Hiragana | Katakana) => {
+            chars.all(|mark| bidi_class(mark) == NSM).then_some(false)
+        }
+        // Keep RTL marks to the pairs checked in both directions in LLP 1197 D2.
+        (R | AL, Hebrew | Arabic) => match (c, chars.next()) {
+            (_, None) => Some(true),
+            ('\u{5d0}'..='\u{5ea}', Some('\u{5b0}'..='\u{5bc}'))
+            | ('\u{621}'..='\u{63a}' | '\u{641}'..='\u{64a}', Some('\u{64b}'..='\u{652}')) => {
+                chars.next().is_none().then_some(true)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
 
 pub(super) fn base_letter(c: char) -> bool {
-    letter_rtl(c) == Some(false)
+    letter_rtl(c, std::iter::empty()) == Some(false)
 }
 
 // At either end of a level-zero paragraph, a neutral picture or space
-// resolves to L even next to an RTL run (UAX #9 N1, N2). A mark on a
-// left-to-right letter inherits its direction (W1).
+// resolves to L even next to an RTL run (UAX #9 N1, N2).
 pub(super) fn outer_grapheme(mut chars: impl Iterator<Item = char>) -> bool {
     let Some(base) = chars.next() else {
         return false;
     };
     let regional = |c| grapheme_break_class(c) == GraphemeBreakClass::RegionalIndicator;
     let picture = |c| is_extended_pictographic(c) && bidi_class(c) == ON;
-    if base == ' ' {
+    if base == ' ' || HANGUL_SYLLABLES.contains(&base) {
         chars.next().is_none()
     } else if regional(base) {
         chars.all(regional)
@@ -43,7 +86,7 @@ pub(super) fn outer_grapheme(mut chars: impl Iterator<Item = char>) -> bool {
         chars
             .all(|c| matches!(c, '\u{fe0f}' | '\u{200d}' | '\u{1f3fb}'..='\u{1f3ff}') || picture(c))
     } else {
-        base_letter(base) && chars.all(|c| bidi_class(c) == NSM)
+        cluster_rtl(base, chars) == Some(false)
     }
 }
 

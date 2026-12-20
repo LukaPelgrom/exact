@@ -4,7 +4,10 @@ const RUN: usize = 2 * CHUNK;
 
 /// Completed chunks are budgeted by the last accepted upload shape, not by age.
 #[derive(Default)]
-pub(super) struct Belt(BTreeMap<usize, Bucket>);
+pub(super) struct Belt {
+    standard: Bucket,
+    large: BTreeMap<usize, Bucket>,
+}
 
 #[derive(Default)]
 struct Bucket {
@@ -13,40 +16,73 @@ struct Bucket {
 }
 
 impl Belt {
+    fn bucket(&self, requested: usize) -> Option<&Bucket> {
+        if requested == CHUNK {
+            Some(&self.standard)
+        } else {
+            self.large.get(&requested)
+        }
+    }
+    fn bucket_mut(&mut self, requested: usize) -> Option<&mut Bucket> {
+        if requested == CHUNK {
+            Some(&mut self.standard)
+        } else {
+            self.large.get_mut(&requested)
+        }
+    }
     #[cfg(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions))]
     pub fn largest_request(&self) -> Option<usize> {
-        self.0.keys().next_back().copied()
+        self.large
+            .keys()
+            .next_back()
+            .copied()
+            .or_else(|| (self.standard.quota != 0).then_some(CHUNK))
     }
 
     pub fn submitted(&mut self, transfers: &mut Transfers) {
         if transfers.chunks.is_empty() {
             return;
         }
-        for bucket in self.0.values_mut() {
+        self.standard.quota = 0;
+        for bucket in self.large.values_mut() {
             bucket.quota = 0;
         }
-        for (size, used) in std::mem::take(&mut transfers.borrowed) {
+        let borrowed = std::mem::take(&mut transfers.borrowed_chunk);
+        for (size, used) in
+            std::iter::once((CHUNK, borrowed)).chain(transfers.borrowed_large.drain(..))
+        {
             if used != 0 {
-                let bucket = self.0.get_mut(&size).expect("borrowed bucket");
+                let bucket = self.bucket_mut(size).expect("borrowed bucket");
                 bucket.free.truncate(bucket.free.len() - used);
             }
         }
         for chunk in &transfers.chunks {
-            self.0.entry(chunk.requested).or_default().quota += 3;
+            if chunk.requested == CHUNK {
+                self.standard.quota += 3;
+            } else {
+                self.large.entry(chunk.requested).or_default().quota += 3;
+            }
         }
-        self.0.retain(|_, bucket| {
-            bucket.free.truncate(bucket.quota);
-            bucket.quota != 0
-        });
+        self.standard.free.truncate(self.standard.quota);
+        if !self.large.is_empty() {
+            self.large.retain(|_, bucket| {
+                bucket.free.truncate(bucket.quota);
+                bucket.quota != 0
+            });
+        }
     }
     #[cfg(debug_assertions)]
     pub fn idle_bytes(&self) -> u64 {
-        let chunks = self.0.values().flat_map(|b| &b.free);
+        let chunks = self
+            .standard
+            .free
+            .iter()
+            .chain(self.large.values().flat_map(|b| &b.free));
         chunks.map(|c| crate::memory::size(&*c.buffer)).sum()
     }
-    pub fn recycle(&mut self, chunks: Vec<Chunk>) {
-        for chunk in chunks {
-            if let Some(bucket) = self.0.get_mut(&chunk.requested)
+    pub fn recycle(&mut self, chunks: &mut Vec<Chunk>) {
+        for chunk in chunks.drain(..) {
+            if let Some(bucket) = self.bucket_mut(chunk.requested)
                 && bucket.free.len() < bucket.quota
             {
                 bucket.free.push(chunk);
@@ -143,7 +179,8 @@ impl PresentSnapshotReadback {
 pub(super) struct Transfers {
     pub chunks: Vec<Chunk>,
     cursor: usize,
-    borrowed: BTreeMap<usize, usize>,
+    borrowed_chunk: usize,
+    borrowed_large: Vec<(usize, usize)>,
     pub indirect_scratch: Vec<Obj<dyn MTLBuffer>>,
     pub indirect_cursor: usize,
     pub reads: Vec<PendingReadback>,
@@ -156,24 +193,28 @@ pub(super) struct Transfers {
     pub timestamps: Option<timestamps::Submission>,
 }
 
-#[derive(Default)]
-struct Blit<'a>(Option<ffi::Encoding<'a, dyn MTLBlitCommandEncoder>>);
+struct Blit<'a> {
+    enc: Option<ffi::Encoding<'a, dyn MTLBlitCommandEncoder>>,
+    scope: &'a ffi::EncoderScope<'a>,
+}
 
 impl<'a> Blit<'a> {
+    fn new(scope: &'a ffi::EncoderScope<'a>) -> Self {
+        Self { enc: None, scope }
+    }
     fn end(&mut self) {
-        if let Some(b) = self.0.take() {
+        if let Some(b) = self.enc.take() {
             b.end();
         }
     }
     fn get(
         &mut self,
-        scope: &'a ffi::EncoderScope<'a>,
         count: &mut MetalCounters,
     ) -> Result<&ProtocolObject<dyn MTLBlitCommandEncoder>, String> {
-        if self.0.is_none() {
-            self.0 = Some(
-                scope.open(
-                    scope
+        if self.enc.is_none() {
+            self.enc = Some(
+                self.scope.open(
+                    self.scope
                         .cmd
                         .blitCommandEncoder()
                         .ok_or("Metal blit encoder allocation failed")?,
@@ -181,7 +222,32 @@ impl<'a> Blit<'a> {
             );
             count.encoders_opened(1);
         }
-        Ok(self.0.as_deref().unwrap())
+        Ok(self.enc.as_deref().unwrap())
+    }
+    fn define(
+        &mut self,
+        discarded: &mut Vec<(u32, u32)>,
+        zeros: &ProtocolObject<dyn MTLBuffer>,
+        count: &mut MetalCounters,
+        tex_id: u32,
+        t: &TextureData,
+        mips: std::ops::Range<u32>,
+    ) -> Result<(), String> {
+        if discarded.is_empty() {
+            return Ok(());
+        }
+        for level in mips.start..mips.end.min(t.levels) {
+            if !discarded_remove(discarded, (tex_id, level)) {
+                continue;
+            }
+            if t.desc.samples != SampleCount::One {
+                self.end();
+                clear_multisample(self.scope, t, count)?;
+            } else {
+                clear_texture_mip(self.get(count)?, zeros, t, level);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -195,22 +261,51 @@ impl Transfers {
             .chain(self.reads.iter().map(|r| r.buffer()));
         buffers.map(|b| crate::memory::size(&**b)).sum()
     }
+    pub fn reset(&mut self) {
+        reset_vec(&mut self.chunks, 8, 4);
+        self.cursor = 0;
+        self.borrowed_chunk = 0;
+        reset_vec(&mut self.borrowed_large, 16, 0);
+        reset_vec(&mut self.indirect_scratch, 16, 0);
+        self.indirect_cursor = 0;
+        reset_vec(&mut self.reads, 16, 0);
+        #[cfg(exact_world_snapshot)]
+        reset_vec(&mut self.present_snapshots, 16, 0);
+        reset_vec(&mut self.skipped, 16, 0);
+        reset_vec(&mut self.acquired, 16, 0);
+        self.ticket = None;
+        reset_vec(&mut self.snapshots, 16, 0);
+        self.timestamps = None;
+    }
     fn reserve(
         &mut self,
-        device: &mut MetalDevice,
+        raw: &ProtocolObject<dyn MTLDevice>,
+        belt: &Belt,
+        count: &mut MetalCounters,
         len: usize,
         alignment: usize,
-    ) -> Result<(Obj<dyn MTLBuffer>, usize), String> {
+    ) -> Result<(usize, usize), String> {
         let requested = CHUNK.max(len);
         let start = self.cursor.next_multiple_of(alignment);
         if let Some(b) = self.chunks.last()
             && start + len <= b.buffer.length()
         {
             self.cursor = start + len;
-            return Ok((b.buffer.clone(), start));
+            return Ok((self.chunks.len() - 1, start));
         }
-        let used = self.borrowed.entry(requested).or_default();
-        let buf = device.belt.0.get(&requested).and_then(|bucket| {
+        let used = if requested == CHUNK {
+            &mut self.borrowed_chunk
+        } else if let Some(slot) = self
+            .borrowed_large
+            .iter_mut()
+            .find(|(s, _)| *s == requested)
+        {
+            &mut slot.1
+        } else {
+            self.borrowed_large.push((requested, 0));
+            &mut self.borrowed_large.last_mut().unwrap().1
+        };
+        let buf = belt.bucket(requested).and_then(|bucket| {
             let at = bucket.free.len().checked_sub(*used + 1)?;
             *used += 1;
             Some(bucket.free[at].clone())
@@ -218,17 +313,17 @@ impl Transfers {
         let buf = match buf {
             Some(buf) => buf,
             None => {
-                device.count.staging_allocations(1);
+                count.staging_allocations(1);
                 Chunk {
-                    buffer: shared(&device.raw, requested)?,
+                    buffer: shared(raw, requested)?,
                     requested,
                 }
             }
         };
         self.cursor = len;
-        let buffer = buf.buffer.clone();
+        let idx = self.chunks.len();
         self.chunks.push(buf);
-        Ok((buffer, 0))
+        Ok((idx, 0))
     }
     pub fn encode(
         &mut self,
@@ -240,15 +335,25 @@ impl Transfers {
         #[cfg(debug_assertions)]
         let initial_encoders = device.count.encoders_opened;
         let mut last_texture_writes = None;
-        let mut blit = Blit::default();
+        let mut blit = Blit::new(scope);
         // Committed with the frame: a frame that fails to encode leaves it.
-        let mut discarded = if device.discarded.is_empty() {
-            std::collections::BTreeSet::new()
-        } else {
-            device.discarded.clone()
-        };
-        let zeros = device.zeros.clone();
-        let mut surfaces = Vec::new();
+        let mut discarded = std::mem::take(&mut device.discarded_scratch);
+        discarded.clear();
+        discarded.extend_from_slice(&device.discarded);
+        macro_rules! define_mips {
+            ($id:expr, $t:expr, $mips:expr) => {
+                blit.define(
+                    &mut discarded,
+                    &device.zeros,
+                    &mut device.count,
+                    $id,
+                    $t,
+                    $mips,
+                )?
+            };
+        }
+        let mut first_surface = None;
+        let mut extra_surfaces = Vec::new();
         let mut picture = None;
         let mut iter = frame.commands.iter();
         while let Some(c) = iter.next() {
@@ -259,53 +364,25 @@ impl Transfers {
             match c {
                 Command::BeginRenderPass(pass) => {
                     if !discarded.is_empty() {
-                        for a in &pass.colors {
-                            if a.load == ColorLoad::Load {
-                                let vd = r.view_data(a.view.index);
-                                let t = r.texture(vd.texture);
-                                define(
-                                    &mut discarded,
-                                    vd.texture,
-                                    t,
-                                    vd.base_mip,
-                                    1,
-                                    &mut blit,
-                                    scope,
-                                    &zeros,
-                                    &mut device.count,
-                                )?;
-                            }
-                        }
-                        if let Some(a) = &pass.depth
-                            && matches!(a.load, DepthLoad::Load)
-                        {
-                            let vd = r.view_data(a.view.index);
+                        let loads = pass
+                            .colors
+                            .iter()
+                            .filter(|a| a.load == ColorLoad::Load)
+                            .map(|a| a.view)
+                            .chain(
+                                pass.depth
+                                    .iter()
+                                    .filter(|a| matches!(a.load, DepthLoad::Load))
+                                    .map(|a| a.view),
+                            );
+                        for view in loads {
+                            let vd = r.view_data(view.index);
                             let t = r.texture(vd.texture);
-                            define(
-                                &mut discarded,
-                                vd.texture,
-                                t,
-                                vd.base_mip,
-                                1,
-                                &mut blit,
-                                scope,
-                                &zeros,
-                                &mut device.count,
-                            )?;
+                            define_mips!(vd.texture, t, vd.base_mip..vd.base_mip.saturating_add(1));
                         }
                         for h in &pass.reads {
                             let t = r.texture(h.index);
-                            define(
-                                &mut discarded,
-                                h.index,
-                                t,
-                                0,
-                                t.levels,
-                                &mut blit,
-                                scope,
-                                &zeros,
-                                &mut device.count,
-                            )?;
+                            define_mips!(h.index, t, 0..t.levels);
                         }
                     }
                     blit.end();
@@ -317,19 +394,8 @@ impl Transfers {
                     let commands = &commands[..end];
                     let clamped_spec =
                         indirect::prepare_pass(device, self, scope, commands, staged)?;
-                    #[cfg(all(
-                        test,
-                        any(target_os = "macos", target_env = "sim"),
-                        debug_assertions
-                    ))]
                     let no_depth =
-                        (device.seed != tests::Seed::NilDepthState).then_some(&*device.no_depth);
-                    #[cfg(not(all(
-                        test,
-                        any(target_os = "macos", target_env = "sim"),
-                        debug_assertions
-                    )))]
-                    let no_depth = Some(&*device.no_depth);
+                        (!is_seeded!(device, NilDepthState)).then_some(&*device.no_depth);
                     let r = Resources {
                         live: &device.resources,
                         staged,
@@ -357,28 +423,26 @@ impl Transfers {
                         &mut device.count,
                     )?;
                     iter.nth(end);
+                    let keep_discarded = is_seeded!(device, KeepDiscarded);
                     let stores = pass.colors.iter().map(|a| (a.view, a.store, a.resolve));
                     let depth = pass.depth.iter().map(|a| (a.view, a.store, None));
                     for (view, store, resolve) in stores.chain(depth) {
                         let vd = r.view_data(view.index);
                         let key = (vd.texture, vd.base_mip);
-                        let ordinary = !vd.transient;
-                        #[cfg(all(
-                            test,
-                            any(target_os = "macos", target_env = "sim"),
-                            debug_assertions
-                        ))]
-                        let ordinary = ordinary && device.seed != tests::Seed::KeepDiscarded;
-                        if store == Store::Discard && resolve.is_none() && ordinary {
-                            discarded.insert(key);
-                        } else if !discarded.is_empty() {
-                            discarded.remove(&key);
-                        }
-                        if let Some(h) = resolve
-                            && !discarded.is_empty()
+                        if store == Store::Discard
+                            && resolve.is_none()
+                            && !vd.transient
+                            && !keep_discarded
                         {
+                            if !discarded.contains(&key) {
+                                discarded.push(key);
+                            }
+                        } else {
+                            discarded_remove(&mut discarded, key);
+                        }
+                        if let Some(h) = resolve {
                             let rd = r.view_data(h.index);
-                            discarded.remove(&(rd.texture, rd.base_mip));
+                            discarded_remove(&mut discarded, (rd.texture, rd.base_mip));
                         }
                     }
                 }
@@ -387,17 +451,11 @@ impl Transfers {
                         for view in pass.reads.iter().chain(&pass.writes) {
                             let vd = r.view_data(view.index);
                             let t = r.texture(vd.texture);
-                            define(
-                                &mut discarded,
+                            define_mips!(
                                 vd.texture,
                                 t,
-                                vd.base_mip,
-                                vd.mip_count,
-                                &mut blit,
-                                scope,
-                                &zeros,
-                                &mut device.count,
-                            )?;
+                                vd.base_mip..vd.base_mip.saturating_add(vd.mip_count)
+                            );
                         }
                     }
                     blit.end();
@@ -424,8 +482,10 @@ impl Transfers {
                             blit.end();
                             clear_multisample(scope, t, &mut device.count)?;
                         } else {
-                            let blit = blit.get(scope, &mut device.count)?;
-                            clear_texture(blit, &device.zeros, t);
+                            let blit = blit.get(&mut device.count)?;
+                            for level in 0..t.levels {
+                                clear_texture_mip(blit, &device.zeros, t, level);
+                            }
                         }
                     }
                 }
@@ -434,16 +494,23 @@ impl Transfers {
                     offset,
                     bytes,
                 } if bytes.length > 0 => {
-                    let dst = r.buffer(buffer.index).clone();
+                    let dst = r.buffer(buffer.index);
                     let data = arena(frame, *bytes)?;
                     for (i, run) in data.chunks(RUN).enumerate() {
-                        let (src, start) = self.reserve(device, run.len(), 4)?;
-                        ffi::write(&src, start, run)?;
+                        let (chunk, start) = self.reserve(
+                            &device.raw,
+                            &device.belt,
+                            &mut device.count,
+                            run.len(),
+                            4,
+                        )?;
+                        let src = &*self.chunks[chunk].buffer;
+                        ffi::write(src, start, run)?;
                         ffi::copy_buffer(
-                            blit.get(scope, &mut device.count)?,
-                            &src,
+                            blit.get(&mut device.count)?,
+                            src,
                             start,
-                            &dst,
+                            dst,
                             *offset as usize + i * RUN,
                             run.len(),
                         );
@@ -458,38 +525,40 @@ impl Transfers {
                         0
                     };
                     let t = r.texture(h.index);
-                    define(
-                        &mut discarded,
-                        h.index,
-                        t,
-                        level,
-                        1,
-                        &mut blit,
-                        scope,
-                        &zeros,
-                        &mut device.count,
-                    )?;
-                    let raw = t.raw.clone();
+                    define_mips!(h.index, t, level..level.saturating_add(1));
                     let (_, bh) = t.desc.format.block_size();
                     let row = t.desc.format.row_bytes(rect.width) as usize;
                     let pitch = row.next_multiple_of(256);
+                    let src_pitch = *source_pitch as usize;
                     let data = arena(frame, *bytes)?;
                     let block_rows = t.desc.format.block_rows(rect.height) as usize;
                     let rows = (RUN / pitch).max(1);
                     for first in (0..block_rows).step_by(rows) {
                         let count = rows.min(block_rows - first);
-                        let (buffer, offset) = self.reserve(device, pitch * count, 256)?;
-                        for y in 0..count {
-                            let source = (first + y) * *source_pitch as usize;
-                            ffi::write(&buffer, offset + y * pitch, &data[source..source + row])?;
-                        }
+                        let (chunk, offset) = self.reserve(
+                            &device.raw,
+                            &device.belt,
+                            &mut device.count,
+                            pitch * count,
+                            256,
+                        )?;
+                        let buffer = &*self.chunks[chunk].buffer;
+                        ffi::write_rows(
+                            buffer,
+                            offset,
+                            pitch,
+                            &data[first * src_pitch..],
+                            src_pitch,
+                            row,
+                            count,
+                        )?;
                         let y_off = (first * bh as usize) as u32;
                         let h_px = (rect.height - y_off).min((count * bh as usize) as u32);
                         ffi::TextureCopy {
-                            buffer: &buffer,
+                            buffer,
                             offset,
                             pitch,
-                            texture: &raw,
+                            texture: &t.raw,
                             rect: Rect {
                                 y: rect.y + y_off,
                                 height: h_px,
@@ -498,7 +567,7 @@ impl Transfers {
                             layer: *layer,
                             level,
                         }
-                        .encode(blit.get(scope, &mut device.count)?, false);
+                        .encode(blit.get(&mut device.count)?, false);
                     }
                     device.count.upload_bytes_logical((row * block_rows) as u64);
                 }
@@ -507,17 +576,7 @@ impl Transfers {
                 } if device.layers.contains_key(surface) => {
                     picture = Some(*surface);
                     let source = r.texture(texture.index);
-                    define(
-                        &mut discarded,
-                        texture.index,
-                        source,
-                        0,
-                        1,
-                        &mut blit,
-                        scope,
-                        &zeros,
-                        &mut device.count,
-                    )?;
+                    define_mips!(texture.index, source, 0..1);
                     let at = frame.commands.len() - iter.len();
                     // A picture converted into the layer's format is read by a
                     // kernel, so from the surface's snapshot, which it may read.
@@ -537,18 +596,7 @@ impl Transfers {
                                 .get(&texture.index)
                                 .is_some_and(|last| *last >= at))
                     {
-                        #[cfg(all(
-                            test,
-                            any(target_os = "macos", target_env = "sim"),
-                            debug_assertions
-                        ))]
-                        let any_format = device.seed == tests::Seed::SnapshotAnyFormat;
-                        #[cfg(not(all(
-                            test,
-                            any(target_os = "macos", target_env = "sim"),
-                            debug_assertions
-                        )))]
-                        let any_format = false;
+                        let any_format = is_seeded!(device, SnapshotAnyFormat);
                         // A snapshot serves a source of its own format, readable
                         // by the conversion where the present converts.
                         let fits = |image: &&Obj<dyn MTLTexture>| {
@@ -573,16 +621,16 @@ impl Transfers {
                                 image
                             }
                         };
-                        ffi::copy_image(
-                            blit.get(scope, &mut device.count)?,
-                            &source.raw,
-                            &snapshot,
-                        );
+                        ffi::copy_image(blit.get(&mut device.count)?, &source.raw, &snapshot);
                         snapshot
                     } else {
                         source.raw.clone()
                     };
-                    surfaces.push((*surface, image, missing));
+                    push_one(
+                        &mut first_surface,
+                        &mut extra_surfaces,
+                        (*surface, image, missing),
+                    );
                 }
                 Command::Present { .. } => picture = None,
                 Command::CopyTexture {
@@ -595,21 +643,10 @@ impl Transfers {
                     // A discarded target is zeroed too: the copy leaves the
                     // rest of it as the reference does.
                     for h in [source, target] {
-                        let t = r.texture(h.index);
-                        define(
-                            &mut discarded,
-                            h.index,
-                            t,
-                            0,
-                            1,
-                            &mut blit,
-                            scope,
-                            &zeros,
-                            &mut device.count,
-                        )?;
+                        define_mips!(h.index, r.texture(h.index), 0..1);
                     }
                     ffi::copy_region(
-                        blit.get(scope, &mut device.count)?,
+                        blit.get(&mut device.count)?,
                         &r.texture(source.index).raw,
                         region,
                         &r.texture(target.index).raw,
@@ -618,45 +655,15 @@ impl Transfers {
                 }
                 Command::ReadTexture { texture, into } => {
                     let t = r.texture(texture.index);
-                    define(
-                        &mut discarded,
-                        texture.index,
-                        t,
-                        0,
-                        1,
-                        &mut blit,
-                        scope,
-                        &zeros,
+                    define_mips!(texture.index, t, 0..1);
+                    self.read_drawable(
+                        &device.raw,
                         &mut device.count,
+                        &mut blit,
+                        &t.raw,
+                        t.desc.format,
+                        *into,
                     )?;
-                    let Size { width, height } = t.desc.size;
-                    let pitch = (width as usize * t.desc.format.bytes_per_pixel() as usize)
-                        .next_multiple_of(256);
-                    device.count.allocations(1);
-                    let buffer = shared(&device.raw, pitch * height as usize)?;
-                    ffi::TextureCopy {
-                        buffer: &buffer,
-                        offset: 0,
-                        pitch,
-                        texture: &t.raw,
-                        rect: Rect {
-                            x: 0,
-                            y: 0,
-                            width,
-                            height,
-                        },
-                        layer: 0,
-                        level: 0,
-                    }
-                    .encode(blit.get(scope, &mut device.count)?, true);
-                    self.reads.push(PendingReadback::Texture(Readback {
-                        buffer,
-                        width,
-                        height,
-                        format: t.desc.format,
-                        id: *into,
-                        pitch,
-                    }));
                 }
                 Command::ReadBuffer {
                     buffer,
@@ -668,7 +675,7 @@ impl Transfers {
                     device.count.allocations(1);
                     let staging = shared(&device.raw, len)?;
                     ffi::copy_buffer(
-                        blit.get(scope, &mut device.count)?,
+                        blit.get(&mut device.count)?,
                         r.buffer(buffer.index),
                         *offset as usize,
                         &staging,
@@ -686,10 +693,11 @@ impl Transfers {
         }
         // Drawable acquisition follows every offscreen encoder, even for interleaved presents.
         blit.end();
-        let mut drawables = Vec::new();
+        let mut first_drawable = None;
+        let mut extra_drawables = Vec::new();
         #[cfg(exact_world_snapshot)]
         let mut offscreen_presents: Vec<SurfaceId> = Vec::new();
-        for (id, src, missing) in surfaces {
+        for (id, src, missing) in first_surface.into_iter().chain(extra_surfaces) {
             let surface = device.layers.get_mut(&id).expect("attached surface");
             #[cfg(debug_assertions)]
             device
@@ -736,36 +744,22 @@ impl Transfers {
                     .as_ref()
                     .expect("allocated offscreen target")
                     .clone();
-                let same_size = src.width() == dst.width() && src.height() == dst.height();
-                if same_size && src.pixelFormat() == dst.pixelFormat() {
-                    ffi::copy_image(blit.get(scope, &mut device.count)?, &src, &dst);
-                } else if !same_size {
-                    blit.end();
-                    if device.scaler.is_none() {
-                        device.scaler = ffi::native("make the present scaler", || {
-                            ffi::bilinear_scale(&device.raw)
-                        })?;
-                    }
-                    let scaler = device
-                        .scaler
-                        .as_deref()
-                        .ok_or("no present scaler; fix: present at drawable extent")?;
-                    ffi::scale_image(scaler, scope.cmd, &src, &dst);
-                    device.count.encoders_opened(1);
-                } else {
-                    blit.end();
-                    let conversion = device
-                        .conversion
-                        .as_deref()
-                        .ok_or("no present conversion; fix: attach the layer as a window")?;
-                    ffi::convert_image(conversion, scope.cmd, &src, &dst);
-                    device.count.encoders_opened(1);
-                }
-                if let Some(sink) = surface.snapshot_sink.clone() {
+                let sink = surface.snapshot_sink.clone();
+                present_image(
+                    &device.raw,
+                    &mut device.scaler,
+                    device.conversion.as_deref(),
+                    &mut device.count,
+                    &mut blit,
+                    &src,
+                    &dst,
+                    false,
+                )?;
+                if let Some(sink) = sink {
                     self.capture_present_snapshot(
-                        (&device.raw, &mut device.count),
+                        &device.raw,
+                        &mut device.count,
                         &mut blit,
-                        scope,
                         &dst,
                         sink,
                     )?;
@@ -790,65 +784,32 @@ impl Transfers {
                     .as_ref()
                     .filter(|s| s.is_enabled())
                     .cloned();
-                #[cfg(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions))]
-                let seed = device.seed;
-                #[cfg(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions))]
-                let read_first = read.filter(|_| seed == tests::Seed::ReadsBeforePicture);
-                #[cfg(not(all(
-                    test,
-                    any(target_os = "macos", target_env = "sim"),
-                    debug_assertions
-                )))]
-                let read_first = None;
+                let read_first = read.filter(|_| is_seeded!(device, ReadsBeforePicture));
                 if let Some(into) = read_first {
                     self.read_drawable(
-                        (&device.raw, &mut device.count),
+                        &device.raw,
+                        &mut device.count,
                         &mut blit,
-                        scope,
                         &dst,
                         format,
                         into,
                     )?;
                 }
-                #[cfg(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions))]
-                let skips = seed == tests::Seed::SkipsConversion;
-                #[cfg(not(all(
-                    test,
-                    any(target_os = "macos", target_env = "sim"),
-                    debug_assertions
-                )))]
-                let skips = false;
-                let same_size = src.width() == dst.width() && src.height() == dst.height();
-                if same_size && src.pixelFormat() == dst.pixelFormat() {
-                    ffi::copy_image(blit.get(scope, &mut device.count)?, &src, &dst);
-                } else if !same_size {
-                    blit.end();
-                    if device.scaler.is_none() {
-                        device.scaler = ffi::native("make the present scaler", || {
-                            ffi::bilinear_scale(&device.raw)
-                        })?;
-                    }
-                    let scaler = device
-                        .scaler
-                        .as_deref()
-                        .ok_or("no present scaler; fix: present at drawable extent")?;
-                    ffi::scale_image(scaler, scope.cmd, &src, &dst);
-                    device.count.encoders_opened(1);
-                } else if skips {
-                } else {
-                    blit.end();
-                    let conversion = device
-                        .conversion
-                        .as_deref()
-                        .ok_or("no present conversion; fix: attach the layer as a window")?;
-                    ffi::convert_image(conversion, scope.cmd, &src, &dst);
-                    device.count.encoders_opened(1);
-                }
+                present_image(
+                    &device.raw,
+                    &mut device.scaler,
+                    device.conversion.as_deref(),
+                    &mut device.count,
+                    &mut blit,
+                    &src,
+                    &dst,
+                    is_seeded!(device, SkipsConversion),
+                )?;
                 if let Some(into) = read.filter(|_| read_first.is_none()) {
                     self.read_drawable(
-                        (&device.raw, &mut device.count),
+                        &device.raw,
+                        &mut device.count,
                         &mut blit,
-                        scope,
                         &dst,
                         format,
                         into,
@@ -857,22 +818,22 @@ impl Transfers {
                 #[cfg(exact_world_snapshot)]
                 if let Some(sink) = snap_sink {
                     self.capture_present_snapshot(
-                        (&device.raw, &mut device.count),
+                        &device.raw,
+                        &mut device.count,
                         &mut blit,
-                        scope,
                         &dst,
                         sink,
                     )?;
                 }
                 self.acquired.push((id, true));
-                drawables.push((id, drawable));
+                push_one(&mut first_drawable, &mut extra_drawables, (id, drawable));
             } else {
                 self.acquired.push((id, false));
                 self.skipped.push(id);
             }
         }
         blit.end();
-        for (id, drawable) in drawables {
+        for (id, drawable) in first_drawable.into_iter().chain(extra_drawables) {
             let ticket = if picture == Some(id) {
                 Some(self.ticket.insert(device.feedback.ticket()).callback())
             } else {
@@ -895,40 +856,32 @@ impl Transfers {
             }
             device.count.presents(1);
         }
-        device.discarded = discarded;
+        std::mem::swap(&mut device.discarded, &mut discarded);
+        reset_vec(&mut discarded, 32, 32);
+        device.discarded_scratch = discarded;
         Ok(())
     }
 }
 impl Transfers {
     /// Reads a drawable back as it stands at this point of the frame.
-    fn read_drawable<'a>(
+    fn read_drawable(
         &mut self,
-        (raw, count): (&ProtocolObject<dyn MTLDevice>, &mut MetalCounters),
-        blit: &mut Blit<'a>,
-        scope: &'a ffi::EncoderScope<'a>,
+        raw: &ProtocolObject<dyn MTLDevice>,
+        count: &mut MetalCounters,
+        blit: &mut Blit<'_>,
         dst: &ProtocolObject<dyn MTLTexture>,
         format: Format,
         into: ReadbackId,
     ) -> Result<(), String> {
         let (width, height) = (dst.width() as u32, dst.height() as u32);
-        let pitch = (width as usize * format.bytes_per_pixel() as usize).next_multiple_of(256);
-        count.allocations(1);
-        let buffer = shared(raw, pitch * height as usize)?;
-        ffi::TextureCopy {
-            buffer: &buffer,
-            offset: 0,
-            pitch,
-            texture: dst,
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-            layer: 0,
-            level: 0,
-        }
-        .encode(blit.get(scope, count)?, true);
+        let (buffer, pitch) = stage_texture_read(
+            raw,
+            count,
+            blit,
+            dst,
+            (width, height),
+            format.bytes_per_pixel() as usize,
+        )?;
         self.reads.push(PendingReadback::Texture(Readback {
             buffer,
             width,
@@ -941,11 +894,11 @@ impl Transfers {
     }
 
     #[cfg(exact_world_snapshot)]
-    fn capture_present_snapshot<'a>(
+    fn capture_present_snapshot(
         &mut self,
-        (raw, count): (&ProtocolObject<dyn MTLDevice>, &mut MetalCounters),
-        blit: &mut Blit<'a>,
-        scope: &'a ffi::EncoderScope<'a>,
+        raw: &ProtocolObject<dyn MTLDevice>,
+        count: &mut MetalCounters,
+        blit: &mut Blit<'_>,
         dst: &ProtocolObject<dyn MTLTexture>,
         sink: std::sync::Arc<surface::SnapshotSink>,
     ) -> Result<(), String> {
@@ -953,24 +906,7 @@ impl Transfers {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let pitch = (width as usize * 4).next_multiple_of(256);
-        count.allocations(1);
-        let buffer = shared(raw, pitch * height as usize)?;
-        ffi::TextureCopy {
-            buffer: &buffer,
-            offset: 0,
-            pitch,
-            texture: dst,
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-            layer: 0,
-            level: 0,
-        }
-        .encode(blit.get(scope, count)?, true);
+        let (buffer, pitch) = stage_texture_read(raw, count, blit, dst, (width, height), 4)?;
         self.present_snapshots.push(PresentSnapshotReadback {
             buffer,
             width,
@@ -980,6 +916,68 @@ impl Transfers {
         });
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_image(
+    raw: &ProtocolObject<dyn MTLDevice>,
+    scaler: &mut Option<Retained<objc2_metal_performance_shaders::MPSImageBilinearScale>>,
+    conversion: Option<&objc2_metal_performance_shaders::MPSImageConversion>,
+    count: &mut MetalCounters,
+    blit: &mut Blit<'_>,
+    src: &ProtocolObject<dyn MTLTexture>,
+    dst: &ProtocolObject<dyn MTLTexture>,
+    skip_conversion: bool,
+) -> Result<(), String> {
+    let same_size = src.width() == dst.width() && src.height() == dst.height();
+    if same_size && src.pixelFormat() == dst.pixelFormat() {
+        ffi::copy_image(blit.get(count)?, src, dst);
+    } else if !same_size {
+        blit.end();
+        if scaler.is_none() {
+            *scaler = ffi::native("make the present scaler", || ffi::bilinear_scale(raw))?;
+        }
+        let s = scaler
+            .as_deref()
+            .ok_or("no present scaler; fix: present at drawable extent")?;
+        ffi::scale_image(s, blit.scope.cmd, src, dst);
+        count.encoders_opened(1);
+    } else if !skip_conversion {
+        blit.end();
+        let conv = conversion.ok_or("no present conversion; fix: attach the layer as a window")?;
+        ffi::convert_image(conv, blit.scope.cmd, src, dst);
+        count.encoders_opened(1);
+    }
+    Ok(())
+}
+
+fn stage_texture_read(
+    raw: &ProtocolObject<dyn MTLDevice>,
+    count: &mut MetalCounters,
+    blit: &mut Blit<'_>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    (width, height): (u32, u32),
+    bpp: usize,
+) -> Result<(Obj<dyn MTLBuffer>, usize), String> {
+    let pitch = (width as usize * bpp).next_multiple_of(256);
+    count.allocations(1);
+    let buffer = shared(raw, pitch * height as usize)?;
+    ffi::TextureCopy {
+        buffer: &buffer,
+        offset: 0,
+        pitch,
+        texture,
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        layer: 0,
+        level: 0,
+    }
+    .encode(blit.get(count)?, true);
+    Ok((buffer, pitch))
 }
 type TextureWrites = BTreeMap<u32, usize>;
 
@@ -1036,44 +1034,27 @@ pub(super) fn shared(
         .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
         .ok_or_else(|| "Metal staging allocation failed".into())
 }
-/// Zeroes any mip levels in `[base_mip .. base_mip + mip_count)` of texture `tex_id`
-/// that a discarding store left undefined.
-#[allow(clippy::too_many_arguments)]
-fn define<'a>(
-    discarded: &mut std::collections::BTreeSet<(u32, u32)>,
-    tex_id: u32,
-    t: &TextureData,
-    base_mip: u32,
-    mip_count: u32,
-    blit: &mut Blit<'a>,
-    scope: &'a ffi::EncoderScope<'a>,
-    zeros: &ProtocolObject<dyn MTLBuffer>,
-    count: &mut MetalCounters,
-) -> Result<(), String> {
-    if discarded.is_empty() {
-        return Ok(());
+fn push_one<T>(first: &mut Option<T>, extra: &mut Vec<T>, item: T) {
+    if first.is_none() {
+        *first = Some(item);
+    } else {
+        extra.push(item);
     }
-    let end_mip = base_mip.saturating_add(mip_count).min(t.levels);
-    for level in base_mip..end_mip {
-        if !discarded.remove(&(tex_id, level)) {
-            continue;
-        }
-        if t.desc.samples != SampleCount::One {
-            blit.end();
-            clear_multisample(scope, t, count)?;
-        } else {
-            clear_texture_mip(blit.get(scope, count)?, zeros, t, level);
-        }
-    }
-    Ok(())
 }
-fn clear_texture(
-    blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
-    zeros: &ProtocolObject<dyn MTLBuffer>,
-    t: &TextureData,
-) {
-    for level in 0..t.levels {
-        clear_texture_mip(blit, zeros, t, level);
+
+fn reset_vec<T>(v: &mut Vec<T>, max_cap: usize, shrink_to: usize) {
+    v.clear();
+    if v.capacity() > max_cap {
+        v.shrink_to(shrink_to);
+    }
+}
+
+fn discarded_remove(discarded: &mut Vec<(u32, u32)>, key: (u32, u32)) -> bool {
+    if let Some(pos) = discarded.iter().position(|k| *k == key) {
+        discarded.swap_remove(pos);
+        true
+    } else {
+        false
     }
 }
 fn clear_texture_mip(

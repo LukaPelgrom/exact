@@ -287,3 +287,114 @@ component App:
     }
     assert_eq!(children, 4);
 }
+
+#[test]
+fn button_invocations_open_and_dismiss_an_ordinary_uikit_popover() {
+    use crate::failure_tests::{Host, Op};
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    main:
+      button "Open" popovertarget="details" testId="open"
+      column id="details" popover="auto" width=240 height=120 testId="details":
+        text "Details"
+        button "Done" popovertarget="details" popovertargetaction="hide" testId="close"
+"#,
+    )
+    .unwrap();
+    let mut host = Host::new(&plan);
+    let opened = host.apply(&Op::Open("/"));
+    let taken = host.apply(&Op::Present);
+    assert!(taken.starts_with("taken"), "{opened}, {taken}");
+    let details = host.node("details");
+    assert_eq!(
+        host.scene
+            .row::<exact_scene::Dialog>(details)
+            .unwrap()
+            .0
+            .kind,
+        3
+    );
+    for (id, command) in [("open", "toggle-popover"), ("close", "hide-popover")] {
+        let button = host.node(id);
+        let row = host.scene.row::<exact_scene::Invocation>(button).unwrap().0;
+        assert_eq!(row.target, details);
+        assert_eq!(row.command, exact_scene::native_command(command).unwrap());
+    }
+}
+
+#[test]
+fn page_button_opens_the_menu_beside_it_and_routes_the_choice() {
+    use crate::failure_tests::{Host, Op};
+    use exact_engine_api::*;
+    use exact_scene::{Authored, DialogPart, Invocation, NativeEvent, Role, Target};
+    let source = r#"component App:
+  state picked = "First"
+  action pick(value: string):
+    picked = value
+  view:
+    main:
+      row:
+        button popovertarget="picker" testId="open":
+          text "Choose"
+        column id="picker" popover="auto" role="menu" testId="menu":
+          for a in ["First", "Second"] key=a:
+            button press=pick(a) popovertarget="picker" popovertargetaction="hide" role="menuitemradio" aria-checked=(a == picked) testId=a:
+              text a
+      text picked testId="picked"
+"#;
+    for invalid in [
+        source.replace(
+            "        button popovertarget=",
+            "        button \"More\" popovertarget=\"picker\"\n        button popovertarget=",
+        ),
+        source.replace("        column id=", "      row:\n        column id="),
+        source.replace("action=\"hide\"", "action=\"show\""),
+    ] {
+        let plan = contract::compile(&invalid).unwrap();
+        let mut h = Host::new(&plan);
+        h.apply(&Op::Open("/"));
+        assert!(
+            h.apply(&Op::Present).contains("UIKit requires"),
+            "{invalid}"
+        );
+    }
+    let plan = contract::compile(source).unwrap();
+    let mut h = Host::new(&plan);
+    let opened = h.apply(&Op::Open("/"));
+    let taken = h.apply(&Op::Present);
+    assert!(taken.starts_with("taken"), "{opened}, {taken}");
+    let (open, menu, second) = (h.node("open"), h.node("menu"), h.node("Second"));
+    let invocation = h.scene.row::<Invocation>(open).unwrap().0;
+    assert_eq!(invocation.target, menu);
+    assert_eq!(
+        invocation.command,
+        exact_scene::native_command("toggle-popover").unwrap()
+    );
+    assert_eq!(h.scene.role(menu), Some(Role::Menu));
+    let target = |id| {
+        Target::new(
+            h.scene.header.revision,
+            id,
+            h.scene.item(id).unwrap().node.generation,
+        )
+    };
+    assert!(h.scene.accepts_target(&target(open)));
+    assert_eq!(h.scene.row::<DialogPart>(second).unwrap().0.owner, menu);
+    let checked = |h: &Host| {
+        h.scene.row::<Authored>(second).unwrap().0.state & exact_scene::state::CHECKED != 0
+    };
+    assert!(!checked(&h));
+    assert_eq!(
+        h.engine.post(Event::Native {
+            target: target(second),
+            kind: NativeEvent::Activate,
+            request: 0,
+            value: String::new(),
+        }),
+        Verdict::Queued
+    );
+    assert_eq!(h.engine.run(), Verdict::Accepted);
+    assert!(h.apply(&Op::Present).starts_with("taken"));
+    assert!(checked(&h));
+}

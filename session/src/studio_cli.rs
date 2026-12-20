@@ -5,12 +5,12 @@ use exact_studio::api::{Bounds, Input, Op as BoardOp};
 pub fn studio(request: &Request) -> Outcome {
     let connected = app(request).and_then(|app| {
         if request.verb == "studio declare" {
-            start(&app)
+            start(&app, None)
         } else {
             attach(&app)
         }
     });
-    acted(connected, |client| {
+    acted(request, connected, |client| {
         let r = request;
         let op = match r.verb {
             "studio declare" => {

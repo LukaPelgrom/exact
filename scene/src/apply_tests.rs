@@ -250,6 +250,10 @@ pub(super) fn populate_all_sides_for_node(
         sides.entries.insert(visit, (entry, format!("/item/{visit}")));
     }
     crate::populate_images(sides, node);
+    #[cfg(exact_audio)]
+    sides.audio_playback.insert(key, (AudioPlayback::new(node, 0.5, 1.5), String::new()));
+    #[cfg(exact_hatches)]
+    sides.hatches.insert(key, (Hatch::new(node), "marker\0{}".into()));
     #[cfg(exact_native)]
     {
         sides
@@ -346,13 +350,18 @@ pub(super) fn populate_all_sides_for_node(
             (TabBarItem { node, bar: outlet, ..TabBarItem::default() }, String::new()),
         );
         sides.shadows.insert(key, (BoxShadow { node, ..BoxShadow::default() }, String::new()));
-        sides.pointer_targets.insert(key, (PointerTarget::new(node, 1, 0, 0), "pointer".into()));
+        sides
+            .pointer_targets
+            .insert(key, (PointerTarget::new(node, 1, 0, 0, 0, 0, 0), "pointer".into()));
         sides.drag_offers.insert(
             key,
             (DragOffer::new(node, 4, 4, 4, 4, 4, 0, 1, 1, 1, 2., 6., 2), "Link".into()),
         );
         sides.drop_targets.insert(key, (DropTarget::new(node, 4, 1, 1, 1), "link".into()));
         sides.press_cues.insert(key, (PressCue::new(node, 1), String::new()));
+        sides
+            .paragraph_links
+            .insert(key, (ParagraphLinks::new(node), "0:1:https://example.org/".into()));
         sides.text_selections.insert(key, (TextSelection::new(node, 1), String::new()));
         let mut ramp = GradientRamp { count: 2, ..Default::default() };
         ramp.stops[0] = GradientStop::new(0., 0xff000000);
@@ -390,7 +399,9 @@ pub(super) fn populate_all_sides_for_node(
                 crate::motion::encode_base64_wire(&[], &[]).unwrap(),
             ),
         );
-        sides.pointer_targets.insert(key, (PointerTarget::new(node, 1, 0, 1), "pointer".into()));
+        sides
+            .pointer_targets
+            .insert(key, (PointerTarget::new(node, 1, 0, 1, 0, 0, 0), "pointer".into()));
         sides.viewports.insert(key, (ViewportFit { node, cover: 0 }, String::new()));
         sides.covered.insert(key, (Covered { node, whole: 0 }, String::new()));
     }
@@ -964,4 +975,55 @@ fn direct_side_apply_matches_reference_across_deltas_utf8_unsorted_and_fail_clos
     assert_eq!(direct.header, before_header);
     assert_eq!(direct.items, before_items);
     assert_eq!(direct.sides, before_sides);
+}
+
+#[test]
+fn an_undimmed_sheet_keeps_only_the_exposed_stack_tops_live() {
+    let mut live = Snapshot::default();
+    let mut reference = Snapshot::default();
+    let mut items = vec![node_item(1, 1, 0., 0, (2..=7).collect())];
+    items.extend((2..=7).map(|id| node_item(id, 1, 0., flag::PRESSABLE, vec![])));
+    let refs: Vec<&Item> = items.iter().collect();
+    let mut update = |revision: u64, changes: &[(u32, u32, u32, bool)], active: &[u32]| {
+        let mut sides = Sides::default();
+        for &(node, order, group, live) in changes {
+            let kind = if node == group { Presentation::Sheet } else { Presentation::Push };
+            let mut row = Entry::new(
+                node.into(),
+                node,
+                1,
+                order,
+                kind as u32,
+                0,
+                group,
+                u32::from(node == 4),
+            );
+            row = row.with_presenter_live(live).with_back_guarded(false);
+            sides.entries.insert(node.into(), (row, format!("/{node}")));
+        }
+        let header = Header {
+            schema: SCHEMA,
+            session: 1,
+            generation: 1,
+            revision,
+            base: revision - 1,
+            whole: u32::from(revision == 1),
+            ..Header::default()
+        };
+        let r =
+            encode(header, &[1], if revision == 1 { &refs } else { &[] }, &sides, vec![]).unwrap();
+        live.apply(&r).unwrap();
+        reference.apply_seeded(&r, ApplySeed::CloneReference).unwrap();
+        for id in 2..=changes.last().unwrap().0.max(5) {
+            assert_eq!(live.inert(id), !active.contains(&id), "revision {revision} node {id}");
+        }
+        assert_snapshot_eq(&live, &reference, false, "sheet coverage");
+    };
+    update(1, &[(2, 0, 0, false), (3, 1, 0, false), (4, 2, 0, false), (5, 3, 5, false)], &[5]);
+    update(2, &[(5, 3, 5, true)], &[3, 4, 5]);
+    update(3, &[(5, 3, 5, false)], &[5]);
+    update(4, &[(5, 3, 5, true), (6, 4, 5, true)], &[3, 4, 6]);
+    update(5, &[(7, 5, 7, false)], &[7]);
+    update(6, &[(7, 5, 7, true)], &[3, 4, 6, 7]);
+    update(7, &[(5, 3, 5, false), (6, 4, 5, false), (7, 5, 7, true)], &[6, 7]);
 }

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// The most a persisted value's text may hold.
-pub const PERSIST_LIMIT: usize = 16 * 1024;
+pub const PERSIST_LIMIT: usize = 256 * 1024;
 
 /// Maximum input bytes accepted by [`decode_observed`].
 pub const OBSERVED_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -322,20 +322,9 @@ impl<'a> Reader<'a> {
                     'r' => out.push('\r'),
                     'b' => out.push('\u{8}'),
                     'f' => out.push('\u{c}'),
-                    'u' => {
-                        let mut unit = hex4(&mut chars)?;
-                        if (0xD800..0xDC00).contains(&unit) {
-                            if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
-                                return None;
-                            }
-                            let low = hex4(&mut chars)?;
-                            if !(0xDC00..0xE000).contains(&low) {
-                                return None;
-                            }
-                            unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                        }
-                        out.push(char::from_u32(unit)?);
-                    }
+                    'u' => out.push(exact_plan::value::json_unicode_escape(
+                        chars.by_ref().map(|(_, c)| c),
+                    )?),
                     c @ ('"' | '\\' | '/') => out.push(c),
                     _ => return None,
                 },
@@ -345,11 +334,6 @@ impl<'a> Reader<'a> {
         }
         None
     }
-}
-
-fn hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u32> {
-    let h: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-    (h.len() == 4).then(|| u32::from_str_radix(&h, 16).ok())?
 }
 
 #[cfg(test)]
@@ -365,6 +349,12 @@ mod tests {
             decode_string(out.as_bytes()).as_deref(),
             Some("hello\n\"world\"")
         );
+    }
+
+    #[test]
+    fn decode_string_unicode_escape_refuses_a_sign() {
+        assert_eq!(decode_string(br#""\u0041""#).as_deref(), Some("A"));
+        assert_eq!(decode_string(br#""\u+041""#), None);
     }
 
     #[test]

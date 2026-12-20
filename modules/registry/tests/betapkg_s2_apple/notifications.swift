@@ -13,6 +13,8 @@ final class Center: ExactNotificationCenter, @unchecked Sendable {
   var addsEntered = 0
   var held: [CheckedContinuation<Void, Never>] = []
 
+  func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+
   func add(_ request: UNNotificationRequest) async throws {
     let hold = lock.withLock {
       addsEntered += 1

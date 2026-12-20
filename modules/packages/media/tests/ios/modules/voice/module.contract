@@ -1,0 +1,5 @@
+module:
+  requires fs.read
+  requires fs.write
+  async recognize(path: string) -> string
+  value ready: boolean

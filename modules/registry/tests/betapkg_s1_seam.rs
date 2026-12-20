@@ -1,5 +1,6 @@
 //! The Apple adapters' seams, run in macOS executables:
 //!
+//! - `ExactAuthentication.swift` receives browser results off the main queue;
 //! - `ExactClipboard.swift`'s `exactClipboardSanitize`, over the C ABI of the Rust sanitizer
 //!   linked as a static library, answers every shared vector
 //!   (`modules/packages/clipboard/vectors/sanitize.json`) as the Rust sanitizer does
@@ -222,6 +223,27 @@ fn run_driver(driver: &Path, lines: &[String], name: &str) -> Output {
 }
 
 #[test]
+#[ignore = "needs xcrun"]
+fn authentication_distinguishes_rejected_callbacks() {
+    let out = scratch().join("authorization-response");
+    std::fs::create_dir_all(&out).unwrap();
+    let runtime = runtime_module(&out);
+    let sdk = modules_root().join("apple-runtime");
+    let probe = out.join("probe");
+    run(Command::new("xcrun")
+        .args(["swiftc", "-swift-version", "6", "-target", MAC_TARGET, "-I"])
+        .arg(&out)
+        .arg(runtime)
+        .arg(sdk.join("ExactAppModules.swift"))
+        .arg(sdk.join("ExactSDK.swift"))
+        .arg(sdk.join("ExactAuthentication.swift"))
+        .arg(modules_root().join("registry/tests/betapkg_s1_authorization.swift"))
+        .arg("-o")
+        .arg(&probe));
+    run(&mut Command::new(probe));
+}
+
+#[test]
 #[ignore = "needs xcrun and builds a static library with cargo"]
 fn swift_clipboard_seam_answers_every_shared_vector() {
     let driver = CLIPBOARD.build(&[rust_static_library()]);
@@ -274,4 +296,46 @@ fn swift_keyboard_overlap_is_the_end_frame_inside_the_window() {
             && stdout.contains("ran 6 mismatches 4"),
         "{stdout}"
     );
+}
+
+#[test]
+#[ignore = "needs xcrun"]
+fn authentication_accepts_background_completions() {
+    let fixture = modules_root().join("registry/tests/authentication");
+    let out = scratch().join("authentication");
+    std::fs::create_dir_all(&out).unwrap();
+    let runtime = runtime_module(&out);
+    let plist = out.join("Info.plist");
+    std::fs::write(
+        &plist,
+        r#"<plist version="1.0"><dict>
+        <key>ExactAuthenticationSchemes</key><array><string>org.example.auth</string></array>
+    </dict></plist>"#,
+    )
+    .unwrap();
+
+    // Keep the Objective-C completion type. A Swift stand-in can hide the actor check.
+    let session = out.join("Session.o");
+    run(Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-target", MAC_TARGET, "-c"])
+        .arg(fixture.join("Session.m"))
+        .arg("-o")
+        .arg(&session));
+    let executable = out.join("probe");
+    run(Command::new("xcrun")
+        .args(["swiftc", "-swift-version", "6", "-target", MAC_TARGET])
+        .args(["-Osize", "-whole-module-optimization", "-I"])
+        .arg(&out)
+        .args(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT"])
+        .args(["-Xlinker", "__info_plist", "-Xlinker"])
+        .arg(plist)
+        .arg("-import-objc-header")
+        .arg(fixture.join("Session.h"))
+        .arg(session)
+        .arg(runtime)
+        .arg(fixture.join("Probe.swift"))
+        .arg(modules_root().join("apple-runtime/ExactAuthentication.swift"))
+        .arg("-o")
+        .arg(&executable));
+    run(&mut Command::new(executable));
 }

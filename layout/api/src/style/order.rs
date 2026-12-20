@@ -23,6 +23,7 @@ enum BitmapOperation {
 }
 
 impl SimpleTree {
+    #[inline]
     pub fn child_index(&self, child: NodeKey) -> Option<usize> {
         let row = self.node(child);
         row.parent?;
@@ -30,6 +31,7 @@ impl SimpleTree {
         Some(anchor.at as usize + usize::from(row.ordinal.offset))
     }
 
+    #[inline]
     fn anchor<'a>(&'a self, position: &'a Ordinal) -> &'a Ordinal {
         if position.length != 0 {
             return position;
@@ -128,9 +130,11 @@ impl SimpleTree {
     }
 
     pub(super) fn append_child(&mut self, parent: NodeKey, child: NodeKey) {
-        let end = self.children(parent).len();
         let refused = self.unsupported_boxes(child) != 0;
-        self.edit_refusal_flags(parent, |flags| flags.set(end, refused));
+        if refused || self.node(parent).refusing_children.count() != 0 {
+            let end = self.children(parent).len();
+            self.edit_refusal_flags(parent, |flags| flags.set(end, refused));
+        }
         self.append_order(parent, child);
     }
 

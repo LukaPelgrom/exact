@@ -20,13 +20,14 @@ private final class SheetSource {
       var geometry = ExactSheetGeometry(
         pane: window.rect(frames.session), presenter: window.rect(parent),
         session: window.rect(session), display: window.rect(frames.display),
-        presenter_safe: window.edges(parentSafe), session_safe: window.edges(sessionSafe),
+        pane_safe: report.pointee.safe_area, presenter_safe: window.edges(parentSafe),
+        session_safe: window.edges(sessionSafe),
         content: window.edges(window.content), screen: window.edges(window.screen),
         has_screen: window.screen == nil ? 0 : 1)
       if embedded {
         var document = ExactWindowFrames(
           session: geometry.session, content: window.rect(frames.content),
-          display: geometry.display, content_safe: window.edges(frames.safe))
+          display: geometry.display, content_safe: window.edges(frames.safe), page_zoom: 1)
         return reportColumn(handle, id, report, &geometry, &document)
       }
       return reportSheet(handle, id, report, &geometry)
@@ -39,23 +40,29 @@ private final class SheetSource {
       let parent = sheet === document ? document : sheet.sheetParent,
       let container = sheet === document ? pane.split : parent.contentView
     else { return nil }
+    let window = source.sample(pane, safe: safe)
     func measure(_ view: NSView, in owner: NSWindow) -> (frame: CGRect, safe: SIMD4<Float>) {
-      let screen = owner.convertToScreen(view.convert(view.bounds, to: nil))
-      let frame = source.topDown(sheet.convertFromScreen(screen), in: sheet)
-      let v = view.safeAreaInsets
+      if view === sheet.contentView, let frames = window.frames {
+        return (frames.content, frames.safe)
+      }
+      let local = source.frame(view)
+      let rect = owner === sheet ? local : sheet.convertFromScreen(owner.convertToScreen(local))
+      let frame = source.topDown(rect, in: sheet)
+      let v = macSessionInsets(view) ?? view.safeAreaInsets
       return (frame, SIMD4(Float(v.top), Float(v.right), Float(v.bottom), Float(v.left)))
     }
     let measured = measure(container, in: parent)
     let session = container === host ? measured : measure(host, in: document)
     return Sample(
-      window: source.sample(pane, safe: safe), embedded: sheet === document, parent: measured.frame,
-      session: session.frame, parentSafe: measured.safe, sessionSafe: session.safe)
+      window: window, embedded: sheet === document, parent: measured.frame, session: session.frame,
+      parentSafe: measured.safe, sessionSafe: session.safe)
   }
 
   func changed(_ pane: AppRoutePane, _ host: SessionView) {
     // A presenter change can leave its child's own allocation untouched.
-    for child in host.routeSheets.windows where child.sheetParent === pane.window {
-      child.measure()
+    guard let presenter = pane.window, presenter !== host.window else { return }
+    for child in presenter.sheets {
+      (child.contentView as? AppRoutePane)?.onLayout?()
     }
   }
 }

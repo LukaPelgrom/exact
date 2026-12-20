@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -186,10 +186,9 @@
+@@ -193,10 +193,9 @@
                  let name = entry
                      .file_name()
                      .unwrap()

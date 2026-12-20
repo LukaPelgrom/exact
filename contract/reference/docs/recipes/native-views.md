@@ -1,17 +1,18 @@
 # Recipe: native views
 
-A view needing a platform API (such as an embedded web document via `@exact/webview` or
-platform media) is declared through a typed package's `views` schema (`modules/registry/declarations/`)
-or an app module listed in `app.json`'s `modules` (hyphenated tag names). A screen of custom
-drawing or animation is boxes, SVG and keyframes. Contract places a declared native view tag:
+Contract refuses imports of standard package views, including
+`@exact/webview`'s `WebView`, on all targets. LLP 1209.003 D1 describes
+the planned checkout view. For an [app-owned view](../../../../modules/AUTHORING.md#build-a-widget),
+check the implementation required on each target. For a custom tag such
+as `video-view`, list the tag under `modules` in `app.json`.
 
 ```text
-component Clip
+component Clip:
   state last = ""
-  action seeked(at: string)
+  action seeked(at: string):
     last = at
-  view
-    column
+  view:
+    column:
       video-view source="intro.mp4" message=seeked aria-label="Intro" height=180
       text last testId="last"
 ```

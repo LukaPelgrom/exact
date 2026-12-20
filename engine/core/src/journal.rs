@@ -55,7 +55,7 @@ pub struct TxnJournal {
     /// rows that stood are kept apart, in the same order: a row the turn mounts has no
     /// preimage and takes none's room.
     layout_rows: Vec<(SlotId, bool)>,
-    layout_preimages: Paged<(u32, LayoutRow), 4>,
+    layout_preimages: Paged<(u32, LayoutRow)>,
     layout_marks: Pages<TouchStamp>,
     // A mark covers a preimage only while its record survives in this turn.
     stamp: TouchStamp,
@@ -64,25 +64,31 @@ pub struct TxnJournal {
     meta_marks: Pages<TouchStamp>,
     node_marks: Pages<TouchStamp>,
 }
-/// A list that grows a page at a time: growing it during publication moves page handles,
-/// never the entries already written. It holds the preimages, which are large, four to
-/// a page, so a turn that touches one row holds a page no larger than a list's first
-/// block; the list of rows beside them is twelve bytes a row.
+/// Growing the journal moves only page handles. Keep four preimages for a
+/// recurring small edit and allocate sixteen at a time for a larger turn.
 ///
-/// The pages stand behind one pointer and its length, sixteen bytes in the session: a
-/// boxed slice of one list is the way to box the list with an allocation that can refuse.
+/// A boxed slice of one list keeps the session cost at sixteen bytes
+/// and lets the initial allocation fail.
 /// Every page but the last is full, so the length needs no word of its own.
-struct Paged<T, const PAGE: usize> {
+struct Paged<T> {
     pages: Box<[Vec<Vec<T>>]>,
 }
-impl<T, const PAGE: usize> Default for Paged<T, PAGE> {
+impl<T> Default for Paged<T> {
     fn default() -> Self {
         Self {
             pages: Box::default(),
         }
     }
 }
-impl<T, const PAGE: usize> Paged<T, PAGE> {
+impl<T> Paged<T> {
+    const FIRST: usize = 4;
+    const PAGE: usize = 16;
+    fn before_last(pages: usize) -> usize {
+        match pages {
+            0 | 1 => 0,
+            n => Self::FIRST + (n - 2) * Self::PAGE,
+        }
+    }
     fn pages(&self) -> &[Vec<T>] {
         self.pages.first().map_or(&[], Vec::as_slice)
     }
@@ -90,7 +96,7 @@ impl<T, const PAGE: usize> Paged<T, PAGE> {
         let pages = self.pages();
         pages
             .last()
-            .map_or(0, |last| (pages.len() - 1) * PAGE + last.len())
+            .map_or(0, |last| Self::before_last(pages.len()) + last.len())
     }
     fn reserve_one(&mut self) -> Result<(), CoreFault> {
         if self.pages.is_empty() {
@@ -100,9 +106,13 @@ impl<T, const PAGE: usize> Paged<T, PAGE> {
             self.pages = holder.into_boxed_slice();
         }
         let pages = &mut self.pages[0];
-        if pages.last().is_none_or(|last| last.len() == PAGE) {
+        let page_size = |n| if n == 1 { Self::FIRST } else { Self::PAGE };
+        if pages
+            .last()
+            .is_none_or(|last| last.len() == page_size(pages.len()))
+        {
             let mut page = Vec::new();
-            page.try_reserve_exact(PAGE)?;
+            page.try_reserve_exact(page_size(pages.len() + 1))?;
             pages.try_reserve(1)?;
             pages.push(page);
         }
@@ -127,10 +137,17 @@ impl<T, const PAGE: usize> Paged<T, PAGE> {
         let Some(pages) = self.pages.first_mut() else {
             return;
         };
-        pages.truncate(len.div_ceil(PAGE).max(1));
-        let before = (pages.len().max(1) - 1) * PAGE;
+        pages.truncate(1 + len.saturating_sub(Self::FIRST).div_ceil(Self::PAGE));
+        let before = Self::before_last(pages.len());
         if let Some(last) = pages.last_mut() {
             last.truncate(len.saturating_sub(before));
+        }
+    }
+    fn shrink_idle(&mut self) {
+        if let Some(pages) = self.pages.first_mut() {
+            if pages.capacity() > 8 && pages.len() * 4 <= pages.capacity() {
+                pages.shrink_to_fit();
+            }
         }
     }
 }
@@ -296,11 +313,6 @@ impl TxnJournal {
         *mark = self.stamp;
         Ok(())
     }
-    pub(crate) fn layout_touched(&self, mark: Watermark) -> impl Iterator<Item = &SlotId> {
-        self.layout_rows[mark.layout_rows..]
-            .iter()
-            .map(|(id, _)| id)
-    }
     pub(crate) fn layout_rows_len(&self) -> usize {
         self.layout_rows.len()
     }
@@ -440,13 +452,80 @@ pub(crate) enum Write {
     Property(SlotId, crate::scene_delta::PropertyWrite),
     Remove(SlotId),
 }
+impl crate::CoreSession {
+    /// Adjacent properties share one preimage. A checkpoint or a write to
+    /// another generation ends the run before it can touch the next node.
+    pub(crate) fn prepare_writes(
+        &mut self,
+        range: core::ops::Range<usize>,
+        epoch: u64,
+        mut recent: Option<&mut crate::scene_delta::RecentProperties>,
+    ) -> Result<(), CoreFault> {
+        for run in self.scratch.writes[range]
+            .chunk_by(|a, b| matches!((a,b), (Write::Property(x,_),Write::Property(y,_)) if x == y))
+        {
+            let write = &run[0];
+            let id = match write {
+                Write::Create(id, _)
+                | Write::Set(id, _)
+                | Write::Property(id, _)
+                | Write::Remove(id) => *id,
+            };
+            #[cfg(debug_assertions)]
+            {
+                self.counters.arena_row_visits += 1;
+            }
+            if !self.arena.contains(id) {
+                return Err(CoreFault::StaleSlot);
+            }
+            if self.scratch.journal.before_node(id.slot, &mut self.nodes)? {
+                self.scratch.touched.try_reserve(1)?;
+                self.scratch.touched.push(id);
+            }
+            match write {
+                Write::Create(_, text) => {
+                    self.nodes.insert(id, (text.clone(), Default::default()))?
+                }
+                Write::Set(_, text) => {
+                    let (slot_text, _) = self.nodes.get_mut(id).ok_or(CoreFault::StaleSlot)?;
+                    *slot_text = text.clone();
+                }
+                Write::Property(..) | Write::Remove(_) if cfg!(exact_text_root) => {
+                    return Err(CoreFault::InvalidPlan);
+                }
+                Write::Property(..) => {
+                    let (_, fields) = self.nodes.get_mut(id).ok_or(CoreFault::StaleSlot)?;
+                    let changes = run.iter().map(|w| {
+                        let Write::Property(_, field) = w else {
+                            unreachable!()
+                        };
+                        field
+                    });
+                    self.properties
+                        .update_run_in_place(fields, changes, recent.as_deref_mut())?;
+                }
+                Write::Remove(_) => {
+                    self.nodes.remove(id).ok_or(CoreFault::StaleSlot)?;
+                    if self.scene.visible(id) {
+                        self.arena
+                            .quarantine_slot(id, epoch, &mut self.scratch.journal)?;
+                    } else {
+                        self.arena.recycle(id, &mut self.scratch.journal)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TurnScratch {
     pub document: Option<SlotId>,
     pub timers: Vec<CapabilityRecord>,
     pub splices: Vec<crate::scene_delta::SpliceBatch>,
     pub writes: Vec<Write>,
-    pub text_memos: Vec<Text>,
+    pub text_memos: Vec<crate::shared::Handle<alloc::string::String>>,
     pub effects: Vec<u64>,
     pub touched: Vec<SlotId>,
     pub journal: TxnJournal,
@@ -508,11 +587,12 @@ impl TurnScratch {
         pop_vec(&mut self.timers, w.timers, &mut budget);
         while self.splices.len() > w.splices && budget > 0 {
             if let Some(last) = self.splices.last_mut() {
+                let edits = last.edits.len();
+                let cut = edits.min(budget);
+                last.edits.truncate(edits - cut);
+                budget -= cut;
                 if !last.edits.is_empty() {
-                    pop_vec(&mut last.edits, 0, &mut budget);
-                    if !last.edits.is_empty() {
-                        break;
-                    }
+                    break;
                 }
             }
             self.splices.pop();
@@ -551,6 +631,7 @@ impl TurnScratch {
             j.layout_marks.release_if_bulk();
             j.meta_marks.release_if_bulk();
             j.node_marks.release_if_bulk();
+            j.layout_preimages.shrink_idle();
         }
         self.trim(IDLE_RETAINED);
     }
@@ -563,6 +644,7 @@ impl TurnScratch {
         trim_to(&mut self.writes, limit);
         trim_to(&mut self.text_memos, limit);
         trim_to(&mut self.effects, limit);
+        trim_to(&mut self.timers, limit);
         trim_to(&mut self.splices, limit);
     }
 }
@@ -570,7 +652,12 @@ impl TurnScratch {
 /// The bytes of capacity an emptied scratch list keeps: 80 layout preimages.
 const RETAINED: usize = 64 * 1024;
 /// The bytes of capacity kept per scratch list after a published bulk revision settles.
-const IDLE_RETAINED: usize = 8 * 1024;
+const IDLE_RETAINED: usize = 2 * 1024;
+pub(crate) fn clear_idle<T>(v: &mut Vec<T>) {
+    v.clear();
+    trim_to(v, IDLE_RETAINED);
+}
+
 fn trim_to<T>(v: &mut Vec<T>, limit: usize) {
     let keep = limit / core::mem::size_of::<T>().max(1);
     if v.is_empty() && v.capacity() > keep {
@@ -704,186 +791,5 @@ impl PreAdmissionReserve {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    /// A turn that journals 65 layout preimages leaves the capacity for the next such
-    /// turn, which then grows nothing; a bulk turn's capacity is given back to 64 KiB.
-    #[test]
-    fn an_emptied_scratch_list_keeps_a_recurring_turns_capacity() {
-        let mut rows: Vec<[u8; 816]> = Vec::new();
-        for _ in 0..2 {
-            let before = rows.capacity();
-            rows.extend((0..65).map(|_| [0; 816]));
-            rows.clear();
-            trim_to(&mut rows, RETAINED);
-            assert!(rows.capacity() >= 65, "kept {}", rows.capacity());
-            if before > 0 {
-                assert_eq!(rows.capacity(), before, "the second turn grows nothing");
-            }
-        }
-        rows.extend((0..10_000).map(|_| [0; 816]));
-        rows.clear();
-        trim_to(&mut rows, RETAINED);
-        assert!(
-            rows.capacity() * 816 <= RETAINED,
-            "kept {}",
-            rows.capacity()
-        );
-    }
-    #[test]
-    fn publication_keeps_rows_stable_and_reuses_its_small_pages_after_rollback() {
-        type Rows = Paged<[u64; 64], 16>;
-        let mut rows = Rows::default();
-        let fill = |rows: &mut Rows, n| {
-            for i in rows.len()..n {
-                rows.reserve_one().unwrap();
-                rows.push([i as u64; 64]);
-            }
-        };
-        assert_eq!(core::mem::size_of::<Rows>(), 16);
-        fill(&mut rows, 1);
-        let first = rows.pages()[0].as_ptr();
-        fill(&mut rows, 1024);
-        assert_eq!((rows.len(), rows.pages().len()), (1024, 64));
-        assert_eq!(first, rows.pages()[0].as_ptr());
-        for _ in 0..10 {
-            rows.pop().unwrap();
-        }
-        assert_eq!(rows.len(), 1014);
-        rows.truncate(23);
-        assert_eq!((rows.len(), rows.pages().len()), (23, 2));
-        // A page reserved and not written leaves the length and the next pop as they were.
-        for _ in 0..7 {
-            assert_eq!(rows.pop().unwrap()[0], rows.len() as u64);
-        }
-        rows.reserve_one().unwrap();
-        assert_eq!(rows.len(), 16);
-        let last: Vec<_> = (0..3).map(|_| rows.pop().unwrap()[0]).collect();
-        assert_eq!(last, [15, 14, 13]);
-        rows.truncate(0);
-        assert_eq!((rows.len(), rows.pages().len()), (0, 1));
-        assert!(rows.pop().is_none());
-        fill(&mut rows, 16);
-        assert_eq!(first, rows.pages()[0].as_ptr());
-    }
-    #[test]
-    fn failed_first_touch_and_replay_can_record_again_in_the_same_turn() {
-        let mut s = crate::CoreSession::new(1);
-        let id = s.turn(|t| t.create_text("original")).unwrap();
-        let intermediate = (s.text("intermediate").unwrap(), Default::default());
-        let new = (s.text("new").unwrap(), Default::default());
-        let mut j = core::mem::take(&mut s.scratch.journal);
-        j.begin(DedupStamp(99));
-        let other = SlotId {
-            slot: 100,
-            generation: 0,
-        };
-        s.nodes.rows.refuse_page = true;
-        assert_eq!(
-            j.before_node(other.slot, &mut s.nodes),
-            Err(CoreFault::AllocationRefused)
-        );
-        j.before_heads(s.arena.heads).unwrap();
-        assert!(j.before_node(id.slot, &mut s.nodes).unwrap());
-        s.nodes.insert(id, intermediate.clone()).unwrap();
-        s.scratch.journal = j;
-        let watermark = s.scratch.mark();
-        let start = watermark.records;
-        let mut j = core::mem::take(&mut s.scratch.journal);
-        for _ in 0..2 {
-            assert!(j.before_node(other.slot, &mut s.nodes).unwrap());
-            s.nodes.insert(other, new.clone()).unwrap();
-            assert!(j.before_node(id.slot, &mut s.nodes).unwrap());
-            s.nodes.insert(id, new.clone()).unwrap();
-            j.replay(start, &mut s).unwrap();
-            assert_eq!(s.nodes.get(id).unwrap(), &intermediate);
-            assert!(s.nodes.rows.get(other.slot).is_none());
-            assert_eq!(j.records.len(), start);
-        }
-        s.scratch.journal = j;
-        s.scratch.reset(watermark);
-        let mut j = core::mem::take(&mut s.scratch.journal);
-        assert!(!j.before_node(id.slot, &mut s.nodes).unwrap());
-        j.replay(0, &mut s).unwrap();
-        assert_eq!(s.nodes.get(id).unwrap().0.try_string().unwrap(), "original");
-    }
-
-    #[test]
-    fn missing_preimages_and_missing_reserved_record_return_faults() {
-        let mut s = crate::CoreSession::new(1);
-        let mut j = TxnJournal::default();
-        assert_eq!(j.replay(1, &mut s), Err(CoreFault::OutOfBounds));
-        j.record(Undo::Layout(0, TouchStamp::default()));
-        assert_eq!(j.replay(0, &mut s), Err(CoreFault::InvalidPlan));
-        j.record(Undo::MetaPage(0));
-        assert_eq!(j.replay(0, &mut s), Err(CoreFault::OutOfBounds));
-        assert_eq!(
-            s.protocol.finish(None, None, || panic!("no reservation")),
-            Err(CoreVerdict::ResourceExhausted)
-        );
-    }
-
-    /// Forgetting settled records keeps the refusal it is told to keep, at the front, and
-    /// gives back the room a backlog grew.
-    #[test]
-    fn forgetting_records_keeps_the_last_refusal() {
-        let mut protocol = PreAdmissionReserve::default();
-        let refusal = Some(RefusalCause::Fault(CoreFault::DivByZero));
-        for n in 0..1_000 {
-            protocol.reserve(Limits::default()).unwrap();
-            let cause = if n == 500 { refusal } else { None };
-            protocol.finish(None, cause, || Ok(())).unwrap();
-        }
-        assert_eq!(protocol.forget(1_000, Some(500)), 999);
-        assert_eq!(protocol.records().len(), 1);
-        assert_eq!(protocol.records()[0].refusal, refusal);
-        assert!(protocol.records.capacity() <= 4);
-        assert_eq!(protocol.forget(1, None), 1);
-        assert!(protocol.records().is_empty());
-    }
-
-    #[test]
-    fn phase_revisions_must_fit_both_the_clock_and_the_reservation() {
-        let mut protocol = PreAdmissionReserve::default();
-        protocol.reserve(Limits::default()).unwrap();
-        assert_eq!(
-            protocol.next_revision(Revision(3)),
-            Err(CoreFault::ResourceExhausted)
-        );
-        protocol.reserved_end = Revision(u64::MAX);
-        assert_eq!(
-            protocol.next_revision(Revision(u64::MAX)),
-            Err(CoreFault::ResourceExhausted)
-        );
-    }
-
-    #[test]
-    fn refusal_finishes_in_the_reserved_record_and_clocks_never_wrap() {
-        let mut protocol = PreAdmissionReserve::default();
-        protocol.reserve(Limits::default()).unwrap();
-        let address = protocol.records.as_ptr();
-        let capacity = protocol.records.capacity();
-        assert_eq!(protocol.records.len(), 1);
-        assert!(protocol.records().is_empty());
-        protocol
-            .finish(
-                None,
-                Some(RefusalCause::Fault(CoreFault::DivByZero)),
-                || Ok(()),
-            )
-            .unwrap();
-        assert_eq!(protocol.records().as_ptr(), address);
-        assert_eq!(protocol.records.capacity(), capacity);
-        assert_eq!(protocol.records().len(), 1);
-        for (revision, stamp) in [(u64::MAX - 2, 0), (0, u64::MAX)] {
-            protocol.revision = Revision(revision);
-            protocol.stamp = DedupStamp(stamp);
-            assert_eq!(
-                protocol.reserve(Limits::default()),
-                Err(CoreVerdict::ResourceExhausted)
-            );
-            assert_eq!(protocol.clocks(), (Revision(revision), DedupStamp(stamp)));
-            assert_eq!(protocol.records.len(), 1);
-        }
-    }
-}
+#[path = "journal_tests.rs"]
+mod tests;

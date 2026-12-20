@@ -6,5 +6,6 @@ readings_ms = [233, 226, 227, 220, 223]
 gate = true
 
 package = "exact-markdown"
+paths = ["layout/api/tests/support/allocations.rs"]
 
 reason = "Executable and compile-fail documentation examples are measured separately from prepared test harnesses."

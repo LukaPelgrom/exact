@@ -5,14 +5,11 @@
 //! `localeCompare` pay 0 B for UCA collation code and weights.
 #![forbid(unsafe_code)]
 
-use exact_js_intl_catalogue::{PostcardBlobProvider, MAX_FORMATTER_CACHE_ENTRIES};
+use exact_js_intl_catalogue::{BoundedCache, PostcardBlobProvider};
 use icu_collator::options::{CollatorOptions as IcuOptions, Strength};
 use icu_collator::preferences::CollationNumericOrdering;
 use icu_collator::{Collator, CollatorPreferences};
-use icu_locale_core::Locale;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
-use writeable::Writeable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CollatorSensitivity {
@@ -40,8 +37,7 @@ impl Default for CollatorOptions {
 /// Cached `Intl.Collator` catalogue backed by `icu-collator.postcard`.
 pub struct CollatorCatalogue {
     provider: PostcardBlobProvider,
-    cache: HashMap<(String, CollatorOptions), Collator>,
-    order: VecDeque<(String, CollatorOptions)>,
+    cache: BoundedCache<(String, CollatorOptions), Collator>,
     formatter_builds: u64,
 }
 
@@ -50,8 +46,7 @@ impl CollatorCatalogue {
         let provider = PostcardBlobProvider::from_bytes(bytes)?;
         Ok(Self {
             provider,
-            cache: HashMap::new(),
-            order: VecDeque::new(),
+            cache: BoundedCache::default(),
             formatter_builds: 0,
         })
     }
@@ -61,7 +56,7 @@ impl CollatorCatalogue {
         self.formatter_builds
     }
 
-    /// Current number of cached collators (strictly bounded by [`MAX_FORMATTER_CACHE_ENTRIES`]).
+    /// Current number of cached collators (strictly bounded by [`exact_js_intl_catalogue::MAX_FORMATTER_CACHE_ENTRIES`]).
     pub fn cache_len(&self) -> usize {
         self.cache.len()
     }
@@ -73,42 +68,25 @@ impl CollatorCatalogue {
         a: &str,
         b: &str,
     ) -> Result<Ordering, String> {
-        let mut locale: Locale = locale_tag
-            .parse()
-            .map_err(|e| format!("invalid BCP 47 locale `{locale_tag}`: {e}"))?;
-        // Canonicalize cache key: drop private-use (`-x-...`), transformed, and other
-        // non-collation extensions so distinct `-x-*` tags collapse to one entry.
-        locale.extensions.private.clear();
-        locale.extensions.transform.clear();
-        locale.extensions.other.clear();
-        let canonical = locale.write_to_string().into_owned();
-        let key = (canonical, options.clone());
-        if !self.cache.contains_key(&key) {
-            let mut prefs = CollatorPreferences::from(&locale);
-            if options.numeric {
-                prefs.numeric_ordering = Some(CollationNumericOrdering::True);
-            }
-            let mut opts = IcuOptions::default();
-            opts.strength = Some(match options.sensitivity {
-                CollatorSensitivity::Base => Strength::Primary,
-                CollatorSensitivity::Accent => Strength::Secondary,
-                CollatorSensitivity::Case => Strength::Tertiary,
-                CollatorSensitivity::Variant => Strength::Quaternary,
-            });
-            let coll = Collator::try_new_with_buffer_provider(&self.provider, prefs, opts)
-                .map_err(|e| format!("Collator({locale_tag}): {e}"))?;
-            while self.cache.len() >= MAX_FORMATTER_CACHE_ENTRIES {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.cache.remove(&evicted);
-                } else {
-                    break;
+        let coll = self
+            .cache
+            .get_or_try_insert_locale(locale_tag, options, |locale| {
+                let mut prefs = CollatorPreferences::from(locale);
+                if options.numeric {
+                    prefs.numeric_ordering = Some(CollationNumericOrdering::True);
                 }
-            }
-            self.order.push_back(key.clone());
-            self.cache.insert(key.clone(), coll);
-            self.formatter_builds += 1;
-        }
-        let coll = self.cache.get(&key).expect("just inserted");
+                let mut opts = IcuOptions::default();
+                opts.strength = Some(match options.sensitivity {
+                    CollatorSensitivity::Base => Strength::Primary,
+                    CollatorSensitivity::Accent => Strength::Secondary,
+                    CollatorSensitivity::Case => Strength::Tertiary,
+                    CollatorSensitivity::Variant => Strength::Quaternary,
+                });
+                let coll = Collator::try_new_with_buffer_provider(&self.provider, prefs, opts)
+                    .map_err(|e| format!("Collator({locale_tag}): {e}"))?;
+                self.formatter_builds += 1;
+                Ok(coll)
+            })?;
         Ok(coll.as_borrowed().compare(a, b))
     }
 }

@@ -50,7 +50,7 @@ fn policy_precedes_the_append_and_leaves_a_reader_away_from_the_end_alone() {
     assert_eq!(s.window_position(id), Some((80., 80.)));
     s.action(ActionsId(1), &[]).unwrap();
     assert_eq!(s.window_position(id), Some((80., 100.)));
-    assert_eq!(s.list_placement(id).unwrap().end_slack, 0.);
+    assert_eq!(s.list_rows(id).unwrap().end_slack, 0.);
     settle(&mut s, id, 100.);
     s.action(ActionsId(1), &[]).unwrap();
     assert_eq!(s.window_position(id), Some((120., 120.)));
@@ -77,12 +77,17 @@ fn seeded_non_boolean_follow_reader_is_refused() {
     follow.expr = p.regions[0].subject;
     let gaps = crate::tests::DYNAMIC.admit_appkit(&p).unwrap().missing;
     assert_eq!(gaps.get("list.follow-end"), Some(&1));
+    let gaps = crate::tests::DYNAMIC
+        .admit_linked::<true, { !crate::COMPONENTS }>(&p)
+        .unwrap()
+        .missing;
+    assert_eq!(gaps.get("list.follow-end"), Some(&1));
 }
 
 const CONDITION: &str = "(pane == 1 && !finding && !folded)";
 
 fn following(s: &Session, id: SlotId) -> bool {
-    s.list_placement(id).unwrap().end_slack > 0.
+    s.list_rows(id).unwrap().end_slack > 0.
 }
 
 #[test]
@@ -153,9 +158,30 @@ fn each_mounted_pane_owns_its_derived_policy() {
           for i in range(count) key=i:
             view height=20
 "#;
-    let mut s = crate::boot(&plan(source), 1, Constraints::new(120 * 64, 200 * 64)).unwrap();
+    let p = plan(source);
+    check_panes(&p);
+    let paged = with_paged_code(p);
+    check_panes(&paged);
+    assert!(!paged.is_code_materialized());
+}
+
+fn check_panes(p: &Plan) {
+    let admission = crate::tests::DYNAMIC
+        .admit_linked::<true, { !crate::COMPONENTS }>(p)
+        .unwrap();
+    assert!(admission.missing.is_empty(), "{:?}", admission.missing);
+    let mut s = crate::boot(p, 1, Constraints::new(120 * 64, 200 * 64)).unwrap();
     let a = s.target("pane-1").unwrap();
     let b = s.target("pane-2").unwrap();
+    let reader = |id| {
+        s.list(id)
+            .unwrap()
+            .options
+            .follow_reader
+            .as_deref()
+            .unwrap()
+    };
+    assert!(Rc::ptr_eq(&reader(a).body, &reader(b).body));
     for id in [a, b] {
         settle(&mut s, id, 60.);
     }
@@ -250,24 +276,25 @@ fn follow_and_padding_change_in_the_same_turn() {
 fn pausing_preserves_the_issued_sequence_and_late_answers_cannot_retire_a_newer_end() {
     use exact_scroll_placement::{Ack, Payload};
     let (mut s, id) = chat(CHAT);
-    let place = |s: &mut Session| {
+    let place = |s: &mut Session, changed: bool| {
         settle(s, id, s.window_position(id).unwrap().0);
-        s.place_list(id, PLACEMENT_PIXEL);
+        assert_eq!(s.publish_list(id, PLACEMENT_PIXEL, false), changed);
+        assert!(!s.placements_moved(false));
         s.list_request(id).unwrap()
     };
-    s.place_list(id, PLACEMENT_PIXEL);
+    assert!(!s.publish_list(id, PLACEMENT_PIXEL, false));
     s.report_list(id, 60., 60., true, PLACEMENT_PIXEL);
     s.report_list(id, 60., 60., false, PLACEMENT_PIXEL);
     s.action(ActionsId(0), &[]).unwrap();
-    let first = place(&mut s);
+    let first = place(&mut s, true);
     assert_eq!(first.payload, Payload::End);
     s.action(ActionsId(1), &[]).unwrap();
-    assert_eq!(place(&mut s), first);
+    assert_eq!(place(&mut s, false), first);
     assert_eq!(s.list_end_pending(id), None);
     assert_eq!(s.window_position(id), Some((80., 100.)));
     settle(&mut s, id, 100.);
     s.action(ActionsId(1), &[]).unwrap();
-    let second = place(&mut s);
+    let second = place(&mut s, true);
     assert_eq!(second.payload, Payload::End);
     assert!(second.sequence > first.sequence);
     let answer = |sequence, offset| Ack {
@@ -278,11 +305,55 @@ fn pausing_preserves_the_issued_sequence_and_late_answers_cannot_retire_a_newer_
         offset,
         cancelled: false,
     };
-    assert!(!s.acknowledge_list(id, answer(first.sequence, 80.)));
+    assert!(!s.acknowledge_list(id, answer(first.sequence, 80.)).0);
     assert_eq!(s.list_request(id), Some(second));
-    assert!(s.acknowledge_list(id, answer(second.sequence, 120.)));
-    assert!(!s.acknowledge_list(id, answer(first.sequence, 80.)));
+    assert!(!s.placements_moved(false));
+    assert!(s.acknowledge_list(id, answer(second.sequence, 120.)).0);
+    assert!(!s.acknowledge_list(id, answer(first.sequence, 80.)).0);
     assert_eq!(s.list_request(id), None);
+    assert!(s.placements_moved(false));
+    assert!(s.publish_list(id, PLACEMENT_PIXEL, false));
+    assert!(!s.placements_moved(false));
+}
+
+#[cfg(not(any(exact_host_appkit, exact_android_canvas, target_family = "wasm")))]
+#[test]
+fn a_visible_reveal_withdraws_the_end_on_the_next_projection() {
+    let source = CHAT.replace("view height=20", "view height=20 testId=`row-${i}`");
+    let (mut s, id) = chat(&source);
+    assert!(!s.publish_list(id, PLACEMENT_PIXEL, false));
+    s.report_list(id, 60., 60., true, PLACEMENT_PIXEL);
+    s.report_list(id, 60., 60., false, PLACEMENT_PIXEL);
+    s.action(ActionsId(0), &[]).unwrap();
+    settle(&mut s, id, 80.);
+    assert!(s.publish_list(id, PLACEMENT_PIXEL, false));
+    assert!(s.list_request(id).is_some());
+
+    let target = s.target("row-6").unwrap();
+    s.reveal_list_ancestors(target);
+    assert!(s.placements_moved(false));
+    assert!(s.publish_list(id, PLACEMENT_PIXEL, false));
+    assert_eq!(s.list_request(id), None);
+    assert!(!s.placements_moved(false));
+}
+
+fn with_paged_code(mut p: Plan) -> Plan {
+    p.code_mut().resize(64 * 1024, 0);
+    let paged = Plan::decode_admitted::<{ exact_plan::table_id::ALL_MASK }>(&p.encode()).unwrap();
+    assert!(paged.is_code_paged());
+    paged
+}
+
+#[test]
+fn a_follow_reader_keeps_bytecode_paged_through_admission_and_mount() {
+    let paged = with_paged_code(plan(CHAT));
+    let mut s = crate::boot(&paged, 1, Constraints::new(120 * 64, 100 * 64)).unwrap();
+    let id = s.target("chat").unwrap();
+    settle(&mut s, id, 60.);
+    assert!(following(&s, id));
+    s.action(ActionsId(1), &[]).unwrap();
+    assert!(!following(&s, id));
+    assert!(!s.plan.is_code_materialized());
 }
 
 #[test]

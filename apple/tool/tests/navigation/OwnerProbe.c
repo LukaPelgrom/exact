@@ -60,6 +60,8 @@ int32_t exact_session_resize_placed_chain(void *s, const ExactViewportSample *sa
     return exact_session_resize_placed(s, sample, gap);
 }
 
+static uint8_t view_fields = 3;
+void probe_view_fields(uint8_t fields) { view_fields = fields; }
 static ExactLayoutRegions view_regions;
 static ExactSafeAreaInsets view_guide;
 ExactLayoutRegions probe_view_regions(void) { return view_regions; }
@@ -68,7 +70,7 @@ uint8_t exact_session_next_view_geometry(void *s, size_t *cursor, ExactContentOw
     if (*cursor != 0) return 0;
     *cursor = 1;
     *out = (ExactContentOwnerId){.node = 93, .generation = 2};
-    return 3;
+    return view_fields;
 }
 int32_t exact_session_update_view_geometry(void *s, uint64_t revision, ExactContentOwnerId id, const ExactLayoutRegions *regions, const ExactSafeAreaInsets *guide) {
     if (id.node != 93 || id.generation != 2) return -1;
@@ -76,4 +78,39 @@ int32_t exact_session_update_view_geometry(void *s, uint64_t revision, ExactCont
     view_regions = regions ? *regions : (ExactLayoutRegions){0};
     view_guide = guide ? *guide : (ExactSafeAreaInsets){0};
     return changed;
+}
+
+static ExactScrollMeasurement g_scroll;
+static int g_scroll_calls;
+static uint8_t g_scroll_fields;
+static bool g_scroll_measured;
+static uint32_t g_scroll_generation;
+void probe_scroll_mount(uint32_t generation) {
+    g_scroll_generation = generation;
+    g_scroll_measured = false;
+}
+void probe_scroll_fields(uint8_t fields) {
+    if (fields != g_scroll_fields) g_scroll_measured = false;
+    g_scroll_fields = fields;
+}
+ExactScrollMeasurement probe_scroll(void) { return g_scroll; }
+int probe_scroll_calls(void) { return g_scroll_calls; }
+
+int32_t exact_session_next_scroll_sample(void *s, size_t *cursor, ExactContentOwnerId *id,
+                                         uint8_t *fields, ExactScrollMeasurement *prior) {
+    if ((*cursor)++ != 0 || !g_scroll_fields) return 0;
+    *id = (ExactContentOwnerId){.node = 94, .generation = g_scroll_generation};
+    *fields = g_scroll_fields;
+    if (!g_scroll_measured) return 1;
+    *prior = g_scroll;
+    return 2;
+}
+
+int32_t exact_session_update_scroll_geometry(void *s, uint64_t rev, ExactContentOwnerId id,
+                                             const ExactScrollMeasurement *sample) {
+    if (id.node != 94 || id.generation != g_scroll_generation) return -1;
+    g_scroll_calls++;
+    g_scroll_measured = sample != NULL;
+    g_scroll = sample ? *sample : (ExactScrollMeasurement){0};
+    return 1;
 }

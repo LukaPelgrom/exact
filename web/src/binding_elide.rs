@@ -552,14 +552,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("app.contract"), src).unwrap();
-        let built = crate::build(&crate::Build {
-            app: dir.path().into(),
-            out: out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(built.exit_code, 0, "{:?}", built.findings);
-        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let html = crate::tests::publish(dir.path(), &out);
         assert!(
             !html.contains("kept('p") || !html.contains("=>item[1]"),
             "direct scalar field reads inside `for` must not wrap in kept()"

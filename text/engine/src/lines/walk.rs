@@ -114,9 +114,7 @@ fn scan_summary_from(
         measuring: false,
         seen: [false; 2],
     };
-    let mut first = [None; 2];
-    let mut last = [None; 2];
-    let mut counts = [0; 2];
+    let (mut first, mut last, mut counts) = ([None; 2], [None; 2], [0; 2]);
     let Poll::Ready(wrap_newline) = scan.collect(
         p,
         &mut Budget::new(u32::MAX),
@@ -169,19 +167,6 @@ fn line_to_range(flow: &Flow, line: &Line) -> LineRange {
 }
 
 impl PreparedCore {
-    fn query_settings(&self, offer: LineOffer) -> Settings {
-        Settings {
-            width: offer.width,
-            indent: offer.indent,
-            tab_size: self.tab_size,
-            direction: self.direction,
-            joining: self.joining,
-            vertical_calc: self.vertical_calc(),
-            #[cfg(debug_assertions)]
-            omitted: None,
-        }
-    }
-
     /// Walks one exact line starting at `cursor` using the single authoritative
     /// break-selection core (`P11`).
     ///
@@ -220,20 +205,20 @@ impl PreparedCore {
         if start >= self.flow.cells.len() {
             return None;
         }
-        let settings = self.query_settings(offer);
-        let p = PreparedRef {
-            core: self,
-            settings: &settings,
-            filter: offer.filter,
-        };
-        let indent = if start == 0 {
-            offer.indent.to_f64()
-        } else {
-            0.
-        };
+        let p = self.query_ref(offer);
+        let indent = (start == 0).then(|| offer.indent.to_f64()).unwrap_or(0.);
         let width = offer.width.to_f64() - indent;
         let summary = scan_summary_from(p, start, usize::MAX, indent, width);
-        Some(self.resolve_line_after_scan(p, cursor, indent, width, &summary, &mut shaper))
+        let mut fallback = None;
+        Some(self.resolve_line_after_scan(
+            p,
+            cursor,
+            indent,
+            width,
+            &summary,
+            &mut shaper,
+            &mut fallback,
+        ))
     }
 
     /// Walks all lines of the paragraph at `offer`, invoking `on_line` for each
@@ -245,7 +230,19 @@ impl PreparedCore {
     pub fn walk_line_ranges(
         &self,
         offer: LineOffer,
+        shaper: Option<&mut (dyn Shaper + '_)>,
+        on_line: impl FnMut(LineRange),
+    ) -> WalkOutcome<TextBlockMetrics> {
+        let mut fallback_job = None;
+        self.walk_bounded(offer, shaper, &mut fallback_job, None, on_line)
+    }
+
+    fn walk_bounded(
+        &self,
+        offer: LineOffer,
         mut shaper: Option<&mut (dyn Shaper + '_)>,
+        fallback_job: &mut Option<LineJob>,
+        stop_after: Option<(usize, LayoutUnit)>,
         mut on_line: impl FnMut(LineRange),
     ) -> WalkOutcome<TextBlockMetrics> {
         let mut cursor = LineCursor::default();
@@ -254,19 +251,9 @@ impl PreparedCore {
         if self.flow.cells.is_empty() {
             return WalkOutcome::Exact(metrics);
         }
-        let settings = self.query_settings(offer);
-        let p = PreparedRef {
-            core: self,
-            settings: &settings,
-            filter: offer.filter,
-        };
-        let uniform_height_baseline = if self.metrics.is_empty() {
-            Some(self.plain_metrics(0..0))
-        } else if self.runs.len() == 1 {
-            Some(self.plain_metrics(0..1))
-        } else {
-            None
-        };
+        let p = self.query_ref(offer);
+        let uniform_height_baseline = (self.metrics.is_empty() || self.runs.len() == 1)
+            .then(|| self.plain_metrics(0..usize::from(!self.metrics.is_empty())));
         let can_use_prefix_exact = self.plain_prefix_header
             && offer.filter == BreakFilter::Layout
             && shaper
@@ -300,24 +287,21 @@ impl PreparedCore {
                 while *rc < self.runs.len() && self.runs[*rc].run.bytes.end <= first_byte {
                     *rc += 1;
                 }
-                if !self
-                    .runs
-                    .get(*rc)
-                    .is_some_and(|c| safe_line_edge(c, first_byte))
-                {
-                    return false;
-                }
                 let mut er = *rc;
                 while er < self.runs.len() && self.runs[er].run.bytes.end < last_byte {
                     er += 1;
                 }
                 self.runs
-                    .get(er)
-                    .is_some_and(|c| safe_line_edge(c, last_byte))
+                    .get(*rc)
+                    .is_some_and(|c| safe_line_edge(c, first_byte))
+                    && self
+                        .runs
+                        .get(er)
+                        .is_some_and(|c| safe_line_edge(c, last_byte))
             };
 
             let mut used_prefix_fast = false;
-            let outcome = if can_use_prefix_exact && !summary.wrap_newline {
+            let fast_range = (can_use_prefix_exact && !summary.wrap_newline).then(|| {
                 let first = self.trim_start_at(start).min(end);
                 let fit_end = self.trim_end_at(end).max(first);
                 let used = summary.last_used;
@@ -326,17 +310,14 @@ impl PreparedCore {
                 let rounded = scaled.round();
                 #[cfg(exact_core_no_std)]
                 let rounded = libm::round(scaled);
-                let first_byte = self.flow.byte(first);
-                let last_byte = self.flow.byte(fit_end);
+                let (first_byte, last_byte) = (self.flow.byte(first), self.flow.byte(fit_end));
                 let ulp_safe = first < fit_end
-                    && (scaled - rounded).abs() > 1e-7
-                    && (used - width).abs() > 1e-7
+                    && ((first == 0 && indent == 0.)
+                        || ((scaled - rounded).abs() > 1e-7 && (used - width).abs() > 1e-7))
                     && (fits(used, width) || (summary.choice_count == 1 && !summary.has_earlier))
                     && line_edge_safe(first_byte, last_byte, &mut run_cursor);
-                if ulp_safe {
-                    let (height, baseline) = if let Some(hb) = uniform_height_baseline {
-                        hb
-                    } else {
+                ulp_safe.then(|| {
+                    let (height, baseline) = uniform_height_baseline.unwrap_or_else(|| {
                         while run_cursor < self.runs.len()
                             && self.runs[run_cursor].run.bytes.end <= first_byte
                         {
@@ -345,7 +326,7 @@ impl PreparedCore {
                         let runs = (run_cursor..self.runs.len())
                             .take_while(|&r| self.runs[r].run.bytes.start < last_byte);
                         self.plain_metrics(runs)
-                    };
+                    });
                     let range = LineRange::measured(
                         &self.flow,
                         start..end,
@@ -357,19 +338,19 @@ impl PreparedCore {
                     cursor = range.next;
                     used_prefix_fast = true;
                     WalkOutcome::Exact(range)
-                } else {
-                    self.resolve_line_after_scan(
-                        p,
-                        &mut cursor,
-                        indent,
-                        width,
-                        &summary,
-                        &mut shaper,
-                    )
-                }
-            } else {
-                self.resolve_line_after_scan(p, &mut cursor, indent, width, &summary, &mut shaper)
-            };
+                })
+            });
+            let outcome = fast_range.flatten().unwrap_or_else(|| {
+                self.resolve_line_after_scan(
+                    p,
+                    &mut cursor,
+                    indent,
+                    width,
+                    &summary,
+                    &mut shaper,
+                    fallback_job,
+                )
+            });
             prev_was_emergency = !used_prefix_fast || b.kind == BreakKind::Emergency;
             let range = match outcome {
                 WalkOutcome::Exact(r) => r,
@@ -382,6 +363,11 @@ impl PreparedCore {
             metrics.height = metrics.height.add(range.height);
             metrics.max_line_width = metrics.max_line_width.max(range.used);
             on_line(range);
+            if let Some((lim_lines, lim_width)) = stop_after {
+                if metrics.line_count > lim_lines || metrics.max_line_width > lim_width {
+                    break;
+                }
+            }
         }
         if all_exact {
             WalkOutcome::Exact(metrics)
@@ -390,6 +376,7 @@ impl PreparedCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_line_after_scan(
         &self,
         p: PreparedRef<'_>,
@@ -398,6 +385,7 @@ impl PreparedCore {
         width: f64,
         summary: &ScanSummary,
         shaper: &mut Option<&mut (dyn Shaper + '_)>,
+        fallback_job: &mut Option<LineJob>,
     ) -> WalkOutcome<LineRange> {
         let start = cursor.cell;
         let end = summary.end;
@@ -414,12 +402,11 @@ impl PreparedCore {
             }
         }
         if let Some(sh) = shaper.as_deref_mut() {
-            let mut job = LineJob {
-                start,
-                continuation: start > 0,
+            let job = fallback_job.get_or_insert_with(|| LineJob {
                 synchronous: true,
                 ..LineJob::default()
-            };
+            });
+            job.reset_for_walk(start);
             let line = loop {
                 match job.next_ref(p, sh, None, &mut Budget::new(u32::MAX)) {
                     Poll::Ready(Some(line)) => break line,
@@ -454,17 +441,6 @@ impl PreparedCore {
         self.walk_line_ranges(offer, shaper, |_| {})
     }
 
-    fn probe_exact(
-        &self,
-        w: LayoutUnit,
-        shaper: Option<&mut (dyn Shaper + '_)>,
-    ) -> Result<TextBlockMetrics, TightWidthNeedsShaper> {
-        match self.measure_block(LineOffer::width(w), shaper) {
-            WalkOutcome::Exact(m) => Ok(m),
-            WalkOutcome::Estimated(_) => Err(TightWidthNeedsShaper),
-        }
-    }
-
     /// Exact shrink-wrap width solver (`LLP 1186.004` D4): finds the minimum
     /// width `w <= max_width` (to within `precision`) that preserves the line
     /// count at `max_width` without introducing overflow.
@@ -482,16 +458,26 @@ impl PreparedCore {
         }
         let precision = precision.max(LayoutUnit::from_raw(1));
         let max_width = max_width.max(LayoutUnit::ZERO);
-        let mut measure = |w| self.probe_exact(w, shaper.as_deref_mut());
-        let base = measure(max_width)?;
-        let single = base.line_count <= 1;
-        let overflow = base.max_line_width > max_width;
+        let (can_early_stop, mut fallback_job) =
+            (shaper.is_some() || self.all_breaks_prefix_exact, None);
+        let mut probe = |w, stop| match self.walk_bounded(
+            LineOffer::width(w),
+            shaper.as_deref_mut(),
+            &mut fallback_job,
+            stop,
+            |_| {},
+        ) {
+            WalkOutcome::Exact(m) => Ok(m),
+            WalkOutcome::Estimated(_) => Err(TightWidthNeedsShaper),
+        };
+        let base = probe(max_width, None)?;
+        let (single, overflow) = (base.line_count <= 1, base.max_line_width > max_width);
         if single && overflow {
             return Ok(max_width);
         }
         let mut accepts = |w| -> Result<_, TightWidthNeedsShaper> {
-            let m = measure(w)?;
             let limit = if overflow { base.max_line_width } else { w };
+            let m = probe(w, can_early_stop.then_some((base.line_count, limit)))?;
             Ok(m.line_count <= base.line_count && m.max_line_width <= limit)
         };
         let mut hi = max_width;
@@ -500,11 +486,9 @@ impl PreparedCore {
         }
         // FIT_ALLOWANCE can keep a single line intact just below its width.
         // Try a whole pixel less before widening the search to zero.
-        let mut lo = if single {
-            LayoutUnit::from_raw(hi.raw().saturating_sub(LayoutUnit::SCALE))
-        } else {
-            LayoutUnit::ZERO
-        };
+        let mut lo = single
+            .then(|| LayoutUnit::from_raw(hi.raw().saturating_sub(LayoutUnit::SCALE)))
+            .unwrap_or(LayoutUnit::ZERO);
         if accepts(lo)? {
             if lo == LayoutUnit::ZERO || accepts(LayoutUnit::ZERO)? {
                 return Ok(LayoutUnit::ZERO);

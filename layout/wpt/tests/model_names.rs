@@ -1,4 +1,5 @@
 //! Small CSS name and keyword helpers factored out of `model.rs`.
+use crate::values;
 use exact_layout::*;
 
 pub fn display_from(value: &str) -> Display {
@@ -12,14 +13,16 @@ pub fn display_from(value: &str) -> Display {
         "inline-flex" => Display::InlineFlex,
         "grid" => Display::Grid,
         "inline-grid" => Display::InlineGrid,
+        "table" => Display::Table,
         "contents" => Display::Contents,
         _ => unreachable!(),
     }
 }
 
-pub fn display_name(display: Display) -> &'static str {
+pub fn display_name(name: &str, display: Display) -> &'static str {
     match display {
         Display::None => "none",
+        Display::Block if name == "caption" => "table-caption",
         Display::Block => "block",
         Display::FlowRoot => "flow-root",
         Display::Inline => "inline",
@@ -28,6 +31,10 @@ pub fn display_name(display: Display) -> &'static str {
         Display::InlineFlex => "inline-flex",
         Display::Grid => "grid",
         Display::InlineGrid => "inline-grid",
+        Display::Table => "table",
+        Display::TableRow if name == "tbody" => "table-row-group",
+        Display::TableRow => "table-row",
+        Display::TableCell => "table-cell",
         Display::Contents => "contents",
         _ => unreachable!(),
     }
@@ -58,6 +65,39 @@ pub fn inline(display: Display) -> bool {
     )
 }
 
+/// Fill only sides left unset after mapping author declarations to physical edges.
+pub fn element_defaults(
+    name: &str,
+    writing: Writing,
+    rules: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let defaults: &[_] = match name {
+        "hr" => &[
+            ("margin-block", "0.5em"),
+            ("margin-inline", "auto"),
+            ("border", "1px inset"),
+            ("overflow", "hidden"),
+        ],
+        "button" => &[("padding", "1px 6px"), ("border", "2px outset")],
+        "legend" => &[("padding-inline", "2px")],
+        "fieldset" => &[
+            ("margin-inline", "2px"),
+            ("border", "2px groove"),
+            ("padding-block", "0.35em 0.625em"),
+            ("padding-inline", "0.75em"),
+            ("min-inline-size", "min-content"),
+        ],
+        _ => return Ok(()),
+    };
+    for &(property, value) in defaults {
+        for (key, value) in values::expand(property, value)? {
+            let key = values::physical(&key, writing).unwrap_or(key);
+            rules.entry(key).or_insert(value);
+        }
+    }
+    Ok(())
+}
+
 // HTML rendering §15.3.6, in the order font size and block margin.
 pub fn heading(name: &str) -> Option<(f32, f32)> {
     Some(match name {
@@ -74,7 +114,7 @@ pub fn heading(name: &str) -> Option<(f32, f32)> {
 /// The style adapter's declarations, written as the browser parses them.
 /// Every element states every property the converter models, so no user-agent
 /// default or author sheet supplies a value the converter did not use.
-pub fn browser_css(css: &str, inherits_size: bool, display: Display) -> String {
+pub fn browser_css(css: &str, inherits_size: bool, display: &str) -> String {
     let mut out = String::new();
     for declaration in css.split(';').filter(|d| !d.is_empty()) {
         let (name, value) = declaration.split_once(':').expect("adapter declaration");
@@ -89,7 +129,7 @@ pub fn browser_css(css: &str, inherits_size: bool, display: Display) -> String {
             continue;
         }
         let value = match (name.as_str(), value) {
-            ("display", _) => display_name(display).to_owned(),
+            ("display", _) => display.to_owned(),
             ("font-size", _) if inherits_size => "inherit".into(),
             ("font-size", size) => format!("{size}px"),
             ("max-width" | "max-height", "auto") => "none".into(),
@@ -163,20 +203,12 @@ pub fn size_keyword(value: &str) -> Option<SizeKeyword> {
     }
 }
 
-pub fn intrinsic_keyword(value: &str) -> Option<IntrinsicSizeKeyword> {
-    match value {
-        "min-content" => Some(IntrinsicSizeKeyword::MinContent),
-        "max-content" => Some(IntrinsicSizeKeyword::MaxContent),
-        "fit-content" => Some(IntrinsicSizeKeyword::FitContent),
-        _ => None,
-    }
-}
-
-pub fn keyword_css(kw: IntrinsicSizeKeyword) -> &'static str {
-    match kw {
-        IntrinsicSizeKeyword::MinContent => "min-content",
-        IntrinsicSizeKeyword::MaxContent => "max-content",
-        IntrinsicSizeKeyword::FitContent => "fit-content",
+pub fn intrinsic_keyword(keyword: SizeKeyword) -> Option<IntrinsicSizeKeyword> {
+    match keyword {
+        SizeKeyword::MinContent => Some(IntrinsicSizeKeyword::MinContent),
+        SizeKeyword::MaxContent => Some(IntrinsicSizeKeyword::MaxContent),
+        SizeKeyword::FitContent => Some(IntrinsicSizeKeyword::FitContent),
+        SizeKeyword::Stretch | SizeKeyword::Content => None,
     }
 }
 

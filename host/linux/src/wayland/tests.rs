@@ -15,3 +15,20 @@ fn seeded_xrgb_rejects_swapped_channels_and_an_extra_frame_copy() {
     assert!(accepts(&xrgb(&pixels)));
     assert!(xrgb(&[]).is_empty());
 }
+
+#[test]
+fn seeded_disabled_repeat_removes_the_wake_deadline() {
+    use std::time::{Duration, Instant};
+
+    let mut held = Some((103, Instant::now()));
+    let period = (Duration::from_millis(300), Duration::from_millis(40));
+    assert_eq!(super::repeat_info(25, 300, &mut held), Some(period));
+    assert!(held.is_some());
+    assert_eq!(super::repeat_info(0, 300, &mut held), None);
+    assert!(
+        held.is_none(),
+        "a past deadline makes an idle display poll continuously"
+    );
+    assert_eq!(super::repeat_info(25, 300, &mut held), Some(period));
+    assert!(held.is_none(), "re-enabling repeat resurrected the old key");
+}

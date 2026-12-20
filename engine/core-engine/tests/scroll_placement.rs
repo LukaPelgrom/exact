@@ -60,7 +60,11 @@ impl Lab {
     /// `pixel` is the host's points per physical pixel, zero when unknown; a
     /// host that does not place lists passes none.
     fn boot_with(options: &str, count: usize, pixel: Option<f64>) -> Self {
-        let plan = contract::compile(&source(options, count)).unwrap();
+        Self::from_source(&source(options, count), pixel)
+    }
+
+    fn from_source(source: &str, pixel: Option<f64>) -> Self {
+        let plan = contract::compile(source).unwrap();
         assert!(exact_core_link::admit(&plan).unwrap().missing.is_empty());
         let host = HostInputs {
             viewport: Viewport {
@@ -84,6 +88,20 @@ impl Lab {
         lab
     }
 
+    #[cfg(target_os = "ios")]
+    fn commands(&mut self) -> Vec<exact_core_engine::HostCommand> {
+        let h = self.snapshot.header;
+        let mut commands = self
+            .engine
+            .take_acknowledged_host_commands(Acknowledgement::new(
+                h.session,
+                h.revision,
+                h.generation,
+            ));
+        commands.extend(self.engine.take_host_commands());
+        commands
+    }
+
     fn find(&mut self, test_id: &str) -> u32 {
         let Ok(Answered::Node(Some(node))) = self.engine.sync(Question::Find {
             test_id: test_id.into(),
@@ -95,14 +113,18 @@ impl Lab {
 
     fn take(&mut self) -> Option<Revision> {
         let revision = self.engine.take_revision().unwrap()?;
-        self.snapshot.apply(&revision).unwrap();
+        self.present(&revision);
+        Some(revision)
+    }
+
+    fn present(&mut self, revision: &Revision) {
+        self.snapshot.apply(revision).unwrap();
         let h = revision.header;
         assert_eq!(
             self.engine
                 .acknowledge(Acknowledgement::new(h.session, h.revision, h.generation)),
             Verdict::Accepted
         );
-        Some(revision)
     }
 
     fn row(&self) -> Option<ScrollPlacement> {
@@ -118,10 +140,14 @@ impl Lab {
     }
 
     fn press(&mut self, test_id: &str) {
+        self.run_press(test_id);
+        self.take();
+    }
+
+    fn run_press(&mut self, test_id: &str) {
         let node = self.find(test_id);
         assert_eq!(self.engine.post(Event::Press { node }), Verdict::Queued);
         assert_eq!(self.engine.run(), Verdict::Accepted);
-        self.take();
     }
 
     /// A drag or its deceleration, then rest at `offset`.
@@ -181,6 +207,10 @@ impl Lab {
 
     /// The host's answer to the published row, as the UIKit consumer sends it.
     fn answer(&mut self, row: ScrollPlacement, applied: f64, offset: f64) {
+        self.respond(row, applied, offset, false);
+    }
+
+    fn respond(&mut self, row: ScrollPlacement, applied: f64, offset: f64, cancelled: bool) {
         let h = self.snapshot.header;
         let (record, value) = placement_observation(
             h.session,
@@ -189,7 +219,7 @@ impl Lab {
             [row.sequence, row.input_epoch, row.run],
             applied,
             offset,
-            false,
+            cancelled,
         );
         assert_eq!(record.phase, Phase::Completed as u32);
         assert_eq!(
@@ -252,6 +282,46 @@ fn prepends_publish_their_cumulative_displacement_until_answered() {
 }
 
 #[test]
+fn an_answer_from_the_displayed_list_waits_for_the_frame_in_flight() {
+    let mut lab = Lab::boot("");
+    lab.drag_to(400., 600.);
+    lab.press("prepend");
+    let shift = lab.row().unwrap();
+
+    lab.run_press("add");
+    let next = lab.engine.take_revision().unwrap().unwrap();
+    lab.answer(shift, 80., 480.);
+    lab.present(&next);
+    assert_eq!(lab.row(), Some(shift));
+
+    lab.take().expect("withdraw the answered shift");
+    assert_eq!(lab.row(), None);
+    assert!(lab.take().is_none());
+}
+
+#[test]
+fn the_first_and_resized_ports_fill_before_any_scroll_report() {
+    let list = source("initial-item-count=1", 200).replace("height=200", "height=\"50%\"");
+    let mut lab = Lab::from_source(&list, Some(0.));
+    assert!(lab.mounted("item-4"));
+    assert!(!lab.mounted("item-14"));
+
+    assert_eq!(
+        lab.engine.resize(Viewport {
+            width: 320.,
+            height: 1200.,
+            font: 16.,
+        }),
+        Verdict::Accepted
+    );
+    lab.take().unwrap();
+    assert!(lab.mounted("item-14"));
+    assert!(!lab.mounted("item-199"));
+    assert_eq!(lab.row(), None);
+    assert!(lab.take().is_none());
+}
+
+#[test]
 fn a_host_that_does_not_place_lists_receives_no_request() {
     let mut lab = Lab::boot_with("scrollFollowEnd=true", 20, None);
     lab.drag_to(600., 600.);
@@ -262,21 +332,24 @@ fn a_host_that_does_not_place_lists_receives_no_request() {
     assert_eq!(lab.row(), None);
 }
 
-/// A host without a placement consumer refuses `scroll-start="end"`; the
-/// hostless session here is one, so only the iOS admission accepts it.
 #[test]
-fn only_ios_admits_a_list_that_starts_at_its_end() {
+fn opening_at_the_end_requires_a_placement_consumer() {
+    use exact_core_plan::AdmissionHost::*;
     let plan = contract::compile(&source(r#"scroll-start="end""#, 20)).unwrap();
     assert!(exact_core_link::admit_ios(&plan, false)
         .unwrap()
         .missing
         .is_empty());
-    let hostless = exact_core_link::admit(&plan).unwrap();
-    assert!(
-        hostless.missing.contains_key("list.window-policy"),
-        "{:?}",
-        hostless.missing
-    );
+    exact_core_link::emit_appkit(&plan, false, false, true, false).unwrap();
+    for host in [Portable, AndroidCanvas, AppKit, AndroidHybrid] {
+        let admission = exact_core_link::DYNAMIC
+            .admit_on(host, &plan, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            admission.missing.contains_key("list.window-policy"),
+            matches!(host, Portable | AndroidCanvas)
+        );
+    }
 }
 
 /// A short drag whose live reports the host suppressed breaks the pin: its
@@ -307,6 +380,149 @@ fn a_reveal_from_the_end_of_a_pinned_list_keeps_its_destination() {
             lab.mounted("item-0"),
             "pinned={pinned}: the revealed row is not mounted"
         );
+    }
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn the_initial_top_wins_over_the_end_until_the_reader_returns() {
+    let mut lab = Lab::long(r#"scroll-start="end" scrollFollowEnd=true scrollTop=0"#);
+    assert!(lab.row().is_none(), "the initial top competed with the end");
+    lab.drag_to(7800., 7800.);
+    lab.press("add");
+    assert_eq!(lab.row().map(|row| row.kind), Some(0));
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn an_authored_jump_supersedes_follow_only_when_the_top_changes() {
+    let app = source("scrollFollowEnd=true scrollTop=requested", 200)
+        .replace("state before", "state requested = 7800\n  state before")
+        .replace(
+            "count = count + 1",
+            "count = count + 1\n    requested = 400",
+        );
+    let mut lab = Lab::from_source(&app, Some(0.5));
+    assert!(lab.mounted("item-199"), "the first window missed scrollTop");
+    lab.drag_to(7800., 7800.);
+    lab.press("add");
+    assert!(
+        lab.row().is_none(),
+        "an end competed with the authored jump"
+    );
+    lab.scroll(400., 7860.);
+    lab.press("add");
+    assert!(lab.row().is_none(), "the jump left the reader pinned");
+    lab.drag_to(7900., 7900.);
+    lab.press("add");
+    assert_eq!(lab.row().map(|row| row.kind), Some(0));
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn a_reveal_to_the_last_row_resumes_following_at_the_reported_end() {
+    let app = source("scrollFollowEnd=true", 200).replace(
+        r#"scrollIntoView("feed", 0, block="start")"#,
+        r#"scrollIntoView("feed", 199, block="end")"#,
+    );
+    let mut lab = Lab::from_source(&app, Some(0.5));
+    lab.press("jump");
+    assert_ne!(lab.find("item-199"), 0);
+    lab.scroll(7800., 7800.);
+    lab.press("add");
+    assert_eq!(lab.row().map(|row| row.kind), Some(0));
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn an_element_reveal_supersedes_a_deferred_end_even_when_already_visible() {
+    use exact_core_engine::{HostCommand, RevealPosition};
+
+    for (block, offset) in [("end", 480.), ("nearest", 600.)] {
+        let app = source("scrollFollowEnd=true", 20)
+            .replace("row testId=", "row id=`target${i}` testId=")
+            .replace(
+                r#"scrollIntoView("feed", 0, block="start")"#,
+                &format!(r#"scrollIntoView("target16", block="{block}", behavior="instant")"#),
+            );
+        let mut lab = Lab::from_source(&app, Some(0.5));
+        lab.drag_to(600., 600.);
+        lab.notice(1, 600.);
+        lab.press("add");
+        assert_eq!(lab.row(), None);
+        // Layout reports the larger range while the finger stays still.
+        lab.scroll(600., 640.);
+        let end = lab.row().unwrap();
+        assert_eq!((end.kind, end.input_epoch), (0, 1));
+        lab.press("jump");
+        let target = lab.find("item-16");
+        assert!(lab.engine.take_host_commands().iter().any(|command| {
+            matches!(command, HostCommand::Reveal(id, RevealPosition::Align { .. }) if *id == target)
+        }));
+        // AppKit consumes the superseded row at the clip's actual position.
+        assert_eq!(lab.row(), Some(end));
+        lab.respond(end, 0., offset, true);
+        lab.notice(1, offset);
+        if offset != 600. {
+            lab.scroll(offset, 640.);
+        }
+        lab.press("add");
+        assert_ne!(lab.row().map(|row| row.kind), Some(0), "{block}");
+        lab.press("prepend");
+        assert_eq!(lab.row().map(|row| (row.kind, row.total)), Some((1, 80.)));
+    }
+}
+
+#[cfg(exact_host_appkit)]
+#[test]
+fn an_append_cannot_follow_the_end_over_a_reveal_before_the_range_report() {
+    use exact_core_engine::{HostCommand, RevealPosition};
+    let app = source("scrollFollowEnd=true", 20)
+        .replace("row testId=", "row id=`target${i}` testId=")
+        .replace(
+            r#"scrollIntoView("feed", 0, block="start")"#,
+            "count = count + 1\n    scrollIntoView(\"target16\", block=\"nearest\", behavior=\"instant\")",
+        );
+    for (separate, report_range) in [(true, false), (true, true), (false, false), (false, true)] {
+        let app = if separate {
+            app.replace("count = count + 1\n    scrollIntoView", "scrollIntoView")
+        } else {
+            app.clone()
+        };
+        let mut lab = Lab::from_source(&app, Some(0.5));
+        lab.drag_to(600., 600.);
+        lab.notice(1, 600.);
+        if separate {
+            lab.press("add");
+            assert_eq!(lab.row(), None);
+        }
+        lab.press("jump");
+        let h = lab.snapshot.header;
+        let mut commands = lab
+            .engine
+            .take_acknowledged_host_commands(Acknowledgement::new(
+                h.session,
+                h.revision,
+                h.generation,
+            ));
+        commands.extend(lab.engine.take_host_commands());
+        let target = lab.find("item-16");
+        assert!(commands.iter().any(|command| {
+            matches!(command, HostCommand::Reveal(id, RevealPosition::Align { .. }) if *id == target)
+        }));
+        // The target is visible. AppKit cancels any deferred End without moving the clip.
+        let end = lab.row().expect("the reveal must carry the measured end");
+        assert_eq!((end.kind, end.input_epoch), (0, 1));
+        lab.respond(end, 0., 600., true);
+        if report_range {
+            lab.scroll(600., 640.);
+        }
+        lab.notice(1, 600.);
+        assert_eq!(lab.row(), None, "rest followed the append over the reveal");
+        lab.press("add");
+        assert_eq!(lab.row(), None);
+        lab.press("prepend");
+        assert_eq!(lab.row().map(|row| (row.kind, row.total)), Some((1, 80.)));
     }
 }
 
@@ -464,4 +680,158 @@ fn an_unechoed_answer_moves_the_readers_baseline() {
         Some(0),
         "a finger held at the end did not follow at rest"
     );
+}
+
+// A nearest reveal of a visible element leaves UIKit's offset unchanged.
+#[cfg(target_os = "ios")]
+#[test]
+fn an_element_reveal_during_a_drag_supersedes_only_its_lists_end() {
+    use exact_core_engine::{HostCommand, RevealPosition};
+
+    for (separate, outside, report_range) in [
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let target = if outside { "outside" } else { "target16" };
+        let append = if separate {
+            ""
+        } else {
+            "count = count + 1\n    "
+        };
+        let app = source("scrollFollowEnd=true", 20)
+            .replace("row testId=", "row id=`target${i}` testId=")
+            .replace(
+                "button testId=\"add\"",
+                "button id=\"outside\" testId=\"add\"",
+            )
+            .replace(
+                r#"scrollIntoView("feed", 0, block="start")"#,
+                &format!(
+                    r#"{append}scrollIntoView("{target}", block="nearest", behavior="instant")"#
+                ),
+            );
+        let mut lab = Lab::from_source(&app, Some(0.5));
+        lab.drag_to(600., 600.);
+        lab.notice(1, 600.);
+        if separate {
+            lab.press("add");
+        }
+        lab.press("jump");
+        let commands = lab.commands();
+        let target = lab.find(if outside { "add" } else { "item-16" });
+        assert!(
+            matches!(commands.as_slice(), [HostCommand::Reveal(id, RevealPosition::Align { block: 3, .. })] if *id == target)
+        );
+        if report_range {
+            lab.scroll(600., 640.);
+        }
+        lab.notice(1, 600.);
+        assert_eq!(
+            lab.row().map(|r| r.kind),
+            outside.then_some(0),
+            "separate={separate}, outside={outside}, report_range={report_range}"
+        );
+        if !outside {
+            lab.press("add");
+            assert_eq!(lab.row(), None);
+            lab.press("prepend");
+            assert_eq!(lab.row().map(|r| (r.kind, r.total)), Some((1, 80.)));
+        }
+    }
+}
+
+// UIKit reads the current snapshot again at rest, before taking another frame.
+#[cfg(target_os = "ios")]
+#[test]
+fn an_element_reveal_retires_a_deferred_prepend_before_rest() {
+    for separate in [false, true] {
+        let prepend = if separate {
+            ""
+        } else {
+            "before = before + 2\n    "
+        };
+        let app = source("", 20)
+            .replace("row testId=", "row id=`target${i}` testId=")
+            .replace(
+                r#"scrollIntoView("feed", 0, block="start")"#,
+                &format!(
+                    r#"{prepend}scrollIntoView("target12", block="nearest", behavior="instant")"#
+                ),
+            );
+        let mut lab = Lab::from_source(&app, Some(0.5));
+        lab.drag_to(400., 600.);
+        lab.notice(1, 400.);
+        if separate {
+            lab.press("prepend");
+            assert_eq!(lab.row().map(|r| (r.kind, r.total)), Some((1, 80.)));
+        }
+        lab.press("jump");
+        assert_eq!(
+            lab.row(),
+            None,
+            "published an obsolete shift, separate={separate}"
+        );
+        // A new drag can interrupt deceleration before the first rest notice.
+        lab.notice(2, 400.);
+        lab.notice(1, 480.);
+        lab.notice(2, 400.);
+        assert_eq!(lab.row(), None);
+        lab.press("prepend");
+        assert_eq!(lab.row().map(|r| (r.kind, r.total)), Some((1, 80.)));
+    }
+}
+
+// A later prepend has already advanced core's reading row. UIKit still
+// reports its old offset when the finger lifts, before applying the shift.
+#[cfg(target_os = "ios")]
+#[test]
+fn rest_after_a_reveal_keeps_a_new_unapplied_prepend_in_the_window() {
+    let app = source("", 200)
+        .replace("row testId=", "row id=`target${i}` testId=")
+        .replace("before = before + 2", "before = before + 60")
+        .replace(
+            r#"scrollIntoView("feed", 0, block="start")"#,
+            r#"scrollIntoView("target102", block="nearest", behavior="instant")"#,
+        );
+    let mut lab = Lab::from_source(&app, Some(0.5));
+    lab.drag_to(4000., 7800.);
+    lab.notice(1, 4000.);
+    lab.press("jump");
+    assert_eq!(lab.commands().len(), 1);
+    lab.press("prepend");
+    let shift = lab.row().expect("the later prepend keeps its correction");
+    assert_eq!((shift.kind, shift.total), (1, 2400.));
+    lab.notice(1, 4000.);
+    assert_eq!(lab.row(), Some(shift));
+    assert!(lab.mounted("item-162"), "lost the shifted reading row");
+    assert!(!lab.mounted("item-102"), "prepared the old offset");
+    lab.answer(shift, 2400., 6400.);
+    assert_eq!(lab.row(), None);
+}
+
+/// An empty chat that follows its end reports no position. Its first page that
+/// overflows the port still opens at the end.
+#[test]
+fn an_empty_following_list_opens_its_first_overflow_at_the_end() {
+    let mut lab = Lab::boot_with("scrollFollowEnd=true", 0, Some(0.));
+    lab.press("add");
+    let row = lab.row().expect("the first page publishes the end");
+    assert_eq!(row.kind, 0);
+    lab.answer(row, 0., 0.);
+    for _ in 0..5 {
+        lab.press("add");
+    }
+    let row = lab.row().expect("the first overflow publishes the end");
+    assert_eq!(row.kind, 0);
+    lab.answer(row, 0., 40.);
+    assert_eq!(lab.row(), None);
+    // A list that does not follow keeps its first page where it opened.
+    let mut ordinary = Lab::boot_with("", 0, Some(0.));
+    for _ in 0..6 {
+        ordinary.press("add");
+    }
+    assert_eq!(ordinary.row(), None);
 }

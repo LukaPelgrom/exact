@@ -255,6 +255,11 @@ class ImageDiskCache(
             return true
         }
 
+        internal fun noStore(headers: List<Pair<String, String>>): Boolean =
+            headers.any { (name, value) ->
+                name.equals("Cache-Control", true) && value.split(',').any { it.trim().equals("no-store", true) }
+            }
+
         fun parseMeta(
             url: String,
             headers: List<Pair<String, String>>,
@@ -262,9 +267,8 @@ class ImageDiskCache(
             nowWallMs: Long,
             prior: EntryMeta? = null,
         ): EntryMeta? {
-            if (url.isEmpty() || !isSafeExicField(url)) return null
+            if (url.isEmpty() || !isSafeExicField(url) || noStore(headers)) return null
             var hasCacheControl = false
-            var noStore = false
             var ccNoCache = false
             var ccMustRevalidate = false
             var ccImmutable = false
@@ -287,7 +291,6 @@ class ImageDiskCache(
                     for (part in v.split(',')) {
                         val d = part.trim()
                         when {
-                            d.equals("no-store", true) -> noStore = true
                             d.equals("no-cache", true) -> ccNoCache = true
                             d.equals("must-revalidate", true) -> ccMustRevalidate = true
                             d.equals("immutable", true) -> ccImmutable = true
@@ -323,7 +326,6 @@ class ImageDiskCache(
                     }
                 }
             }
-            if (noStore) return null
             // RFC 9111 §4.3.4: a 304 response replaces supplied header fields and preserves omitted ones.
             val useSupplied = hasCacheControl || prior == null
             val noCache = if (useSupplied) ccNoCache else prior!!.noCache

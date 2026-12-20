@@ -1,15 +1,39 @@
 component App:
+  state rows = range(20)
   state expanded = false
   action toggle:
-    expanded = !expanded
+    let next = !expanded
+    expanded = next
+    copyText(next ? "Expanded" : "Collapsed")
+  action closing:
+    copyText("Closing")
+  action dismiss:
+    copyText("Dismissed")
+    hidePopover("panel")
+  action reopen:
+    copyText("Reopened")
+    hidePopover("panel")
+    showPopover("panel", source="tray")
+  action zoom:
+    setPageZoom(1.5)
   view:
     column width="100%" height="100%":
-      button -exact-menu="status" commandfor="panel" command="toggle-popover" testId="tray":
+      button id="tray" -exact-menu="status" commandfor="panel" command="toggle-popover" testId="tray":
         text "Panel"
       button popovertarget="panel" align-self="flex-start" width=80 testId="ordinary":
         text "Details"
       column id="panel" popover="auto" width=240 height=(expanded ? 180 : 100) testId="panel":
         button appearance="none" press=toggle testId="resize":
           text (expanded ? "Less" : "More")
-        button commandfor="panel" command="hide-popover" testId="close":
+        button appearance="none" press=zoom testId="zoom":
+          text "Zoom in"
+        button press=closing commandfor="panel" command="hide-popover" testId="close":
           text "Close"
+        button press=dismiss testId="dismiss":
+          text "Dismiss"
+        button press=reopen testId="reopen":
+          text "Reopen"
+      list virtualized=true listStyle="none" width=200 height=100 estimated-item-height=40:
+        for i in rows key=i:
+          row height=40:
+            text `Row ${i}`

@@ -127,6 +127,52 @@ pub(super) fn compare(row: &Value, expected: &[Value]) -> Vec<Finding> {
 const FIRST: [u8; 3] = [30, 100, 70];
 const SECOND: [u8; 3] = [60, 40, 160];
 
+pub(super) fn walk_publications(
+    name: &str,
+    steps: &[Value],
+    release: &super::Product,
+    development: &super::Product,
+    (mutation, seed): (&super::Product, &str),
+    content_size: Option<&str>,
+    capture_state: impl Fn(usize) -> bool,
+) -> super::Result<[Value; 3]> {
+    use super::{walk_capturing, Result, Simulator};
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    assert_ne!(release.bundle, development.bundle);
+    assert!(
+        std::env::var_os("EXACT_TEST_BOOTED_SIMULATOR").is_none(),
+        "unset EXACT_TEST_BOOTED_SIMULATOR so the walk owns its simulator"
+    );
+    let mut device = Simulator::named_for_automation(&format!("{name}-{}", std::process::id()))?;
+    eprintln!("{name} simulator {}", device.id);
+    let records = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
+        if let Some(size) = content_size {
+            device.content_size(size)?;
+        }
+        let mut run = |product, seed: &str| {
+            walk_capturing(&mut device, product, "/", steps, seed, &capture_state)
+        };
+        Ok([
+            run(release, "")?,
+            run(development, "")?,
+            run(mutation, seed)?,
+        ])
+    }));
+    let cleanup = device.delete();
+    let records = records.unwrap_or_else(|panic| {
+        if let Err(error) = &cleanup {
+            eprintln!("cleanup failed for {}: {error}", device.id);
+        }
+        resume_unwind(panic)
+    });
+    if let (Err(run), Err(delete)) = (&records, &cleanup) {
+        return Err(format!("{run}. Simulator cleanup failed: {delete}").into());
+    }
+    cleanup?;
+    records
+}
+
 pub(super) fn capture_handoff(
     device: &super::Simulator,
     documents: &super::Path,

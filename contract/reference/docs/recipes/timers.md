@@ -1,8 +1,9 @@
 # Recipe: timers
 
-A `task`, the root's ([a child's](timer-in-a-component.md)), is the only timer: `every(ms,
-action)` repeats, `after(ms, action)` fires once, `when cond` arms it while it holds, so
-start and stop are a state. A countdown, its readout and button in the list's first row:
+Declare a `task` in the root or in [a child that stays mounted](timer-in-a-component.md).
+`every(ms, action)` repeats and `after(ms, action)` fires once. Use `when cond` to run
+the timer only while a condition holds. This countdown puts the readout and button in
+the list's first row.
 
 ```contract
 routes nav
@@ -70,3 +71,24 @@ test "a countdown ends at zero"
 - `performanceNow()` restarts at launch. Store `time.epochAtZero + performanceNow()` for one that survives a quit ([recipe](timer-that-survives-relaunch.md)).
 
 Deferrable work: `every(5000, tick, wait=scrollend, max=1000)` or `after(800, save, wait=idle)`. `wait=frame` joins the next frame; `wait=update` joins existing frame demand. To coalesce wakes, `tolerance=500` instead of `wait=`. [Options](../reference.md#timer-options).
+
+## Retry with a changing delay
+
+On a task with `when` or `key=`, `after(expr, action)` reads the delay when the gate opens and when the key changes while the gate is open. A key without a gate arms the task at launch. Changing the delay alone leaves a pending deadline in place. Closing the gate cancels it.
+
+```contract
+component Retrying:
+  state attempt = 0
+  state delayMs = 250
+  action reconnect:
+    attempt = attempt + 1
+    delayMs = min(delayMs * 2, 5000)
+  task retry when attempt < 5 key=attempt:
+    after(delayMs, reconnect)
+  view:
+    text attempt.toString()
+```
+
+The first attempt runs after 250 ms. The key and delay change together, so the second attempt runs 500 ms later. The fifth attempt closes the gate.
+
+Use a whole number of milliseconds from 1 to 4,294,967,295. The compiler rejects invalid constants. An invalid delay at run time refuses the turn that would arm the task and keeps the previous deadline. The delay cannot read `performanceNow()`. Use literal intervals for `every` and `mount`.

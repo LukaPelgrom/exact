@@ -8,31 +8,18 @@ use crate::exact_runner::{
     Answer, DataError, DataSource, Event, Outcome, Request, Response, Runner, Store, Value,
 };
 use exact_kernel_style::PropId;
-use std::cell::Cell;
-use std::rc::Rc;
 
-/// `items()` answers two records now; `wait()` answers later; `tick(n)`
-/// refuses once `n` reaches `refuse_from`.
-#[derive(Default)]
-struct Items {
-    refuse_from: Rc<Cell<f64>>,
-}
+/// `items()` answers on the first delivery. `wait()` defers its reply.
+struct Items;
 
 impl DataSource for Items {
-    fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
+    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
         match source {
             "items" => Ok(Value::list(
                 [2.0, 3.0]
                     .map(|n| Value::record(vec![Value::Number(n)]))
                     .to_vec(),
             )),
-            "tick" => {
-                let n = args[0].as_number().unwrap_or(0.0);
-                if n >= self.refuse_from.get() {
-                    return Err(DataError::Unavailable("tick".into()));
-                }
-                Ok(Value::Number(n))
-            }
             other => Err(DataError::UnknownSource(other.into())),
         }
     }
@@ -58,14 +45,10 @@ impl DataSource for Items {
 }
 
 fn boot(src: &str) -> Runner<Items> {
-    boot_with(src, Items::default())
-}
-
-fn boot_with(src: &str, data: Items) -> Runner<Items> {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e:?}"));
     Runner::boot(
         plan,
-        data,
+        Items,
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -121,6 +104,10 @@ type P = {{
 }}
 component App
   state picked = some(P(n=40))
+  action clear
+    picked = none
+  action pick
+    picked = some(P(n=40))
   resource items = items() as shape P[]
   derive total = items.length * 10
   view
@@ -140,14 +127,20 @@ component App
         Counter(start=p.n + total, id="each")
 {COUNTER}"#
     );
-    let r = boot(&src);
-    assert_eq!(text(&r, "top-resource"), "2");
-    assert_eq!(text(&r, "top-derive"), "20");
+    let mut r = boot(&src);
+    // The root and match arm mount before the app call answers (LLP 1172.005 E20).
+    // Only the conditional arm and rows first mount with the two returned items.
+    assert_eq!(text(&r, "top-resource"), "0");
+    assert_eq!(text(&r, "top-derive"), "0");
     assert_eq!(text(&r, "when-derive"), "21");
     assert_eq!(text(&r, "when-resource"), "3");
     assert_eq!(text(&r, "match-binding"), "40");
-    assert_eq!(text(&r, "match-both"), "60");
+    assert_eq!(text(&r, "match-both"), "40");
     assert_eq!(texts(&r, "each"), ["22", "23"]);
+    r.act("clear", vec![]).unwrap();
+    r.act("pick", vec![]).unwrap();
+    assert_eq!(text(&r, "match-both"), "60");
+    assert_eq!(text(&r, "top-derive"), "0");
 }
 
 #[test]
@@ -238,44 +231,35 @@ fn a_refused_commit_rolls_back_a_write_to_an_arms_child_state() {
     let src = r#"
 component App
   state shown = true
-  resource t = tick(floor(performanceNow() / 1000)) as shape number
+  state count = 0
+  action set(n: number)
+    count = n
   view
     column
-      text `${t}` testId="t"
       if shown
-        Counter(start=1, id="c")
+        Counter(count=count)
 
 component Counter
   props
-    start: number
-    id: string
-  state c = start
+    count: number
+  state c = 1
+  state checked = 0
   action bump
     c = c + 1
+    checked = range(count).length
   view
-    text `${c}` press=bump testId=id role="button"
+    text `${c}` press=bump testId="c" role="button"
 "#;
-    let refuse_from = Rc::new(Cell::new(f64::INFINITY));
-    let mut r = boot_with(
-        src,
-        Items {
-            refuse_from: refuse_from.clone(),
-        },
-    );
+    let mut r = boot(src);
     press(&mut r, "c").unwrap();
     assert_eq!(text(&r, "c"), "2");
-    // The next commit asks `tick` again, at a later second, and it refuses:
-    // the child's write is undone with the rest of the commit.
-    refuse_from.set(1.0);
-    r.advance(5_000.0).unwrap();
+    // Trap after the first write in the same turn. A source reply has its own turn.
+    r.act("set", vec![Value::Number(-1.0)]).unwrap();
     let before = r.kernel().export(None).unwrap();
     let refused = press(&mut r, "c").unwrap_err();
-    assert!(
-        refused.contains("t") || refused.contains("Refused") || !refused.is_empty(),
-        "{refused:?}"
-    );
+    assert!(refused.contains("RangeCount"), "{refused:?}");
     assert_eq!(r.kernel().export(None).unwrap(), before);
-    refuse_from.set(f64::INFINITY);
+    r.act("set", vec![Value::Number(0.0)]).unwrap();
     press(&mut r, "c").unwrap();
     assert_eq!(text(&r, "c"), "3", "the refused bump left no trace");
 }
@@ -398,6 +382,39 @@ component App
 }
 
 #[test]
+fn a_nested_fill_keeps_its_counter_with_the_row_key() {
+    let mut r = boot(&format!(
+        r#"
+component App
+  state names = ["a", "b"]
+  action swap
+    names = ["b", "a"]
+  view
+    column
+      Rows(names=names)
+        Badge()
+      Rows(names=names)
+        text "other"
+
+component Rows(names: string[])
+  slot
+  view
+    column
+      for name in names key=name
+        children
+
+component Badge
+  view
+    Counter(start=0, id="badge")
+{COUNTER}"#
+    ));
+    press(&mut r, "badge").unwrap();
+    assert_eq!(texts(&r, "badge"), ["1", "0"]);
+    r.act("swap", vec![]).unwrap();
+    assert_eq!(texts(&r, "badge"), ["0", "1"]);
+}
+
+#[test]
 fn a_non_finite_prop_refuses_no_action_of_the_child() {
     let src = r#"
 component App
@@ -468,5 +485,138 @@ component Label(value: string):
     ] {
         let runner = boot(&source.replace("SIBLINGS", siblings));
         assert_eq!(text(&runner, "label"), "visible");
+    }
+}
+
+/// An arm a use's argument decides never shows keeps its child's state in
+/// the checker's slots and in the Lean program; only the plan leaves it out.
+#[test]
+fn a_decided_arm_keeps_its_childs_state_until_the_plan() {
+    let src = r#"component App
+  view
+    column
+      Button(loading=false)
+component Button(loading: bool)
+  view
+    if loading:
+      Spinner()
+    else:
+      text "go"
+component Spinner
+  state n = 0
+  view
+    text n
+"#;
+    let lean = contract::lean::lean(src, "App").unwrap();
+    assert!(lean.contains("\"n#"), "{lean}");
+    let plan = contract::compile(src).unwrap();
+    assert!(plan.slots.is_empty(), "the spinner's state is not lowered");
+}
+
+/// A child's task is its instance's own: two uses run two timers, each
+/// writing its own state. A use under an `if` arm is refused: the timer
+/// fires outside the arm's frame, so it could not reach the arm's state.
+#[test]
+fn a_childs_task_runs_once_per_instance() {
+    let src = "component App
+  view
+    column
+      Clock(id=\"a\", step=1)
+      Clock(id=\"b\", step=10)
+component Clock
+  props
+    id: string
+    step: number
+  state n = 0
+  action tick
+    n = n + step
+  task refresh mount
+    every(1000, tick)
+  view
+    text `${n}` testId=id
+";
+    let mut r = boot(src);
+    r.advance_timed(2_000.0);
+    assert_eq!((text(&r, "a"), text(&r, "b")), ("2".into(), "20".into()));
+    r.advance_timed(3_000.0);
+    assert_eq!((text(&r, "a"), text(&r, "b")), ("3".into(), "30".into()));
+
+    let armed = src.replace(
+        "      Clock(id=\"b\", step=10)",
+        "      if true:\n        Clock(id=\"b\", step=10)",
+    );
+    let err = contract::compile(&armed).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place", "{err}");
+}
+
+#[test]
+fn a_childs_task_keeps_its_schedule_literals() {
+    let source = r#"component App:
+  view:
+    Clock(idle=5)
+component Clock(idle: number):
+  state n = 0
+  action tick:
+    n = n + 1
+  task refresh mount:
+    after(500, tick, wait=idle)
+  view:
+    text(n.toString())
+"#;
+    contract::compile(source).unwrap();
+    for (schedule, id) in [
+        ("after(500, tick, tolerance=idle)", "lower-timer-wait"),
+        ("every(idle, tick)", "lower-timer-literal"),
+        ("after(idle, tick)", "lower-timer-computed"),
+    ] {
+        let invalid = source.replace("after(500, tick, wait=idle)", schedule);
+        let error = contract::compile(&invalid).expect_err(schedule);
+        assert_eq!(error.id, id, "{error}");
+    }
+}
+
+#[test]
+fn a_childs_task_reads_the_gate_key_delay_and_live_props_of_its_use() {
+    let mut r = boot(
+        r#"component App:
+  state amount = 3
+  action tick:
+    amount = 9
+  view:
+    Clock(step=amount)
+component Clock(step: number):
+  state delay = 100
+  state n = 0
+  action tick:
+    n = n + step
+  action restart:
+    delay = delay + 100
+  task refresh when n == 0 key=delay:
+    after(delay, tick)
+  view:
+    text(n.toString(), testId="clock", press=restart, role="button")
+"#,
+    );
+    r.advance_timed(50.0);
+    press(&mut r, "clock").unwrap();
+    r.act("tick", vec![]).unwrap();
+    assert_eq!(r.timer_due_ms(), Some(250.0));
+    r.advance_timed(250.0);
+    assert_eq!(text(&r, "clock"), "9");
+    press(&mut r, "clock").unwrap();
+    assert_eq!(r.timer_due_ms(), None);
+}
+
+#[test]
+fn a_childs_task_cannot_run_outside_its_owner() {
+    for site in [
+        "component App\n  view\n    for row in [1, 2] key=row\n      Clock()",
+        "component App\n  view\n    match some(1)\n      case some(n)\n        Clock()\n      case none\n        text \"none\"",
+        "component App\n  view\n    main navigationKey=\"tabs\"\n      column role=\"tabpanel\"\n        Clock()",
+        "routes nav\n  home \"/\" Clock\ncomponent App\n  view\n    main\n      outlet",
+    ] {
+        let src = format!("{site}\ncomponent Clock\n  state n = 0\n  action tick\n    n = n + 1\n  task refresh mount\n    every(1000, tick)\n  view\n    text n.toString()\n");
+        let err = contract::compile(&src).unwrap_err();
+        assert_eq!(err.id, "syntax-child-request-place", "{site}: {err}");
     }
 }

@@ -8,7 +8,7 @@
 //! links none of this module.
 use super::{Operand, Text};
 use crate::CoreFault;
-use alloc::{rc::Rc, string::String, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
 
 /// The kernel schema's property kinds, in its order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +42,7 @@ pub trait Set {
     fn encode(&self, bytes: &mut Vec<u8>);
 }
 
-struct Rows(Vec<(u16, Value)>);
+struct Rows(Box<[(u16, Value)]>);
 
 impl Set for Rows {
     fn rows(&self) -> &[(u16, Value)] {
@@ -53,7 +53,7 @@ impl Set for Rows {
         Some(&self.0[at].1)
     }
     fn same(&self, other: &dyn Set) -> bool {
-        self.0 == other.rows()
+        self.0.as_ref() == other.rows()
     }
     fn bytes(&self) -> usize {
         let value = |v: &Value| match v {
@@ -120,6 +120,21 @@ impl super::properties::Part for Carried {
         (other as &dyn core::any::Any)
             .downcast_ref::<Self>()
             .is_some_and(|rhs| Rc::ptr_eq(&self.0, &rhs.0) || self.0.same(&*rhs.0))
+    }
+    fn digest(&self) -> u64 {
+        use super::properties::{mix_bytes, mix_u64, FNV_OFFSET};
+        self.0.rows().iter().fold(
+            mix_u64(FNV_OFFSET, self.0.rows().len() as u64),
+            |h, (c, v)| {
+                let h = mix_u64(h, u64::from(*c));
+                match v {
+                    Value::Str(s) => s.with_str(|t| mix_bytes(mix_u64(h, 0), t.as_bytes())),
+                    Value::Bool(b) => mix_u64(mix_u64(h, 1), u64::from(*b)),
+                    Value::Int(n) => mix_u64(mix_u64(h, 2), *n as u64),
+                    Value::Float(bits) => mix_u64(mix_u64(h, 3), *bits),
+                }
+            },
+        )
     }
 }
 pub(super) fn held(record: &super::properties::Retained) -> Option<Rc<dyn Set>> {
@@ -213,15 +228,7 @@ fn write(
     if unchanged {
         return Ok(());
     }
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(old.len() + 1)?;
-    rows.extend_from_slice(old);
-    match (at, value) {
-        (Ok(i), Some(v)) => rows[i].1 = v.clone(),
-        (Ok(i), None) => drop(rows.remove(i)),
-        (Err(i), Some(v)) => rows.insert(i, (column, v.clone())),
-        (Err(_), None) => {}
-    }
+    let rows = super::properties::edited(old, at, value.map(|v| (column, v.clone())))?;
     *held = (!rows.is_empty()).then(|| Rc::new(Rows(rows)) as Rc<dyn Set>);
     Ok(())
 }

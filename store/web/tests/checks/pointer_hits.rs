@@ -64,11 +64,7 @@ pub(crate) fn run() -> Run {
         },
         (1, 1, 0, 2),
         128,
-        Page {
-            entries: Rc::from([]),
-            offset: 128,
-            level: LIFT + 1,
-        },
+        Page::from_entries(&[], 128, LIFT + 1),
         0,
     )
 }
@@ -175,4 +171,27 @@ fn a_bounded_pointer_block_positions_one_interval_and_knows_its_trailing_edge() 
         assert_eq!(cursor.entry(), None);
         assert_eq!(!cursor.lacks(), terminal);
     }
+}
+
+#[test]
+fn page_offsets_fit_the_cached_bytes_and_find_each_separator() {
+    let mut entries = Vec::new();
+    for key in 1..=215u8 {
+        entries.extend_from_slice(&1u16.to_le_bytes());
+        entries.extend_from_slice(&u64::from(key).to_le_bytes());
+        entries.extend_from_slice(&4096u32.to_le_bytes());
+        entries.extend_from_slice(&42u32.to_le_bytes());
+        entries.push(key);
+    }
+    let page = Page::from_entries(&entries, 0, 2);
+    assert_eq!(page.data.len(), entries.len());
+    assert_eq!(find(&page, Seek::Key(&[0])), None);
+    for index in 0..215 {
+        let key = index as u8 + 1;
+        let item = page.entry_at(index).unwrap();
+        assert_eq!((item.first, item.offset), (&[key][..], u64::from(key)));
+        assert_eq!(find(&page, Seek::Key(&[key, 0])), Some(index));
+        assert_eq!(beside(&page, index, true), index.checked_sub(1));
+    }
+    assert_eq!(beside(&page, 214, false), None);
 }

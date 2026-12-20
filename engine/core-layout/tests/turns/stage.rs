@@ -207,7 +207,14 @@ fn text_and_environment_edits_roll_back_together() {
     assert!(driver.set_button_symbol(symbol, "heart").unwrap());
     driver.set_and_retain_style(stage.rows[0], &row(4)).unwrap();
     driver.set_owner(text, None, Some((200 * 64, None)));
-    driver.set_view_regions(text, 1, Some([[0; 4]; 4]));
+    driver.set_view_regions(
+        text,
+        exact_core::layout_seam::driver::ViewReport {
+            generation: 1,
+            edges: 1,
+            bands: Some([[0; 4]; 4]),
+        },
+    );
     driver
         .set_root_font(style_ir::BodyFont::from_points(19.).unwrap())
         .unwrap();

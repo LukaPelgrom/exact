@@ -1,4 +1,7 @@
 //! W1 seeded runtime bounds tests for vector records (`LLP 1210.000` D6.2, S0.3).
+#[path = "../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
 use exact_vector::record::{
     check_dash_budget, encode, validate_runtime_wire, Align, Cap, Geometry, Join, Node, Paint, Record, Seg, Shape,
     RUNTIME_MAX_NODES,
@@ -165,4 +168,121 @@ fn seeded_dash_period_overflow_and_decode_runtime_header_tree_row_guards() {
     let mut with_trailing = valid_empty;
     with_trailing.push(0);
     assert!(validate_runtime_wire(&with_trailing).is_err());
+}
+
+#[test]
+fn path_wire_matches_full_encode_and_runtime_validator_matches_decoder() {
+    use exact_vector::{
+        lower::{path_wire, template},
+        record::{decode_runtime, try_encode, Dynamic, Row},
+    };
+
+    for (d, expect_ok) in [
+        ("M 0 0 L 12.5 24.25 C 1 2 3 4 5 6 Z", true),
+        ("M10,10 h20 v-5 a4,4 0 1,0 8,0 z", true),
+        ("M0 0 L10", false),
+        ("M0 0 L200000 0", false),
+    ] {
+        let fast = path_wire(d);
+        assert_eq!(fast.is_some(), expect_ok, "path_wire({d:?})");
+        if let Some(wire) = fast {
+            let expected = template("0 0 1 1", d, false).and_then(|r| try_encode(&r)).unwrap();
+            assert_eq!(wire, expected, "path_wire byte mismatch for {d:?}");
+            assert!(validate_runtime_wire(&wire).is_ok());
+            assert_eq!(try_encode(&decode_runtime(&wire).unwrap()).unwrap(), wire);
+        }
+    }
+
+    // Roundtrip a complex valid record (nested groups up to depth 8, dashes, ellipse, rect, label, dynamic rows).
+    let mut nodes: Vec<Node> = (0..8)
+        .map(|i| Node {
+            parent: (i > 0).then_some((i - 1) as u16),
+            transform: (i == 0).then_some([1.0, 0.0, 0.0, 1.0, 2.0, -3.0]),
+            opacity: if i == 1 { 0.5 } else { 1.0 },
+            shape: None,
+        })
+        .collect();
+    let mut dashed = base_shape(Geometry::Path(vec![
+        Seg::Move(0.0, 0.0),
+        Seg::Line(12.0, 0.0),
+        Seg::Cubic(14.0, 1.0, 15.0, 3.0, 16.0, 6.0),
+        Seg::Close,
+    ]));
+    dashed.fill = Paint::Row(0);
+    dashed.fill_opacity = 0.75;
+    dashed.stroke = Paint::Color { light: 0x1122_33ff, dark: 0x4455_66ff };
+    dashed.stroke_opacity = 0.8;
+    dashed.cap = Cap::Round;
+    dashed.join = Join::Bevel;
+    dashed.dashes = vec![3.0, 2.0];
+    dashed.dash_offset = 1.5;
+    dashed.even_odd = true;
+    nodes.push(Node { parent: Some(7), transform: None, opacity: 1.0, shape: Some(dashed) });
+    nodes.push(Node {
+        parent: None,
+        transform: None,
+        opacity: 1.0,
+        shape: Some(base_shape(Geometry::Ellipse { cx: 10.0, cy: 10.0, rx: 4.0, ry: 6.0 })),
+    });
+    nodes.push(Node {
+        parent: None,
+        transform: None,
+        opacity: 1.0,
+        shape: Some(base_shape(Geometry::Rect { x: 1.0, y: 2.0, w: 8.0, h: 9.0, rx: 1.5, ry: 2.0 })),
+    });
+    let rich = Record {
+        view_box: Some([0.0, 0.0, 32.0, 32.0]),
+        align: Align::Fit(2, 0),
+        slice: true,
+        label: Some("chart-icon".into()),
+        nodes,
+        rows: vec![Row { site: 7, what: Dynamic::Fill }],
+    };
+    let (wire, writes, _, _) = allocations::measure(|| try_encode(&rich).unwrap());
+    let (valid, reads, _, _) = allocations::measure(|| validate_runtime_wire(&wire));
+    valid.unwrap();
+    assert_eq!((writes, reads), (1, 0));
+    assert_eq!(decode_runtime(&wire).unwrap(), rich);
+
+    // Depth 9 must fail identically in validator and decoder.
+    let deep = Record {
+        nodes: (0..10)
+            .map(|i| Node { parent: (i > 0).then_some((i - 1) as u16), transform: None, opacity: 1.0, shape: None })
+            .collect(),
+        ..Record::default()
+    };
+    let deep_wire = try_encode(&deep).unwrap();
+    assert_eq!(validate_runtime_wire(&deep_wire).err(), decode_runtime(&deep_wire).err());
+    assert!(validate_runtime_wire(&deep_wire).is_err());
+
+    // Coordinate out of [-1e5, 1e5], negative dash, and invalid UTF-8 label must return identical errors.
+    let oob_coord =
+        try_encode(&single_node_record(base_shape(Geometry::Ellipse { cx: 100_001.0, cy: 0.0, rx: 1.0, ry: 1.0 })))
+            .unwrap();
+    assert_eq!(validate_runtime_wire(&oob_coord).err(), decode_runtime(&oob_coord).err());
+    assert_eq!(validate_runtime_wire(&oob_coord), Err("coordinate out of [-1e5, 1e5] range"));
+
+    let mut neg_dash = base_shape(Geometry::Path(vec![Seg::Move(0.0, 0.0), Seg::Line(10.0, 0.0)]));
+    neg_dash.dashes = vec![2.0, -1.0];
+    let neg_wire = try_encode(&single_node_record(neg_dash)).unwrap();
+    assert_eq!(validate_runtime_wire(&neg_wire).err(), decode_runtime(&neg_wire).err());
+    assert!(validate_runtime_wire(&neg_wire).is_err());
+
+    let bad_utf8 = [4u8, 0, 0, 0, 0, 0, 2, 0, 0xff, 0xfe];
+    assert_eq!(validate_runtime_wire(&bad_utf8), Err("invalid utf8 label"));
+    assert_eq!(decode_runtime(&bad_utf8), Err("invalid utf8 label"));
+}
+
+#[test]
+fn baking_repeated_icons_reuses_binding_and_encoding_storage() {
+    let mut source = String::from("component App:\n  view:\n    column:\n");
+    for _ in 0..64 {
+        source.push_str("      svg width=24 height=24:\n        rect width=10 height=10 fill=\"red\"\n");
+    }
+    let plan = contract::compile(&source).unwrap();
+    let (bytes, count, allocated, ns) = allocations::measure(|| exact_vector::bake(&plan).unwrap());
+    eprintln!("64 repeated icons used {count} allocations, {allocated} bytes and {ns} ns");
+    assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 64);
+    // One node buffer per icon plus shared indexes, scratch and output.
+    assert!(count <= 64 + 32, "{count} allocations for 64 identical rectangles");
 }

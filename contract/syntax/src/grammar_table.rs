@@ -106,33 +106,62 @@ pub const TOP_LEVEL_KEYWORDS: &[&str] = &[
     "use",
 ];
 
-/// Physical unit suffixes lexed atomically when directly touching a number (`14px`, `300ms`).
-///
-/// `%` stays a separate punctuation token so `50 % 3` vs. `50%` remains contextually exact.
-pub const KNOWN_UNITS: &[&str] = &[
-    "px", "ms", "s", "deg", "rem", "em", "vh", "vw", "dvh", "dvw", "fr", "ch",
-];
+macro_rules! known_units {
+    ($($unit:literal),* $(,)?) => {
+        /// Physical unit suffixes lexed atomically when directly touching a number (`14px`, `300ms`).
+        ///
+        /// `%` stays a separate punctuation token so `50 % 3` vs. `50%` remains contextually exact.
+        pub const KNOWN_UNITS: &[&str] = &[$($unit),*];
 
-// Literal prefixes let the compiler specialize each comparison in the scanner.
-macro_rules! operators {
-    ($($op:literal),* $(,)?) => {
-        /// Compound and single-character punctuation/operators, ordered longest-first.
-        pub const OPERATORS: &[&str] = &[$($op),*];
-
-        pub(crate) fn match_operator(rest: &str) -> Option<&'static str> {
-            $(if rest.starts_with($op) {
-                return Some($op);
-            })*
-            None
+        /// Canonical `&'static str` slice for a known unit suffix, if admitted.
+        #[inline]
+        pub fn known_unit_static(word: &str) -> Option<&'static str> {
+            match word {
+                $($unit => Some($unit),)*
+                _ => None,
+            }
         }
     };
 }
 
-operators![
+known_units!["px", "ms", "s", "deg", "rem", "em", "vh", "vw", "dvh", "dvw", "fr", "ch",];
+
+/// Inclusive pixel bounds admitted in a style or element `@media` block.
+pub(crate) const WIDTH_FEATURES: &[(&str, crate::BinOp)] = &[
+    ("min-width", crate::BinOp::Ge),
+    ("max-width", crate::BinOp::Le),
+];
+
+/// Compound and single-character punctuation/operators, ordered longest-first.
+pub const OPERATORS: &[&str] = &[
     "===", "!==", "/-", "??", "?.", "::", "==", "!=", "<=", ">=", "&&", "||", "=>", "->", "..",
     "(", ")", "{", "}", "[", "]", ",", ":", ";", "?", ".", "=", "+", "-", "*", "/", "%", "<", ">",
     "!", "&", "|", "@",
 ];
+
+/// Index the grammar by first byte. The lowest set bit names the longest
+/// remaining candidate, since the table puts longer spellings first.
+#[inline]
+pub(crate) fn match_operator(rest: &str) -> Option<&'static str> {
+    const BY_FIRST: [u64; 128] = {
+        let mut masks = [0; 128];
+        let mut i = 0;
+        while i < OPERATORS.len() {
+            masks[OPERATORS[i].as_bytes()[0] as usize] |= 1u64 << i;
+            i += 1;
+        }
+        masks
+    };
+    let mut candidates = *BY_FIRST.get(*rest.as_bytes().first()? as usize)?;
+    while candidates != 0 {
+        let op = OPERATORS[candidates.trailing_zeros() as usize];
+        if rest.starts_with(op) {
+            return Some(op);
+        }
+        candidates &= candidates - 1;
+    }
+    None
+}
 
 /// Infix operators that continue an expression across a newline at the end of a line (`LLP 1254.000` D2).
 /// Explicitly excludes `:`, `?`, `<`, `>`, and `%` so block headers, option types, generics, and units stay unambiguous.
@@ -161,16 +190,37 @@ pub const PART_PSEUDOS: &[&str] = &[
 ];
 
 /// Whether `word` is an admitted physical unit suffix (excluding `%`).
+#[inline]
 pub fn is_known_unit(word: &str) -> bool {
-    KNOWN_UNITS.contains(&word)
-}
-
-/// Canonical `&'static str` slice for a known unit suffix, if admitted.
-pub fn known_unit_static(word: &str) -> Option<&'static str> {
-    KNOWN_UNITS.iter().copied().find(|&u| u == word)
+    known_unit_static(word).is_some()
 }
 
 /// Whether `word` begins a top-level declaration at column 0.
 pub fn is_top_level_keyword(word: &str) -> bool {
     TOP_LEVEL_KEYWORDS.contains(&word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_operator_matches_longest_first_table() {
+        for &op in OPERATORS {
+            assert_eq!(match_operator(op), Some(op));
+            let with_tail = format!("{op}x");
+            assert_eq!(match_operator(&with_tail), Some(op));
+        }
+        assert_eq!(match_operator("===x"), Some("==="));
+        assert_eq!(match_operator("==x"), Some("=="));
+        assert_eq!(match_operator("!==x"), Some("!=="));
+        assert_eq!(match_operator("!=x"), Some("!="));
+        assert_eq!(match_operator("abc"), None);
+        assert_eq!(match_operator(""), None);
+        for &unit in KNOWN_UNITS {
+            assert_eq!(known_unit_static(unit), Some(unit));
+            assert!(is_known_unit(unit));
+        }
+        assert_eq!(known_unit_static("pt"), None);
+    }
 }

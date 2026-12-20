@@ -45,6 +45,9 @@ component App
   numeric `height`, `font-weight`, `font-stretch`, `font-variation-settings`. Other layout
   properties are refused; use `-exact-layout-transition`. A native `button` animates
   only opacity and transforms.
+- On the web, use `transition="filter 200ms ease"` to animate a change from
+  `blur(2px)` to `blur(6px)`. For a list, keep the functions in the same order
+  at both ends. Native hosts do not animate filters.
 - **Spring:** `-exact-spring(stiffness, damping, mass)` is transition timing without
   duration; `animation` refuses it.
 - **Hover/focus scale:** `:hover` and `:focus-visible` accept `scale=1.08`. Set

@@ -44,7 +44,7 @@ if (existsSync(rawRoutesPath)) {
 }
 if (!existsSync(join(DIST, 'index.html'))) throw new Error(`${DIST} has no index.html: run build-web first`);
 
-for (const dir of ['assets/fonts', 'assets/favicons', 'assets/markdown', 'assets/content', 'assets/images']) {
+for (const dir of ['assets/fonts', 'assets/favicons', 'assets/markdown', 'assets/content', 'assets/images', 'assets/landing']) {
   const src = join(SITE, dir);
   if (existsSync(src)) cpSync(src, join(DIST, dir), { recursive: true });
 }
@@ -82,7 +82,27 @@ const webmcpHash = createHash('sha256').update(webmcpSource).digest('hex').slice
 const webmcpFile = `webmcp-${webmcpHash}.js`;
 writeFileSync(join(DIST, webmcpFile), webmcpSource);
 
-const landingHead = `<style>${readFileSync(join(SITE, 'assets/landing.css'), 'utf8')}</style>`;
+const landingBuild = await Bun.build({
+  entrypoints: [join(SITE, 'assets/landing-art/index.mjs')],
+  target: 'browser', format: 'esm', minify: true,
+});
+if (!landingBuild.success || landingBuild.outputs.length !== 1) {
+  throw new AggregateError(landingBuild.logs, 'Could not bundle the landing artwork');
+}
+const landingLicense = [
+  readFileSync(new URL('../LICENSE', import.meta.resolve('three')), 'utf8'),
+  readFileSync(join(SITE, 'assets/landing/vgpu-NOTICE.txt'), 'utf8'),
+  readFileSync(join(SITE, 'assets/landing/vgpu-LICENSE.txt'), 'utf8'),
+].join('\n');
+const landingScript = `/*!\n${landingLicense}*/\n${await landingBuild.outputs[0].text()}`;
+const landingHash = createHash('sha256').update(landingScript).digest('hex').slice(0, 12);
+const landingFile = `assets/landing-art.${landingHash}.js`;
+writeFileSync(join(DIST, landingFile), landingScript);
+const landingHead = [
+  `<style>${readFileSync(join(SITE, 'assets/landing.css'), 'utf8')}</style>`,
+  `<script type="module">${readFileSync(join(SITE, 'assets/landing.js'), 'utf8')}</script>`,
+  `<script type="module" src="/${landingFile}"></script>`,
+].join('');
 
 const archivedById = new Map<string, ArchivedVersion>(archivedVersions.map(v => [v.id, v]));
 const versionOf = (p: Page) => p.version ?? LATEST_VERSION;

@@ -58,21 +58,24 @@ impl ReorderSession {
         );
         let resolved = gap.is_some();
         let new_before = gap.flatten();
-        let changed = {
+        let before_changed = drag.target_before_key.as_deref() != new_before;
+        let changed = drag.gap_resolved != resolved
+            || drag.target_list_node != target_list_node
+            || before_changed;
+        if changed {
+            let owned_before = before_changed.then(|| new_before.map(str::to_owned));
             let drag = self.active.as_mut().unwrap();
-            let c = drag.gap_resolved != resolved
-                || drag.target_list_node != target_list_node
-                || drag.target_before_key != new_before;
             drag.gap_resolved = resolved;
             drag.target_list_node = target_list_node;
-            drag.target_before_key = new_before;
-            c
-        };
-        if changed && resolved {
-            out.push(GestureProgramEvent::Haptic(HapticCue {
-                node: target_list_node,
-                kind: HapticKind::Selection,
-            }));
+            if let Some(next) = owned_before {
+                drag.target_before_key = next;
+            }
+            if resolved {
+                out.push(GestureProgramEvent::Haptic(HapticCue {
+                    node: target_list_node,
+                    kind: HapticKind::Selection,
+                }));
+            }
         }
         Some(changed)
     }
@@ -91,23 +94,19 @@ impl ReorderSession {
         let _ = engine.advance(t);
 
         // First return any previously displaced row no longer displaced to 0.
-        let reset_rows: Vec<u64> = self
-            .displaced_targets
-            .keys()
-            .copied()
-            .filter(|r| !desired.contains_key(r))
-            .collect();
-        for row in reset_rows {
-            self.displaced_targets.remove(&row);
+        self.displaced_targets.retain(|&row, _| {
+            if desired.contains_key(&row) {
+                return true;
+            }
             let key = REORDER_OFFSET_NODE_BIT | row;
-            set_sibling_spring(engine, key);
             let _ = engine.observe(Change {
                 node: key,
                 property: Property::Translate,
                 value: Value::new(0.0, 0.0),
                 velocity: None,
             });
-        }
+            false
+        });
 
         // Apply non-zero targets.
         for (row, dy) in desired {
@@ -117,7 +116,9 @@ impl ReorderSession {
             }
             let key = REORDER_OFFSET_NODE_BIT | row;
             let newly_seen = self.seeded_siblings.insert(row);
-            set_sibling_spring(engine, key);
+            if newly_seen {
+                set_sibling_spring(engine, key);
+            }
             if newly_seen
                 && !newly_mounted.is_some_and(|rows| rows.contains(&row))
                 && engine.value(key, Property::Translate).is_none()
@@ -165,7 +166,7 @@ impl ReorderSession {
             .get(&target_list_node)
             .map(|l| l.list_id.clone())
             .unwrap_or_default();
-        let release_vel = measure_velocity(&drag.samples);
+        let release_vel = measure_velocity(&drag.samples[..usize::from(drag.samples_len)]);
 
         if is_noop || to_list_id.is_empty() {
             return self.return_to_source(now_s, engine, release_vel);
@@ -245,9 +246,8 @@ impl ReorderSession {
     pub(super) fn spring_all_siblings_zero(&mut self, engine: &mut Engine, now_s: f64) {
         let t = now_s.max(engine.now());
         let _ = engine.advance(t);
-        for row in self.displaced_targets.keys().copied().collect::<Vec<_>>() {
+        for &row in self.displaced_targets.keys() {
             let key = REORDER_OFFSET_NODE_BIT | row;
-            set_sibling_spring(engine, key);
             let _ = engine.observe(Change {
                 node: key,
                 property: Property::Translate,
@@ -276,8 +276,21 @@ pub(super) enum HoldOutcome {
 }
 
 pub(super) fn has_duplicate_keys(slots: &[ReorderSlot]) -> bool {
-    let mut seen = BTreeSet::new();
-    slots.iter().any(|s| !seen.insert(s.key.as_str()))
+    if slots.len() <= 1 {
+        return false;
+    }
+    if slots.len() <= 16 {
+        for i in 0..slots.len() {
+            let key = slots[i].key.as_str();
+            if slots[i + 1..].iter().any(|s| s.key == key) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut keys: Vec<&str> = slots.iter().map(|s| s.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).any(|w| w[0] == w[1])
 }
 
 pub(super) fn point_in_rect(x: f64, y: f64, origin: [f64; 2], size: [f64; 2]) -> bool {
@@ -328,12 +341,12 @@ pub(super) fn find_row_root_rect(
 
 /// Resolves insertion `before_key` in `target` at unpreviewed `content_y` using
 /// multi-slot monotonic scanning, boundary hysteresis, and the partial-window `None` guard.
-pub(super) fn resolve_gap(
-    target: &ReorderListDesc,
+pub(super) fn resolve_gap<'a>(
+    target: &'a ReorderListDesc,
     content_y: f64,
     exclude_key: Option<&str>,
     current_before: Option<&str>,
-) -> Option<Option<String>> {
+) -> Option<Option<&'a str>> {
     if target.viewport_size[0] <= 0.0 || target.viewport_size[1] <= 0.0 {
         return None;
     }
@@ -341,23 +354,28 @@ pub(super) fn resolve_gap(
         // Only certify gap 0 (`None`) when the list is genuinely empty (`total_count == 0`).
         return (target.total_count == 0).then_some(None);
     }
-    let others: Vec<&ReorderSlot> = target
+    let mut others_len = 0usize;
+    let mut cur_pos = None;
+    let mut last_key = None;
+    let others = target
         .slots
         .iter()
-        .filter(|s| exclude_key != Some(s.key.as_str()))
-        .collect();
-    if others.is_empty() {
+        .filter(|s| exclude_key != Some(s.key.as_str()));
+    for slot in others.clone() {
+        if current_before == Some(slot.key.as_str()) && cur_pos.is_none() {
+            cur_pos = Some(others_len);
+        }
+        last_key = Some(slot.key.as_str());
+        others_len += 1;
+    }
+    if others_len == 0 {
         return (target.total_count == 1).then_some(None);
     }
+    if current_before.is_none() {
+        cur_pos = Some(others_len);
+    }
 
-    let end_mounted = target.end_mounted();
-    let cur_pos = match current_before {
-        Some(k) => others.iter().position(|s| s.key == k),
-        None => Some(others.len()),
-    };
-
-    let mut gap = others.len();
-    for (i, slot) in others.iter().enumerate() {
+    for (i, slot) in others.enumerate() {
         if !slot.height.is_finite() || slot.height <= 0.0 {
             return None;
         }
@@ -371,20 +389,15 @@ pub(super) fn resolve_gap(
             _ => mid,
         };
         if content_y < threshold {
-            gap = i;
-            break;
+            return Some(Some(slot.key.as_str()));
         }
     }
 
-    if gap >= others.len() {
-        if end_mounted {
-            Some(None)
-        } else {
-            // Partial-window guard: never teleport to logical end when trailing rows are unmounted!
-            Some(others.last().map(|s| s.key.clone()))
-        }
+    if target.end_mounted() {
+        Some(None)
     } else {
-        Some(Some(others[gap].key.clone()))
+        // Partial-window guard: never teleport to logical end when trailing rows are unmounted!
+        Some(last_key)
     }
 }
 
@@ -578,11 +591,25 @@ pub(super) fn start_overlay_fade(engine: &mut Engine, drag: &ActiveDrag, now_s: 
     start_overlay_settle(engine, drag, [drag.dx, drag.dy], 0.0, now_s, [0.0, 0.0]);
 }
 
-pub(super) fn push_velocity_sample(samples: &mut Vec<(f64, f64, f64)>, t: f64, x: f64, y: f64) {
-    samples.push((t, x, y));
-    while samples.len() > 6 || (samples.len() > 2 && t - samples[0].0 > 0.08) {
-        samples.remove(0);
+pub(super) fn push_velocity_sample(
+    samples: &mut [(f64, f64, f64); 7],
+    len: &mut u8,
+    t: f64,
+    x: f64,
+    y: f64,
+) {
+    let mut n = usize::from(*len);
+    samples[n] = (t, x, y);
+    n += 1;
+    let mut drop = 0usize;
+    while n - drop > 6 || (n - drop > 2 && t - samples[drop].0 > 0.08) {
+        drop += 1;
     }
+    if drop > 0 {
+        samples.copy_within(drop..n, 0);
+        n -= drop;
+    }
+    *len = n as u8;
 }
 
 pub(super) fn measure_velocity(samples: &[(f64, f64, f64)]) -> [f64; 2] {

@@ -8,7 +8,7 @@
 +use std::io::{self, Read, Seek, SeekFrom, Write};
  use std::path::{Path, PathBuf};
  use std::sync::Arc;
-@@ -178,7 +178,7 @@
+@@ -180,7 +180,7 @@
 
  /// A reader with an independent cursor bounded by the verified byte length.
  pub struct Asset {
@@ -17,17 +17,18 @@
  }
 
  impl Generation {
-@@ -212,7 +212,8 @@
-         if asset.bytes > crate::host::METADATA_JSON_LIMIT as u64 {
-             return Err(Error::Schema("live evolution evidence is too large"));
-         }
--        let bytes = self.open_asset(name)?.reader.into_inner();
+@@ -222,7 +222,9 @@
+     }
+
+     pub(crate) fn asset_bytes(&self, name: &str) -> Result<Vec<u8>> {
+-        Ok(self.open_asset(name)?.reader.into_inner())
 +        let mut bytes = Vec::new();
 +        self.open_asset(name)?.read_to_end(&mut bytes)?;
-         let state: crate::EvolutionManifest = serde_json::from_slice(&bytes)?;
-         crate::check_beta_ota_evolution(&state, &state)
-             .map_err(|_| Error::Schema("invalid live evolution evidence"))?;
-@@ -225,7 +226,7 @@
++        Ok(bytes)
+     }
+
+     /// Returns the immutable bytes that passed verification.
+@@ -231,7 +233,7 @@
              .assets
              .get(name)
              .ok_or_else(|| Error::MissingAsset(name.into()))?;
@@ -36,7 +37,7 @@
              Source::Embedded(directory) => {
                  check_asset_path(name)?;
                  record::open(&directory.join(name))?
-@@ -233,8 +234,8 @@
+@@ -239,8 +241,8 @@
              Source::Installed { root, .. } => open_blob(root, blob.sha256)?,
          }
          .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "delivery asset file is missing"))?;
@@ -48,7 +49,7 @@
 +        Ok(Asset { reader: file.take(blob.bytes) })
      }
  }
-@@ -247,6 +248,6 @@
+@@ -253,6 +255,6 @@
 
  impl Seek for Asset {
      fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {

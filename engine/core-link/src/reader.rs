@@ -25,9 +25,7 @@ pub fn documents(
     let root = app
         .canonicalize()
         .map_err(|e| format!("{host} iframe app directory: {e}"))?;
-    let refuse = |reason: &str| {
-        format!("{host} iframe {reason}. Use a bundled HTML file or a data:text/html source in a native Core app.")
-    };
+    let refuse = |reason: &str| format!("{host} iframe {reason}.");
     if origin {
         return Err(refuse("requires native Core"));
     }
@@ -59,13 +57,11 @@ pub fn documents(
             continue;
         };
         if let Some((header, _)) = src.split_once(',') {
-            if matches!(
-                header.to_ascii_lowercase().as_str(),
-                "data:text/html"
-                    | "data:text/html;charset=utf-8"
-                    | "data:text/html;base64"
-                    | "data:text/html;charset=utf-8;base64"
-            ) {
+            if header.eq_ignore_ascii_case("data:text/html")
+                || header.eq_ignore_ascii_case("data:text/html;charset=utf-8")
+                || header.eq_ignore_ascii_case("data:text/html;base64")
+                || header.eq_ignore_ascii_case("data:text/html;charset=utf-8;base64")
+            {
                 continue;
             }
         }
@@ -82,7 +78,7 @@ pub fn documents(
             )
         {
             return Err(refuse(
-                "requires a local HTML file inside the app directory",
+                "requires a local HTML file inside the app directory or a data:text/html source",
             ));
         }
         let file = root
@@ -113,7 +109,7 @@ fn frame<'a>(
     refuse: impl Fn(&str) -> String,
 ) -> Result<Frame<'a>, String> {
     let literal = |expr| {
-        exact_core_plan::direct(plan.read_code(plan.code(expr)).0, Opcode::Str)
+        exact_core_plan::direct(&plan.read_code_at(expr).0, Opcode::Str)
             .map(|id| plan.str(StrId(id)))
     };
     let mut messages = false;
@@ -121,10 +117,14 @@ fn frame<'a>(
     for id in node.handlers.iter() {
         match plan.handler(id).event {
             EventKind::Load => {}
-            _ if !interactive => return Err(refuse("cannot host guest event handlers")),
-            EventKind::Message => messages = true,
-            EventKind::Close => closes = true,
-            _ => return Err(refuse("has an unsupported event handler")),
+            EventKind::Message if interactive => messages = true,
+            EventKind::Close if interactive => closes = true,
+            event => {
+                return Err(refuse(&format!(
+                    "does not support the `{}=` handler. Remove it from the iframe",
+                    event.name()
+                )))
+            }
         }
     }
     let mut src = None;
@@ -184,17 +184,13 @@ fn bundled_source(plan: &Plan, node: exact_plan::NodesRow) -> Result<&str, Strin
     let page = frame(plan, node, true, |reason| {
         format!("Bundled iframe {reason}.")
     })?;
-    let tokens = page
-        .sandbox
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>();
-    if !page.messages
-        || page.closes
-        || tokens.len() != 2
-        || !tokens.contains(&"allow-scripts")
-        || !tokens.contains(&"allow-same-origin")
-    {
+    let mut tokens = page.sandbox.unwrap_or_default().split_ascii_whitespace();
+    let ok_sandbox = matches!(
+        (tokens.next(), tokens.next(), tokens.next()),
+        (Some("allow-scripts"), Some("allow-same-origin"), None)
+            | (Some("allow-same-origin"), Some("allow-scripts"), None)
+    );
+    if !page.messages || page.closes || !ok_sandbox {
         return Err(r#"A bundled page needs sandbox="allow-scripts allow-same-origin", a message handler and no close handler."#.into());
     }
     page.src

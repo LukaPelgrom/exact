@@ -145,6 +145,16 @@ const KOTLIN_TESTS: &[(&str, &str, &str)] = &[
         "exact.modules.exact_auth_session.ExactAuthSessionAppContextLaunchTest",
     ),
     (
+        "oauth",
+        "android/test/ExactOAuthIdTokenTest.kt",
+        "exact.modules.exact_oauth.ExactOAuthIdTokenTest",
+    ),
+    (
+        "oauth",
+        "android/test/ExactOAuthSignOutTest.kt",
+        "exact.modules.exact_oauth.ExactOAuthSignOutTest",
+    ),
+    (
         "sign-in",
         "android/test/ExactSignInDestroyTest.kt",
         "exact.modules.exact_sign_in.ExactSignInDestroyTest",
@@ -266,10 +276,12 @@ fn find_cached(group: &str, artifact: &str, ext: &str) -> Option<PathBuf> {
             .map_while(|n| n.parse().ok())
             .collect();
         let file = format!("{artifact}-{}{ext}", name_of(&version));
-        // A multiplatform library's Android artifact is stored as `<name>-release.aar`.
-        let release = format!("{}-release{ext}", artifact.trim_end_matches("-android"));
+        // Multiplatform Android archives use either <name>.aar or <name>-release.aar.
+        let base = artifact.trim_end_matches("-android");
+        let release = format!("{base}-release{ext}");
+        let plain = format!("{base}{ext}");
         for hash in entries(&version) {
-            for name in [&file, &release] {
+            for name in [&file, &release, &plain] {
                 if hash.join(name).is_file() {
                     found.push((key.clone(), hash.join(name)));
                 }
@@ -282,11 +294,15 @@ fn find_cached(group: &str, artifact: &str, ext: &str) -> Option<PathBuf> {
 
 /// The newest cached `group:artifact`: its jar, or its archive's classes extracted into `out`.
 fn library(group: &str, artifact: &str, out: &Path) -> PathBuf {
+    cached_library(group, artifact, out)
+        .unwrap_or_else(|| panic!("no {group}:{artifact} in the Gradle cache"))
+}
+
+fn cached_library(group: &str, artifact: &str, out: &Path) -> Option<PathBuf> {
     if let Some(jar) = find_cached(group, artifact, ".jar") {
-        return jar;
+        return Some(jar);
     }
-    let aar = find_cached(group, artifact, ".aar")
-        .unwrap_or_else(|| panic!("no {group}:{artifact} in the Gradle cache"));
+    let aar = find_cached(group, artifact, ".aar")?;
     let classes = out.join(format!("{group}-{}.jar", artifact.replace(':', "-")));
     let extracted = Command::new("unzip")
         .arg("-p")
@@ -296,7 +312,7 @@ fn library(group: &str, artifact: &str, out: &Path) -> PathBuf {
         .expect("unzip");
     assert!(extracted.status.success(), "unzip {}", aar.display());
     std::fs::write(&classes, extracted.stdout).unwrap();
-    classes
+    Some(classes)
 }
 
 /// The Android sources `slice` declares, relative to its package directory. The WebView
@@ -356,14 +372,20 @@ fn slice_sources(
     written
 }
 
-fn adapter_classpath(out: &Path) -> Vec<PathBuf> {
+fn adapter_libraries(out: &Path) -> Vec<PathBuf> {
     let lib = kotlin_lib();
     let mut classpath = vec![
         jar(&lib, "kotlin-stdlib-"),
         jar(&lib, "kotlinx-coroutines-core-jvm-"),
-        android_jar(),
     ];
     classpath.extend(ADAPTER_LIBRARIES.iter().map(|(g, a)| library(g, a, out)));
+    // Activity 1.13 exposes NavigationEventDispatcherOwner through FragmentActivity.
+    // Older Activity installations may have no navigationevent archive.
+    classpath.extend(cached_library(
+        "androidx.navigationevent",
+        "navigationevent-android",
+        out,
+    ));
     classpath
 }
 
@@ -374,12 +396,9 @@ fn compile_slice(slice: &Slice, sources: &[String], tag: &str) -> Result<(), Str
     std::fs::create_dir_all(&src).unwrap();
     let mut files = vec![runtime()];
     files.extend(slice_sources(slice, sources, &src, &|_, _, s| s));
-    let compiled = kotlinc(
-        &adapter_classpath(&out),
-        &["-Werror"],
-        &out.join("classes"),
-        &files,
-    );
+    let mut libraries = adapter_libraries(&out);
+    libraries.push(android_jar());
+    let compiled = kotlinc(&libraries, &["-Werror"], &out.join("classes"), &files);
     let _ = std::fs::remove_dir_all(&out);
     if compiled.status.success() {
         Ok(())
@@ -441,14 +460,7 @@ fn run_kotlin_tests(
         }
         files.push(modules_root().join("packages").join(dir).join(test));
     }
-    let lib = kotlin_lib();
-    let mut libraries = vec![
-        jar(&lib, "kotlin-stdlib-"),
-        jar(&lib, "kotlinx-coroutines-core-jvm-"),
-    ];
-    for (group, artifact) in ADAPTER_LIBRARIES {
-        libraries.push(library(group, artifact, &out));
-    }
+    let mut libraries = adapter_libraries(&out);
     for (group, artifacts) in ROBOLECTRIC {
         libraries.extend(artifacts.iter().map(|a| library(group, a, &out)));
     }
@@ -487,7 +499,7 @@ fn mutated(mut source: String, edits: &[(&str, &str)]) -> String {
     source
 }
 
-const KOTLIN_TEST_COUNT: usize = 38;
+const KOTLIN_TEST_COUNT: usize = 45;
 
 #[test]
 #[ignore = "needs a JDK, a Kotlin compiler, Robolectric and Android 15's instrumented platform"]
@@ -511,6 +523,109 @@ struct Seed {
 }
 
 const SEEDS: &[Seed] = &[
+    Seed {
+        tag: "oauth-access-revocation",
+        dir: "oauth",
+        edits: &[("refreshToken ?: fallbackAccessToken", "refreshToken")],
+        test: "signOutRevokesTheRefreshOrAccessTokenOnce",
+        message: "two sign-outs must revoke exactly one token",
+        failures: 1,
+    },
+    Seed {
+        tag: "oauth-empty-replacement",
+        dir: "oauth",
+        edits: &[("!outcome.refreshToken.isNullOrEmpty()", "outcome.refreshToken != null")],
+        test: "anEmptyReplacementKeepsTheRefreshTokenForRevocation",
+        message: "an empty replacement refresh token displaced the stored one",
+        failures: 1,
+    },
+    Seed {
+        tag: "oauth-empty-revocation",
+        dir: "oauth",
+        edits: &[("!snapshot.token.isNullOrEmpty()", "snapshot.token != null")],
+        test: "signOutWithNoTokenSendsNothing",
+        message: "a sign-out with no token sent a revocation",
+        failures: 1,
+    },
+    // An ID token is accepted whatever issuer it names.
+    Seed {
+        tag: "oauth-id-token-issuer",
+        dir: "oauth",
+        edits: &[("if (claims.opt(\"iss\") != issuer) {", "if (false) {")],
+        test: "anIdTokenIsHeldToItsIssuerClientAndExpiryBeforeItIsStored",
+        message: "sign-in accepted an ID token from another issuer",
+        failures: 1,
+    },
+    // An ID token is accepted whatever client it was issued to.
+    Seed {
+        tag: "oauth-id-token-client",
+        dir: "oauth",
+        edits: &[(
+            "if (clientId.isNullOrEmpty() || clientId !in audiences(claims)) {",
+            "if (false) {",
+        )],
+        test: "anIdTokenIsHeldToItsIssuerClientAndExpiryBeforeItIsStored",
+        message: "sign-in accepted an ID token for another client",
+        failures: 1,
+    },
+    // An ID token is accepted after it has expired.
+    Seed {
+        tag: "oauth-id-token-expiry",
+        dir: "oauth",
+        edits: &[(
+            "if (nowSecs - ID_TOKEN_LEEWAY_SECS > (exp as Number).toLong()) {",
+            "if (false) {",
+        )],
+        test: "anIdTokenIsHeldToItsIssuerClientAndExpiryBeforeItIsStored",
+        message: "sign-in accepted an ID token that expired",
+        failures: 1,
+    },
+    // A refresh may return an ID token for another subject.
+    Seed {
+        tag: "oauth-refresh-subject",
+        dir: "oauth",
+        edits: &[(
+            "if (refreshed.opt(\"sub\") != original.opt(\"sub\")) {",
+            "if (false) {",
+        )],
+        test: "aRefreshedIdTokenIsHeldToItsLoginsSubjectAndAudiences",
+        message: "a refresh accepted an ID token for another subject",
+        // The login that began without an ID token relies on the same comparison.
+        failures: 2,
+    },
+    // A refresh may return an ID token that drops one of the login's audiences.
+    Seed {
+        tag: "oauth-refresh-audiences",
+        dir: "oauth",
+        edits: &[(
+            "if (!audiences(refreshed).containsAll(audiences(original))) {",
+            "if (false) {",
+        )],
+        test: "aRefreshedIdTokenIsHeldToItsLoginsSubjectAndAudiences",
+        message: "a refresh accepted an ID token without an original audience",
+        failures: 1,
+    },
+    // A refresh stores its refresh token before it compares its ID token with the login's.
+    Seed {
+        tag: "oauth-refused-refresh-stores",
+        dir: "oauth",
+        edits: &[(
+            "                if (original != null && idClaims != null) requireSameLogin(original, idClaims)\n                if (!outcome.refreshToken.isNullOrEmpty()) {\n                    refreshToken = outcome.refreshToken\n                }\n",
+            "                if (!outcome.refreshToken.isNullOrEmpty()) {\n                    refreshToken = outcome.refreshToken\n                }\n                if (original != null && idClaims != null) requireSameLogin(original, idClaims)\n",
+        )],
+        test: "aRefreshedIdTokenIsHeldToItsLoginsSubjectAndAudiences",
+        message: "a refused refresh changed the session",
+        failures: 1,
+    },
+    // A login that began without an ID token is held to none a refresh returns.
+    Seed {
+        tag: "oauth-first-refreshed-id-token",
+        dir: "oauth",
+        edits: &[("                    if (original == null) originalIdClaims = idClaims\n", "")],
+        test: "aLoginWithoutAnIdTokenIsHeldToTheFirstOneARefreshReturns",
+        message: "a login without a sign-in ID token was not held to the first one refreshed",
+        failures: 1,
+    },
     // An application-context launch starts its Custom Tab without a task, which Android refuses.
     Seed {
         tag: "auth-session-new-task",
@@ -658,7 +773,8 @@ const SEEDS: &[Seed] = &[
         message: "destroy() returned while a checked post was still to come",
         failures: 1,
     },
-    // Two posts whose tags hash alike share one PendingIntent, and the second's extras.
+    // Tap request codes include the post number. Alarms rely on the identifier
+    // to distinguish reminders whose tags hash alike.
     Seed {
         tag: "notifications-distinct-intents",
         dir: "notifications",
@@ -667,7 +783,7 @@ const SEEDS: &[Seed] = &[
             "private fun distinct(intent: Intent, tag: String, slot: String): Intent = intent\n",
         )],
         test: "postsWhoseTagsHashAlikeKeepTheirOwnTapsAndAlarms",
-        message: "a colliding tag's post opened another post",
+        message: "a colliding tag's alarm carried another reminder",
         failures: 1,
     },
     // A post outside its session's group is bundled by the system, not under the app's summary.
@@ -725,7 +841,8 @@ const SEEDS: &[Seed] = &[
         )],
         test: "theSummaryGoesWithTheLastPostWhileTheSystemStillShowsCancelledOnes",
         message: "the summary outlived its session's last post",
-        failures: 1,
+        // Both a cancel and a tap can retire the last child before it leaves the active list.
+        failures: 2,
     },
     // A post the user dismissed stays recorded, so the summary outlives the last one.
     Seed {
@@ -817,14 +934,12 @@ const SEEDS: &[Seed] = &[
         tag: "background-restore",
         dir: "background",
         edits: &[(
-            "                    putPrior(restore, request.taskId, priorOwner, priorAccount)\n",
+            "                putPrior(restore, request.taskId, prior)\n",
             "",
         )],
-        test: "aFailedReplacementKeepsTheFirstOwnerAndItsWork",
+        test: "registerSyncIsIdempotentEnforcesInitialDelayAndSurvivesSceneDestroy",
         message: "a failed enqueue took ownership",
-        // Without the rollback a failed first enqueue keeps its owner too, and a takeover
-        // whose rollback commit fails no longer reads the first owner in memory.
-        failures: 3,
+        failures: 1,
     },
     // An interrupt ends the wait for WorkManager's result.
     Seed {
@@ -834,97 +949,146 @@ const SEEDS: &[Seed] = &[
             "            } catch (_: InterruptedException) {\n                interrupted = true\n            }\n",
             "            } catch (stop: InterruptedException) {\n                throw stop\n            }\n",
         )],
-        test: "anInterruptedEnqueueThatSucceedsKeepsTheNewOwner",
-        message: "an interrupted enqueue that succeeded was reported as failed",
+        test: "anInterruptedEnqueueThatSucceedsKeepsStateAndRestoresInterruptFlag",
+        message: "interrupted enqueue reported failure",
         failures: 1,
+    },
+    // An interrupt restored by awaitResult reaches the preference write.
+    Seed {
+        tag: "background-interrupted-commit",
+        dir: "background",
+        edits: &[(
+            "    val interrupted = Thread.interrupted()\n",
+            "    val interrupted = Thread.currentThread().isInterrupted\n",
+        )],
+        test: "anInterruptedEnqueueThatSucceedsKeepsStateAndRestoresInterruptFlag",
+        message: "enqueue still pending",
+        // The failed replacement also loses its rollback.
+        failures: 2,
     },
     // The rollback's commit result is ignored.
     Seed {
         tag: "background-commit",
         dir: "background",
         edits: &[(
-            "                    if (!restore.commit()) {\n",
-            "                    if (!restore.commit() && false) {\n",
+            "                if (!restore.commitPreservingInterrupt()) {\n",
+            "                if (!restore.commitPreservingInterrupt() && false) {\n",
         )],
-        test: "aRollbackThatCannotBeCommittedIsReportedAndRetried",
+        test: "aRollbackThatCannotBeCommittedIsReportedAndRetriedBeforeNextWrite",
         message: "a failed rollback went unreported",
-        // An unrecorded rollback leaves teardown nothing to retry either.
+        failures: 1,
+    },
+    // Idempotent registerSync re-enqueues on every repeat call instead of returning early.
+    Seed {
+        tag: "background-idempotent",
+        dir: "background",
+        edits: &[(
+            "            if (priorAccount == request.accountId && priorSpec == specString) {\n                if (!owners.getBoolean(pendingConfirmKey(request.taskId), false)) {\n                    return\n                }\n            }\n",
+            "",
+        )],
+        test: "registerSyncIsIdempotentEnforcesInitialDelayAndSurvivesSceneDestroy",
+        message: "expected:<1> but was:<2>",
+        // Both registerSyncIsIdempotent... and registrationTokenActiveAttempt... assert idempotency.
         failures: 2,
     },
-    // A rollback that fails again lets the owner change behind it proceed.
+    // Later longer one-shot delay overwrites an earlier pending one-shot due time.
     Seed {
-        tag: "background-pending",
+        tag: "background-min-due",
         dir: "background",
         edits: &[(
-            "        check(editor.commit()) { \"an earlier rollback of ${pendingRestores.keys} was not persisted\" }\n        pendingRestores.clear()\n",
-            "        if (editor.commit()) pendingRestores.clear()\n",
+            "            val effectiveDue = minOf(existingDue, desiredDue)\n",
+            "            val effectiveDue = desiredDue\n",
         )],
-        test: "aRegistrationIsRefusedWhileAnEarlierRollbackStillCannotBeCommitted",
-        message: "a registration ran behind an uncommitted rollback",
-        failures: 1,
+        test: "requestSyncPreservesEarliestDueSupportsNetworkAnyAndClearsInFlightOnProcessRestart",
+        message: "expected:<5000> but was:<60000>",
+        // Three tests assert earliest-due preservation via the same minOf line.
+        failures: 3,
     },
-    // A destroy after the first returns at once, though the first could not commit.
+    // Sign-out skips bumping durable accountPartitionEpoch.
     Seed {
-        tag: "background-destroy-retry",
+        tag: "background-signout-epoch",
         dir: "background",
         edits: &[(
-            "            if (destroyed && activeTasks.isEmpty() && pendingRestores.isEmpty()) return\n",
-            "            if (destroyed) return\n",
+            "        val nextEpoch = maxOf(owners.getLong(epochKey, 0L), inMemoryAccountEpochs[accountId] ?: 0L) + 1L\n",
+            "        val nextEpoch = maxOf(owners.getLong(epochKey, 0L), inMemoryAccountEpochs[accountId] ?: 0L)\n",
         )],
-        test: "aTeardownWhoseCommitFailsIsRetriedByTheNextDestroy",
-        message: "a second destroy did not retry the failed teardown",
-        failures: 1,
-    },
-    // A rollback whose failed commit already reads as done is no longer retried.
-    Seed {
-        tag: "background-owned-only",
-        dir: "background",
-        edits: &[(
-            "            (current == owner && owners.getString(",
-            "            (current == ownerToken && current == owner && owners.getString(",
-        )],
-        test: "aTeardownWhoseCommitFailsIsRetriedByTheNextDestroy",
-        message: "a second destroy did not retry the failed teardown",
-        // The registration path's retry relies on the same check.
+        test: "signOutBumpsDurableAccountPartitionEpochAndCancelsAccountTag",
+        message: "expected:<1> but was:<0>",
+        // Both signOutBumpsDurable... and aRollbackThatCannotBeCommitted... (soper callback-first) assert epoch bump.
         failures: 2,
     },
-    // A teardown drops the rollbacks it cannot see as its own before its commit succeeds.
+    // Scene destroy cancels app-owned WorkManager schedules.
     Seed {
-        tag: "background-drop-early",
+        tag: "background-destroy-wipes",
         dir: "background",
         edits: &[(
-            "            val tracked = synchronized(stateMonitor) { activeTasks.toList() }\n",
-            "            val tracked = synchronized(stateMonitor) { activeTasks.toList() }\n            pendingRestores.keys.retainAll { owners.getString(ownerKey(it), null) == ownerToken }\n",
+            "    fun destroy() {\n        rwLock.write { destroyed = true }\n    }\n",
+            "    fun destroy() {\n        rwLock.write { destroyed = true }\n        coordinator.unregisterSync(\"telemetry\")\n    }\n",
         )],
-        test: "aTeardownWhoseCommitFailsIsRetriedByTheNextDestroy",
-        message: "a second destroy did not retry the failed teardown",
+        test: "registerSyncIsIdempotentEnforcesInitialDelayAndSurvivesSceneDestroy",
+        message: "scene destroy canceled app-owned work",
         failures: 1,
     },
-    // A rollback is written over a record a third session took since.
+    // Successor keys are cleared before the follow-up WorkManager enqueue succeeds.
     Seed {
-        tag: "background-third-session",
+        tag: "background-successor-early-clear",
         dir: "background",
         edits: &[(
-            "        return current == ownerToken ||\n",
-            "        return taskId.isNotEmpty() || current == ownerToken ||\n",
+            "            scheduler.enqueueUniqueOneTimeWork(\n                ExactBackgroundSession.uniqueOneShotWorkName(taskId),\n                ExistingWorkPolicy.REPLACE,\n                next.work,\n            )\n",
+            "            clearSuccessorLocked(taskId)\n            scheduler.enqueueUniqueOneTimeWork(\n                ExactBackgroundSession.uniqueOneShotWorkName(taskId),\n                ExistingWorkPolicy.REPLACE,\n                next.work,\n            )\n",
         )],
-        test: "aTeardownLeavesATaskAThirdSessionTookAfterAFailedRollback",
-        message: "teardown overwrote a third session's record",
-        failures: 1,
-    },
-    // A claim whose commit fails leaves nothing to put the prior record back.
-    Seed {
-        tag: "background-claim",
-        dir: "background",
-        edits: &[(
-            "                    pendingRestores[request.taskId] = Pair(priorOwner, priorAccount)\n                    throw IllegalStateException(\"background schedule owners",
-            "                    throw IllegalStateException(\"background schedule owners",
-        )],
-        test: "aRegistrationIsRefusedWhileAnEarlierRollbackStillCannotBeCommitted",
-        message: "a claim whose commit failed stayed on record",
-        failures: 1,
+        test: "aFailedSuccessorEnqueuePreservesDurableSuccessorDemand",
+        message: "failed follow-up enqueue dropped durable successor demand",
+        // Both aFailedSuccessorEnqueue... and aRollbackThatCannotBeCommitted... assert pre-enqueue durability.
+        failures: 2,
     },
 ];
+
+/// Fast static guard verifying every Android seed anchor matches its Kotlin adapter once and
+/// every named test exists in `KOTLIN_TESTS` (so seed drift never hides when Robolectric is skipped).
+#[test]
+fn android_seed_anchors_and_test_count_stay_synchronized() {
+    let root = modules_root().join("packages");
+    let total_tests: usize = KOTLIN_TESTS
+        .iter()
+        .map(|(dir, rel, _)| {
+            let src = std::fs::read_to_string(root.join(dir).join(rel)).unwrap();
+            src.matches("@Test").count()
+        })
+        .sum();
+    assert_eq!(total_tests, KOTLIN_TEST_COUNT);
+    for seed in SEEDS {
+        let pkg_dir = root.join(seed.dir).join("android");
+        let kotlin_sources: Vec<String> = std::fs::read_dir(&pkg_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("kt"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        let matching_files = kotlin_sources
+            .iter()
+            .filter(|src| seed.edits.iter().all(|(a, _)| src.matches(a).count() == 1))
+            .count();
+        assert_eq!(
+            matching_files, 1,
+            "seed `{}` anchor did not match exactly one Kotlin source file in `{}`",
+            seed.tag, seed.dir
+        );
+        let test_files: Vec<String> = KOTLIN_TESTS
+            .iter()
+            .filter(|(dir, _, _)| *dir == seed.dir)
+            .map(|(dir, rel, _)| std::fs::read_to_string(root.join(dir).join(rel)).unwrap())
+            .collect();
+        assert!(
+            test_files
+                .iter()
+                .any(|t| t.contains(&format!("fun {}()", seed.test))),
+            "seed `{}` names missing Kotlin test `{}()`",
+            seed.tag,
+            seed.test
+        );
+    }
+}
 
 /// Seeds: each fix removed fails the test written for it.
 #[test]

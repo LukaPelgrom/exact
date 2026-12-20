@@ -130,6 +130,7 @@ pub(crate) fn compile_in(
             profile,
             false,
             contract_lower::ComponentTier::Frames,
+            publication.flatten(),
         ),
         Some(&mut warnings),
         &mut refused,

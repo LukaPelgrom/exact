@@ -1,12 +1,15 @@
 use crate::config::{parse_callback, Endpoints};
-use crate::transport::{contains_credential, TokenFields};
-use crate::{account_key, AuthConfig, AuthError, AuthOutcome, TokenResponse, TokenTransport};
+use crate::transport::{contains_credential, BorrowStr, TokenFields};
+use crate::{
+    account_key, hex_digest, AuthConfig, AuthError, AuthOutcome, TokenResponse, TokenTransport,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use exact_secrets::{check_app_name, CredentialLease, LeasedBackend, SecretError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::Write as _;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use url::{form_urlencoded, Url};
 
@@ -84,29 +87,34 @@ impl Deadline {
             Self::Precise(elapsed) => (elapsed <= Self::MAX).then_some(elapsed),
         }
     }
-}
 
-fn slot_keys(access_secret: &str, slot: u8) -> [String; 2] {
-    let hash = token_hash(access_secret);
-    let binding = &hash[..16];
-    [
-        format!("auth.slot.{binding}.{slot}"),
-        format!("auth.rslot.{binding}.{slot}"),
-    ]
-}
-
-fn clear_slot(
-    backend: &impl CredentialLease,
-    access_secret: &str,
-    slot: u8,
-) -> Result<(), AuthError> {
-    let [access, refresh] = slot_keys(access_secret, slot);
-    let access = write_confirmed(backend, &access, None);
-    let refresh = write_confirmed(backend, &refresh, None);
-    if refresh == Err(AuthError::Locked) {
-        return refresh;
+    fn from_lifetime(started: Duration, seconds: u64) -> Result<Self, AuthError> {
+        Self::Seconds(seconds)
+            .elapsed()
+            .and_then(|d| started.checked_add(d))
+            .filter(|d| *d <= Self::MAX)
+            .map(Self::Precise)
+            .ok_or(AuthError::InvalidTokenResponse)
     }
-    access.and(refresh)
+}
+
+fn slot_key<'b>(buf: &'b mut [u8; 32], refresh: bool, name: &str, slot: u8) -> &'b str {
+    let hash = token_hash_hex(name);
+    let binding = std::str::from_utf8(&hash[..16]).expect("hex");
+    let prefix = if refresh { "auth.rslot." } else { "auth.slot." };
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    write!(cursor, "{prefix}{binding}.{slot}").expect("slot key fits in 32 bytes");
+    let len = cursor.position() as usize;
+    std::str::from_utf8(&buf[..len]).expect("ASCII")
+}
+
+fn clear_slot(b: &impl CredentialLease, s: &str, slot: u8) -> Result<(), AuthError> {
+    let mut buf = [0u8; 32];
+    let access = write_confirmed(b, slot_key(&mut buf, false, s, slot), None);
+    match write_confirmed(b, slot_key(&mut buf, true, s, slot), None) {
+        Err(AuthError::Locked) => Err(AuthError::Locked),
+        refresh => access.and(refresh),
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,39 +143,41 @@ enum Stored {
 impl Stored {
     fn revision(&self) -> u64 {
         match self {
-            Self::Login(login) => login.rev,
-            Self::SignedOut(tombstone) => tombstone.rev,
+            Self::Login(l) => l.rev,
+            Self::SignedOut(t) => t.rev,
         }
     }
 
     fn login(&self) -> Option<&Login> {
-        match self {
-            Self::Login(login) => Some(login),
-            Self::SignedOut(_) => None,
+        if let Self::Login(l) = self {
+            Some(l)
+        } else {
+            None
         }
     }
 
     fn tombstone(&self) -> Option<&Tombstone> {
-        match self {
-            Self::SignedOut(record) => Some(record),
-            Self::Login(_) => None,
+        if let Self::SignedOut(r) = self {
+            Some(r)
+        } else {
+            None
         }
     }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Login {
+struct Login<S = String> {
     v: u8,
-    access_secret: String,
+    access_secret: S,
     slot: u8,
     rev: u64,
-    issuer: String,
-    subject: String,
+    issuer: S,
+    subject: S,
     #[serde(skip_serializing_if = "Option::is_none")]
-    client_id: Option<String>,
+    client_id: Option<S>,
     expires_at: Option<Deadline>,
-    refresh_hash: Option<String>,
+    refresh_hash: Option<S>,
     /// How many refreshes this login committed. A refresh keeps the login's revision.
     #[serde(default, skip_serializing_if = "is_zero")]
     turn: u64,
@@ -175,6 +185,16 @@ struct Login {
 
 fn is_zero(turn: &u64) -> bool {
     *turn == 0
+}
+
+impl<S: AsRef<str>> Login<S> {
+    fn is_valid(&self) -> bool {
+        self.v == VERSION
+            && self.slot <= 1
+            && !self.subject.as_ref().is_empty()
+            && self.expires_at.is_none_or(|e| e.elapsed().is_some())
+            && check_app_name(self.access_secret.as_ref()).is_ok()
+    }
 }
 
 impl Login {
@@ -188,27 +208,27 @@ impl Login {
     }
 
     fn read_access(&self, backend: &impl CredentialLease) -> Result<String, AuthError> {
-        let [key, _] = slot_keys(&self.access_secret, self.slot);
-        let value = backend
-            .read_credential(&key)?
+        let mut kb = [0u8; 32];
+        let mut value = backend
+            .read_credential(slot_key(&mut kb, false, &self.access_secret, self.slot))?
             .ok_or(AuthError::CredentialRecovery)?;
-        let (tag, access) = value
-            .split_once('\n')
-            .ok_or(AuthError::CredentialRecovery)?;
-        if access.is_empty() || tag != access_tag(&encode(self)?, access) {
+        let sep = value.find('\n').ok_or(AuthError::CredentialRecovery)?;
+        let (tag, rest) = value.split_at(sep);
+        if rest.len() <= 1 || tag.as_bytes() != access_tag_hex_for(self, &rest[1..])? {
             return Err(AuthError::CredentialRecovery);
         }
-        Ok(access.into())
+        value.drain(..=sep);
+        Ok(value)
     }
 
     fn read_refresh(&self, backend: &impl CredentialLease) -> Result<Option<String>, AuthError> {
         let Some(hash) = &self.refresh_hash else {
             return Ok(None);
         };
-        let [_, key] = slot_keys(&self.access_secret, self.slot);
+        let mut kb = [0u8; 32];
         backend
-            .read_credential(&key)?
-            .filter(|value| !value.is_empty() && token_hash(value) == *hash)
+            .read_credential(slot_key(&mut kb, true, &self.access_secret, self.slot))?
+            .filter(|v| !v.is_empty() && token_hash_hex(v).as_slice() == hash.as_bytes())
             .map(Some)
             .ok_or(AuthError::CredentialRecovery)
     }
@@ -229,6 +249,9 @@ pub struct AuthSessionController<'a, B: LeasedBackend, T: TokenTransport> {
     snapshot: AccountSnapshot,
     pending: Option<Pending>,
     stored: Option<Stored>,
+    /// Exact serialized JSON of `SESSION` corresponding to `stored`, enabling zero-parse
+    /// unchanged checks on `try_follow_store` and `check_current`.
+    stored_raw: Option<String>,
     recovery: Option<Stored>,
     load_error: Option<AuthError>,
     fence: Option<Fence>,
@@ -249,6 +272,7 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             snapshot: AccountSnapshot::empty(AccountState::SignedOut, 0),
             pending: None,
             stored: None,
+            stored_raw: None,
             recovery: None,
             load_error: None,
             fence: None,
@@ -264,8 +288,7 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
 
     /// Load the committed account before serving requests or accepting sign-in.
     pub fn load_initial(&mut self) -> Result<&AccountSnapshot, AuthError> {
-        let backend = self.backend;
-        let lease = backend.lease().map_err(AuthError::from);
+        let lease = self.backend.lease().map_err(AuthError::from);
         self.load_under(lease.as_ref().map_err(|&error| error))
     }
 
@@ -273,15 +296,13 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         &mut self,
         lease: Result<&impl CredentialLease, AuthError>,
     ) -> Result<&AccountSnapshot, AuthError> {
-        if let Err(error) = lease.and_then(|lease| self.restore(lease)) {
-            let error = if error == AuthError::StorageBusy
+        if let Err(mut error) = lease.and_then(|lease| self.restore(lease)) {
+            if error == AuthError::StorageBusy
                 && self.load_error == Some(AuthError::CredentialCleanup)
                 && self.pending_cleanup().is_some()
             {
-                AuthError::CredentialCleanup
-            } else {
-                error
-            };
+                error = AuthError::CredentialCleanup;
+            }
             self.publish_load_error(error);
             if error != AuthError::Locked {
                 return Err(error);
@@ -294,10 +315,9 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
 
     fn publish_load_error(&mut self, error: AuthError) {
         self.load_error = Some(error);
-        let state = if error == AuthError::Locked {
-            AccountState::Locked
-        } else {
-            AccountState::Unavailable
+        let state = match error {
+            AuthError::Locked => AccountState::Locked,
+            _ => AccountState::Unavailable,
         };
         self.snapshot = AccountSnapshot::empty(state, self.snapshot.generation);
         self.snapshot.error = error.detail().0.into();
@@ -305,7 +325,8 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
 
     fn restore(&mut self, lease: &impl CredentialLease) -> Result<(), AuthError> {
         lease.confirm_durability()?;
-        let stored = read_record(lease)?;
+        let raw = read_raw_record(lease)?;
+        let stored = raw.as_deref().map(parse_record).transpose()?;
         // A refresh rewrites the record under the same login: no change of login.
         let changed = self.stored != stored && !refreshed(self.stored.as_ref(), stored.as_ref());
         let had_login = self.stored.as_ref().and_then(Stored::login).is_some();
@@ -330,6 +351,7 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         };
         self.recovery = None;
         self.stored = stored;
+        self.stored_raw = raw;
         if changed {
             self.pending = None;
         }
@@ -361,18 +383,16 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             return Err(AuthError::CorruptSession);
         }
         // The committed slot identifies the inactive pair to retry on each restore.
-        for key in slot_keys(&login.access_secret, 1 - login.slot) {
-            match lease.read_credential(&key).map_err(AuthError::from) {
+        let mut kb = [0u8; 32];
+        for refresh in [false, true] {
+            let key = slot_key(&mut kb, refresh, &login.access_secret, 1 - login.slot);
+            let res = match lease.read_credential(key).map_err(AuthError::from) {
                 Ok(None) => continue,
-                Err(error @ (AuthError::Locked | AuthError::StorageIndeterminate)) => {
-                    return Err(error);
-                }
-                _ => {}
-            }
-            if let Err(error @ (AuthError::Locked | AuthError::StorageIndeterminate)) =
-                write_confirmed(lease, &key, None)
-            {
-                return Err(error);
+                Err(e @ (AuthError::Locked | AuthError::StorageIndeterminate)) => Err(e),
+                _ => write_confirmed(lease, key, None),
+            };
+            if let Err(e @ (AuthError::Locked | AuthError::StorageIndeterminate)) = res {
+                return Err(e);
             }
         }
         Ok(login.snapshot(generation))
@@ -384,14 +404,23 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
     /// a lease another holder has answers `StorageBusy` and changes nothing. A store that
     /// cannot be read publishes its state, locked or unavailable, until a read succeeds.
     pub fn try_follow_store(&mut self) -> Result<bool, AuthError> {
-        let backend = self.backend;
-        let lease = match backend.try_lease() {
+        let lease = match self.backend.try_lease() {
             Err(SecretError::Busy) => return Err(AuthError::StorageBusy),
             lease => lease.map_err(AuthError::from),
         };
-        let stored = lease.and_then(|lease| Ok((read_record(&lease)?, lease)));
-        let (stored, lease) = stored.inspect_err(|&error| self.publish_load_error(error))?;
+        let (raw, lease) = lease
+            .and_then(|l| Ok((read_raw_record(&l)?, l)))
+            .inspect_err(|&e| self.publish_load_error(e))?;
+        if self.load_error.is_none() && raw == self.stored_raw {
+            return Ok(false);
+        }
+        let stored = raw
+            .as_deref()
+            .map(parse_record)
+            .transpose()
+            .inspect_err(|&e| self.publish_load_error(e))?;
         if stored == self.stored && self.load_error.is_none() {
+            self.stored_raw = raw;
             return Ok(false);
         }
         self.load_under(Ok(&lease))?;
@@ -430,17 +459,12 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         if self.pending_cleanup().is_some() {
             return Err(AuthError::CredentialCleanup);
         }
-        let revision = {
-            let lease = self.backend.lease()?;
-            self.check_current(&lease)?
-        };
+        let revision = self.check_current(&self.backend.lease()?)?;
         let mut bytes = [0; 64];
         getrandom::fill(&mut bytes).map_err(|_| AuthError::RandomUnavailable)?;
         let nonce_generation = u64::from_ne_bytes(bytes[56..].try_into().unwrap());
-        let (verifier, state) = (
-            URL_SAFE_NO_PAD.encode(&bytes[..32]),
-            URL_SAFE_NO_PAD.encode(&bytes[32..56]),
-        );
+        let verifier = URL_SAFE_NO_PAD.encode(&bytes[..32]);
+        let state = URL_SAFE_NO_PAD.encode(&bytes[32..56]);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
         let mut authorize_url = self.endpoints.authorization.clone();
         let mut query = authorize_url.query_pairs_mut();
@@ -472,23 +496,13 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
     /// Release the authorization request for a browser that closed before exchange.
     /// Returns whether that generation was still awaiting its callback.
     pub fn cancel_sign_in(&mut self, nonce_generation: u64) -> bool {
-        let awaiting = self.pending.as_ref().is_some_and(|pending| {
-            pending.id == nonce_generation && matches!(pending.exchange, Exchange::Awaiting(_))
-        });
-        if awaiting {
-            self.pending = None;
-        }
-        awaiting
+        self.pending
+            .take_if(|p| p.id == nonce_generation && matches!(p.exchange, Exchange::Awaiting(_)))
+            .is_some()
     }
 
-    pub fn complete_callback(
-        &mut self,
-        nonce_generation: u64,
-        callback_url: &str,
-    ) -> Result<AuthOutcome, AuthError> {
-        self.complete_callback_with(nonce_generation, callback_url, |expected, received| {
-            bool::from(expected.as_bytes().ct_eq(received.as_bytes()))
-        })
+    pub fn complete_callback(&mut self, id: u64, url: &str) -> Result<AuthOutcome, AuthError> {
+        self.complete_callback_with(id, url, |a, b| bool::from(a.as_bytes().ct_eq(b.as_bytes())))
     }
 
     fn complete_callback_with(
@@ -498,24 +512,20 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         state_matches: impl FnOnce(&str, &str) -> bool,
     ) -> Result<AuthOutcome, AuthError> {
         if let Some(error) = self.load_error {
-            if let Some(Pending {
-                id,
-                exchange: Exchange::Exchanged { expires_at, .. },
-                ..
-            }) = &self.pending
-            {
-                if *id == nonce_generation {
+            if let Some(p) = &self.pending {
+                if let (true, Exchange::Exchanged { expires_at, .. }) =
+                    (p.id == nonce_generation, &p.exchange)
+                {
                     self.check_expiry(*expires_at)
                         .inspect_err(|_| self.pending = None)?;
                 }
             }
             return Err(error);
         }
-        let pending = self.pending.as_ref().ok_or(AuthError::NoPendingSignIn)?;
-        if pending.id != nonce_generation {
+        if self.pending.as_ref().ok_or(AuthError::NoPendingSignIn)?.id != nonce_generation {
             return Err(AuthError::StaleSignIn);
         }
-        let mut pending = self.pending.take().ok_or(AuthError::NoPendingSignIn)?;
+        let mut pending = self.pending.take().unwrap();
         let code = callback_code(
             callback_url,
             &self.endpoints.callback,
@@ -526,7 +536,12 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         match &pending.exchange {
             Exchange::Awaiting(verifier) => {
                 let code = code?;
-                if let Err(error) = self.check_pending_revision(pending.revision) {
+                let check = self.backend.lease().map_err(AuthError::from).and_then(|l| {
+                    (self.check_current(&l)? == pending.revision)
+                        .then_some(())
+                        .ok_or(AuthError::StaleGeneration)
+                });
+                if let Err(error) = check {
                     if retryable_storage(error) {
                         self.pending = Some(pending);
                     }
@@ -577,22 +592,11 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             self.check_expiry(*expires_at)?;
             self.commit_login(&lease, tokens, *expires_at, &mut write_attempted)
         })();
-        if !write_attempted
-            && result
-                .as_ref()
-                .is_err_and(|&error| retryable_storage(error))
-        {
+        if !write_attempted && result.as_ref().is_err_and(|&e| retryable_storage(e)) {
             self.check_expiry(*expires_at)?;
             self.pending = Some(pending);
         }
         result
-    }
-
-    fn check_pending_revision(&self, revision: u64) -> Result<(), AuthError> {
-        let lease = self.backend.lease()?;
-        (self.check_current(&lease)? == revision)
-            .then_some(())
-            .ok_or(AuthError::StaleGeneration)
     }
 
     fn exchange(
@@ -608,6 +612,7 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
                 ("code", code),
                 ("code_verifier", verifier),
             ])
+            .extend_pairs(self.endpoints.resource())
             .finish();
         let started_at = self.unix_time();
         let TokenResponse(tokens, received) =
@@ -618,16 +623,7 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         }
         let expires_at = tokens
             .expires_in
-            .map(|seconds| {
-                let lifetime = Deadline::Seconds(seconds)
-                    .elapsed()
-                    .ok_or(AuthError::InvalidTokenResponse)?;
-                started_at?
-                    .checked_add(lifetime)
-                    .filter(|deadline| *deadline <= Deadline::MAX)
-                    .map(Deadline::Precise)
-                    .ok_or(AuthError::InvalidTokenResponse)
-            })
+            .map(|s| Deadline::from_lifetime(started_at?, s))
             .transpose()?;
         if contains_credential(&tokens.issuer, &tokens.subject, code, Some(verifier)) {
             return Err(AuthError::InvalidTokenResponse);
@@ -668,50 +664,53 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             refresh_hash: tokens.refresh_token.as_deref().map(token_hash),
             turn: 0,
         };
-        let [access_key, refresh_key] = slot_keys(&login.access_secret, login.slot);
-        let inactive_access = lease.read_credential(&access_key)?;
-        let inactive_refresh = lease.read_credential(&refresh_key)?;
+        let (mut ab, mut rb) = ([0u8; 32], [0u8; 32]);
+        let access_key = slot_key(&mut ab, false, &login.access_secret, login.slot);
+        let refresh_key = slot_key(&mut rb, true, &login.access_secret, login.slot);
+        let inactive_access = lease.read_credential(access_key)?;
+        let inactive_refresh = lease.read_credential(refresh_key)?;
         let inactive_access = inactive_access
             .as_deref()
-            .map(|value| value.split_once('\n').map_or(value, |(_, bearer)| bearer));
-        if [inactive_access, inactive_refresh.as_deref()]
+            .map(|v| v.split_once('\n').map_or(v, |(_, b)| b));
+        for token in [inactive_access, inactive_refresh.as_deref()]
             .into_iter()
             .flatten()
-            .any(|token| {
-                !token.is_empty() && contains_credential(&login.issuer, &login.subject, token, None)
-            })
         {
-            return Err(AuthError::InvalidTokenResponse);
+            if !token.is_empty() && contains_credential(&login.issuer, &login.subject, token, None)
+            {
+                return Err(AuthError::InvalidTokenResponse);
+            }
         }
         let snapshot = login.snapshot(rev);
         let raw = encode(&login)?;
         // The access slot binds the metadata even when refresh is absent.
-        let tag = access_tag(&raw, &tokens.access_token);
-        let access = format!("{tag}\n{}", tokens.access_token);
+        let access = tagged_access(&raw, &tokens.access_token);
         // The tombstone makes the first staged pair discoverable after a crash.
         let rollback = if !replacing {
             let record = self.tombstone(rev, vec![slot]);
-            let committed = self.commit_record(lease, Some(&encode(&record)?), Fence::Record);
+            let tombstone_raw = encode(&record)?;
+            let committed = self.commit_record(lease, Some(&tombstone_raw), Fence::Record);
             *write_attempted = matches!(committed, Ok(()) | Err(AuthError::StorageIndeterminate));
             committed?;
+            self.stored_raw = Some(tombstone_raw);
             Some(self.stored.replace(Stored::SignedOut(record)))
         } else {
             None
         };
-        let staged = write_confirmed(lease, &access_key, Some(&access));
+        let staged = write_confirmed(lease, access_key, Some(&access));
         *write_attempted |= matches!(staged, Ok(()) | Err(AuthError::StorageIndeterminate));
-        if let Err(error) = staged {
-            if rollback.is_some() {
-                self.fence = Some(Fence::Record);
-            }
-            return Err(error);
-        }
-        if let Err(error) = write_confirmed(lease, &refresh_key, tokens.refresh_token.as_deref()) {
-            if rollback.is_some() {
-                self.fence = Some(Fence::Record);
-            }
-            return Err(error);
-        }
+        let fence_if = |res: Result<(), AuthError>, fence: &mut Option<Fence>| {
+            res.inspect_err(|_| {
+                if rollback.is_some() {
+                    *fence = Some(Fence::Record);
+                }
+            })
+        };
+        fence_if(staged, &mut self.fence)?;
+        fence_if(
+            write_confirmed(lease, refresh_key, tokens.refresh_token.as_deref()),
+            &mut self.fence,
+        )?;
         let mut expiry = Ok(());
         let installed = lease.write_credential_if(SESSION, Some(&raw), &mut || {
             expiry = self.check_expiry(expires_at);
@@ -723,17 +722,17 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
                 let raw = previous.as_ref().map(encode).transpose()?;
                 self.commit_record(lease, raw.as_deref(), Fence::Record)?;
                 self.stored = previous;
+                self.stored_raw = raw;
             }
             return Err(expiry.err().unwrap_or(AuthError::Storage));
         }
-        if let Err(error) = self.confirm_record(lease, installed.map(|_| ()), Fence::Record) {
-            if rollback.is_some() {
-                self.fence = Some(Fence::Record);
-            }
-            return Err(error);
-        }
+        fence_if(
+            self.confirm_record(lease, installed.map(|_| ()), Fence::Record),
+            &mut self.fence,
+        )?;
         self.snapshot = snapshot;
         self.stored = Some(Stored::Login(login));
+        self.stored_raw = Some(raw);
         if replacing {
             let _ = clear_slot(lease, &self.config.access_secret, 1 - slot);
         }
@@ -762,19 +761,6 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         })
     }
 
-    fn commit_tombstone(
-        &mut self,
-        lease: &impl CredentialLease,
-        rev: u64,
-        cleanup: Vec<u8>,
-        fence: Fence,
-    ) -> Result<(), AuthError> {
-        let tombstone = self.tombstone(rev, cleanup);
-        self.commit_record(lease, Some(&encode(&tombstone)?), fence)?;
-        self.stored = Some(Stored::SignedOut(tombstone));
-        Ok(())
-    }
-
     fn tombstone(&self, rev: u64, cleanup: Vec<u8>) -> Tombstone {
         Tombstone {
             v: VERSION,
@@ -798,37 +784,37 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
     }
 
     fn check_current(&self, lease: &impl CredentialLease) -> Result<u64, AuthError> {
-        (read_record(lease)? == self.stored)
-            .then_some(self.revision())
+        let raw = read_raw_record(lease)?;
+        let ok =
+            raw == self.stored_raw || raw.as_deref().map(parse_record).transpose()? == self.stored;
+        ok.then_some(self.revision())
             .ok_or(AuthError::StaleGeneration)
     }
 
     fn check_binding(&self, login: &Login) -> Result<(), AuthError> {
-        if login.access_secret != self.config.access_secret {
-            return Err(AuthError::CredentialRecovery);
-        }
-        Ok(())
+        (login.access_secret == self.config.access_secret)
+            .then_some(())
+            .ok_or(AuthError::CredentialRecovery)
     }
 
     fn pending_cleanup(&self) -> Option<&Tombstone> {
         self.stored
             .as_ref()?
             .tombstone()
-            .filter(|record| !record.cleanup.is_empty())
+            .filter(|r| !r.cleanup.is_empty())
     }
 
     fn tombstone_matches(stored: Option<&Stored>, rev: u64, access_secret: &str) -> bool {
         stored
             .and_then(Stored::tombstone)
-            .is_some_and(|record| record.rev == rev && record.access_secret == access_secret)
+            .is_some_and(|r| r.rev == rev && r.access_secret == access_secret)
     }
 
     fn finish_cleanup(&mut self, lease: &impl CredentialLease) -> Result<(), AuthError> {
         let Some(Stored::SignedOut(tombstone)) = &mut self.stored else {
             return Ok(());
         };
-        let mut updated = tombstone.clone();
-        let mut locked = false;
+        let (mut updated, mut locked) = (tombstone.clone(), false);
         updated.cleanup.retain(|&slot| {
             let result = clear_slot(lease, &updated.access_secret, slot);
             locked |= result == Err(AuthError::Locked);
@@ -838,14 +824,16 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             return Err(AuthError::Locked);
         }
         if updated.cleanup != tombstone.cleanup {
-            write_confirmed(lease, SESSION, Some(&encode(&updated)?)).map_err(|error| {
-                if error == AuthError::Locked {
-                    error
+            let raw = encode(&updated)?;
+            write_confirmed(lease, SESSION, Some(&raw)).map_err(|e| {
+                if e == AuthError::Locked {
+                    e
                 } else {
                     AuthError::CredentialCleanup
                 }
             })?;
             *tombstone = updated;
+            self.stored_raw = Some(raw);
         }
         tombstone
             .cleanup
@@ -859,21 +847,21 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
             Some(Fence::SignOut(rev)) => Some(rev),
             _ => None,
         };
-        let cleanup = self
-            .pending_cleanup()
-            .map(|record| (record.rev, record.access_secret.as_str()));
         let retry = attempted
             .map(|rev| (rev, self.config.access_secret.as_str()))
-            .or(cleanup);
+            .or_else(|| {
+                self.pending_cleanup()
+                    .map(|r| (r.rev, r.access_secret.as_str()))
+            });
         let lease = self.backend.lease()?;
         if self.fence.is_some() || retry.is_some() {
             lease.confirm_durability()?;
         }
-        let stored = read_record(&lease)?;
-        if retry
-            .is_some_and(|(rev, binding)| Self::tombstone_matches(stored.as_ref(), rev, binding))
-        {
+        let raw = read_raw_record(&lease)?;
+        let stored = raw.as_deref().map(parse_record).transpose()?;
+        if retry.is_some_and(|(rev, b)| Self::tombstone_matches(stored.as_ref(), rev, b)) {
             self.stored = stored;
+            self.stored_raw = raw;
             return self.publish_sign_out(&lease);
         }
         if let Some(login) = stored.as_ref().and_then(Stored::login) {
@@ -885,16 +873,22 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         }
         let rev = match attempted {
             Some(rev) => rev,
-            None => {
-                let revision = stored.as_ref().map_or(0, Stored::revision);
-                next_generation(self.snapshot.generation.max(revision))?
-            }
+            None => next_generation(
+                self.snapshot
+                    .generation
+                    .max(stored.as_ref().map_or(0, Stored::revision)),
+            )?,
         };
-        let result = self.commit_tombstone(&lease, rev, vec![0, 1], Fence::SignOut(rev));
-        if result == Err(AuthError::StorageIndeterminate) {
-            self.pending = None;
-        }
-        result?;
+        let tombstone = self.tombstone(rev, vec![0, 1]);
+        let raw = encode(&tombstone)?;
+        self.commit_record(&lease, Some(&raw), Fence::SignOut(rev))
+            .inspect_err(|&e| {
+                if e == AuthError::StorageIndeterminate {
+                    self.pending = None;
+                }
+            })?;
+        self.stored = Some(Stored::SignedOut(tombstone));
+        self.stored_raw = Some(raw);
         self.publish_sign_out(&lease)
     }
 
@@ -904,37 +898,31 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         self.pending = None;
         self.load_error = None;
         self.fence = None;
-        if let Err(error) = self.finish_cleanup(lease) {
-            self.publish_load_error(error);
-            return Err(error);
-        }
+        self.finish_cleanup(lease)
+            .inspect_err(|&e| self.publish_load_error(e))?;
         self.snapshot = AccountSnapshot::empty(AccountState::SignedOut, self.revision());
         Ok(AuthOutcome::success("signed_out"))
     }
 
     /// The native request carrier sends this credential in its header.
     pub fn read_secret_for_header(&self, name: &str) -> Result<Option<String>, AuthError> {
-        self.read_header_under(name, || self.backend.lease())
+        self.read_header(name, || self.backend.lease())
     }
 
     /// [`Self::read_secret_for_header`] without waiting for the store's lease: `StorageBusy`
     /// at once while another holder has it.
     pub fn try_read_secret_for_header(&self, name: &str) -> Result<Option<String>, AuthError> {
-        self.read_header_under(name, || self.backend.try_lease())
+        self.read_header(name, || self.backend.try_lease())
     }
 
-    fn read_header_under<L: CredentialLease>(
+    fn read_header<L: CredentialLease>(
         &self,
         name: &str,
         lease: impl FnOnce() -> Result<L, SecretError>,
     ) -> Result<Option<String>, AuthError> {
         self.ready()?;
-        let Some(login) = self
-            .stored
-            .as_ref()
-            .and_then(Stored::login)
-            .filter(|_| name == self.config.access_secret)
-        else {
+        let login = self.stored.as_ref().and_then(Stored::login);
+        let Some(login) = login.filter(|_| name == self.config.access_secret) else {
             return Ok(None);
         };
         let lease = lease()?;
@@ -950,30 +938,25 @@ impl<'a, B: LeasedBackend, T: TokenTransport> AuthSessionController<'a, B, T> {
         if let Some(clock) = self.test_clock {
             return Ok(clock());
         }
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AuthError::InvalidTokenResponse)
+        refresh::unix_now()
     }
 
     fn check_expiry(&self, expires_at: Option<Deadline>) -> Result<(), AuthError> {
-        if let Some(expires) = expires_at {
-            if self.unix_time()? >= expires.elapsed().ok_or(AuthError::CorruptSession)? {
-                return Err(AuthError::ExpiredToken);
+        match expires_at {
+            Some(e) if self.unix_time()? >= e.elapsed().ok_or(AuthError::CorruptSession)? => {
+                Err(AuthError::ExpiredToken)
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
 /// Whether `next` is `previous` refreshed: the same login, under the same revision.
 fn refreshed(previous: Option<&Stored>, next: Option<&Stored>) -> bool {
-    match (
-        previous.and_then(Stored::login),
-        next.and_then(Stored::login),
-    ) {
-        (Some(previous), Some(next)) => refresh::same_login(previous, next),
-        _ => false,
-    }
+    previous
+        .and_then(Stored::login)
+        .zip(next.and_then(Stored::login))
+        .is_some_and(|(a, b)| refresh::same_login(a, b))
 }
 
 fn encode(stored: &impl Serialize) -> Result<String, AuthError> {
@@ -982,85 +965,90 @@ fn encode(stored: &impl Serialize) -> Result<String, AuthError> {
 
 /// The persisted revision of the committed record, read under `lease`; 0 when there is none.
 pub fn committed_revision(lease: &impl CredentialLease) -> Result<u64, AuthError> {
-    Ok(read_record(lease)?.map_or(0, |stored| stored.revision()))
+    let Some(raw) = read_raw_record(lease)? else {
+        return Ok(0);
+    };
+    if let Ok(login) = serde_json::from_str::<Login<BorrowStr<'_>>>(&raw) {
+        return (login.is_valid() && login.rev != 0)
+            .then_some(login.rev)
+            .ok_or(AuthError::CorruptSession);
+    }
+    parse_record(&raw).map(|s| s.revision())
 }
 
-fn read_record(backend: &impl CredentialLease) -> Result<Option<Stored>, AuthError> {
-    let raw = backend
-        .read_credential(SESSION)
-        .map_err(|error| match error {
-            SecretError::InvalidData(_) => AuthError::CorruptSession,
-            error => error.into(),
-        })?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let stored = serde_json::from_str(&raw).map_err(|_| AuthError::CorruptSession)?;
+fn read_raw_record(b: &impl CredentialLease) -> Result<Option<String>, AuthError> {
+    b.read_credential(SESSION).map_err(|e| match e {
+        SecretError::InvalidData(_) => AuthError::CorruptSession,
+        error => error.into(),
+    })
+}
+
+fn parse_record(raw: &str) -> Result<Stored, AuthError> {
+    let stored = serde_json::from_str::<Login>(raw)
+        .map(Stored::Login)
+        .or_else(|_| serde_json::from_str::<Tombstone>(raw).map(Stored::SignedOut))
+        .map_err(|_| AuthError::CorruptSession)?;
     let valid = match &stored {
-        Stored::Login(login) => {
-            login.v == VERSION
-                && login.slot <= 1
-                && !login.subject.is_empty()
-                && login
-                    .expires_at
-                    .is_none_or(|expires| expires.elapsed().is_some())
-                && check_app_name(&login.access_secret).is_ok()
-        }
-        Stored::SignedOut(record) => {
-            record.v == VERSION
-                && check_app_name(&record.access_secret).is_ok()
-                && matches!(record.cleanup.as_slice(), [] | [0] | [1] | [0, 1])
+        Stored::Login(login) => login.is_valid(),
+        Stored::SignedOut(r) => {
+            r.v == VERSION
+                && check_app_name(&r.access_secret).is_ok()
+                && matches!(r.cleanup.as_slice(), [] | [0] | [1] | [0, 1])
         }
     };
     (valid && stored.revision() != 0)
-        .then_some(Some(stored))
+        .then_some(stored)
         .ok_or(AuthError::CorruptSession)
 }
 
+fn read_record(b: &impl CredentialLease) -> Result<Option<Stored>, AuthError> {
+    read_raw_record(b)?.as_deref().map(parse_record).transpose()
+}
+
 fn retryable_storage(error: AuthError) -> bool {
+    use AuthError::*;
     matches!(
         error,
-        AuthError::Locked
-            | AuthError::Storage
-            | AuthError::StorageUnavailable
-            | AuthError::StorageBusy
-            | AuthError::StorageIndeterminate
+        Locked | Storage | StorageUnavailable | StorageBusy | StorageIndeterminate
     )
 }
 
-fn write_confirmed(
-    backend: &impl CredentialLease,
-    key: &str,
-    value: Option<&str>,
-) -> Result<(), AuthError> {
-    confirm_write(backend, backend.write_credential(key, value))
+fn write_confirmed(b: &impl CredentialLease, k: &str, v: Option<&str>) -> Result<(), AuthError> {
+    confirm_write(b, b.write_credential(k, v))
 }
 
-fn confirm_write(
-    backend: &impl CredentialLease,
-    written: Result<(), SecretError>,
-) -> Result<(), AuthError> {
-    match written {
-        Err(SecretError::DurabilityUnknown(_)) => backend
+fn confirm_write(b: &impl CredentialLease, w: Result<(), SecretError>) -> Result<(), AuthError> {
+    match w {
+        Err(SecretError::DurabilityUnknown(_)) => b
             .confirm_durability()
             .map_err(|_| AuthError::StorageIndeterminate),
         result => result.map_err(AuthError::from),
     }
 }
 
-fn token_hash(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token))
+fn token_hash_hex(token: &str) -> [u8; 64] {
+    hex_digest(&Sha256::digest(token.as_bytes()))
 }
 
-fn access_tag(metadata: &str, access: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::new()
-            .chain_update(metadata)
-            .chain_update(b"\n")
-            .chain_update(access)
-            .finalize()
-    )
+fn token_hash(token: &str) -> String {
+    String::from_utf8(token_hash_hex(token).to_vec()).expect("hex")
+}
+
+fn tagged_access(metadata: &str, access: &str) -> String {
+    let mut h = Sha256::new();
+    for part in [metadata, "\n", access] {
+        h.update(part.as_bytes());
+    }
+    let tag = hex_digest(&h.finalize());
+    [std::str::from_utf8(&tag).expect("hex"), "\n", access].concat()
+}
+
+fn access_tag_hex_for(login: &Login, access: &str) -> Result<[u8; 64], AuthError> {
+    let mut h = Sha256::new();
+    serde_json::to_writer(&mut h, login).map_err(|_| AuthError::CorruptSession)?;
+    Ok(hex_digest(
+        &h.chain_update(b"\n").chain_update(access).finalize(),
+    ))
 }
 
 fn callback_code(
@@ -1071,12 +1059,7 @@ fn callback_code(
     state_matches: impl FnOnce(&str, &str) -> bool,
 ) -> Result<String, AuthError> {
     let url = parse_callback(raw)
-        .filter(|url| {
-            url.scheme() == expected.scheme()
-                && url.host() == expected.host()
-                && url.port() == expected.port()
-                && url.path() == expected.path()
-        })
+        .filter(|u| u[..url::Position::AfterPath] == expected[..url::Position::AfterPath])
         .ok_or(AuthError::InvalidCallback)?;
     let mut fields = BTreeMap::new();
     for (name, value) in url.query_pairs() {
@@ -1086,7 +1069,7 @@ fn callback_code(
     }
     if expected
         .query_pairs()
-        .any(|(name, value)| fields.get(&name) != Some(&value))
+        .any(|(n, v)| fields.get(&n) != Some(&v))
     {
         return Err(AuthError::InvalidCallback);
     }
@@ -1094,20 +1077,19 @@ fn callback_code(
     if !state_matches(state, received) {
         return Err(AuthError::StateMismatch);
     }
-    if fields.get("iss").is_some_and(|value| value != issuer) {
+    if fields.get("iss").is_some_and(|v| v != issuer) {
         return Err(AuthError::IssuerMismatch);
     }
     if let Some(error) = fields.get("error") {
-        return Err(if error == "access_denied" {
-            AuthError::AccessDenied
-        } else {
-            AuthError::AuthorizationRefused
+        return Err(match error.as_ref() {
+            "access_denied" => AuthError::AccessDenied,
+            _ => AuthError::AuthorizationRefused,
         });
     }
     fields
         .remove("code")
-        .filter(|code| !code.is_empty())
-        .map(|code| code.into_owned())
+        .filter(|c| !c.is_empty())
+        .map(|c| c.into_owned())
         .ok_or(AuthError::InvalidCallback)
 }
 

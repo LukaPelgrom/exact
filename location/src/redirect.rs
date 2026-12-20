@@ -5,19 +5,10 @@
 //! every redirect target names a declared route, so redirects are acyclic by construction and
 //! every resolved destination is validated through the typed location codec before returning.
 
-use crate::codec::{escape, unescape};
+use crate::codec::{push_escaped, unescape_cow};
 use crate::model::{identifier, parts, refuse};
 use crate::{Location, Reason, Refusal, Routes};
-use alloc::collections::{BTreeMap, BTreeSet};
-#[allow(unused_imports)]
-use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{borrow::Cow, collections::BTreeSet, string::String, vec::Vec};
 
 /// One unconditional redirect rule from a retired or aliased pattern to a declared target route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +50,17 @@ impl<'a> RedirectTable<'a> {
         };
         let mut patterns: Vec<Vec<&str>> = Vec::with_capacity(rules.len());
         for rule in rules {
-            if !matches!(rule.status, 301 | 302 | 307 | 308) {
-                return Err(bad("redirect status"));
-            }
-            if !rule.from_pattern.starts_with('/') {
-                return Err(bad(rule.from_pattern));
+            if !matches!(rule.status, 301 | 302 | 307 | 308) || !rule.from_pattern.starts_with('/')
+            {
+                return Err(bad(if !rule.from_pattern.starts_with('/') {
+                    rule.from_pattern
+                } else {
+                    "redirect status"
+                }));
             }
             let segs: Vec<&str> = parts(rule.from_pattern).collect();
             let mut captures = BTreeSet::new();
-            for seg in &segs {
+            for &seg in &segs {
                 if let Some(name) = seg.strip_prefix(':') {
                     if !valid_capture(name) || !captures.insert(name) {
                         return Err(bad(rule.from_pattern));
@@ -81,33 +74,29 @@ impl<'a> RedirectTable<'a> {
             }
             for row in routes.rows() {
                 let row_segs: Vec<&str> = parts(row.pattern).collect();
-                let intersects_pages = routes.static_pages(row.name).is_none_or(|pages| {
+                let hits_pages = routes.static_pages(row.name).is_none_or(|pages| {
                     !pages.is_empty()
-                        && row_segs.iter().zip(&segs).all(|(route, from)| {
-                            !route.starts_with(':') || from.starts_with(':') || pages.contains(from)
+                        && row_segs.iter().zip(&segs).all(|(r, f)| {
+                            !r.starts_with(':') || f.starts_with(':') || pages.contains(f)
                         })
                 });
-                if intersects_pages && intersects(&row_segs, &segs) {
+                if hits_pages && intersects(&row_segs, &segs) {
                     return Err(bad(rule.from_pattern));
                 }
             }
             let target = routes.row(rule.to_route)?;
             let target_captures: BTreeSet<&str> = parts(target.pattern)
-                .filter_map(|seg| seg.strip_prefix(':'))
+                .filter_map(|s| s.strip_prefix(':'))
                 .collect();
-            let mut mapped_targets = BTreeSet::new();
+            let mut mapped = BTreeSet::new();
             for &(dst, src) in rule.param_map {
-                if !captures.contains(src)
-                    || !target_captures.contains(dst)
-                    || !mapped_targets.insert(dst)
+                if !captures.contains(src) || !target_captures.contains(dst) || !mapped.insert(dst)
                 {
                     return Err(bad(rule.from_pattern));
                 }
             }
-            for req in target_captures {
-                if !mapped_targets.contains(req) {
-                    return Err(bad(rule.to_route));
-                }
+            if mapped.len() != target_captures.len() {
+                return Err(bad(rule.to_route));
             }
             patterns.push(segs);
         }
@@ -117,7 +106,7 @@ impl<'a> RedirectTable<'a> {
     /// Resolve a URL through static redirects and validate/canonicalize the resulting destination
     /// (including query parameters and `#fragment`) through the typed location codec.
     pub fn resolve(&self, raw: &str) -> Result<ResolvedRedirect, Refusal> {
-        let (candidate, status) = Self::rewrite(self.rules, raw, |name| {
+        let (candidate, status) = Self::rewrite_cow(self.rules, raw, |name| {
             self.routes.row(name).map(|row| row.pattern)
         })?;
         let location = self.routes.open_with_fragment(&candidate)?;
@@ -136,73 +125,68 @@ impl<'a> RedirectTable<'a> {
         raw: &str,
         pattern: impl FnOnce(&str) -> Result<&'a str, Refusal>,
     ) -> Result<(String, Option<u16>), Refusal> {
-        let (path, suffix) = raw.split_at(raw.find(['?', '#']).unwrap_or(raw.len()));
-        let (candidate, status) = match Self::match_rule(rules, path)? {
-            Some((rule, bound)) => {
-                let target = pattern(rule.to_route)?;
-                let mut next_path = String::new();
-                for seg in parts(target) {
-                    next_path.push('/');
-                    if let Some(dst_name) = seg.strip_prefix(':') {
-                        let src_name = rule
-                            .param_map
-                            .iter()
-                            .find(|(d, _)| *d == dst_name)
-                            .map(|(_, s)| *s)
-                            .ok_or_else(|| {
-                                refuse(Reason::Missing, dst_name, "map required redirect parameter")
-                            })?;
-                        let value = bound.get(src_name).ok_or_else(|| {
-                            refuse(Reason::Missing, src_name, "capture source parameter")
-                        })?;
-                        next_path.push_str(&escape(value));
-                    } else {
-                        next_path.push_str(seg);
-                    }
-                }
-                if next_path.is_empty() {
-                    next_path.push('/');
-                }
-                next_path.push_str(suffix);
-                (next_path, Some(rule.status))
-            }
-            None => (raw.to_owned(), None),
-        };
-        Ok((candidate, status))
+        let (candidate, status) = Self::rewrite_cow(rules, raw, pattern)?;
+        Ok((candidate.into_owned(), status))
     }
 
-    fn match_rule(
+    fn rewrite_cow<'r>(
         rules: &'a [Redirect<'a>],
-        path: &str,
-    ) -> Result<Option<(&'a Redirect<'a>, BTreeMap<&'a str, String>)>, Refusal> {
+        raw: &'r str,
+        pattern: impl FnOnce(&str) -> Result<&'a str, Refusal>,
+    ) -> Result<(Cow<'r, str>, Option<u16>), Refusal> {
+        let (path, suffix) = raw.split_at(raw.find(['?', '#']).unwrap_or(raw.len()));
         if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#', '\\']) {
-            return Ok(None);
+            return Ok((Cow::Borrowed(raw), None));
         }
-        let incoming: Vec<String> = parts(path).map(unescape).collect::<Result<_, _>>()?;
+        let incoming: Vec<Cow<'r, str>> =
+            parts(path).map(unescape_cow).collect::<Result<_, _>>()?;
         for rule in rules {
-            let pattern: Vec<&str> = parts(rule.from_pattern).collect();
-            if pattern.len() != incoming.len() {
-                continue;
-            }
-            let mut bound = BTreeMap::new();
             let mut matched = true;
-            for (pat, seg) in pattern.iter().zip(&incoming) {
-                if let Some(name) = pat.strip_prefix(':') {
+            let mut count = 0usize;
+            for (pat, seg) in parts(rule.from_pattern).zip(&incoming) {
+                count += 1;
+                if pat.starts_with(':') {
                     if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['/', '\\']) {
                         matched = false;
                         break;
                     }
-                    bound.insert(name, seg.clone());
-                } else if *pat != seg {
+                } else if pat != seg.as_ref() {
                     matched = false;
                     break;
                 }
             }
-            if matched {
-                return Ok(Some((rule, bound)));
+            if !matched || count != incoming.len() || parts(rule.from_pattern).count() != count {
+                continue;
             }
+            let target = pattern(rule.to_route)?;
+            let mut next = String::with_capacity(target.len() + suffix.len() + 16);
+            for seg in parts(target) {
+                next.push('/');
+                if let Some(dst) = seg.strip_prefix(':') {
+                    let src = rule
+                        .param_map
+                        .iter()
+                        .find(|(d, _)| *d == dst)
+                        .map(|(_, s)| *s)
+                        .ok_or_else(|| {
+                            refuse(Reason::Missing, dst, "map required redirect parameter")
+                        })?;
+                    let value = parts(rule.from_pattern)
+                        .zip(&incoming)
+                        .find_map(|(p, v)| (p.strip_prefix(':') == Some(src)).then_some(v.as_ref()))
+                        .ok_or_else(|| refuse(Reason::Missing, src, "capture source parameter"))?;
+                    push_escaped(value, &mut next);
+                } else {
+                    next.push_str(seg);
+                }
+            }
+            if next.is_empty() {
+                next.push('/');
+            }
+            next.push_str(suffix);
+            return Ok((Cow::Owned(next), Some(rule.status)));
         }
-        Ok(None)
+        Ok((Cow::Borrowed(raw), None))
     }
 }
 

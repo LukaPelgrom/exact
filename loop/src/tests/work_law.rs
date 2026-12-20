@@ -130,6 +130,17 @@ fn dirty_inputs_never_reuse_a_stale_object_id() {
 }
 
 #[test]
+fn directory_links_need_a_tracked_descendant_below_the_root() {
+    let repo = receipts::fixture(false);
+    let root = repo.directory.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink("../data", root.join("leaf/inputs")).unwrap();
+    crate::tree::inventory(&root, None).unwrap();
+    std::os::unix::fs::symlink("..", root.join("leaf/root")).unwrap();
+    assert!(crate::tree::inventory(&root, None)
+        .is_err_and(|message| message.contains("leaf/root: link target is not a source input")));
+}
+
+#[test]
 fn lazy_reads_use_immutable_objects_and_duplicate_binary_requests_read_once() {
     let repo = receipts::fixture(false);
     let bytes = b"binary\0\xff\n";

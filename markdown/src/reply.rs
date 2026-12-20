@@ -28,7 +28,11 @@ pub fn reply_runs(source: &str) -> Option<Vec<ReplyRun>> {
             code: false,
         }])
     };
-    if source.contains(['\r', '\n']) {
+    if source.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+        || !source
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'_' | b'`' | b'\\'))
+    {
         return literal();
     }
     let atoms = Atoms::default();

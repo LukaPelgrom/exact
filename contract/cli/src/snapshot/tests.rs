@@ -1083,6 +1083,7 @@ fn snapshot_v1_classes_components_and_families_cannot_bypass_limits() {
     let members = "  state on = true\n";
     for (view, decl, id) in [
         ("    view class=(on ? A : B)", "style A:\n  background-image=\"linear-gradient(red, blue)\"\nstyle B:\n  background-image=\"linear-gradient(red 50%, blue 50%)\"", "snapshot-gradient"),
+        ("    image \"assets/a.png\" class=(on ? A : !on ? A : none)", "style A:\n  width=20\n  height=20", "snapshot-image-size"),
         ("    view class=A overflow-y=\"visible\"", "style A:\n  overflow=\"hidden\"", "snapshot-overflow"),
         ("    image \"assets/a.png\" class=(on ? A : B)", "style A:\n  width=20\n  height=20\nstyle B:\n  width=20", "snapshot-image-size"),
         ("    text title:\n      Highlight()", "style A:\n  background-color=\"red\"\ncomponent Highlight:\n  view:\n    text \"Highlight\" class=A", "snapshot-inline-background"),

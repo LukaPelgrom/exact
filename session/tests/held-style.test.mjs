@@ -77,7 +77,7 @@ function receipt(result, before, cut, old, replacement, actual) {
 }
 
 function paddingAt(source, side) {
-  const line = source.split('\n').find(line => line.endsWith('testId=`pane-${side}`') &&
+  const line = source.split('\n').find(line => line.endsWith('testId=`pane-${side}`:') &&
     line.includes(side === 'left' ? 'gap=6 ' : 'gap=9 '));
   return source.indexOf(line) + line.indexOf('padding=') + 'padding='.length;
 }

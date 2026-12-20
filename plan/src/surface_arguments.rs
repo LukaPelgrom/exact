@@ -64,12 +64,21 @@ const fn copy<const N: usize>(out: &mut [u8; N], mut at: usize, bytes: &[u8]) ->
 /// names in bind order. A record that does not parse, or two records naming
 /// one surface differently, is refused.
 pub fn declared(bytes: &[u8]) -> Result<BTreeMap<String, Vec<String>>, String> {
-    // The marker is assembled here rather than written as one literal, so
-    // this function's own bytes, linked into a product, are never a record.
-    let marker = [&MARKER[..1], &MARKER[1..]].concat();
+    // A leading NUL can come from linker padding. Break the marker in
+    // the middle so the scanner cannot declare a surface in its own binary.
+    const MID: usize = MARKER.len() / 2;
+    const SPLIT: [u8; MARKER.len()] = {
+        let mut bytes = [0; MARKER.len()];
+        copy(&mut bytes, 0, MARKER);
+        bytes[MID] = 0;
+        bytes
+    };
+    let mut marker = core::hint::black_box(SPLIT);
+    marker[MID] = const { MARKER[MID] };
+    let shift = marker_shifts(&marker);
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut from = 0;
-    while let Some(at) = find(&bytes[from..], &marker) {
+    while let Some(at) = find_with_shifts(&bytes[from..], &marker, &shift) {
         let mut rest = &bytes[from + at + marker.len()..];
         let mut field = || -> Result<&[u8], String> {
             let end = rest
@@ -100,8 +109,38 @@ pub fn declared(bytes: &[u8]) -> Result<BTreeMap<String, Vec<String>>, String> {
     Ok(found)
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Boyer-Moore-Horspool shift table anchored on the penultimate marker byte
+/// (`b'1'`) so NUL-heavy binaries skip by 30 bytes instead of testing every NUL.
+fn marker_shifts(needle: &[u8; MARKER.len()]) -> [u8; 256] {
+    let anchor = needle.len() - 2;
+    let mut shift = [(anchor + 1) as u8; 256];
+    for (k, &b) in needle[..anchor].iter().enumerate() {
+        shift[b as usize] = (anchor - k) as u8;
+    }
+    shift
+}
+
+fn find_with_shifts(
+    haystack: &[u8],
+    needle: &[u8; MARKER.len()],
+    shift: &[u8; 256],
+) -> Option<usize> {
+    let m = needle.len();
+    if haystack.len() < m {
+        return None;
+    }
+    let anchor = m - 2;
+    let key = needle[anchor];
+    let last = haystack.len() - m;
+    let mut i = 0;
+    while i <= last {
+        let b = haystack[i + anchor];
+        if b == key && &haystack[i..i + m] == needle {
+            return Some(i);
+        }
+        i += shift[b as usize] as usize;
+    }
+    None
 }
 
 /// A record's name: UTF-8 with no control character, and for an argument no
@@ -207,6 +246,16 @@ mod tests {
         assert_eq!(found["still"], Vec::<String>::new());
         assert_eq!(found["dice"], ["count", "session_carry"]);
         assert!(declared(b"no records here").unwrap().is_empty());
+        // Near-misses containing partial markers and anchor bytes must not confuse the skip table.
+        let mut tricky = Vec::new();
+        tricky.extend_from_slice(&MARKER[..30]);
+        tricky.push(b'2');
+        tricky.extend_from_slice(b"11111111111111111111111111111111");
+        tricky.extend_from_slice(&MARKER[1..]);
+        tricky.extend_from_slice(&RECORD);
+        let found = declared(&tricky).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found["dice"], ["count", "session_carry"]);
     }
 
     #[test]

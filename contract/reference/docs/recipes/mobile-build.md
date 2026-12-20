@@ -29,18 +29,18 @@ exact build ios --sdk simulator --json
 Add `--out <dir>` to choose the output directory, or `--host-pack <dir>` to
 supply a local unpacked host pack.
 
-**iOS Device development build** (stamps onto a prebuilt `ios-dev-host`):
-
-```sh
-exact build ios --sdk device --json
-```
-
-On macOS, `codesign` signs the stamped bundle; on hosts without Apple codesign
-(or to produce an unsigned `.app` and `entitlements.plist`), pass `--unsigned`:
+**iOS device development build**
 
 ```sh
 exact build ios --sdk device --unsigned --json
 ```
+
+The default SDK is `device`. Use `--unsigned` for an external signer.
+On macOS, replace it with `--sign-identity <fingerprint>` and
+`--provisioning-profile <path>` to
+[sign a copy with your development profile](../../../../modules/AUTHORING.md#sign-a-development-build-for-your-iphone).
+The output includes the app, `entitlements.plist` and the full entitlement
+template and nested code list in `product.json`.
 
 Override bundle metadata without mutating `app.json` via `--bundle-id`,
 `--version`, and `--build-number`.

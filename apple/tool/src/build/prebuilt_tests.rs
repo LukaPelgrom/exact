@@ -1,6 +1,63 @@
 use super::*;
 
 #[test]
+fn list_seek_registry_resident_selects_both_rows_in_order() {
+    let (header, swift) = links(true);
+    assert!(swift.contains("exact_links_border_grid(links,"));
+    assert!(header.contains("void exact_links_lists(void *);\nvoid exact_links_list_seek(void *);"));
+    assert!(swift.contains(" exact_links_lists(links)\n exact_links_list_seek(links)"));
+    assert!(swift.ends_with(" exact_links_accessibility_row_pairs(links)\n return links\n}\n"));
+}
+
+#[test]
+fn every_row_registry_without_a_list_links_no_list_row_or_row_pairs() {
+    let (header, swift) = links(false);
+    for text in [&header, &swift] {
+        assert!(!text.contains("exact_links_lists"), "{text}");
+        assert!(!text.contains("exact_links_list_seek"), "{text}");
+        assert!(!text.contains("row_pairs"), "{text}");
+    }
+    assert!(swift.contains(" exact_links_router(links)\n"));
+    assert!(swift.ends_with(" exact_links_accessibility_receipts(links)\n return links\n}\n"));
+}
+
+#[test]
+fn resident_key_includes_raw_root_manifest_and_whole_lockfile() {
+    let digest = |manifest: &str, lock: &str| {
+        let mut hash = Sha256::new();
+        hash_files(
+            &mut hash,
+            Path::new(""),
+            "Cargo.toml\0Cargo.lock\0",
+            |file| {
+                let text = match file.to_str().unwrap() {
+                    "Cargo.toml" => manifest,
+                    "Cargo.lock" => lock,
+                    _ => panic!("unexpected resident input {file:?}"),
+                };
+                Ok(text.as_bytes().to_vec())
+            },
+        )
+        .unwrap();
+        hash.finalize()
+    };
+    let baseline = "[workspace]\nmembers=['reached','unrelated']\n";
+    let reordered = "[workspace]\nmembers=['unrelated','reached']\n";
+    let reached_lock = "version = 4\n[[package]]\nname='reached'\nversion='0.1.0'\n";
+    let lock = format!("{reached_lock}[[package]]\nname='unrelated'\nversion='0.1.0'\n");
+    assert_ne!(
+        digest(baseline, &lock),
+        digest(reordered, &lock),
+        "reordering members with the lockfile fixed must change the resident key"
+    );
+    assert_ne!(
+        digest(reordered, reached_lock),
+        digest(reordered, &lock),
+        "adding an unrelated record with the manifest fixed must change the resident key"
+    );
+}
+
+#[test]
 fn authored_inert_is_selected_from_the_compiled_prop() {
     for (body, selected) in [
         ("text \"inert=true\"", false),

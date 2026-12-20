@@ -1,0 +1,31 @@
+use startAudioRecording, stopAudioRecording, RecordingOutput from "@exact/media"
+use ready, recognize from "local/voice"
+component App:
+  resource armed = ready() as shape bool
+  mutation stopped as shape RecordingOutput
+  mutation transcript as shape string
+  action record:
+    startAudioRecording()
+  action finish:
+    send stopped = stopAudioRecording()
+  action attempt(file: string):
+    send transcript = recognize(path=file)
+  view:
+    column:
+      button "Record" disabled=(!armed) press=record
+      button "Stop" press=finish
+      match stopped:
+        some(result):
+          match result.path:
+            some(file):
+              button "Recognize" press=attempt(file)
+            none:
+              text "No clip"
+        none:
+          text "Waiting"
+      text (failed(transcript) ? "Retry" : "Ready")
+      match transcript:
+        some(value):
+          text value
+        none:
+          text "Pending"

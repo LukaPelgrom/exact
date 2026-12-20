@@ -65,6 +65,9 @@ pub struct Sites {
     pub selections: Vec<crate::Selection>,
     /// The development evaluator's plan, absent when no choice needs it.
     pub selection_program: Option<exact_plan::Plan>,
+    /// Target checks need the original plan and locations when a literal
+    /// argument excludes an arm from the published plan.
+    pub unpruned: Option<Box<(exact_plan::Plan, Sites)>>,
     pub(crate) pending: Vec<crate::selection::Pending>,
     #[cfg(test)]
     pub(crate) authored_attribute_entries: usize,
@@ -76,8 +79,8 @@ pub struct Sites {
     pub extents: std::collections::BTreeMap<Span, Span>,
     /// The expanded app followed by each shared body, whose root has no caller.
     pub instances: Vec<Instance>,
-    /// The authored extent of each compiled use, in plan use order.
-    pub component_uses: Vec<(Span, Span)>,
+    /// Calls finish after their slot fills. Keep the plan ID beside each call site.
+    pub component_uses: Vec<(Span, exact_plan::ComponentUsesId)>,
     /// The declaring instance of each plan region.
     pub regions: Vec<u32>,
     /// Each plan region's `if`, `for` or `match` declaration: its first token and its last.
@@ -99,6 +102,12 @@ pub struct Sites {
     pub binding_spans: Option<BindingSpans>,
     /// Names of root tool declarations, in plan order, for host admission.
     pub tool_names: Box<[Span]>,
+    /// Authored sheet heights on modal routes, for host admission.
+    pub modal_detents: Box<[Span]>,
+    /// First read of the click count, for hosts that cannot supply it.
+    pub mouse_detail: Option<Span>,
+    /// First applied dialog backdrop declaration.
+    pub backdrop: Option<Span>,
     /// Authored translation calls that contribute keys to the locale tables.
     pub translations: Option<std::collections::BTreeSet<Span>>,
     /// Authored commands and sends keyed by action and instruction offset.
@@ -381,6 +390,25 @@ impl Sites {
             } else {
                 Box::default()
             },
+            modal_detents: if capture == CaptureSites::Admission {
+                file.routes
+                    .iter()
+                    .flat_map(|routes| &routes.rows)
+                    .filter(|row| {
+                        matches!(
+                            row.presentation.as_deref(),
+                            Some("modal" | "modal-on-compact")
+                        )
+                    })
+                    .flat_map(|row| &row.fields)
+                    .filter(|field| field.name == "detents")
+                    .map(|field| field.span)
+                    .collect()
+            } else {
+                Box::default()
+            },
+            mouse_detail: None,
+            backdrop: None,
             translations: (capture == CaptureSites::Admission).then(Default::default),
             commands: matches!(
                 capture,
@@ -389,6 +417,7 @@ impl Sites {
             .then(Default::default),
             selections: Vec::new(),
             selection_program: None,
+            unpruned: None,
             attribute_arms: Vec::new(),
             arm_program: Vec::new(),
             pending: Vec::new(),

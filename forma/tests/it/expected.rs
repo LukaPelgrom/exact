@@ -210,3 +210,22 @@ fn hwb_whiteness_and_blackness_are_not_clamped_above_100() {
         "#404040ff"
     );
 }
+
+#[test]
+fn colour_math_reports_invalid_operands_before_arity_or_type_mismatches() {
+    for expr in ["calc(0, 1px)", "clamp(0, 1px)", "min(0, 1%, 1px)"] {
+        let src = format!("forma t\n\ntheme\n  ink = rgb({expr} 0 0)\n");
+        let errors = check(&src, &common::vocab()).err().unwrap();
+        assert!(
+            errors[0].message.contains("a length in a colour"),
+            "{expr}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn when_allows_unicode_whitespace_around_equals() {
+    let src = "forma t\naxes\n  tone = dim | bright\ntheme\n  ink = #000\n    when tone\u{a0}=\u{2009}bright: #fff\n";
+    let folded = check(src, &common::vocab()).unwrap();
+    assert_eq!(folded.value("ink", 1).unwrap().css(), "#ffffffff");
+}

@@ -167,28 +167,29 @@ impl Held {
 /// Refuses resume data that joins a pad twice, holds a control of a pad it has not
 /// joined before, holds an axis at two values or at zero or no number, holds two
 /// contacts, or names its bindings anywhere but first.
-pub(super) fn check(held: &[Held]) -> Result<(), Refusal> {
+pub(super) fn check(held: &[Held]) -> Result<(), (usize, Refusal)> {
     let mut joined = vec![];
     for (n, held_now) in held.iter().enumerate() {
         let before = &held[..n];
+        let refused = |reason| Err((n, reason));
         match (held_now, held_now.pad()) {
-            (Held::Pad(i, _), _) if joined.contains(i) => return Err(pad_joined(*i)),
+            (Held::Pad(i, _), _) if joined.contains(i) => return refused(pad_joined(*i)),
             (Held::Pad(i, _), _) => joined.push(*i),
-            (_, Some(i)) if !joined.contains(&i) => return Err(pad_absent(i)),
+            (_, Some(i)) if !joined.contains(&i) => return refused(pad_absent(i)),
             (Held::PadAxis(i, a, v), _) if !v.is_finite() || *v == 0.0 => {
-                return Err(axis_unheld(*i, a.as_str()))
+                return refused(axis_unheld(*i, a.as_str()))
             }
             (Held::PadAxis(i, a, _), _) if before.iter().any(|h| h.same(held_now)) => {
-                return Err(axis_twice(*i, a.as_str()))
+                return refused(axis_twice(*i, a.as_str()))
             }
             (Held::Contact(c), _)
                 if before
                     .iter()
                     .any(|h| matches!(h, Held::Contact(other) if other.view == c.view)) =>
             {
-                return Err(contacts_two())
+                return refused(contacts_two())
             }
-            (Held::Bindings(_), _) if n > 0 => return Err(named_late()),
+            (Held::Bindings(_), _) if n > 0 => return refused(named_late()),
             _ => {}
         }
     }

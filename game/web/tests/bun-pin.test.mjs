@@ -69,8 +69,9 @@ function commandsIn(source, kind, text, root = ROOT, modules = allMjs, origins) 
   };
   const code = kind === 'script' ? text.split('\n').map(line => /^\s*(?:#|\/\/)/.test(line) ? '' : line).join('\n') : text;
   for (const match of code.matchAll(/\bbun\s+(?!test\b|-e\b)(?:run\s+)?([^\s`'";|&()]+\.mjs)\b/g)) add(match[1], match.index);
+  const bunEntry = /^(game|gpu)\//.test(source) && /^#!\/usr\/bin\/env bun\b/.test(text);
   if (kind === 'script') {
-    if (/\.(?:mjs|js)$/.test(source)) {
+    if (bunEntry || /\.(?:mjs|js)$/.test(source)) {
       for (const match of code.matchAll(/\[\s*(?:['"]bun['"]|process\.execPath)\s*,\s*['"]([^'"]+\.mjs)['"]/g)) add(match[1], match.index);
       for (const match of code.matchAll(/\[\s*(?:['"]bun['"]|process\.execPath)\s*,\s*join\(import\.meta\.dir,\s*['"]([^'"]+\.mjs)['"]\)/g)) add(match[1], match.index);
       const self = code.match(/\[\s*(?:['"]bun['"]|process\.execPath)\s*,\s*import\.meta\.path/);
@@ -79,7 +80,7 @@ function commandsIn(source, kind, text, root = ROOT, modules = allMjs, origins) 
       for (const match of code.matchAll(/\bbun\s+(?!test\b|-e\b)(?:run\s+)?(?:"([^"\n]*\.mjs)"|([^\s`'";|&()]+\.mjs))/g)) add(match[1] ?? match[2], match.index);
     }
   }
-  if (modules.includes(source) && /^#!\/usr\/bin\/env bun\b/m.test(text)) { found.push(source); origins?.push({ command: source, launcher: source, line: 1 }); }
+  if (bunEntry) { found.push(source); origins?.push({ command: source, launcher: source, line: 1 }); }
   for (const match of text.matchAll(/Command::new\(['"]bun['"]\)[\s\S]{0,400}?\.arg\([\s\S]{0,120}?['"]([^'"]+\.mjs)['"]/g)) add(match[1], match.index);
   for (const match of text.matchAll(/Command::new\(['"]bun['"]\)[\s\S]{0,400}?\.args\(\s*\[[\s\S]{0,200}?['"]([^'"]+\.mjs)['"]/g)) add(match[1], match.index);
   return [...new Set(found)];
@@ -260,6 +261,7 @@ test("machine excludes do not hide a repository's untracked command", () => {
 
 test('every bare Bun starter and printed command names an entry held by the census', () => {
   const commands = new Set(commandedDoors());
+  for (const file of ['game/scripts/architectures', 'game/scripts/architectures.mjs']) assert(commands.has(file), file);
   for (const file of ['game/fixtures/plant-life/scripts/art', 'game/fixtures/plant-life/art/art.mjs', 'gpu/device/src/javascript.rs', 'gpu/device/src/bin/frames.rs', 'game/web/build.mjs']) {
     const kind = file.endsWith('.mjs') || file.endsWith('/art') ? 'script' : 'launcher';
     assert(commandsIn(file, kind).some(command => commands.has(command)), `${file} starts no held command`);
@@ -317,19 +319,37 @@ describe('the pin is a minimum', () => {
       assert.match(result.err, /unknown game "no-such-game"/, `${version} reaches the build`);
     }
   });
-  test('the remedy gives a rerun when installed and the guide when absent', async () => {
+  test('the shell command preserves arguments and a missing pin points to the guide', async () => {
     const { assertBunVersion } = await import('../bun-pin.mjs');
     const home = join(scratch, 'home with space'), executable = join(home, `.bun-${PIN}`, 'bin', 'bun'), remedyLog = join(scratch, 'remedy.log');
     mkdirSync(dirname(executable), { recursive: true }); writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "$@" > "$REMEDY_LOG"\n'); chmodSync(executable, 0o755);
     let message = '';
-    try { assertBunVersion('0.1.0', `bun@${PIN}`, { home, argv: ['door.mjs', 'two words'] }); } catch (error) { message = error.message; }
+    try { assertBunVersion('0.1.0', `bun@${PIN}`, { windows: false, home, argv: ['door.mjs', 'two words', "player's game"] }); } catch (error) { message = error.message; }
     assert.match(message, /fix: run "\$HOME\/\.bun-[^/]+\/bin\/bun" 'door\.mjs' 'two words'/);
     const command = /fix: run (.*)$/.exec(message)[1];
     const rerun = Bun.spawnSync(['sh', '-c', command], { env: { ...process.env, HOME: home, REMEDY_LOG: remedyLog }, stderr: 'pipe' });
     assert.equal(rerun.exitCode, 0, rerun.stderr.toString());
-    assert.equal(readFileSync(remedyLog, 'utf8'), 'door.mjs\ntwo words\n');
+    assert.equal(readFileSync(remedyLog, 'utf8'), "door.mjs\ntwo words\nplayer's game\n");
     rmSync(home, { recursive: true, force: true });
-    assert.throws(() => assertBunVersion('0.1.0', `bun@${PIN}`, { home, argv: ['door.mjs'] }), /game\/GUIDE\.md.*Pinned Bun.*run this command again/);
+    assert.throws(() => assertBunVersion('0.1.0', `bun@${PIN}`, { windows: false, home, argv: ['door.mjs'] }), /game\/GUIDE\.md.*Pinned Bun.*run this command again/);
+  });
+  test('Windows finds bun.exe under USERPROFILE and quotes each PowerShell argument', async () => {
+    const { assertBunVersion } = await import('../bun-pin.mjs');
+    const profile = join(scratch, "player's home");
+    const executable = join(profile, `.bun-${PIN}`, 'bin', 'bun.exe');
+    const dir = "E:\\player's games\\rook’s nest";
+    const argv = [dir + '\\engine\\game\\dev\\game.mjs', '--dir', dir, 'guide'];
+    const check = env => assertBunVersion('0.1.0', `bun@${PIN}`, { windows: true, env, argv });
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(executable, '');
+    const game = "E:\\player''s games\\rook’’s nest";
+    const command = `& '${executable.replaceAll("'", "''")}' '${game}\\engine\\game\\dev\\game.mjs' '--dir' '${game}' 'guide'`;
+    for (const env of [{ USERPROFILE: profile }, { USERPROFILE: profile, HOME: profile }, { USERPROFILE: profile, HOME: scratch }, { HOME: profile }]) {
+      assert.throws(() => check(env), { message: `Bun 0.1.0 is older than the pinned Bun ${PIN}; fix: run ${command}` });
+    }
+    rmSync(executable);
+    writeFileSync(join(dirname(executable), 'bun'), '');
+    assert.throws(() => check({ USERPROFILE: profile, HOME: profile }), /game\/GUIDE\.md.*Pinned Bun/);
   });
 });
 

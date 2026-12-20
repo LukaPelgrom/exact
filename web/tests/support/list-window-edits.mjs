@@ -126,7 +126,8 @@ export async function observeEdit({ cli, engine }, kind, mode, source, change = 
       }, synchronous);
       await button.press('Space');
       await nextPaint(page);
-      result = { end:await page.evaluate(() => window.clickEnd), settled:await page.getByTestId('row-count').textContent() };
+      result = { end:await page.evaluate(() => window.clickEnd),
+        settled:await page.locator('[data-testid=accepted],[data-testid=row-count]').allTextContents() };
     } else if (kind === 'focus') {
       const focused = page.getByTestId('button-B');
       await focused.press('Space');
@@ -194,12 +195,12 @@ export async function observeEdit({ cli, engine }, kind, mode, source, change = 
 export function registerWindowEdits(options) {
   for (const mode of ['release', 'development']) {
     if (options.engine === 'chromium') {
-      test(`${mode} native disabling and awaited synchronous blur`, async () => {
-        const trusted = await observeEdit(options, 'blur', mode, edits.blur(true));
-        expect(trusted.end[1]).toBe(trusted.end[0]);
-        expect(trusted.settled).toBe('1');
-        const nested = await observeEdit(options, 'blur', mode, edits.blur(true), undefined, true);
-        expect(nested).toEqual({ end:['1', '0'], settled:'0' });
+      test(`${mode} native disabling and synchronous blur keep the row in sync`, async () => {
+        for (const synchronous of [false, true]) {
+          const {end, settled} = await observeEdit(options, 'blur', mode, edits.blur(true), undefined, synchronous);
+          expect(end[1]).toBe(end[0]);
+          expect(settled).toEqual(['1', '1']);
+        }
       });
       test(`${mode} reordered surviving rows settle in order, with focus awaited`, async () => {
         expect(await observeEdit(options, 'focus', mode, edits.focus(true)))

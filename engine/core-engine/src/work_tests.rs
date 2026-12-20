@@ -162,7 +162,7 @@ fn timed_list_reveal_publishes_its_row_before_the_host_command() {
     }
 }
 
-#[cfg(exact_host_appkit)]
+#[cfg(any(exact_host_appkit, target_os = "linux"))]
 #[test]
 fn repeated_controls_read_the_role_of_each_mounted_row() {
     use crate::failure_tests::{Host, Op};
@@ -215,6 +215,7 @@ fn frame_reveals_leave_ordered_commands_on_the_worker() {
         ack,
         vec![DialogCommand {
             target: 3,
+            popover: None,
             action: DialogAction::Close,
         }],
     ));
@@ -266,10 +267,13 @@ fn a_batch_of_sender_images_uses_one_layout_turn_and_retires_with_its_rows() {
     .unwrap();
     let mut host = grid_engine(&plan, 7, 640.);
     host.open("/").unwrap();
+    let initial = host.image_and_vector_rows().unwrap();
     let revision = present_revision(&mut host, 7);
-    let sizes: Vec<_> = host
-        .image_and_vector_rows()
-        .unwrap()
+    let before = observed_reads(&host);
+    let shown = host.image_and_vector_rows().unwrap();
+    assert_eq!(initial, shown);
+    assert_eq!(observed_reads(&host) - before, shown.0.len() as u64);
+    let sizes: Vec<_> = shown
         .0
         .into_iter()
         .map(|image| exact_image_api::ImageSize {

@@ -174,10 +174,12 @@ impl PropList {
 
     /// Remove. Returns the previous value.
     pub fn remove(&mut self, id: PropId) -> Option<PropValue> {
-        match self.position(id) {
-            Ok(i) => Some(self.entries.remove(i).1),
-            Err(_) => None,
+        let i = self.position(id).ok()?;
+        let removed = self.entries.remove(i).1;
+        if self.entries.capacity() > (self.entries.len() * 2).max(4) {
+            self.entries.shrink_to_fit();
         }
+        Some(removed)
     }
 
     /// Iterate in id order.
@@ -198,6 +200,7 @@ impl PropList {
     /// Remove every prop.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
     }
 }
 

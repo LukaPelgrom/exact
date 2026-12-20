@@ -235,7 +235,7 @@ impl Plan {
             field: None,
             kind: Kind::Case,
         })?;
-        let reserve = records.size_hint().0.min(32);
+        let reserve = records.size_hint().0.min(256);
         let mut rows: Vec<Row> = Vec::with_capacity(reserve);
         let mut keys = HashMap::new();
         for (index, record) in records.enumerate() {
@@ -359,9 +359,9 @@ fn spend_text(text: &str, uses: usize, room: &mut usize) -> Option<()> {
     Some(())
 }
 
-struct KeyRows {
-    first: usize,
-    collisions: Vec<usize>,
+enum KeyRows {
+    One(usize),
+    Many(Box<Vec<usize>>),
 }
 
 fn remember_row_key<S: BuildHasher>(
@@ -381,21 +381,28 @@ fn remember_key<'a, S: BuildHasher>(
     let hash = keys.hasher().hash_one(&key);
     match keys.entry(hash) {
         Entry::Vacant(entry) => {
-            entry.insert(KeyRows {
-                first: index,
-                collisions: Vec::new(),
-            });
+            entry.insert(KeyRows::One(index));
         }
         Entry::Occupied(mut entry) => {
-            let indices = entry.get_mut();
             let matches = |index: usize| {
                 key.fields()
                     .eq(key.slots.iter().map(|&slot| &fields(index)[slot]))
             };
-            if matches(indices.first) || indices.collisions.iter().copied().any(matches) {
-                return false;
+            match entry.get_mut() {
+                KeyRows::One(first) => {
+                    if matches(*first) {
+                        return false;
+                    }
+                    let prev = *first;
+                    *entry.get_mut() = KeyRows::Many(Box::new(vec![prev, index]));
+                }
+                KeyRows::Many(indices) => {
+                    if indices.iter().copied().any(matches) {
+                        return false;
+                    }
+                    indices.push(index);
+                }
             }
-            indices.collisions.push(index);
         }
     }
     true

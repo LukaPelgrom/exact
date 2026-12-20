@@ -1,4 +1,5 @@
 use exact_core_link::{admit, boot};
+use exact_core_plan::{AdmissionHost as Host, StyleColumn as Column};
 use exact_plan::{ActionsId, Plan};
 const EACH: &str = include_str!("fixtures/each.contract");
 const WHEN: &str = include_str!("fixtures/when.contract");
@@ -85,18 +86,8 @@ fn each_keeps_handles_and_disambiguates_repeated_keys() {
         "state rows = [\"a\", \"b\", \"c\"]",
         "state rows = [\"c\", \"a\", \"new\"]",
     ));
-    assert_eq!(
-        visible(&s),
-        visible(
-            &boot(
-                &cold,
-                2,
-                Default::default(),
-                exact_core_plan::StyleColumn::Web
-            )
-            .unwrap()
-        )
-    );
+    let expected = boot(&cold, 2, Default::default(), Column::Web).unwrap();
+    assert_eq!(visible(&s), visible(&expected));
     s.action(ActionsId(1), &[]).unwrap();
     let repeated = s.reader().child_order(next.node_at(0).unwrap().id);
     assert_eq!(visible(&s), ["a", "a"]);
@@ -653,7 +644,6 @@ component Panel:
 
 #[test]
 fn virtual_list_padding_follows_the_presenter_with_shared_metrics() {
-    use exact_core_plan::{AdmissionHost as Host, StyleColumn as Column};
     let source = include_str!("fixtures/window-padding.contract");
     for (style, vertical) in [
         (r#"padding-top="max(12px, env(safe-area-inset-top))""#, true),
@@ -691,14 +681,21 @@ fn virtual_list_padding_follows_the_presenter_with_shared_metrics() {
 }
 
 #[test]
-fn window_padding_accepts_only_literal_zero_percent_on_horizontal_edges() {
+fn portable_window_padding_accepts_only_literal_zero_percent_on_horizontal_edges() {
     use exact_plan::BindingKind;
     use exact_schema::StyleId;
 
     let source = include_str!("fixtures/window-padding.contract");
     let mut plan = compile(source);
     exact_core_link::emit(&plan).unwrap();
-    let gaps = |p: &Plan| admit(&Plan::decode(&p.encode()).unwrap()).unwrap().missing;
+    let links = exact_core_link::DYNAMIC.in_column(Column::Web);
+    let gaps = |p: &Plan| {
+        let plan = Plan::decode(&p.encode()).unwrap();
+        links
+            .admit_on(Host::Portable, &plan, |_, _| {})
+            .unwrap()
+            .missing
+    };
 
     let edges = r#"padding-left="0%" padding-right="0%""#;
     for seed in [
@@ -749,22 +746,12 @@ fn when_publishes_just_the_selected_arm() {
     s.action(ActionsId(0), &[]).unwrap();
     assert_eq!(visible(&s), ["shown"]);
     let cold = compile(&WHEN.replace("state visible = false", "state visible = true"));
-    assert_eq!(
-        visible(&s),
-        visible(
-            &boot(
-                &cold,
-                2,
-                Default::default(),
-                exact_core_plan::StyleColumn::Web
-            )
-            .unwrap()
-        )
-    );
+    let expected = boot(&cold, 2, Default::default(), Column::Web).unwrap();
+    assert_eq!(visible(&s), visible(&expected));
 }
 
 #[test]
-fn window_start_accepts_only_the_literal_default() {
+fn window_start_requires_a_literal_and_a_presenter_that_places_the_end() {
     use exact_plan::{BindingKind, BindingsRow};
     use exact_schema::PropId;
 
@@ -795,8 +782,20 @@ fn window_start_accepts_only_the_literal_default() {
             .missing;
         assert_eq!(missing.get("list.window-policy"), Some(&1), "{missing:?}");
     };
+    let end = contract::compile(&source.replace(start, r#"scroll-start="end""#)).unwrap();
+    let places = matches!(
+        Host::CURRENT,
+        Host::UIKit | Host::AppKit | Host::AndroidHybrid
+    );
+    assert_eq!(exact_core_link::emit(&end).is_ok(), places);
+    assert_eq!(
+        exact_core_link::emit_module_development(&end, false, false).is_ok(),
+        places
+    );
+    if !places {
+        refused(&end);
+    }
     for option in [
-        r#"scroll-start="end""#,
         r#"scroll-start="start" scroll-restoration="manual""#,
         r#"scroll-start="start" keep-mounted=[79]"#,
     ] {
@@ -890,18 +889,8 @@ fn nested_keyed_arms_share_the_parent_in_document_order() {
             .replace("[\"a\", \"b\"]", "[\"b\", \"a\"]")
             .replace("visible = true", "visible = false"),
     );
-    assert_eq!(
-        visible(&s),
-        visible(
-            &boot(
-                &cold,
-                2,
-                Default::default(),
-                exact_core_plan::StyleColumn::Web
-            )
-            .unwrap()
-        )
-    );
+    let expected = boot(&cold, 2, Default::default(), Column::Web).unwrap();
+    assert_eq!(visible(&s), visible(&expected));
 }
 
 #[test]
@@ -1379,13 +1368,22 @@ fn full_height_cards_require_a_definite_strip_on_every_path() {
 
 #[test]
 fn fractional_percent_in_keyed_loop_beside_conditional_loop_updates_box_dimensions() {
-    use exact_core::{layout_seam::Constraints, CoreFault, RefusalCause};
+    use exact_core::layout_seam::Constraints;
     use exact_core_plan::{ActionError, StyleColumn};
     use exact_plan::Value;
 
-    let malformed = Err(ActionError::Core(exact_core::CoreVerdict::Refused(
-        RefusalCause::Fault(CoreFault::MalformedStyle),
-    )));
+    let malformed = |plan: &Plan, prop: &str| {
+        let id = exact_schema::StyleId::from_name(&prop.replace('-', "_")).unwrap();
+        let binding = plan
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == exact_plan::BindingKind::Style && b.id == id as u16)
+            .last()
+            .unwrap()
+            .0 as u32;
+        Err(ActionError::MalformedStyle { binding })
+    };
     let bounds = Constraints::new(400 * 64, 600 * 64);
     let source = r##"component App:
   state done = 0
@@ -1421,7 +1419,7 @@ component Meter:
     for bad in [-1., 1e9] {
         assert_eq!(
             session.action(ActionsId(0), &[Value::Number(bad)]),
-            malformed,
+            malformed(&plan, "width"),
             "expected MalformedStyle for {bad:?}"
         );
     }
@@ -1435,11 +1433,12 @@ component Meter:
         );
     }
     let bad_str = "component App:\n  state raw = \"50%\"\n  action setRaw(s: string):\n    raw = s\n  view:\n    column width=300:\n      for k in [1, 2] key=k:\n        row width=(k == 1 ? 2 : 1) height=4\n      for id in [1] key=id:\n        row width=raw height=4\n";
-    let mut bad_session = boot(&compile(bad_str), 7, bounds, StyleColumn::Ios).unwrap();
+    let bad_plan = compile(bad_str);
+    let mut bad_session = boot(&bad_plan, 7, bounds, StyleColumn::Ios).unwrap();
     for raw in ["-0.001%", "21474836.48%", "NaN%", "Infinity%", "-Infinity%"] {
         assert_eq!(
             bad_session.action(ActionsId(0), &[Value::str(raw)]),
-            malformed,
+            malformed(&bad_plan, "width"),
             "expected MalformedStyle for {raw}"
         );
     }
@@ -1472,7 +1471,11 @@ component Meter:
         if signed {
             neg.unwrap();
         } else {
-            assert_eq!(neg, malformed, "{prop}: negative percent must fail");
+            assert_eq!(
+                neg,
+                malformed(&plan, prop),
+                "{prop}: negative percent must fail"
+            );
         }
     }
 

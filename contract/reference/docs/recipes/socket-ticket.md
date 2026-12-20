@@ -1,39 +1,40 @@
 # Recipe: authenticate a WebSocket with a single-use ticket
 
-The [fixture app](socket-ticket/app.ts) authenticates its ticket request, then
-opens the socket with `?ticket=`. Its [Contract](socket-ticket/app.contract),
-[test server](socket-ticket/server.mjs), and [reconnect test](socket-ticket/app.test.contract)
-are runnable code. The server requires authorization, expires tickets after one
-minute, and consumes each ticket before upgrading. A reconnect requests a new ticket.
+Exact 3 has no built-in ticket-to-WebSocket flow. The Exact 2
+`fetch(url, { exactStream })` example and its reconnect fixture do not
+ship with Exact 3. A `net.websocket` grant describes allowed destinations.
+It cannot add a socket client to an app source.
 
-Use your HTTPS ticket endpoint and WSS socket. In `app.ts`, replace the fixture's
-`authorizedFetch` with `(store, url, options) => provider.fetch(store, url, options)`,
-or another authorized HTTPS fetch. The `ticket` source receives `store` as its second
-argument and passes it to that call. `provider.fetch` keeps its approved HTTPS destinations and Bearer-header
-behavior (LLP 1146 D5); the socket itself uses ordinary `fetch` with `exactStream`,
-under a separate `net.websocket` grant. For a service that authenticates in the first
-socket message, `provider.accessToken(store)` exposes the held token to data code; see
-[OAuth tokens for sockets](../contract-for-agents.md#sign-in-providers-exactoauth).
-It does not authenticate the upgrade.
+## Choose a transport
 
-The two sources are intentional (LLP 1016.000): `ticket` awaits the HTTPS response,
-keeps the ticket in data code, and returns only an attempt number. That number asks
-`events`, which consumes the stored ticket and opens its stream before its first
-`await`. Opening the stream after awaiting the ticket in the same source is refused
-on the web. Reconnect through the button's action, which changes the attempt and
-requests another ticket; refreshing only the socket source cannot reuse one. Starting
-an attempt clears the previous ticket, and a superseded response retains no ticket.
+- **Web, server to app.** For a one-way feed, use a declared HTTP GET
+  with [`event_streams`](../../../../web/DATA.md#follow-a-declared-stream)
+  (LLP 1016.000 D1–D3). It reads server-sent events. Refresh explicitly
+  to reconnect. A WebSocket endpoint needs a different client.
+- **Web, two-way.** The default `app.ts` build refuses `fetch` and
+  `WebSocket`. A [trusted browser source](../../../../web/DATA.md#trusted-browser-sources)
+  can use the browser's APIs with the page's full privileges. Opt in with
+  `"modules": ["app-sources"]` in `app.json`. Return a `ReadableStream`
+  from an ordinary read and close the socket when the reader cancels.
+- **iOS, Android, macOS and Linux.** Named TypeScript sources have no
+  built-in WebSocket client. These hosts also refuse `event_streams`.
+  Use declared HTTP requests if the service supports them.
+- **Planned.** LLP 1209.001 D3 covers WebSocket clients in stateful
+  data actors on the web, iOS and Android. It makes no commitment to
+  the Exact 2 `exactStream` API.
 
-The example offers the protocol name `events.v1` and displays `event.protocol`.
-Do not put access tokens in protocol names: their alphabets differ, and the server
-echoes the selected protocol. Tickets also remain credentials until consumed or
-expired: keep them out of Contract answers and redact their query from server,
-proxy and diagnostic logs. A production issuer binds each ticket to its authenticated
-user and intended socket; redeem it atomically in the server's shared store.
+## Use a ticket in a trusted browser source
 
-When adapting this pattern in an app, test the ticket-then-socket sequence with
-`exact test`, or run locally with `exact dev` (web/iOS) or `exact dev macos` against
-a loopback HTTP/WS fixture server (`SOCKET_API` and `SOCKET_URL` set in `.env.local`
-or your process environment). Loopback's cleartext transport is only for local test
-fixtures; set `SOCKET_API` and `SOCKET_URL` to your real HTTPS and WSS endpoints
-when deploying.
+Request a short-lived ticket from your authenticated HTTPS endpoint.
+Keep the ticket inside the source. Use it once to open the WSS connection
+and request a fresh one for every reconnect. If the read has been
+cancelled while the request was pending, discard the reply.
+
+Bind the ticket to the authenticated user and the intended socket.
+Have the server consume it atomically before upgrading. If the service
+takes a `?ticket=` query, redact it from logs. Keep access tokens out of
+URLs, protocol names and Contract answers. A server echoes the chosen
+protocol name.
+
+Test the browser integration against your service. Check that a second
+upgrade with the same ticket fails and a reconnect gets a fresh ticket.

@@ -342,11 +342,13 @@ impl<'a> Rows<'a> {
     pub(crate) fn of(attrs: &'a [Attr], styles: &'a [StyleDecl]) -> Rows<'a> {
         let mut branches: Vec<Vec<&'a Attr>> = vec![Vec::new()];
         for a in attrs.iter().filter(|a| a.name == "class") {
-            let mut names = Vec::new();
-            alternatives(&a.value, &mut names);
-            let given = |n: &&'a str| -> Vec<&'a Attr> {
-                n.split_whitespace()
-                    .flat_map(|n| styles.iter().filter(move |s| s.name == n))
+            let Ok(names) = contract_syntax::class::alternatives(&a.value) else {
+                continue;
+            };
+            let given = |name: &Option<&str>| -> Vec<&'a Attr> {
+                styles
+                    .iter()
+                    .filter(|s| Some(s.name.as_str()) == *name)
                     .flat_map(|s| &s.attrs)
                     .collect()
             };

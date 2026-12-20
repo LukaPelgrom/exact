@@ -1,7 +1,7 @@
 //! Sample queued wheel motion against a single displayed frame (LLP 1197 D1).
 use crate::{position, Display, Input, Message};
 
-impl Display {
+impl<C: crate::Sources> Display<C> {
     /// Consume at most 64 turns. Keep the first different message, including
     /// the identity it had before presenting the scroll.
     pub fn sample(

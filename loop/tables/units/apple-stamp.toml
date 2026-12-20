@@ -1,6 +1,6 @@
 check = "cargo test -p exact-apple-stamp"
 measured_ms = 600
-budget_ms = 1800
+budget_ms = 1200
 readings_ms = [600, 600, 600, 600, 600]
 
 gate = true
@@ -9,6 +9,9 @@ package = "exact-apple-stamp"
 
 paths = [
     "apple/stamp",
+    "apple/kinds.rs",
+    "apple/popovers.rs",
+    "scene/tables/scene.json",
     "tools/browser/app.schema.json",
     "apple/app.schema.json",
     "engine/core-plan/tables/admission.in",

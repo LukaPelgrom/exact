@@ -11,7 +11,9 @@ use std::sync::Arc;
 mod motion;
 mod summary;
 use motion::{literal_roles, split_top, Part};
-pub use summary::{summary, FileRefSummary};
+pub use summary::{
+    component_sources, component_sources_with_commands, sources, summary, FileRefSummary,
+};
 
 /// Status intrinsics resolve their target before looking up a function.
 pub const STATUS_CALLS: &[&str] = &[
@@ -214,49 +216,39 @@ pub fn rescope(file: &mut File, scope: &Scope) -> Result<(), SyntaxError> {
     walk(file, scope, None)
 }
 
+fn collect(file: &mut File) -> Seen {
+    let mut seen = Seen::default();
+    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
+    seen
+}
+
 /// Every name `file` binds locally: component members, parameters, and
 /// `for`, `match`, arrow and `let` binders. The loader renames another
 /// file's `fn` or shape of one of these names, so the type checker, which
 /// calls a `fn` before a binding, never reaches past the binding to it.
-pub fn bindings(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.bound
+pub fn bindings(file: &mut File) -> HashSet<String> {
+    collect(file).bound
 }
 
 /// Every name `file` calls as `name(…)`.
-pub fn calls(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.called
+pub fn calls(file: &mut File) -> HashSet<String> {
+    collect(file).called
 }
 
-/// Every source named by a resource, send, command, placeholder or route.
-pub fn sources(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.sources
+/// Each source and the first construct that uses it in the scope walk.
+pub fn source_sites(file: &mut File) -> HashMap<String, Span> {
+    collect(file).sources
 }
 
-/// Collect module calls inside one component using the same scope walk as a file.
-pub fn component_sources(component: &mut Component) -> std::collections::HashSet<String> {
-    component_sources_with_commands(component, |_| {})
-}
-
-/// Visit command statements while collecting the component's source names.
-pub fn component_sources_with_commands(
+/// Visit commands and retain the first use of each source in this component.
+pub fn component_source_sites(
     component: &mut Component,
     mut command: impl FnMut(&str),
-) -> std::collections::HashSet<String> {
+) -> HashMap<String, Span> {
     let mut seen = Seen::default();
-    let mut rewriter = Rewriter {
-        scope: &Scope::default(),
-        locals: Vec::new(),
-        bound: HashMap::new(),
-        callable: Vec::new(),
-        seen: Some(&mut seen),
-        command: Some(&mut command),
-    };
+    let scope = Scope::default();
+    let mut rewriter = Rewriter::new(&scope, Some(&mut seen));
+    rewriter.command = Some(&mut command);
     rewriter
         .component(component, true, None, "")
         .expect("an empty scope refuses nothing");
@@ -264,30 +256,21 @@ pub fn component_sources_with_commands(
 }
 
 /// Every named type referenced by annotations in `file`.
-pub fn type_names(file: &mut File) -> std::collections::HashSet<String> {
-    let mut seen = Seen::default();
-    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
-    seen.typed
+pub fn type_names(file: &mut File) -> HashSet<String> {
+    collect(file).typed
 }
 
 /// What a collecting walk records.
 #[derive(Default)]
 struct Seen {
-    bound: std::collections::HashSet<String>,
-    called: std::collections::HashSet<String>,
-    typed: std::collections::HashSet<String>,
-    sources: std::collections::HashSet<String>,
+    bound: HashSet<String>,
+    called: HashSet<String>,
+    typed: HashSet<String>,
+    sources: HashMap<String, Span>,
 }
 
 fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), SyntaxError> {
-    let mut r = Rewriter {
-        scope,
-        locals: Vec::new(),
-        bound: HashMap::new(),
-        callable: Vec::new(),
-        seen,
-        command: None,
-    };
+    let mut r = Rewriter::new(scope, seen);
     let File {
         names,
         routes,
@@ -370,7 +353,7 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
         r.params(&mut style.params)?;
         let mark = r.bind(style.params.iter().map(|p| p.name.clone()));
         r.attrs(&mut style.attrs)?;
-        r.attrs(&mut style.reduced_motion)?;
+        r.attrs(&mut style.media)?;
         r.unbind(mark);
     }
     for decoration in decorations {
@@ -410,7 +393,7 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
                 // a roster function (`LLP 1235` D1). A `fn` in another file that this file
                 // did not `use` never captures an external data source name (`scope_review.rs`).
                 match (&*field.name, &mut field.value) {
-                    ("pages", Expr::Call(source, args, _))
+                    ("pages", Expr::Call(source, args, span))
                         if !r.scope.names.contains_key(&(Kind::Call, source.clone()))
                             && !r.scope.roster.is_some_and(|f| f(source))
                             && !(r.seen.is_some()
@@ -418,7 +401,7 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
                                     || shapes.iter().any(|s| s.name == *source)
                                     || enums.iter().any(|e| e.name == *source))) =>
                     {
-                        r.source(source);
+                        r.source(source, *span);
                         r.exprs(args)?;
                     }
                     _ => r.expr(&mut field.value)?,
@@ -474,7 +457,18 @@ const PRIMITIVES: [&str; 4] = ["number", "string", "bool", "unit"];
 
 type R = Result<(), SyntaxError>;
 
-impl Rewriter<'_> {
+impl<'a> Rewriter<'a> {
+    fn new(scope: &'a Scope, seen: Option<&'a mut Seen>) -> Self {
+        Self {
+            scope,
+            locals: Vec::new(),
+            bound: HashMap::new(),
+            callable: Vec::new(),
+            seen,
+            command: None,
+        }
+    }
+
     fn component(
         &mut self,
         c: &mut Component,
@@ -508,22 +502,23 @@ impl Rewriter<'_> {
         if declared {
             self.scope.rename(Kind::Component, name, *span)?;
         }
-        // In the order the type checker brings them into scope: props and
-        // injects (a members block's are its component's); each state, seen
-        // by those after it; the members the component's other files
-        // declare (LLP 1091.002 D5); then the rest.
         let mark = self.locals.len();
         self.bind_callable(members.props.iter().cloned());
         self.bind_callable(props.iter().chain(injects.iter()).map(|p| p.name.clone()));
         self.params(props)?;
         self.params(injects)?;
-        for b in states.iter_mut() {
+        // A local state shadows file data even before its declaration or
+        // across a members line. An initializer cannot call an action.
+        self.bind(
+            states
+                .iter()
+                .map(|b| b.name.clone())
+                .chain(members.outer_names(false)),
+        );
+        for b in states {
             self.expr(&mut b.expr)?;
-            self.bind([b.name.clone()]);
         }
-        for (name, callable) in &members.outer {
-            self.bind_as([name.clone()], *callable);
-        }
+        self.bind_callable(members.outer_names(true));
         self.bind(
             derives
                 .iter()
@@ -536,7 +531,7 @@ impl Rewriter<'_> {
             self.expr(&mut b.expr)?;
         }
         for res in resources {
-            self.source(&res.source);
+            self.source(&res.source, res.span);
             self.scope.rename_source(&mut res.source);
             // Over a list, the arguments and the key read the element.
             let inner = match &mut res.each {
@@ -570,7 +565,7 @@ impl Rewriter<'_> {
             }
             self.ty(&mut res.shape)?;
             if let Some(p) = &mut res.placeholder {
-                self.source(&p.source);
+                self.source(&p.source, p.span);
                 self.exprs(&mut p.args)?;
             }
         }
@@ -890,9 +885,9 @@ impl Rewriter<'_> {
         }
     }
 
-    fn source(&mut self, name: &str) {
+    fn source(&mut self, name: &str, span: Span) {
         if let Some(seen) = &mut self.seen {
-            seen.sources.insert(name.to_owned());
+            seen.sources.entry(name.to_owned()).or_insert(span);
         }
     }
 
@@ -906,16 +901,18 @@ impl Rewriter<'_> {
                 }
                 Stmt::Assign { expr, .. } => self.expr(expr)?,
                 // A send that answers nothing is a statement (LLP 1133.004 D5).
-                Stmt::Command { name, args, .. } => {
+                Stmt::Command { name, args, span } => {
                     if let Some(visit) = &mut self.command {
                         visit(name);
                     }
-                    self.source(name);
+                    self.source(name, *span);
                     self.scope.rename_source(name);
                     self.exprs(args)?
                 }
-                Stmt::Send { source, args, .. } => {
-                    self.source(source);
+                Stmt::Send {
+                    source, args, span, ..
+                } => {
+                    self.source(source, *span);
                     self.scope.rename_source(source);
                     self.exprs(args)?
                 }
@@ -1110,7 +1107,11 @@ impl Rewriter<'_> {
     /// or component argument it is a call like any other.
     fn element_attrs(&mut self, canvas: bool, attrs: &mut [Attr]) -> R {
         for a in attrs {
-            match a.name.as_str() {
+            let name = a
+                .name
+                .strip_prefix(crate::normalize_vnext::WIDTH_PREFIX)
+                .unwrap_or(&a.name);
+            match name {
                 "class" => self.class(&mut a.value)?,
                 STYLE_LIST_ATTR => {
                     self.style_list(&mut a.value)?;

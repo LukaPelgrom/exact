@@ -284,7 +284,7 @@ fn at_allowance(n: u32, cursor_on_every_batch: bool) -> Result<(), &'static str>
     }
     accepted(engine.source_grant(0).apply(&batch(
         head + 1,
-        [mark(Cut::Low, cut("256", 256.0), Coverage::Hole)],
+        [mark(Cut::Low, cut("1000", 1000.0), Coverage::Hole)],
     )));
     accepted(
         engine
@@ -297,6 +297,12 @@ fn at_allowance(n: u32, cursor_on_every_batch: bool) -> Result<(), &'static str>
     if engine.reclaim() != Ok(true) || allowance.delete_parts.get() != 1 {
         return Err("full store made no bounded delete-only progress");
     }
+    let first = engine.store().take();
+    let visits = first.order_reads + first.cut_reads;
+    assert!(
+        visits <= 1_000,
+        "first full-store slice visited {visits} entries"
+    );
     map.close(engine.into_store().into_inner().1).unwrap();
     let mut engine = open();
     assert_eq!(engine.store().take().job_reads, 1);

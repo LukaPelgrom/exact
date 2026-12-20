@@ -1,0 +1,12 @@
+component App:
+  state width = 0
+  action read:
+    width = frame("pane").width
+  view:
+    column:
+      text width.toString() testId="width"
+      for item, i in range(2) key=i:
+        column:
+          button "Read" press=read
+          column aria-hidden=(i == 1):
+            view id="pane" width=(i == 0 ? 80 : 160) height=8

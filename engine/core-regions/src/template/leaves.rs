@@ -1,16 +1,14 @@
 //! A direct, stateless style leaf keeps the fields whose only inputs
 //! are its unchanged item and position in the collection (LLP 1190 C9.2).
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use alloc::collections::BTreeSet;
 
 pub struct Styles<'a> {
     region: u32,
-    fields: &'a [(Field, Binding)],
-    programs: &'a Programs,
+    fields: Vec<(Field, BindingsId, Option<ExecBody>)>,
     dynamic: Vec<usize>,
     scratch: exact_core_eval::Scratch,
+    _forest: core::marker::PhantomData<&'a Forest>,
 }
 
 impl Forest {
@@ -29,37 +27,144 @@ impl Forest {
         false
     }
 
-    pub fn retained_styles(&self, region: u32, p: &Plan) -> Option<Styles<'_>> {
+    fn stateless_row(&self, region: u32, p: &Plan) -> Option<u32> {
         let arm = p.regions.get(region as usize)?.arms.iter().next()?.0;
-        let [(_, Site::Node(id))] = self.tree.children(Group::Arm(arm)) else {
+        let id = single_node(self, Group::Arm(arm))?;
+        (!self.scoped(arm as usize)).then_some(id)
+    }
+
+    /// A stationary wrapper can stay empty when its only conditional still
+    /// selects the empty else arm. The wrapper's fields must be independent
+    /// of the changing cells.
+    pub fn empty_guard(&self, region: u32, p: &Plan) -> Option<EmptyGuard> {
+        let id = self.stateless_row(region, p)?;
+        let Site::Branch(branch) = only_site(&self.tree, Group::Node(id))? else {
             return None;
         };
-        if self.scoped(arm as usize)
-            || !self.tree.children(Group::Node(*id)).is_empty()
-            || !p.node(NodesId(*id)).handlers.is_empty()
+        let guard = &p.regions[branch as usize];
+        if guard.kind != RegionKind::When
+            || guard
+                .arms
+                .iter()
+                .nth(1)
+                .is_some_and(|a| !self.tree.children(Group::Arm(a.0)).is_empty())
+            || p.node(NodesId(id))
+                .bindings
+                .iter()
+                .any(|id| !Self::invariant(&p.code_at(p.binding(id).expr)))
+        {
+            return None;
+        }
+        // Only pure reads may be probed before the ordinary render.
+        let subject = p.code_at(guard.subject);
+        let mut code = exact_plan::bytes::Reader::new(&subject);
+        while !code.is_empty() {
+            use Opcode::*;
+            match exact_core_eval::instruction(&mut code).ok()?.0 {
+                LoadItem | LoadIndex | LoadSlot | Number | Bool | Add | Sub | Mul | Div | Rem
+                | Neg | Eq | Ne | Lt | Le | Gt | Ge | Not | Jump | JumpIfFalse | BindLocal
+                | LoadLocal | DropLocal | Return => (),
+                _ => return Option::None,
+            }
+        }
+        let subject = self.region_exec(p, branch).ok()?.subject;
+        if matches!(subject, ExecBody::Literal(_)) {
+            return None;
+        }
+        Some(EmptyGuard {
+            region,
+            subject,
+            scratch: Default::default(),
+            reads: BTreeSet::new(),
+        })
+    }
+
+    pub fn retained_styles(&self, region: u32, p: &Plan) -> Option<Styles<'_>> {
+        let id = self.stateless_row(region, p)?;
+        if !self.tree.children(Group::Node(id)).is_empty()
+            || !p.node(NodesId(id)).handlers.is_empty()
             || !p.theme.is_empty()
         {
             return None;
         }
-        let fields = self.nodes.fields(*id)?;
+        let entry = self.ensure_node(p, id).ok()?;
+        let nodes = self.nodes.borrow();
+        let raw_fields = nodes.fields(entry);
+        let mut fields = Vec::with_capacity(raw_fields.len());
         let mut dynamic = Vec::new();
         let mut layout = false;
-        for (i, (field, (bid, _))) in fields.iter().enumerate() {
-            if !matches!(field, Field::Style(..) | Field::HostStyle(_)) {
+        for (i, &fe) in raw_fields.iter().enumerate() {
+            if !matches!(fe.field, Field::Style(..) | Field::HostStyle(_)) {
                 return None;
             }
-            if !Self::invariant(p.code(p.binding(*bid).expr)) {
-                layout |= matches!(field, Field::Style(..));
+            let steps = if !Self::invariant(&p.code_at(p.binding(fe.binding).expr)) {
+                layout |= matches!(fe.field, Field::Style(..));
                 dynamic.push(i);
-            }
+                Some(self.bodies.borrow().entry(fe.body)?.clone())
+            } else {
+                None
+            };
+            fields.push((fe.field, fe.binding, steps));
         }
         layout.then_some(Styles {
             region,
             fields,
-            programs: &self.programs,
             dynamic,
             scratch: exact_core_eval::Scratch::default(),
+            _forest: core::marker::PhantomData,
         })
+    }
+}
+
+pub struct EmptyGuard {
+    region: u32,
+    subject: ExecBody,
+    scratch: exact_core_eval::Scratch,
+    reads: BTreeSet<usize>,
+}
+
+impl EmptyGuard {
+    pub(super) fn still_empty(
+        &mut self,
+        p: &Plan,
+        frame: &mut super::super::Item<'_>,
+        index: usize,
+    ) -> bool {
+        let Some((parts, _)) = frame.outer.siblings() else {
+            return false;
+        };
+        let Some(prior) = parts.guard_reads(index) else {
+            return false;
+        };
+        self.unchanged(
+            p,
+            frame.outer,
+            frame.value.expect("keyed item"),
+            index,
+            &prior,
+        )
+    }
+
+    /// A short circuit can change the subscriptions even when the guard
+    /// stays false. Leave the caller's reads intact for a normal replay.
+    pub fn unchanged(
+        &mut self,
+        p: &Plan,
+        scope: &mut dyn Scope,
+        item: &Value,
+        index: usize,
+        prior: &BTreeSet<usize>,
+    ) -> bool {
+        let Some(outer) = scope.reads() else {
+            return false;
+        };
+        core::mem::swap(outer, &mut self.reads);
+        let mut frame = super::super::Item::row(scope, Some(self.region), item, index);
+        let value = self.subject.run_with(&mut self.scratch, p, &mut frame);
+        core::mem::swap(scope.reads().unwrap(), &mut self.reads);
+        let keep = matches!(value, Ok(Value::Bool(false))) && self.reads == *prior;
+        self.reads.clear();
+        keep
     }
 }
 
@@ -69,19 +174,19 @@ impl Styles<'_> {
         self.dynamic
             .iter()
             .filter_map(|&i| {
-                let (id, body) = &self.fields[i].1;
-                let number = exact_core_eval::row_number(
-                    p.code(p.binding(*id).expr),
-                    &self.programs.steps(*body, p).ok()?,
-                )?;
-                Some((*id, number))
+                let (_, id, ref body) = self.fields[i];
+                let ExecBody::Steps(body) = body.as_ref()? else {
+                    return None;
+                };
+                let number = exact_core_eval::row_number(&p.code_at(p.binding(id).expr), body)?;
+                Some((id, number))
             })
             .collect()
     }
 
     /// Projection setup preserves field order and skips unsupported bindings.
     pub fn prepared(&self, numbers: &[(BindingsId, exact_core_eval::RowNumber)]) -> bool {
-        let bindings = self.dynamic.iter().map(|&i| (self.fields[i].1).0);
+        let bindings = self.dynamic.iter().map(|&i| self.fields[i].1);
         !numbers.is_empty() && bindings.eq(numbers.iter().map(|n| n.0))
     }
 
@@ -128,18 +233,19 @@ impl Styles<'_> {
         }
         let mut frame = super::super::Item::row(scope, Some(self.region), item, index);
         for &i in &self.dynamic {
-            let (field, (bid, body)) = &self.fields[i];
-            if fields.is_some_and(|f| f[i].0 != *field || !matches!(f[i].1, Some(Value::Number(_))))
+            let (field, bid, ref body) = self.fields[i];
+            if fields.is_some_and(|f| f[i].0 != field || !matches!(f[i].1, Some(Value::Number(_))))
             {
                 return Ok(false);
             }
-            let value = match numbers.iter().find(|(id, _)| id == bid) {
+            let value = match numbers.iter().find(|(id, _)| *id == bid) {
                 Some((_, number)) => number(p, &mut frame, item),
-                None => self
-                    .scratch
-                    .run(&self.programs.steps(*body, p)?, p, &mut frame),
+                None => body
+                    .as_ref()
+                    .unwrap()
+                    .run_with(&mut self.scratch, p, &mut frame),
             }
-            .map_err(|e| e.at(ReadSite::Binding(*bid)))?;
+            .map_err(|e| e.at(ReadSite::Binding(bid)))?;
             let Value::Number(number) = exact_core_eval::one_nan(value) else {
                 return Ok(false);
             };
@@ -157,7 +263,6 @@ impl Styles<'_> {
 /// One dynamic host-style binding inside a [`LeafBindingPlan`].
 #[derive(Clone, Copy)]
 pub struct LeafBinding {
-    decl_index: usize,
     /// Position of this binding in the row's stored `Instances::fields` slice.
     pub field_index: usize,
     pub field: Field,
@@ -168,11 +273,11 @@ pub struct LeafBinding {
 
 /// Pre-validated dynamic host-style bindings for a leaf declaration inside a keyed region.
 pub struct LeafBindingPlan {
-    declaration: u32,
     branch_regions: Vec<u32>,
     pub stored_len: usize,
     pub primary_count: usize,
     pub bindings: Vec<LeafBinding>,
+    primary_bodies: Vec<(BindingsId, ExecBody)>,
 }
 
 impl Forest {
@@ -183,8 +288,8 @@ impl Forest {
         declaration: u32,
         p: &Plan,
     ) -> Option<LeafBindingPlan> {
-        if self.stateful
-            || !p.theme.is_empty()
+        if !p.theme.is_empty()
+            || !p.node(NodesId(declaration)).handlers.is_empty()
             || !self.tree.children(Group::Node(declaration)).is_empty()
         {
             return None;
@@ -196,14 +301,14 @@ impl Forest {
         let mut group = Group::Arm(arm);
         let mut branch_regions = Vec::new();
         loop {
-            let [(_, site)] = self.tree.children(group) else {
+            let [site] = self.tree.children(group) else {
                 return None;
             };
-            match *site {
+            match site.unpack() {
                 Site::Node(id) if id == declaration => break,
                 Site::Branch(branch_region) => {
                     let r = &p.regions[branch_region as usize];
-                    if r.kind != RegionKind::When || code_reads_external(p.code(r.subject)) {
+                    if r.kind != RegionKind::When || code_reads_external(&p.code_at(r.subject)) {
                         return None;
                     }
                     let next = r
@@ -220,38 +325,42 @@ impl Forest {
                 _ => return None,
             }
         }
-        let fields = self.nodes.fields(declaration)?;
-        let (mut bindings, mut stored_len, mut primary_count, mut last_expr) =
-            (Vec::new(), 0usize, 0usize, None);
-        for (decl_index, (field, (bid, _))) in fields.iter().enumerate() {
-            let expr = p.binding(*bid).expr;
-            let is_stored = !field.unsets_on_refusal();
+        let entry = self.ensure_node(p, declaration).ok()?;
+        let nodes = self.nodes.borrow();
+        let raw_fields = nodes.fields(entry);
+        let (mut bindings, mut primary_bodies, mut stored_len, mut primary_count, mut last_expr) =
+            (Vec::new(), Vec::new(), 0usize, 0usize, None);
+        for &fe in raw_fields {
+            let expr = p.binding(fe.binding).expr;
+            let is_stored = !fe.field.unsets_on_refusal();
             let reuses_previous = is_stored && last_expr == Some(expr);
             if is_stored && !reuses_previous {
                 last_expr = Some(expr);
             }
             let field_index = stored_len;
             stored_len += usize::from(is_stored);
-            if is_literal_code(p.code(expr)) {
+            if fe.body == store::LITERAL_BODY {
                 continue;
             }
-            if !matches!(field, Field::HostStyle(_)) {
+            if !matches!(fe.field, Field::HostStyle(_)) {
                 return None;
             }
-            primary_count += usize::from(!reuses_previous);
+            if !reuses_previous {
+                primary_count += 1;
+                primary_bodies.push((fe.binding, self.bodies.borrow().entry(fe.body)?.clone()));
+            }
             bindings.push(LeafBinding {
-                decl_index,
                 field_index,
-                field: *field,
+                field: fe.field,
                 reuses_previous,
             });
         }
         Some(LeafBindingPlan {
-            declaration,
             branch_regions,
             stored_len,
             primary_count,
             bindings,
+            primary_bodies,
         })
     }
 
@@ -274,10 +383,10 @@ impl Forest {
         base_budget: usize,
         out: &mut Vec<Value>,
     ) -> Result<Option<usize>, Trap> {
-        let fields = self.nodes.fields(plan.declaration).unwrap();
         fn eval_nested_when(
             branches: &[u32],
-            plan: (&[LeafBinding], &[(Field, Binding)], &Plan, &Programs),
+            primary_bodies: &[(BindingsId, ExecBody)],
+            p: &Plan,
             scope: &mut dyn Scope,
             scratch: &mut exact_core_eval::Scratch,
             budget: &mut Budget,
@@ -285,16 +394,13 @@ impl Forest {
         ) -> Result<bool, Trap> {
             if let Some((&branch_region, rest)) = branches.split_first() {
                 let mut inner = super::super::Item::branch(scope, Some(branch_region), None);
-                return eval_nested_when(rest, plan, &mut inner, scratch, budget, out);
+                return eval_nested_when(rest, primary_bodies, p, &mut inner, scratch, budget, out);
             }
-            let (bindings, fields, p, programs) = plan;
-            for binding in bindings.iter().filter(|b| !b.reuses_previous) {
-                let (_, (bid, body)) = &fields[binding.decl_index];
-                let body = &programs.steps(*body, p)?;
-                let v = scratch
-                    .run(body, p, scope)
+            for (bid, body) in primary_bodies {
+                let v = body
+                    .run_with(scratch, p, scope)
                     .map_err(|e| e.at(ReadSite::Binding(*bid)))?;
-                if budget.charge(v.text_len(), body).is_err() {
+                if budget.charge_pc(v.text_len(), body.return_pc()).is_err() {
                     return Ok(false);
                 }
                 out.push(exact_core_eval::one_nan(v));
@@ -308,7 +414,8 @@ impl Forest {
         };
         let fits = eval_nested_when(
             &plan.branch_regions,
-            (&plan.bindings, fields, p, &self.programs),
+            &plan.primary_bodies,
+            p,
             &mut frame,
             scratch,
             &mut budget,
@@ -319,8 +426,8 @@ impl Forest {
     }
 
     fn arm_contains_node(&self, p: &Plan, group: Group, target: u32) -> bool {
-        for (_, site) in self.tree.children(group) {
-            match *site {
+        for &packed in self.tree.children(group) {
+            match packed.unpack() {
                 Site::Node(id) if id == target => return true,
                 Site::Branch(branch_region) => {
                     if let Some(r) = p.regions.get(branch_region as usize) {

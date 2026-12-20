@@ -334,6 +334,22 @@ impl Session {
         Ok(session)
     }
 
+    /// Drain the owner for changed subscriptions and report any refusal.
+    #[cfg(any(exact_page, not(exact_core_product)))]
+    pub fn set_window_visibility(
+        &mut self,
+        focused: bool,
+        hidden: bool,
+        loader_now_ms: u64,
+    ) -> bool {
+        match self.engine.set_window_visibility(focused, hidden) {
+            Ok(true) => self.pump_loader(loader_now_ms),
+            Ok(false) => return false,
+            Err(error) => self.error = format!("window visibility refused: {error:?}"),
+        }
+        true
+    }
+
     /// Navigate this window to `url` on its single-writer owner thread and pump loader state.
     pub fn open_url(&mut self, url: &str) -> bool {
         self.open_url_at(url, 0)
@@ -522,48 +538,8 @@ mod tests {
         assert_eq!(engine.acknowledge(ack), Verdict::Accepted);
     }
 
-    const ANDROID_MULTI_WINDOW_APP: &str = r#"
-routes nav
-  home "/" Home
-    secret "/secret" Secret window=reuse
-      when signedIn else redirect login
-  login "/login" Login
-  notfound NotFound
-
-component App
-  state signedIn = true
-  action signOut
-    signedIn = false
-    nav = reset(nav, "/login")
-  provide
-    signOut = signOut
-  view
-    main width="100%" height="100%"
-      outlet
-
-component Home
-  inject
-    signOut: action
-  view
-    column
-      text "Home"
-      button press=signOut testId="sign-out"
-        text "Sign Out"
-
-component Secret
-  view
-    text "Protected Secret"
-
-component Login
-  view
-    text "Please Sign In"
-
-component NotFound
-  props
-    url: string
-  view
-    text url
-"#;
+    pub(super) const ANDROID_MULTI_WINDOW_APP: &str =
+        include_str!("../tests/fixtures/multi-window/app.contract");
 
     const ANDROID_SPLIT_APP: &str = r#"
 routes nav

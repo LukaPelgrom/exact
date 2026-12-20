@@ -146,6 +146,29 @@ fn independent_replies_can_reorder_and_cancellation_races_delivery() {
 }
 
 #[test]
+fn retiring_a_scope_closes_only_its_tickets_across_pages() {
+    let mut session = exact_core::CoreSession::new(12);
+    let door = session.door();
+    let scope = door.durable_scope(7);
+    let first = door.issue(scope, Timer).unwrap();
+    for _ in 0..exact_core::slot::PAGE_SIZE {
+        door.issue(door.ui_scope(), Timer).unwrap();
+    }
+    let last = door.issue(scope, Timer).unwrap();
+    for id in [9, 7, 7, 11] {
+        door.retire_scope(door.durable_scope(id)).unwrap();
+    }
+    assert_eq!(door.live_timers(), exact_core::slot::PAGE_SIZE as u32);
+    assert_eq!(door.issue(scope, Timer), Err(CoreFault::StaleScope));
+    for old in [last, first] {
+        let new = door.issue(door.durable_scope(8), Timer).unwrap();
+        assert_eq!(new.ticket_slot, old.ticket_slot);
+        assert_eq!(new.ticket_gen, old.ticket_gen + 1);
+        assert_eq!(door.cancel(old), Err(DoorVerdict::InvalidIdentity));
+    }
+}
+
+#[test]
 fn ordered_gaps_busy_suspension_and_host_authorized_retirement() {
     for host in HOSTS {
         let mut s = Subject::new(Fixture::Subscription, host);

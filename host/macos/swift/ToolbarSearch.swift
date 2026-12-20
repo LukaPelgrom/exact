@@ -82,6 +82,7 @@
 }
 
 final class MacHeaderSearch: NSSearchField, NSSearchFieldDelegate, MacSingleLine {
+  let selectionWatch = MacFieldSelection()
   weak var owner: SessionView?
   let nodeId: UInt32
   let generation: UInt32
@@ -129,9 +130,9 @@ final class MacHeaderSearch: NSSearchField, NSSearchFieldDelegate, MacSingleLine
   }
 
   override func becomeFirstResponder() -> Bool {
-    let accepted = super.becomeFirstResponder()
-    if accepted { host?.deliverFieldFocus(nodeId: nodeId, focused: true) }
-    return accepted
+    guard super.becomeFirstResponder() else { return false }
+    lineFocused()
+    return true
   }
 
   func controlTextDidBeginEditing(_ obj: Notification) {
@@ -150,10 +151,6 @@ final class MacHeaderSearch: NSSearchField, NSSearchFieldDelegate, MacSingleLine
   }
 
   func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-    guard !textView.hasMarkedText(), sel == #selector(NSResponder.insertNewline(_:)),
-      let host
-    else { return false }
-    host.deliverFieldSubmit(nodeId: nodeId)
-    return true
+    host != nil && handleLineCommand(sel, in: textView)
   }
 }

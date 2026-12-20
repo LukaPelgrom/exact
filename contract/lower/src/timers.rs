@@ -3,26 +3,76 @@
 //! initializer is and evaluated by the runner at each commit.
 
 use crate::{err_one, LowerError, Lowerer};
-use contract_syntax::{Expr, Sequence, Task, TaskKind};
+use contract_syntax::{Expr, File, Sequence, Task, TaskKind};
 use contract_types::Scope;
 use exact_plan::{SequencesRow, Value};
 
+/// Apply the same interval rule to literals and to delays resolved at build time.
+pub fn timer_interval(t: &Task, ms: f64) -> Result<u32, Vec<LowerError>> {
+    if ms.is_finite() && ms.fract() == 0.0 && ms >= 1.0 && ms <= u32::MAX as f64 {
+        return Ok(ms as u32);
+    }
+    let word = if t.kind == TaskKind::Every {
+        "every"
+    } else {
+        "after"
+    };
+    let hint = match t.kind {
+        TaskKind::After if ms < 1.0 => ": write `after(1, …)`, the soonest, which runs a commit after the one that armed it, as the web's `setTimeout(f, 0)` runs after the current task",
+        TaskKind::Every if ms < 1.0 => ": a tick each display frame is `every(frame, …)`",
+        _ if ms > u32::MAX as f64 => ". Use at most 4,294,967,295 ms",
+        _ => "",
+    };
+    Err(err_one(
+        "lower-timer-interval",
+        format!("`{word}` needs a whole number of milliseconds, at least 1; given {ms}{hint}"),
+        t.timer.2,
+    ))
+}
+
+fn check_duration(t: &Task) -> Result<(), Vec<LowerError>> {
+    if matches!(t.timer.0, Expr::Number(..)) {
+        return Ok(());
+    }
+    if t.kind != TaskKind::After {
+        return Err(err_one(
+            "lower-timer-literal",
+            "`every` needs a literal interval such as `every(1000, …)`. For a delay that changes between attempts, use `after(delay, action)` on a task keyed by the attempt.",
+            t.timer.0.span(),
+        ));
+    }
+    if t.gate.is_none() && t.key.is_none() {
+        return Err(err_one(
+            "lower-timer-computed",
+            format!(
+                "Give `task {}` a `when` or `key=` to read the delay when it arms. For a mount task, write a literal such as `after(1000, …)`.",
+                t.name
+            ),
+            t.timer.0.span(),
+        ));
+    }
+    Ok(())
+}
+
 impl Lowerer<'_> {
-    /// Every task of the root, in declaration order.
-    pub(crate) fn timers(&mut self, tasks: &[Task], scope: &Scope) -> Result<(), Vec<LowerError>> {
+    /// Root tasks in declaration order, followed by one row per child use.
+    pub(crate) fn timers(&mut self, file: &File, scope: &Scope) -> Result<(), Vec<LowerError>> {
+        let tasks = &self.root.tasks;
+        // Check durations as written. Substituting a literal prop can hide
+        // an invalid interval. Only a refused declaration needs a use lookup.
+        let own = file.components[0].tasks.len();
+        if tasks.len() > own {
+            for t in file.components.iter().skip(1).flat_map(|c| &c.tasks) {
+                let Err(errors) = check_duration(t) else {
+                    continue;
+                };
+                if tasks[own..].iter().any(|row| row.span == t.span) {
+                    return Err(errors);
+                }
+            }
+        }
         for t in tasks {
-            let action = self.actions[self
-                .root
-                .actions
-                .iter()
-                .position(|a| a.name == t.timer.1)
-                .unwrap()];
-            let word = match t.kind {
-                TaskKind::Every => "every",
-                TaskKind::After => "after",
-                TaskKind::Frame => "frame",
-                TaskKind::Change => "change",
-            };
+            let action = self.actions[self.action_names[t.timer.1.as_str()]];
             let id = if t.kind == TaskKind::Change {
                 if t.key.is_none() || !t.options.is_empty() {
                     return Err(err_one(
@@ -34,32 +84,13 @@ impl Lowerer<'_> {
                 self.b.change_task(action)
             } else if t.kind == TaskKind::Frame {
                 self.b.frame_timer(action)
+            } else if let Expr::Number(ms, _) = &t.timer.0 {
+                let ms = timer_interval(t, *ms)?;
+                self.b.timer(ms, action, t.kind == TaskKind::After)
             } else {
-                let Expr::Number(ms, _) = &t.timer.0 else {
-                    return Err(err_one(
-                        "lower-timer-literal",
-                        format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For bounded retry backoff, use one gated task per step: `task retry1 when waiting and attempt == 1` with `after(250, again)`, then steps with `after(500, again)` and `after(1000, again)` (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"),
-                        t.timer.2,
-                    ));
-                };
-                if !(ms.is_finite() && ms.fract() == 0.0 && *ms >= 1.0 && *ms <= u32::MAX as f64) {
-                    // A timer is due when the clock passes it, so 0 would be due
-                    // in the commit that armed it; the web's `setTimeout(f, 0)`
-                    // runs after the current task, as 1 does here.
-                    let soonest = match t.kind {
-                        TaskKind::After if *ms < 1.0 => ": write `after(1, …)`, the soonest, which runs a commit after the one that armed it, as the web's `setTimeout(f, 0)` runs after the current task",
-                        TaskKind::Every if *ms < 1.0 => ": a tick each display frame is `every(frame, …)`",
-                        _ => "",
-                    };
-                    return Err(err_one(
-                        "lower-timer-interval",
-                        format!(
-                            "`{word}` needs a whole number of milliseconds, at least 1; given {ms}{soonest}"
-                        ),
-                        t.timer.2,
-                    ));
-                }
-                self.b.timer(*ms as u32, action, t.kind == TaskKind::After)
+                check_duration(t)?;
+                let delay = self.expr_code(&t.timer.0, scope, 0).map_err(|e| vec![e])?;
+                self.b.computed_after(delay, action)
             };
             let mut wait = 0;
             let mut maximum = 0;

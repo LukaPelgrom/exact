@@ -5,9 +5,6 @@
 //! holds; a source of the session keeps them with the two lists until a turn commits, and the
 //! turn that delivers the list shows them to its region.
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 use crate::{KeptLinks, RegionLinks, RegionOccurrences};
 use exact_core_data::{Answer, Capability, Target};
 use exact_core_regions::template::{delivered, Kept, Occurrences};
@@ -27,22 +24,24 @@ const _: () = assert!((crate::UNREAD_ROWS | crate::LISTS) & DELIVERED == 0);
 pub fn delivered_regions(p: &Plan) -> Vec<(u32, u32)> {
     let fed = |region: u32| {
         let row = &p.regions[region as usize];
-        let resource = delivered::resource(p.code(row.subject))?;
+        let resource = delivered::resource(&p.code_at(row.subject))?;
         let fed = p.resources.get(resource as usize).is_some_and(|r| {
             r.each.len == 0
                 && p.pagination(exact_plan::ResourcesId(resource)).is_none()
                 && p.type_(r.ty).kind == TypeKind::List
                 && p.fetch_named(p.str(r.source)).is_some()
         });
-        (fed && delivered::own(p.code(row.key))).then_some((region, resource))
+        (fed && delivered::own(&p.code_at(row.key))).then_some((region, resource))
     };
-    let mut retained: BTreeSet<_> = kept(p).into_iter().collect();
+    let mut retained = kept(p);
     if crate::lists::uses_window(p) {
         retained.extend(p.regions.iter().enumerate().filter_map(|(id, row)| {
             (row.kind == RegionKind::Each && crate::lists::enabled(p, row.parent?))
                 .then_some(id as u32)
         }));
     }
+    retained.sort_unstable();
+    retained.dedup();
     retained.into_iter().filter_map(fed).collect()
 }
 
@@ -63,16 +62,16 @@ fn kept(p: &Plan) -> Vec<u32> {
         return Vec::new();
     }
     let skip = p.component_regions();
-    let outer: Vec<u32> = (0..p.regions.len() as u32)
-        .filter(|&r| p.regions[r as usize].arm.is_none() && !skip[r as usize])
-        .collect();
-    let &[root] = &outer[..] else {
+    let mut outer = (0..p.regions.len() as u32)
+        .filter(|&r| p.regions[r as usize].arm.is_none() && !skip[r as usize]);
+    let (Some(root), None) = (outer.next(), outer.next()) else {
         return Vec::new();
     };
     let around = |r: u32| Some(p.arm(p.regions[r as usize].arm?).region.0);
-    let panels = match crate::needs_columns(p) {
-        true => crate::tabs::panel_sites(p),
-        false => Vec::new(),
+    let panels = if crate::needs_columns(p) {
+        crate::tabs::panel_sites(p)
+    } else {
+        Vec::new()
     };
     // A panel's contents are one arm or a list's rows, so a region of either has it for parent.
     let panel = |r: u32| {
@@ -84,20 +83,31 @@ fn kept(p: &Plan) -> Vec<u32> {
     if !keyed(root) || reached(root) {
         return Vec::new();
     }
+    if p.regions.len() <= 1 {
+        return vec![root];
+    }
+    // 0 = no children, 1 = one region child, 2+ = node child or multiple regions.
+    let mut kids = vec![0u8; p.nodes.len()];
+    for parent in p.nodes.iter().filter_map(|n| n.parent) {
+        kids[parent.0 as usize] = 2;
+    }
+    for parent in p.regions.iter().filter_map(|r| r.parent) {
+        kids[parent.0 as usize] = kids[parent.0 as usize].saturating_add(1);
+    }
     let sole = |r: u32| {
-        let at = p.regions[r as usize].parent;
-        at.is_some()
-            && keyed(r)
-            && p.nodes.iter().all(|n| n.parent != at)
-            && p.regions.iter().filter(|other| other.parent == at).count() == 1
+        p.regions[r as usize]
+            .parent
+            .is_some_and(|at| keyed(r) && kids[at.0 as usize] == 1)
     };
-    let nested = |r: &u32| {
-        sole(*r)
-            && !reached(*r)
-            && core::iter::successors(around(*r), |&r| around(r)).all(|r| r == root || sole(r))
+    let nested = |&r: &u32| {
+        r != root
+            && sole(r)
+            && !reached(r)
+            && core::iter::successors(around(r), |&r| around(r)).all(|r| r == root || sole(r))
     };
-    let inner = (0..p.regions.len() as u32).filter(|r| *r != root);
-    core::iter::once(root).chain(inner.filter(nested)).collect()
+    core::iter::once(root)
+        .chain((0..p.regions.len() as u32).filter(nested))
+        .collect()
 }
 
 /// A region a product's links name, as the product's own plan has it: its number, and the
@@ -113,7 +123,7 @@ pub fn delivered_interval(
 ) -> Option<exact_core::keyed::schedule::Interval<NodesId>> {
     let same = |&(region, subject, key): &DeliveredRegion| {
         (p.regions.get(region as usize))
-            .is_none_or(|row| p.code(row.subject) == subject && p.code(row.key) == key)
+            .is_none_or(|row| p.code_at(row.subject) == subject && p.code_at(row.key) == key)
     };
     let own = regions.iter().all(same);
     own.then(|| exact_core_regions::template::interval(p))?
@@ -192,16 +202,16 @@ impl<'a> Landing<'a> {
         let Value::Record(landing) = source else {
             return None;
         };
-        match &landing[..] {
-            &[Value::List(ref reply), _, Value::List(ref held), Value::Number(resource), ..] => {
-                Some(Landing {
-                    reply,
-                    held,
-                    resource,
-                })
-            }
-            _ => None,
-        }
+        let &[Value::List(ref reply), _, Value::List(ref held), Value::Number(resource), ..] =
+            &landing[..]
+        else {
+            return None;
+        };
+        Some(Landing {
+            reply,
+            held,
+            resource,
+        })
     }
 }
 
@@ -300,46 +310,24 @@ impl Door<'_> {
     }
 }
 
-/// How a reply is staged.
-type Stage = fn(
-    &Plan,
-    &State,
-    &mut Turn<'_>,
-    &mut Candidate<Value>,
-    &mut BTreeSet<usize>,
-    usize,
-    Answer,
-) -> Result<(), CoreFault>;
-#[inline(always)]
-pub(super) const fn staged<const SELECT: u32>() -> Stage {
-    if SELECT & DELIVERED == 0 {
-        data::stage_reply
-    } else {
-        stage_reply
-    }
-}
-
-/// [`data::stage_reply`] of the answer, or of the list whose landing the turn shows. Where
+/// [`data::Staging::reply`] of the answer, or of the list whose landing the turn shows. Where
 /// that is the held list, it is staged and found unchanged. The decoder of any other compared
 /// the two and found that they differ, and a turn stages one value for a resource: a value of
 /// another kind is staged, which no comparison reads a list for, and gives the list its place.
-fn stage_reply(
-    plan: &Plan,
-    state: &State,
+pub(super) fn stage_reply(
+    staging: &mut data::Staging<'_>,
     turn: &mut Turn<'_>,
-    candidate: &mut Candidate<Value>,
-    affected: &mut BTreeSet<usize>,
     resource: usize,
     answer: Answer,
 ) -> Result<(), CoreFault> {
-    let (answer, list) = match Landing::of(state.landing(plan)) {
+    let (answer, list) = match Landing::of(staging.state.landing(staging.plan)) {
         Some(l) if Items::ptr_eq(l.reply, l.held) => (Ok(Value::List(l.reply.clone())), None),
         Some(l) => (Ok(Value::Unit), Some(l.reply.clone())),
         None => (answer, None),
     };
-    data::stage_reply(plan, state, turn, candidate, affected, resource, answer)?;
-    let cell = exact_core_data::cell(plan, resource, exact_core_eval::ResourcePart::Value);
-    if let (Some(list), Some(place)) = (list, candidate.changes.get_mut(&cell)) {
+    staging.reply(turn, resource, answer)?;
+    let cell = exact_core_data::cell(staging.plan, resource, exact_core_eval::ResourcePart::Value);
+    if let (Some(list), Some(place)) = (list, staging.candidate.changes.get_mut(&cell)) {
         *place = Value::List(list);
     }
     Ok(())
@@ -383,26 +371,19 @@ impl<const SELECT: u32> Session<true, SELECT> {
             return data.decode(&self.plan, target, body, held);
         }
         let ask = match (target, held, state.landing(&self.plan)) {
-            (
-                Target::Resource(index),
-                Some(Value::List(held)),
-                Value::Bool(true) | Value::Record(_),
-            ) => {
-                let held = Value::List(held.clone());
-                Some(Value::record(vec![held, Value::Number(index as f64)]))
+            (Target::Resource(i), Some(Value::List(h)), Value::Bool(true) | Value::Record(_)) => {
+                Some(Value::Record(
+                    [Value::List(h.clone()), Value::Number(i as f64)].into(),
+                ))
             }
             _ => None,
         };
-        let held = ask.as_ref().or(held);
-        let answer = data.decode(&self.plan, target, body, held)?;
+        let answer = data.decode(&self.plan, target, body, ask.as_ref().or(held))?;
         if ask.is_none() {
             return Ok(answer);
         }
         let reply = Value::List(Landing::of(&answer).ok_or_else(missing)?.reply.clone());
-        self.state
-            .as_mut()
-            .ok_or_else(missing)?
-            .set_landing(&self.plan, answer);
+        self.state.as_mut().unwrap().set_landing(&self.plan, answer);
         Ok(reply)
     }
 

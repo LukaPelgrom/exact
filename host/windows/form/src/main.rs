@@ -4,10 +4,17 @@
 mod delivery;
 #[cfg(windows)]
 mod desktop;
+#[cfg(all(windows, feature = "documents"))]
+mod files;
 
 #[cfg(windows)]
 fn launch() -> Result<(), String> {
     use exact_windows_form::{AppPlan, FormPlan};
+
+    #[cfg(feature = "documents")]
+    if let Some(plan) = files::companion()? {
+        return files::launch(plan);
+    }
 
     const APPS: bool = cfg!(feature = "apps");
     let mut args = std::env::args_os().skip(1);
@@ -32,7 +39,12 @@ fn launch() -> Result<(), String> {
     };
     unsafe {
         exact_windows::with_window(Some(desktop::root), |hwnd| {
-            desktop::run(windows::Win32::Foundation::HWND(hwnd), plan)
+            desktop::run(
+                windows::Win32::Foundation::HWND(hwnd),
+                plan,
+                #[cfg(feature = "documents")]
+                None,
+            )
         })
     }
 }

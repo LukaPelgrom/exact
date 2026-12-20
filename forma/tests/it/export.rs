@@ -564,6 +564,37 @@ fn an_unchanged_lossy_side_keeps_the_design_value() {
     assert_eq!(value, "light-dark(#ff0000, color(srgb-linear 2 2 2))");
 }
 
+#[test]
+fn a_colour_below_black_exports_lossy() {
+    let literal = "color(srgb-linear 0 0 -0.001)";
+    let relative = "rgb(from black r g calc(b - 1))";
+    let src = format!("forma t\n\ntheme\n  low = {literal}\n  relative = {relative}\n");
+    let (text, doc) = exported(&src);
+    let tokens = &doc["modifiers"]["mode"]["contexts"]["light"][0];
+    for t in [&tokens["low"], &tokens["relative"]] {
+        assert_eq!(t["$value"]["colorSpace"], "oklab", "{t}");
+        assert_eq!(t["$value"]["components"][0], 0.0, "{t}");
+        assert_eq!(t["$value"]["hex"], "#000000", "{t}");
+        assert!(t["$extensions"]["exact"]["lossy"].is_string(), "{t}");
+    }
+    assert_eq!(tokens["low"]["$extensions"]["exact"]["lossy"], literal);
+    assert_eq!(
+        tokens["relative"]["$extensions"]["exact"]["source"],
+        relative
+    );
+    let import = reimport(&text, std::slice::from_ref(&text), &src, &vocab()).unwrap();
+    assert!(import.ops.is_empty(), "{import:?}");
+    assert!(import.unmapped.is_empty(), "{import:?}");
+}
+
+#[test]
+fn an_overflow_in_oklab_conversion_refuses_the_export() {
+    let src = "forma t\n\ntheme\n  t = color(srgb 0 0 -1e200)\n";
+    let folding = check(src, &vocab()).unwrap();
+    let errors = dtcg(&folding, &vocab()).unwrap_err();
+    assert_eq!(errors[0].id, "forma-export");
+}
+
 /// Each operation as its `when` and value.
 fn lines(import: &exact_forma::import::Import) -> Vec<(Vec<(String, String)>, String)> {
     import
@@ -953,6 +984,61 @@ fn reprints_unsaid_parts_scheme_shadows_and_units_read_back() {
     assert!(again.ops.is_empty(), "{:?}", again.ops);
 }
 
+#[test]
+fn an_edit_to_a_part_the_token_cannot_hold_is_reported() {
+    const KINDS: &str = "forma kinds\n\ntheme\n  type.body = 16px/1.5 Inter\n  glow: text-shadow = 1px 1px 2px #000000\n  halo: text-shadow = 1px 1px 2px light-dark(#000000, #ffffff)\n";
+    let (text, mut doc) = exported(KINDS);
+    let one = serde_json::json!({"value": 1, "unit": "px"});
+    for c in ["light", "dark"] {
+        let tree = &mut doc["modifiers"]["mode"]["contexts"][c][0];
+        tree["type"]["body"]["$value"]["letterSpacing"] = one.clone();
+        tree["glow"]["$value"]["spread"] = one.clone();
+        tree["halo"]["$value"]["spread"] = one.clone();
+    }
+    let import = reimport(&doc.to_string(), &[text], KINDS, &vocab()).unwrap();
+    let mut reported: Vec<&str> = import.unmapped.iter().map(|u| u.name.as_str()).collect();
+    reported.sort_unstable();
+    assert_eq!(reported, ["glow", "halo", "type.body"]);
+    assert!(import.ops.is_empty(), "{:?}", import.ops);
+}
+
+#[test]
+fn an_unsupported_edit_names_its_context_and_field() {
+    const KINDS: &str = "forma kinds
+
+theme
+  type.body = 16px/1.5 Inter
+  glow: text-shadow = 1px 1px 2px #000000
+  card: box-shadow = 1px 1px 2px #000000
+";
+    let (text, mut doc) = exported(KINDS);
+    context(&mut doc, "light")["type"]["body"]["$value"]["letterSpacing"]["value"] = 1.into();
+    context(&mut doc, "dark")["glow"]["$value"]["spread"]["value"] = (-1).into();
+    for c in ["light", "dark"] {
+        context(&mut doc, c)["card"]["$value"]["spread"]["value"] = 3.into();
+    }
+    let import = reimport(&doc.to_string(), &[text], KINDS, &vocab()).unwrap();
+    assert_eq!(import.unmapped.len(), 2, "{:?}", import.unmapped);
+    for (name, side, field) in [
+        ("glow", "dark", "spread"),
+        ("type.body", "light", "letterSpacing"),
+    ] {
+        assert!(
+            import
+                .unmapped
+                .iter()
+                .any(|u| u.name == name && u.block == side && u.why.contains(field)),
+            "{:?}",
+            import.unmapped
+        );
+    }
+    assert!(
+        matches!(import.ops.as_slice(), [Op::SetToken { name, value, .. }] if name == "card" && value.contains("2px 3px")),
+        "{:?}",
+        import.ops
+    );
+}
+
 /// a reprinted file with an edit keeps a type's text style; a
 /// line height edited over a unit's placeholder is taken; a `currentcolor` shadow given a
 /// colour takes it; an edit to one side of an axis under scheme=dark, which a length cannot
@@ -1078,4 +1164,19 @@ fn bare_exact_role_overrides_round_trip_through_dtcg_export_and_reimport() {
         "#ff0000"
     );
     assert_eq!(hex_in(&after, "light", &["-exact-background"]), "#00ff00");
+}
+
+#[test]
+fn a_kept_export_still_checks_and_charges_the_current_design() {
+    use exact_forma::import::{measure_work, WORK_LIMIT};
+    let src = "forma app\n\ntheme\n  ink = #112233\n";
+    let (text, _) = exported(src);
+    let vocab = vocab();
+    let import = |kept: &[String]| reimport(&text, kept, src, &vocab);
+    let (fresh, cost) = measure_work(WORK_LIMIT, || import(&[]));
+    let kept = std::slice::from_ref(&text);
+    let (saved, spent) = measure_work(WORK_LIMIT, || import(kept));
+    assert_eq!(fresh.unwrap(), saved.unwrap());
+    assert_eq!(spent, cost);
+    assert!(measure_work(cost - 1, || import(kept)).0.is_err());
 }

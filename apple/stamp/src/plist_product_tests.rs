@@ -79,25 +79,12 @@ fn manifest_display_name_skips_blank_short_name() {
     manifest.json = serde_json::json!({"app": {"id": "org.example.notes", "name": "Notes"}, "short_name": " ", "name": "N\u{0001}otes"});
     manifest.id = "org.example.notes".into();
     manifest.name = "Notes".into();
-    let err = options_from_manifest(
-        &manifest,
-        crate::Flavor::Development,
-        BundleOverrides::default(),
-        "Hello",
-        None,
-    )
-    .unwrap_err();
+    let err =
+        options_from_manifest(&manifest, BundleOverrides::default(), "Hello", None).unwrap_err();
     assert_eq!(err.code, "stamp.invalid-manifest");
     assert!(err.message.contains("`name`") && err.message.contains("U+0001"));
     manifest.json["name"] = serde_json::json!("R&D");
-    let (opts, _) = options_from_manifest(
-        &manifest,
-        crate::Flavor::Development,
-        BundleOverrides::default(),
-        "Hello",
-        None,
-    )
-    .unwrap();
+    let opts = options_from_manifest(&manifest, BundleOverrides::default(), "Hello", None).unwrap();
     assert!(
         render_info_plist(&opts).contains("<key>CFBundleDisplayName</key><string>R&amp;D</string>")
     );
@@ -107,14 +94,8 @@ fn manifest_display_name_skips_blank_short_name() {
         "short_name": "Notes"
     });
     manifest.name = "N\u{0001}otes".into();
-    let bad_native = options_from_manifest(
-        &manifest,
-        crate::Flavor::Development,
-        BundleOverrides::default(),
-        "Hello",
-        None,
-    )
-    .unwrap_err();
+    let bad_native =
+        options_from_manifest(&manifest, BundleOverrides::default(), "Hello", None).unwrap_err();
     assert_eq!(bad_native.code, "stamp.invalid-manifest");
     assert!(bad_native.message.contains("`app.name`") && bad_native.message.contains("U+0001"));
 }
@@ -140,4 +121,96 @@ fn plist_minimal_keeps_prebuilt_defaults_and_renders_parameterized_scene_delegat
     assert!(xml.contains("<key>CFBundleDisplayName</key><string>R&amp;D</string>"));
     assert!(xml
         .contains("<key>UISceneDelegateClassName</key><string>Plant_Life.SceneDelegate</string>"));
+}
+
+#[test]
+fn manifest_background_tasks_derive_physical_slots_and_leave_plain_apps_unchanged() {
+    let empty = contract::Manifest::default();
+    let plain = PlistOptions::minimal("com.example.dash", "Dash")
+        .with_background_tasks(&empty)
+        .unwrap();
+    let plain_xml = render_info_plist(&plain);
+    assert!(!plain_xml.contains("UIBackgroundModes"));
+    assert!(!plain_xml.contains("BGTaskSchedulerPermittedIdentifiers"));
+
+    let mut manifest = contract::Manifest::default();
+    manifest.json = serde_json::json!({
+        "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "refreshVehicle" },
+            { "id": "weather", "kind": "refresh", "handler": "refreshWeather" },
+            { "id": "index", "kind": "processing", "handler": "rebuildIndex", "constraints": { "network": "any" } },
+            { "id": "outbox", "kind": "processing", "handler": "drainOutbox", "constraints": { "network": "connected" } },
+            { "id": "vacuum", "kind": "processing", "handler": "vacuumDb", "constraints": { "network": "any", "ios": { "requiresExternalPower": true } } },
+            { "id": "backup", "kind": "processing", "handler": "backupMedia", "constraints": { "network": "unmetered", "ios": { "requiresExternalPower": true } } }
+        ]
+    });
+    let specs = background_tasks_from_manifest("com.example.dash", &manifest).unwrap();
+    assert_eq!(specs.len(), 6);
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.id == "vehicle")
+            .unwrap()
+            .slot_identifier,
+        "com.example.dash.refresh"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.id == "weather")
+            .unwrap()
+            .slot_identifier,
+        "com.example.dash.refresh"
+    );
+
+    let wired = PlistOptions::minimal("com.example.dash", "Dash")
+        .with_background_tasks(&manifest)
+        .unwrap();
+    let xml = render_info_plist(&wired);
+    assert!(xml.contains(
+        "<key>UIBackgroundModes</key><array><string>fetch</string><string>processing</string></array>"
+    ));
+    assert!(xml.contains(
+        "<key>BGTaskSchedulerPermittedIdentifiers</key><array>\
+         <string>com.example.dash.processing</string>\
+         <string>com.example.dash.processing.network</string>\
+         <string>com.example.dash.processing.network-power</string>\
+         <string>com.example.dash.processing.power</string>\
+         <string>com.example.dash.refresh</string>\
+         </array>"
+    ));
+
+    for bad in [
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "a" },
+            { "id": "vehicle", "kind": "refresh", "handler": "b" }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh" }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "1bad" }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "run", "constraints": { "ios": { "requiresExternalPower": true } } }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "run", "unknown": 1 }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "refresh", "handler": "run", "constraints": null }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "processing", "handler": "run", "constraints": { "ios": { "requiresExternalPower": null } } }
+        ]}),
+        serde_json::json!({ "background_tasks": [
+            { "id": "vehicle", "kind": "processing", "handler": "run", "constraints": { "android": { "charging": "yes" } } }
+        ]}),
+    ] {
+        let mut m = contract::Manifest::default();
+        m.json = bad;
+        assert!(PlistOptions::minimal("com.example.dash", "Dash")
+            .with_background_tasks(&m)
+            .is_err());
+    }
 }

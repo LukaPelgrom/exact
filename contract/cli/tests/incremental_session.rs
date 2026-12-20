@@ -1,5 +1,4 @@
-//! Session-owned Layer 1 incremental cache, byte-identity, concurrent overlay isolation,
-//! and W10 1-file edit verification (`LLP 1243.003` D1–D3).
+//! Session caches, byte identity and concurrent overlay isolation (LLP 1243.003 D1–D4).
 
 use contract::CompileSession;
 use std::fs;
@@ -470,4 +469,200 @@ fn an_oversized_load_preserves_retained_parses_until_they_are_read() {
     let warm_diagnostics = diagnostics(&mut session);
     session.clear_cache();
     assert_eq!(diagnostics(&mut session), warm_diagnostics);
+}
+
+#[test]
+fn api_base_setting_changes_the_request_and_grant_on_a_cache_hit() {
+    let tmp = TempDir::new("api-base");
+    let entry = tmp.path().join("app.contract");
+    let manifest = tmp.path().join("app.json");
+    let local = tmp.path().join(".env.local");
+    let source = r#"app App uses [http("https://stage.example"), http("https://api.example")]
+api demo:
+  url "{env:TEST_API_BASE}"
+  source ping() -> string:
+    get "/ping"
+component App:
+  resource pong = demo.ping()
+  view:
+    text(pong)
+"#;
+    let raw = contract::compile(source).unwrap_err();
+    assert_eq!(raw.span.line, 3);
+    assert!(raw.message.contains("TEST_API_BASE"));
+    let declare = |env: &str| {
+        fs::write(
+            &manifest,
+            format!(r#"{{"app":{{"id":"org.example.api","name":"API"}},"env":[{env}]}}"#),
+        )
+        .unwrap();
+    };
+    fs::write(&entry, source).unwrap();
+    declare(r#""TEST_API_BASE""#);
+    let mut session = CompileSession::new();
+    for (file, origin) in [
+        (".env", "https://stage.example"),
+        (".env.local", "https://api.example"),
+    ] {
+        let base = format!("{origin}/v1/");
+        fs::write(tmp.path().join(file), format!("TEST_API_BASE='{base}'")).unwrap();
+        let (compiled, paths) = session.observe_source_paths(|s| s.compile_path(&entry));
+        let plan = compiled.unwrap();
+        for file in [".env", ".env.local"] {
+            assert!(paths.contains(&tmp.path().canonicalize().unwrap().join(file)));
+        }
+        assert_eq!(plan.fetches.len(), 1);
+        assert_eq!(plan.str(plan.fetches[0].url), format!("{origin}/v1/ping"));
+        assert_eq!(plan.str(plan.fetches[0].origin), origin);
+        let literal =
+            contract::compile_path_source(&entry, &source.replace("{env:TEST_API_BASE}", &base))
+                .unwrap();
+        assert_eq!(plan.encode(), literal.encode());
+    }
+    assert_eq!(session.cache_stats().file_hits, 1);
+    fs::write(&local, "TEST_API_BASE=https://other.example").unwrap();
+    assert_eq!(
+        session.compile_path(&entry).unwrap_err().id,
+        "analyze-undeclared-capability"
+    );
+
+    let mut refused = || {
+        let error = session.compile_path(&entry).unwrap_err();
+        assert_eq!((error.span.line, error.span.col), (3, 3), "{error}");
+        assert!(error.message.contains("TEST_API_BASE"), "{error}");
+    };
+    declare("");
+    refused();
+    declare(r#"{"name":"TEST_API_BASE","launch":true}"#);
+    refused();
+    declare(r#""TEST_API_BASE""#);
+    for bad in [
+        "",
+        "/v1",
+        "ftp://api.example",
+        "https://api.example:bad",
+        "https://user@api.example",
+        "https://api.example/%xx",
+        "https://api.example/{id}",
+        "https://api.example?q",
+        "https://api.example/#fragment",
+    ] {
+        fs::write(&local, format!("TEST_API_BASE={bad}")).unwrap();
+        refused();
+    }
+    fs::remove_file(local).unwrap();
+    fs::remove_file(tmp.path().join(".env")).unwrap();
+    refused();
+}
+
+const TICK: &[u8] = include_bytes!("../../../semantics/corpus/actions/assets/tick.wav");
+
+#[test]
+fn warm_session_lowers_again_when_an_asset_it_read_changes() {
+    let tmp = TempDir::new("assets");
+    let entry = tmp.path().join("app.contract");
+    let sound = tmp.path().join("assets/tap.wav");
+    fs::create_dir_all(sound.parent().unwrap()).unwrap();
+    fs::write(&sound, TICK).unwrap();
+    let source = "sound \"assets/tap.wav\"\ncomponent App\n  action tap\n    playSound(\"assets/tap.wav\")\n  view\n    button \"Tap\" press=tap\n";
+    fs::write(&entry, source).unwrap();
+    let mut session = CompileSession::new();
+    let first = session.compile_path(&entry).unwrap().encode();
+
+    fs::write(&entry, format!("{source}// a comment\n")).unwrap();
+    let commented = session.compile_path(&entry).unwrap().encode();
+    assert_eq!(commented, first, "a comment edit keeps the plan");
+    assert_eq!(session.cache_stats().plan_hits, 1);
+
+    let mut changed = TICK.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&sound, changed).unwrap();
+    let warm = session.compile_path(&entry).unwrap().encode();
+    let fresh = CompileSession::new().compile_path(&entry).unwrap().encode();
+    assert_eq!(session.cache_stats().plan_hits, 1);
+    assert_ne!(warm, first, "the edited sound changes the plan");
+    assert_eq!(
+        warm, fresh,
+        "a warm build after an asset edit is a fresh build"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_session_rechecks_asset_links_even_when_bytes_match() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("links");
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("assets")).unwrap();
+    let entry = app.join("app.contract");
+    for (name, declaration, bytes, error) in [
+        (
+            "face.ttf",
+            "font \"Body\" =",
+            &b"static"[..],
+            "lower-font-unreadable",
+        ),
+        ("tap.wav", "sound", TICK, "lower-sound-unreadable"),
+    ] {
+        fs::write(
+            &entry,
+            format!("{declaration} \"assets/{name}\"\ncomponent App\n  view\n    text \"App\"\n"),
+        )
+        .unwrap();
+        let link = app.join("assets").join(name);
+        fs::write(app.join(name), bytes).unwrap();
+        fs::write(tmp.path().join(name), bytes).unwrap();
+        symlink(app.join(name), &link).unwrap();
+        let mut session = CompileSession::new();
+        session.compile_path(&entry).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(tmp.path().join(name), &link).unwrap();
+        assert_eq!(contract::compile_path(&entry).unwrap_err().id, error);
+        assert_eq!(session.compile_path(&entry).unwrap_err().id, error);
+    }
+}
+
+#[test]
+fn web_plan_hits_keep_current_sources_and_observe_capture_mode() {
+    let tmp = TempDir::new("publication");
+    let path = tmp.path().join("app.contract");
+    let source = "component App\n  view\n    image \"assets/picture.svg\"\n";
+    fs::create_dir(tmp.path().join("assets")).unwrap();
+    fs::write(
+        tmp.path().join("assets/picture.svg"),
+        "<svg><script/></svg>",
+    )
+    .unwrap();
+    let mut session = CompileSession::new();
+    let build = |session: &mut CompileSession| {
+        let (plan, map) = session
+            .compile_path_mapped_with_omissions(&path, true)
+            .unwrap();
+        let bytes = plan.encode();
+        let json = map.json(&bytes);
+        (bytes, json)
+    };
+    fs::write(&path, source).unwrap();
+    let first = build(&mut session);
+    fs::write(&path, format!("{source}// edit\n")).unwrap();
+    let edited = build(&mut session);
+    assert_eq!(edited.0, first.0);
+    assert_ne!(edited.1, first.1);
+    assert_eq!(edited, build(&mut CompileSession::new()));
+    assert_eq!(session.cache_stats().plan_hits, 1);
+    let mut warnings = Vec::new();
+    session
+        .compile_path_mapped_with_omissions_and_warnings(&path, true, &mut warnings)
+        .unwrap();
+    assert!(warnings.iter().any(|w| w.id == "lower-image-svg"));
+    session.compile_path(&path).unwrap();
+    assert_eq!(session.cache_stats().plan_hits, 1);
+    assert_eq!(build(&mut session), edited);
+    fs::write(&path, format!("// edit\n{source}")).unwrap();
+    let moved = build(&mut session);
+    assert_ne!(moved.1, first.1);
+    assert_eq!(moved, build(&mut CompileSession::new()));
+    session.clear_cache();
+    assert_eq!(build(&mut session), moved);
+    assert_eq!(session.cache_stats().plan_hits, 1);
 }

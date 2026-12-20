@@ -1,20 +1,20 @@
-use crate::support;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use crate::sites::{node_bindings, BindingKey};
+use crate::vocab::{NodeType, PropId, StyleId};
+use crate::{support, AdmissionHost};
+use alloc::{format, string::String, vec, vec::Vec};
 use exact_core::layout_seam::eligibility::BoxSummary;
-use exact_plan::{BindingKind, BindingsId, BindingsRow, Plan};
+use exact_plan::{BindingKind, BindingsId, BindingsRow, NodesRow, Plan};
 
 /// The core operand for a schema style row, from the same table admission and mount read.
-pub fn style_operand(id: crate::vocab::StyleId) -> Option<exact_core::style_ir::StylePropId> {
+pub fn style_operand(id: StyleId) -> Option<exact_core::style_ir::StylePropId> {
     support::binding(BindingKind::Style, id as u16)
-        .or_else(|| crate::terminal_style(&format!("style.{}", id.name())))?
+        .or_else(|| crate::terminal::style_name(id.name()))?
         .style()
 }
 
 /// Whether the whole table admits a schema style row and lowers nothing for it: a
 /// declaration another host honours, which a product links no style for.
-pub fn unread_style(id: crate::vocab::StyleId) -> bool {
+pub fn unread_style(id: StyleId) -> bool {
     support::unread_row(id as u16).is_some()
         || matches!(
             support::binding(BindingKind::Style, id as u16),
@@ -31,39 +31,39 @@ pub fn unread_rows(p: &Plan) -> u32 {
     styles.fold(0, |rows, b| rows | support::unread_row(b.id).unwrap_or(0))
 }
 
+fn str_literal<'a>(p: &'a Plan, b: &BindingsRow) -> Option<&'a str> {
+    crate::direct(&p.code_at(b.expr), exact_plan::Opcode::Str)
+        .map(|id| p.str(exact_plan::StrId(id)))
+}
+
+fn layout_prop(id: u16) -> bool {
+    matches!(
+        PropId::from_wire(id),
+        Some(
+            PropId::SemanticTag | PropId::Popover | PropId::NavigationSplit | PropId::NavigationKey
+        )
+    )
+}
+
 // Switching to block changes how lists collapse margins and positioned children align.
 // Numeric sizes avoid dependence on flex sizing or a percentage reference box.
-fn flow_box(p: &Plan, node: &exact_plan::NodesRow) -> bool {
-    use crate::vocab::{NodeType, PropId, StyleId};
+fn flow_box(p: &Plan, node: &NodesRow) -> bool {
+    use StyleId::*;
     matches!(
         NodeType::from_wire(node.node_type),
         Some(NodeType::View | NodeType::Text)
-    ) && node.bindings.iter().map(|id| p.binding(id)).all(|b| {
+    ) && node_bindings(p, node).all(|b| {
         if b.kind == BindingKind::Prop {
-            // Semantic elements and popovers can have their own box rules.
-            // Split placement can replace a placeholder's display after mount.
-            return ![
-                PropId::SemanticTag,
-                PropId::Popover,
-                PropId::NavigationSplit,
-                PropId::NavigationKey,
-            ]
-            .into_iter()
-            .any(|prop| b.id == prop as u16);
+            return !layout_prop(b.id);
         }
         match StyleId::from_bit(b.id.into()) {
-            Some(StyleId::PositionType) => {
+            Some(PositionType) => {
                 unthemed_literal(p, &b).is_some_and(|v| v.as_str() == Some("static"))
             }
-            Some(StyleId::FlexBasis) => false,
-            Some(
-                StyleId::Width
-                | StyleId::Height
-                | StyleId::MinWidth
-                | StyleId::MaxWidth
-                | StyleId::MinHeight
-                | StyleId::MaxHeight,
-            ) => crate::literal_value(p, &b).is_some_and(|v| v.as_number().is_some()),
+            Some(FlexBasis) => false,
+            Some(Width | Height | MinWidth | MaxWidth | MinHeight | MaxHeight) => {
+                crate::literal_value(p, &b).is_some_and(|v| v.as_number().is_some())
+            }
             _ => true,
         }
     })
@@ -75,7 +75,7 @@ fn local_display<const OPTIONAL: bool>(
     column: Option<crate::StyleColumn>,
 ) -> bool {
     use exact_plan::{Opcode, SlotsId, Value};
-    let Some(slot) = crate::direct(p.code(b.expr), Opcode::LoadSlot).map(SlotsId) else {
+    let Some(slot) = crate::direct(&p.code_at(b.expr), Opcode::LoadSlot).map(SlotsId) else {
         return crate::code::local_display_guard::<OPTIONAL>(p, b);
     };
     // Terminal reload can carry a keyword outside the new plan's choices.
@@ -97,83 +97,137 @@ pub fn unsupported_blocks<const OPTIONAL: bool>(
 ) {
     let block_token = crate::theme::any_token(p, "block").is_some();
     let none_token = crate::theme::any_token(p, "none").is_some();
-    let mut panels = alloc::collections::BTreeMap::new();
+    let mut panels = Vec::new();
     for (index, node) in p.nodes.iter().enumerate() {
-        if let Some((id, none)) = node
+        let Some((id, none)) = node
             .bindings
             .iter()
-            .find_map(|id| choice(id).map(|none| (id, none)))
-        {
-            let safe = !block_token
-                && !(none && none_token)
-                && node.node_type == crate::vocab::NodeType::View as u8
-                && !node.bindings.iter().any(|other| {
-                    let b = p.binding(other);
-                    other != id
-                        && b.kind == BindingKind::Style
-                        && b.id == crate::vocab::StyleId::Display as u16
-                })
-                && local_display::<OPTIONAL>(p, &p.binding(id), column)
-                && flow_box(p, &node);
-            panels.insert(exact_plan::NodesId(index as u32), (id, safe));
+            .find_map(|id| choice(id).map(|n| (id, n)))
+        else {
+            continue;
+        };
+        let safe = !block_token
+            && !(none && none_token)
+            && node.node_type == NodeType::View as u8
+            && !node
+                .bindings
+                .iter()
+                .any(|o| o != id && p.binding(o).is_style(StyleId::Display))
+            && local_display::<OPTIONAL>(p, &p.binding(id), column)
+            && flow_box(p, &node);
+        panels.push((exact_plan::NodesId(index as u32), id, safe));
+    }
+    if panels.is_empty() {
+        return;
+    }
+    let direct = p.nodes.iter().filter_map(|n| Some((n.parent?, Some(n))));
+    let dynamic = crate::sites::mount_parents(p).map(|parent| (parent, None));
+    for (parent, child) in direct.chain(dynamic) {
+        if let Ok(at) = panels.binary_search_by_key(&parent, |&(id, ..)| id) {
+            panels[at].2 &= child.is_some_and(|n| flow_box(p, &n));
         }
     }
-    for node in p.nodes.iter() {
-        if let Some((_, safe)) = node.parent.and_then(|id| panels.get_mut(&id)) {
-            *safe &= flow_box(p, &node);
-        }
-    }
-    // A region, component or outlet can insert children without a direct node edge.
-    for parent in p
-        .regions
-        .iter()
-        .filter_map(|r| r.parent)
-        .chain(p.component_uses.iter().filter_map(|u| u.parent))
-        .chain(p.component_slots.iter().filter_map(|s| s.parent))
-    {
-        if let Some((_, safe)) = panels.get_mut(&parent) {
-            *safe = false;
-        }
-    }
-    for &(id, safe) in panels.values() {
+    for &(_, id, safe) in &panels {
         if !safe {
             refuse(id);
         }
     }
 }
 
-/// Whether a selection or outline declaration already matches a plain native label.
-/// Other styles have their own admission rules.
-pub fn plain_text_style(p: &Plan, node: &exact_plan::NodesRow, b: &BindingsRow) -> Option<bool> {
-    if b.kind != BindingKind::Style || !support::unread_style::<{ support::PLAIN_TEXT_NONE }>(b.id)
-    {
-        return None;
+pub(super) fn opt_out_row(style: u16) -> bool {
+    support::unread_style::<{ support::PLAIN_TEXT_NONE }>(style)
+}
+
+/// Check selection and outline opt-outs for one host. Repeated declarations
+/// share a theme lookup per plan and a focus check per node.
+pub struct StyleOptOuts<'p, const SELECT: u32> {
+    plan: &'p Plan,
+    host: AdmissionHost,
+    unthemed: core::cell::OnceCell<bool>,
+}
+
+impl<'p, const SELECT: u32> StyleOptOuts<'p, SELECT> {
+    pub fn new(plan: &'p Plan, host: AdmissionHost) -> Self {
+        Self {
+            plan,
+            host,
+            unthemed: Default::default(),
+        }
     }
-    Some(literal_none(p, b) && plain_label(p, node))
+
+    /// `Some(true)` means the host already honours the opt-out. For `Some(false)`,
+    /// admission must find a presenter or refuse the value. Unselected and
+    /// unrelated rows return `None`.
+    pub fn for_node(&self, node: NodesRow) -> impl Fn(&BindingsRow) -> Option<bool> + '_ {
+        use AdmissionHost::{AppKit, UIKit};
+        use NodeType::{Image, List, Pressable, ScrollView, Text, View};
+        let p = self.plan;
+        let passive = core::cell::LazyCell::new(move || passive(p, &node));
+        move |b| {
+            if b.kind != BindingKind::Style
+                || !support::unread_style::<SELECT>(b.id)
+                || !opt_out_row(b.id)
+            {
+                return None;
+            }
+            if !literal_none(p, b) || !self.unthemed.get_or_init(|| unthemed_none(p)) {
+                return Some(false);
+            }
+            let kind = NodeType::from_wire(node.node_type);
+            if outline_binding(b) {
+                return Some(match self.host {
+                    AppKit => true,
+                    UIKit if support::UIKIT_NONE.contains(&(node.node_type, b.id)) => true,
+                    _ => matches!(kind, Some(Text | View)) && *passive,
+                });
+            }
+            let excluded = match (self.host, kind) {
+                (AppKit, Some(View | Text | Image | ScrollView | List | Pressable)) => true,
+                (_, Some(Text)) => *passive && !grouped_inline_run(p, &node),
+                (_, Some(View)) => *passive,
+                _ => false,
+            };
+            Some(excluded && !requests_text_selection(p, &node))
+        }
+    }
 }
 
-fn plain_label(p: &Plan, node: &exact_plan::NodesRow) -> bool {
-    node.node_type == crate::vocab::NodeType::Text as u8 && passive(p, node)
+// UIKit collects a whole paragraph as one label. An exclusion on a run
+// cannot remove its substring from that label's selection document.
+fn grouped_inline_run(p: &Plan, node: &NodesRow) -> bool {
+    use NodeType::{Control, List, Pressable, ScrollView, TextInput, View};
+    let boundary = |n: &NodesRow| {
+        selection_boundary(p, n).is_some()
+            || match NodeType::from_wire(n.node_type) {
+                Some(View) => crate::sites::press_handler(p, n),
+                Some(ScrollView | List | Pressable | Control | TextInput) => true,
+                _ => false,
+            }
+    };
+    crate::sites::ancestors_until(p, node.parent, node.arm, Some(NodeType::Text), boundary)
+        .into_iter()
+        .any(|at| selection_boundary(p, &p.node(at)) == Some(true))
 }
 
-fn passive(p: &Plan, node: &exact_plan::NodesRow) -> bool {
-    use crate::vocab::PropId;
-    node.handlers.len == 0
-        && !node.bindings.iter().any(|id| {
-            let prop = p.binding(id);
-            prop.kind == BindingKind::Prop
+fn passive(p: &Plan, node: &NodesRow) -> bool {
+    node.handlers
+        .iter()
+        .all(|h| p.handler(h).event == exact_plan::EventKind::Selectionchange)
+        && !node_bindings(p, node).any(|b| {
+            b.kind == BindingKind::Prop
                 && matches!(
-                    PropId::from_wire(prop.id),
+                    PropId::from_wire(b.id),
                     Some(PropId::TabIndex | PropId::Href | PropId::Focusable | PropId::Autofocus)
                 )
         })
 }
 
 pub fn selection_binding(p: &Plan, b: &BindingsRow) -> bool {
-    b.kind == BindingKind::Style
-        && b.id == crate::vocab::StyleId::UserSelect as u16
-        && crate::direct(p.code(b.expr), exact_plan::Opcode::Str)
-            .is_some_and(|id| p.str(exact_plan::StrId(id)) == "text")
+    b.is_style(StyleId::UserSelect) && str_literal(p, b) == Some("text")
+}
+
+fn requests_text_selection(p: &Plan, node: &NodesRow) -> bool {
+    node_bindings(p, node).any(|b| selection_binding(p, &b))
 }
 
 pub fn uses_text_selection(p: &Plan) -> bool {
@@ -189,12 +243,28 @@ pub fn uses_selection_group(p: &Plan) -> bool {
             .any(|n| selection_boundary(p, &n) == Some(true))
 }
 
-pub fn selectable_group(p: &Plan, id: exact_plan::NodesId, b: &BindingsRow) -> bool {
-    if !selection_binding(p, b) {
-        return false;
+pub fn uses_selectable_paragraph(p: &Plan) -> bool {
+    (0..p.nodes.len()).any(|i| selectable_text::<{ u32::MAX }>(p, exact_plan::NodesId(i as u32)))
+}
+
+impl crate::Links {
+    /// A presenter can also load a plan that uses only passive exclusions.
+    pub fn publishes_selectable_text<const SELECT: u32>(
+        &self,
+        p: &Plan,
+        used: &crate::Counts,
+    ) -> bool {
+        support::unread_style::<SELECT>(StyleId::UserSelect as u16)
+            && self.native.is_some_and(|n| n.selectable_paragraphs)
+            && used.contains_key("style.user_select")
+            && uses_selectable_paragraph(p)
     }
+}
+
+pub fn selectable_group(p: &Plan, id: exact_plan::NodesId, b: &BindingsRow) -> bool {
     let node = p.node(id);
-    node.node_type == crate::vocab::NodeType::View as u8
+    selection_binding(p, b)
+        && node.node_type == NodeType::View as u8
         && passive(p, &node)
         && (p.nodes.iter().any(|n| n.parent == Some(id))
             || p.regions.iter().any(|r| r.parent == Some(id))
@@ -204,69 +274,60 @@ pub fn selectable_group(p: &Plan, id: exact_plan::NodesId, b: &BindingsRow) -> b
 
 /// Explicit exclusions and inner groups stop traversal. A selectable
 /// paragraph already has its own native presenter.
-pub(super) fn selection_boundary(p: &Plan, node: &exact_plan::NodesRow) -> Option<bool> {
-    node.bindings.iter().find_map(|id| {
-        let b = p.binding(id);
-        if b.kind != BindingKind::Style || b.id != crate::vocab::StyleId::UserSelect as u16 {
+pub(super) fn selection_boundary(p: &Plan, node: &NodesRow) -> Option<bool> {
+    node_bindings(p, node).find_map(|b| {
+        if !b.is_style(StyleId::UserSelect) {
             return None;
         }
-        if literal_none(p, &b) {
-            return Some(false);
+        match str_literal(p, &b) {
+            Some("none") => Some(false),
+            Some("text") if node.node_type == NodeType::View as u8 => Some(true),
+            _ => None,
         }
-        (node.node_type == crate::vocab::NodeType::View as u8 && selection_binding(p, &b))
-            .then_some(true)
     })
 }
 
 /// Whether a native text row should present a read-only selectable paragraph.
 pub fn selectable_text<const SELECT: u32>(p: &Plan, id: exact_plan::NodesId) -> bool {
-    if const { SELECT & support::PLAIN_TEXT_NONE == 0 } {
-        return false;
+    support::unread_style::<SELECT>(StyleId::UserSelect as u16) && {
+        let node = p.node(id);
+        node.node_type == NodeType::Text as u8
+            && requests_text_selection(p, &node)
+            && passive(p, &node)
     }
-    let node = p.node(id);
-    node.node_type == crate::vocab::NodeType::Text as u8
-        && node
-            .bindings
-            .iter()
-            .any(|id| selection_binding(p, &p.binding(id)))
-        && plain_label(p, &node)
 }
 
 fn literal_none(p: &Plan, b: &BindingsRow) -> bool {
-    crate::direct(p.code(b.expr), exact_plan::Opcode::Str)
-        .is_some_and(|id| p.str(exact_plan::StrId(id)) == "none")
+    str_literal(p, b) == Some("none")
 }
 
-pub(super) fn outline_none(p: &Plan, b: &BindingsRow) -> bool {
-    b.kind == BindingKind::Style
-        && b.id == crate::vocab::StyleId::OutlineStyle as u16
-        && literal_none(p, b)
+pub(super) fn outline_binding(b: &BindingsRow) -> bool {
+    b.is_style(StyleId::OutlineStyle)
 }
 
-/// AppKit selects text only in a read-only paragraph, so a literal `none` on a node
-/// that is neither a field nor a foreign view keeps what the host already does.
-pub(super) fn appkit_inert(p: &Plan, node: &exact_plan::NodesRow, b: &BindingsRow) -> bool {
-    use crate::vocab::NodeType as N;
-    outline_none(p, b)
-        || b.id == crate::vocab::StyleId::UserSelect as u16
-            && literal_none(p, b)
-            && matches!(
-                N::from_wire(node.node_type),
-                Some(N::View | N::Text | N::Image | N::ScrollView | N::List | N::Pressable)
-            )
+fn unthemed_none(p: &Plan) -> bool {
+    crate::theme::any_token(p, "none").is_none()
 }
 
-/// AppKit needs a scene flag only when a plain label cannot already honour the declaration.
-pub fn suppress_focus_ring<const SELECT: u32>(p: &Plan, node: &exact_plan::NodesRow) -> bool {
-    support::unread_style::<SELECT>(crate::vocab::StyleId::OutlineStyle as u16)
-        && node.bindings.iter().any(|id| {
-            let b = p.binding(id);
-            outline_none(p, &b) && plain_text_style(p, node, &b) != Some(true)
-        })
+/// Whether AppKit needs the focus ring override. Source selection runs
+/// before admission, so it must also rule out a theme token named `none`.
+pub fn uses_focus_ring_override(p: &Plan) -> bool {
+    p.nodes
+        .iter()
+        .any(|n| suppress_focus_ring::<{ u32::MAX }>(p, &n))
+        && unthemed_none(p)
+}
+
+/// Whether this mounted site suppresses its AppKit focus ring. Admission
+/// has already checked the theme.
+pub fn suppress_focus_ring<const SELECT: u32>(p: &Plan, node: &NodesRow) -> bool {
+    support::unread_style::<SELECT>(StyleId::OutlineStyle as u16)
+        && node_bindings(p, node).any(|b| outline_binding(&b) && literal_none(p, &b))
+        && !(node.node_type == NodeType::Text as u8 && passive(p, node))
 }
 
 fn grid_binding(b: &BindingsRow) -> bool {
-    b.kind == BindingKind::Style && b.id == crate::vocab::StyleId::GridTemplateColumns as u16
+    b.is_style(StyleId::GridTemplateColumns)
 }
 
 /// Whether a grid or list binding can read the frame that owns its guard.
@@ -289,15 +350,14 @@ pub fn grid_guard_in_scope<const COMPONENTS: bool>(
 pub fn grid_style_links(p: &Plan) -> (bool, bool) {
     let (mut choices, mut mounted) = (false, false);
     for b in p.bindings.iter().filter(grid_binding) {
-        let literal = crate::direct(p.code(b.expr), exact_plan::Opcode::Str).is_some();
+        let literal = crate::direct(&p.code_at(b.expr), exact_plan::Opcode::Str).is_some();
         choices |= !literal;
         mounted |= literal;
     }
     if choices && !mounted {
         let span = exact_core_regions::template::interval(p);
-        mounted = p.nodes.iter().any(|node| {
-            node.bindings.iter().any(|id| grid_binding(&p.binding(id)))
-                && crate::regions::in_forest(p, span, node)
+        mounted = p.nodes.iter().any(|n| {
+            node_bindings(p, &n).any(|b| grid_binding(&b)) && crate::regions::in_forest(p, span, n)
         });
     }
     (choices, mounted)
@@ -309,19 +369,19 @@ pub fn grid_templates<'a, const CHOICES: bool>(
     p: &'a Plan,
     b: &BindingsRow,
 ) -> impl Iterator<Item = (u32, &'a str)> + use<'a, CHOICES> {
-    let mut templates = [None, None];
     if !grid_binding(b) {
-        return templates.into_iter().flatten();
+        return [None, None].into_iter().flatten();
     }
-    if let Some(id) = crate::direct(p.code(b.expr), exact_plan::Opcode::Str) {
-        let word = p.str(exact_plan::StrId(id));
-        templates[0] = b.expr.offset.checked_add(1).map(|offset| (offset, word));
+    let templates = if let Some(word) = str_literal(p, b) {
+        [b.expr.offset.checked_add(1).map(|o| (o, word)), None]
     } else if CHOICES {
         let fixed = |&(_, word): &(u32, &str)| crate::theme::any_token(p, word).is_none();
-        if let Some(arms) = crate::code::string_choice(p, b).filter(|arms| arms.iter().all(fixed)) {
-            templates = arms.map(Some);
-        }
-    }
+        crate::code::string_choice(p, b)
+            .filter(|arms| arms.iter().all(fixed))
+            .map_or([None, None], |arms| arms.map(Some))
+    } else {
+        [None, None]
+    };
     templates.into_iter().flatten()
 }
 
@@ -347,28 +407,24 @@ pub(super) fn centered_caption<'a>(
     literal: impl Fn(exact_plan::BindingsId) -> Option<&'a crate::translate::Binding>,
 ) -> bool {
     use crate::translate::Binding;
-    use crate::vocab::{NodeType, StyleId};
     use exact_core::style_ir::{StylePropId as P, StyleValue as V};
     use exact_plan::NodesId;
 
-    let button = NodesId(button as u32);
-    let text = NodesId(text as u32);
-    let caption = p.node(text);
-    if caption.parent != Some(button) || caption.node_type != NodeType::Text as u8 {
-        return false;
-    }
-    let mut aligned = false;
-    for id in caption.bindings.iter() {
-        let b = p.binding(id);
-        if b.kind == BindingKind::Style && b.id == StyleId::TextAlign as u16 {
-            aligned = b.written
-                && matches!(
-                    literal(id),
-                    Some(Binding::Style(P::TEXT_ALIGN, V::Keyword(2)))
-                );
-        }
-    }
-    aligned
+    let caption = p.node(NodesId(text as u32));
+    caption.parent == Some(NodesId(button as u32))
+        && caption.node_type == NodeType::Text as u8
+        && caption
+            .bindings
+            .iter()
+            .filter(|&id| p.binding(id).is_style(StyleId::TextAlign))
+            .last()
+            .is_some_and(|id| {
+                p.binding(id).written
+                    && matches!(
+                        literal(id),
+                        Some(Binding::Style(P::TEXT_ALIGN, V::Keyword(2)))
+                    )
+            })
 }
 
 pub(super) fn solver_gaps(
@@ -383,13 +439,8 @@ pub(super) fn solver_gaps(
         parent,
         |node| {
             let grid = styles?.grid?;
-            let binding = plan
-                .node(exact_plan::NodesId(node as u32))
-                .bindings
-                .iter()
-                .map(|id| plan.binding(id))
-                .filter(grid_binding)
-                .last()?;
+            let n = plan.node(exact_plan::NodesId(node as u32));
+            let binding = node_bindings(plan, &n).filter(grid_binding).last()?;
             (grid.columns)(plan, &binding)
         },
         gap,
@@ -404,40 +455,36 @@ pub fn measures_typography(plan: &Plan) -> bool {
 }
 
 pub(super) fn typography_style(b: &BindingsRow) -> bool {
-    use crate::vocab::StyleId;
+    use StyleId::*;
     b.kind == BindingKind::Style
-        && [
-            StyleId::LetterSpacing,
-            StyleId::LineClamp,
-            StyleId::WhiteSpace,
-            StyleId::TextOverflow,
-            StyleId::OverflowWrap,
-            StyleId::Hyphens,
-            StyleId::TextWrapStyle,
-            StyleId::TextBoxTrim,
-            StyleId::TextBoxEdge,
-        ]
-        .iter()
-        .any(|&id| b.id == id as u16)
+        && matches!(
+            StyleId::from_bit(b.id.into()),
+            Some(
+                LetterSpacing
+                    | LineClamp
+                    | WhiteSpace
+                    | TextOverflow
+                    | OverflowWrap
+                    | Hyphens
+                    | TextWrapStyle
+                    | TextBoxTrim
+                    | TextBoxEdge
+            )
+        )
 }
 
 pub(super) fn stacking_style(b: &BindingsRow) -> bool {
-    use crate::vocab::{PropId, StyleId};
-    (b.kind == BindingKind::Style
-        && [
-            StyleId::ZIndex,
-            StyleId::Opacity,
-            StyleId::Translate,
-            StyleId::Scale,
-            StyleId::Rotate,
-        ]
-        .iter()
-        .any(|&id| b.id == id as u16))
-        || (b.kind == BindingKind::Prop
-            && matches!(
-                PropId::from_wire(b.id),
-                Some(PropId::BackgroundMaterial | PropId::ButtonStyle)
-            ))
+    use StyleId::*;
+    match b.kind {
+        BindingKind::Style => matches!(
+            StyleId::from_bit(b.id.into()),
+            Some(ZIndex | Opacity | Translate | Scale | Rotate)
+        ),
+        BindingKind::Prop => matches!(
+            PropId::from_wire(b.id),
+            Some(PropId::BackgroundMaterial | PropId::ButtonStyle)
+        ),
+    }
 }
 
 pub(super) fn percent_block_offset<const SELECT: u32>(
@@ -446,22 +493,15 @@ pub(super) fn percent_block_offset<const SELECT: u32>(
     style: Option<&crate::StyleUnit>,
 ) -> bool {
     use exact_core::style_ir::StyleValue;
-    if b.kind != BindingKind::Style
-        || ![
-            crate::vocab::StyleId::Top as u16,
-            crate::vocab::StyleId::Bottom as u16,
-        ]
-        .contains(&b.id)
-    {
+    if !(b.is_style(StyleId::Top) || b.is_style(StyleId::Bottom)) {
         return false;
     }
     let mut percent = false;
     let proven = crate::code::guarded_values::<SELECT>(p, b, |v| {
-        let crate::Declaration::Set(value) = (style?.parse)(p, b, &v)? else {
-            return Some(());
-        };
-        percent |= matches!(value, StyleValue::Percent(_))
-            || matches!(value, StyleValue::Calc(v) if v.basis_points != 0);
+        if let crate::Declaration::Set(value) = (style?.parse)(p, b, &v)? {
+            percent |= matches!(value, StyleValue::Percent(_))
+                || matches!(value, StyleValue::Calc(v) if v.basis_points != 0);
+        }
         Some(())
     });
     proven.is_some() && percent
@@ -475,8 +515,7 @@ pub fn needs_offset_bases(used: &crate::Counts) -> bool {
 
 /// A product without percentage offsets omits the checks and their root count.
 pub struct OffsetLink {
-    pub(crate) covers:
-        fn(&mut OffsetBases, &Plan, &exact_plan::NodesRow, crate::StyleLink, bool) -> bool,
+    pub(crate) covers: fn(&mut OffsetBases, &Plan, &NodesRow, crate::StyleLink, bool) -> bool,
     pub(crate) record: fn(OffsetBases, &mut crate::Admission),
 }
 
@@ -486,7 +525,6 @@ pub const OFFSET_BASES: OffsetLink = OffsetLink {
 };
 
 fn offset_input(p: &Plan, b: &BindingsRow, parse: crate::StyleLink, terminal: bool) -> bool {
-    use crate::vocab::StyleId;
     use exact_core::style_ir::{StylePropId as P, StyleValue};
     let property = match StyleId::from_bit(b.id.into()) {
         Some(StyleId::Top) => P::TOP,
@@ -498,10 +536,9 @@ fn offset_input(p: &Plan, b: &BindingsRow, parse: crate::StyleLink, terminal: bo
         // A design refresh reads the original scalar. The column parser can
         // accept other spellings or round a length through f32.
         let exact = crate::baked::scalar(property, v, None)?;
-        if property == P::HEIGHT && !matches!(exact, StyleValue::Length(_)) {
-            return None;
-        }
-        (parse(p, b, v)? == crate::Declaration::Set(exact)).then_some(())
+        let ok = (property != P::HEIGHT || matches!(exact, StyleValue::Length(_)))
+            && parse(p, b, v)? == crate::Declaration::Set(exact);
+        ok.then_some(())
     })
 }
 
@@ -513,20 +550,18 @@ impl OffsetBases {
     fn covers(
         &mut self,
         p: &Plan,
-        node: &exact_plan::NodesRow,
+        node: &NodesRow,
         parse: crate::StyleLink,
         terminal: bool,
     ) -> bool {
-        if node.surface.is_some() || node.arm.is_some() {
-            return false;
-        }
-        let Some(parent) = node.parent else {
+        let Some(parent) = node
+            .parent
+            .filter(|_| node.surface.is_none() && node.arm.is_none())
+        else {
             return false;
         };
-        use crate::vocab::StyleId;
-        let mut position = None;
-        let (mut top, mut bottom) = (None, None);
-        for b in node.bindings.iter().map(|id| p.binding(id)) {
+        let (mut position, mut top, mut bottom) = (None, None, None);
+        for b in node_bindings(p, node) {
             if changes_layout_kind(&b) {
                 return false;
             }
@@ -569,20 +604,17 @@ impl OffsetBases {
 }
 
 fn changes_layout_kind(b: &BindingsRow) -> bool {
-    use crate::vocab::{PropId, StyleId};
-    if b.kind == BindingKind::Style {
-        return b.id == StyleId::SafeArea as u16;
+    match b.kind {
+        BindingKind::Style => b.id == StyleId::SafeArea as u16,
+        BindingKind::Prop => layout_prop(b.id),
     }
-    b.kind == BindingKind::Prop
-        && matches!(
-            PropId::from_wire(b.id),
-            Some(
-                PropId::SemanticTag
-                    | PropId::Popover
-                    | PropId::NavigationKey
-                    | PropId::NavigationSplit
-            )
-        )
+}
+
+fn root_view(root: &NodesRow) -> bool {
+    root.parent.is_none()
+        && root.arm.is_none()
+        && root.surface.is_none()
+        && root.node_type == NodeType::View as u8
 }
 
 /// Only block flow is proven here. A grid item resolves against its grid area.
@@ -592,17 +624,12 @@ fn definite_root_height(
     parse: crate::StyleLink,
     terminal: bool,
 ) -> bool {
-    use crate::vocab::{NodeType, StyleId};
     let root = p.node(parent);
-    if root.parent.is_some()
-        || root.arm.is_some()
-        || root.surface.is_some()
-        || root.node_type != NodeType::View as u8
-    {
+    if !root_view(&root) {
         return false;
     }
     let mut height = None;
-    for b in root.bindings.iter().map(|id| p.binding(id)) {
+    for b in node_bindings(p, &root) {
         if changes_layout_kind(&b) {
             return false;
         }
@@ -641,8 +668,8 @@ pub fn needs_paint_order(counts: &crate::Counts) -> bool {
         "prop.backgroundMaterial",
         "prop.buttonStyle",
     ]
-    .iter()
-    .any(|key| counts.contains_key(*key))
+    .into_iter()
+    .any(|key| counts.contains_key(key))
 }
 
 pub(super) fn binding_name(b: &BindingsRow) -> String {
@@ -662,12 +689,10 @@ pub(super) fn ordinal(kind: &str, rows: &[(u16, &'static str)], id: u16) -> Stri
 
 fn is_terminal_dialog(p: &Plan, links: crate::Links, declaration: exact_plan::NodesId) -> bool {
     links.style_column == Some(crate::StyleColumn::Terminal)
-        && p.node(declaration).bindings.iter().any(|id| {
-            let b = p.binding(id);
-            b.kind == BindingKind::Prop
-                && b.id == crate::vocab::PropId::SemanticTag as u16
+        && node_bindings(p, &p.node(declaration)).any(|b| {
+            b.is_prop(PropId::SemanticTag)
                 && matches!(
-                    crate::code::Scan::default().literal(p.code(b.expr)).ok(),
+                    crate::code::Scan::default().literal(&p.code_at(b.expr)).ok(),
                     Some(crate::code::Value::Str(s)) if p.str(s) == "dialog"
                 )
         })
@@ -676,25 +701,18 @@ fn is_terminal_dialog(p: &Plan, links: crate::Links, declaration: exact_plan::No
 pub const POSITIONED_VIEWPORT_GEOMETRY: &str = "layout.positioned-viewport-geometry";
 
 fn unthemed_literal(p: &Plan, b: &BindingsRow) -> Option<exact_plan::Value> {
-    let value = crate::literal_value(p, b)?;
-    value
-        .as_str()
-        .and_then(|s| crate::theme::any_token(p, s))
-        .is_none()
-        .then_some(value)
+    crate::literal_value(p, b).filter(|v| {
+        v.as_str()
+            .is_none_or(|s| crate::theme::any_token(p, s).is_none())
+    })
 }
 
 fn plain_viewport_root(p: &Plan, id: exact_plan::NodesId) -> bool {
-    use crate::vocab::{NodeType, PropId, StyleId};
     use exact_core::layout_seam::eligibility::viewport_edge;
     use exact_core::style_ir::{literal, StylePropId as P};
     let root = p.node(id);
-    root.parent.is_none()
-        && root.arm.is_none()
-        && root.surface.is_none()
-        && root.node_type == NodeType::View as u8
-        && root.bindings.iter().all(|id| {
-            let b = p.binding(id);
+    root_view(&root)
+        && node_bindings(p, &root).all(|b| {
             // Tags can add margins or cell padding. A popover enters the top layer.
             if b.kind == BindingKind::Prop {
                 return !matches!(
@@ -734,51 +752,39 @@ fn plain_viewport_root(p: &Plan, id: exact_plan::NodesId) -> bool {
 }
 
 fn viewport_roots(p: &Plan, boxes: &[BoxSummary]) -> Vec<bool> {
-    use crate::vocab::{PropId, StyleId};
     use exact_core::style_ir::{literal, StylePropId as P};
     // A descendant's block margin can collapse through its ancestors and move the
     // root. A region or component can supply different descendants on each mount.
     let mut fixed = vec![true; boxes.len()];
     let unproved = p.nodes.iter().filter_map(|n| {
         let parent = n.parent?;
-        n.bindings
-            .iter()
-            .any(|id| {
-                let b = p.binding(id);
-                match b.kind {
-                    BindingKind::Prop => b.id == PropId::SemanticTag as u16,
-                    BindingKind::Style => match StyleId::from_bit(u32::from(b.id)) {
-                        Some(StyleId::MarginTop | StyleId::MarginBottom) => true,
-                        // A clear can remove a positioned ancestor that paint_gaps still sees.
-                        Some(StyleId::PositionType) => unthemed_literal(p, &b)
-                            .and_then(|v| {
-                                literal::value_in(
-                                    P::POSITION,
-                                    literal::Literal::Str(v.as_str()?),
-                                    None,
-                                )
-                            })
-                            .is_none(),
-                        _ => false,
-                    },
-                }
-            })
-            .then_some(parent)
+        let bad = node_bindings(p, &n).any(|b| match b.kind {
+            BindingKind::Prop => b.id == PropId::SemanticTag as u16,
+            BindingKind::Style => match StyleId::from_bit(u32::from(b.id)) {
+                Some(StyleId::MarginTop | StyleId::MarginBottom) => true,
+                // A clear can remove a positioned ancestor that paint_gaps still sees.
+                Some(StyleId::PositionType) => unthemed_literal(p, &b)
+                    .and_then(|v| {
+                        literal::value_in(P::POSITION, literal::Literal::Str(v.as_str()?), None)
+                    })
+                    .is_none(),
+                _ => false,
+            },
+        });
+        bad.then_some(parent)
     });
     for parent in unproved
         .chain(p.regions.iter().filter_map(|r| r.parent))
         .chain(p.component_uses.iter().filter_map(|u| u.parent))
     {
-        let mut at = Some(parent);
-        while let Some(id) = at {
+        for id in core::iter::successors(Some(parent), |&id| p.node(id).parent) {
             if !core::mem::replace(&mut fixed[id.0 as usize], false) {
                 break;
             }
-            at = p.node(id).parent;
         }
     }
-    for (i, candidate) in fixed.iter_mut().enumerate() {
-        *candidate = *candidate
+    for (i, c) in fixed.iter_mut().enumerate() {
+        *c = *c
             && boxes[i].viewport_with_zero_minima()
             && plain_viewport_root(p, exact_plan::NodesId(i as u32));
     }
@@ -816,9 +822,9 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
                 })
             {
                 zero_minima += 1;
-                return;
+            } else {
+                gap(POSITIONED_VIEWPORT_GEOMETRY);
             }
-            gap(POSITIONED_VIEWPORT_GEOMETRY);
             return;
         }
         // Along a chain of only children a positioned box has no box outside its
@@ -830,27 +836,22 @@ pub(super) fn positioned_gaps<const SELECT: u32>(
                 .all(|region| region.parent == Some(declaration));
         // A region inside the window cannot create a sibling of its ancestors.
         if p.regions.is_empty() || window_children {
-            let mut at = p.node(exact_plan::NodesId(node as u32)).parent;
-            let mut depth = 0;
-            while let Some(parent) = at {
+            let mut at = p.node(declaration).parent;
+            for _ in 0..exact_core::layout_seam::MAX_LAYOUT_DEPTH {
+                let Some(parent) = at else { break };
                 at = p.node(parent).parent;
-                if at.is_some_and(|id| children[id.0 as usize] != 1) {
-                    break;
-                }
                 if at.is_none() {
                     return;
                 }
-                depth += 1;
-                if depth >= exact_core::layout_seam::MAX_LAYOUT_DEPTH {
+                if at.is_some_and(|id| children[id.0 as usize] != 1) {
                     break;
                 }
             }
         }
-        let key = match reason {
+        gap(match reason {
             PositionedGap::ViewportGeometry { .. } => POSITIONED_VIEWPORT_GEOMETRY,
             PositionedGap::PaintOrder => paint_order_key::<SELECT>(links),
-        };
-        gap(key)
+        })
     });
     zero_minima
 }

@@ -1,6 +1,24 @@
 use crate::{hourly, tests::Repo};
 use hourly::artifact_tests::fixture;
 
+#[test]
+fn declared_rustflags_displace_inherited_encoded_flags() {
+    let encoded = |text| {
+        let cargo = super::parse(text).unwrap();
+        let command = super::Plan::cargo(std::path::Path::new("."), None, &cargo.env);
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "CARGO_ENCODED_RUSTFLAGS")
+            .map(|(_, value)| value.map(|v| v.to_owned()))
+    };
+    assert_eq!(encoded("cargo test"), None);
+    assert_eq!(encoded("RUSTFLAGS='--cfg exact_native' cargo test"), Some(None));
+    assert_eq!(
+        encoded("RUSTFLAGS= CARGO_ENCODED_RUSTFLAGS=-O cargo test"),
+        Some(Some("-O".into()))
+    );
+}
+
 fn write_workspace(repo: &Repo, workspace: &str) {
     repo.write(
         &format!("{workspace}/Cargo.toml"),
@@ -363,4 +381,11 @@ paths = ["side"]
     .unwrap();
     assert_eq!(subset.commands.len(), 1);
     assert_eq!(subset.commands[0].status, "passed", "{subset:?}");
+}
+
+#[test]
+fn package_globs_count_characters() {
+    assert!(super::glob_matches("caf?", "café"));
+    assert!(super::glob_matches("*?λ", "caféλ"));
+    assert!(!super::glob_matches("caf??", "café"));
 }

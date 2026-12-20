@@ -21,7 +21,7 @@ pub(crate) fn check_content_visibility(
     attr_span: Span,
 ) -> Result<(), LowerError> {
     fn check(e: &Expr, name: &str, span: Span) -> Result<(), LowerError> {
-        match e {
+        match values::style_input(e) {
             Expr::Str(raw, _) => {
                 let trimmed = raw.trim_matches(WS);
                 if trimmed.eq_ignore_ascii_case("hidden") {
@@ -88,7 +88,7 @@ pub(crate) fn contain_intrinsic_height_wire(
 }
 
 fn rewrite(e: &Expr, name: &str, span: Span) -> Result<Expr, LowerError> {
-    match e {
+    match values::style_input(e) {
         Expr::Ternary(cond, yes, no, s) => Ok(Expr::Ternary(
             cond.clone(),
             Box::new(rewrite(yes, name, yes.span())?),

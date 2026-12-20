@@ -152,6 +152,10 @@ pub fn collect_golden_selections(arm_hex: &str) -> Vec<(String, Selection)> {
         solids.panes();
         solids.glows();
         solids.effects();
+        use exact_game_3d::SurfacePattern::{Stone, TimberZ, Water};
+        for pattern in [Stone, Water, TimberZ] {
+            solids.material(exact_game_3d::Material::new([1.; 3]).pattern(pattern, 1., 0.));
+        }
         solids.cloud_shadow();
         solids.translucency();
         solids.mip_lod_bias(-0.75);

@@ -535,14 +535,15 @@ fn css(v: &Value) -> String {
 
 /// Each context's tokens by name, the last of a name (the resolver's winner).
 pub(crate) type Lasts<'a> = HashMap<&'a str, HashMap<&'a str, &'a serde_json::Value>>;
-pub(crate) fn last_by_name(tokens: &crate::export::ByContext) -> Lasts<'_> {
+pub(crate) fn last_by_name<'a>(tokens: &'a crate::export::ByContext<'a>) -> Lasts<'a> {
     tokens
         .iter()
-        .map(|(c, all)| {
-            (
-                c.as_str(),
-                all.iter().map(|(n, t)| (n.as_str(), t)).collect(),
-            )
+        .map(|(&c, all)| {
+            let mut by = HashMap::with_capacity(all.len());
+            for (n, t) in all {
+                by.insert(n.as_str(), *t);
+            }
+            (c, by)
         })
         .collect()
 }

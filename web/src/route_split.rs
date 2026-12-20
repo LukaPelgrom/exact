@@ -1,7 +1,9 @@
+use crate::control_emission::pick;
+pub(crate) use crate::plan::literal_string as literal_value;
 use crate::{census::Census, plan::Plan, projection::props};
 use exact_core_engine::{DevStyleSnapshot, SsrNode};
 use exact_kernel_style::PropId;
-use exact_plan::{Items, Opcode, StrId, Value};
+use exact_plan::{Items, Value};
 
 const SPLIT_MINIMUM_PX: u16 = 900;
 
@@ -13,14 +15,6 @@ pub(crate) fn pane(plan: &Plan, site: usize) -> bool {
 fn literal<'a>(plan: &'a Plan, site: usize, property: PropId) -> Option<&'a str> {
     let binding = props::binding(plan, site, property)?;
     literal_value(plan, binding.expr)
-}
-
-pub(crate) fn literal_value(plan: &exact_plan::Plan, value: exact_plan::Code) -> Option<&str> {
-    let mut code = exact_plan::bytecode::instructions(plan.code(value));
-    let value = code.next()?.ok()?;
-    let end = code.next()?.ok()?;
-    (value.op == Opcode::Str && end.op == Opcode::Return && code.next().is_none())
-        .then(|| plan.str(StrId(value.args[0] as u32)))
 }
 
 pub(crate) fn default_binding(
@@ -74,7 +68,7 @@ pub(crate) fn pane_row(row: String, key: Option<String>, width: Option<String>) 
     if let Some(value) = width {
         format!("((splitActive)=>({row}))(routeWidth({value}))")
     } else if let Some(key) = key {
-        format!("((splitActive)=>({row}))(routeSplitRoot({key}))")
+        format!("((splitActive)=>({row}))(String(nav.stack[0][0])===({key}))")
     } else {
         row
     }
@@ -192,11 +186,7 @@ pub(crate) fn sheet_style(plan: &Plan) -> &'static str {
 }
 
 pub(crate) fn modal_attrs(value: &str, key: &str, role: bool) -> String {
-    let dialog = if role {
-        ""
-    } else {
-        ",role:m?'dialog':null,'aria-modal':m?'true':null"
-    };
+    let dialog = pick(!role, ",role:m?'dialog':null,'aria-modal':m?'true':null");
     format!("...((v,m=v==='modal'||v==='sheet'||v==='fullscreen')=>({{navigationpresentation:v,'data-route-modal':m?{key}:null{dialog}}}))({value})")
 }
 
@@ -262,11 +252,10 @@ pub(crate) fn style_for(plan: &Plan, embed: bool) -> String {
         return String::new();
     }
     // Only the split's inline axis is fixed. Leave content height intrinsic.
-    let container = if plan.facts.container_units.get() {
-        "container-type:inline-size;"
-    } else {
-        ""
-    };
+    let container = pick(
+        plan.facts.container_units.get(),
+        "container-type:inline-size;",
+    );
     if !plan.route_splits.is_empty() {
         let mut by_min: std::collections::BTreeMap<u32, Vec<u32>> =
             std::collections::BTreeMap::new();
@@ -380,11 +369,7 @@ pub(crate) fn style_for(plan: &Plan, embed: bool) -> String {
         }
         // Standalone builds only: dual-screen foldable viewport segments (`LLP 1212.002` D2).
         if !embed {
-            let hide_rail = if resizable {
-                "[data-route-split-rail]{display:none!important}"
-            } else {
-                ""
-            };
+            let hide_rail = pick(resizable, "[data-route-split-rail]{display:none!important}");
             style.push_str(&format!(
                 "@media (horizontal-viewport-segments:2){{\
 [data-route-list][data-route-top=false],[data-route-list][data-route-top=true]:has(~[data-route-split-empty]){{{container}position:absolute!important;box-sizing:border-box!important;visibility:visible;pointer-events:auto;inset-inline:auto!important;left:env(viewport-segment-left 0 0)!important;width:env(viewport-segment-width 0 0)!important}}\

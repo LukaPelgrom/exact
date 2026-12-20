@@ -119,6 +119,39 @@ fn values(id: StyleId, printer: Printer) -> Vec<(String, String)> {
                 "repeating-linear-gradient(90deg, black 0px, transparent 18px)",
             ),
         ]),
+        AnimationTimeline => {
+            return quoted(&["auto", "--feed", "scroll()", "scroll(root x)", "view()"])
+        }
+        AnimationRange => {
+            return quoted(&["normal", "10% 50%", "10px 200px", "entry 10% exit 80%"])
+        }
+        TimelineScope => return quoted(&["none", "all", "--feed", "--a, --b"]),
+        ScrollTimelineName | ViewTimelineName => return quoted(&["none", "--feed"]),
+        ViewTimelineInset => return quoted(&["auto", "10px", "10% auto", "auto 20px"]),
+        TextShadow => {
+            return quoted(&[
+                "none",
+                "1px 2px 3px #555555",
+                "0px 0px 4px red",
+                "-1px 2px",
+                "1px 2px 3px light-dark(#555555, #aaaaaa)",
+            ])
+        }
+        FontVariationSettings => {
+            return pairs(&[
+                ("\"normal\"", "normal"),
+                (r#""'wght' 500""#, r#""wght" 500"#),
+                (r#""'a\"bc' 25""#, r#"'a"bc' 25"#),
+                (r#""'wdth' 80, 'wght' 300""#, r#""wdth" 80, "wght" 300"#),
+            ])
+        }
+        FontFeatureSettings => {
+            return pairs(&[
+                ("\"normal\"", "normal"),
+                (r#""'liga' 0""#, r#""liga" 0"#),
+                (r#""'tnum', 'smcp'""#, r#""tnum", "smcp""#),
+            ])
+        }
         BoxShadow => {
             return quoted(&[
                 "none",
@@ -483,6 +516,18 @@ pub(crate) const SEEDS: &[(&str, &str, &str, &str)] = &[
         "running probe",
     ),
     (
+        "the animation loses its scroll timeline",
+        r#"animation_timeline="--feed""#,
+        "animation-timeline:--feed;",
+        "animation-timeline:auto;",
+    ),
+    (
+        "the view timeline swaps its start and end insets",
+        r#"view_timeline_inset="10% auto""#,
+        "view-timeline-inset:10% auto;",
+        "view-timeline-inset:auto 10%;",
+    ),
+    (
         "lost rotation axis",
         "rotate=\"x 30deg\"",
         "rotate:x 30deg",
@@ -493,6 +538,24 @@ pub(crate) const SEEDS: &[(&str, &str, &str, &str)] = &[
         "rotate=\"none\"",
         "rotate:unset;",
         "rotate:0deg;",
+    ),
+    (
+        "lost text shadow",
+        r#"text_shadow="1px 2px 3px #555555""#,
+        "1px 2px 3px #555555ff",
+        "none",
+    ),
+    (
+        "wrong variation axis",
+        r#"font_variation_settings="'wght' 500""#,
+        "wght",
+        "wdth",
+    ),
+    (
+        "enabled ligatures",
+        r#"font_feature_settings="'liga' 0""#,
+        r#""liga" 0"#,
+        r#""liga" 1"#,
     ),
     (
         "lost foreground blur",

@@ -21,11 +21,11 @@ component App:
         head title="Outer" description="Outer description"
       if top(nav).name == "home":
         section:
-          head title="Home & room"
+          head title="Home & room" image=(changed ? "/updated.png" : "https://example.com/home.png") canonical=(changed ? "/updated" : "https://example.com/?a=1&b=2") robots="noindex"
           button press=change testId="change":
             text "Change"
           if changed:
-            head title="Changed" description="Changed description"
+            head title="Changed" description="Changed description" robots="nofollow"
       if top(nav).name == "detail":
         section:
           section:

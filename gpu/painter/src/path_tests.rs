@@ -92,3 +92,36 @@ fn seeded_flattening_stops_when_its_allowance_is_spent() {
 fn seeded_flattening_stops_when_its_allowance_is_spent_at_1e30() {
     flattening_law(1e30)
 }
+
+#[test]
+fn in_bounds_transform_and_raster_row_scratch_reuse_match_edges_across_strips() {
+    // Disjoint shapes separated by empty rows exercise empty-row early exit and RowScratch reuse,
+    // plus coincident x-crossings for deterministic unstable-sort tie-breaking.
+    let mut path = Path::new();
+    path.move_to(4.0, 2.0)
+        .line_to(20.0, 2.0)
+        .line_to(20.0, 10.0)
+        .line_to(4.0, 10.0)
+        .close();
+    // Bowtie with coinciding edges in a later strip (> 16 rows down).
+    path.move_to(8.0, 40.0)
+        .line_to(24.0, 56.0)
+        .line_to(24.0, 40.0)
+        .line_to(8.0, 56.0)
+        .close();
+    let mask = rasterize(&path, FillRule::NonZero, Transform::identity(), 32, 64);
+    // Rows 12..38 must be completely empty.
+    assert!(mask.spans.iter().all(|s| s.y < 10 || s.y >= 40));
+    // Row 5 inside top rect is solid 255 at x = 10.
+    let hit = |x, y| {
+        mask.spans
+            .iter()
+            .find(|s| s.y == y && s.x <= x && x < s.end())
+            .map_or(0, |s| s.at(x))
+    };
+    assert_eq!(hit(10, 5), 255);
+    assert_eq!(hit(2, 5), 0);
+    // Symmetric bowtie at row 42 has symmetric coverage on left/right triangles.
+    assert_eq!(hit(10, 42), hit(21, 42));
+    assert!(hit(10, 42) > 0);
+}

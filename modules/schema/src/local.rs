@@ -4,8 +4,17 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "../../packages/media/src/identity.rs"]
+pub mod media;
+#[path = "../../packages/notifications/src/test_permission.rs"]
+pub mod test_permission;
+
 mod apple;
-pub use apple::{apple_access, AppleAccess};
+pub use apple::{
+    apple_access, apple_provider, bind_apple_calls, check_ios_location, provider_interface,
+    AppleAccess, AppleAccessError, AppleProvider,
+};
+pub mod install;
 mod linux;
 pub use linux::{linux_access, LinuxAccess};
 mod parse;
@@ -54,6 +63,24 @@ pub fn slug(id: &str) -> Result<&str, String> {
     id.strip_prefix("local/")
         .filter(|s| s.split('-').all(is_slug))
         .ok_or_else(|| format!("invalid local module {id:?}, expected local/<lowercase-slug>"))
+}
+
+/// Whether an app grants its provider access to the session's temporary files.
+pub fn permits_temporary_files(manifest: &Value, name: &str) -> bool {
+    use exact_grants::{GrantSet, Operation};
+    let path = "app:/tmp".to_owned();
+    let access = match name {
+        "fs.read" => Operation::FsRead { path },
+        "fs.write" => Operation::FsWrite { path },
+        _ => return false,
+    };
+    let mut lines = manifest["grants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    lines
+        .any(|line| !line.contains('\n') && GrantSet::parse(line).is_ok_and(|g| g.permits(&access)))
 }
 
 fn approved_capability<'a>(
@@ -303,7 +330,9 @@ fn add_sources(
         // A declaration lists every host. Preserve a broken adapter's
         // diagnostic there until the corresponding target is selected.
         let files = if targets.contains(&target) {
-            match source_files(root, target, consulted) {
+            match apple::check_recording(&schema.slices[0].grants, target)
+                .and_then(|_| source_files(root, target, consulted))
+            {
                 Ok(files) => files,
                 Err(reason) if targets.len() > 1 => {
                     refusal = Some(reason);
@@ -516,34 +545,40 @@ pub fn inputs(app: &Path, package_id: &str) -> Result<Vec<PathBuf>, String> {
 pub fn android_permissions(
     app: &Path,
     schema: &mut ModuleSchema,
-    permissions: &[String],
-) -> Result<(), String> {
-    if permissions.is_empty() {
-        return Ok(());
+    requests: &BTreeSet<(String, String)>,
+) -> Result<Vec<String>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
     }
     let file = child(app, "app.json")?;
     let manifest: Value = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
         .map_err(|e| format!("app.json: {e}"))?;
     let allowed = manifest["android"]["permissions"].as_array();
-    for name in permissions {
+    let mut missing = Vec::new();
+    let mut names = BTreeSet::new();
+    for (name, source) in requests {
         if name.is_empty() || !allowed.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name))) {
-            return Err(format!(
-                "{} requires {name} in app.json android.permissions",
+            missing.push(format!(
+                "{} -> {source}: missing approval for {name}. Approve it in app.json android.permissions or use a library without it.",
                 schema.package_id
             ));
         }
+        names.insert(name.clone());
+    }
+    if !missing.is_empty() {
+        return Err(missing.join("\n"));
     }
     let slice = schema
         .slices
         .first_mut()
         .ok_or("missing app capability slice")?;
-    for name in permissions {
+    for name in &names {
         let contribution = BundleContribution::AndroidPermission { name: name.clone() };
         if !slice.contributions.contains(&contribution) {
             slice.contributions.push(contribution);
         }
     }
-    Ok(())
+    Ok(names.into_iter().collect())
 }
 
 pub fn load(app: &Path, package_id: &str, target: Target) -> Result<ModuleSchema, String> {

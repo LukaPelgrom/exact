@@ -14,13 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
-/// Pure deterministic `exact-core-eval` scope for compile-time `assert` and
-/// static `pages=` evaluation (`LLP 1223.002` D1, `LLP 1234` D4, `LLP 1235` D1):
-/// traps all state, resource, clock, and host hooks while permitting `#locale` /
-/// `#format` constant slots and constant `@data_*` derives.
+/// Compile-time evaluation traps on reads of mutable state, resources and host data.
+/// Assertions and static pages may read constant locale slots and `@data_*` derives
+/// (LLP 1223.002 D1, LLP 1234 D4, LLP 1235 D1). Delays may follow root derives
+/// up to the evaluator's call depth limit (LLP 1172.013 E11).
 pub(crate) struct PureAssertScope<'a> {
     pub(crate) plan: &'a Plan,
     pub(crate) derive_cache: BTreeMap<u32, Value>,
+    delay_depth: Option<usize>,
 }
 
 impl<'a> PureAssertScope<'a> {
@@ -28,6 +29,7 @@ impl<'a> PureAssertScope<'a> {
         Self {
             plan,
             derive_cache: BTreeMap::new(),
+            delay_depth: None,
         }
     }
 }
@@ -38,7 +40,7 @@ impl EvalScope for PureAssertScope<'_> {
             return Err(Trap::Malformed { pc });
         };
         let name = self.plan.str(row.name);
-        if name == "#locale" || name == "#format" {
+        if self.delay_depth.is_none() && (name == "#locale" || name == "#format") {
             let steps = exact_core_eval::lower(self.plan.code(row.init))
                 .map_err(|_| Trap::Malformed { pc })?;
             let mut inner = PureAssertScope::new(self.plan);
@@ -54,12 +56,21 @@ impl EvalScope for PureAssertScope<'_> {
         let Some(row) = self.plan.derives.get(index as usize) else {
             return Err(Trap::Malformed { pc });
         };
-        if !self.plan.str(row.name).starts_with("@data_") {
+        if self.delay_depth.is_none() && !self.plan.str(row.name).starts_with("@data_") {
             return Err(Trap::Malformed { pc });
         }
         let steps =
             exact_core_eval::lower(self.plan.code(row.body)).map_err(|_| Trap::Malformed { pc })?;
-        let val = exact_core_eval::run(&steps, self.plan, self)?;
+        let val = match self.delay_depth {
+            None => exact_core_eval::run(&steps, self.plan, self)?,
+            Some(64) => return Err(Trap::CallDepth { pc }),
+            Some(depth) => {
+                self.delay_depth = Some(depth + 1);
+                let result = exact_core_eval::run_at_depth(&steps, self.plan, self, depth + 1);
+                self.delay_depth = Some(depth);
+                result?
+            }
+        };
         self.derive_cache.insert(index, val.clone());
         Ok(val)
     }
@@ -71,6 +82,24 @@ impl EvalScope for PureAssertScope<'_> {
     fn cut(&self, _region: Option<u32>) -> Option<u16> {
         None
     }
+}
+
+/// Leave a delay that depends on session input to the turn that arms the task.
+pub(crate) fn check_delays(
+    plan: &Plan,
+    root: &Component,
+) -> Result<(), Vec<contract_lower::LowerError>> {
+    let mut scope = PureAssertScope::new(plan);
+    scope.delay_depth = Some(0);
+    for row in &plan.timer_delays {
+        let Ok(steps) = exact_core_eval::lower(plan.code(row.delay)) else {
+            continue;
+        };
+        if let Ok(Value::Number(ms)) = exact_core_eval::run(&steps, plan, &mut scope) {
+            contract_lower::timer_interval(&root.tasks[row.timer.0 as usize], ms)?;
+        }
+    }
+    Ok(())
 }
 
 /// Format an `exact_plan::Value` using canonical `exact_num::js` formatting for numbers.

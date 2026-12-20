@@ -14,6 +14,7 @@ path = "tests/wpt.rs"
 cssparser = "0.38"
 exact-layout = { path = "../api" }
 exact-layout-block = { path = "../block" }
+exact-layout-columns = { path = "../columns" }
 exact-layout-flex = { path = "../flex" }
 exact-layout-grid = { path = "../grid" }
 regex = "1"

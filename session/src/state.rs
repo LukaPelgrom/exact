@@ -18,7 +18,7 @@ use crate::abandoned::{Abandoned, AbandonedStore};
 use between::{Between, SourceEdit};
 use exact_engine_api::{
     Answered, Arrival, CallFailure, CapabilityInfo, Cause, Deadlines, Engine, Event, Question,
-    Reply, Ticket, Turn, Verdict, Viewport, Work,
+    Reply, Ticket, Turn, Verdict, Work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,16 +45,17 @@ enum Entry {
 impl Entry {
     fn digest(&self, prefix: u64) -> u64 {
         // Checkpoint identity depends on the replay input, independent of its ingress reading.
-        let input = match self {
-            Self::Event(event, _) => format!("Event({event:?})"),
-            Self::Clock(firing) => {
-                let (arm, now_ms, step, live) =
-                    (&firing.arm, firing.now_ms, firing.step, &firing.live);
-                format!("Clock(ClockFiring {{ arm: {arm:?}, now_ms: {now_ms:?}, step: {step:?}, live: {live:?} }})")
-            }
-            entry => format!("{entry:?}"),
-        };
-        crate::digest(prefix, input.as_bytes())
+        match self {
+            Self::Event(event, _) => crate::digest_fmt(prefix, format_args!("Event({event:?})")),
+            Self::Clock(f) => crate::digest_fmt(
+                prefix,
+                format_args!(
+                    "Clock(ClockFiring {{ arm: {:?}, now_ms: {:?}, step: {:?}, live: {:?} }})",
+                    f.arm, f.now_ms, f.step, f.live
+                ),
+            ),
+            entry => crate::digest_fmt(prefix, format_args!("{entry:?}")),
+        }
     }
 }
 /// Every capability the engine released, with its work, and the work not yet answered or
@@ -66,10 +67,9 @@ struct Books<C> {
 }
 impl<C: Clone> Books<C> {
     fn new() -> Self {
-        let (held, outstanding) = (BTreeMap::new(), BTreeSet::new());
         Self {
-            held,
-            outstanding,
+            held: BTreeMap::new(),
+            outstanding: BTreeSet::new(),
             retired: BTreeSet::new(),
         }
     }
@@ -79,7 +79,8 @@ impl<C: Clone> Books<C> {
         &mut self,
         engine: &mut E,
         generation: Option<u64>,
-    ) -> (Vec<Seen>, Vec<Ticket>, Vec<Ticket>) {
+        mut out: Option<(&mut Vec<Seen>, &mut Vec<Ticket>, &mut Vec<Ticket>)>,
+    ) {
         let info = |capability: &C| {
             let mut info = E::info(capability);
             if let Some(generation) = generation {
@@ -87,34 +88,24 @@ impl<C: Clone> Books<C> {
             }
             info
         };
-        let mut released = vec![];
-        for w in engine.take_work() {
-            let Work {
-                capability,
-                target,
-                method,
-                url,
-                headers,
-                body,
-                forced,
-                cacheable,
-            } = w;
-            let info = info(&capability);
+        for work in engine.take_work() {
+            let info = info(&work.capability);
             let seen = Work {
                 capability: info.clone(),
-                target,
-                method,
-                url,
-                headers,
-                body,
-                forced,
-                cacheable,
+                target: work.target,
+                method: work.method,
+                url: work.url,
+                headers: work.headers,
+                body: work.body,
+                forced: work.forced,
+                cacheable: work.cacheable,
             };
-            self.held.insert(info.ticket, (capability, seen.clone()));
+            if let Some((released, _, _)) = &mut out {
+                released.push(seen.clone());
+            }
+            self.held.insert(info.ticket, (work.capability, seen));
             self.outstanding.insert(info.ticket);
-            released.push(seen);
         }
-        let mut calls = vec![];
         for call in engine.take_calls() {
             let info = info(&call.capability);
             let seen = Work {
@@ -129,7 +120,9 @@ impl<C: Clone> Books<C> {
             };
             self.held.insert(info.ticket, (call.capability, seen));
             self.outstanding.insert(info.ticket);
-            calls.push(info.ticket);
+            if let Some((_, _, calls)) = &mut out {
+                calls.push(info.ticket);
+            }
         }
         let cancelled = engine.take_cancelled();
         for &t in &cancelled {
@@ -137,7 +130,9 @@ impl<C: Clone> Books<C> {
                 self.retired.insert(t);
             }
         }
-        (released, cancelled, calls)
+        if let Some((_, out_cancelled, _)) = out {
+            out_cancelled.extend(cancelled);
+        }
     }
     fn is_call(&self, t: &Ticket) -> bool {
         self.held
@@ -146,9 +141,14 @@ impl<C: Clone> Books<C> {
     }
     /// HTTP work not yet answered or cancelled; a call is the carrier's to answer.
     fn outstanding(&self) -> Vec<Seen> {
-        let seen = |t| self.held[t].1.clone();
-        let work = self.outstanding.iter().filter(|t| !self.is_call(t));
-        work.map(seen).collect()
+        self.requests(self.outstanding.iter())
+    }
+
+    fn requests<'a>(&self, tickets: impl Iterator<Item = &'a Ticket>) -> Vec<Seen> {
+        tickets
+            .filter(|t| !self.is_call(t))
+            .map(|t| self.held[t].1.clone())
+            .collect()
     }
 }
 /// A mount's plan node and optional shared use occupy one key. The low word is
@@ -159,15 +159,34 @@ pub(super) struct MountKey {
     keys: Vec<String>,
 }
 
+fn step_between(count: &mut u64, digest: &mut u64, (at_turn, record): &(usize, Between)) {
+    if let Some(op) = record.call() {
+        *count += u64::from(matches!(op, Op::Studio { .. }));
+        *digest = crate::digest_fmt(*digest, format_args!("{:?}", (at_turn, op)));
+    }
+}
+
 /// What one journal entry mounted and unmounted, and whether it ended its request.
 pub(super) type Mounts = (Vec<MountKey>, Vec<MountKey>, bool);
 
-fn delta(before: &BTreeSet<MountKey>, now: &BTreeSet<MountKey>) -> Mounts {
-    (
-        now.difference(before).cloned().collect(),
-        before.difference(now).cloned().collect(),
-        true,
-    )
+fn delta(before: &[MountKey], now: &[MountKey]) -> Mounts {
+    let (mut add, mut del, mut i, mut j) = (Vec::new(), Vec::new(), 0, 0);
+    if before != now {
+        while i < before.len() && j < now.len() {
+            if before[i] < now[j] {
+                del.push(before[i].clone());
+                i += 1;
+            } else if before[i] > now[j] {
+                add.push(now[j].clone());
+                j += 1;
+            } else {
+                (i, j) = (i + 1, j + 1);
+            }
+        }
+        del.extend_from_slice(&before[i..]);
+        add.extend_from_slice(&now[j..]);
+    }
+    (add, del, true)
 }
 
 impl MountKey {
@@ -235,6 +254,8 @@ pub(crate) struct State<E: Engine> {
     /// their digest. Replay sees refused commits too. A refused input that spent a
     /// timer advances the checkpoint with the firing (LLP 1172.005 E12).
     digests: Vec<(u64, u64)>,
+    /// Turn, call cursor, event count and digest. Both journals only grow until a reopen.
+    between_cache: std::cell::Cell<Option<(usize, usize, u64, u64)>>,
     books: Books<E::Capability>,
     #[cfg(test)]
     restore_generation: Option<u64>,
@@ -252,6 +273,8 @@ pub(crate) struct State<E: Engine> {
     /// Released and cancelled since an engine client's last take.
     work: Vec<Seen>,
     test_work: Option<Vec<Seen>>,
+    /// Some until the first data wait in a test that opens with `before data`.
+    deferred: Option<Vec<(CapabilityInfo, Reply)>>,
     pending_failures: Option<Result<Vec<api::TestFailure>, String>>,
     cancelled: Vec<Ticket>,
     /// The session's name, which qualifies its tickets for `why`.
@@ -261,7 +284,7 @@ pub(crate) struct State<E: Engine> {
     /// `mounts[n]`: the nodes journal entry `n` mounted and unmounted, and whether it ended
     /// the request its scene change is cited to; `shown` the scene now.
     pub(super) mounts: Vec<Mounts>,
-    shown: std::collections::BTreeSet<MountKey>,
+    shown: Vec<MountKey>,
     seen: Revisions,
     /// Calls released and not yet handed to the carrier.
     asked: Vec<Ticket>,
@@ -278,9 +301,6 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         app: Option<&Path>,
         name: String,
     ) -> Self {
-        let (journal, books) = (vec![], Books::new());
-        let digests = vec![(0, crate::digest(0, b""))];
-        let (work, cancelled) = (vec![], vec![]);
         Self {
             board: None,
             board_generation: std::cell::Cell::new(0),
@@ -288,7 +308,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             engine,
             state_schema: None,
             make,
-            journal,
+            journal: vec![],
             between: vec![],
             design: app.and_then(|app| contract::design_path(&app.join("app.contract"))),
             kept: None,
@@ -304,8 +324,9 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             ignore_cursor: false,
             #[cfg(test)]
             run_refused_input: false,
-            digests,
-            books,
+            digests: vec![(0, crate::digest(0, b""))],
+            between_cache: Default::default(),
+            books: Books::new(),
             #[cfg(test)]
             restore_generation: None,
             abandoned: AbandonedStore::default(),
@@ -315,10 +336,11 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             generation_seed: None,
             #[cfg(test)]
             authorization_counts: std::cell::Cell::new([0; 4]),
-            work,
+            work: vec![],
             test_work: None,
+            deferred: None,
             pending_failures: None,
-            cancelled,
+            cancelled: vec![],
             name,
             revisions: vec![],
             #[cfg(test)]
@@ -353,27 +375,24 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
 
     fn checkpoint_parts(&self, n: usize, cursor: usize) -> (u64, u64) {
         let (moved, at) = self.digests[n];
-        let digest = self.between[..cursor]
-            .iter()
-            // Reopening a checkpoint resets its presentation and preserves its identity.
-            .filter_map(|(at, record)| record.call().map(|op| (at, op)))
-            .fold(at, |d, op| crate::digest(d, format!("{op:?}").as_bytes()));
-        (moved + self.boards(cursor), digest)
-    }
-
-    fn boards(&self, cursor: usize) -> u64 {
-        self.between[..cursor]
-            .iter()
-            .filter(|(_, record)| matches!(record.call(), Some(Op::Studio { .. })))
-            .count() as u64
+        let (_, start, mut count, mut digest) = self
+            .between_cache
+            .get()
+            .filter(|&(turn, end, ..)| turn == n && end <= cursor)
+            .unwrap_or((n, 0, moved, at));
+        for item in &self.between[start..cursor] {
+            step_between(&mut count, &mut digest, item);
+        }
+        if n == self.journal.len() && cursor == self.between.len() {
+            self.between_cache.set(Some((n, cursor, count, digest)));
+        }
+        (count, digest)
     }
 
     pub fn handle(&mut self, op: Op) -> Result<Answer, Refused> {
-        use Op::{Acknowledge, Refuse, Resize, TakeRevision};
-        if let Op::Studio { op, bounds } = op {
-            return self.studio(op, bounds);
-        }
+        use Op::{Acknowledge, Refuse, TakeRevision};
         match op {
+            Op::Studio { op, bounds } => return self.studio(op, bounds),
             Op::SetStyle { .. } => {
                 let result = self
                     .set_style(op, None, None)
@@ -416,46 +435,39 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         let edit = matches!(&op, Op::Sync(Question::SetToken { .. }));
         let host =
             (edit || matches!(&op, Acknowledge(_) | Refuse(_) | TakeRevision)).then(|| op.clone());
-        let file = if edit {
-            if let Some(app) = &self.app {
-                if contract::design_path(&app.join("app.contract")) != self.design {
-                    return Err(Refused::new(
-                        Code::EditRefused,
-                        "The selected design changed since launch. Reopen the app before editing.",
+        let edit_err = |msg: String| Refused::new(Code::EditRefused, msg);
+        let file =
+            if edit {
+                if self.app.as_ref().is_some_and(|app| {
+                    contract::design_path(&app.join("app.contract")) != self.design
+                }) {
+                    return Err(edit_err(
+                        "The selected design changed since launch. Reopen the app before editing."
+                            .into(),
                     ));
                 }
-            }
-            self.check_saved_design()
-                .map_err(|error| Refused::new(Code::EditRefused, error))?;
-            self.design
-                .as_ref()
-                .map(|path| {
-                    std::fs::read(path).map_err(|error| {
-                        Refused::new(
-                            Code::EditRefused,
-                            format!(
-                                "Read {}: {error}. Restore the selected design.",
+                self.check_saved_design().map_err(edit_err)?;
+                self.design
+                    .as_ref()
+                    .map(|path| {
+                        std::fs::read(path).map_err(|e| {
+                            edit_err(format!(
+                                "Read {}: {e}. Restore the selected design.",
                                 path.display()
-                            ),
-                        )
+                            ))
+                        })
                     })
-                })
-                .transpose()?
-        } else {
-            None
-        };
+                    .transpose()?
+            } else {
+                None
+            };
         if let (Op::Sync(Question::SetToken { name, value }), Some(bytes)) = (&op, &file) {
-            let text = std::str::from_utf8(bytes).map_err(|error| {
-                Refused::new(
-                    Code::EditRefused,
-                    format!("Read the selected design as UTF-8: {error}"),
-                )
-            })?;
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| edit_err(format!("Read the selected design as UTF-8: {e}")))?;
             exact_forma::EditNames::parse(text, &contract_lower::forma_vocab())
                 .and_then(|names| names.resolve(name).and_then(|target| target.set(value)))
                 .map_err(|errors| {
-                    Refused::new(
-                        Code::EditRefused,
+                    edit_err(
                         errors
                             .into_iter()
                             .map(|error| error.message)
@@ -477,10 +489,15 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             }
             Op::State(read) => Answer::State(self.read_state(&read)),
             Op::TestValue(path) => return Ok(Answer::TestValue(self.read_test_value(&path))),
+            Op::TestPreference { .. } | Op::TestViewport(..) => return Ok(self.configure_test(op)),
             Op::TestDeadline => {
-                let engine = self.require_test().and_then(|()| self.engine.read_engine());
+                let engine = self.require_test().map(|()| self.engine.read_engine());
                 return Ok(Answer::TestDeadline(engine.map(Deadlines::deadline)));
             }
+            Op::TestClock(step) => Answer::TestClock(
+                self.require_test()
+                    .and_then(|()| self.engine.test_clock(step)),
+            ),
             Op::TestMatches { path, comparison } => {
                 return Ok(Answer::TestMatches(
                     self.require_test()
@@ -489,8 +506,12 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             }
             Op::TestFailures => return Ok(Answer::TestFailures(self.test_failures())),
             Op::Screen => Answer::Screen(self.engine.screen()),
+            Op::ImageNodes => {
+                return Ok(Answer::ImageNodes(self.engine.read_engine().image_nodes()))
+            }
             Op::Layout(measures) => Answer::Layout(self.layout(&measures)),
             Op::Named(name) => Answer::Named(self.engine.named(&name)),
+            Op::TestName(target) => return Ok(Answer::TestName(self.test_name(&target))),
             Op::TestFocus(target) => return Ok(Answer::TestFocus(self.test_focus(&target))),
             Op::DragOffer(target) => return Ok(Answer::DragOffer(self.drag_formats(&target))),
             Op::Show(target) => return Ok(Answer::Shown(self.show(target))),
@@ -506,15 +527,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 Ok(secure) => Answer::Typed(secure),
                 Err(verdict) => Answer::Verdict(verdict),
             },
-            Op::Resize(viewport) => {
-                let (verdict, arrival) = self.engine.resize_recorded(viewport, None);
-                self.absorb(None);
-                if verdict == Verdict::Accepted {
-                    let record = Between::Resize(Resize(viewport), arrival);
-                    self.between.push((self.journal.len(), record));
-                }
-                return Ok(Answer::Verdict(verdict));
-            }
+            Op::Resize(_) => return Ok(self.resize(op)),
             Op::Refuse(shown) => Answer::Verdict(self.engine.refuse(shown)),
             Op::Acknowledge(shown) => Answer::Verdict(self.engine.acknowledge(shown)),
             Op::Run => Answer::Verdict(self.engine.run()),
@@ -551,6 +564,8 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 )
             }
             Op::Turns(from) => Answer::Turns(self.engine.turns(from)),
+            Op::Progress => Answer::Progress(self.progress()),
+            Op::Effects { from, reply } => self.effects(from, reply),
             Op::Outstanding => Answer::Work(self.books.outstanding()),
             Op::Reopen(id) => return self.reopen(&id),
             Op::Record(range) => return self.record(&range).map(Answer::Record),
@@ -568,7 +583,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             | Op::StartOpen { .. }
             | Op::WaitHandle { .. }
             | Op::Handles
-            | Op::StartVerify { .. }
+            | Op::StartVerify(_)
             | Op::Close
             | Op::Host { .. }
             | Op::ReopenHost { .. }
@@ -580,12 +595,10 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 unreachable!("the session's loop answers these")
             }
         };
-        match &answer {
-            Answer::Revision(Ok(Some(r))) => self.seen.engine = r.header.revision,
-            Answer::Verdict(Verdict::Accepted) => {
-                if let Some(Acknowledge(shown)) = &host {
-                    self.seen.presented = shown.revision;
-                }
+        match (&answer, &host) {
+            (Answer::Revision(Ok(Some(r))), _) => self.seen.engine = r.header.revision,
+            (Answer::Verdict(Verdict::Accepted), Some(Acknowledge(shown))) => {
+                self.seen.presented = shown.revision;
             }
             _ => {}
         }
@@ -742,7 +755,9 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         let generation = self.restore_generation;
         #[cfg(not(test))]
         let generation = None;
-        let (released, cancelled, calls) = self.books.take(&mut self.engine, generation);
+        let work = self.test_work.as_mut().unwrap_or(&mut self.work);
+        let sinks = Some((work, &mut self.cancelled, &mut self.asked));
+        self.books.take(&mut self.engine, generation, sinks);
         let turns = self.engine.turns(self.turns());
         let moved = !turns.is_empty();
         for turn in turns {
@@ -769,37 +784,27 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             self.mounts.push(Default::default());
         }
         // The scene after the request: what changed is the last turn's.
-        if moved {
-            let now = self.scene();
-            let before = std::mem::replace(&mut self.shown, now);
-            if let Some(last) = self.mounts.last_mut() {
-                *last = delta(&before, &self.shown);
-            }
+        if let Some(last) = moved.then(|| self.mounts.last_mut()).flatten() {
+            let before = std::mem::replace(&mut self.shown, Self::scene_of(&self.engine));
+            *last = delta(&before, &self.shown);
         }
-        self.test_work
-            .as_mut()
-            .unwrap_or(&mut self.work)
-            .extend(released);
-        self.cancelled.extend(cancelled);
-        self.asked.extend(calls);
     }
-    /// The identity of every node of the engine's scene.
-    fn scene(&self) -> BTreeSet<MountKey> {
-        Self::scene_of(&self.engine)
-    }
-
-    fn scene_of(engine: &E) -> BTreeSet<MountKey> {
-        if let Some(plain) = engine.plain_mounts() {
-            return plain
+    /// The identity of every node of the engine's scene, sorted and deduplicated.
+    fn scene_of(engine: &E) -> Vec<MountKey> {
+        let mut out: Vec<_> = match engine.plain_mounts() {
+            Some(p) => p
                 .into_iter()
-                .map(|(site, keys)| MountKey::new(site, None, keys))
-                .collect();
-        }
-        engine
-            .scene()
-            .into_iter()
-            .map(|m| MountKey::new(m.site, m.use_id, m.keys.unwrap_or_default()))
-            .collect()
+                .map(|(s, k)| MountKey::new(s, None, k))
+                .collect(),
+            None => engine
+                .scene()
+                .into_iter()
+                .map(|m| MountKey::new(m.site, m.use_id, m.keys.unwrap_or_default()))
+                .collect(),
+        };
+        out.sort_unstable();
+        out.dedup();
+        out
     }
     /// The calls released since the last take, for the carrier.
     pub fn take_asked(&mut self) -> Vec<Asked> {
@@ -822,9 +827,9 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             })
             .collect()
     }
-    /// Whether a call is released and not answered or cancelled.
-    pub fn calling(&self) -> bool {
-        self.books.outstanding.iter().any(|t| self.books.is_call(t))
+    /// Only a test inspecting the initial screen may read through outstanding calls.
+    pub fn waiting_for_calls(&self) -> bool {
+        self.deferred.is_none() && self.books.outstanding.iter().any(|t| self.books.is_call(t))
     }
     /// Deliver only to the verified release the carrier was asked for.
     pub fn called(&mut self, epoch: u64, ticket: Ticket, reply: Reply) -> bool {
@@ -848,6 +853,10 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             }
             return false;
         }
+        if let Some(pending) = &mut self.deferred {
+            pending.push((seen.capability.clone(), reply));
+            return false;
+        }
         self.land(ticket, capability.clone(), reply);
         true
     }
@@ -858,41 +867,41 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
     }
     /// Every call released, by ticket, with how it settled, read from the journal.
     fn calls(&self) -> Vec<api::Called> {
-        if !self.books.held.keys().any(|t| self.books.is_call(t)) {
+        if !self.books.held.values().any(|(_, s)| s.method == CALL) {
             return vec![];
         }
         let turns = self.engine.turns(0);
-        let calls = self
+        let called = self
             .books
             .held
             .iter()
-            .filter(|(t, _)| self.books.is_call(t));
-        let called = calls.map(|(t, (_, seen))| {
-            let delivered = self.journal.iter().enumerate().find_map(|(i, e)| match e {
-                Entry::Deliver(d, Some(reply)) if d == t => Some((turns.get(i), reply)),
-                _ => None,
-            });
-            let refused = |turn: &exact_engine_api::Turn| {
-                let detail = self.engine.detail(turn.index).and_then(|d| d.refusal);
-                format!("refused: {}", detail.unwrap_or(turn.verdict.fix().into()))
-            };
-            let settled = match delivered {
-                _ if self.books.outstanding.contains(t) => "outstanding".into(),
-                None => "cancelled".into(),
-                Some((Some(turn), _)) if turn.verdict != Verdict::Accepted => refused(turn),
-                Some((_, Reply::Called(Err(CallFailure { message, .. })))) => {
-                    format!("failed: {message}")
+            .filter(|(_, (_, s))| s.method == CALL)
+            .map(|(t, (_, seen))| {
+                let delivered = self.journal.iter().enumerate().find_map(|(i, e)| match e {
+                    Entry::Deliver(d, Some(reply)) if d == t => Some((turns.get(i), reply)),
+                    _ => None,
+                });
+                let refused = |turn: &exact_engine_api::Turn| {
+                    let detail = self.engine.detail(turn.index).and_then(|d| d.refusal);
+                    format!("refused: {}", detail.unwrap_or(turn.verdict.fix().into()))
+                };
+                let settled = match delivered {
+                    _ if self.books.outstanding.contains(t) => "outstanding".into(),
+                    None => "cancelled".into(),
+                    Some((Some(turn), _)) if turn.verdict != Verdict::Accepted => refused(turn),
+                    Some((_, Reply::Called(Err(CallFailure { message, .. })))) => {
+                        format!("failed: {message}")
+                    }
+                    Some(_) => "answered".into(),
+                };
+                api::Called {
+                    ticket: *t,
+                    target: seen.target.clone(),
+                    source: seen.url.clone(),
+                    args: exact_engine_carrier::args_json(&seen.body),
+                    settled,
                 }
-                Some(_) => "answered".into(),
-            };
-            api::Called {
-                ticket: *t,
-                target: seen.target.clone(),
-                source: seen.url.clone(),
-                args: exact_engine_carrier::args_json(&seen.body),
-                settled,
-            }
-        });
+            });
         #[cfg(test)]
         if self.seed == Some(crate::calls_tests::Seed::SharesTicket) {
             let mut one = BTreeMap::new();
@@ -920,56 +929,58 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         cursor: usize,
         restore: Option<&str>,
     ) -> Result<Answer, Refused> {
+        let edits = |op: &Op| {
+            matches!(
+                op,
+                Op::Sync(_)
+                    | Op::SetStyle { .. }
+                    | Op::Studio {
+                        op: exact_studio::api::Op::Edit { .. },
+                        ..
+                    }
+            )
+        };
+        if !self.between.iter().filter_map(|(_, r)| r.call()).any(edits) {
+            return self.rebuild_with_session(n, cursor, restore, None, None);
+        }
         let not = |message: String| Refused::new(Code::NotReproduced, message);
         let outside = "the session's edits changed its app, and a session outside the app's `.exact` directory keeps no copy of it";
         let source = self.app.as_ref().map(|app| app.join("app.contract"));
+        let kept = self
+            .kept
+            .clone()
+            .map(|(opened, written)| TrackedFile::UnchangedOutside { opened, written });
         let kinds = [
-            (
-                false,
-                self.design.clone(),
-                self.kept
-                    .clone()
-                    .map(|(opened, written)| TrackedFile::UnchangedOutside { opened, written }),
-            ),
+            (false, self.design.clone(), kept),
             (true, source, self.source.clone()),
         ];
         // Each file an edit wrote: as opened, as last written, and as the replay starts.
         let mut files = vec![];
         for (typed, path, kept) in kinds {
-            let edits = |op: &Op| {
-                matches!(
-                    op,
-                    Op::Sync(_)
-                        | Op::SetStyle { .. }
-                        | Op::Studio {
-                            op: exact_studio::api::Op::Edit { .. },
-                            ..
-                        }
-                )
-            };
-            let kind = |op: &Op| typed == matches!(op, Op::SetStyle { .. });
             if !self
                 .between
                 .iter()
-                .filter_map(|(_, record)| record.call())
-                .any(|op| edits(op) && kind(op))
+                .filter_map(|(_, r)| r.call())
+                .any(|op| edits(op) && typed == matches!(op, Op::SetStyle { .. }))
             {
                 continue;
             }
             let Some(path) = path else {
                 return Err(not(outside.into()));
             };
+            let changed = || {
+                let display = path.display();
+                not(format!(
+                    "{display} changed outside the session since its last edit"
+                ))
+            };
             let (opened, written) = match kept {
                 None => return Err(not(outside.into())),
-                Some(TrackedFile::ExternallyChanged) => {
-                    let since = "changed outside the session since its last edit";
-                    return Err(not(format!("{} {since}", path.display())));
-                }
+                Some(TrackedFile::ExternallyChanged) => return Err(changed()),
                 Some(TrackedFile::UnchangedOutside { opened, written }) => (opened, written),
             };
             if std::fs::read(&path).ok().as_ref() != Some(&written) {
-                let since = "changed outside the session since its last edit";
-                return Err(not(format!("{} {since}", path.display())));
+                return Err(changed());
             }
             let at = if typed {
                 self.source_at(&opened, cursor).map_err(not)?
@@ -983,7 +994,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         for (_, path, _, _, at) in &files {
             write(path, at)?;
         }
-        let rebuilt = self.rebuild(n, cursor, restore, None);
+        let rebuilt = self.rebuild_with_session(n, cursor, restore, None, None);
         for (typed, path, opened, written, _) in files {
             if rebuilt.is_err() {
                 write(&path, &written)?;
@@ -1013,19 +1024,24 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         Ok(())
     }
 
-    /// The journal's turns and between-turn calls checkpoint `id` names, if it is on it.
     fn located(&self, id: &str) -> Result<(usize, usize, usize), Refused> {
         self.located_selection(id).ok_or_else(|| {
-            let message = format!("no checkpoint {id} on this session's journal");
-            Refused::new(Code::UnknownCheckpoint, message)
+            Refused::new(
+                Code::UnknownCheckpoint,
+                format!("no checkpoint {id} on this session's journal"),
+            )
         })
     }
-
     fn located_selection(&self, id: &str) -> Option<(usize, usize, usize)> {
-        let (count, _) = api::parse_checkpoint(id)?;
+        let (count, target) = api::parse_checkpoint(id)?;
+        if api::checkpoint(count, target) != id {
+            return None;
+        }
         // Only board operations and selections add to the moved turn count.
         // Refusals can share that count, so keep every matching prefix.
-        let extra = self.boards(self.between.len()) + self.selection.len() as u64;
+        let n_all = self.journal.len();
+        let boards = self.checkpoint_parts(n_all, self.between.len()).0 - self.digests[n_all].0;
+        let extra = boards + self.selection.len() as u64;
         let first = self
             .digests
             .partition_point(|&(moved, _)| moved < count.saturating_sub(extra));
@@ -1034,27 +1050,29 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             // Presentation resets preserve the checkpoint id. Include the latest
             // matching reset so replay can reproduce turns before the next take.
             let last = self.between.partition_point(|(at, _)| *at <= n);
-            (0..=last).rev().find_map(|cursor| {
-                let base = self.checkpoint_parts(n, cursor);
-                let selected = usize::try_from(count.checked_sub(base.0)?).ok()?;
-                (self.selection.includes((n, cursor), selected)
-                    && self.selection.checkpoint(base, selected) == id)
-                    .then_some((n, cursor, selected))
-            })
+            let (mut moved, mut digest) = self.digests[n];
+            let mut found = None;
+            for cursor in 0..=last {
+                if cursor > 0 {
+                    step_between(&mut moved, &mut digest, &self.between[cursor - 1]);
+                }
+                let Some(selected) = count.checked_sub(moved) else {
+                    break;
+                };
+                let Ok(selected) = usize::try_from(selected) else {
+                    continue;
+                };
+                if self.selection.includes((n, cursor), selected)
+                    && self.selection.digest(digest, selected) == target
+                {
+                    found = Some((n, cursor, selected));
+                }
+            }
+            found
         })
     }
     /// Replay to turn `n` and between-turn call `cursor`, from the app the engine's maker
     /// reads, and take the result if it reproduces the journal.
-    fn rebuild(
-        &mut self,
-        n: usize,
-        cursor: usize,
-        restore: Option<&str>,
-        commit: Option<(crate::edit::Staged, bool)>,
-    ) -> Result<Answer, Refused> {
-        self.rebuild_with_session(n, cursor, restore, commit, None)
-    }
-
     pub(super) fn rebuild_with_session(
         &mut self,
         n: usize,
@@ -1093,11 +1111,11 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 old.map(|h| &h.1)
             )));
         }
-        let url = prefix.last().map_or(String::new(), |t| t.url.clone());
-        if fresh.url() != url {
+        let url = prefix.last().map_or("", |t| t.url.as_str());
+        let fresh_url = fresh.url();
+        if fresh_url != url {
             return Err(not(format!(
-                "the replay ends at {}, not {url}{changed}",
-                fresh.url()
+                "the replay ends at {fresh_url}, not {url}{changed}"
             )));
         }
         let board = commit
@@ -1153,15 +1171,16 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         }
         let reset = fresh.finish_journal_replay();
         if reset {
-            seen.presented = 0;
+            seen = Revisions::default();
         }
         (self.engine, self.books) = (fresh, books);
         self.state_schema = None;
         // Mounts are cited by the rebuilt plan's sites and uses, which a source change renumbers.
         self.mounts = mounts;
-        self.shown = self.scene();
+        self.shown = Self::scene_of(&self.engine);
         self.journal.truncate(n);
         self.between.truncate(cursor);
+        self.between_cache.set(None);
         if reset {
             self.between.push((n, Between::ResetPresentation));
         }
@@ -1169,6 +1188,8 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         self.authored = self.app.as_deref().map(crate::authored::Sources::read);
         self.digests.truncate(n + 1);
         self.revisions.truncate(n);
+        shrink!(self.journal, self.between, self.source_shifts);
+        shrink!(self.digests, self.revisions);
         self.seen = seen;
         (self.work, self.cancelled) = (self.books.outstanding(), vec![]);
         #[cfg(test)]
@@ -1176,7 +1197,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             let calls = self.books.held.keys().filter(|t| self.books.is_call(t));
             self.asked = calls.copied().collect();
         }
-        Ok(Answer::Url(self.engine.url()))
+        Ok(Answer::Url(fresh_url))
     }
     fn replay(
         &self,
@@ -1187,24 +1208,20 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         mut compile_session: Option<&mut contract::CompileSession>,
     ) -> Result<(E, Books<E::Capability>, Revisions, Vec<Mounts>), String> {
         #[cfg(test)]
-        let cursor = if self.ignore_cursor {
-            self.between.len()
-        } else {
-            cursor
-        };
+        let cursor = self
+            .ignore_cursor
+            .then_some(self.between.len())
+            .unwrap_or(cursor);
         #[cfg(test)]
         if let Some(hook) = &self.before_replay {
             hook();
         }
-        let made = match (compile_session.as_deref_mut(), self.app.as_deref()) {
-            (Some(session), Some(app)) => self.engine.from_session(session, app),
-            _ => None,
-        };
+        let made = compile_session
+            .as_deref_mut()
+            .zip(self.app.as_deref())
+            .and_then(|(session, app)| self.engine.from_session(session, app));
         let (mut engine, mut books, mut seen) = (
-            match made {
-                Some(res) => res?,
-                None => (self.make)()?,
-            },
+            made.unwrap_or_else(&self.make)?,
             Books::new(),
             Revisions::default(),
         );
@@ -1212,13 +1229,15 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
             engine.restore_scene_generation(generation);
         }
         let (mut taken, mut applied) = (None::<exact_engine_api::Acknowledgement>, None);
-        let (mut mounts, mut shown) = (Vec::with_capacity(n), BTreeSet::new());
+        let (mut mounts, mut shown, mut b_idx) = (Vec::with_capacity(n), Vec::new(), 0);
         for i in 0..=n {
-            for (_, record) in self.between[..cursor].iter().filter(|(at, _)| *at == i) {
+            while b_idx < cursor && self.between[b_idx].0 == i {
+                let record = &self.between[b_idx].1;
+                b_idx += 1;
                 let Some(op) = record.call() else {
                     if engine.finish_journal_replay() {
                         (taken, applied) = (None, None);
-                        seen.presented = 0;
+                        seen = Revisions::default();
                     }
                     continue;
                 };
@@ -1234,22 +1253,28 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                             ));
                         }
                     }
-                    Op::Resize(v) => {
+                    Op::TestPreference { name, value } => {
+                        let verdict = engine.test_preference(name, value);
+                        if !matches!(verdict, Verdict::Accepted | Verdict::Idle) {
+                            return Err(format!(
+                                "preference {name} before turn {i} replays as {verdict:?}"
+                            ));
+                        }
+                    }
+                    Op::Resize(_) | Op::TestViewport(..) => {
                         let Between::Resize(_, arrival) = record else {
                             unreachable!("a viewport record")
                         };
-                        let (verdict, _) = engine.resize_recorded(*v, *arrival);
+                        let (verdict, _) = between::resize(&mut engine, op, *arrival);
                         if verdict != Verdict::Accepted {
                             return Err(format!("resize before turn {i} replays as {verdict:?}"));
                         }
                     }
                     Op::Refuse(recorded) => {
-                        if let Some(stamp) =
-                            taken.filter(|stamp| stamp.revision == recorded.revision)
-                        {
-                            if engine.refuse(stamp) == Verdict::Accepted {
-                                taken = None;
-                            }
+                        if taken.is_some_and(|s| {
+                            s.revision == recorded.revision && engine.refuse(s) == Verdict::Accepted
+                        }) {
+                            taken = None;
                         }
                     }
                     Op::Acknowledge(recorded) => {
@@ -1275,7 +1300,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                         {
                             if let Some(res) = engine.replay_design_token(session, name, value) {
                                 res.map_err(|v| format!("an edit replays as {v:?}"))?;
-                                books.take(&mut engine, None);
+                                books.take(&mut engine, None, None);
                                 continue;
                             }
                         }
@@ -1285,9 +1310,9 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                     }
                     // An edit candidate already includes the accepted source and design.
                     Op::Sync(_) | Op::SetStyle { .. } | Op::Studio { .. } => {}
-                    _ => unreachable!("only presentation operations and edits are recorded"),
+                    _ => unreachable!("only host operations and edits are recorded"),
                 }
-                books.take(&mut engine, None);
+                books.take(&mut engine, None, None);
             }
             if i == n {
                 break;
@@ -1327,7 +1352,7 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                     return Err(format!("turn {i}'s input was not recorded"));
                 }
             }
-            books.take(&mut engine, None);
+            books.take(&mut engine, None, None);
             mounts.push(match self.mounts.get(i) {
                 Some((.., true)) => {
                     let before = std::mem::replace(&mut shown, Self::scene_of(&engine));
@@ -1342,14 +1367,11 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         &mut self,
         read: &exact_session_host::StateRead,
     ) -> Result<(), String> {
-        if self.state_schema.is_none() {
-            self.state_schema = Some(self.engine.state_schema()?);
-        }
-        read.check_schema(
-            self.state_schema
-                .as_deref()
-                .expect("the running schema was just read"),
-        )
+        let schema = match &self.state_schema {
+            Some(s) => s,
+            None => self.state_schema.insert(self.engine.state_schema()?),
+        };
+        read.check_schema(schema)
     }
 
     fn read_state(&mut self, read: &exact_session_host::StateRead) -> Result<Vec<String>, String> {
@@ -1360,6 +1382,10 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
     /// Whether a wait's condition holds: what satisfied it, or the last value seen.
     pub fn holds(&mut self, until: &Until) -> Result<String, String> {
         let seen = match until {
+            Until::TestData if self.waiting_for_calls() => {
+                return Err("app calls outstanding".into())
+            }
+            Until::TestData => return Ok("app calls settled".into()),
             Until::TestState { path, expected } => return self.test_state_holds(path, expected),
             Until::State { read, .. } => {
                 return crate::condition::evaluate(until, self.read_state(read));
@@ -1378,19 +1404,12 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                             h.generation,
                         );
                         self.seen.engine = h.revision;
-                        let between = |op| Between::Call {
-                            op,
-                            edit: None,
-                            source: None,
-                        };
-                        self.between
-                            .push((self.journal.len(), between(Op::TakeRevision)));
+                        self.journal_call(Op::TakeRevision);
                         if self.engine.acknowledge(ack) != Verdict::Accepted {
                             return Err("presentation acknowledgement refused".into());
                         }
                         self.seen.presented = h.revision;
-                        self.between
-                            .push((self.journal.len(), between(Op::Acknowledge(ack))));
+                        self.journal_call(Op::Acknowledge(ack));
                     }
                 }
                 return crate::condition::presented(
@@ -1412,10 +1431,9 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
                 };
             }
             Until::Shows { test_id, .. } => {
-                let find = Question::Find {
+                match self.engine.sync(Question::Find {
                     test_id: test_id.clone(),
-                };
-                match self.engine.sync(find) {
+                }) {
                     Ok(Answered::Node(Some(node))) => self.engine.sync(Question::Text { node }),
                     Ok(_) => Err(Verdict::AppRefused),
                     Err(verdict) => Err(verdict),
@@ -1464,21 +1482,8 @@ impl<E: Carries + crate::Resolved + crate::Provenance> State<E> {
         if property == "row_gap" {
             // A length is read from the scene laid out at the viewport the engine stands at,
             // which nothing else lays out until a client takes a revision.
-            let valid = |v: &Viewport| {
-                [v.width, v.height, v.font]
-                    .iter()
-                    .all(|n| n.is_finite() && *n > 0.)
-            };
-            let resized = self
-                .between
-                .iter()
-                .rev()
-                .find_map(|(_, record)| match record.call() {
-                    Some(Op::Resize(v)) if valid(v) => Some(*v),
-                    _ => None,
-                });
-            self.engine
-                .resize(resized.unwrap_or(exact_engine_api::DEFAULT_VIEWPORT));
+            let viewport = self.engine.read_engine().viewport_sample().viewport();
+            self.engine.resize(viewport);
         }
         let refused = |e: String| Refused::new(Code::Malformed, format!("the scene: {e}"));
         let scene = self.engine.resolved().map_err(refused)?;

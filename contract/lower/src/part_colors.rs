@@ -1,36 +1,25 @@
-//! Authored browser selection and scrollbar colors use the same literal and Forma
-//! color grammar as a foreground or background.
+//! Browser parts use the same literal colors and Forma tokens as the element.
 
 use crate::{err, LowerError, Lowerer};
 use contract_syntax::{Attr, Expr};
 use contract_types::{Scope, Ty};
 use exact_kernel_style::StyleId;
 
-/// The authored declaration, reserved plan dataset key and CSS property.
-pub const COLORS: &[(&str, &str, &str)] = &[
-    ("::selection color", "exact-selection-color", "color"),
-    (
-        "::selection background-color",
-        "exact-selection-background",
-        "background-color",
-    ),
-    (
-        "scrollbar-color",
-        "exact-scrollbar-color",
-        "scrollbar-color",
-    ),
+/// Part declarations and their reserved plan dataset keys.
+const COLORS: &[(&str, &str)] = &[
+    ("::selection color", "exact-selection-color"),
+    ("::selection background-color", "exact-selection-background"),
+    ("::backdrop background-color", "exact-backdrop-color"),
+    ("scrollbar-color", "exact-scrollbar-color"),
 ];
 
-pub(crate) fn declaration(name: &str) -> Option<(&'static str, &'static str)> {
-    COLORS
-        .iter()
-        .find(|row| row.0 == name)
-        .map(|row| (row.1, row.2))
+pub(crate) fn key(name: &str) -> Option<&'static str> {
+    COLORS.iter().find(|row| row.0 == name).map(|row| row.1)
 }
 
-/// CSS property painted by this reserved dataset key.
+/// Part-qualified property painted by this reserved dataset key.
 pub fn property(key: &str) -> Option<&'static str> {
-    COLORS.iter().find(|row| row.1 == key).map(|row| row.2)
+    COLORS.iter().find(|row| row.1 == key).map(|row| row.0)
 }
 
 /// An empty pair restores the platform scrollbar colors.
@@ -50,12 +39,7 @@ pub fn components<'a>(property: &str, value: &'a str) -> Result<Vec<&'a str>, &'
 }
 
 impl Lowerer<'_> {
-    pub(crate) fn check_part_colors(
-        &self,
-        property: &str,
-        attr: &Attr,
-        scope: &Scope,
-    ) -> Result<(), LowerError> {
+    pub(crate) fn check_part_colors(&self, attr: &Attr, scope: &Scope) -> Result<(), LowerError> {
         let Expr::Str(value, span) = &attr.value else {
             return err(
                 "lower-attr-value",
@@ -63,7 +47,10 @@ impl Lowerer<'_> {
                 attr.span,
             );
         };
-        for color in components(property, value).map_err(|message| LowerError {
+        if attr.name.starts_with("::backdrop ") {
+            return self.check_style(attr, &[StyleId::BackgroundColor], &Ty::String, &[], scope);
+        }
+        for color in components(&attr.name, value).map_err(|message| LowerError {
             id: "lower-attr-value",
             message: message.into(),
             span: attr.span,

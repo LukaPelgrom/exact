@@ -1,3 +1,6 @@
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {tool} from '../../../tools/browser/paths.mjs';
 
@@ -7,7 +10,36 @@ export function webPublisher(configured) {
   return configured ?? tool(root, 'exact', ['--locked', '-p', 'exact-cli', '--bin', 'exact']);
 }
 
+export function publishGestures() {
+  const publisher = webPublisher(process.env.EXACT_WEB_PUBLISHER);
+  const dir = mkdtempSync(join(tmpdir(), 'exact-gestures-'));
+  const out = join(dir, 'dist');
+  try {
+    const build = Bun.spawnSync(
+      [publisher, '--static-web', 'build', 'apps/apple-gestures', '--out', out, '--json'],
+      {cwd: root, stdout: 'pipe', stderr: 'pipe'},
+    );
+    if (build.exitCode !== 0 || JSON.parse(build.stdout.toString()).verdict !== 'pass') {
+      throw new Error(build.stdout.toString() + build.stderr.toString());
+    }
+    return {
+      wasmBytes: readFileSync(join(out, 'motion.wasm')),
+      moduleText: readFileSync(join(out, 'exact-motion.mjs'), 'utf8'),
+      html: readFileSync(join(out, 'index.html'), 'utf8'),
+    };
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
+  }
+}
+
 export const fixtureDeadlineMs = 20000;
+
+// The pinned Chromium can evict a page as soon as it freezes under critical
+// memory pressure. Reserve one entry and verify persisted pageshow in the test.
+export const frozenDocument = {
+  needs: ['bfcache'],
+  args: ['--enable-features=BFCachePerformanceManagerPolicy:foreground_cache_size_on_critical_pressure/1/background_cache_size_on_critical_pressure/1'],
+};
 
 // Observe the fixture's own signal under one host deadline. Navigation may
 // destroy an execution context; no promise is held inside a departing page.

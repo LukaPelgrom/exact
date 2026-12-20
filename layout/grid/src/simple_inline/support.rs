@@ -14,45 +14,45 @@ pub(super) enum ColPlace {
     Definite(usize, usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
+pub(super) enum ItemNat {
+    #[default]
+    Unmeasured,
+    Childless {
+        padding: LayoutSides,
+        baseline: Option<LayoutUnit>,
+    },
+    Container {
+        overflow: LayoutRect,
+        baselines: Baselines,
+        probe_avail_x: Available,
+        probe_fixed_x: Option<(LayoutUnit, Definite)>,
+        probe_percent_x: Option<LayoutUnit>,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct PlacedGridItem {
     pub(super) node: NodeKey,
-    pub(super) row: usize,
-    pub(super) col_start: usize,
-    pub(super) col_end: usize,
+    pub(super) row: u16,
+    pub(super) col_start: u8,
+    pub(super) col_end: u8,
     pub(super) has_kids: bool,
     pub(super) is_leaf: bool,
-    pub(super) natural_reusable: bool,
-    pub(super) display: Display,
-    /// Natural border-box size measured in Pass 2 (for leaves / empty boxes / prebuilt containers).
-    pub(super) nat_size: [LayoutUnit; 2],
-    pub(super) nat_padding: LayoutSides,
-    pub(super) nat_baseline: Option<LayoutUnit>,
-    pub(super) nat_overflow: LayoutRect,
-    pub(super) nat_baselines: Baselines,
-    pub(super) nat_proof: HeightProof,
-    /// Probe space saved from Pass 2 for `try_reuse_row_measured`.
-    pub(super) probe_avail_x: Available,
-    pub(super) probe_fixed_x: Option<(LayoutUnit, Definite)>,
-    pub(super) probe_percent_x: Option<LayoutUnit>,
-    pub(super) probe_fit_inline: bool,
-    pub(super) obs_serial: u64,
     pub(super) obs_reused_prev: bool,
+    pub(super) nat_size: [LayoutUnit; 2],
+    pub(super) nat_proof: HeightProof,
+    pub(super) nat: ItemNat,
+    pub(super) obs_serial: u64,
 }
 
 /// Releases any speculatively built child container fragments if the fast path bails out.
 pub(super) struct PrebuiltGuard<'a> {
-    arena: &'a FragmentArena,
-    pub(super) ids: Vec<Option<FragmentId>>,
+    pub(super) arena: &'a FragmentArena,
+    pub(super) ids: &'a mut [Option<FragmentId>],
 }
 
 impl<'a> PrebuiltGuard<'a> {
-    pub(super) fn new(arena: &'a FragmentArena, len: usize) -> Self {
-        Self {
-            arena,
-            ids: vec![None; len],
-        }
-    }
     #[inline]
     pub(super) fn set(&mut self, idx: usize, id: FragmentId) {
         if let Some(old) = self.ids[idx].replace(id) {
@@ -67,7 +67,7 @@ impl<'a> PrebuiltGuard<'a> {
 
 impl Drop for PrebuiltGuard<'_> {
     fn drop(&mut self) {
-        for slot in &mut self.ids {
+        for slot in self.ids.iter_mut() {
             if let Some(id) = slot.take() {
                 self.arena.release(id);
             }
@@ -82,14 +82,19 @@ pub(crate) struct ChildFragments {
     pub(crate) root: Option<FragmentId>,
 }
 
+pub(crate) fn retire_fragments(arena: &FragmentArena, ids: Vec<FragmentId>) {
+    if !ids.is_empty() {
+        let held = arena.clone();
+        arena.retire_values(ids.into_iter().map(move |id| held.release(id)));
+    }
+}
+
 impl Drop for ChildFragments {
     fn drop(&mut self) {
         if let Some(arena) = &self.arena {
             // A frame that ends before its release phase: the arena takes its
             // references, one a step.
-            let held = arena.clone();
-            let retained = core::mem::take(&mut self.retained).into_iter();
-            arena.retire_values(retained.map(move |id| held.release(id)));
+            retire_fragments(arena, core::mem::take(&mut self.retained));
             if let Some(id) = self.root.take() {
                 arena.release(id);
             }
@@ -112,33 +117,19 @@ pub(crate) fn prepare_grid_frame_for_pool(f: &mut GridFrame) -> bool {
     f.axes = [None, None];
     f.refs.arena = None;
     f.children = ChildList::default();
-    f.baselines.shared[0].clear();
-    f.baselines.shared[1].clear();
-    f.baselines.shared_last[0].clear();
-    f.baselines.shared_last[1].clear();
-    f.inline_contributions.clear();
-    if f.inline_contributions.capacity() > 64 {
-        f.inline_contributions.shrink_to(64);
+    f.baselines = Default::default();
+    let keep = if f.laid_out.len() <= 16 { 16 } else { 64 };
+    fn trim<T>(v: &mut Vec<T>, keep: usize) {
+        v.clear();
+        v.shrink_to(keep);
     }
-    f.laid_out.clear();
-    if f.laid_out.capacity() > 64 {
-        f.laid_out.shrink_to(64);
-    }
-    f.row_measured.clear();
-    if f.row_measured.capacity() > 64 {
-        f.row_measured.shrink_to(64);
-    }
-    f.out_of_flow.clear();
-    if f.out_of_flow.capacity() > 64 {
-        f.out_of_flow.shrink_to(64);
-    }
+    trim(&mut f.inline_contributions, keep);
+    trim(&mut f.laid_out, keep);
+    trim(&mut f.row_measured, keep);
+    trim(&mut f.out_of_flow, 16);
     f.positioned.clear();
-    if f.positioned.capacity() > 64 {
-        f.positioned.shrink_to(64);
-    }
-    if f.refs.retained.capacity() > 64 {
-        f.refs.retained.shrink_to(64);
-    }
+    f.positioned.shrink_to(16);
+    trim(&mut f.refs.retained, keep);
     true
 }
 
@@ -154,13 +145,385 @@ pub(crate) fn recycle_grid_frame(f: &mut GridFrame, kind: &QuestionKind) -> bool
     f.repeated_for_intrinsic = false;
     f.index = 0;
     f.laid_out_held_from = 0;
-    f.baselines.first = None;
-    f.baselines.last = None;
     f.overflow = LayoutRect::default();
     f.scroll_content = None;
     f.measured_block = true;
     f.lanes = None;
     true
+}
+
+#[inline]
+pub(super) fn step_sparse_place(
+    place: ColPlace,
+    ncols: usize,
+    cur_row: &mut usize,
+    cur_col: &mut usize,
+) -> (usize, usize, usize) {
+    let (c0, c1) = match place {
+        ColPlace::Auto(span) => {
+            if *cur_col + span > ncols {
+                *cur_row += 1;
+                *cur_col = 0;
+            }
+            (*cur_col, *cur_col + span)
+        }
+        ColPlace::Definite(s0, s1) => {
+            if s0 < *cur_col {
+                *cur_row += 1;
+            }
+            (s0, s1)
+        }
+    };
+    let r = *cur_row;
+    *cur_col = c1;
+    if *cur_col == ncols {
+        *cur_row += 1;
+        *cur_col = 0;
+    }
+    (r, c0, c1)
+}
+
+pub(super) fn init_simple_cols(
+    columns: &[GridTrackSize],
+    basis_x: LayoutUnit,
+    calc: &CalcTable,
+    out: &mut [crate::tracks::Track],
+) -> Option<(bool, bool)> {
+    use crate::tracks::{Breadth, Track};
+    let ncols = columns.len();
+    let (mut any_auto_min, mut any_auto) = (false, false);
+    for (c, spec) in columns.iter().enumerate() {
+        let (tr, cyclic) =
+            Track::new(c as i64, (ncols, Some(spec)), &[], Some(basis_x), calc).ok()?;
+        let ok = !cyclic
+            && ((matches!(tr.min, Breadth::Fixed(_))
+                && matches!(tr.max, Breadth::Fixed(_) | Breadth::Flex(_)))
+                || (tr.min == Breadth::Auto && matches!(tr.max, Breadth::Flex(_) | Breadth::Auto)));
+        if !ok {
+            return None;
+        }
+        any_auto_min |= tr.min == Breadth::Auto && matches!(tr.max, Breadth::Flex(_));
+        any_auto |= tr.min == Breadth::Auto && tr.max == Breadth::Auto;
+        out[c] = tr;
+    }
+    Some((any_auto_min, any_auto))
+}
+
+#[inline]
+pub(super) fn signed_h_margin(cs: &BoxStyle, calc: &CalcTable) -> Option<LayoutUnit> {
+    if all_zero_edges(&cs.margin) {
+        Some(LayoutUnit::ZERO)
+    } else {
+        let mv = resolve_signed_edges(&cs.margin, None, calc).ok()?;
+        Some(mv[3] + mv[1])
+    }
+}
+
+#[inline]
+pub(super) fn auto_col_h_margin(cs: &BoxStyle, calc: &CalcTable) -> Option<LayoutUnit> {
+    if cs.aspect_ratio.is_some()
+        || cs.size[0].reads_basis(calc)
+        || cs.min_size[0].reads_basis(calc)
+        || cs.max_size[0].reads_basis(calc)
+        || cs.padding.iter().any(|p| p.reads_basis(calc))
+        || cs
+            .margin
+            .iter()
+            .any(|m| *m == LengthValue::Auto || m.reads_basis(calc))
+    {
+        return None;
+    }
+    signed_h_margin(cs, calc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_auto_min_col(
+    tree: &dyn LayoutTree,
+    ch: NodeKey,
+    c0: usize,
+    c1: usize,
+    cols: &[crate::tracks::Track],
+    col_gap: LayoutUnit,
+    env: EnvRevision,
+    memos: &mut Pages<LeafMemo>,
+    slack: i64,
+) -> Option<()> {
+    use crate::tracks::Breadth;
+    let (mut k_auto, mut min_auto_w, mut non_auto_sum) = (0i64, i64::MAX, 0i64);
+    for col in &cols[c0..c1] {
+        let w = i64::from(col.base.raw());
+        if col.min == Breadth::Auto && matches!(col.max, Breadth::Flex(_)) {
+            k_auto += 1;
+            min_auto_w = min_auto_w.min(w);
+        } else {
+            non_auto_sum += w;
+        }
+    }
+    if k_auto > 0 {
+        let cinfo = tree.node_info(ch);
+        let span_gaps = i64::from(col_gap.raw()) * (c1 - c0 - 1) as i64;
+        let allowed = min_auto_w * k_auto + non_auto_sum + span_gaps - slack;
+        if item_min_inline_upper(tree, ch, &cinfo, env, memos)? > allowed {
+            return None;
+        }
+    }
+    Some(())
+}
+
+#[inline]
+pub(super) fn col_span_area_x(
+    cols: &[crate::tracks::Track],
+    start_x: LayoutUnit,
+    c0: usize,
+    c1: usize,
+) -> (i64, LayoutUnit) {
+    let cx = cols[c0].start;
+    let last = &cols[c1 - 1];
+    let cw = crate::tracks::unit(last.start - cx + i64::from(last.base.raw()));
+    (cx + i64::from(start_x.raw()), cw)
+}
+
+#[inline]
+pub(super) fn positioned_item_offset(
+    fgeo: &ItemGeometry,
+    cs: &BoxStyle,
+    size: LayoutSize,
+    calc: &CalcTable,
+) -> Option<(LayoutPoint, i64)> {
+    let ox = fgeo.offset(0, size.width);
+    let oy = fgeo.offset(1, size.height);
+    let mut offset = LayoutPoint {
+        x: crate::tracks::unit(ox),
+        y: crate::tracks::unit(oy),
+    };
+    if cs.position == Position::Relative && cs.inset != [LengthValue::Auto; 4] {
+        let delta =
+            relative_offset(cs.inset, fgeo.size.map(Some), Writing::default(), calc).ok()?;
+        offset.x = offset.x + delta.x;
+        offset.y = offset.y + delta.y;
+    }
+    Some((offset, oy))
+}
+
+#[inline]
+pub(super) fn read_container_frag(
+    arena: &FragmentArena,
+    cid: FragmentId,
+    cs: &BoxStyle,
+) -> Option<(LayoutSize, LayoutRect, Baselines, HeightProof)> {
+    let (sz, ov, bl, pr, oof_empty) = arena.with(cid, |f| {
+        (
+            f.size,
+            f.overflow_for_parent(cs),
+            f.baselines,
+            f.proof,
+            f.out_of_flow.is_empty(),
+        )
+    });
+    if !oof_empty {
+        arena.release(cid);
+        return None;
+    }
+    Some((sz, ov, bl, pr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_grid_child_obs(
+    arena: &FragmentArena,
+    cold: &mut ColdContext<'_>,
+    (parent, parent_run): (NodeKey, u64),
+    (ch, display): (NodeKey, Display),
+    cols: &[crate::tracks::Track],
+    (c0, c1, row_auto): (usize, usize, bool),
+    (cid, child_run): (FragmentId, u64),
+) {
+    use crate::tracks::Breadth;
+    let sp_id = arena.with(cid, |f| f.key.0);
+    let final_sp = arena.space(sp_id);
+    let col_auto = cols[c0..c1]
+        .iter()
+        .any(|c| c.min == Breadth::Auto || c.max == Breadth::Auto);
+    let ineligible =
+        (col_auto && final_sp.fixed[0].is_some()) || (row_auto && final_sp.fixed[1].is_some());
+    cold.record_obs(ColdObs {
+        parent,
+        parent_solver: Solver::Grid,
+        parent_run,
+        child: ch,
+        child_solver: display.child_solver(),
+        child_run: (child_run != 0).then_some(child_run),
+        fragment: cid,
+        space: sp_id,
+        ineligible,
+        measure_unconstrained_block: false,
+        intrinsic_sizes: None,
+    });
+}
+
+pub(super) type ChildlessSolved = (
+    LayoutUnit,
+    LayoutUnit,
+    LayoutSides,
+    Option<LayoutUnit>,
+    HeightProof,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_or_reuse_childless(
+    arena: &FragmentArena,
+    cold: &mut ColdContext<'_>,
+    prev: Option<(FragmentId, usize)>,
+    (ch, cinfo, is_leaf): (NodeKey, &NodeInfo<'_>, bool),
+    space: &ConstraintSpace,
+    (w, h, pad, bl, pr): ChildlessSolved,
+    rec_obs: bool,
+) -> (FragmentId, LayoutSize, LayoutRect, Baselines, u64, bool) {
+    let bls = Baselines {
+        first: bl,
+        last: bl,
+    };
+    let sz = LayoutSize {
+        width: w,
+        height: h,
+    };
+    let reused = if cold.has_patched(ch) {
+        None
+    } else {
+        prev.and_then(|(pf, idx)| {
+            arena.reuse_child_if_matches(pf, idx, ch, cinfo.epoch, space, cinfo.deps, cinfo.hints)
+        })
+    };
+    let (cid, crun, reused_p) = if let Some(id) = reused {
+        (id, 0, true)
+    } else {
+        let crun = if rec_obs { cold.alloc_serial() } else { 0 };
+        let id = arena.insert_leaf_in_space(
+            space,
+            cinfo.deps,
+            cinfo.hints,
+            cinfo.epoch,
+            ch,
+            sz,
+            pad,
+            cinfo.style.border,
+            bls,
+            (!is_leaf && cinfo.style.display == Display::Block).then_some(LayoutUnit::ZERO),
+            pr,
+        );
+        (id, crun, false)
+    };
+    let ov = LayoutRect {
+        width: w,
+        height: h,
+        ..Default::default()
+    };
+    (cid, sz, ov, bls, crun, reused_p)
+}
+
+#[inline]
+pub(super) fn is_simple_space(sp: &ConstraintSpace) -> bool {
+    sp.fragmentainer.is_none()
+        && sp.block_measurement_target().is_none()
+        && sp.exclusions.is_none()
+        && sp.writing == Writing::default()
+        && sp.available[0] != Available::MinContent
+        && sp.available[1] != Available::MinContent
+}
+
+#[inline]
+pub(super) fn can_reuse_prebuilt(
+    tree: &dyn LayoutTree,
+    node: NodeKey,
+    info: &NodeInfo<'_>,
+    probe_x: (
+        Available,
+        Option<(LayoutUnit, Definite)>,
+        Option<LayoutUnit>,
+    ),
+    final_sp: &ConstraintSpace,
+    nat_h: LayoutUnit,
+) -> bool {
+    row_basis_independent(info.deps)
+        && probe_x.2 == final_sp.percent_basis[0]
+        && probe_x.0 == final_sp.available[0]
+        && probe_x.1 == final_sp.fixed[0]
+        && (final_sp.fixed[1].is_none()
+            || (final_sp.fixed[1].is_some_and(|(th, d)| d.0 && th == nat_h)
+                && natural_grid_item(tree, node, info.style)))
+}
+
+#[inline]
+pub(super) fn insert_grid_fragment(
+    ctx: &StepContext<'_>,
+    sp: &ConstraintSpace,
+    info: &NodeInfo<'_>,
+    frag: Fragment,
+) -> FragmentId {
+    if ctx.key.is_some() {
+        ctx.arena.insert(frag)
+    } else {
+        ctx.arena
+            .insert_in_space(sp, info.deps, info.hints, info.epoch, frag)
+    }
+}
+
+pub(crate) fn try_answer_empty_grid(
+    kind: &QuestionKind,
+    ctx: &StepContext<'_>,
+    budget: &mut Budget,
+) -> Option<Result<FrameAnswer, LayoutRefusal>> {
+    let (QuestionKind::Layout(sp) | QuestionKind::Measure(sp)) = kind else {
+        return None;
+    };
+    let key = ctx.key?;
+    if !is_simple_space(sp) {
+        return None;
+    }
+    let info = ctx.tree.node_info(ctx.node);
+    let s = info.style;
+    if s.display != Display::Grid
+        || s.writing != Writing::default()
+        || s.aspect_ratio.is_some()
+        || s.block.is_some()
+        || s.is_scroll_container()
+        || s.uses_intrinsic_keyword(0)
+        || s.uses_intrinsic_keyword(1)
+        || !s.grid.columns.is_empty()
+        || !s.grid.rows.is_empty()
+        || s.grid_container.auto_repeat != [None, None]
+        || s.grid_container.projected_subgrid
+        || !s.gap[0].is_zero_px()
+        || !s.gap[1].is_zero_px()
+        || !info.children.is_empty()
+        || info.has_text
+        || info.has_leaf
+        || info.deps.nan_lengths != 0
+        || !budget.charge(1)
+    {
+        return None;
+    }
+    let geom = BoxGeometry::new(s, kind, ctx.tree.calc_table()).ok()?;
+    // With no tracks, an indefinite axis contributes only its minimum.
+    let size = physical_size(
+        geom.writing,
+        [0, 1].map(|axis| geom.basis[axis].unwrap_or(geom.limits[axis][0]) + geom.edges[axis]),
+    );
+    let id = ctx.arena.insert(Fragment {
+        node: ctx.node,
+        key,
+        size,
+        padding: geom.padding,
+        border: s.border,
+        overflow: border_box(size),
+        proof: if geom.definite_block {
+            HeightProof::Definite
+        } else {
+            HeightProof::Measured
+        },
+        provisional: ctx.provisional,
+        ..Default::default()
+    });
+    Some(Ok(FrameAnswer::Layout(id)))
 }
 
 #[inline]
@@ -203,7 +566,7 @@ pub(super) fn parse_simple_placement(
 }
 
 #[inline]
-fn intrinsic_inline_bounds(
+pub(super) fn intrinsic_inline_bounds(
     style: &BoxStyle,
     calc: &CalcTable,
 ) -> Option<(LayoutUnit, LayoutUnit, LayoutUnit)> {
@@ -216,6 +579,40 @@ fn intrinsic_inline_bounds(
         .ok()?
         .map_or(LayoutUnit::MAX, border);
     Some((edges, min, max.max(min)))
+}
+
+#[inline]
+fn simple_leaf_intrinsic(
+    tree: &dyn LayoutTree,
+    node: NodeKey,
+    style: &BoxStyle,
+    env: EnvRevision,
+    leaf_memos: &mut Pages<LeafMemo>,
+) -> Option<(LayoutUnit, LayoutUnit)> {
+    if style.leaf_sizing.is_replaced()
+        || matches!(style.leaf_sizing, LeafSizing::Block { .. })
+        || tree.text_style(node).properties.is_some()
+    {
+        return None;
+    }
+    let src = tree.leaf_source(node).flatten()?;
+    let (min_w, max_w, _, _) =
+        measure_leaf_cached(tree, node, src.as_ref(), env, [None, None], leaf_memos)?;
+    Some((min_w, max_w))
+}
+
+#[inline]
+fn flex_row_gap(s: &BoxStyle, active: bool, calc: &CalcTable) -> Option<LayoutUnit> {
+    if active && !s.gap[0].is_zero_px() {
+        Some(
+            resolve_length(s.gap[0], None, calc)
+                .ok()?
+                .unwrap_or(LayoutUnit::ZERO)
+                .max(LayoutUnit::ZERO),
+        )
+    } else {
+        Some(LayoutUnit::ZERO)
+    }
 }
 
 /// Conservative read-only upper bound on a box's `min-content` inline border size.
@@ -238,7 +635,7 @@ pub(super) fn upper_min_content_inline(
     if !matches!(s.display, Display::Block | Display::Flex)
         || s.writing != Writing::default()
         || !ratio_neutral
-        || s.columns.is_some()
+        || s.block.is_some()
         || info.has_text
         || info.deps.nan_lengths != 0
     {
@@ -259,15 +656,7 @@ pub(super) fn upper_min_content_inline(
     let kids = info.children;
     if kids.is_empty() {
         if info.has_leaf {
-            if s.leaf_sizing.is_replaced()
-                || matches!(s.leaf_sizing, LeafSizing::Block { .. })
-                || tree.text_style(node).properties.is_some()
-            {
-                return None;
-            }
-            let src = tree.leaf_source(node).flatten()?;
-            let (min_w, _, _, _) =
-                measure_leaf_cached(tree, node, src.as_ref(), env, [None, None], leaf_memos)?;
+            let (min_w, _) = simple_leaf_intrinsic(tree, node, s, env, leaf_memos)?;
             return Some((min_w + edges).min(max_b).max(min_b));
         }
         return Some(edges.min(max_b).max(min_b));
@@ -278,14 +667,7 @@ pub(super) fn upper_min_content_inline(
     let is_nowrap_row = s.display == Display::Flex
         && s.flex_direction == FlexDirection::Row
         && s.flex_wrap == FlexWrap::Nowrap;
-    let gap = if is_nowrap_row && !s.gap[0].is_zero_px() {
-        resolve_length(s.gap[0], None, calc)
-            .ok()?
-            .unwrap_or(LayoutUnit::ZERO)
-            .max(LayoutUnit::ZERO)
-    } else {
-        LayoutUnit::ZERO
-    };
+    let gap = flex_row_gap(s, is_nowrap_row, calc)?;
     let mut acc = 0i64;
     let mut count = 0usize;
     for &ch in kids {
@@ -338,7 +720,7 @@ pub(super) fn exact_intrinsic_inline(
     if !matches!(s.display, Display::Block | Display::Flex)
         || s.writing != Writing::default()
         || s.aspect_ratio.is_some()
-        || s.columns.is_some()
+        || s.block.is_some()
         || info.has_text
         || info.deps.nan_lengths != 0
         || s.size[0].reads_basis(calc)
@@ -358,18 +740,9 @@ pub(super) fn exact_intrinsic_inline(
     let kids = info.children;
     if kids.is_empty() {
         if info.has_leaf {
-            if s.leaf_sizing.is_replaced()
-                || matches!(s.leaf_sizing, LeafSizing::Block { .. })
-                || tree.text_style(node).properties.is_some()
-            {
-                return None;
-            }
-            let src = tree.leaf_source(node).flatten()?;
-            let (min_w, max_w, _, _) =
-                measure_leaf_cached(tree, node, src.as_ref(), env, [None, None], leaf_memos)?;
+            let (min_w, max_w) = simple_leaf_intrinsic(tree, node, s, env, leaf_memos)?;
             let lo = (min_w + edges).min(max_b).max(min_b);
-            let hi = (max_w + edges).min(max_b).max(lo);
-            return Some((lo, hi));
+            return Some((lo, (max_w + edges).min(max_b).max(lo)));
         }
         let sz = edges.min(max_b).max(min_b);
         return Some((sz, sz));
@@ -379,72 +752,44 @@ pub(super) fn exact_intrinsic_inline(
     }
     let is_row = s.display == Display::Flex && s.flex_direction == FlexDirection::Row;
     let is_wrap = s.display == Display::Flex && s.flex_wrap == FlexWrap::Wrap;
-    if s.display == Display::Flex
-        && !matches!(s.flex_direction, FlexDirection::Row | FlexDirection::Column)
+    if (s.display == Display::Flex
+        && (!matches!(s.flex_direction, FlexDirection::Row | FlexDirection::Column)
+            || !matches!(s.flex_wrap, FlexWrap::Nowrap | FlexWrap::Wrap)))
+        || s.gap[0].reads_basis(calc)
     {
         return None;
     }
-    if s.display == Display::Flex && !matches!(s.flex_wrap, FlexWrap::Nowrap | FlexWrap::Wrap) {
-        return None;
-    }
-    if s.gap[0].reads_basis(calc) {
-        return None;
-    }
-    let gap = if is_row {
-        resolve_length(s.gap[0], None, calc)
-            .ok()?
-            .unwrap_or(LayoutUnit::ZERO)
-            .max(LayoutUnit::ZERO)
-    } else {
-        LayoutUnit::ZERO
-    };
-    let mut min_acc = 0i64;
-    let mut max_acc = 0i64;
-    let mut count = 0usize;
+    let gap = flex_row_gap(s, is_row, calc)?;
+    let (mut min_acc, mut max_acc, mut count) = (0i64, 0i64, 0usize);
     for &ch in kids {
         let cs = tree.style(ch);
         if cs.display == Display::None || cs.position == Position::Absolute {
             continue;
         }
-        if cs.uses_intrinsic_keyword(0) {
-            return None;
-        }
-        if is_row
-            && (cs.flex_basis != LengthValue::Auto
-                || cs.flex_item_keywords != FlexItemKeywords::default()
-                || cs.flex_grow != 0. && cs.flex_shrink == 0.)
-        {
-            return None;
-        }
-        if cs
-            .margin
-            .iter()
-            .any(|m| *m == LengthValue::Auto || m.reads_basis(calc))
+        if cs.uses_intrinsic_keyword(0)
+            || (is_row
+                && (cs.flex_basis != LengthValue::Auto
+                    || cs.flex_item_keywords != FlexItemKeywords::default()
+                    || cs.flex_grow != 0. && cs.flex_shrink == 0.))
+            || cs
+                .margin
+                .iter()
+                .any(|m| *m == LengthValue::Auto || m.reads_basis(calc))
         {
             return None;
         }
         let (cmin, cmax) = exact_intrinsic_inline(tree, ch, env, leaf_memos, depth - 1)?;
-        let m = if all_zero_edges(&cs.margin) {
-            0i64
-        } else {
-            let mv = resolve_signed_edges(&cs.margin, None, calc).ok()?;
-            i64::from(mv[3].raw()) + i64::from(mv[1].raw())
-        };
+        let m = i64::from(signed_h_margin(cs, calc)?.raw());
         let o_min = (i64::from(cmin.raw()) + m).max(0);
         let o_max = (i64::from(cmax.raw()) + m).max(0);
+        let g = if count > 0 { i64::from(gap.raw()) } else { 0 };
         if is_row {
-            if !is_wrap {
-                if count > 0 {
-                    min_acc += i64::from(gap.raw());
-                }
-                min_acc += o_min;
+            min_acc = if is_wrap {
+                min_acc.max(o_min)
             } else {
-                min_acc = min_acc.max(o_min);
-            }
-            if count > 0 {
-                max_acc += i64::from(gap.raw());
-            }
-            max_acc += o_max;
+                min_acc + g + o_min
+            };
+            max_acc += g + o_max;
         } else {
             min_acc = min_acc.max(o_min);
             max_acc = max_acc.max(o_max);
@@ -470,27 +815,23 @@ pub(super) fn item_min_inline_upper(
 ) -> Option<i64> {
     let cs = cinfo.style;
     let calc = tree.calc_table();
-    let edges = box_edges(cs, None, calc).ok()?[0];
+    let (edges, min_bound, max_bound) = intrinsic_inline_bounds(cs, calc)?;
     let margins = if all_zero_edges(&cs.margin) {
         0i64
     } else {
         let mv = resolve_lengths(cs.margin, [None; 4], calc).ok()?;
         i64::from(mv[3].unwrap_or_default().raw()) + i64::from(mv[1].unwrap_or_default().raw())
     };
-    let outer_size = |v: LayoutUnit| cs.specified_border_size(v, 0, edges);
-    let min_size = resolve_length(cs.min_size[0], None, calc).ok()?;
-    let max_size = resolve_length(cs.max_size[0], None, calc).ok()?;
     let specified = resolve_length(cs.size[0], None, calc).ok()?;
-    let min_bound = min_size.map_or(edges, outer_size);
-    let max_bound = max_size.map_or(LayoutUnit::MAX, outer_size).max(min_bound);
+    let min_size = resolve_length(cs.min_size[0], None, calc).ok()?;
     let content_minimum = matches!(cs.overflow[0], Overflow::Visible | Overflow::Clip);
     let minimum = if let Some(sz) = specified.or(min_size) {
-        outer_size(sz).min(max_bound)
+        cs.specified_border_size(sz, 0, edges).min(max_bound)
     } else if !content_minimum {
         edges
     } else {
         let bounds = Some((edges, min_bound, max_bound));
-        let mc = upper_min_content_inline(
+        upper_min_content_inline(
             tree,
             node,
             cinfo,
@@ -498,8 +839,9 @@ pub(super) fn item_min_inline_upper(
             env,
             leaf_memos,
             MAX_MIN_PROBE_DEPTH,
-        )?;
-        mc.max(min_bound).min(max_bound)
+        )?
+        .max(min_bound)
+        .min(max_bound)
     };
     Some(i64::from(minimum.raw()) + margins)
 }
@@ -548,21 +890,31 @@ pub(super) fn solve_childless_item(
 }
 
 #[inline]
-pub(crate) fn solve_empty_grid_item(
+fn box_pad_edges(
     cs: &BoxStyle,
-    space: &ConstraintSpace,
+    basis_x: Option<LayoutUnit>,
     calc: &CalcTable,
-) -> Option<(LayoutUnit, LayoutUnit, LayoutSides, HeightProof)> {
+) -> Option<([LayoutUnit; 4], LayoutSides, [LayoutUnit; 2])> {
     let pad = if all_zero_edges(&cs.padding) {
         [LayoutUnit::ZERO; 4]
     } else {
-        resolve_nonneg_edges(&cs.padding, space.percent_basis[0], calc).ok()?
+        resolve_nonneg_edges(&cs.padding, basis_x, calc).ok()?
     };
     let border = cs.padding_edge_inset();
     let edges = [
         pad[3] + pad[1] + border.left + border.right,
         pad[0] + pad[2] + border.top + border.bottom,
     ];
+    Some((pad, border, edges))
+}
+
+#[inline]
+pub(crate) fn solve_empty_grid_item(
+    cs: &BoxStyle,
+    space: &ConstraintSpace,
+    calc: &CalcTable,
+) -> Option<(LayoutUnit, LayoutUnit, LayoutSides, HeightProof)> {
+    let (pad, _, edges) = box_pad_edges(cs, space.percent_basis[0], calc)?;
     let mut min = edges;
     let mut max = [LayoutUnit::MAX; 2];
     let mut size = [None; 2];
@@ -638,16 +990,7 @@ pub(crate) fn solve_leaf_grid_item(
     HeightProof,
 )> {
     let src = tree.leaf_source(ch).flatten()?;
-    let pad = if all_zero_edges(&cs.padding) {
-        [LayoutUnit::ZERO; 4]
-    } else {
-        resolve_nonneg_edges(&cs.padding, space.percent_basis[0], calc).ok()?
-    };
-    let border = cs.padding_edge_inset();
-    let edges = [
-        pad[3] + pad[1] + border.left + border.right,
-        pad[0] + pad[2] + border.top + border.bottom,
-    ];
+    let (pad, border, edges) = box_pad_edges(cs, space.percent_basis[0], calc)?;
     if fit_inline {
         let Available::Definite(offer) = space.available[0] else {
             return None;

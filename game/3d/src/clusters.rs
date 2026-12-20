@@ -102,17 +102,20 @@ impl Projection {
             return [0; 6];
         }
         let mut b = [0, 16, 0, 9, self.slice(d - r), self.slice(d + r) + 1];
-        if !self.ortho && d - r <= self.ends[0] {
-            return b;
-        }
-        for a in 0..2 {
-            let n = [16, 9][a] as f32;
-            let c = [p.x, p.y][a];
-            let sign = if a == 0 { 1.0 } else { -1.0 };
+        // Nothing nearer than the near plane is drawn, so the sphere's box starts there.
+        let front = (d - r).max(self.ends[0]);
+        for (a, n, c, sign) in [(0, 16.0, p.x, 1.0), (1, 9.0, p.y, -1.0)] {
             let mut low = f32::MAX;
             let mut high = f32::MIN;
-            for edge in [c - r, c + r] {
-                for depth in [d - r, d + r] {
+            for (end, edge) in [(-1.0, c - r), (1.0, c + r)] {
+                // The box is wider than the sphere. A sphere wholly outside a side plane
+                // reaches no cell, even where its box crosses that plane.
+                let slope = (end - self.shift[a]) * self.span[a];
+                let out = (c - slope * d) * end;
+                if !self.ortho && out > 0.0 && out * out > r * r * (1.0 + slope * slope) {
+                    return [0; 6];
+                }
+                for depth in [front, d + r] {
                     let scale = if self.ortho { 1.0 } else { depth };
                     let cell =
                         ((edge / (scale * self.span[a]) + self.shift[a]) * sign * 0.5 + 0.5) * n;

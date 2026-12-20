@@ -145,7 +145,7 @@ fn object_crate(path: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 /// The platform's `time -l` report of one run: instructions retired by the whole process
 /// and its peak footprint, with what the launcher printed.
-fn timed(exe: &Path, args: &[&str]) -> (u64, u64, String) {
+fn timed(exe: &Path, args: &[&str]) -> (i64, i64, String) {
     let out = Command::new("/usr/bin/time")
         .arg("-l")
         .arg(exe)
@@ -154,7 +154,7 @@ fn timed(exe: &Path, args: &[&str]) -> (u64, u64, String) {
         .unwrap();
     assert!(out.status.success(), "{} failed", exe.display());
     let report = String::from_utf8_lossy(&out.stderr);
-    let field = |name: &str| -> u64 {
+    let field = |name: &str| -> i64 {
         let line = report.lines().find(|l| l.trim_end().ends_with(name));
         let line = line.unwrap_or_else(|| panic!("no {name} in {report}"));
         line.split_whitespace().next().unwrap().parse().unwrap()
@@ -185,19 +185,20 @@ fn launch(exe: &Path) -> serde_json::Value {
             continue;
         }
         let r: serde_json::Value = serde_json::from_str(printed.trim()).unwrap();
-        main.push(r["engine_instructions"].as_u64().unwrap());
-        ns.push(r["main_to_frame_ns"].as_u64().unwrap());
+        main.push(r["engine_instructions"].as_i64().unwrap());
+        ns.push(r["main_to_frame_ns"].as_i64().unwrap());
         whole.push(instructions);
         peak.push(footprint);
         base.push(empty);
         base_peak.push(empty_peak);
     }
-    let range = |mut v: Vec<u64>| {
+    let range = |mut v: Vec<i64>| {
         v.sort_unstable();
         serde_json::json!({"min": v[0], "median": v[v.len() / 2], "max": v[v.len() - 1]})
     };
-    let above: Vec<u64> = whole.iter().zip(&base).map(|(a, b)| a - b).collect();
-    let peak_above: Vec<u64> = peak.iter().zip(&base_peak).map(|(a, b)| a - b).collect();
+    // A noisy baseline can exceed its paired launch. Keep the signed difference.
+    let above: Vec<i64> = whole.iter().zip(&base).map(|(a, b)| a - b).collect();
+    let peak_above: Vec<i64> = peak.iter().zip(&base_peak).map(|(a, b)| a - b).collect();
     serde_json::json!({
         "main_to_frame_instructions": range(main),
         "main_to_frame_ns": range(ns),
@@ -232,6 +233,11 @@ const ROUTE_CODE: [&str; 2] = ["exact_route", "exact_core_route"];
 const CALLS_OVER_STATE: u64 = 33_712;
 
 #[cfg(target_os = "macos")]
+fn calls_fit(bytes_over_state: u64) -> bool {
+    bytes_over_state <= CALLS_OVER_STATE
+}
+
+#[cfg(target_os = "macos")]
 /// The plan a core product was linked for.
 fn plan_of(example: &str) -> exact_plan::Plan {
     let fixtures = workspace().join("engine/core-link/tests/fixtures");
@@ -255,6 +261,15 @@ fn plan_of(example: &str) -> exact_plan::Plan {
 }
 
 #[cfg(target_os = "macos")]
+fn step_symbol(module: &str, name: &str) -> String {
+    format!(
+        "15exact_core_eval{}{module}{}{name}",
+        module.len(),
+        name.len()
+    )
+}
+
+#[cfg(target_os = "macos")]
 /// Every selected family a product holds that its plan does not use, every used one it
 /// lacks, and the same for each step of the evaluator against the steps the plan's bodies
 /// use.
@@ -267,35 +282,40 @@ fn selected_refusals(example: &str, plan: &exact_plan::Plan, map: &str) -> Vec<S
         }
     }
     let held = |step: &call_steps::Step| {
-        let symbol = |module: &&str| {
-            let (at, name) = (module.len(), step.name);
-            format!("15exact_core_eval{at}{module}{}{name}", name.len())
-        };
-        (step.modules().iter()).any(|module| map.contains(&symbol(module)))
+        step.modules()
+            .iter()
+            .any(|module| map.contains(&step_symbol(module, step.name)))
     };
     out.extend(call_steps::refusals(example, plan, held));
     out
 }
 
 #[cfg(target_os = "macos")]
-/// The calls product with the step of a function no plan calls: the check refuses it by
-/// that function, and its bytes are over the calls product's bound.
 #[test]
 #[ignore = "builds release products on arm64 macOS"]
 fn a_product_holding_the_step_of_a_function_no_plan_calls_is_refused() {
     let dir = workspace().join("target/core-cost");
     std::fs::create_dir_all(&dir).unwrap();
-    let (_, state) = linked("exact-core-link", "product_state", &dir);
-    let (map, seeded) = linked("exact-core-link", "seed_calls_ceil", &dir);
+    let (map, _) = linked("exact-core-link", "seed_calls_ceil", &dir);
     let map = std::fs::read(map).unwrap();
     let map = String::from_utf8_lossy(&map);
+    // A Mach-O page can absorb the entire step. Charge its live symbol bytes
+    // to a product exactly at the limit so the seed always tests the boundary.
+    let ceil = step_symbol("calls", "ceil");
+    let sizes = families_by(&map, |_, name| name.contains(&ceil).then(|| ceil.clone()));
+    let bytes = sizes.get(&ceil).copied().unwrap_or_default();
+    println!("PRODUCT unused ceil: {bytes} B");
+    assert!(calls_fit(CALLS_OVER_STATE));
+    assert!(
+        !calls_fit(CALLS_OVER_STATE + bytes),
+        "ceil added {bytes} B at the limit"
+    );
+
     let refused = selected_refusals("product_calls", &plan_of("product_calls"), &map);
     assert_eq!(
         refused,
         ["product_calls holds the step of `ceil`, which its plan does not call"]
     );
-    let over = seeded.metadata().unwrap().len() - state.metadata().unwrap().len();
-    assert!(over > CALLS_OVER_STATE, "{over} B");
 }
 
 #[cfg(target_os = "macos")]
@@ -327,7 +347,65 @@ fn a_step_held_by_both_products_is_refused_in_each() {
     }
     let over = bytes[1] - bytes[0];
     println!("PRODUCT seeded calls over seeded state: {over} B");
-    assert!(over <= CALLS_OVER_STATE, "{over} B");
+    assert!(calls_fit(over), "{over} B");
+}
+
+#[cfg(target_os = "macos")]
+const PRODUCTS: [(&str, &str, Option<&str>); 8] = [
+    ("exact-core-cost", "hello_core", Some("launch_core")),
+    ("exact-core-link", "product_flex", None),
+    ("exact-core-link", "product_scroll", None),
+    ("exact-core-cost", "rows_core", None),
+    ("exact-core-link", "product_state", None),
+    ("exact-core-link", "product_calls", None),
+    ("exact-core-cost", "notes_core", None),
+    ("exact-core-products", "adapter_hello", None),
+];
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "builds release products on arm64 macOS"]
+fn routes_and_window_rendering_follow_the_plan() {
+    let dir = workspace().join("target/core-cost");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures = Vec::new();
+    let list = ("exact-core-products", "adapter_list", None);
+    for (package, example, _) in PRODUCTS.into_iter().chain([list]) {
+        let (map, exe) = linked(package, example, &dir);
+        let map = std::fs::read(map).unwrap();
+        let map = String::from_utf8_lossy(&map);
+        let bytes = exe.metadata().unwrap().len();
+        // The linker can fold constant Sole callbacks into identical keyed-row
+        // methods. Count the two render methods, which only windows use.
+        let code = families_by(&map, |_, symbol| {
+            if symbol.contains("15exact_core_plan5state4list") {
+                if symbol.contains("4List6render") {
+                    return Some("List::render".into());
+                }
+                if symbol.contains("5Sites") && symbol.contains("4Sole6render") {
+                    return Some("Sites::render".into());
+                }
+            }
+            crate_of(symbol)
+        });
+        println!("{example}: {bytes} B");
+        for family in ROUTE_CODE
+            .into_iter()
+            .chain(["List::render", "Sites::render"])
+        {
+            let selected = if ROUTE_CODE.contains(&family) {
+                example == "notes_core"
+            } else {
+                example == "adapter_list"
+            };
+            let held = code.get(family).copied().unwrap_or_default();
+            println!("  {family}: {held} B");
+            if (held > 0) != selected {
+                failures.push(format!("{example}: {family} {held} B, selected {selected}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[cfg(target_os = "macos")]
@@ -350,16 +428,7 @@ fn hello_and_text_free_products_on_both_engines() {
             "--examples",
         ]));
     let mut product_bytes = BTreeMap::new();
-    for (package, example, launcher) in [
-        ("exact-core-cost", "hello_core", Some("launch_core")),
-        ("exact-core-link", "product_flex", None),
-        ("exact-core-link", "product_scroll", None),
-        ("exact-core-cost", "rows_core", None),
-        ("exact-core-link", "product_state", None),
-        ("exact-core-link", "product_calls", None),
-        ("exact-core-cost", "notes_core", None),
-        ("exact-core-products", "adapter_hello", None),
-    ] {
+    for (package, example, launcher) in PRODUCTS {
         let (map, exe) = linked(package, example, &dir);
         let map = std::fs::read(map).unwrap();
         // A map can hold symbol names that are not UTF-8; their bytes still count.
@@ -382,6 +451,11 @@ fn hello_and_text_free_products_on_both_engines() {
             let refused = selected_refusals(example, &plan_of(example), &map);
             assert!(refused.is_empty(), "{refused:#?}");
             let own = own_code(&map);
+            if matches!(example, "hello_core" | "adapter_hello") {
+                for family in ["exact_layout_block", "exact_markdown"] {
+                    assert_eq!(own.get(family), None, "{example} links {family}");
+                }
+            }
             for family in ROUTE_CODE {
                 let held = own.get(family).is_some_and(|&b| b > 0);
                 assert_eq!(held, example == "notes_core", "{example}: {family}");
@@ -401,7 +475,7 @@ fn hello_and_text_free_products_on_both_engines() {
     let over = product_bytes["product_calls"] - product_bytes["product_state"];
     println!("PRODUCT calls over state: {over} B");
     assert!(
-        over <= CALLS_OVER_STATE,
+        calls_fit(over),
         "the calls product is {over} B over the state product, above {CALLS_OVER_STATE} B"
     );
 }

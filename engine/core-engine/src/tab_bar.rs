@@ -271,7 +271,8 @@ fn publish(
     for (ordinal, tab) in tabs.into_iter().enumerate() {
         let flags = u32::from(tab.selected)
             | (u32::from(tab.disabled) << 1)
-            | (u32::from(tab.is_search) << 2);
+            | (u32::from(tab.is_search) << 2)
+            | (u32::from(tab.untitled) << 3);
         let spec = encode_tab_spec(&tab.title, &tab.symbol, &tab.badge);
         insert(
             &mut tables.sides,
@@ -300,6 +301,7 @@ struct TabSpec {
     selected: bool,
     disabled: bool,
     is_search: bool,
+    untitled: bool,
 }
 
 /// Collect visible `role="tab"` children. Returns `None` if any visible child is not a
@@ -338,7 +340,8 @@ fn collect_tabs(
             }))
         });
 
-        let (title, symbol, badge) = extract_tab_parts(cid, reader, numbers, item_index, tables);
+        let (title, symbol, badge, untitled) =
+            extract_tab_parts(cid, reader, numbers, item_index, tables);
         out.push(TabSpec {
             node: cid,
             title,
@@ -347,6 +350,7 @@ fn collect_tabs(
             selected,
             disabled,
             is_search,
+            untitled,
         });
     }
     Some(out)
@@ -358,7 +362,7 @@ fn extract_tab_parts(
     numbers: &NodeNumbers,
     item_index: &BTreeMap<u32, usize>,
     tables: &Tables,
-) -> (String, String, String) {
+) -> (String, String, String, bool) {
     let mut title = String::new();
     let mut symbol = String::new();
     let mut badge = String::new();
@@ -405,12 +409,14 @@ fn extract_tab_parts(
             }
         }
     }
-    if title.is_empty() {
+    // Record whether the tab has visible text before falling back to its accessible name.
+    let untitled = title.is_empty();
+    if untitled {
         if let Some((_, label)) = tables.sides.labels.get(&u64::from(tab_node)) {
             title = label.trim().to_owned();
         }
     }
-    (title, symbol, badge)
+    (title, symbol, badge, untitled)
 }
 
 fn first_descendant_text(

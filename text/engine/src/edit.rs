@@ -66,10 +66,11 @@ fn restart(p: &Prepared, byte: usize) -> Option<Restart> {
     }
     let i = p.flow.index(byte);
     let next = p.flow.cells[i].ch();
+    let next_script = script(next);
     if !matches!(
         bidi_class(next),
         BidiClass::R | BidiClass::L | BidiClass::AL
-    ) || matches!(script(next), UcdScript::Common | UcdScript::Inherited)
+    ) || matches!(next_script, UcdScript::Common | UcdScript::Inherited)
     {
         return None;
     }
@@ -93,31 +94,43 @@ fn restart(p: &Prepared, byte: usize) -> Option<Restart> {
         return None;
     }
     let b = p.breaks.binary_search_by_key(&byte, |b| b.byte()).ok()?;
-    let stack = |mut current: Option<usize>| {
-        let mut stack = vec![];
-        while let Some(j) = current {
-            stack.push(j);
-            current = p.itemization.boxes[j].parent
+    let boxes = if let (Some(a), Some(b)) = (p.itemization.context(i - 1), p.itemization.context(i))
+    {
+        let chain = |mut c: Option<usize>| {
+            let mut v = vec![];
+            while let Some(j) = c {
+                v.push(j);
+                c = p.itemization.boxes[j].parent;
+            }
+            v.reverse();
+            v
+        };
+        let mut common = chain(Some(a));
+        if a != b {
+            let right = chain(Some(b));
+            common.truncate(
+                common
+                    .iter()
+                    .zip(&right)
+                    .take_while(|(x, y)| x == y)
+                    .count(),
+            );
         }
-        stack.reverse();
-        stack
-    };
-    let boxes = stack(p.itemization.context(i - 1))
-        .into_iter()
-        .zip(stack(p.itemization.context(i)))
-        .take_while(|(a, b)| a == b)
-        .map(|(j, _)| {
+        let row = |j: usize| {
             let b = &p.itemization.boxes[j];
             (b.node, b.direction, b.align, b.style, b.culled)
-        })
-        .collect();
+        };
+        common.into_iter().map(row).collect()
+    } else {
+        vec![]
+    };
     let (breaker, after_lookahead) = edit.break_states[b];
     Some(Restart {
         boxes,
         bidi: cp.clone(),
         after_lookahead,
         breaker,
-        next_script: script(next),
+        next_script,
         previous_level: p.bidi.level(i - 1),
         next_level: p.bidi.level(i),
     })
@@ -127,10 +140,20 @@ struct EditEdge {
     source: Range<u32>,
     expanded: Range<u32>,
 }
-fn edit_edges(p: &Prepared) -> Vec<EditEdge> {
+enum LineEdges {
+    Dense(Range<u32>),
+    Explicit(Box<[EditEdge]>),
+}
+fn edit_edges(p: &Prepared) -> Option<Vec<EditEdge>> {
     let flow = &p.flow;
-    let mut edges = Vec::with_capacity(flow.cells.len());
     let clusters = &p.edit.as_ref().expect("editable paragraph").cluster_starts;
+    if flow.is_ascii()
+        && clusters.len() == flow.cells.len() + 1
+        && (0..flow.cells.len()).all(|i| flow.source_start(i) == i && flow.source_end(i) == i + 1)
+    {
+        return None;
+    }
+    let mut edges = Vec::with_capacity(flow.cells.len());
     for &end in clusters.iter().skip(1) {
         let start = edges.len();
         let end = flow.index(end as usize);
@@ -143,11 +166,8 @@ fn edit_edges(p: &Prepared) -> Vec<EditEdge> {
         }
     }
     let letter = |i: usize| {
-        let ch = flow.cells[i].ch();
-        matches!(
-            bidi_class(ch),
-            BidiClass::AL | BidiClass::R | BidiClass::NSM
-        ) || ch == '\u{200d}'
+        let c = flow.cells[i].ch();
+        matches!(bidi_class(c), BidiClass::AL | BidiClass::R | BidiClass::NSM) || c == '\u{200d}'
     };
     // A joining span can cross a line. Resolve both ends before splitting the window.
     for r in p.runs.iter().filter(|r| shaping::joining_run(&r.run)) {
@@ -169,26 +189,30 @@ fn edit_edges(p: &Prepared) -> Vec<EditEdge> {
             }
         }
     }
-    edges
+    Some(edges)
 }
 struct CachedLine {
     base: usize,
-    edges: Box<[EditEdge]>,
+    edges: LineEdges,
     restart: Option<Restart>,
 }
 impl CachedLine {
     fn new(
         p: &Prepared,
-        edges: &[EditEdge],
+        edges: Option<&[EditEdge]>,
         local: Range<usize>,
         restart: Option<Restart>,
     ) -> Self {
         let start = p.flow.index(local.start);
         let end = p.flow.index(local.end);
+        let first = start.saturating_sub(1);
         Self {
             base: p.flow.source_start(start),
             // An insertion at a wrap also touches the preceding cell.
-            edges: edges[start.saturating_sub(1)..end].into(),
+            edges: match edges {
+                None => LineEdges::Dense(first as u32..end as u32),
+                Some(e) => LineEdges::Explicit(e[first..end].into()),
+            },
             restart,
         }
     }
@@ -197,7 +221,14 @@ fn cache_lines(p: &Prepared, lines: &[Line]) -> Vec<CachedLine> {
     let edges = edit_edges(p);
     lines
         .iter()
-        .map(|l| CachedLine::new(p, &edges, l.bytes.clone(), restart(p, l.bytes.start)))
+        .map(|l| {
+            CachedLine::new(
+                p,
+                edges.as_deref(),
+                l.bytes.clone(),
+                restart(p, l.bytes.start),
+            )
+        })
         .collect()
 }
 pub struct ParagraphState {
@@ -344,16 +375,21 @@ impl ParagraphState {
         };
         let l = &self.lines[line];
         let local = byte.saturating_sub(l.source.start) + c.base;
-        let after = c.edges.partition_point(|e| e.source.end as usize <= local);
-        let mut i = after.min(c.edges.len() - 1);
-        if left
-            && after > 0
-            && (after == c.edges.len() || c.edges[i].source.start as usize == local)
-        {
-            i = after - 1;
-        }
-        let edge = &c.edges[i].expanded;
-        let offset = if left { edge.start } else { edge.end };
+        let offset = match &c.edges {
+            LineEdges::Dense(bytes) => {
+                let cell = local.saturating_sub(usize::from(left));
+                cell.clamp(bytes.start as usize, bytes.end as usize - 1) + usize::from(!left)
+            }
+            LineEdges::Explicit(e) => {
+                let after = e.partition_point(|e| e.source.end as usize <= local);
+                let mut i = after.min(e.len() - 1);
+                if left && after > 0 && (after == e.len() || e[i].source.start as usize == local) {
+                    i = after - 1;
+                }
+                let r = &e[i].expanded;
+                (if left { r.start } else { r.end }) as usize
+            }
+        };
         shifted(l.source.start, offset as isize - c.base as isize)
     }
     pub fn apply(
@@ -410,31 +446,20 @@ impl ParagraphState {
         let dirty_end = self
             .expanded_edge(edit.range.end, false)
             .max(edit.range.end);
-        let changed = self
-            .lines
-            .partition_point(|l| l.source.end <= touched)
-            .min(n.saturating_sub(1));
-        let mut begin = changed.saturating_sub(1);
-        if rebuild || self.styles[0].unicode_bidi == UnicodeBidi::Plaintext {
-            begin = 0
-        }
+        let changed = self.lines.partition_point(|l| l.source.end <= touched);
+        let mut begin = if rebuild || self.styles[0].unicode_bidi == UnicodeBidi::Plaintext {
+            0
+        } else {
+            changed.min(n.saturating_sub(1)).saturating_sub(1)
+        };
         while begin > 0 && self.cache[begin].restart.is_none() {
             begin -= 1
         }
-        let source = if begin == 0 {
-            0
+        let (source, flat, block) = if begin == 0 {
+            (0, 0, LayoutUnit::ZERO)
         } else {
-            self.lines[begin].source.start
-        };
-        let flat = if begin == 0 {
-            0
-        } else {
-            self.lines[begin].bytes.start
-        };
-        let block = if begin == 0 {
-            LayoutUnit::ZERO
-        } else {
-            self.lines[begin].block
+            let l = &self.lines[begin];
+            (l.source.start, l.bytes.start, l.block)
         };
         let seed = self.cache.get(begin).and_then(|c| c.restart.clone());
         let delta = edit.new_text.len() as isize - edit.range.len() as isize;
@@ -469,8 +494,7 @@ impl ParagraphState {
             // must fit all partial passes into a smaller share of the tail.
             let budget = tail / attempts.max(1);
             if limit - source > budget.saturating_sub(used) {
-                window = n;
-                limit = text.len();
+                (window, limit) = (n, text.len());
             }
             let slice = &text[source..limit];
             locate(shaper, source..limit);
@@ -547,9 +571,8 @@ impl ParagraphState {
                 } else {
                     restart(&p, local.start)
                 };
-                next_cache.push(CachedLine::new(&p, &edges, local, state));
-                let source_end = line.source.end;
-                let flat_end = line.bytes.end;
+                next_cache.push(CachedLine::new(&p, edges.as_deref(), local, state));
+                let (source_end, flat_end) = (line.source.end, line.bytes.end);
                 next_lines.push(line);
                 if source_end < shifted(dirty_end, delta) || source_end == limit || rebuild {
                     continue;
@@ -570,11 +593,8 @@ impl ParagraphState {
                 if restart(&p, end).is_some_and(|s| s.compatible(old))
                     && (exclusions.is_none() || self.lines[j].block == job.block)
                 {
-                    convergence = Some((
-                        j,
-                        flat_end as isize - self.lines[j].bytes.start as isize,
-                        job.block.sub(self.lines[j].block),
-                    ));
+                    let flat_delta = flat_end as isize - self.lines[j].bytes.start as isize;
+                    convergence = Some((j, flat_delta, job.block.sub(self.lines[j].block)));
                     break;
                 }
             }
@@ -590,8 +610,8 @@ impl ParagraphState {
                     slice.len()
                 };
                 let minimum = self.lines[window].source.start.saturating_add(extra);
-                window += 1;
-                window += self.lines[window..].partition_point(|l| l.source.start < minimum);
+                window +=
+                    1 + self.lines[window + 1..].partition_point(|l| l.source.start < minimum);
                 continue;
             }
             let stop = if let Some((j, flat_delta, block_delta)) = convergence {

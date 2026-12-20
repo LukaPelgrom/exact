@@ -10,6 +10,9 @@ use exact_vector::record::{
 
 pub const MAX_TEX_INPUT_BYTES: usize = 4_096;
 
+/// MathML trims a plain space at the edge of `<mtext>`, so a word space is no-break.
+const WORD_SPACE: char = '\u{a0}';
+
 /// Parse a bounded TeX math subset into a validated `MathBox` AST.
 pub fn parse_tex_to_math_ast(tex: &str) -> Result<MathBox, String> {
     if tex.len() > MAX_TEX_INPUT_BYTES {
@@ -97,24 +100,35 @@ enum Tok {
     Number(String),
     Ident(String),
     Op(String),
+    Space(char),
 }
 
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     let mut out = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
+    let mut text_depth = 0usize;
     while i < chars.len() {
         let ch = chars[i];
         if ch.is_whitespace() {
+            // TeX reads a run of spaces as one, and none after a control word.
+            let skipped = matches!(out.last(), Some(Tok::Space(WORD_SPACE) | Tok::Cmd(_)));
+            if text_depth > 0 && !skipped {
+                out.push(Tok::Space(WORD_SPACE));
+            }
             i += 1;
             continue;
         }
         match ch {
             '{' => {
+                if text_depth > 0 || matches!(out.last(), Some(Tok::Cmd(c)) if c == "text") {
+                    text_depth += 1;
+                }
                 out.push(Tok::LBrace);
                 i += 1;
             }
             '}' => {
+                text_depth = text_depth.saturating_sub(1);
                 out.push(Tok::RBrace);
                 i += 1;
             }
@@ -150,8 +164,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 if i == start {
-                    if i < chars.len() {
-                        out.push(Tok::Op(chars[i].to_string()));
+                    if let Some(&c) = chars.get(i) {
+                        // `\!` is a negative space, which the AST cannot express.
+                        if c != '!' {
+                            out.push(
+                                tex_space(c).map_or_else(|| Tok::Op(c.to_string()), Tok::Space),
+                            );
+                        }
                         i += 1;
                     }
                 } else {
@@ -199,11 +218,11 @@ impl<'a> Parser<'a> {
         Some(t)
     }
 
-    fn bump_node(&mut self, depth: usize) -> Result<(), String> {
+    fn check_budget(&mut self, depth: usize, nodes: usize) -> Result<(), String> {
         if depth > MAX_MATH_DEPTH {
             return Err("math nesting exceeds depth 12".into());
         }
-        self.nodes += 1;
+        self.nodes += nodes;
         if self.nodes > MAX_MATH_NODES {
             return Err("math node count exceeds 256".into());
         }
@@ -211,7 +230,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_row(&mut self, depth: usize, stop_cmd: Option<&str>) -> Result<MathBox, String> {
-        self.bump_node(depth)?;
+        self.check_budget(depth, 1)?;
         let mut items = Vec::new();
         while let Some(tok) = self.peek() {
             match tok {
@@ -278,10 +297,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self, depth: usize) -> Result<MathBox, String> {
-        self.bump_node(depth)?;
         let tok = self
             .next()
             .ok_or_else(|| "unexpected end of TeX math".to_string())?;
+        // `\text` folds spaces into a single run. `validate_math_ast` counts any that remain.
+        self.check_budget(depth, usize::from(!matches!(tok, Tok::Space(_))))?;
         match tok {
             Tok::LBrace => {
                 let inner = self.parse_row(depth + 1, None)?;
@@ -293,6 +313,7 @@ impl<'a> Parser<'a> {
             Tok::Number(s) => Ok(MathBox::Number(s.clone())),
             Tok::Ident(s) => Ok(MathBox::Ident(s.clone())),
             Tok::Op(s) => Ok(MathBox::Op(s.clone())),
+            Tok::Space(c) => Ok(MathBox::Text(c.to_string())),
             Tok::LBracket => Ok(MathBox::Op("[".into())),
             Tok::RBracket => Ok(MathBox::Op("]".into())),
             Tok::Cmd(cmd) => self.parse_cmd(cmd, depth),
@@ -430,6 +451,16 @@ fn flatten_text(b: &MathBox) -> String {
         MathBox::Ident(s) | MathBox::Number(s) | MathBox::Op(s) | MathBox::Text(s) => s.clone(),
         MathBox::Row(items) => items.iter().map(flatten_text).collect::<String>(),
         _ => String::new(),
+    }
+}
+
+/// The space nearest in width to a TeX spacing command.
+fn tex_space(c: char) -> Option<char> {
+    match c {
+        ',' => Some('\u{2009}'),
+        ':' | '>' | ';' => Some('\u{2005}'),
+        c if c.is_whitespace() => Some(WORD_SPACE),
+        _ => None,
     }
 }
 

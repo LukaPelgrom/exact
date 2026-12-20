@@ -228,10 +228,21 @@ impl StylePresetTable {
         out
     }
 
+    /// Check a table even when the caller needs only its length.
+    pub(crate) fn validate_count(bytes: &[u8]) -> Result<usize, WireError> {
+        Self::read(bytes, None)
+    }
+
     /// Decode and strictly validate `SPT1` bytes. Empty slice decodes to an empty table.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut table = Self::default();
+        Self::read(bytes, Some(&mut table.entries))?;
+        Ok(table)
+    }
+
+    fn read(bytes: &[u8], mut entries: Option<&mut Vec<u32>>) -> Result<usize, WireError> {
         if bytes.is_empty() {
-            return Ok(Self::default());
+            return Ok(0);
         }
         if bytes.len() < 5 {
             return Err(WireError::Truncated);
@@ -250,14 +261,16 @@ impl StylePresetTable {
         if bytes.len() != expected {
             return Err(WireError::InvalidTag);
         }
-        let mut entries = Vec::with_capacity(count);
-        for i in 0..count {
-            let off = 5 + i * 4;
-            let word =
-                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-            StylePreset::unpack(word)?;
-            entries.push(word);
+        if let Some(out) = &mut entries {
+            out.reserve_exact(count);
         }
-        Ok(Self { entries })
+        for chunk in bytes[5..].chunks_exact(4) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            StylePreset::unpack(word)?;
+            if let Some(out) = &mut entries {
+                out.push(word);
+            }
+        }
+        Ok(count)
     }
 }

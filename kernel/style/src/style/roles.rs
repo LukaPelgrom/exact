@@ -325,7 +325,11 @@ pub fn theme_css() -> String {
     for id in 0..=u8::MAX {
         let Some(role) = role_of(id) else { break };
         let Some(o) = overridden(id) else { continue };
-        out.push_str(&theme_property(role));
+        if out.is_empty() {
+            out.reserve(256);
+            out.push_str(":root{");
+        }
+        write_theme_property(&mut out, role);
         out.push(':');
         crate::gradient::color_css(&mut out, o);
         out.push(';');
@@ -351,13 +355,16 @@ pub fn theme_css() -> String {
     if out.is_empty() {
         return out;
     }
+    out.push('}');
     // A scheme the element's own style writes (the wasm host's, and a bound
     // one on the JS target's; its classes are listed by the emitter).
-    let scheme = match overridden_canvas_text() {
-        true => format!("#exact-root [style*=color-scheme]{{{SCHEME_COLOR}}}"),
-        false => String::new(),
-    };
-    format!(":root{{{out}}}{scheme}{}", brand_states())
+    if overridden_canvas_text() {
+        out.push_str("#exact-root [style*=color-scheme]{");
+        out.push_str(SCHEME_COLOR);
+        out.push('}');
+    }
+    write_brand_states(&mut out);
+    out
 }
 
 /// @ref LLP 1129 D2, D3 — what a theme's accent and selection colours
@@ -368,9 +375,8 @@ pub fn theme_css() -> String {
 /// accent fills. Selected text takes the theme's `Highlight` pair; unsaid,
 /// no `::selection` rule is written, since one changes how an engine draws
 /// an inactive selection.
-fn brand_states() -> String {
+fn write_brand_states(out: &mut String) {
     let said = |name: &str| role(name).is_some_and(|id| overridden(id).is_some());
-    let mut out = String::new();
     if overridden(accent()).is_some() {
         // Two ids and nothing else: over the shell's `outline: revert` on
         // its controls (one id, index.html) and under the author's classes
@@ -391,7 +397,6 @@ fn brand_states() -> String {
              color:var(--exact-highlight-text,HighlightText)}",
         );
     }
-    out
 }
 
 /// @ref LLP 1095 D4 — a theme's `CanvasText` is a `color` on the web's root,
@@ -405,15 +410,43 @@ pub const SCHEME_COLOR: &str = "color:var(--exact-scheme-color,currentcolor)";
 /// The JS target's rule for its classes `.c1`… (`classes[0]`…) that set a
 /// scheme: [`SCHEME_COLOR`] on them. None without a theme.
 pub fn scheme_classes(classes: &[String]) -> String {
-    let schemed: Vec<String> = classes
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.contains("color-scheme:light") || c.contains("color-scheme:dark"))
-        .map(|(i, _)| format!(".c{}", i + 1))
-        .collect();
-    match overridden_canvas_text() && !schemed.is_empty() {
-        true => format!("#exact-root :is({}){{{SCHEME_COLOR}}}", schemed.join(",")),
-        false => String::new(),
+    use std::fmt::Write as _;
+    if !overridden_canvas_text() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, c) in classes.iter().enumerate() {
+        if c.contains("color-scheme:light") || c.contains("color-scheme:dark") {
+            if out.is_empty() {
+                out.reserve(64 + SCHEME_COLOR.len());
+                out.push_str("#exact-root :is(");
+            } else {
+                out.push(',');
+            }
+            let _ = write!(out, ".c{}", i + 1);
+        }
+    }
+    if !out.is_empty() {
+        out.push_str("){");
+        out.push_str(SCHEME_COLOR);
+        out.push('}');
+    }
+    out
+}
+
+fn write_theme_property(out: &mut String, role: &ColorRole) {
+    out.push_str("--exact-");
+    match role.name {
+        "AccentColor" => out.push_str("accent"),
+        n if is_css_system(role) => {
+            for (i, c) in n.chars().enumerate() {
+                if c.is_ascii_uppercase() && i > 0 {
+                    out.push('-');
+                }
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+        n => out.push_str(n),
     }
 }
 
@@ -422,18 +455,9 @@ pub fn scheme_classes(classes: &[String]) -> String {
 /// colour's in kebab case as the look's sheets spell them
 /// (`--exact-gray-text`), an Exact role's by its name.
 pub fn theme_property(role: &ColorRole) -> String {
-    let name = match role.name {
-        "AccentColor" => "accent".to_string(),
-        n if is_css_system(role) => n.chars().enumerate().fold(String::new(), |mut k, (i, c)| {
-            if c.is_ascii_uppercase() && i > 0 {
-                k.push('-');
-            }
-            k.push(c.to_ascii_lowercase());
-            k
-        }),
-        n => n.to_string(),
-    };
-    format!("--exact-{name}")
+    let mut out = String::with_capacity(8 + role.name.len() + 4);
+    write_theme_property(&mut out, role);
+    out
 }
 
 thread_local! {
@@ -668,25 +692,29 @@ pub fn parse_platform(text: &str) -> Option<ColorValue> {
         .trim()
         .strip_prefix("-exact-platform-color(")?
         .strip_suffix(')')?;
-    let mut parts = Vec::new();
+    let mut parts = [""; 3];
+    let mut nparts = 0usize;
     let (mut depth, mut start) = (0i32, 0);
     for (i, c) in inner.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                parts.push(inner[start..i].trim());
+                if nparts == parts.len() {
+                    return None;
+                }
+                parts[nparts] = inner[start..i].trim();
+                nparts += 1;
                 start = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(inner[start..].trim());
-    let fallback_text = parts.pop()?;
+    let fallback_text = inner[start..].trim();
     let fallback = super::ColorValue::parse_pair(fallback_text)
         .or_else(|| Color::parse(fallback_text).map(ColorValue::Fixed))?;
     let (mut ios, mut macos, mut web) = (None, None, None);
-    for part in &parts {
+    for &part in &parts[..nparts] {
         let (platform, name) = part.split_once(char::is_whitespace)?;
         let name = name.trim();
         let slot = match platform {
@@ -695,12 +723,13 @@ pub fn parse_platform(text: &str) -> Option<ColorValue> {
             "web" if !name.is_empty() && !name.contains(['{', '}', ';']) => &mut web,
             _ => return None,
         };
-        if slot.replace(Box::<str>::from(name)).is_some() {
+        if slot.replace(name).is_some() {
             return None;
         }
     }
-    let mut canonical = String::from("-exact-platform-color(");
-    for (platform, name) in [("ios", &ios), ("macos", &macos), ("web", &web)] {
+    let mut canonical = String::with_capacity(inner.len() + 28);
+    canonical.push_str("-exact-platform-color(");
+    for (platform, name) in [("ios", ios), ("macos", macos), ("web", web)] {
         if let Some(n) = name {
             canonical.push_str(platform);
             canonical.push(' ');
@@ -718,9 +747,9 @@ pub fn parse_platform(text: &str) -> Option<ColorValue> {
         return Some(fallback);
     }
     table.push(Arc::new(PlatformColor {
-        ios,
-        macos,
-        web,
+        ios: ios.map(Box::<str>::from),
+        macos: macos.map(Box::<str>::from),
+        web: web.map(Box::<str>::from),
         fallback,
         text: canonical.into(),
     }));
@@ -765,7 +794,7 @@ pub fn reference_css(out: &mut String, c: ColorValue, mode: ColorText) {
                 Some(ColorValue::Role(_)) | None => {}
                 Some(o) if mode == ColorText::Css && LIVE_PROPERTIES.with(|l| l.get()) => {
                     out.push_str("var(");
-                    out.push_str(&theme_property(r));
+                    write_theme_property(out, r);
                     out.push_str(", ");
                     crate::gradient::color_text(out, o, mode);
                     out.push(')');
@@ -778,7 +807,9 @@ pub fn reference_css(out: &mut String, c: ColorValue, mode: ColorText) {
                 if named {
                     // An Exact role's name is lower case already.
                     out.push_str("var(--exact-");
-                    out.push_str(&r.name.to_ascii_lowercase());
+                    for c in r.name.chars() {
+                        out.push(c.to_ascii_lowercase());
+                    }
                     out.push_str(", ");
                 }
                 out.push_str("var(--exact-accent, AccentColor)");

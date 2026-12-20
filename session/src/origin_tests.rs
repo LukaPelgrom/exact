@@ -71,6 +71,7 @@ impl Door for Counting {
         &self,
         work: Posted<CollectionCapability>,
     ) -> Result<(), Box<NotPosted<CollectionCapability>>> {
+        assert_ne!(self.1.get().pumps, 0, "arm the session wake before posting");
         bump(&self.1, |c| c.posts += 1);
         Door::post(&self.0, work)
     }
@@ -126,14 +127,7 @@ fn launched_at<D: Door>(
     let (tell, inbox) = mpsc::channel();
     let count = Shared::default();
     let shared = count.clone();
-    let engine = launch(
-        &inbox,
-        tell,
-        app,
-        Some(data.into()),
-        || Ok(()),
-        |w| door(w, shared),
-    )?;
+    let engine = launch(tell, app, Some(data.into()), || Ok(()), |w| door(w, shared))?;
     let mut me = Hostless {
         engine,
         inbox,
@@ -382,4 +376,35 @@ fn an_add_the_session_ends_on_is_committed() {
 #[test]
 fn an_end_that_does_not_wait_for_its_posts_is_refused() {
     assert_eq!(ended_at_once(true), Vec::<String>::new());
+}
+
+#[test]
+fn launch_admits_flat_and_projected_account_envelopes_before_refusing_the_directory() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contract/tests/fixtures/account");
+    let source = std::fs::read_to_string(fixture.join("app.contract")).unwrap();
+    let manifest = std::fs::read(fixture.join("app.json")).unwrap();
+    assert_eq!(source.matches("order (id)").count(), 1);
+    for (order, projected) in [("order (id)", false), ("order (title desc)", true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().canonicalize().unwrap();
+        let entry = app.join("app.contract");
+        std::fs::write(&entry, source.replace("order (id)", order)).unwrap();
+        std::fs::write(app.join("app.json"), &manifest).unwrap();
+        let compiled = contract::compile_path_collection_mapped(&entry).unwrap();
+        assert_eq!(
+            compiled.plan.declaration().projected_order().is_some(),
+            projected
+        );
+        for (data, parent) in [
+            (Some(app.join("stores/notes")), app.join("stores")),
+            (None, app.join(".exact/data")),
+        ] {
+            let (send, _receive) = mpsc::channel();
+            let reason = launch(send, &app, data, || Ok(()), |writer| writer)
+                .err()
+                .expect("an installation directory must refuse the account");
+            assert!(reason.contains("account-capable directory"), "{reason}");
+            assert!(!parent.exists());
+        }
+    }
 }

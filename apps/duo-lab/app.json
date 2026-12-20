@@ -20,6 +20,9 @@
     "keyboard-route": [
       "ios"
     ],
+    "navigation-bar": [
+      "ios"
+    ],
     "arranged-panes": [
       "ios"
     ],

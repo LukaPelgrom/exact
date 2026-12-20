@@ -1,12 +1,7 @@
 //! Reader pieces lower into the same elements and rows as ordinary text.
 #[path = "markup-row.rs"]
 pub(crate) mod row;
-use crate::{
-    lowering::Expr,
-    plan::Plan,
-    projection::{escape, record_region_link},
-    resource::quote,
-};
+use crate::{lowering::Expr, plan::Plan, projection::escape, resource::quote};
 use exact_kernel_style::PropId;
 use exact_plan::{BindingKind, NodesId};
 use std::collections::BTreeMap;
@@ -37,11 +32,12 @@ impl Node {
         &self,
         site: Option<usize>,
         serial: &mut usize,
-        links: &mut Option<&mut Vec<String>>,
+        links: &mut Option<(&Plan, &mut Vec<String>)>,
     ) -> String {
-        if let Some(links) = links.as_deref_mut() {
-            if let Some(href) = self.attrs.get("href") {
-                record_region_link(links, href);
+        if let Some((plan, links)) = links {
+            let href = self.attrs.get("href").map(String::as_str);
+            if let Some(target) = crate::routes::local_target(plan, href) {
+                links.push(target.into());
             }
         }
         let n = *serial;
@@ -96,7 +92,11 @@ impl Content {
         self.nodes.iter().all(|node| node.links_allowed(&allowed))
     }
 
-    pub(crate) fn html(&self, site: Option<usize>, mut links: Option<&mut Vec<String>>) -> String {
+    pub(crate) fn html(
+        &self,
+        site: Option<usize>,
+        mut links: Option<(&Plan, &mut Vec<String>)>,
+    ) -> String {
         let mut serial = 0;
         self.nodes
             .iter()

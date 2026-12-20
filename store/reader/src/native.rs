@@ -47,18 +47,7 @@ fn record_header(b: &[u8], kind: u8) -> bool {
 /// CRC-32 (reflected 0xEDB88320), the sum that encloses a self-summed region: under the
 /// CRC-32C its records and headers end in, a region and its own sum would cancel.
 fn crc32(parts: &[&[u8]]) -> u32 {
-    let mut c = !0u32;
-    for &byte in parts.iter().flat_map(|p| p.iter()) {
-        c ^= u32::from(byte);
-        for _ in 0..8 {
-            c = if c & 1 == 1 {
-                (c >> 1) ^ 0xEDB8_8320
-            } else {
-                c >> 1
-            };
-        }
-    }
-    !c
+    crc32_ieee(parts)
 }
 
 /// Bytes closed by a CRC-32 of everything before their last four.
@@ -67,16 +56,6 @@ fn closed(b: &[u8]) -> bool {
         return false;
     };
     u32_at(b, at) == Some(crc32(&[&b[..at]]))
-}
-
-fn common(mut b: Vec<u8>, kind: u8) -> Result<Vec<u8>, Outcome> {
-    if !record_header(&b, kind) {
-        return refuse(Rule::Header);
-    }
-    b[8] = 1;
-    let sum = crc(&b[..12]);
-    b[12..16].copy_from_slice(&sum.to_le_bytes());
-    Ok(b)
 }
 
 /// The store identity a valid selector names, whatever its partition.
@@ -259,7 +238,7 @@ pub fn native_head(selector: &[u8], slots: &[u8]) -> Option<NativeHead> {
 
 /// The image contains names relative to the selected incarnation directory.
 pub fn read_native(partition: u128, selector: &[u8], files: &BTreeMap<String, Vec<u8>>) -> Outcome {
-    decode(partition, selector, files, None).unwrap_or_else(|e| e)
+    decode(partition, selector, &ImageView::from_image(files), None).unwrap_or_else(|e| e)
 }
 
 /// The attempts a reader in another process makes while the writer moves under it.
@@ -358,9 +337,13 @@ fn under_head(
         },
         None => roots.iter().max_by_key(|r| r.0).copied(),
     };
-    let mut view = files.clone();
-    view.insert("0".into(), slots.clone());
+    let mut view = ImageView {
+        files,
+        slots: Some(slots),
+        log_limits: [None; 2],
+    };
     if let Some((_, b)) = root {
+        let live_seg = segment_of(b, 1);
         for i in 0..2 {
             let s = segment_of(b, i);
             let named = head.as_ref().and_then(|h| {
@@ -368,15 +351,13 @@ fn under_head(
                     .find(|&j| (h.files[j], h.identities[j]) == (s.file, s.id))
                     .map(|j| h.ends[j])
             });
-            let minimum = if i == 0 && s.file != segment_of(b, 1).file {
+            let minimum = if i == 0 && s.file != live_seg.file {
                 u64_at(b, 136).unwrap_or(UNIT as u64)
             } else {
-                segment_of(b, 1).frame
+                live_seg.frame
             };
             let end = usize::try_from(named.unwrap_or(minimum)).unwrap_or(usize::MAX);
-            if let Some(log) = view.get_mut(&format!("l{}", s.file)) {
-                log.truncate(end);
-            }
+            view.log_limits[i] = Some((s.file, end));
         }
     }
     let under = head.filter(|_| root.is_some()).map(|h| h.root);
@@ -392,13 +373,16 @@ fn epoch_of(root: &[u8], _selector: &[u8]) -> u64 {
 fn decode(
     partition: u128,
     selector: &[u8],
-    files: &Image,
+    files: &ImageView<'_>,
     under: Option<u64>,
 ) -> Result<Outcome, Outcome> {
-    native_directory(partition, selector).ok_or(Outcome::CannotRecover(Rule::Missing))?;
     let owner = selector_store(selector).ok_or(Outcome::CannotRecover(Rule::Missing))?;
-    let file = |s: &str| files.get(s).ok_or(Outcome::CannotRecover(Rule::Missing));
-    let slots = file("0")?;
+    if bytes_at(selector, 16) != Some(partition.to_le_bytes()) {
+        return Err(Outcome::CannotRecover(Rule::Missing));
+    }
+    let slots = files
+        .get("0")
+        .ok_or(Outcome::CannotRecover(Rule::Missing))?;
     // A slot whose header holds under another version is a format this reader does not
     // read, even when the old slots file has a different length (§15).
     let version = |u: &[u8]| {
@@ -480,17 +464,31 @@ fn check_root_counters((generation, root): (u64, &[u8])) -> Result<(), Outcome> 
 /// root names is walked from the oldest segment frame it names in it, a frozen segment's
 /// file apart from the live one only to the end the root names. The live file's chain may
 /// hold one segment more than the root names, when the root names no frozen one.
-fn logs_of(root: &[u8], files: &Image, virtual_files: &mut Files) -> Result<Vec<u32>, Outcome> {
+fn logs_of(
+    root: &[u8],
+    files: &ImageView<'_>,
+    virtual_files: &mut Files,
+) -> Result<Vec<u32>, Outcome> {
     let (frozen, live) = (segment_of(root, 0), segment_of(root, 1));
-    let named: Vec<SegmentName> = [frozen, live].into_iter().filter(|s| s.log != 0).collect();
+    let mut named_buf = [live; 2];
+    let mut named_len = 0;
+    for s in [frozen, live] {
+        if s.log != 0 {
+            named_buf[named_len] = s;
+            named_len += 1;
+        }
+    }
+    let named = &named_buf[..named_len];
     let apart = frozen.log != 0 && frozen.file != live.file;
-    let mut read: Vec<Segment> = Vec::new();
-    let mut walked: Vec<u32> = Vec::new();
-    for s in &named {
-        if walked.contains(&s.file) {
+    let mut read: Vec<Segment> = Vec::with_capacity(2);
+    let mut walked = [0u32; 2];
+    let mut walked_len = 0;
+    for s in named {
+        if walked[..walked_len].contains(&s.file) {
             continue;
         }
-        walked.push(s.file);
+        walked[walked_len] = s.file;
+        walked_len += 1;
         let from = named
             .iter()
             .filter(|o| o.file == s.file)
@@ -499,7 +497,7 @@ fn logs_of(root: &[u8], files: &Image, virtual_files: &mut Files) -> Result<Vec<
             .unwrap_or(UNIT as u64);
         let until = (apart && s.file == frozen.file).then(|| u64_at(root, 136).unwrap_or(0));
         let bytes = files
-            .get(&format!("l{}", s.file))
+            .get_num(b'l', s.file)
             .ok_or(Outcome::CannotRecover(Rule::Missing))?;
         let mut ids = [0; 24];
         ids[..16].copy_from_slice(&root[16..32]);
@@ -560,21 +558,29 @@ fn engine_unit(epoch: u64, first: u64) -> Vec<u8> {
     b
 }
 
-/// `count` bytes from `at`, skipping the eight zero bytes that begin each later unit.
-fn field(data: &[u8], mut at: usize, start: usize, count: usize) -> Option<(usize, Vec<u8>)> {
-    let mut b = Vec::new();
-    while b.len() < count {
+/// Copies `out.len()` bytes from `at`, skipping the eight zero bytes that begin each later unit.
+fn field_into(data: &[u8], mut at: usize, start: usize, out: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < out.len() {
         if at != start && at.is_multiple_of(UNIT) {
             if data.get(at..at + 8)? != [0; 8] {
                 return None;
             }
             at += 8;
         }
-        let n = (UNIT - at % UNIT).min(count - b.len());
-        b.extend(data.get(at..at + n)?);
+        let n = (UNIT - at % UNIT).min(out.len() - filled);
+        out[filled..filled + n].copy_from_slice(data.get(at..at + n)?);
+        filled += n;
         at += n;
     }
-    Some((at, b))
+    Some(at)
+}
+
+/// `count` bytes from `at`, skipping the eight zero bytes that begin each later unit.
+fn field(data: &[u8], at: usize, start: usize, count: usize) -> Option<(usize, Vec<u8>)> {
+    let mut b = alloc::vec![0u8; count];
+    let next = field_into(data, at, start, &mut b)?;
+    Some((next, b))
 }
 
 #[derive(Clone)]
@@ -601,7 +607,8 @@ impl Frame {
 /// A whole frame of this log (`ids`: its store and file identities) at `at`. A frame whose
 /// offset is all ones is a host frame: one unit from a unit boundary, a segment's.
 fn frame(b: &[u8], ids: &[u8; 24], at: usize) -> Option<Frame> {
-    let (cursor, h) = field(b, at, at, FRAME)?;
+    let mut h = [0u8; FRAME];
+    let cursor = field_into(b, at, at, &mut h)?;
     let tag: [u8; 8] = h[..8].try_into().ok()?;
     if ![FIRST, MORE, FLOOR].contains(&&tag) || h[8..32] != ids[..] {
         return None;
@@ -634,6 +641,7 @@ fn frame(b: &[u8], ids: &[u8; 24], at: usize) -> Option<Frame> {
     };
     if offset.is_none() {
         data.truncate(68);
+        data.shrink_to_fit();
     }
     sound.then_some(Frame {
         tag,
@@ -650,22 +658,25 @@ fn frame(b: &[u8], ids: &[u8; 24], at: usize) -> Option<Frame> {
 /// entries and a 4-byte sum, with eight zero bytes at each later unit of the view.
 fn one_record(offset: usize, data: &[u8]) -> bool {
     let boundary = UNIT - offset % UNIT;
-    let word = |i: usize| i >= boundary && (i - boundary) % UNIT < 8;
-    let prefix: Option<Vec<u8>> = (0..)
-        .filter(|&i| !word(i))
-        .take(8)
-        .map(|i| data.get(i).copied())
-        .collect();
-    let Some(prefix) = prefix else {
-        return false;
-    };
-    let length = u32_at(&prefix, 0).unwrap_or(0);
-    if u32_at(&prefix, 4) != Some(!length) {
+    let mut prefix = [0u8; 8];
+    let (mut i, mut filled) = (0usize, 0usize);
+    while filled < 8 {
+        if i >= boundary && (i - boundary) % UNIT < 8 {
+            i += 8 - (i - boundary) % UNIT;
+        }
+        let Some(&byte) = data.get(i) else {
+            return false;
+        };
+        prefix[filled] = byte;
+        filled += 1;
+        i += 1;
+    }
+    let length = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    if u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) != !length {
         return false;
     }
     let bytes = 32usize.saturating_add(length as usize);
-    let first = UNIT - offset % UNIT;
-    let words = bytes.saturating_sub(first).div_ceil(UNIT - 8);
+    let words = bytes.saturating_sub(boundary).div_ceil(UNIT - 8);
     data.len() == bytes.saturating_add(8 * words)
 }
 
@@ -971,7 +982,9 @@ fn unpack_log(
     let first = b
         .get(..UNIT)
         .ok_or(Outcome::CannotRecover(Rule::FirstUnit))?;
-    common(first.to_vec(), LOG)?;
+    if !record_header(first, LOG) {
+        return refuse(Rule::Header);
+    }
     let empty = first[16..36]
         .iter()
         .chain(&first[60..UNIT - 4])
@@ -1019,7 +1032,7 @@ const LIST_HEAD: usize = 20;
 /// file the image holds and sealed by the checksum its reference states; the pages are
 /// recorded in `pages`.
 fn list(
-    files: &Image,
+    files: &ImageView<'_>,
     store: &[u8],
     root: (u32, u64, u32),
     level: Option<u8>,
@@ -1028,7 +1041,7 @@ fn list(
     let (file, offset, sum) = root;
     let start = usize::try_from(offset).ok()?;
     let page = files
-        .get(&format!("r{file}"))?
+        .get_num(b'r', file)?
         .get(start..start.checked_add(PAGE)?)?;
     let at = page[0]
         .checked_sub(0x40)
@@ -1158,6 +1171,11 @@ impl Cursor<'_> {
         let n = usize::from(u16_at(self.take(2)?, 0)?);
         Some(self.take(n)?.to_vec())
     }
+    fn skip_key(&mut self) -> Option<()> {
+        let n = usize::from(u16_at(self.take(2)?, 0)?);
+        self.take(n)?;
+        Some(())
+    }
 }
 
 /// A run's parts in key order: every page from `root` down, each a listed file's within
@@ -1206,7 +1224,7 @@ fn table(
                 named,
             });
         } else {
-            r.key()?;
+            r.skip_key()?;
             let child = (r.u32()?, r.u64()?, r.u32()?);
             r.take(56)?;
             parts.extend(table(image, ends, child, Some(page[0] - 1), pages)?);
@@ -1260,13 +1278,18 @@ fn checked(
     #[cfg(not(test))]
     let _ = checks;
     // A list page is counted from the tree, not in its file's referenced bytes.
+    let mut listed_sorted = listed.to_vec();
+    listed_sorted.sort_unstable();
+    let mut sums: BTreeMap<u32, u64> = BTreeMap::new();
+    for r in &ranges {
+        if listed_sorted.binary_search(r).is_err() {
+            *sums.entry(r.0).or_insert(0) += r.2;
+        }
+    }
     let referenced = files
         .iter()
         .filter(|f| f.1 & VALUES == 0)
-        .all(|&(n, _, referenced)| {
-            let parts = ranges.iter().filter(|r| r.0 == n && !listed.contains(r));
-            parts.map(|r| r.2).sum::<u64>() == referenced
-        });
+        .all(|&(n, _, referenced)| sums.get(&n).copied().unwrap_or(0) == referenced);
     let listed = files.windows(2).all(|w| w[0].0 < w[1].0);
     apart && referenced && listed
 }
@@ -1292,19 +1315,20 @@ fn values_checked(files: &[(u32, u64, u64)], values: &[(u32, u64, u64)]) -> bool
     let apart = ranges
         .windows(2)
         .all(|w| w[0].0 != w[1].0 || w[0].1 + w[0].2 <= w[1].1);
+    let mut sums: BTreeMap<u32, u64> = BTreeMap::new();
+    for r in &ranges {
+        *sums.entry(r.0).or_insert(0) += r.2;
+    }
     let referenced = files
         .iter()
         .filter(|f| f.1 & VALUES != 0)
-        .all(|&(n, _, referenced)| {
-            let named = ranges.iter().filter(|r| r.0 == n);
-            named.map(|r| r.2).sum::<u64>() == referenced
-        });
+        .all(|&(n, _, referenced)| sums.get(&n).copied().unwrap_or(0) == referenced);
     values.iter().all(within) && apart && referenced
 }
 
 /// The runs the root slot's layout names, each part read as format 1 reads a run, newest
 /// run first, then the logs the root names.
-fn parted(root: &[u8], selector: &[u8], files: &Image) -> Result<Outcome, Outcome> {
+fn parted(root: &[u8], selector: &[u8], files: &ImageView<'_>) -> Result<Outcome, Outcome> {
     let mut l = layout(root, ROOT_FIELDS).ok_or(Outcome::CannotRecover(Rule::Manifest))?;
     let mut listed = Vec::new();
     if let Some((at, count)) = l.list {
@@ -1322,7 +1346,7 @@ fn parted(root: &[u8], selector: &[u8], files: &Image) -> Result<Outcome, Outcom
     let mut image = BTreeMap::new();
     for (&(n, stated, _), id) in l.files.iter().zip(&l.ids) {
         let bytes = files
-            .get(&format!("r{n}"))
+            .get_num(b'r', n)
             .ok_or(Outcome::CannotRecover(Rule::Missing))?;
         let (end, kind) = (stated & !VALUES, u8::from(stated & VALUES != 0));
         // A run file of another store, or another of this store's files at the same
@@ -1341,7 +1365,7 @@ fn parted(root: &[u8], selector: &[u8], files: &Image) -> Result<Outcome, Outcom
         if header.is_none() || (bytes.len() as u64) < end.max(RUN_HEADER as u64) {
             return refuse(Rule::Header);
         }
-        image.insert(n, bytes.as_slice());
+        image.insert(n, bytes);
     }
     let ends = l
         .files
@@ -1361,37 +1385,29 @@ fn parted(root: &[u8], selector: &[u8], files: &Image) -> Result<Outcome, Outcom
     let commit = u64_at(root, 144).unwrap();
     let mut rows = Rows::new();
     let mut values = Vec::new();
+    let mut pointers = Vec::new();
     for part in runs.iter().flatten() {
         let at = part.offset as usize;
-        let bytes = image[&part.file][at..at + part.length as usize].to_vec();
-        let Some((_, _, last)) = footer(&bytes, part.checksum, false) else {
+        let bytes = &image[&part.file][at..at + part.length as usize];
+        let Some((_, _, last)) = footer(bytes, part.checksum, false) else {
             return refuse(Rule::RunFooter);
         };
         if last > commit {
             return refuse(Rule::Sequence);
         }
-        let one = Manifest {
-            generation: 1,
-            epoch: 0,
-            next: 3,
-            runs: alloc::vec![(2, bytes.len() as u64, part.checksum), (2, 0, 0)],
-            logs: Vec::new(),
-            first: last + 1,
-        };
         let mut own = Rows::new();
-        let mut pointers = Vec::new();
-        run(
-            &Files::from([(2, bytes)]),
-            &one,
+        pointers.clear();
+        run_bytes(
+            bytes,
+            (bytes.len() as u64, part.checksum),
             0,
+            false,
             &mut (last + 1),
             &mut own,
             (true, Seed::Sound),
             &mut pointers,
+            Some((&part.first, &part.last)),
         )?;
-        // A merge in progress lists a part it stopped within from its first row above
-        // what its output holds: the rows below its interval are not the part's.
-        own.retain(|key, _| part.first <= *key && *key <= part.last);
         let deletes = own.values().filter(|v| v.is_none()).count() as u64;
         let ends = own.first_key_value().map(|e| e.0) == Some(&part.first)
             && own.last_key_value().map(|e| e.0) == Some(&part.last);

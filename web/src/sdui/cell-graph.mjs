@@ -1,5 +1,7 @@
 // Chunk 2: Reactive WidgetCellGraph (LLP 1210.000 D3, D5.2, LLP 1222.000/1222.002, <= 1.8 KiB Br).
-const M = Math, { floor: fl, abs, min, max } = M, { isFinite: F, isNaN: N } = Number, S = String;
+import { MAX_EVENT_BYTES, fixed, plain, display } from "./host-core.mjs";
+
+const M = Math, { floor: fl, abs, min, max } = M, { isFinite: F, isNaN: N } = Number;
 const EM = "\u2014", BE = "BudgetExceeded", IT = "InvalidTag", OL = "OpLimitExceeded";
 const fail = (m) => { throw Error(m); };
 const chkS = (s, m = 1024) => { if (new Blob([s]).size > m) fail(BE); };
@@ -9,25 +11,20 @@ const bl = (s) => (s.k === 1 ? s.v : s.k ? !!s.v.length : F(s.v) && !!s.v);
 const eq = (a, b) => a.k === b.k && (a.k ? a.v === b.v : (N(a.v) && N(b.v)) || cn(a.v) === cn(b.v));
 const V = (k, v) => { if (k === 2) chkS(v); return { k, v: k ? v : F(v) ? cn(v) : NaN }; };
 
-const fx = (v, d = 0, grp = 0, pre = "") => {
-  const sc = 10 ** d, s = BigInt(min(fl(abs(v) * sc + 0.5 + 1e-12), 1e30)), dv = BigInt(sc);
-  const w = s / dv, f = s % dv;
-  const ip = grp ? S(w).replace(/\B(?=(\d{3})+(?!\d))/g, ",") : w;
-  return `${v < 0 && s ? "-" : ""}${pre}${ip}${d ? "." + S(f).padStart(d, "0") : ""}`;
-};
-
-export function formatNumber(raw, fmt) {
-  const v = cn(raw);
+export function formatNumber(v, fmt) {
+  if (!fmt) return plain(v);
   if (!F(v)) return EM;
-  if (!fmt) return abs(v) < 1e15 && abs(v - M.trunc(v)) < 1e-12 ? fx(v) : fx(v, 2).replace(/\.?0+$/, "");
-  if (fmt < 4) return fx(v, fmt - 1);
-  if (fmt < 6) return fx(v, fmt === 4 ? 2 : 0, 1, "$");
-  if (fmt < 9) return fx(v * 100, fmt - 6) + "%";
-  for (const [l, u] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]]) if (abs(v) >= l) return fx(v / l, 1) + u;
-  return fx(v);
+  if (fmt < 4) return fixed(v, fmt - 1);
+  if (fmt < 6) {
+    return fixed(v, fmt === 4 ? 2 : 0)
+      .replace(/^-?/, sign => sign + "$")
+      .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+  if (fmt < 9) return fixed(v * 100, fmt - 6) + "%";
+  for (const [l, u] of [[1e9, "B"], [1e6, "M"], [1e3, "K"]]) if (abs(v) >= l) return fixed(v / l, 1) + u;
+  return fixed(v);
 }
 
-const disp = (s) => (s.k ? S(s.v) : formatNumber(s.v));
 const MATH = [
   abs, min, max, (a, b, c) => (b > c ? NaN : min(max(a, b), c)),
   fl, M.ceil, (a) => fl(a + 0.5), M.pow, M.sqrt, M.log, M.exp, (a, b) => (F(b) ? a % b : NaN),
@@ -61,7 +58,7 @@ export class WidgetCellGraph {
     if (t === 8) return V(2, formatNumber(nm(ev(x.a)), x.fmt));
     if (t === 9) {
       let o = "";
-      for (const p of x.parts) chkS(o += p.lit ?? disp(ev(p.expr)), 256);
+      for (const p of x.parts) chkS(o += p.lit ?? display(ev(p.expr)), 256);
       return V(2, o);
     }
     const tbl = this.sk.tables[x.tbl];
@@ -114,12 +111,28 @@ export class WidgetCellGraph {
       if (s.has(i)) fail("DuplicateAssignTarget");
       s.add(i);
       const r = this.e(o.expr, this.calcVals, 0), k = c.k;
-      st.push([i, V(k, k ? (k === 1 ? bl(r) : disp(r)) : nm(r))]);
+      st.push([i, V(k, k ? (k === 1 ? bl(r) : display(r)) : nm(r))]);
     }
     this.a(st, 1);
   }
+  runAction({ assignments, emit }, onEvent) {
+    const before = this.vals.slice();
+    try {
+      if (assignments.length) this.applyAssignments(assignments);
+      if (emit) {
+        const json = "{" + emit.fields.map(([k, e]) => `${JSON.stringify(k)}:${JSON.stringify(this.evalRaw(e))}`).join(",") + "}";
+        chkS(json, MAX_EVENT_BYTES);
+        onEvent?.(emit.name, json);
+      }
+      return true;
+    } catch {
+      this.vals = before;
+      this.recompute();
+      return false;
+    }
+  }
   q(x) { this.o = 4096; return this.e(x, this.calcVals, 0); }
   evalBool(x) { return bl(this.q(x)); }
-  evalDisplay(x) { return disp(this.q(x)); }
+  evalDisplay(x) { return display(this.q(x)); }
   evalRaw(x) { return this.q(x).v; }
 }

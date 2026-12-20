@@ -42,6 +42,25 @@ data class SceneEntry(
     val isBackIncoming: Boolean = false,
 )
 
+internal fun SceneNode.readTextStyle(buf: ByteBuffer) {
+    textColor = buf.int
+    fontSize = buf.float
+    fontWeight = buf.short.toInt() and 0xFFFF
+    lineHeight = buf.float
+    val alignment = buf.get().toInt()
+    textAlign = alignment and 0x7F
+    textFlags = buf.get().toInt() and 0xFF
+    opacity = buf.float
+    objectFit = buf.get().toInt() and 0xFF
+    fontFamily = buf.short.toInt() and 0xFFFF
+    maxLines = when {
+        singleLine -> 1
+        ellipsize -> buf.int.also { require(it > 1) }
+        else -> 0
+    }
+    letterSpacing = if (alignment and 0x80 != 0) buf.float else 0f
+}
+
 internal fun accessibilityClassNameOf(node: SceneNode): String = when (node.role) {
     ROLE_BUTTON, ROLE_LINK, ROLE_MENUITEM -> "android.widget.Button"
     ROLE_TEXTBOX, ROLE_SEARCHBOX -> "android.widget.EditText"
@@ -115,6 +134,45 @@ internal fun applyAccessibilityNodeRoleAndRange(info: AccessibilityNodeInfo, nod
     }
 }
 
+internal data class FieldHints(
+    val traits: Int,
+    val placeholderColor: Int,
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f,
+    val left: Float = 0f,
+    val scrollMarginTop: Float = 0f,
+    val scrollMarginBottom: Float = 0f,
+)
+
+internal fun ByteBuffer.readFieldHints(tag: Int): FieldHints {
+    val traits = int
+    val color = int
+    val above = if (tag >= 5) float else 0f
+    val below = if (tag >= 5) float else 0f
+    return if (tag == 3 || tag == 6) {
+        FieldHints(traits, color, float, float, float, float, above, below)
+    } else {
+        FieldHints(traits, color, scrollMarginTop = above, scrollMarginBottom = below)
+    }
+}
+
+internal fun SceneState.beginFieldMounts(whole: Boolean): Map<Int, Int>? {
+    autofocusRequests = null
+    // A theme refresh replaces the scene objects without remounting the editors.
+    if (!whole || editableIds.isEmpty()) return null
+    return editableIds.associateWith { nodes.getValue(it).generation }
+}
+
+internal fun SceneState.takeAutofocus(live: Set<Int>): Int? {
+    val requests = autofocusRequests ?: return null
+    autofocusRequests = null
+    return requests.firstOrNull { id ->
+        val node = nodes.getValue(id)
+        id in live && !node.isDisabled && !node.isReadonlyField && !isEffectivelyAxHidden(id)
+    }
+}
+
 internal class SavedScroll(
     val gen: Int,
     val x: Float,
@@ -127,16 +185,35 @@ internal class ScrollRequest(
     val generation: Int,
     val left: Float?,
     val top: Float?,
-    val revision: Long,
+    val stamp: Long,
+    val across: Boolean,
     previous: ScrollRequest?,
 ) {
     val writeX = left != null && left != previous?.left
-    val writeY = top != null && top != previous?.top
+    var writeY = top != null && top != previous?.top
+    var reportDue: Boolean = previous != null && previous.across == across && previous.reportDue
 }
 
 internal fun SceneState.wroteScroll(id: Int, across: Boolean): Boolean {
     val request = scrollRequests?.get(id) ?: return false
-    return request.revision == revision && (if (across) request.writeX else request.writeY)
+    return request.stamp == applyStamp && (if (across) request.writeX else request.writeY)
+}
+
+// A pending owner still needs a report if the new value clamps to the
+// same offset. Resample at delivery, just as for owners already queued.
+internal fun SceneState.replaceDeferredScroll(id: Int, generation: Int, across: Boolean): Boolean {
+    if (!wroteScroll(id, across)) return false
+    scrollRequests?.get(id)?.takeIf { it.generation == generation && it.across == across }?.reportDue = true
+    return true
+}
+
+// A glide owns both axes. Preserve the final report if the app wrote only the other one.
+internal inline fun SceneState.interruptScroll(id: Int, across: Boolean, glide: Boolean, stop: (Boolean) -> Unit) {
+    if (wroteScroll(id, across) || (glide && wroteScroll(id, !across))) {
+        val written = wroteScroll(id, nodes[id]?.reportsScrollX == true)
+        if (written) scrollRequests?.get(id)?.reportDue = true
+        stop(glide && !written)
+    }
 }
 
 internal fun SceneState.readScrollRequest(node: SceneNode, geometry: Int, buf: ByteBuffer): ScrollRequest? {
@@ -149,23 +226,84 @@ internal fun SceneState.readScrollRequest(node: SceneNode, geometry: Int, buf: B
     check(node.isScrollable && left?.isFinite() != false && top?.isFinite() != false)
     val requests = scrollRequests ?: HashMap<Int, ScrollRequest>().also { scrollRequests = it }
     val previous = requests[node.id]?.takeIf { it.generation == node.generation }
-    val request = ScrollRequest(node.generation, left, top, revision, previous)
-    requests[node.id] = request
-    return request
+    return ScrollRequest(node.generation, left, top, applyStamp, node.reportsScrollX, previous).also { requests[node.id] = it }
 }
 
-internal fun SceneNode.applyScrollBounds(saved: SavedScroll?, request: ScrollRequest?): Boolean {
+internal fun SceneNode.applyScrollBounds(saved: SavedScroll?, request: ScrollRequest?, deferY: Boolean): Boolean {
     if (saved != null && saved.gen == generation) {
         scrollX = saved.x
         scrollY = saved.y
     }
     val beforeX = scrollX
     val beforeY = scrollY
-    if (request != null) {
-        if (request.writeX) scrollX = checkNotNull(request.left)
-        if (request.writeY) scrollY = checkNotNull(request.top)
-    }
+    if (request?.writeX == true) scrollX = checkNotNull(request.left)
+    if (request?.writeY == true) scrollY = checkNotNull(request.top)
     scrollX = scrollX.coerceIn(0f, maxScrollX)
-    scrollY = scrollY.coerceIn(0f, maxScrollY)
+    if (!deferY || request?.writeY == true) scrollY = scrollY.coerceIn(0f, maxScrollY)
+    if (request != null) {
+        if (reportsScrollX && request.writeX && scrollX != beforeX) request.reportDue = true
+        if (!reportsScrollX && request.writeY && scrollY != beforeY) request.reportDue = true
+    }
     return scrollX != beforeX || scrollY != beforeY
+}
+
+// A distant write can leave all mounted rows outside the viewport. Queue
+// the owner so a reveal in this publication can still change its offset.
+internal fun SceneState.queueScrollWrites(
+    pending: LinkedHashMap<Int, Pair<Int, Boolean>>?, root: Int,
+): LinkedHashMap<Int, Pair<Int, Boolean>>? {
+    var reports = pending
+    for ((id, request) in scrollRequests ?: return reports) {
+        if (!request.reportDue) continue
+        val node = nodes[id] ?: continue
+        if (!canReplayScroll(node, root)) continue
+        request.reportDue = false
+        // Placement reports authored vertical writes when it commits the mount.
+        if (LIST_PLACEMENT && !node.reportsScrollX && placements.owns(node)) continue
+        if (reports == null) reports = LinkedHashMap()
+        reports[id] = request.generation to node.reportsScrollX
+    }
+    return reports
+}
+
+// Only the canvas that presents the entire chain can settle a scroll.
+internal inline fun SceneState.walkScrollChain(start: SceneNode, root: Int, visit: (SceneNode) -> Unit): Boolean {
+    var node = start
+    var depth = 0
+    while (true) {
+        if (node.isCovered || node.inert || node.opacity <= 0f || ++depth > nodes.size) return false
+        if (node.isDialogRoot && node.id != root) return false
+        visit(node)
+        if (root != 0 && node.id == root) return true
+        if (node.parentId == 0) return root == 0 && node.id in roots
+        node = nodes[node.parentId] ?: return false
+    }
+}
+
+// An immediate send for another owner leaves the quiet drag deferred until it settles.
+internal fun MutableMap<Int, Pair<Int, Boolean>>.nextDeferred(
+    current: Int, generation: Int, across: Boolean, incoming: Int, defer: Boolean,
+): Int {
+    remove(incoming)
+    if (!defer) return if (current == incoming) 0 else current
+    if (current != incoming && current != 0) put(current, generation to across)
+    return incoming
+}
+
+internal fun SceneState.canReplayScroll(node: SceneNode, root: Int): Boolean =
+    node.isScrollable && node.width > 0f && node.height > 0f && walkScrollChain(node, root) {}
+
+internal fun SceneState.takePendingScroll(pending: MutableMap<Int, Pair<Int, Boolean>>, root: Int): SceneNode? {
+    val entries = pending.entries.iterator()
+    while (entries.hasNext()) {
+        val (id, report) = entries.next()
+        entries.remove()
+        val node = nodes[id] ?: continue
+        val (generation, across) = report
+        if (node.generation == generation && node.reportsScrollX == across &&
+            !ExactCanvasView.isUnboundedQuiet(node.quietLo, node.quietHi) &&
+            canReplayScroll(node, root)
+        ) return node
+    }
+    return null
 }

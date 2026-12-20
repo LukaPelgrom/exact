@@ -1,13 +1,40 @@
 use super::*;
 
 #[test]
-fn created_rows_do_not_reserve_a_set_of_side_tables_per_node() {
+fn removals_follow_the_entire_generated_side_catalogue() {
+    struct SidesInOrder(Vec<Removal>);
+    impl exact_scene::Visit for SidesInOrder {
+        fn side<R: exact_scene::Side>(&mut self) {
+            for key in [1, 2] {
+                self.0.push(Removal::new(key, R::TABLE as u32));
+            }
+        }
+    }
+    let mut expected = SidesInOrder(Vec::new());
+    exact_scene::each_side(&mut expected);
+    let mut removals = expected.0.clone();
+    removals.reverse();
+    helpers::sort_removals(&mut removals);
+    assert_eq!(removals, expected.0);
+}
+
+#[test]
+fn structural_rows_do_not_reserve_side_tables_per_node() {
     use core::mem::size_of;
     let payload = size_of::<(SlotId, Item)>();
     let reserved = size_of::<Fresh>();
     assert!(
         reserved <= payload,
         "a fresh node reserves {reserved} bytes for {payload} bytes of identity and item"
+    );
+    fn stride<T>(_: &[T]) -> usize {
+        size_of::<T>()
+    }
+    let rebuilt = stride(&Built::default().rebuilt);
+    let payload = size_of::<(usize, u32, Node, Option<Vec<u32>>)>();
+    assert!(
+        rebuilt <= payload,
+        "a rebuilt node reserves {rebuilt} bytes for {payload} bytes of data"
     );
 }
 
@@ -28,7 +55,7 @@ fn structural_rows_keep_their_storage_through_native_publication() {
     let copy = rows.clone();
     assert_ne!(copy.texts[&2].1.as_ptr(), address);
     built.retain_native_rows(rows);
-    assert_eq!(built.fresh_rows.unwrap().texts[&2].1.as_ptr(), address);
+    assert_eq!(built.rows.texts[&2].1.as_ptr(), address);
 }
 
 #[test]
@@ -49,7 +76,7 @@ fn structural_rows_move_whole_tables_into_empty_destinations() {
     };
     let original = addresses(&rows);
     assert_ne!(addresses(&rows.clone()), original);
-    crate::carried::merge_sides(&mut held, rows);
+    held.merge(rows);
     assert_eq!(held.labels[&1].1, "Unread");
     assert_eq!(held.labels[&2].1, "Draft");
     assert_eq!(addresses(&held), original, "rebuilt the text table");
@@ -72,6 +99,73 @@ fn splice_keeps_adjacent_created_subtrees_together() {
         assert_eq!(splice.len(), width + 6);
         assert_eq!(splice.held, [(6, 8, width + 1)]);
         assert_eq!(splice.parts.len(), 3, "expanded {width} created nodes");
+    }
+}
+
+#[test]
+fn splice_regions_preserve_moves_and_visit_only_displaced_rows() {
+    let item = |n| Item {
+        node: Node {
+            node: n,
+            ..Node::default()
+        },
+        children: vec![n + 100],
+    };
+    let mut held: Vec<_> = (0..10).map(item).collect();
+    let mut fresh: Vec<_> = (10..13)
+        .map(|n| Fresh {
+            id: SlotId::initial(n),
+            item: item(n),
+        })
+        .collect();
+    // Swap two disjoint subtrees across an insertion and a deletion that cancel.
+    // A deeper insertion shares its position with the following replacement.
+    let splices = [
+        Splice::new(1, 2, 1, vec![Slot::Held(7..8)]),
+        Splice::new(3, 3, 2, vec![Slot::Fresh(0..1)]),
+        Splice::new(3, 4, 1, vec![Slot::Fresh(1..2)]),
+        Splice::new(5, 6, 1, vec![]),
+        Splice::new(7, 8, 1, vec![Slot::Held(1..2)]),
+        Splice::new(9, 9, 1, vec![Slot::Fresh(2..3)]),
+    ];
+    let (placed, visits) = install_splices(&mut held, &mut fresh, &splices);
+    assert_eq!(placed, [10, 11, 12].map(SlotId::initial));
+    assert_eq!(visits.collect::<Vec<_>>(), [1, 3, 4, 5, 7, 9, 10]);
+    assert_eq!(held, [0, 7, 2, 10, 11, 4, 6, 1, 8, 12, 9].map(item));
+
+    let cut = Splice::new(1, 10, 1, vec![]);
+    let (placed, visits) = install_splices(&mut held, &mut [], &[cut]);
+    assert!(placed.is_empty());
+    assert_eq!(visits.collect::<Vec<_>>(), [1]);
+    assert_eq!(held, [0, 9].map(item));
+}
+
+#[test]
+fn sliding_a_window_in_either_direction_leaves_the_tail_in_place() {
+    for forward in [true, false] {
+        let item = |node| Item {
+            node: Node {
+                node,
+                ..Node::default()
+            },
+            ..Item::default()
+        };
+        let mut held: Vec<_> = (0..8).map(item).collect();
+        let mut fresh = [8, 9].map(|n| Fresh {
+            id: SlotId::initial(n),
+            item: item(n),
+        });
+        let insert = |at| Splice::new(at, at, 1, vec![Slot::Fresh(0..2)]);
+        let remove = |at| Splice::new(at, at + 2, 1, Vec::new());
+        let (splices, expected) = if forward {
+            ([remove(1), insert(6)], [0, 3, 4, 5, 8, 9, 6, 7])
+        } else {
+            ([insert(1), remove(4)], [0, 8, 9, 1, 2, 3, 6, 7])
+        };
+        let (placed, visits) = install_splices(&mut held, &mut fresh, &splices);
+        assert_eq!(held, expected.map(item));
+        assert_eq!(placed, [8, 9].map(SlotId::initial));
+        assert!(visits.eq(1..6));
     }
 }
 
@@ -548,4 +642,18 @@ component App
             "post-badge-sweep",
         );
     }
+}
+
+#[test]
+fn bulk_removal_shrinks_the_projection_and_keeps_room_for_small_edits() {
+    let mut items = vec![Item::default(); 512];
+    let cut = Splice::new(32, 512, 1, vec![]);
+    let (_, visits) = install_splices(&mut items, &mut [], &[cut]);
+    assert_eq!(visits.count(), 0);
+    assert_eq!(items.len(), 32);
+    assert!(
+        (33..=64).contains(&items.capacity()),
+        "capacity after removing 480 of 512 items was {}",
+        items.capacity()
+    );
 }

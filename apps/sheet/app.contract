@@ -1,0 +1,250 @@
+type Cell = {
+  address: string,
+  source: string,
+  value: string,
+  issue: bool,
+  numeric: bool,
+  sourceBytes: number,
+  valueBytes: number,
+}
+
+type SheetRow = {
+  index: number,
+  cells: Cell[],
+}
+
+type Edit = {
+  row: number,
+  column: number,
+  text: string,
+}
+
+type TableSource = {
+  text: string,
+  csv: bool,
+}
+
+type Sheet = {
+  columns: string[],
+  rows: SheetRow[],
+  formulas: number,
+  error: string,
+  tsv: string,
+}
+
+fn readCell(rows: SheetRow[], r: number, c: number) -> Cell:
+  match rows.at(r) {
+    case some(row) => match row.cells.at(c) {
+      case some(cell) => cell,
+      case none => Cell(address="", source="", value="", issue=false, numeric=false, sourceBytes=0, valueBytes=0)
+    },
+    case none => Cell(address="", source="", value="", issue=false, numeric=false, sourceBytes=0, valueBytes=0)
+  }
+
+fn step(index: number, size: number, key: string, back: string, forward: string) -> number:
+  key == "Home" ? 0 : key == "End" ? size - 1 : key == forward ? min(index + 1, size - 1) : key == back ? max(index - 1, 0) : index
+
+fn bytesAt(rows: SheetRow[], r: number, c: number, formulas: bool) -> number:
+  r < 0 || c < 0 ? 0 : formulas ? readCell(rows, r, c).sourceBytes : readCell(rows, r, c).valueBytes
+
+fn reveal(start: number, column: number) -> number:
+  min(column, max(start, column - 5))
+
+fn letterAt(columns: string[], index: number) -> string:
+  match columns.at(index) { case some(letter) => letter, case none => "" }
+
+component SheetApp:
+  state activeRow = 0
+  state activeColumn = 0
+  state firstColumn = 0
+  state anchorRow = 0
+  state anchorColumn = 0
+  state whole = ""
+  state showFormulas = false
+  state draft = ""
+  state revisions: Edit[] = []
+  state applied = 0
+  resource input = tableText() as shape TableSource else empty()
+  resource sheet = calculate(input.text, revisions.slice(0, applied), input.csv) when !pending(input) && !failed(input) as shape Sheet else empty()
+  derive active = readCell(sheet.rows, activeRow, activeColumn)
+  derive visible = sheet.columns.slice(firstColumn, firstColumn + 6)
+  derive outside = activeColumn < firstColumn || activeColumn >= firstColumn + 6
+  derive top = whole == "column" ? 0 : min(activeRow, anchorRow)
+  derive bottom = whole == "column" ? sheet.rows.length - 1 : max(activeRow, anchorRow)
+  derive left = whole == "row" ? 0 : min(activeColumn, anchorColumn)
+  derive right = whole == "row" ? sheet.columns.length - 1 : max(activeColumn, anchorColumn)
+  derive multiple = whole != "" || activeRow != anchorRow || activeColumn != anchorColumn
+  derive lines = draft.split("\n")
+  derive block = draft.endsWith("\n") ? lines.slice(0, lines.length - 1) : lines
+  derive width = match block.at(0) { case some(first) => first.split("\t").length, case none => 0 }
+  derive rectangular = block.every(line => line.split("\t").length == width)
+  derive height = block.length
+  derive last = readCell(sheet.rows, top + height - 1, left + width - 1)
+  derive replacement = block.join("\n")
+  derive fits = rectangular && last.address != "" && (!multiple || (height == bottom - top + 1 && width == right - left + 1))
+  derive existing = fits && width * height > 1 ? sheet.rows.slice(top, top + height).map(line => line.cells.slice(left, left + width).map(cell => cell.source).join("\t")).join("\n") : active.source
+  derive interrupted = failed(input) || failed(sheet)
+  derive canApply = active.address != "" && !interrupted && !pending(sheet) && applied < 128 && fits && replacement != existing
+  derive applyLabel = !fits ? "Apply" : width * height > 1 ? `Apply ${width * height} cells` : replacement == "" ? `Clear ${active.address}` : `Apply to ${active.address}`
+  derive bytesThroughBottom = bytesAt(sheet.rows, bottom, right, showFormulas) - bytesAt(sheet.rows, bottom, left - 1, showFormulas)
+  derive bytesAboveTop = bytesAt(sheet.rows, top - 1, right, showFormulas) - bytesAt(sheet.rows, top - 1, left - 1, showFormulas)
+  derive tooLarge = bytesThroughBottom - bytesAboveTop - 1 > 65536
+  action typeValue(value: string):
+    draft = value
+  action browse(delta: number):
+    firstColumn = max(0, min(firstColumn + delta, sheet.columns.length - 6))
+    focus("selection")
+  action showActive:
+    firstColumn = reveal(firstColumn, activeColumn)
+    scrollIntoView("grid", activeRow, block="nearest")
+    focus("selection")
+  action retry:
+    if failed(input):
+      refresh input
+    else:
+      refresh sheet
+  action apply:
+    if canApply:
+      firstColumn = reveal(firstColumn, activeColumn)
+      revisions = revisions.slice(0, applied).concat([Edit(row=top, column=left, text=replacement)])
+      applied = applied + 1
+      focus("selection")
+  action undo:
+    if applied > 0 && !pending(sheet):
+      applied = applied - 1
+      focus("selection")
+  action redo:
+    if applied < revisions.length && !pending(sheet):
+      applied = applied + 1
+      focus("selection")
+  action choose(r: number, c: number):
+    whole = ""
+    activeRow = r
+    activeColumn = c
+    anchorRow = r
+    anchorColumn = c
+    focus("selection")
+  action selectLine(kind: string, r: number, c: number):
+    choose(r, c)
+    whole = kind
+  action toggle:
+    showFormulas = !showFormulas
+  action selectAll:
+    whole = ""
+    firstColumn = 0
+    activeRow = 0
+    activeColumn = 0
+    anchorRow = sheet.rows.length - 1
+    anchorColumn = sheet.columns.length - 1
+    focus("selection")
+    scrollIntoView("grid", 0, block="start")
+  action copyCell:
+    let rows = sheet.rows.slice(top, bottom + 1)
+    copyText(rows.map(line => line.cells.slice(left, right + 1).map(item => showFormulas ? item.source : item.value).join("\t")).join("\n"))
+  action saveCopy:
+    if !interrupted && !pending(sheet) && sheet.tsv != "":
+      saveFile("export", text=sheet.tsv, suggestedName="Table.tsv")
+  action move(key: string, event: KeyboardEvent):
+    if key == " " && event.ctrlKey != event.shiftKey && !event.altKey && !event.metaKey && active.address != "":
+      selectLine(event.ctrlKey ? "column" : "row", activeRow, activeColumn)
+      preventDefault()
+    if key == "Escape" && active.address != "":
+      whole = ""
+      showActive()
+      anchorRow = activeRow
+      anchorColumn = activeColumn
+    if sheet.rows.length > 0 && (key == "Home" || key == "End" || key == "ArrowRight" || key == "ArrowLeft" || key == "ArrowDown" || key == "ArrowUp"):
+      whole = ""
+      let r = step(activeRow, sheet.rows.length, key, "ArrowUp", "ArrowDown")
+      let c = step(activeColumn, sheet.columns.length, key, "ArrowLeft", "ArrowRight")
+      if !event.shiftKey:
+        anchorRow = r
+        anchorColumn = c
+      activeRow = r
+      activeColumn = c
+      firstColumn = reveal(firstColumn, c)
+      focus("selection")
+      scrollIntoView("grid", r, block="nearest")
+      preventDefault()
+  view:
+    column keydown=move width="100%" height="100%" padding=16 box-sizing="border-box" gap=10 background-color="light-dark(#f4f6f9, #171e28)":
+      head title=(applied == 0 ? "Sheet" : "Sheet — Unsaved changes")
+      row height=36 align-items="center" gap=10 flex-shrink=0:
+        column width=6 height=24 border-radius=3 background-color="light-dark(#3964bf, #94b7fc)"
+        text (input.csv ? "Sheet · CSV" : "Sheet") font-size=23 font-weight=700 color="light-dark(#192f55, #e3edff)" flex=1
+        if active.address != "" && !interrupted:
+          button (sheet.tsv == "" ? "Over 64 KiB" : input.csv ? "Save TSV" : "Save a copy") press=saveCopy aria-keyshortcuts="Control+Shift+S" disabled=(sheet.tsv == "" || pending(sheet)) testId="export" appearance="none" display="flex" justify-content="center" align-items="center" background-color="light-dark(#ffffff, #283447)" color="light-dark(#254d92, #c5dcff)" border-radius=5 width=112 height=32 font-size=14 font-weight=600
+          button (multiple ? "Copy range" : "Copy cell") press=copyCell disabled=(tooLarge || pending(sheet)) aria-keyshortcuts="Control+C" testId="copy" appearance="none" display="flex" justify-content="center" align-items="center" background-color="light-dark(#ffffff, #283447)" color="light-dark(#254d92, #c5dcff)" border-radius=5 width=108 height=32 font-size=14 font-weight=600
+        button (showFormulas ? "Show values" : "Show formulas") press=toggle aria-keyshortcuts="F5" testId="toggle" appearance="none" display="flex" justify-content="center" align-items="center" background-color="light-dark(#dee8fc, #2a466d)" color="light-dark(#254d92, #c5dcff)" border-radius=5 width=136 height=32 font-size=14 font-weight=600
+      row height=56 align-items="center" gap=8 flex-shrink=0:
+        textarea value=draft input=typeValue placeholder="Type a value or paste cells" aria-label="New value or formula" maxlength=256 height=56 flex=1 min-width=0 testId="draft"
+        button applyLabel press=apply disabled=(!canApply) testId="apply" appearance="none" display="flex" align-items="center" justify-content="center" width=118 height=34 border-radius=5 font-size=14 font-weight=600 background-color=(canApply ? "light-dark(#244996, #b3d1ff)" : "light-dark(#e4ebf6, #283447)") color=(canApply ? "light-dark(#ffffff, #142540)" : "light-dark(#526384, #a3b1ca)")
+        button "Undo" press=undo disabled=(applied == 0 || pending(sheet)) testId="undo" aria-keyshortcuts="Control+Z" appearance="none" display="flex" align-items="center" justify-content="center" width=64 height=34 border-radius=5 font-size=14 font-weight=600 background-color="light-dark(#dee8fc, #2a466d)" color="light-dark(#254d92, #c5dcff)"
+        button "Redo" press=redo disabled=(applied == revisions.length || pending(sheet)) testId="redo" aria-keyshortcuts="Control+Y" appearance="none" display="flex" align-items="center" justify-content="center" width=64 height=34 border-radius=5 font-size=14 font-weight=600 background-color="light-dark(#dee8fc, #2a466d)" color="light-dark(#254d92, #c5dcff)"
+      if interrupted:
+        text "Could not calculate the table." testId="failed" color="light-dark(#a33025, #ffafa9)"
+        if applied > 0:
+          text "Your edits are still in this window. Try again or undo the last change." font-size=14 color="light-dark(#445a78, #b7cbe5)"
+        button "Try again" press=retry testId="retry" width=108 height=34 appearance="none" display="flex" align-items="center" justify-content="center" font-size=14 font-weight=600 background-color="light-dark(#254d92, #c5dcff)" color="light-dark(#ffffff, #152f4d)" border-radius=5
+      else:
+        if pending(input) || (pending(sheet) && sheet.rows.length == 0):
+          text "Calculating…" testId="pending"
+        else:
+          if sheet.error != "":
+            text sheet.error testId="error" color="light-dark(#a33025, #ffafa9)"
+          else:
+            row height=36 align-items="center" gap=12 flex-shrink=0 background-color="light-dark(#ffffff, #283447)" border-radius=5 padding-left=12:
+              box display="flex" width=52 height=28 border-radius=4 justify-content="center" align-items="center" tabindex=0 testId="selection" aria-label=`Cell ${active.address}, ${active.value}`:
+                text active.address color="light-dark(#244996, #b3d1ff)" font-size=16 font-weight=700 testId="address"
+              text active.source color="light-dark(#203956, #deecff)" font-size=15 flex=1 min-width=0 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId="expression"
+              text active.value color="light-dark(#244996, #b3d1ff)" font-weight=600 max-width="35%" padding-right=12 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId="result"
+              if sheet.columns.length > 6:
+                row align-items="center" gap=6 padding-right=4 flex-shrink=0:
+                  if outside:
+                    button `Show ${active.address}` press=showActive testId="show-active" appearance="none" display="flex" justify-content="center" align-items="center" height=28 width=92 border-radius=4 font-size=14 color="light-dark(#244996, #b3d1ff)" background-color="light-dark(#e4ebf6, #38475c)"
+                  button "‹" press=browse(-5) disabled=(firstColumn == 0) aria-label="Previous columns" testId="prev-columns" appearance="none" display="flex" justify-content="center" align-items="center" width=32 height=28 font-size=20 border-radius=4 color="light-dark(#244996, #b3d1ff)" background-color="light-dark(#e4ebf6, #38475c)"
+                  text `${letterAt(visible, 0)}–${letterAt(visible, 5)}` testId="columns" font-size=14 font-weight=600 text-align="center" width=44 color="light-dark(#324d75, #c9d7eb)"
+                  button "›" press=browse(5) disabled=(firstColumn + 6 >= sheet.columns.length) aria-label="Next columns" testId="next-columns" appearance="none" display="flex" justify-content="center" align-items="center" width=32 height=28 font-size=20 border-radius=4 color="light-dark(#244996, #b3d1ff)" background-color="light-dark(#e4ebf6, #38475c)"
+            column flex=1 gap=1 min-height=0 background-color="light-dark(#dce3ee, #38475c)":
+              row height=28 gap=1 flex-shrink=0:
+                button "All" press=selectAll tabindex=-1 aria-label="Select all cells" aria-keyshortcuts="Control+A" testId="all" width=40 height=28 padding=0 appearance="none" display="flex" align-items="center" justify-content="center" background-color="light-dark(#dee8fc, #2a466d)" color="light-dark(#254d92, #c5dcff)" font-size=13 font-weight=600
+                for letter, i in visible key=letter:
+                  button letter press=selectLine("column", activeRow, firstColumn + i) tabindex=-1 aria-label=`Select column ${letter}` testId=`column-${letter}` flex=1 height=28 padding=0 appearance="none" display="flex" justify-content="center" align-items="center" background-color=(whole == "column" && firstColumn + i == activeColumn ? "light-dark(#abcafa, #315f9a)" : "light-dark(#e4ebf6, #283447)") color="light-dark(#324d75, #c9d7eb)" font-size=14 font-weight=600
+              list id="grid" listStyle="none" flex=1 virtualized=true estimated-item-height=35 min-height=0 testId="grid":
+                for line in sheet.rows key=line.index:
+                  row height=35 gap=1 padding-bottom=1 box-sizing="border-box":
+                    button `${line.index + 1}` press=selectLine("row", line.index, activeColumn) tabindex=-1 aria-label=`Select row ${line.index + 1}` testId=`row-${line.index + 1}` width=40 height=34 padding=0 appearance="none" display="flex" justify-content="center" align-items="center" background-color=(whole == "row" && line.index == activeRow ? "light-dark(#abcafa, #315f9a)" : "light-dark(#e4ebf6, #283447)") color="light-dark(#324d75, #c9d7eb)" font-size=13
+                    for cell, i in line.cells.slice(firstColumn, firstColumn + 6) key=cell.address:
+                      button press=choose(line.index, firstColumn + i) tabindex=-1 appearance="none" aria-label=`${cell.address} ${cell.value}` flex=1 min-width=0 height=34 padding=0 testId=cell.address:
+                        column width="100%" height=34 box-sizing="border-box" justify-content="center" padding-left=9 padding-right=9 background-color=(active.address == cell.address ? "light-dark(#abcafa, #315f9a)" : line.index >= top && line.index <= bottom && firstColumn + i >= left && firstColumn + i <= right ? "light-dark(#dceafe, #254779)" : "light-dark(#ffffff, #1c2837)"):
+                          text (showFormulas ? cell.source : cell.value) text-align=(cell.numeric && (!showFormulas || cell.source == cell.value) ? "right" : "left") font-size=14 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" color=(cell.issue ? "light-dark(#a33025, #ffafa9)" : "light-dark(#152f4d, #e3edff)") testId=`value-${cell.address}`
+            if pending(sheet):
+              text "Recalculating…" height=22 font-size=14 color="light-dark(#445a78, #b7cbe5)"
+            else:
+              if multiple:
+                row height=22 flex-shrink=0 align-items="center" gap=16:
+                  text `${readCell(sheet.rows, top, left).address}:${readCell(sheet.rows, bottom, right).address}` font-size=14 font-weight=700 color="light-dark(#254d92, #c5dcff)" testId="range"
+                  if tooLarge:
+                    text "Select less to copy up to 64 KiB." testId="copy-limit" font-size=14 color="light-dark(#a33025, #ffafa9)"
+                  elif applied == 128:
+                    text "128 edits. Undo or save a copy to keep your changes." font-size=14 color="light-dark(#a33025, #ffafa9)"
+                  elif bottom - top > 256:
+                    text `${bottom - top + 1} rows · Select fewer rows to paste up to 256 characters.` testId="paste-limit" font-size=14 color="light-dark(#445a78, #b7cbe5)"
+                  elif draft != "" && !fits:
+                    text `Paste a matching block (${bottom - top + 1} × ${right - left + 1}). Esc selects one cell.` testId="shape-error" font-size=14 color="light-dark(#a33025, #ffafa9)"
+                  elif fits:
+                    text (existing == replacement ? "Already matches" : "Ready to replace the selected cells") font-size=14 color="light-dark(#445a78, #b7cbe5)"
+                  else:
+                    text `${(bottom - top + 1) * (right - left + 1)} cells selected` font-size=14 color="light-dark(#445a78, #b7cbe5)"
+              else:
+                if !fits:
+                  text (rectangular ? "The pasted cells extend past the table." : "Paste the same number of columns in each row.") height=22 font-size=14 color="light-dark(#a33025, #ffafa9)" testId="paste-error"
+                else:
+                  if applied == 128:
+                    text "128 edits. Undo or save a copy to keep your changes." height=22 font-size=14 color="light-dark(#a33025, #ffafa9)"
+                  elif last.address != active.address:
+                    row height=22 align-items="center" gap=10 flex-shrink=0:
+                      text (existing == replacement ? "Already matches" : "Paste into") font-size=14 color="light-dark(#445a78, #b7cbe5)"
+                      text `${active.address}:${last.address}` testId="destination" font-size=14 font-weight=700 color="light-dark(#254d92, #c5dcff)"
+                  else:
+                    text `${sheet.rows.length} ${sheet.rows.length == 1 ? "row" : "rows"}    /    ${sheet.columns.length} ${sheet.columns.length == 1 ? "column" : "columns"}    /    ${sheet.formulas} ${sheet.formulas == 1 ? "formula" : "formulas"}    /    ${applied == 0 ? "Local preview" : "Unsaved · Save a copy"}` font-size=14 height=22 color="light-dark(#445a78, #b7cbe5)" testId="count" flex-shrink=0

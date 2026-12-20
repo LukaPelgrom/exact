@@ -66,13 +66,13 @@ impl ViewportUnit {
 }
 
 pub(super) fn parse(text: &str) -> Option<Dimension> {
-    let text = text
-        .trim_matches(['\t', '\n', '\u{c}', '\r', ' '])
-        .to_ascii_lowercase();
+    let text = text.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']);
     ViewportUnit::ALL.into_iter().find_map(|unit| {
-        text.strip_suffix(unit.name())
-            .and_then(|n| super::parse_pixel_length(&format!("{n}px")))
-            .filter(|n| n.is_finite())
-            .map(|n| Dimension::Viewport(unit, n))
+        let split = text.len().checked_sub(unit.name().len())?;
+        let (number, suffix) = text.split_at_checked(split)?;
+        if !suffix.eq_ignore_ascii_case(unit.name()) {
+            return None;
+        }
+        super::parse_css_f32(number).map(|value| Dimension::Viewport(unit, value))
     })
 }

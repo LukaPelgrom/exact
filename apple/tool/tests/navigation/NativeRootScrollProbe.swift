@@ -1,7 +1,9 @@
 import Foundation
 import UIKit
 
+struct ExactSceneRemoval { let table: UInt32, key: UInt64 }
 enum SceneTable: UInt32 {
+  case node = 0
   case chrome = 1
   case chromeitem = 2
   case covered = 3
@@ -58,6 +60,7 @@ struct ExactSceneNode {
 @MainActor func barMenu(_ host: SessionView, _ id: UInt32, _ item: UIBarButtonItem) -> UIMenu? {
   nil
 }
+@MainActor func refreshChromeBadges(_: SessionView, _: Set<UInt32>?, _: Set<UInt32>?) {}
 @MainActor func projectChromeBadge(_ host: SessionView, _ id: UInt32, _ item: UIBarButtonItem) {}
 @MainActor func allowZeroScrollSeed() -> Bool { false }
 func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -> String { "" }
@@ -105,6 +108,7 @@ final class SessionView: UIView {
   func worked(_ kind: String, _ id: UInt32) {}
   func dispatchPress(_ node: UInt32, generation: UInt32, snapshot: Snapshot) {}
   func symbolImage(_ key: String, points: CGFloat = 17) -> UIImage? { nil }
+  func projectBackTestIdentifier(_ id: UInt32, native: Bool) {}
   func testIdentifier(_ id: UInt32) -> String? { nil }
   @discardableResult
   func nativeInput(
@@ -256,6 +260,26 @@ struct NativeRootScrollProbeMain {
     routeVC.onSelection = { $0.band = 42 }
     host.applyNavigationChrome(changed: true, coverage: [])
     check(explicit.contentOffset.y == -88, "nomination interrupted tracking")
+    explicit.fingerDown = false
+    explicit.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+    explicit.contentSize.height = 776
+    explicit.contentOffset = CGPoint(x: 24, y: -42)
+    routeVC.onSelection = {
+      $0.band = 150
+      $0.contentOffset.y = -120
+    }
+    host.applyNavigationChrome(changed: true, coverage: [])
+    check(explicit.contentOffset.y == -120, "nomination overwrote a controller scroll")
+    explicit.band = 42
+    explicit.contentOffset.y = -42
+    routeVC.onSelection = {
+      $0.band = 150
+      $0.contentOffset.y = -98
+    }
+    host.applyNavigationChrome(changed: true, coverage: [])
+    check(
+      explicit.contentOffset == CGPoint(x: 24, y: -150),
+      "nomination pinned a previously fitting document to its end")
     routeVC.onSelection = nil
 
     // 4. Two native scroll containers -> ambiguous, returns nil.

@@ -79,7 +79,7 @@ describe("@exact/photos web adapter (file input picker Beta slice)", () => {
     const { session, inputs } = sessionWith({ sessionId: 2 });
     const cancelled = session.pickMedia();
     inputs[0].cancel();
-    await expect(cancelled).rejects.toThrow(/Cancelled/);
+    await expect(cancelled).rejects.toMatchObject({ code: "Cancelled", message: "Cancelled" });
     expect(inputs[0].listenerCount()).toBe(0);
 
     const open = session.pickMedia();

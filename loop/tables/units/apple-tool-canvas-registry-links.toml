@@ -1,4 +1,5 @@
-check = "cargo test -p exact-apple-tool --test canvas_registry -- --ignored --exact standalone_canvas_registry_links_list_window_and_seek_by_use --nocapture"
+check = """cargo test -p exact-apple-tool --test canvas_registry --test wave1_host_fixes -- --ignored --exact --nocapture \
+    standalone_canvas_registry_links_list_window_and_seek_by_use playback::foreground_audio_symbols_are_absent_from_hello"""
 
 builds = "Builds the Canvas drawer roster and links each standalone release product under a private name."
 
@@ -11,8 +12,8 @@ platform = "macos"
 
 package = "exact-apple-tool"
 
-paths = ["apple", "engine", "scene", "kernel", "plan", "contract", "canvas"]
+paths = ["apple", "engine", "scene", "kernel", "plan", "contract", "canvas", "apps/hello"]
 
 requires = ["xcrun --sdk iphonesimulator --show-sdk-path"]
 
-reason = "A standalone Canvas product with no list links none of the list window or the seek driver; one with a list and a seek links both; one whose alert can become inert keeps every row."
+reason = "Check that standalone simulator products link list and seek support only when used. Compare Hello with an audio player and require both to omit video."

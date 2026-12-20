@@ -27,6 +27,8 @@ pub unsafe extern "C" fn exact_mac_markdown(
     let selection = Range::new(start, end);
     let json = if command.is_empty() {
         wire::style(source, (start != u32::MAX).then_some(selection))
+    } else if command == "selection" {
+        wire::selection(source, selection)
     } else {
         wire::edit(source, selection, command, argument)
     };
@@ -39,3 +41,6 @@ pub unsafe extern "C" fn exact_mac_markdown(
 pub unsafe extern "C" fn exact_mac_markdown_free(json: *mut c_char) {
     drop(unsafe { CString::from_raw(json) });
 }
+
+#[cfg(test)]
+mod tests;

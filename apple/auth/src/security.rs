@@ -1,6 +1,6 @@
 //! The Security framework behind [`SecOps`]. Every query names the data protection Keychain,
-//! the only one on iOS, so on a Mac a process without a Keychain entitlement is refused with
-//! `errSecMissingEntitlement` and never reaches a login Keychain that could ask the person.
+//! never the login Keychain. An unentitled Mac app can see `errSecItemNotFound` on a read
+//! before `errSecMissingEntitlement` on an add.
 
 use crate::{Item, SecOps};
 use std::ffi::c_void;

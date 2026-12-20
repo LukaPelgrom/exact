@@ -82,9 +82,9 @@ impl Engine {
         }
         let at = self.sample_time();
         if let Some(slot) = self.slots.get_mut(&key) {
-            match slot.running().map(|r| r.sample(at)) {
-                Some(sample) if !sample.done => {
-                    slot.set_presented(sample.value);
+            match slot.running().map(|r| r.sample_value(at)) {
+                Some((value, false)) => {
+                    slot.set_presented(value);
                     self.running.insert(key);
                 }
                 Some(_) => {
@@ -180,9 +180,9 @@ impl Engine {
         }
         let at = self.sample_time();
         if let Some(slot) = self.slots.get_mut(&key) {
-            if let Some(shown) = slot.running().map(|r| r.sample(at)) {
-                if !shown.done {
-                    slot.set_presented(shown.value);
+            if let Some((value, done)) = slot.running().map(|r| r.sample_value(at)) {
+                if !done {
+                    slot.set_presented(value);
                     self.running.insert(key);
                 } else {
                     slot.set_running(None);
@@ -223,7 +223,7 @@ impl Engine {
             let Some(slot) = slots.get_mut(key) else {
                 return false;
             };
-            let done = slot.running().is_none_or(|r| r.sample(now).done);
+            let done = slot.running().is_none_or(|r| r.sample_value(now).1);
             if done {
                 slot.set_running(None);
                 dirty.insert(*key);

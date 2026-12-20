@@ -1,4 +1,11 @@
-use exact_core::{codec::*, CoreFault};
+use exact_core::{
+    codec::*,
+    layout_seam::{Constraints, LayoutKind},
+    style_ir::*,
+    CoreFault, CoreSession,
+};
+use StylePropId as P;
+use StyleValue as V;
 
 static FIELDS: &[FieldDesc] = &[
     FieldDesc {
@@ -30,7 +37,9 @@ fn descriptor_validation_precedes_field_delivery() {
     for (index, byte) in [(2, 2), (14, 0xff), (16, 1), (28, 224), (44, 0xff)] {
         let mut bad = bytes.clone();
         bad[index] = byte;
-        assert_eq!(codec.decode(&DESC, &bad), Err(CoreFault::MalformedRecord));
+        let (decoded, count, _, _) = allocations::measure(|| codec.decode(&DESC, &bad));
+        assert_eq!(decoded, Err(CoreFault::MalformedRecord));
+        assert_eq!(count, 0, "allocated before validating byte {index}");
     }
     for len in 0..bytes.len() {
         assert_eq!(
@@ -40,13 +49,59 @@ fn descriptor_validation_precedes_field_delivery() {
     }
     assert_eq!(codec.fields_decoded(), before);
 }
-use exact_core::{
-    layout_seam::{Constraints, LayoutKind},
-    style_ir::*,
-    CoreSession,
-};
-use StylePropId as P;
-use StyleValue as V;
+
+#[test]
+fn a_long_record_validates_its_last_field_before_allocating() {
+    const FIELDS: [FieldDesc; 9] = {
+        let mut fields = [FieldDesc {
+            id: 0,
+            wire_kind: WireKind::Bool,
+            offset: 0,
+            max_len: 1,
+        }; 9];
+        let mut i = 0;
+        while i < fields.len() {
+            fields[i].id = i as u16;
+            fields[i].offset = i as u16;
+            i += 1;
+        }
+        fields
+    };
+    let desc = TypeDesc {
+        fields: &FIELDS,
+        ..DESC
+    };
+    let mut codec = BinaryCodec::default();
+    let fields = core::array::from_fn::<_, 9, _>(|i| FieldValue::Bool(i % 2 == 0));
+    let mut bytes = codec.encode(&desc, &fields).unwrap();
+    assert_eq!(codec.decode(&desc, &bytes).unwrap(), fields);
+    *bytes.last_mut().unwrap() = 2;
+    let (result, count, _, _) = allocations::measure(|| codec.decode(&desc, &bytes));
+    assert_eq!(result, Err(CoreFault::MalformedRecord));
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn a_short_key_only_allocates_the_directory_entry() {
+    for len in [0, 22, 23] {
+        let mut index = KeyedIndex::new(7);
+        let key = &[9; 23][..len];
+        let (inserted, count, _, _) = allocations::measure(|| index.insert(key, 4));
+        inserted.unwrap();
+        assert_eq!(count, 1 + usize::from(len > 22), "key length {len}");
+        assert_eq!(index.erase(key), Some(4));
+    }
+}
+
+#[test]
+fn a_wide_style_rule_fits_the_initial_reservation() {
+    let mut rule = var(P::HEIGHT, 1, V::MathPx(1, 2f64.to_le_bytes()));
+    rule.selector.attribute = Some((2, 3));
+    let ir = StyleIr::compile(&[rule]).unwrap();
+    let (bytes, count, _, _) = allocations::measure(|| ir.encode());
+    assert_eq!(StyleIr::decode(&bytes.unwrap()).unwrap(), ir);
+    assert_eq!(count, 1);
+}
 
 #[test]
 fn malformed_descriptors_and_boolean_discriminants() {
@@ -761,4 +816,118 @@ fn custom_property_chains_match_a_plain_cascade_on_drawn_declarations() {
             );
         }
     }
+}
+
+#[test]
+fn relative_lengths_use_the_final_font_and_keep_inherited_values_on_removal() {
+    let em_props = [
+        P::WIDTH,
+        P::HEIGHT,
+        P::MIN_WIDTH,
+        P::MIN_HEIGHT,
+        P::MAX_WIDTH,
+        P::MAX_HEIGHT,
+        P::PAD_TOP,
+        P::PAD_RIGHT,
+        P::PAD_BOTTOM,
+        P::PAD_LEFT,
+        P::MARGIN_TOP,
+    ];
+    let mut child_rules: Vec<StyleRule> = em_props
+        .iter()
+        .enumerate()
+        .map(|(i, &prop)| declaration(prop, V::Em(((i + 1) as f32 * 0.5).to_bits())))
+        .collect();
+    child_rules.extend([
+        declaration(P::FONT_SIZE, V::Points(20.0f32.to_bits())),
+        declaration(P::custom(0).unwrap(), V::Color(0xaabb_ccff)),
+        var(P::MARGIN_RIGHT, 2, V::Em(1.25f32.to_bits())),
+    ]);
+    let parent_rules = [
+        declaration(P::custom(0).unwrap(), V::Color(0x1122_33ff)),
+        declaration(P::custom(1).unwrap(), V::Color(0x4455_66ff)),
+        declaration(P::WHITE_SPACE, V::Keyword(2)),
+        declaration(P::POINTER_EVENTS, V::Keyword(0)),
+    ];
+    let mut s = CoreSession::new(99);
+    s.set_layout_factory(Some(exact_core_layout::driver_all_without_inline));
+    let child = s
+        .turn(|t| {
+            let root = t.layout_node(
+                "",
+                None,
+                LayoutKind::Container,
+                Constraints::new(6400, 6400),
+                site(&parent_rules),
+            )?;
+            let child = t.layout_node(
+                "hi",
+                Some(root),
+                LayoutKind::Text,
+                Constraints::default(),
+                site(&child_rules),
+            )?;
+            t.set_style_value(
+                child,
+                P::MARGIN_BOTTOM,
+                Some(StyleOperand::Value(V::Length(128))),
+            )?;
+            t.set_style_value(
+                child,
+                P::MARGIN_LEFT,
+                Some(StyleOperand::Value(V::Length(256))),
+            )?;
+            Ok(child)
+        })
+        .unwrap();
+    let st = s.computed_style(child).unwrap();
+    assert_eq!(st.width, V::Points(10.0f32.to_bits()));
+    assert_eq!(st.margin[0], V::Points(110.0f32.to_bits()));
+    assert_eq!(st.margin[2], V::Length(128));
+    assert_eq!(st.margin[3], V::Length(256));
+    assert_eq!(st.token(0), Some(V::Color(0xaabb_ccff)));
+    assert_eq!(st.token(1), Some(V::Color(0x4455_66ff)));
+    assert_eq!(st.measurement_typography().unwrap().whitespace, 2);
+    assert_eq!(st.interactive(), Some(false));
+    drop(st);
+
+    s.turn(|t| t.set_style_value(child, P::MARGIN_BOTTOM, None))
+        .unwrap();
+    let st = s.computed_style(child).unwrap();
+    assert_eq!(st.margin[2], V::Length(0));
+    assert_eq!(st.margin[3], V::Length(256));
+    assert_eq!(st.margin[1], V::Points(25.0f32.to_bits()));
+    assert_eq!(st.measurement_typography().unwrap().whitespace, 2);
+}
+
+#[path = "../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
+#[test]
+fn repeated_selector_and_inline_writes_skip_the_layout_preimage() {
+    let mut s = CoreSession::new(1);
+    s.set_layout_factory(Some(exact_core_layout::driver_all_without_inline));
+    let mut rule = declaration(P::COLOR, V::Color(9));
+    rule.selector.attribute = Some((7, 3));
+    let id = s
+        .turn(|t| {
+            t.layout_node(
+                "",
+                None,
+                LayoutKind::Text,
+                Constraints::new(640, 640),
+                site(&[rule]),
+            )
+        })
+        .unwrap();
+    let write = |t: &mut exact_core::Turn<'_>| {
+        t.selector_state(id, StateChange::Attribute(7, Some(3)))?;
+        t.set_style_value(id, P::WIDTH, Some(StyleOperand::Value(V::Length(400))))
+    };
+    s.turn(write).unwrap();
+    let epoch = s.reader().epoch();
+    let (result, count, _, _) = allocations::measure(|| s.turn(write));
+    result.unwrap();
+    assert_eq!(s.reader().epoch(), epoch);
+    assert_eq!(count, 0);
 }

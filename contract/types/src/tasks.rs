@@ -8,27 +8,6 @@ use std::collections::BTreeSet;
 
 pub(crate) mod sequences;
 
-/// A component identity keeps the declaration spelling even if the loader
-/// renamed the component to distinguish two files.
-pub(crate) fn declared_name(component: &Component) -> &str {
-    component
-        .params
-        .identity
-        .as_deref()
-        .and_then(|identity| identity.rsplit_once('#'))
-        .map_or(&component.name, |(_, name)| name)
-}
-
-/// `type-child-resource`'s message for `child`, which declares a task, under the root `root`.
-/// A child's task is most often a timer the child starts and stops or "when this sheet or route
-/// opens" (its icon picker): the root's gated task does each, so the message shows both.
-pub(crate) fn child_owns(root: &str, child: &Component) -> String {
-    let name = declared_name(child);
-    format!(
-        "only the root, the root file's first component (`{root}`), may declare a `task`: a timer is the app's; `{name}` is a child, which may own state, derives, actions, resources and mutations. Move the task into `{root}` with the state that gates it, and pass `{name}` that state and the actions that set it as props. A press-and-hold: in `{root}`, `state holding = false`, `task charging when holding` with `every(16, step)` under it, and `action hold(on: bool)` that sets `holding = on`; then `{name}(charge=charge, down=hold(true), up=hold(false))`, whose `props` declare `down: action` and `up: action` and whose view binds `pointerdown=down pointerup=up` (docs/recipes/timer-in-a-component.md). To act when a sheet or route opens, gate the task on what shows `{name}` and key it on what opens it again: `task reveal when top(nav).name == \"icons\" key=top(nav).id` with `change(reveal)` under it. Or, if `{name}` is the app, move it above `{root}`"
-    )
-}
-
 /// A child's state initializer that reads, through a prop, a resource or a
 /// mutation of a component around it whose instance starts with it: the two
 /// uses have no `if`, `match` or `for` between them, so their states start

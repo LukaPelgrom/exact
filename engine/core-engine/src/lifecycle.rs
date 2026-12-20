@@ -270,6 +270,10 @@ impl<E: CoreLifecycle, P: LifecyclePublisher<E>> Lifecycle<E, P> {
                 .viewports
                 .pop_front()
                 .expect("the next posted viewport");
+            // Reuse the first allocation across individual resize events.
+            if self.viewports.is_empty() && self.viewports.capacity() > 4 {
+                self.viewports = VecDeque::new();
+            }
             return self.drive(|engine, _| engine.apply_posted_viewport(next.viewport));
         }
         let verdict = self.run_publisher();
@@ -287,6 +291,16 @@ impl<E: CoreLifecycle, P: LifecyclePublisher<E>> Lifecycle<E, P> {
             }
         }
         verdict
+    }
+
+    fn direct(&mut self, run: impl FnOnce(&mut E) -> Verdict) -> Verdict {
+        if self.suspended() {
+            return Verdict::Suspended;
+        }
+        if let Err(verdict) = self.drain_before_direct() {
+            return verdict;
+        }
+        self.drive(|engine, _| run(engine))
     }
 
     fn drain_before_direct(&mut self) -> Result<(), Verdict> {
@@ -393,13 +407,7 @@ impl<E: CoreLifecycle, P: LifecyclePublisher<E>> Engine for Lifecycle<E, P> {
         self.engine.take_cancelled()
     }
     fn resize(&mut self, viewport: Viewport) -> Verdict {
-        if self.suspended() {
-            return Verdict::Suspended;
-        }
-        if let Err(verdict) = self.drain_before_direct() {
-            return verdict;
-        }
-        self.drive(|engine, _| engine.resize(viewport))
+        self.direct(|engine| engine.resize(viewport))
     }
     fn resize_recorded(
         &mut self,
@@ -433,7 +441,12 @@ impl<E: CoreLifecycle, P: LifecyclePublisher<E>> Engine for Lifecycle<E, P> {
                 fix: Verdict::Suspended.fix(),
             });
         }
-        self.engine.open(url)
+        let session = self.engine.lifecycle_session();
+        let result = self.engine.open(url);
+        if self.engine.lifecycle_session() != session {
+            self.spent_wakes.clear();
+        }
+        result
     }
     fn url(&self) -> String {
         self.engine.url()
@@ -528,13 +541,7 @@ impl<E: CoreLifecycle, P: LifecycleDialogs<E>> DialogCommands for Lifecycle<E, P
 
 impl<E: CoreLifecycle + InsetViewport, P: LifecyclePublisher<E>> InsetViewport for Lifecycle<E, P> {
     fn resize_with_insets(&mut self, viewport: Viewport, insets: SafeAreaInsets) -> Verdict {
-        if self.suspended() {
-            return Verdict::Suspended;
-        }
-        if let Err(verdict) = self.drain_before_direct() {
-            return verdict;
-        }
-        self.drive(|engine, _| engine.resize_with_insets(viewport, insets))
+        self.direct(|engine| engine.resize_with_insets(viewport, insets))
     }
 
     fn resize_with_window_insets(
@@ -543,13 +550,7 @@ impl<E: CoreLifecycle + InsetViewport, P: LifecyclePublisher<E>> InsetViewport f
         insets: SafeAreaInsets,
         window: exact_engine_api::WindowInsets,
     ) -> Verdict {
-        if self.suspended() {
-            return Verdict::Suspended;
-        }
-        if let Err(verdict) = self.drain_before_direct() {
-            return verdict;
-        }
-        self.drive(|engine, _| engine.resize_with_window_insets(viewport, insets, window))
+        self.direct(|engine| engine.resize_with_window_insets(viewport, insets, window))
     }
 }
 
@@ -557,12 +558,35 @@ impl<E: CoreLifecycle + exact_engine_api::EnvViewport, P: LifecyclePublisher<E>>
     exact_engine_api::EnvViewport for Lifecycle<E, P>
 {
     fn resize_with_sample(&mut self, sample: exact_engine_api::ViewportSample) -> Verdict {
-        if self.suspended() {
-            return Verdict::Suspended;
-        }
-        if let Err(verdict) = self.drain_before_direct() {
-            return verdict;
-        }
-        self.drive(|engine, _| engine.resize_with_sample(sample))
+        self.direct(|engine| engine.resize_with_sample(sample))
     }
+}
+
+#[test]
+fn draining_a_viewport_burst_releases_the_queue() {
+    let plan = contract::compile("component App\n  view\n    text \"Ready\"\n").unwrap();
+    let mut host = Lifecycle::select(crate::failure_tests::grid_engine(&plan, 1, 240.));
+    host.open("/").unwrap();
+    for i in 0..QUEUE_BOUND {
+        let viewport = Viewport {
+            width: 360. + i as f32,
+            height: 240.,
+            font: 16.,
+        };
+        assert_eq!(host.post_viewport(viewport), Verdict::Queued);
+    }
+    for _ in 0..QUEUE_BOUND {
+        assert_eq!(host.run(), Verdict::Accepted);
+    }
+    assert_eq!(host.viewports.capacity(), 0);
+
+    let next = Viewport {
+        width: 420.,
+        height: 240.,
+        font: 16.,
+    };
+    assert_eq!(host.post_viewport(next), Verdict::Queued);
+    let small = host.viewports.capacity();
+    assert_eq!(host.run(), Verdict::Accepted);
+    assert_eq!(host.viewports.capacity(), small);
 }

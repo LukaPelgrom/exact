@@ -26,14 +26,47 @@ pub enum Column {
     Terminal,
 }
 
+// Group style rows by name length. Each link is a one-based row index, with
+// zero marking the end. A collision only adds an exact comparison.
+struct StyleIndex {
+    first: [u16; 64],
+    next: [u16; METRICS.len()],
+}
+
+const STYLE_INDEX: StyleIndex = {
+    assert!(METRICS.len() <= u16::MAX as usize);
+    let mut index = StyleIndex {
+        first: [0; 64],
+        next: [0; METRICS.len()],
+    };
+    let mut i = 0;
+    while i < METRICS.len() {
+        let row = &METRICS[i];
+        if matches!(row.kind, MetricKind::Style) {
+            let bucket = row.name.len() % index.first.len();
+            index.next[i] = index.first[bucket];
+            index.first[bucket] = i as u16 + 1;
+        }
+        i += 1;
+    }
+    index
+};
+
 /// The metric `text` names, written `-exact-<name>` exactly: a compiler
 /// wrote it, so it has no other spelling. Only a `style` row has a name a
 /// sheet can write.
 pub fn named(text: &str) -> Option<&'static Metric> {
     let name = text.strip_prefix("-exact-")?;
-    METRICS
-        .iter()
-        .find(|m| m.kind == MetricKind::Style && m.name == name)
+    let mut link = STYLE_INDEX.first[name.len() % STYLE_INDEX.first.len()];
+    while link != 0 {
+        let i = usize::from(link - 1);
+        let row = &METRICS[i];
+        if row.name == name {
+            return Some(row);
+        }
+        link = STYLE_INDEX.next[i];
+    }
+    None
 }
 
 /// A metric's value in a column.
@@ -139,6 +172,15 @@ pub fn role_of(id: u8) -> Option<&'static crate::ColorRole> {
 mod tests {
     use super::*;
     use crate::{metric, NodeType, Overflow, PropId, StyleId, StyleMask};
+
+    #[test]
+    fn only_style_rows_have_sheet_names() {
+        for row in METRICS {
+            let text = alloc::format!("-exact-{}", row.name);
+            let expected = (row.kind == MetricKind::Style).then_some(row.name);
+            assert_eq!(named(&text).map(|m| m.name), expected, "{text}");
+        }
+    }
 
     #[test]
     fn schema_vocabulary_and_metrics_work_without_kernel_runtime() {

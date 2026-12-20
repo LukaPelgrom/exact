@@ -353,7 +353,13 @@ fn seeded_rust_vs_published_js_wire_admission_eval_and_event_parity_holds() {
         Err(WireError::BudgetExceeded)
     );
 
-    // 8. Remote skeleton with registered island + named fallback slot + numeric slot (3.14159 -> "3.14")!
+    // 8. A numeric slot beside a registered island, before and after a delta.
+    let initial = ScalarValue::Number(-2.675);
+    let updated = ScalarValue::Number(3.14159);
+    let initial_text = initial.to_display();
+    let updated_text = updated.to_display();
+    assert_eq!(initial_text, "-2.68");
+    assert_eq!(updated_text, "3.14");
     let remote_island_skel = encode_frame(
         Profile::FirstParty,
         &Frame::Skeleton {
@@ -402,7 +408,7 @@ fn seeded_rust_vs_published_js_wire_admission_eval_and_event_parity_holds() {
                     style_rule: 0,
                     attrs: vec![NodeAttr::TextSink {
                         sink: 0,
-                        expr: FormulaExpr::Lit(ScalarValue::Number(0.0)),
+                        expr: FormulaExpr::Lit(initial),
                     }],
                     action: NodeAction::None,
                 },
@@ -417,12 +423,10 @@ fn seeded_rust_vs_published_js_wire_admission_eval_and_event_parity_holds() {
             seq: 1,
             patches: vec![
                 (2, ScalarValue::Str("UpdatedFallbackSlot".into())),
-                (3, ScalarValue::Number(3.14159)),
+                (3, updated),
             ],
         },
     );
-    let rust_pi_display = ScalarValue::Number(3.14159).to_display();
-    assert_eq!(rust_pi_display, "3.14");
 
     // 9. Text-only widget vs button-only widget for remount kind-swap DOM test!
     let text_only_frame = encode_frame(
@@ -489,7 +493,8 @@ fn seeded_rust_vs_published_js_wire_admission_eval_and_event_parity_holds() {
         "nineCol": nine_col_frame,
         "remoteIslandSkel": remote_island_skel,
         "remoteIslandDelta": remote_island_delta,
-        "rustPiDisplay": rust_pi_display,
+        "initialText": initial_text,
+        "updatedText": updated_text,
         "textOnly": text_only_frame,
         "btnOnly": btn_only_frame,
     });
@@ -587,17 +592,20 @@ if (!emitted || emitted.name !== "submit" || emitted.pl !== fx.rustEventJson) {
 // 7. 9-column table refused symmetrically with Rust!
 expectErr("nineCol", () => decodeFrame(new Uint8Array(fx.nineCol), MAGIC_X3WD), "BudgetExceeded");
 
-// 8. Registered island with named fallback slot + numeric SlotDelta (3.14159 -> "3.14") parity!
+// 8. The core also renders numbers without a surface host.
 const rRoot = doc.createElement("div");
 rRoot.ownerDocument = doc;
 const rSk = decodeFrame(new Uint8Array(fx.remoteIslandSkel), MAGIC_X3RS);
 const rDl = decodeFrame(new Uint8Array(fx.remoteIslandDelta), MAGIC_X3RS);
 patchRemoteDom(rRoot, rSk, { RegIsl: (host) => { host.appendChild(doc.createElement("span")); } });
+const slot = rRoot._x3state.nodes.get(3).el;
+if (slot.textContent !== fx.initialText) {
+  throw new Error(`Initial slot text: js='${slot.textContent}' rust='${fx.initialText}'`);
+}
 const applied = applyRemoteSlotDelta(rRoot, rDl);
 if (!applied) throw new Error("Expected remote delta to apply cleanly");
-const piText = rRoot._x3state.nodes.get(3).el.textContent;
-if (piText !== fx.rustPiDisplay) {
-  throw new Error(`Numeric slot format drift: js='${piText}' rust='${fx.rustPiDisplay}'`);
+if (slot.textContent !== fx.updatedText) {
+  throw new Error(`Updated slot text: js='${slot.textContent}' rust='${fx.updatedText}'`);
 }
 
 // 9. Remounting text widget as button widget on the same host replaces <p> with <button>!
@@ -645,12 +653,11 @@ fn seeded_cross_host_push_missed_delta_action_and_cold_reconnect_replay_parity()
     let sub0 = hub.subscribe("main", None, None, 0);
     let phase1_bytes: Vec<u8> = sub0.catchup_frames.concat();
 
-    // Phase 2: Disconnect at seq=0; another client mutates slot_a="A1" (seq=1),
-    // then our client clicks action updating slot_b="B2" (seq=2) while sending last_seq=0!
+    // The client misses the first update and sends last_seq=0 with its action.
     hub.update_session("main", &[("slot_a", ScalarValue::Str("A1".into()))])
         .unwrap();
     let (_, d2) = hub
-        .update_session("main", &[("slot_b", ScalarValue::Str("B2".into()))])
+        .update_session("main", &[("slot_b", ScalarValue::Number(1.005))])
         .unwrap();
     let d2_bytes = d2.map(|(_, b)| b);
     let (_, phase2_action_bytes) = hub
@@ -663,8 +670,7 @@ fn seeded_cross_host_push_missed_delta_action_and_cold_reconnect_replay_parity()
         )
         .unwrap();
 
-    // Phase 3: Server reverts slot_a back to default "A0" (seq=3); client does a cold reconnect
-    // (checkpoint omits reverted slot_a, sending only slot_b="B2" at seq=3).
+    // The cold checkpoint omits slot_a once it returns to its default.
     hub.update_session("main", &[("slot_a", ScalarValue::Str("A0".into()))])
         .unwrap();
     let sub3 = hub.subscribe("main", None, None, 0);
@@ -732,14 +738,14 @@ fn seeded_cross_host_push_missed_delta_action_and_cold_reconnect_replay_parity()
     remote
         .feed_stream_bytes(&mut host.session, &mut host.arenas, 2, &phase2_action_bytes)
         .unwrap();
-    assert_eq!(remote.visible_texts(), vec!["A1", "B2", "Act"]);
+    assert_eq!(remote.visible_texts(), vec!["A1", "1.01", "Act"]);
     assert_eq!(remote.resume_cursor(), (true, epoch, skel_id, 2));
 
     remote.begin_push_connection(3, epoch).unwrap();
     remote
         .feed_push_chunk(&mut host.session, &mut host.arenas, 3, &phase3_bytes)
         .unwrap();
-    assert_eq!(remote.visible_texts(), vec!["A0", "B2", "Act"]);
+    assert_eq!(remote.visible_texts(), vec!["A0", "1.01", "Act"]);
     assert_eq!(remote.resume_cursor(), (true, epoch, skel_id, 3));
 
     // Drive exact published Web `surface-host.mjs` + `host-core.mjs` through the SAME 3 phases!
@@ -862,11 +868,13 @@ const actionDone = new Promise((r) => { actionDoneResolve = r; });
 const ctl = await mountRemoteSurface(root, "/api/init", {
   ...opts,
   fetch: async () => mkStreamRes(fx.phase1, fx.epoch),
+  onFrame: (frame) => {
+    if (capturedHeaders && frame.tag === 7) actionDoneResolve();
+  },
   onAction: async (name, digest, meta) => {
     assertEq("phase2.action.name", name, "act_b");
     assertEq("phase2.action.digest", String(digest), fx.digest);
     capturedHeaders = meta.headers;
-    queueMicrotask(() => setTimeout(actionDoneResolve, 10));
     return mkStreamRes(fx.phase2, fx.epoch);
   },
 });
@@ -876,7 +884,7 @@ ctl.cancel();
 assertEq("phase2.header.lastSeq", capturedHeaders["X-Exact-Last-Seq"], "0");
 assertEq("phase2.header.epoch", capturedHeaders["X-Exact-Push-Epoch"], fx.epoch);
 assertEq("phase2.header.skel", capturedHeaders["X-Exact-Skeleton-Id"], fx.skelId);
-assertEq("phase2.texts", visibleTexts(), ["A1", "B2", "Act"]);
+assertEq("phase2.texts", visibleTexts(), ["A1", "1.01", "Act"]);
 assertEq("phase2.cursor", [String(root._x3state.pushEpoch), String(root._x3state.skeletonId), String(root._x3state.lastSeq)], [fx.epoch, fx.skelId, "2"]);
 
 // Phase 3: Cold reconnect after server reverts slot_a="A0" (seq=3).
@@ -896,7 +904,7 @@ const sub3 = subscribeRemotePush(root, "/api/stream", {
 });
 await phase3Done;
 sub3.cancel();
-assertEq("phase3.texts", visibleTexts(), ["A0", "B2", "Act"]);
+assertEq("phase3.texts", visibleTexts(), ["A0", "1.01", "Act"]);
 assertEq("phase3.cursor", [String(root._x3state.pushEpoch), String(root._x3state.skeletonId), String(root._x3state.lastSeq)], [fx.epoch, fx.skelId, "3"]);
 
 // Phase 4: Web mountRemoteSurface finite streams MUST fail atomically on bad Done, bad SlotDelta,
@@ -923,7 +931,7 @@ for (const [label, bytes, wantErr] of [
   }
   ctl4.cancel();
   assertEq(`phase4.${label}.err`, err, wantErr);
-  assertEq(`phase4.${label}.texts`, visibleTexts(), ["A0", "B2", "Act"]);
+  assertEq(`phase4.${label}.texts`, visibleTexts(), ["A0", "1.01", "Act"]);
   assertEq(`phase4.${label}.cursor`, [String(root._x3state.pushEpoch), String(root._x3state.skeletonId), String(root._x3state.lastSeq)], [fx.epoch, fx.skelId, "3"]);
 }
 console.log("REPLAY_OK");

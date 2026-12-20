@@ -21,7 +21,9 @@ outcome = "accepted"
 [[program]]
 path = "apps/caltrain/app.contract"
 parent = 784534922
-ceiling = 823761669
+# LLP 1243.000 D3 keeps a 5% margin over the minimum of five warm
+# compiles (356423317 instructions) so a second compile exceeds the limit.
+ceiling = 374244483
 outcome = "accepted"
 [[program]]
 path = "apps/duo-lab/app.contract"

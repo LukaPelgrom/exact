@@ -339,6 +339,44 @@ unsafe fn check_resize(
     Ok(())
 }
 
+#[cfg(feature = "gpu-fields")]
+unsafe fn paint_hidden(window: &Window) -> Result<()> {
+    assert!(!IsWindowVisible(window.hwnd).as_bool() || IsIconic(window.hwnd).as_bool());
+    assert!(
+        !window.device.active(),
+        "hidden form kept the hardware target"
+    );
+    for field in &window.children().fields {
+        field.handle(window, WM_PAINT, WPARAM(0), LPARAM(0))?;
+        assert!(!window.device.active(), "hidden paint created a target");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gpu-fields")]
+unsafe fn restore_fields(
+    window: &Window,
+    selected: &[u32],
+    pixels: impl Fn() -> Result<Vec<u32>>,
+) -> Result<()> {
+    let fields = &window.children().fields;
+    let store = fields[1].store();
+    let visible = store.visible_spans()?;
+    assert!(visible.iter().any(|r| !r.is_empty()));
+    for hide in [SW_HIDE, SW_SHOWMINNOACTIVE] {
+        let _ = ShowWindow(window.hwnd, hide);
+        paint_hidden(window)?;
+        assert!(store.visible_spans()?.iter().all(|r| r.is_empty()));
+        let _ = ShowWindow(window.hwnd, SW_RESTORE);
+        assert_eq!(GetFocus(), fields[1].hwnd);
+        assert!(pixels()? == selected, "changed ink on restore");
+        assert!(window.device.active(), "restore stayed on software");
+        assert_eq!(store.visible_spans()?, visible);
+        assert_eq!(store.selection(), 0..3);
+    }
+    Ok(())
+}
+
 enum Trial<'a> {
     Services(&'a [InputScope]),
     Submit,
@@ -346,51 +384,56 @@ enum Trial<'a> {
     ReadOnly,
     Contrast,
     #[cfg(feature = "markdown")]
-    Markdown,
+    Markdown(unsafe fn(&Window) -> Result<()>),
+    #[cfg(feature = "documents")]
+    Save(&'a std::path::Path),
     #[cfg(feature = "gpu-fields")]
     Recovery,
     TextSize,
     Scroll,
     Spelling,
+    Drag,
+    Split,
     Reflow,
 }
 
 unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()> {
     let (queue, events) = Queue::channel();
     let (send, received) = sync_channel(1);
-    let window = Window {
+    let window = Window::new(
         hwnd,
-        routed: plan.routed(),
-        settings: TextSettings::watch(hwnd).ok(),
-        shown: Cell::default(),
-        wheel: Cell::default(),
-        outbox: RefCell::new(queue),
+        plan.routed(),
+        queue,
         received,
-        children: RefCell::default(),
-        installing: Cell::default(),
-        #[cfg(feature = "gpu-fields")]
-        device: Default::default(),
-        #[cfg(feature = "gpu-fields")]
-        session_events: watch_session(hwnd),
-        last: Cell::default(),
-        shutdown: Cell::new(Shutdown::Open),
-        redraw: Cell::new(Redraw::Idle),
-    };
+        #[cfg(feature = "documents")]
+        matches!(trial, Trial::Save(_)),
+    );
     mount(&window)?;
+    #[cfg(feature = "documents")]
+    assert_eq!(!GetMenu(hwnd).is_invalid(), window.document);
     match trial {
         Trial::Services(_) => {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         Trial::Submit | Trial::Search => (),
+        #[cfg(feature = "gpu-fields")]
+        Trial::Recovery => (),
         _ => {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
     let view = Viewport::read(hwnd)?;
     let mut form = plan.open(view.size()).unwrap();
+    #[cfg(feature = "documents")]
+    let saves = match trial {
+        Trial::Save(path) => Some(save::Saves::open(&mut form, Some(path.to_owned())).unwrap()),
+        _ => None,
+    };
     let reply = |form: &mut Form, page: Page, view, requested| {
         let stale = form.present(page.painted).unwrap();
         send.try_send(PaintReply {
+            #[cfg(feature = "documents")]
+            notice: None,
             content_height: page.content_height,
             fields: page.fields,
             buttons: page.buttons,
@@ -406,16 +449,26 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
     let page = form.stage().unwrap();
     show(&mut form, page, view, false);
     let scopes = match trial {
+        Trial::Split => return actions::check_split(&window, &events),
+        Trial::Drag => return actions::check_release(&window, &events),
         Trial::Search => return actions::check_search(&window),
         Trial::Submit => return actions::check_submit(&window, &mut form, &events),
+        #[cfg(feature = "documents")]
+        Trial::Save(path) => {
+            return actions::check_save(&window, &events, &mut form, saves.unwrap(), path)
+        }
         Trial::Spelling => return reflow::check_spelling(&window, &events),
         Trial::Scroll => return reflow::check_scroll(&window, &mut form, &events, reply),
         #[cfg(feature = "gpu-fields")]
-        Trial::Recovery => return reflow::check_recovery(&window),
+        Trial::Recovery => {
+            paint_hidden(&window)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            return reflow::check_recovery(&window);
+        }
         Trial::TextSize => return reflow::check_text_size(&window),
         Trial::Contrast => return reflow::check_contrast(&window, form.stage().unwrap()),
         #[cfg(feature = "markdown")]
-        Trial::Markdown => return reflow::check_markdown(&window),
+        Trial::Markdown(check) => return check(&window),
         Trial::ReadOnly => return reflow::check_read_only(&window, &events),
         Trial::Reflow => return reflow::check(&window, &mut form, events),
         Trial::Services(scopes) => scopes,
@@ -709,6 +762,8 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
         // every input. Free the reply slot without waiting for that message.
         form.present(page.painted).unwrap();
         send.try_send(PaintReply {
+            #[cfg(feature = "documents")]
+            notice: None,
             content_height: page.content_height,
             fields: page.fields,
             buttons: page.buttons,
@@ -988,7 +1043,7 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
     assert_eq!(pointer(WM_MOUSEMOVE, red)?, 5..5);
     assert_ne!(GetCapture(), notes, "drag survived a changed document");
     replace_all("abc\n".repeat(100))?;
-    check_drag(&window, 2)?;
+    actions::check_drag(&window, 2)?;
     assert!(next_edit().is_none());
 
     let long = "Latin עברית كتب ".repeat(4096);
@@ -1332,119 +1387,9 @@ unsafe fn check_form(hwnd: HWND, plan: FormPlan, trial: Trial<'_>) -> Result<()>
     })?;
     name.transfer_with(&window, WM_PASTE, |_| Ok(Some("W".repeat(512))))?;
     assert_eq!(next_edit().unwrap().replaced, 0..end);
-    check_drag(&window, 0)?;
+    actions::check_drag(&window, 0)?;
     assert!(next_edit().is_none());
     window.activate(1);
     assert_eq!(caret(code.hwnd)?, code_caret);
     held::burst(&window, &mut form, &events, reply)
-}
-
-unsafe fn check_drag(window: &Window, index: usize) -> Result<()> {
-    use exact_windows_editor::tsf::Motion;
-    let field = &window.children().fields[index];
-    let hwnd = field.hwnd;
-    let mut area = RECT::default();
-    GetClientRect(hwnd, &mut area)?;
-    let horizontal = index == 0;
-    let edge = if horizontal { area.right } else { area.bottom };
-    let pointer = |msg, along: i32| {
-        let (x, y) = if horizontal {
-            (along, area.bottom / 2)
-        } else {
-            (0, along)
-        };
-        let point = LPARAM((y as isize) << 16 | x as u16 as isize);
-        field.handle(window, msg, WPARAM(1), point)
-    };
-    let selection = || -> Result<std::ops::Range<usize>> {
-        let mut range = None;
-        field.transfer_with(window, WM_PASTE, |store| {
-            range = Some(store.selection());
-            Ok(None)
-        })?;
-        Ok(range.unwrap())
-    };
-    let timer = || {
-        let start = std::time::Instant::now();
-        let mut msg = MSG::default();
-        while !PeekMessageW(&mut msg, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
-            assert!(start.elapsed().as_secs() < 2, "drag stopped at the edge");
-            MsgWaitForMultipleObjectsEx(None, 100, QS_TIMER, MWMO_INPUTAVAILABLE);
-        }
-        msg
-    };
-    let tick = |msg: MSG| {
-        DispatchMessageW(&msg);
-    };
-    let outside = edge + 30;
-    if !horizontal {
-        field.transfer_with(window, WM_PASTE, |store| {
-            store.navigate(Motion::Home, false)?;
-            for _ in 0..50 {
-                store.navigate(Motion::ParagraphDown, false)?;
-            }
-            Ok(None)
-        })?;
-    }
-    pointer(WM_LBUTTONDOWN, edge - 16)?;
-    assert_eq!(GetCapture(), hwnd);
-    pointer(WM_MOUSEMOVE, -30)?;
-    let first = selection()?;
-    let stale = timer();
-    tick(stale);
-    let second = selection()?;
-    assert_eq!(first.end, second.end);
-    assert!(second.start < first.start);
-    pointer(WM_LBUTTONUP, -30)?;
-    assert_ne!(GetCapture(), hwnd);
-    tick(stale);
-    assert_eq!(selection()?, second);
-
-    if horizontal {
-        field.transfer_with(window, WM_PASTE, |store| {
-            store.navigate(Motion::Home, false)?;
-            Ok(None)
-        })?;
-    }
-    pointer(WM_LBUTTONDOWN, 20)?;
-    pointer(WM_MOUSEMOVE, outside)?;
-    let first = selection()?;
-    for _ in 0..50 {
-        pointer(WM_MOUSEMOVE, outside)?;
-    }
-    assert_eq!(selection()?, first, "pointer rate changed the scroll speed");
-    tick(stale);
-    assert_eq!(selection()?, first, "old tick advanced the new drag");
-    tick(timer());
-    let second = selection()?;
-    assert_eq!(first.start, second.start);
-    assert!(second.end > first.end);
-    let queued = timer();
-    pointer(WM_MOUSEMOVE, 20)?;
-    let inside = selection()?;
-    tick(queued);
-    assert_eq!(selection()?, inside, "scroll continued inside");
-
-    pointer(WM_MOUSEMOVE, outside)?;
-    let queued = timer();
-    SetCapture(window.hwnd);
-    assert_eq!(GetCapture(), window.hwnd);
-    let before = selection()?;
-    tick(queued);
-    assert_eq!(selection()?, before);
-    ReleaseCapture()?;
-    pointer(WM_LBUTTONDOWN, 20)?;
-    pointer(WM_MOUSEMOVE, outside)?;
-    let queued = timer();
-    pointer(WM_CANCELMODE, 0)?;
-    assert_ne!(GetCapture(), hwnd);
-    let before = selection()?;
-    tick(queued);
-    assert_eq!(selection()?, before);
-    pointer(WM_LBUTTONDOWN, 20)?;
-    pointer(WM_MOUSEMOVE, outside)?;
-    window.activate(1);
-    assert_ne!(GetCapture(), hwnd, "drag survived a focus switch");
-    window.activate(index);
-    Ok(())
 }

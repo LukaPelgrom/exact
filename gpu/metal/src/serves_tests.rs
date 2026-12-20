@@ -215,3 +215,23 @@ fn abi() -> MetalAbi {
         compiler_version: "listing".into(),
     }
 }
+
+#[test]
+fn size_uploads_match_the_manifest_across_the_inline_limit() {
+    let mut stage = exact_gpu_bake::translate_metal(FLOATS, &[])
+        .unwrap()
+        .stages
+        .remove(0);
+    let mut lengths = [0; BUFFER_LIMIT as usize];
+    lengths[0] = 17;
+    lengths[1] = u64::from(u32::MAX) + 1;
+    for count in [3, lengths.len(), lengths.len() + 1] {
+        stage.sizes_buffer_fields = vec![None; count];
+        stage.sizes_buffer_fields[0] = Some(1);
+        stage.sizes_buffer_fields[count - 1] = Some(0);
+        let expected = stage.pack_sizes_buffer(|slot| lengths[slot as usize]);
+        let mut upload = Vec::new();
+        crate::render::with_packed_sizes(&stage, &lengths, |words| upload.extend_from_slice(words));
+        assert_eq!(upload, expected);
+    }
+}

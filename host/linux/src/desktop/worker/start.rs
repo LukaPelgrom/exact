@@ -1,27 +1,27 @@
 use super::*;
 
-pub(in crate::desktop) fn work<const MOTION: bool, H: Http>(
+pub(in crate::desktop) fn work<const MOTION: bool, C: crate::Calls + 'static, H: Http + 'static>(
     plan: exact_plan::Plan,
     reorder: bool,
-    services: (impl crate::Calls, H),
     catalogue: vector::Catalogue,
-    images: api::Images,
-    font: text::Font,
-    channels: Channels,
-) -> Result<(), String> {
-    work_session::<MOTION, H>(
-        plan,
-        reorder,
-        services,
-        catalogue,
-        images,
-        font,
-        channels,
-        #[cfg(feature = "facts")]
-        None,
-        #[cfg(feature = "activities")]
-        None,
-    )
+    open: impl FnOnce(&exact_plan::Plan) -> Result<(api::Images, C, H), String> + Send + 'static,
+) -> impl FnOnce(text::Font, Channels) -> Result<(), String> + Send + 'static {
+    move |font, channels| {
+        let (images, calls, http) = open(&plan)?;
+        work_session::<MOTION, H>(
+            plan,
+            reorder,
+            (calls, http),
+            catalogue,
+            images,
+            font,
+            channels,
+            #[cfg(feature = "facts")]
+            None,
+            #[cfg(feature = "activities")]
+            None,
+        )
+    }
 }
 
 pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
@@ -118,6 +118,7 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
     {
         host.activities = activities;
     }
+    host.take_native_aim();
     // GTK may have replaced its requested size while the session opened.
     // Stop at the first other input and never wait for another allocation.
     let mut size = host.size();
@@ -143,7 +144,7 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
         host.wall = wall;
         host.wall
             .as_ref()
-            .map_or_else(Instant::now, |clock| clock.origin)
+            .map_or_else(Instant::now, |clock| clock.poll.origin)
     };
     #[cfg(not(feature = "wall-clock"))]
     let origin = Instant::now();
@@ -153,7 +154,6 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
     }
     let clock = move || origin.elapsed().as_secs_f64() * 1000.;
     host.lend_clock(Box::new(clock))?;
-    host.take_native_aim();
     let notify = channels.input.clone();
     host.wake_with(Box::new(move || {
         let _ = notify.send(Action::Wake);

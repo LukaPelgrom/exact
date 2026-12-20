@@ -25,10 +25,9 @@ impl SegmentRect {
 
     /// True iff all four coordinates are finite and width/height are non-negative.
     pub fn is_valid(&self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && self.width.is_finite()
-            && self.height.is_finite()
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite())
             && self.width >= 0.0
             && self.height >= 0.0
     }
@@ -95,12 +94,9 @@ impl ViewportFold {
         if self.cols == 0 || self.rows == 0 {
             return Err("viewport fold cols and rows must each be at least 1");
         }
-        let Some(grid) = self.cols.checked_mul(self.rows) else {
+        let Some(grid) = self.cols.checked_mul(self.rows).filter(|&g| g <= 4) else {
             return Err("viewport fold grid exceeds maximum 4 segments");
         };
-        if grid > 4 {
-            return Err("viewport fold grid exceeds maximum 4 segments");
-        }
         if grid == 1 {
             if self.segment_count != 0 {
                 return Err("1x1 viewport fold must carry 0 segments");
@@ -108,19 +104,16 @@ impl ViewportFold {
         } else if self.segment_count != grid {
             return Err("viewport fold segment_count must equal cols * rows");
         }
-        if !self.hinge_x.is_finite()
-            || !self.hinge_w.is_finite()
-            || !self.hinge_y.is_finite()
-            || !self.hinge_h.is_finite()
+        if ![self.hinge_x, self.hinge_w, self.hinge_y, self.hinge_h]
+            .iter()
+            .all(|v| v.is_finite())
             || self.hinge_w < 0.0
             || self.hinge_h < 0.0
         {
             return Err("viewport fold hinge coordinates must be finite and non-negative");
         }
-        for rect in &self.segments[..usize::from(self.segment_count)] {
-            if !rect.is_valid() {
-                return Err("viewport fold segment rect must have finite non-negative dimensions");
-            }
+        if self.active_segments().iter().any(|r| !r.is_valid()) {
+            return Err("viewport fold segment rect must have finite non-negative dimensions");
         }
         Ok(())
     }
@@ -133,12 +126,11 @@ impl ViewportFold {
 
     /// Lookup segment `(x, y)` in row-major order (`None` for `1x1` or out-of-range).
     pub fn segment(&self, x: u8, y: u8) -> Option<SegmentRect> {
-        if self.segment_count == 0 || x >= self.cols || y >= self.rows {
-            return None;
-        }
-        let idx = usize::from(y) * usize::from(self.cols) + usize::from(x);
-        (idx < usize::from(self.segment_count))
-            .then(|| self.segments.get(idx).copied())
+        (x < self.cols && y < self.rows)
+            .then(|| {
+                let idx = usize::from(y) * usize::from(self.cols) + usize::from(x);
+                self.active_segments().get(idx).copied()
+            })
             .flatten()
     }
 
@@ -163,12 +155,9 @@ impl ViewportFold {
             }
         }
         if self.hinge_x > 0.0 && self.hinge_x + self.hinge_w < viewport_width {
-            let left_w = self.hinge_x;
             let right_x = self.hinge_x + self.hinge_w;
             let right_w = viewport_width - right_x;
-            if left_w > 0.0 && right_w > 0.0 {
-                return Some((left_w, right_x, right_w));
-            }
+            return (right_w > 0.0).then_some((self.hinge_x, right_x, right_w));
         }
         None
     }
@@ -203,15 +192,8 @@ impl LayoutRegions {
 
     /// Validate that all region insets are finite (and non-negative when present).
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !self.present {
-            return Ok(());
-        }
-        for region in &self.edges {
-            for &edge in region {
-                if !edge.is_finite() {
-                    return Err("layout region inset must be finite");
-                }
-            }
+        if self.present && self.edges.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("layout region inset must be finite");
         }
         Ok(())
     }
@@ -223,11 +205,7 @@ impl LayoutRegions {
         }
         let mut bands = [[0; 4]; 5];
         for (band, edges) in bands.iter_mut().zip(self.edges) {
-            *band = LayoutEnv {
-                safe_area: edges,
-                ..Default::default()
-            }
-            .safe_area_units()?;
+            *band = LayoutEnv::edges_units(edges)?;
         }
         Some(bands)
     }
@@ -235,14 +213,10 @@ impl LayoutRegions {
     /// Return the four `[top, right, bottom, left]` insets for `region` (`0..5`) when
     /// `present` is true, otherwise fall back to `safe_area`.
     pub fn edges_or(&self, region: u8, safe_area: [f32; 4]) -> [f32; 4] {
-        if self.present {
-            self.edges
-                .get(usize::from(region))
-                .copied()
-                .unwrap_or(safe_area)
-        } else {
-            safe_area
-        }
+        self.present
+            .then(|| self.edges.get(usize::from(region)).copied())
+            .flatten()
+            .unwrap_or(safe_area)
     }
 
     /// Resolve a single `(region, edge)` inset against `self` or `safe_area`.
@@ -297,73 +271,47 @@ impl Default for LayoutEnv {
 }
 
 impl LayoutEnv {
-    /// Safe-area insets quantized to 1/64 pt for `ComputedStyle` (`StyleValue::Inset`).
-    pub fn safe_area_units(&self) -> Option<[i32; 4]> {
+    /// Quantize four non-negative point edges to 1/64 pt layout units.
+    pub(crate) fn edges_units(edges: [f32; 4]) -> Option<[i32; 4]> {
         let mut out = [0i32; 4];
-        for (dst, &pts) in out.iter_mut().zip(&self.safe_area) {
-            if !pts.is_finite() || pts < 0.0 {
-                return None;
-            }
-            let scaled = f64::from(pts) * 64.0;
-            let rounded = round_f64(scaled);
-            if !(0.0..=f64::from(i32::MAX)).contains(&rounded) {
-                return None;
-            }
-            *dst = rounded as i32;
+        for (dst, &pts) in out.iter_mut().zip(&edges) {
+            *dst = super::point_units(pts).ok()?;
         }
         Some(out)
     }
 
+    /// Safe-area insets quantized to 1/64 pt for `ComputedStyle` (`StyleValue::Inset`).
+    pub fn safe_area_units(&self) -> Option<[i32; 4]> {
+        Self::edges_units(self.safe_area)
+    }
+
     /// Validate all fields of `LayoutEnv` fail-closed (`P13`).
     pub fn validate(&self) -> Result<(), &'static str> {
-        for &v in &self.safe_area {
-            if !v.is_finite() || v < 0.0 {
-                return Err("safe_area inset must be finite and non-negative");
-            }
+        let nonneg = |v: f32| v.is_finite() && v >= 0.0;
+        if !self.safe_area.iter().copied().all(nonneg) {
+            return Err("safe_area inset must be finite and non-negative");
         }
-        for &v in &self.viewport {
-            if !v.is_finite() || v < 0.0 {
-                return Err("viewport dimension must be finite and non-negative");
-            }
+        if !self.viewport.iter().copied().all(nonneg) {
+            return Err("viewport dimension must be finite and non-negative");
         }
-        if !self.keyboard_gap.is_finite() || self.keyboard_gap < 0.0 {
+        if !nonneg(self.keyboard_gap) {
             return Err("keyboard_gap must be finite and non-negative");
         }
-        if !self.keyboard_height.is_finite() || self.keyboard_height < 0.0 {
+        if !nonneg(self.keyboard_height) {
             return Err("keyboard_height must be finite and non-negative");
         }
-        let lengths = [self.window_content, self.screen, self.titlebar_area];
-        for edges in lengths.into_iter().flatten() {
+        for edges in [self.window_content, self.screen, self.titlebar_area]
+            .into_iter()
+            .flatten()
+        {
             if edges
                 .iter()
-                .any(|v| !v.is_finite() || *v < 0. || *v > i32::MAX as f32 / 64.)
+                .any(|&v| !nonneg(v) || v > i32::MAX as f32 / 64.)
             {
                 return Err("window, screen and title-bar lengths must be finite and non-negative");
             }
         }
         self.regions.validate()?;
         self.fold.validate()
-    }
-}
-
-#[inline]
-fn round_f64(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
-    let mag = x.abs();
-    if mag >= 4_503_599_627_370_496.0 {
-        return x;
-    }
-    let trunc = (mag as u64) as f64;
-    let rounded = if mag - trunc >= 0.5 {
-        trunc + 1.0
-    } else {
-        trunc
-    };
-    if x.is_sign_negative() {
-        -rounded
-    } else {
-        rounded
     }
 }

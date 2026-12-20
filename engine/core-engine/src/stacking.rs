@@ -17,6 +17,25 @@ use exact_schema::{
 pub(super) fn can_change(plan: &exact_plan::Plan, site: Site) -> bool {
     use exact_plan::{BindingKind, NodesId};
     use exact_schema::{PropId as P, StyleId as S};
+    const STYLES: [u16; 8] = [
+        S::PositionType as u16,
+        S::Display as u16,
+        S::ZIndex as u16,
+        S::Opacity as u16,
+        S::TintColor as u16,
+        S::Translate as u16,
+        S::Scale as u16,
+        S::Rotate as u16,
+    ];
+    const PROPS: [u16; 7] = [
+        P::SemanticTag as u16,
+        P::ImageSource as u16,
+        P::Type as u16,
+        P::ButtonStyle as u16,
+        P::BackgroundMaterial as u16,
+        P::Disabled as u16,
+        P::Popover as u16,
+    ];
     if site.declaration == exact_core_plan::lists::VIEW {
         return false;
     }
@@ -25,37 +44,16 @@ pub(super) fn can_change(plan: &exact_plan::Plan, site: Site) -> bool {
         .iter()
         .any(|id| {
             let b = plan.binding(id);
-            let affects = match b.kind {
-                BindingKind::Style => [
-                    S::PositionType,
-                    S::Display,
-                    S::ZIndex,
-                    S::Opacity,
-                    S::TintColor,
-                    S::Translate,
-                    S::Scale,
-                    S::Rotate,
-                ]
-                .iter()
-                .any(|&p| p as u16 == b.id),
-                BindingKind::Prop => [
-                    P::SemanticTag,
-                    P::ImageSource,
-                    P::Type,
-                    P::ButtonStyle,
-                    P::BackgroundMaterial,
-                    P::Disabled,
-                    P::Popover,
-                ]
-                .iter()
-                .any(|&p| p as u16 == b.id),
+            let list = match b.kind {
+                BindingKind::Style => STYLES.as_slice(),
+                BindingKind::Prop => PROPS.as_slice(),
             };
-            affects && exact_core_plan::literal_value(plan, &b).is_none()
+            list.contains(&b.id) && exact_core_plan::literal_value(plan, &b).is_none()
         })
 }
 
 #[derive(Default)]
-pub(super) struct Stacking(BTreeMap<u32, (Own, Potentials)>);
+pub(super) struct Stacking(Vec<(Own, Potentials)>);
 
 /// The row's contribution to its parent's stacking and whether its children are items.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +62,18 @@ pub(super) struct Inputs(Own, bool);
 impl Inputs {
     pub fn has_effect(self) -> bool {
         self.0 != Own::default()
+    }
+
+    pub fn own_eq(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+
+    /// True if a direct child's stacking depends on whether its parent is a flex/grid container.
+    pub fn child_reads_item(core: &Reader<'_>, row: &TextNode, site: Site) -> bool {
+        !row.layout.is_some_and(|l| l.relative)
+            && core
+                .paint(site.declaration, row, [0.; 2])
+                .is_some_and(|p| p.z_index.is_some())
     }
 
     pub fn read(core: &Reader<'_>, row: &TextNode, site: Site, button: bool) -> Self {
@@ -97,7 +107,8 @@ impl Inputs {
                     || p.scale.is_some()
                     || matches!(p.rotation, Some(Rotation::Axis(..)))
             });
-        let has_material = row.properties.carried().is_some_and(|c| {
+        let carried = row.properties.carried();
+        let has_material = carried.as_deref().is_some_and(|c| {
             matches!(
                 c.get(exact_schema::PropId::BackgroundMaterial as u16),
                 Some(exact_core::scene_delta::columns::Value::Str(s))
@@ -108,15 +119,12 @@ impl Inputs {
             || has_material
             || kind == Some(NodeType::Canvas)
             || kind == Some(NodeType::Image) && (tint || symbol);
-        let outside = kind.is_some_and(|kind| kind.is_metadata() || kind.is_svg_element())
+        let outside = kind.is_some_and(|k| k.is_metadata() || k.is_svg_element())
             || row
                 .properties
                 .string(StringProperty::SemanticTag)
                 .is_some_and(|s| s == "dialog")
-            || row
-                .properties
-                .carried()
-                .is_some_and(|c| c.get(exact_schema::PropId::Popover as u16).is_some());
+            || carried.is_some_and(|c| c.get(exact_schema::PropId::Popover as u16).is_some());
         let own = if outside {
             Own {
                 outside: true,
@@ -139,25 +147,33 @@ impl Inputs {
 }
 
 impl Stacking {
-    pub fn visit(&mut self, node: u32, inputs: Inputs) {
-        self.0.insert(node, (inputs.0, Potentials::default()));
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    pub fn visit(&mut self, inputs: Inputs) {
+        self.0.push((inputs.0, Potentials::default()));
     }
 
     pub fn publish(mut self, tables: &mut Tables, core: &Reader<'_>) {
         let rows = PaintOrder::of_mut(&mut tables.sides);
         rows.clear();
-        let mut children = Vec::new();
-        // Preorder guarantees that a child's potentials have been decided in reverse order.
-        for item in tables.items.iter().rev() {
+        debug_assert_eq!(self.0.len(), tables.items.len());
+        // In reverse preorder, each finished subtree leaves one record at the
+        // front of the processed suffix. The next parent's children are contiguous
+        // in sibling order, even when their host numbers are sparse or reused.
+        let mut first = self.0.len();
+        for (index, item) in tables.items.iter().enumerate().rev() {
             if item.children.is_empty() {
+                first -= 1;
+                self.0[first] = self.0[index];
                 continue;
             }
-            children.clear();
-            children.extend(item.children.iter().map(|child| self.0[child]));
-            let isolated = decide(&children);
+            let end = first + item.children.len();
+            let children = &self.0[first..end];
             let mut pot = Potentials::default();
             for ((&node, &(own, potentials)), isolated) in
-                item.children.iter().zip(&children).zip(isolated)
+                item.children.iter().zip(children).zip(decide(children))
             {
                 let rank = rank(&own, isolated);
                 if rank != 0 || isolated || own.policy {
@@ -172,10 +188,8 @@ impl Stacking {
                 pot.z |= exports.z;
                 pot.level0 |= exports.level0;
             }
-            self.0
-                .get_mut(&item.node.node)
-                .expect("projected stacking node")
-                .1 = pot;
+            first = end - 1;
+            self.0[first] = (self.0[index].0, pot);
             core.table_work()
                 .count(|c| c.entries_compared += 2 * item.children.len() as u64);
         }

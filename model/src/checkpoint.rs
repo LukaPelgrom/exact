@@ -1,90 +1,91 @@
-use crate::record::{proposal, proposal_text};
+use crate::record::{proposal, split_exact, write_intent, write_requests};
 use crate::*;
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{string::String, vec, vec::Vec};
+use core::fmt::Write as _;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+pub(crate) fn hex_into(text: &str, out: &mut String) {
+    out.reserve(text.len() * 2);
+    for b in text.bytes() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+}
 
 pub(crate) fn hex(text: &str) -> String {
-    text.bytes().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(text.len() * 2);
+    hex_into(text, &mut out);
+    out
 }
+
 pub(crate) fn unhex(text: &str) -> Result<String, String> {
-    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+    let b = text.as_bytes();
+    if !b.len().is_multiple_of(2) || !text.is_ascii() {
         return Err("Invalid checkpoint encoding; use pairs of hexadecimal digits.".into());
     }
-    let bytes = (0..text.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&text[i..i + 2], 16)
-                .map_err(|_| "Invalid hexadecimal digit.".to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let nib = |c: u8| -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("Invalid hexadecimal digit.".into()),
+        }
+    };
+    let mut bytes = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        bytes.push((nib(pair[0])? << 4) | nib(pair[1])?);
+    }
     String::from_utf8(bytes).map_err(|_| "Checkpoint must encode UTF-8.".into())
 }
+
 impl DurableState {
     /// Versioned, deterministic durable checkpoint, also embedded in restore inputs.
     pub fn to_text(&self) -> String {
-        let state = self
-            .state
-            .iter()
-            .map(|(k, v)| format!("{k} {v}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let caps = self
-            .capabilities
-            .iter()
-            .map(|v| {
-                let c = &v.work.identity;
-                let (status, next) = match v.status {
-                    Status::Pending { next } => ("pending", next),
-                    Status::Consumed => ("consumed", 0),
-                    Status::Cancelled => ("cancelled", 0),
-                };
-                format!(
-                    "{} {} {} {} {} {} {} {}",
-                    c.ticket,
-                    c.session,
-                    c.generation,
-                    v.work.operation,
-                    status,
-                    next,
-                    u8::from(v.transport_pending),
-                    proposal_text(&Proposal {
-                        writes: vec![],
-                        effects: vec![v.work.intent.clone()]
-                    })
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let held = self
-            .held
-            .iter()
-            .map(|v| {
-                format!(
-                    "{} {}",
-                    v.operation,
-                    proposal_text(&Proposal {
-                        writes: vec![],
-                        effects: vec![v.intent.clone()]
-                    })
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        hex(&format!(
-            "exact-durable 2 {} {} {}\n{}\n{}\n{}\n{}",
-            self.session,
-            self.next_ticket,
-            self.next_operation,
-            state,
-            hex(&caps),
-            hex(&request_text(&self.requests)),
-            hex(&held)
-        ))
+        let mut raw = String::with_capacity(128 + self.capabilities.len() * 96);
+        let _ = writeln!(
+            raw,
+            "exact-durable 2 {} {} {}",
+            self.session, self.next_ticket, self.next_operation
+        );
+        for (i, (k, v)) in self.state.iter().enumerate() {
+            let _ = write!(raw, "{}{k} {v}", if i > 0 { " " } else { "" });
+        }
+        raw.push('\n');
+        let mut tmp = String::with_capacity(self.capabilities.len() * 48);
+        for (i, v) in self.capabilities.iter().enumerate() {
+            if i > 0 {
+                tmp.push('\n');
+            }
+            let c = &v.work.identity;
+            let (status, next) = match v.status {
+                Status::Pending { next } => ("pending", next),
+                Status::Consumed => ("consumed", 0),
+                Status::Cancelled => ("cancelled", 0),
+            };
+            let tp = u8::from(v.transport_pending);
+            let _ = write!(
+                tmp,
+                "{} {} {} {} {status} {next} {tp} 0 1 ",
+                c.ticket, c.session, c.generation, v.work.operation
+            );
+            write_intent(&mut tmp, &v.work.intent);
+        }
+        hex_into(&tmp, &mut raw);
+        raw.push('\n');
+        tmp.clear();
+        write_requests(&mut tmp, &self.requests);
+        hex_into(&tmp, &mut raw);
+        raw.push('\n');
+        tmp.clear();
+        for (i, v) in self.held.iter().enumerate() {
+            let _ = write!(tmp, "{}{} 0 1 ", if i > 0 { "\n" } else { "" }, v.operation);
+            write_intent(&mut tmp, &v.intent);
+        }
+        hex_into(&tmp, &mut raw);
+        hex(&raw)
     }
+
     pub fn from_text(text: &str) -> Result<Self, String> {
         fn num<T: core::str::FromStr>(s: &str) -> Result<T, String> {
             s.parse().map_err(|_| "Invalid checkpoint integer.".into())
@@ -97,30 +98,23 @@ impl DurableState {
             Ok(p.effects[0].clone())
         }
         let text = unhex(text)?;
-        let rows: Vec<_> = text.split('\n').collect();
-        if rows.len() != 5 {
-            return Err("Checkpoint needs five rows.".into());
-        }
-        let h: Vec<_> = rows[0].split_whitespace().collect();
-        if h.len() != 5 || h[..2] != ["exact-durable", "2"] {
+        let rows: [&str; 5] = split_exact(text.split('\n')).ok_or("Checkpoint needs five rows.")?;
+        let h: [&str; 5] = split_exact(rows[0].split_whitespace()).ok_or("Use exact-durable 2.")?;
+        if h[..2] != ["exact-durable", "2"] {
             return Err("Use exact-durable 2.".into());
         }
-        let words: Vec<_> = rows[1].split_whitespace().collect();
-        if !words.len().is_multiple_of(2) {
-            return Err("State needs key/value pairs.".into());
-        }
+        let mut words = rows[1].split_whitespace();
         let mut state = State::new();
-        for pair in words.chunks_exact(2) {
-            if state.insert(num(pair[0])?, num(pair[1])?).is_some() {
+        while let Some(k) = words.next() {
+            let v = words.next().ok_or("State needs key/value pairs.")?;
+            if state.insert(num(k)?, num(v)?).is_some() {
                 return Err("Duplicate state key.".into());
             }
         }
         let mut capabilities = vec![];
         for row in unhex(rows[2])?.lines() {
-            let f: Vec<_> = row.splitn(8, ' ').collect();
-            if f.len() != 8 {
-                return Err("Incomplete checkpoint capability.".into());
-            }
+            let f: [&str; 8] =
+                split_exact(row.splitn(8, ' ')).ok_or("Incomplete checkpoint capability.")?;
             let intent = intent(f[7])?;
             let next = num(f[5])?;
             let status = match f[4] {
@@ -184,13 +178,13 @@ impl DurableState {
                     "Invalid request identity; supply a checkpoint produced by the model.".into(),
                 );
             }
-            let actual: Vec<_> = self
+            if !self
                 .capabilities
                 .iter()
                 .filter(|v| v.work.operation == r.operation)
                 .map(|v| v.work.identity.ticket)
-                .collect();
-            if actual != r.tickets {
+                .eq(r.tickets.iter().copied())
+            {
                 return Err("Request tickets disagree with checkpoint work.".into());
             }
             if r.accepted.len() > 1 {

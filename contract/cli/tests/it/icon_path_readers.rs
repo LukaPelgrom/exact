@@ -1,33 +1,18 @@
-//! @ref LLP 1121 stage 14 C2 — an even-odd icon's path starts `evenodd:`, in the plan's
-//! `icons` row and in the source form's `<path>`; every reader strips it through ONE shared
-//! parse, `exact_kernel::Icon`. The guard parses nothing: - Rust, by type: an `icons` row's
-//! `path` is an `exact_plan::IconPathId`, which `plan.str()` and the string pool don't take,
-//! and which can't be hashed or ordered (exact_plan's compile-fail doc tests hold the
-//! bypasses). Its one method out is called by `exact_plan_kernel_helpers::bridge::icon_of` alone. The scan: that
-//! method's name, as text (comments and strings too), occurs EXACTLY twice across every
-//! scanned `.rs` file: on its definition line in exact_plan, and once inside the body of
-//! `exact_plan_kernel_helpers::bridge::icon_of` (the nearest `fn` line above the call). Any other occurrence, or a
-//! second one in `icon_of`, fails; the one call must be exactly the line `
-//! s(row.path.<escape>),`, and `fn icon_of` must be declared exactly once in that file.
-//! Excepted: this file, which builds fixtures of it. - JavaScript (`.js`, `.mjs`, `.ts`) in
-//! the files that handle a symbol source (they name `data-symbol`, `symbolSource`,
-//! `symbolPath`, `symbol-source`, a quoted `symbol:` or `icon|`), tests aside: any string
-//! literal that is exactly a bar or a colon (any quote), a regex on a bar or a colon (`\|`,
-//! `/:/`), or the even-odd marker's text (`evenodd:`), fails unless that exact line is
-//! allowed below, with why. The threat model: the guard stops ACCIDENTAL raw readers, code
-//! that reaches for an icons row's path or a source form's `<path>` by hand. Deliberate
-//! laundering of the escape (through a static, a const, a closure, a macro, a re-export) is
-//! out of its scope and is caught by review. The JS scan is a TRIPWIRE with a stated limit:
-//! it covers only the files that name a symbol source, so a reader that never does (say
-//! `node.props.imageSource.split("|")` in a file naming none) isn't scanned. The enforcement
-//! is Rust's type, and the page's `iconForm` (host/web-js/symbols.js) as the one JavaScript
-//! reader of a source string, held to Icon::parse's cases and drawn by the web hole test.
+//! LLP 1121 stage 14 C2. Only `exact_schema::Icon` interprets the fill rule
+//! stored with the path. The plan's `IconPathId` prevents direct string reads.
+//! The scan allows its escape method only at the definition and once in
+//! `exact_core_plan::icons::icon_of`, where the row becomes an `Icon`.
+//!
+//! In JavaScript files that mention a symbol source, the scan flags possible
+//! hand parsing of separators or the even-odd marker. It catches accidental
+//! readers. It cannot detect an indirect call or a file with no source marker.
 
 use std::path::{Path, PathBuf};
 
 /// The places a reader may be, from the repository's root.
 const SCANNED: &[&str] = &[
     "kernel",
+    "engine",
     "host",
     "js",
     "scripts",
@@ -51,7 +36,7 @@ const DEFINITION: (&str, &str) = (
 
 /// The file and function whose body holds the one call, and the call's
 /// exact line.
-const CALLER: (&str, &str) = ("plan/kernel-helpers/src/bridge.rs", "icon_of");
+const CALLER: (&str, &str) = ("engine/core-plan/src/icons.rs", "icon_of");
 const CALL_LINE: &str = "        s(row.path.raw_for_icon()),";
 
 /// The function a line declares, when it is a `fn` line.
@@ -280,7 +265,7 @@ fn nothing_reads_an_icons_path_but_exact_kernel_icon() {
     }
     assert!(
         found.is_empty(),
-        "read an icon's path through exact_plan_kernel_helpers::bridge::icon_of / exact_kernel::Icon, not by hand:\n{}",
+        "use exact_core_plan::icons::icon_of to read an icon's path and fill rule\n{}",
         found.join("\n")
     );
     // The escape is named exactly twice: its definition, and one call in
@@ -405,18 +390,18 @@ fn the_scan_catches_each_bypass() {
     // a second helper in the same file with the identical call line fails; a second call
     // inside icon_of counts twice.
     let duplicate = format!("pub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n        s(row.path.{e}()),\n}}\nfn other(plan: &Plan, row: &IconsRow) {{\n        s(row.path.{e}()),\n}}\n");
-    let (counts, other) = rust_escapes("plan/kernel-helpers/src/bridge.rs", &duplicate);
+    let (counts, other) = rust_escapes(CALLER.0, &duplicate);
     assert_eq!((counts, other.len()), ((0, 1), 1), "{other:?}");
     assert!(other[0].contains(":5:"), "{other:?}");
     let twice = format!("pub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n        s(row.path.{e}()),\n        s(row.path.{e}()),\n}}\n");
     assert_eq!(
-        rust_escapes("plan/kernel-helpers/src/bridge.rs", &twice).0,
+        rust_escapes(CALLER.0, &twice).0,
         (0, 2),
         "two calls: the total check fails them"
     );
     let elsewhere =
         format!("pub fn icon_of_too(row: &IconsRow) {{\n        s(row.path.{e}()),\n}}\n");
-    let (counts, other) = rust_escapes("plan/kernel-helpers/src/bridge.rs", &elsewhere);
+    let (counts, other) = rust_escapes(CALLER.0, &elsewhere);
     assert_eq!(
         (counts, other.len()),
         ((0, 0), 2),
@@ -424,7 +409,7 @@ fn the_scan_catches_each_bypass() {
     );
     // the hidden call is not the exact call line, so it fails; the real call line is the one
     // allowed.
-    let (counts, other) = rust_escapes("plan/kernel-helpers/src/bridge.rs", &braces);
+    let (counts, other) = rust_escapes(CALLER.0, &braces);
     assert_eq!((counts, other.len()), ((0, 1), 1), "{other:?}");
     assert!(other[0].contains("let raw"), "{other:?}");
     // A second `fn icon_of` (in a block comment, or nested) fails, whatever
@@ -433,18 +418,13 @@ fn the_scan_catches_each_bypass() {
         format!("/*\npub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n*/\npub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n        s(row.path.{e}()),\n}}\n"),
         format!("pub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n    fn icon_of(row: &IconsRow) {{\n        s(row.path.{e}()),\n    }}\n}}\n"),
     ] {
-        let other = rust_escapes("plan/kernel-helpers/src/bridge.rs", &second).1;
+        let other = rust_escapes(CALLER.0, &second).1;
         assert!(other.iter().any(|o| o.contains("`fn icon_of` declared 2 times")), "{other:?}");
     }
     // A call line not exactly the one (spaced otherwise) fails.
     let spaced =
         format!("pub fn icon_of<'a>(plan: &Plan, row: &IconsRow) {{\n    s(row.path.{e}()),\n}}\n");
-    assert_eq!(
-        rust_escapes("plan/kernel-helpers/src/bridge.rs", &spaced)
-            .1
-            .len(),
-        1
-    );
+    assert_eq!(rust_escapes(CALLER.0, &spaced).1.len(), 1);
     let js = |body: &str| readers("x/a.js", &format!("// handles data-symbol-source\n{body}")).0;
     for bypass in [
         r#"const f = name.split("|");"#,

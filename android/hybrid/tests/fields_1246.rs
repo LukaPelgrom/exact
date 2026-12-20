@@ -159,6 +159,30 @@ fn android_field_host_source_contracts_and_line_caps_hold() {
         );
     }
 
+    let watcher = host
+        .split_once("override fun afterTextChanged(")
+        .unwrap()
+        .1
+        .split_once("edit.setOnEditorActionListener")
+        .unwrap()
+        .0;
+    assert!(!watcher.contains("s?.toString()"));
+    assert!(watcher.contains("android.text.TextUtils.equals(value, binding.changeDraftOriginal)"));
+    assert!(watcher.contains("if (composing) return"));
+    assert!(watcher.contains("android.text.TextUtils.equals(value, binding.lastDispatchedText)"));
+    assert!(watcher.contains("dispatchLiveTextEdit(id, binding, target, value.toString())"));
+
+    let retire = host.split_once("private fun retireExcept(").unwrap().1;
+    let clear = retire
+        .find(r#"setEditTextSafely(binding, "", preserveCursor = false)"#)
+        .unwrap();
+    let before_clear = &retire[..clear];
+    assert!(before_clear.contains("edit.pendingWindowFocus = null"));
+    assert!(before_clear.contains("edit.onCompositionChanged = null"));
+    assert!(before_clear.contains("scene.nodes[id]?.generation == binding.generation"));
+    assert!(before_clear.contains("flushChangeDraft(id, binding)"));
+    assert!(before_clear.contains(r#"recordEngineText(binding, "")"#));
+
     // ExactActivity syncs native fields whenever live editable nodes exist so ancestor shifts / overlays update EditText.
     assert!(
         activity.contains("if (scene.editableChanged || scene.editableIds.isNotEmpty())"),
@@ -170,6 +194,107 @@ fn android_field_host_source_contracts_and_line_caps_hold() {
     assert!(jni_rs.contains("const FN_GET_STRING_LENGTH: usize = 164;"));
     assert!(jni_rs.contains("const FN_GET_STRING_REGION: usize = 220;"));
     assert!(jni_rs.contains("const FN_NEW_OBJECT_ARRAY: usize = 172;"));
+}
+
+#[cfg(all(exact_native, exact_android_canvas))]
+#[test]
+fn field_scroll_margins_follow_the_style_without_moving_the_field() {
+    let plan = contract::compile(
+        r#"component App:
+  state invalid = true
+  action clear:
+    invalid = false
+  view:
+    scroll height=300:
+      input type="tel" aria-label="Phone" testId="phone" scroll-margin-bottom=(invalid ? 20 : 0)
+      textarea rows=1 aria-label="Comment" testId="area" padding=4 scroll-margin="-3 0 7.5 0"
+      button "Clear" press=clear testId="clear"
+"#,
+    )
+    .unwrap();
+    let mut session = Session::boot(
+        &plan.encode(),
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut scene = Mirror::default();
+    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    let phone = scene.by_test_id("phone").unwrap();
+    let area = &scene.nodes[&scene.by_test_id("area").unwrap()];
+    let clear = scene.by_test_id("clear").unwrap();
+    let frame = scene.nodes[&phone].frame;
+    assert_eq!(scene.nodes[&phone].field_margins, [0., 20.]);
+    assert_eq!(area.field_margins, [-3., 7.5]);
+    assert_eq!(area.field_insets, [4.; 4]);
+    assert!(session.press(scene.revision, clear, scene.nodes[&clear].generation, 1));
+    let delta = scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    assert!(!delta.whole);
+    assert_eq!(scene.nodes[&phone].frame, frame);
+    assert_eq!(scene.nodes[&phone].field_margins, [0.; 2]);
+    exact_core_link::emit(&plan).expect("Android product admits the same field margins");
+}
+
+#[cfg(exact_native)]
+#[test]
+fn textarea_insets_follow_layout_even_when_the_frame_stays_fixed() {
+    let plan = compile_plan(
+        r##"
+component App:
+  state stage = 0
+  action advance:
+    stage = stage + 1
+  view:
+    column:
+      button "Next" press=advance testId="next"
+      textarea rows=1 font-size=14 aria-label="Plain" testId="plain"
+      textarea rows=1 font-size=14 padding=8 aria-label="Padded" testId="padded"
+      text "Ready for pickup" width=200 height=48 box-sizing="border-box" testId="label"
+        border-left-style="solid" border-left-color="#123456" border-left-width=(stage < 2 ? 4 : 0)
+        padding=(stage == 0 ? 8 : stage == 1 ? 2 : 0)
+      textarea rows=1 font-size=14 height=36 width=200 box-sizing="border-box" aria-label="Fixed" testId="fixed"
+        border-style="solid" border-color="#123456" border-width=(stage == 1 ? 1 : 0)
+        padding-top=(stage == 0 ? 8 : stage == 1 ? 2 : 0)
+        padding-right=(stage == 0 ? 8 : stage == 1 ? 6 : 0)
+        padding-bottom=(stage == 0 ? 8 : stage == 1 ? 4 : 0)
+        padding-left=(stage == 0 ? 8 : stage == 1 ? 18 : 0)
+"##,
+    );
+    let mut session = Session::boot(
+        &plan,
+        1,
+        viewport(),
+        SafeAreaInsets::default(),
+        FixedMeasure,
+    )
+    .unwrap();
+    let mut scene = Mirror::default();
+    scene.apply(&session.take_and_acknowledge_delta().unwrap());
+    let plain = &scene.nodes[&scene.by_test_id("plain").unwrap()];
+    let padded = &scene.nodes[&scene.by_test_id("padded").unwrap()];
+    assert_eq!(plain.field_insets, [0.; 4]);
+    assert_eq!(padded.field_insets, [8.; 4]);
+    assert_eq!(padded.frame[3] - 16., plain.frame[3]);
+
+    let fixed = scene.by_test_id("fixed").unwrap();
+    let label = scene.by_test_id("label").unwrap();
+    let next = scene.by_test_id("next").unwrap();
+    let frame = scene.nodes[&fixed].frame;
+    let label_frame = scene.nodes[&label].frame;
+    assert_eq!(scene.nodes[&label].field_insets, [8., 8., 8., 12.]);
+    assert_eq!(scene.nodes[&fixed].field_insets, [8.; 4]);
+    for (time, edges) in [(1, [3., 7., 5., 19.]), (2, [0.; 4])] {
+        assert!(session.press(scene.revision, next, scene.nodes[&next].generation, time));
+        let delta = scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert!(!delta.whole);
+        assert_eq!(scene.nodes[&fixed].frame, frame);
+        assert_eq!(scene.nodes[&fixed].field_insets, edges);
+        assert_eq!(scene.nodes[&label].frame, label_frame);
+        let expected = if time == 1 { [2., 2., 2., 6.] } else { [0.; 4] };
+        assert_eq!(scene.nodes[&label].field_insets, expected);
+    }
 }
 
 #[cfg(exact_native)]

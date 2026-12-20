@@ -70,6 +70,33 @@ fn a_style_naming_no_timeline_is_refused() {
 }
 
 #[test]
+fn a_style_row_reads_a_parameter_by_its_bare_name() {
+    let source = |row: &str| {
+        format!(
+            "style Tile(w: number)\n  {row}\ncomponent App\n  view\n    text \"x\" testId=\"x\" style=[Tile(120)]\n"
+        )
+    };
+    let plan = contract::compile(&source("width=w")).unwrap();
+    let r = Runner::boot(
+        Plan::decode(&plan.encode()).unwrap(),
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let k = r.kernel();
+    let node = k.node_by_key(k.find_by_test_id("x")[0]).unwrap();
+    assert_eq!(
+        node.style.width,
+        exact_kernel_style::Dimension::Points(120.0)
+    );
+    // A name that is neither a parameter nor a timeline is still refused.
+    let e = contract::compile(&source("width=wide")).unwrap_err();
+    assert_eq!(e.id, "contract-timeline-unknown");
+}
+
+#[test]
 fn a_timeline_declared_twice_in_one_file_is_refused() {
     let e = contract::compile("timeline A\ntimeline A\ncomponent App\n  view\n    text \"x\"\n")
         .unwrap_err();

@@ -29,25 +29,27 @@ const PARTS: usize = 256;
 /// what is left, 256 parts a charge. Shifted lines are hashed again there.
 #[derive(Default)]
 pub(super) struct Pending {
-    chunks: Vec<Vec<LineRecord>>,
+    full: Vec<Vec<LineRecord>>,
+    last: Vec<LineRecord>,
     hash: LinesHash,
     /// Publication of more than one chunk: the list being filled, and the lines
     /// still to move into it, 256 a charge.
     gather: Option<(Vec<LineRecord>, Gathered)>,
     lookup: Option<LineIntern>,
 }
-type Gathered = core::iter::Flatten<alloc::vec::IntoIter<Vec<LineRecord>>>;
+type Chunks = alloc::vec::IntoIter<Vec<LineRecord>>;
+type Gathered = core::iter::Flatten<core::iter::Chain<Chunks, core::iter::Once<Vec<LineRecord>>>>;
 impl Pending {
     fn len(&self) -> usize {
-        let last = self.chunks.last().map_or(0, Vec::len);
-        self.chunks.len().saturating_sub(1) * LINES_PER_CHUNK + last
+        self.full.len() * LINES_PER_CHUNK + self.last.len()
     }
     /// Hashes the first `lines` lines where they are not yet, `left` parts at most;
     /// whether all of them are.
     fn hashed(&mut self, lines: usize, left: &mut usize) -> bool {
         while self.hash.lines() < lines {
             let line = self.hash.lines();
-            let record = &self.chunks[line / LINES_PER_CHUNK][line % LINES_PER_CHUNK];
+            let chunk = self.full.get(line / LINES_PER_CHUNK).unwrap_or(&self.last);
+            let record = &chunk[line % LINES_PER_CHUNK];
             if !self.hash.add_part(record, left) {
                 return false;
             }
@@ -63,7 +65,7 @@ impl Pending {
         if !self.hashed(self.len().saturating_sub(1), &mut left) {
             return;
         }
-        if let Some(last) = self.chunks.last().and_then(|chunk| chunk.last()) {
+        if let Some(last) = self.last.last() {
             self.hash.add_glyphs(last, &mut left);
         }
     }
@@ -71,20 +73,17 @@ impl Pending {
 impl PendingLines for Pending {
     fn push(&mut self, record: LineRecord) {
         self.written();
-        match self.chunks.last_mut() {
-            Some(chunk) if chunk.len() < LINES_PER_CHUNK => chunk.push(record),
-            None => self.chunks.push(vec![record]),
-            Some(_) => {
-                let mut chunk = Vec::with_capacity(LINES_PER_CHUNK);
-                chunk.push(record);
-                self.chunks.push(chunk);
-            }
+        if self.last.is_empty() {
+            self.last.reserve_exact(1);
+        } else if self.last.len() == LINES_PER_CHUNK {
+            let next = Vec::with_capacity(LINES_PER_CHUNK);
+            self.full.push(core::mem::replace(&mut self.last, next));
         }
+        self.last.push(record);
     }
     fn last_mut(&mut self) -> &mut LineRecord {
         self.written();
-        let chunk = self.chunks.last_mut().expect("a line is being written");
-        chunk.last_mut().expect("a chunk holds a line")
+        self.last.last_mut().expect("a line is being written")
     }
     fn publish(&mut self, arena: &FragmentArena, budget: &mut Budget) -> Option<LinesId> {
         if self.lookup.is_none() {
@@ -99,12 +98,15 @@ impl PendingLines for Pending {
                     }
                 }
             }
-            let records = if self.chunks.len() <= 1 && self.gather.is_none() {
-                self.chunks.pop().unwrap_or_default()
+            let records = if self.full.is_empty() && self.gather.is_none() {
+                core::mem::take(&mut self.last)
             } else {
                 let lines = self.len();
                 let (list, rest) = self.gather.get_or_insert_with(|| {
-                    let rest = core::mem::take(&mut self.chunks).into_iter().flatten();
+                    let rest = core::mem::take(&mut self.full)
+                        .into_iter()
+                        .chain(core::iter::once(core::mem::take(&mut self.last)))
+                        .flatten();
                     (Vec::with_capacity(lines), rest)
                 });
                 if list.len() < list.capacity() {
@@ -123,7 +125,8 @@ impl PendingLines for Pending {
         arena.poll_lines(self.lookup.as_mut().unwrap(), budget)
     }
     fn retire(&mut self, arena: &FragmentArena) {
-        arena.retire_values(core::mem::take(&mut self.chunks).into_iter().flatten());
+        arena.retire_values(core::mem::take(&mut self.last));
+        arena.retire_values(core::mem::take(&mut self.full).into_iter().flatten());
         if let Some((list, rest)) = self.gather.take() {
             arena.retire_values(list);
             arena.retire_values(rest);
@@ -133,13 +136,17 @@ impl PendingLines for Pending {
         }
     }
     fn shift_one(&mut self, index: &mut usize, coordinate: &mut usize, dy: U) -> bool {
+        if *index >= self.len() {
+            return false;
+        }
         if !self.hash.is_empty() {
             self.hash = LinesHash::default();
         }
-        let chunk = self.chunks.get_mut(*index / LINES_PER_CHUNK);
-        let Some(line) = chunk.and_then(|chunk| chunk.get_mut(*index % LINES_PER_CHUNK)) else {
-            return false;
-        };
+        let chunk = self
+            .full
+            .get_mut(*index / LINES_PER_CHUNK)
+            .unwrap_or(&mut self.last);
+        let line = &mut chunk[*index % LINES_PER_CHUNK];
         let i = *coordinate;
         let y = if i == 0 {
             &mut line.origin.y
@@ -302,11 +309,8 @@ impl LineOutput {
         }
         offset.x = offset.x + inline_shift;
         if !phantom {
-            f.baseline(
-                Some(line.baseline),
-                Some(line.baseline),
-                offset.y + line.block,
-            );
+            let baseline = logical::line_offset(f.space.writing.mode, line.height, line.baseline);
+            f.baseline(Some(baseline), Some(baseline), offset.y + line.block);
         }
         f.lines
             .get_or_insert_with(|| Box::<Pending>::default())
@@ -370,26 +374,12 @@ impl LineOutput {
             [Z, self.line.height]
         };
         let start = top + extent[0];
-        let padding = f
-            .scroll_content()
-            .is_some()
-            .then_some(f.metrics.padding.bottom)
-            .unwrap_or(Z);
-        let end = top + extent[1].max(self.line.height + padding);
         let [left, right] = self.inline_extent;
-        if f.scroll_content().is_none() {
-            f.include_overflow(
-                LayoutRect {
-                    x: left,
-                    y: start,
-                    width: right - left,
-                    height: end - start,
-                },
-                LayoutPoint::default(),
-            );
-        }
         let parent_padding = f.metrics.padding;
         if let Some(scroll) = f.scroll_content_mut() {
+            let writing = ctx.tree.style(ctx.node).writing;
+            let padding = logical::flow_sides(writing, parent_padding);
+            let end = top + extent[1].max(self.line.height + padding.bottom);
             scroll.include_flow(
                 point(left, start),
                 LayoutSize {
@@ -399,9 +389,19 @@ impl LineOutput {
                 LayoutSides::default(),
                 LayoutSides {
                     bottom: Z,
-                    ..parent_padding
+                    ..padding
                 },
-                ctx.tree.style(ctx.node).writing.reversed_physical_axes(),
+                logical::flow_reverse(writing),
+            );
+        } else {
+            f.include_overflow(
+                LayoutRect {
+                    x: left,
+                    y: start,
+                    width: right - left,
+                    height: top + extent[1] - start,
+                },
+                LayoutPoint::default(),
             );
         }
     }
@@ -414,6 +414,9 @@ impl LineOutput {
         fragments: &BTreeMap<NodeKey, FragmentId>,
         shaper: &mut impl Shaper,
     ) -> Result<bool, UnitDiagnostic> {
+        if box_edges.is_empty() && prepared.is_plain_line_output() {
+            return Ok(true);
+        }
         let flow = &prepared.flow;
         if self.cells[0] == usize::MAX {
             self.cells = [
@@ -511,26 +514,52 @@ impl LineOutput {
         let line = &self.line;
         let offset = self.offset;
         let end = (self.glyph + 128).min(line.glyphs.len());
-        for g in &line.glyphs[self.glyph..end] {
-            let cell = prepared.flow.index(g.glyph.cluster as usize);
-            let style = prepared.flow.style(cell);
-            let edges = match self.font_edges {
-                Some((previous, edges)) if previous == style => edges,
-                _ => font_extents(&prepared.styles[style], shaper)?,
-            };
-            self.font_edges = Some((style, edges));
-            self.block_extent[0] = self.block_extent[0].min(g.baseline + edges[0]);
-            self.block_extent[1] = self.block_extent[1].max(g.baseline + edges[1]);
-            let shift = shifts.cell(prepared, cell);
-            record.glyphs.push(LineGlyph {
-                glyph: g.glyph.clone(),
-                face: g.font.0,
-                source: g.source.clone(),
-                position: point(
-                    offset.x + g.inline + shift.x,
-                    offset.y + line.block + g.baseline + shift.y,
-                ),
-            });
+        if prepared.styles.len() == 1 && !shifts.relative {
+            if self.glyph < end {
+                let edges = match self.font_edges {
+                    Some((0, edges)) => edges,
+                    _ => {
+                        let edges = font_extents(&prepared.styles[0], shaper)?;
+                        self.font_edges = Some((0, edges));
+                        edges
+                    }
+                };
+                let base_y = offset.y + line.block;
+                let (mut top, mut bottom) = (self.block_extent[0], self.block_extent[1]);
+                for g in &line.glyphs[self.glyph..end] {
+                    top = top.min(g.baseline + edges[0]);
+                    bottom = bottom.max(g.baseline + edges[1]);
+                    record.glyphs.push(LineGlyph {
+                        glyph: g.glyph.clone(),
+                        face: g.font.0,
+                        source: g.source.clone(),
+                        position: point(offset.x + g.inline, base_y + g.baseline),
+                    });
+                }
+                self.block_extent = [top, bottom];
+            }
+        } else {
+            for g in &line.glyphs[self.glyph..end] {
+                let cell = prepared.flow.index(g.glyph.cluster as usize);
+                let style = prepared.flow.style(cell);
+                let edges = match self.font_edges {
+                    Some((previous, edges)) if previous == style => edges,
+                    _ => font_extents(&prepared.styles[style], shaper)?,
+                };
+                self.font_edges = Some((style, edges));
+                self.block_extent[0] = self.block_extent[0].min(g.baseline + edges[0]);
+                self.block_extent[1] = self.block_extent[1].max(g.baseline + edges[1]);
+                let shift = shifts.cell(prepared, cell);
+                record.glyphs.push(LineGlyph {
+                    glyph: g.glyph.clone(),
+                    face: g.font.0,
+                    source: g.source.clone(),
+                    position: point(
+                        offset.x + g.inline + shift.x,
+                        offset.y + line.block + g.baseline + shift.y,
+                    ),
+                });
+            }
         }
 
         self.glyph = end;
@@ -594,13 +623,15 @@ impl LineOutput {
                     },
                 });
 
-            let pos = translate(offset, point(a.inline, line.block + a.top));
             if let Some(&id) = fragments.get(&a.node) {
                 let style = ctx.tree.style(a.node);
                 let parent_writing = ctx.tree.style(ctx.node).writing;
                 let calc = ctx.tree.calc_table();
                 let m = sides(style.margin, f.metrics.inner(0), calc)?;
                 let lm = logical::LogicalMargins::from_physical(parent_writing, m);
+                let top =
+                    logical::line_offset(parent_writing.mode, line.height - a.size.height, a.top);
+                let pos = translate(offset, point(a.inline, line.block + top));
                 let mut at = translate(pos, point(lm.inline_low, lm.block_start));
                 if style.position == Position::Relative {
                     // CSS 2 §9.4.3: the box moves after the line is laid
@@ -614,6 +645,7 @@ impl LineOutput {
                 }
                 f.place(ctx, id, at);
             } else {
+                let pos = translate(offset, point(a.inline, line.block + a.top));
                 let (static_position, static_writing) = self.static_position(f, ctx, a.node, pos);
                 let static_rect = f.place_alignment(ctx, a.node).ok().flatten();
                 f.extras().pending_oof.push_back(OutOfFlow {
@@ -855,35 +887,5 @@ pub fn line_inline_extents(lines: &[LineRecord]) -> Vec<(U, U)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A call that publishes lines hashes 512 parts of a shifted line at most, and
-    /// gathers one chunk of them, whether it is offered a unit or every unit.
-    #[test]
-    fn a_call_publishes_a_bounded_part_whatever_its_budget() {
-        let calls = |lines: usize, parts: usize, units: u32| {
-            let arena = FragmentArena::default();
-            let mut pending = Pending::default();
-            for _ in 0..lines {
-                let range = LineTextRange {
-                    character: ' ',
-                    source: 0..1,
-                    position: LayoutPoint::default(),
-                    width: U::ZERO,
-                };
-                pending.push(LineRecord {
-                    text_ranges: vec![range; parts],
-                    ..Default::default()
-                });
-            }
-            assert!(pending.shift_one(&mut 0, &mut 0, U::ZERO));
-            let mut publish = || pending.publish(&arena, &mut Budget::new(units)).is_none();
-            (1..).take_while(|_| publish()).count() + 1
-        };
-        for units in [1, u32::MAX] {
-            assert!(calls(1, 4_096, units) >= 4_096 / 512, "a shifted line");
-            assert!(calls(1_024, 0, units) >= 4, "four chunks");
-        }
-    }
-}
+#[path = "line_output_tests.rs"]
+mod tests;

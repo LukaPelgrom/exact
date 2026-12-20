@@ -1,0 +1,10 @@
+type AddressEntry = {
+  identifier: string,
+  name: string,
+  phone: string,
+  email: string,
+}
+
+module:
+  requires contacts.read
+  present findContacts(query: string) -> AddressEntry[]

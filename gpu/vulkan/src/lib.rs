@@ -186,6 +186,16 @@ impl VulkanDevice {
         Ok(device)
     }
 
+    /// Reserve one owned byte vector for the next texture completion with this ID.
+    /// A new return replaces the previous spare. A matching read consumes it even
+    /// when it must allocate a larger vector. Device loss discards the spare.
+    #[cfg(any(test, feature = "readback-reuse"))]
+    pub fn return_readback(&mut self, id: ReadbackId, bytes: Vec<u8>) {
+        if !self.is_lost() {
+            self.belt.spare = Some((id, bytes));
+        }
+    }
+
     pub fn with_validation(requested: Capabilities) -> Result<Self, String> {
         Self::open(requested, true, true)
     }

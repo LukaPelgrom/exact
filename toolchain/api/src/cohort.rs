@@ -255,7 +255,7 @@ pub fn plan_exact_update(
                 manual_steps.push(ManualStep {
                     file: path.into(),
                     line: idx + 1,
-                    reason: "Project storage.sqlite via opt-in @exact/migrate-v2 (LLP 1209.008 D4)"
+                    reason: "Define how to export storage.sqlite rows. The native @exact/migrate-v2 reader is planned (LLP 1209.008 D4)."
                         .into(),
                 });
             }

@@ -1,5 +1,48 @@
 import UIKit
 
+#if FIELD
+  final class FieldWriteProbe {
+    private static let key = unsafeBitCast(FieldWriteProbe.self, to: UnsafeRawPointer.self)
+    private var observation: NSKeyValueObservation?
+    var writes = 0
+    lazy var change = UIAction { [weak self] _ in self?.writes += 1 }
+
+    init(_ field: UITextField) {
+      observation = field.observe(\.text) { [weak self] _, _ in self?.writes += 1 }
+      // Live replacements send editingChanged without calling the text setter.
+      field.addAction(change, for: .editingChanged)
+      objc_setAssociatedObject(field, Self.key, self, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    static func attached(to field: UITextField) -> FieldWriteProbe? {
+      objc_getAssociatedObject(field, key) as? FieldWriteProbe
+    }
+  }
+#endif
+
+#if CLOCK
+  func wakeFieldClock(_ host: SessionView, advance: Bool) throws {
+    guard let session = host.session else {
+      throw NSError(domain: "missing field session", code: 1)
+    }
+    #if CAPTURED_CLOCK
+      // The engine limits a wake to the time sampled from its live clock.
+      // Keep the original clock while the wake drains an earlier edit.
+      if advance {
+        guard exact_session_live_clock(session, { hostNow() + 60_000 }) else {
+          throw NSError(domain: host.sessionError(), code: 1)
+        }
+        host.wake.rearm(host)
+      }
+      guard let arm = host.wake.arm else { throw NSError(domain: "field timer is idle", code: 1) }
+      host.wake.fire(host, arm, now: arm.due)
+    #else
+      if !exact_session_wake(session, hostNow() + 60_000) { host.refuse(host.sessionError()) }
+      host.take()
+    #endif
+  }
+#endif
+
 final class WalkKeyboard {
   private var observers = [NSObjectProtocol]()
   private(set) var shows = 0, hides = 0
@@ -43,6 +86,45 @@ final class WalkKeyboard {
         }
       #endif
       field.resignFirstResponder()
+    }
+
+    func walkFieldKeys(_ step: [String: String], _ h: SessionView) throws {
+      if let name = step["keyboard-return"] { try walkFieldReturn(name, step, h) }
+      guard let phase = step["keyboard-fit"], let window = h.window,
+        let field = editField(h, named: "Secret")
+      else { return }
+      let layer = window.layer
+      let index = walk.count - 1
+      if phase == "read" {
+        walk[index]["shownY"] = field.layer.presentation()?.frame.midY
+        let end = layer.timeOffset + 1
+        layer.speed = 1
+        layer.timeOffset = 0
+        layer.beginTime = 0
+        layer.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) - end
+        return
+      }
+      // Hold the layer clock halfway through a linear keyboard transition.
+      let start = layer.convertTime(CACurrentMediaTime(), from: nil)
+      layer.speed = 0
+      layer.timeOffset = start
+      let rect = window.bounds.divided(atDistance: 280, from: .maxYEdge).slice
+      let name =
+        phase == "show"
+        ? UIResponder.keyboardWillChangeFrameNotification : UIResponder.keyboardWillHideNotification
+      walk[index]["startY"] = field.frame.midY
+      NotificationCenter.default.post(
+        name: name, object: nil,
+        userInfo: [
+          UIResponder.keyboardFrameEndUserInfoKey: NSValue(
+            cgRect: window.convert(rect, to: nil as UIWindow?)),
+          UIResponder.keyboardAnimationDurationUserInfoKey: 1.0,
+          UIResponder.keyboardAnimationCurveUserInfoKey: UIView.AnimationCurve.linear.rawValue,
+        ])
+      walk[index]["endY"] = field.frame.midY
+      if step["snap-field"] != nil { field.layer.removeAllAnimations() }
+      CATransaction.flush()
+      layer.timeOffset = start + 0.5
     }
 
     func walkFieldReturn(_ name: String, _ step: [String: String], _ h: SessionView) throws {

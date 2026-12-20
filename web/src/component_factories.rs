@@ -342,7 +342,7 @@ pub(crate) fn emit_use_call(
 
 #[cfg(test)]
 #[path = "../tests/support/component_dom.rs"]
-mod component_dom;
+pub(crate) mod component_dom;
 #[cfg(test)]
 #[path = "component_factories_tests.rs"]
 mod length_tests;
@@ -350,7 +350,7 @@ mod length_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::chunk_api::{check_chunk_ratchets, FunctionSpan};
-    use crate::{build, build_unmeasured, Build};
+    use crate::tests::{app_index, build_app};
     use std::path::Path;
 
     pub(super) use super::component_dom::extract_scripts;
@@ -403,6 +403,13 @@ pub(crate) mod tests {
         spans
     }
 
+    #[track_caller]
+    fn component_page(manifest: &str, source: &str) -> String {
+        let (dir, result) = build_app(manifest, source, false);
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        std::fs::read_to_string(dir.path().join("out/index.html")).unwrap()
+    }
+
     fn repeated_component_app(uses: usize) -> String {
         let variants = [
             "neutral", "info", "success", "warning", "danger", "accent", "muted",
@@ -441,40 +448,11 @@ component Badge
     /// `<= 96 B/use` JS growth, `0` nested closures >= 4,096 B, and body-span ratio <= 2.25x.
     #[test]
     fn web_component_factories_obey_w10_linear_js_and_hoisting_ratchets() {
-        let dir50 = tempfile::tempdir().unwrap();
-        let dir400 = tempfile::tempdir().unwrap();
         let app_json = r#"{"name":"badge-w10","id":"com.example.badgew10","app":{"id":"com.example.badgew10","name":"badge-w10"}}"#;
-        std::fs::write(dir50.path().join("app.json"), app_json).unwrap();
-        std::fs::write(dir400.path().join("app.json"), app_json).unwrap();
-        std::fs::write(
-            dir50.path().join("app.contract"),
-            repeated_component_app(50),
-        )
-        .unwrap();
-        std::fs::write(
-            dir400.path().join("app.contract"),
-            repeated_component_app(400),
-        )
-        .unwrap();
-        let out50 = dir50.path().join("dist");
-        let out400 = dir400.path().join("dist");
-        let env50 = build_unmeasured(&Build {
-            app: dir50.path().to_path_buf(),
-            out: out50.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(env50.exit_code, 0, "{env50:?}");
-        let env400 = build_unmeasured(&Build {
-            app: dir400.path().to_path_buf(),
-            out: out400.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(env400.exit_code, 0, "{env400:?}");
-
-        let js50 = extract_scripts(&std::fs::read_to_string(out50.join("index.html")).unwrap());
-        let js400 = extract_scripts(&std::fs::read_to_string(out400.join("index.html")).unwrap());
+        let scripts =
+            |uses| extract_scripts(&component_page(app_json, &repeated_component_app(uses)));
+        let js50 = scripts(50);
+        let js400 = scripts(400);
         assert!(
             js50.contains("function _c0(") && js400.contains("function _c0("),
             "expected top-level _c0 component factory in emitted JS"
@@ -507,17 +485,7 @@ component Badge
     /// compiled-once component emission (`apps/shop` factories are checked in `data_split_tests`).
     #[test]
     fn hello_stays_zero_js_with_component_factories_enabled() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let hello_tmp = tempfile::tempdir().unwrap();
-        let hello_out = hello_tmp.path().join("out");
-        let hello_env = build(&Build {
-            app: root.join("apps/hello"),
-            out: hello_out.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(hello_env.exit_code, 0, "{hello_env:?}");
-        let hello_html = std::fs::read_to_string(hello_out.join("index.html")).unwrap();
+        let hello_html = app_index("hello");
         assert!(!hello_html.contains("<script"), "hello must emit 0 B JS");
         assert_eq!(hello_html.len(), 286, "hello index.html must remain 286 B");
     }
@@ -539,6 +507,52 @@ component Badge
             }
         }
         s
+    }
+
+    #[test]
+    fn a_framed_local_action_runs_its_action_prop_in_the_same_turn() {
+        let app_json = r#"{"name":"calls","id":"com.example.calls","app":{"id":"com.example.calls","name":"calls"}}"#;
+        let src = r##"component App
+  state total = 0
+  action add(k: number)
+    total = total + k
+  view
+    column
+      text `total:${total}`
+      Stepper(label="a", step=add)
+      Stepper(label="b", step=add)
+
+component Stepper
+  props
+    label: string
+    step: action(number)
+  state taps = 0
+  state seen = ""
+  action tap
+    let next = taps + 1
+    taps = next
+    step(next)
+    seen = `${label}${next}`
+  view
+    button appearance="none" press=tap
+      text `${label} ${taps} ${seen}`
+"##;
+        let js = extract_scripts(&component_page(app_json, src));
+        assert!(
+            js.contains("function _c0("),
+            "expected Stepper compiled once"
+        );
+        super::component_dom::run(
+            &js,
+            r#"
+buttons(root)[1].onclick(ev());
+buttons(root)[1].onclick(ev());
+const t = walk(root);
+if (JSON.stringify(t) !== JSON.stringify(['total:3', 'a 0 ', 'b 2 b2'])) {
+  throw new Error('after two taps on b: ' + JSON.stringify(t));
+}
+"#,
+        );
     }
 
     /// Slice B framed components on web (`LLP 1243.002` D3):
@@ -587,18 +601,7 @@ component ItemCard
         text `open:${id}`
       button "Pick" press=onPick(id)
 "##;
-        let dir_framed = tempfile::tempdir().unwrap();
-        std::fs::write(dir_framed.path().join("app.json"), app_json).unwrap();
-        std::fs::write(dir_framed.path().join("app.contract"), framed_src).unwrap();
-        let out_framed = dir_framed.path().join("dist");
-        let env = build_unmeasured(&Build {
-            app: dir_framed.path().to_path_buf(),
-            out: out_framed.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(env.exit_code, 0, "{env:?}");
-        let html = std::fs::read_to_string(out_framed.join("index.html")).unwrap();
+        let html = component_page(app_json, framed_src);
         let js = extract_scripts(&html);
         assert!(
             js.contains("function _c0(") && js.contains("function _c1("),
@@ -639,22 +642,7 @@ if (JSON.stringify(t2) !== JSON.stringify(['picked:second:b', 'Alpha', 'Toggle',
         );
 
         // 2. Curve D: depth-12 binary-branch slot wrappers (2^12 = 4,096 virtual leaf sites)
-        let dir_d = tempfile::tempdir().unwrap();
-        std::fs::write(dir_d.path().join("app.json"), app_json).unwrap();
-        std::fs::write(
-            dir_d.path().join("app.contract"),
-            curve_d_slot_wrapper_app(12),
-        )
-        .unwrap();
-        let out_d = dir_d.path().join("dist");
-        let env_d = build_unmeasured(&Build {
-            app: dir_d.path().to_path_buf(),
-            out: out_d.clone(),
-            development: false,
-            fragment: None,
-        });
-        assert_eq!(env_d.exit_code, 0, "{env_d:?}");
-        let html_d = std::fs::read_to_string(out_d.join("index.html")).unwrap();
+        let html_d = component_page(app_json, &curve_d_slot_wrapper_app(12));
         let js_d = extract_scripts(&html_d);
         let d_factories = (0..12)
             .filter(|i| js_d.contains(&format!("function _c{i}(")))

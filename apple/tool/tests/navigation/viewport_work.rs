@@ -1,12 +1,8 @@
 use super::{
-    build, fs, json, prepare_native, root, walk_with_capture, Options, PathBuf, Result, Simulator,
+    build, fixture, json, prepare_native, walk_with_capture, Options, PathBuf, Result, Simulator,
 };
 
 fn source(fit: &str, paint: bool) -> PathBuf {
-    let directory = root().join(format!(
-        "target/navigation-phase/viewport-work-{fit}-{paint}"
-    ));
-    fs::create_dir_all(&directory).unwrap();
     let mut contract = String::from("routes nav\n  home \"/\"\n");
     for i in 1..8 {
         contract += &format!("{}r{i} \"/r{i}\"\n", "  ".repeat(i + 1));
@@ -33,14 +29,7 @@ fn source(fit: &str, paint: bool) -> PathBuf {
         column width=1 height=1 position="absolute"
 "#
     );
-    let path = directory.join("app.contract");
-    fs::write(&path, contract).unwrap();
-    fs::copy(
-        root().join("apps/hello/app.json"),
-        directory.join("app.json"),
-    )
-    .unwrap();
-    path
+    fixture(&format!("viewport-work-{fit}-{paint}"), &contract)
 }
 
 #[test]
@@ -192,11 +181,7 @@ fn status_bar_samples_refuse_a_late_or_missing_move() {
 }
 
 fn check_bars(device: &mut Simulator, app: &str, contract: &str) -> Result<()> {
-    let dir = root().join("target/navigation-phase").join(app);
-    fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("app.contract");
-    fs::write(&source, contract).unwrap();
-    fs::copy(root().join("apps/hello/app.json"), dir.join("app.json")).unwrap();
+    let source = fixture(app, contract);
     let product = build::build_app_from(
         Options {
             simulator: true,
@@ -395,4 +380,544 @@ fn duo_scroll_rejects_missing_or_repeated_clearance() {
         port.offset = -adjusted[0];
         assert!(!port.follows_guide(page, guide, 20.), "{adjusted:?}");
     }
+}
+
+#[test]
+#[ignore = "checks a selected UIKit list under a large title and the iOS 27 navigation item policy"]
+fn moving_edge_applies_bar_settings_and_moves_the_first_row_once() -> Result<()> {
+    let product = build::build_app(
+        Options {
+            simulator: true,
+            development: false,
+            reference: false,
+        },
+        "duo-lab",
+    )?;
+    let route = "/safe-areas/moving-edge";
+    let steps = [
+        json!({"press":"Minimize the bar on scroll"}),
+        json!({"press":"Keep safe area fixed"}),
+        json!({"press":"Stop minimizing the bar"}),
+        json!({"press":"Adjust safe area with bar"}),
+        json!({"scroll":"-60"}),
+        json!({"scroll":"0"}),
+        json!({"scroll":"50"}),
+        json!({"scroll":"100"}),
+    ];
+    let mut device = Simulator::named(&format!("fs-ios-moving-edge-{}", std::process::id()))?;
+    let record = super::walk(&mut device, &product, route, &steps, "");
+    device.delete()?;
+    let record = record?;
+    let states = record["walk"].as_array().unwrap();
+    assert_eq!(states.len(), steps.len() + 1);
+    // UIKit raw values for never/onScrollDown and enabled/disabled.
+    let runtime = exact_apple_tool::simulator::pin().runtime;
+    let (major, _) = runtime
+        .split_once("iOS-")
+        .unwrap()
+        .1
+        .split_once('-')
+        .unwrap();
+    let supports_policy = major.parse::<u32>().unwrap() >= 27;
+    let policies = [[1, 1], [2, 1], [2, 2], [1, 2], [1, 1]];
+    let mut rest = None;
+    let mut previous_top = 0.;
+    for (i, state) in states.iter().enumerate() {
+        assert_eq!(state["url"], route);
+        if supports_policy {
+            assert_eq!(state["barPolicy"], json!(policies[i.min(4)]));
+        } else {
+            assert!(state.get("barPolicy").is_none());
+        }
+        let port: ContentScroll = serde_json::from_value(state["contentScroll"].clone()).unwrap();
+        assert_eq!(port.mode, 0);
+        assert!(port.automatic);
+        if i < policies.len() {
+            assert!((port.offset + port.adjusted[0]).abs() <= 0.5);
+        } else {
+            let requested: f64 = steps[i - 1]["scroll"].as_str().unwrap().parse().unwrap();
+            // UIKit preserves distance from the adjusted top when the
+            // requested offset collapses the large title during the write.
+            let travel = port.offset + port.adjusted[0];
+            assert!((travel - (requested + previous_top)).abs() <= 0.5);
+        }
+        previous_top = port.adjusted[0];
+        let row = state["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["text"] == "Row 1")
+            .unwrap();
+        let y = row["frame"][1].as_f64().unwrap();
+        let document_y = y + port.offset;
+        let original = *rest.get_or_insert(document_y);
+        assert!(
+            (document_y - original).abs() <= 0.5,
+            "step {i} row {row} {port:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "present and dismiss the full-screen Duo Lab route on an iOS simulator"]
+fn duo_fullscreen_clears_the_window_and_restores_the_presenter() -> Result<()> {
+    let route = "/safe-areas/fullscreen";
+    let open = "Open full screen";
+    let states = duo_presentations(
+        "fullscreen",
+        route,
+        &[json!({"press": open}), json!({"press": "Done"})],
+    )?;
+    assert_eq!(states.len(), 3);
+    let presenter = &states[0]["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|label| label["text"] == "Content edges")
+        .unwrap()["node"];
+    for (index, state) in states.iter().enumerate() {
+        let covered = index == 1;
+        let labels = state["labels"].as_array().unwrap();
+        assert!(labels.iter().any(|label| &label["node"] == presenter
+            && label["text"] == "Content edges"
+            && label["shown"] == !covered));
+        let verdicts = labels
+            .iter()
+            .filter(|label| label["shown"] == true && label["text"] == "holds")
+            .count();
+        assert_eq!(verdicts, if covered { 8 } else { 4 }, "step {index}");
+        let (scroll, guide) = if covered {
+            assert_eq!(state["url"], "/safe-areas/fullscreen/cover");
+            assert_eq!(state["hits"]["Done"], "Done");
+            assert_ne!(state["hits"][open], open);
+            (&state["sheetScrollFrame"], &state["sheetContentFrame"])
+        } else {
+            assert_eq!(state["url"], route);
+            assert_eq!(state["hits"][open], open);
+            (
+                &state["contentScroll"]["frame"],
+                &state["stack"]["contentFrame"],
+            )
+        };
+        check_guide(index, scroll, guide);
+    }
+    assert_eq!(
+        states[0]["contentScroll"]["frame"],
+        states[2]["contentScroll"]["frame"]
+    );
+    Ok(())
+}
+
+fn duo_presentations(name: &str, route: &str, steps: &[super::Value]) -> Result<Vec<super::Value>> {
+    let product = build::build_app(
+        Options {
+            simulator: true,
+            development: false,
+            reference: false,
+        },
+        "duo-lab",
+    )?;
+    let mut device = Simulator::named(&format!("duo-{name}-{}", std::process::id()))?;
+    let record = super::walk(&mut device, &product, route, steps, "");
+    device.delete()?;
+    Ok(serde_json::from_value(record?["walk"].take()).unwrap())
+}
+
+fn check_guide(index: usize, scroll: &super::Value, guide: &super::Value) {
+    let actual: [f64; 4] = serde_json::from_value(scroll.clone()).unwrap();
+    let expected: [f64; 4] = serde_json::from_value(guide.clone()).unwrap();
+    assert!(actual[2] > 0. && actual[3] > 0.);
+    assert!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() <= 0.5),
+        "step {index}: {scroll} vs {guide}"
+    );
+}
+
+#[test]
+#[ignore = "compare each Duo Lab sheet to its UIKit presenter and layout guide"]
+fn duo_nested_sheets_follow_the_immediate_presenter() -> Result<()> {
+    let route = "/safe-areas/sheet-nested";
+    let taps = [
+        "Open the outer sheet",
+        "Open the inner sheet",
+        "Close inner",
+        "Close outer",
+    ];
+    let press = |index: usize| json!({"press": taps[index]});
+    let steps = [
+        press(0),
+        press(1),
+        json!({"outer-insets": "17"}),
+        json!({"outer-insets": "0"}),
+        press(2),
+        press(3),
+    ];
+    let states = duo_presentations("nested", route, &steps)?;
+    assert_eq!(states.len(), steps.len() + 1);
+    for (index, state) in states.iter().enumerate() {
+        let depth = [0, 1, 2, 2, 2, 1, 0][index];
+        assert_eq!(state["modalDepth"], depth);
+        let suffix = ["", "/outer", "/outer/inner"][depth];
+        assert_eq!(state["url"], format!("{route}{suffix}"));
+        let labels = state["labels"].as_array().unwrap();
+        assert_eq!(
+            labels.iter().filter(|l| l["text"] == "holds").count(),
+            4 + depth * 6,
+            "step {index}"
+        );
+        let button = taps[depth];
+        assert_eq!(state["hits"][button], button, "step {index}");
+        if depth == 0 {
+            check_guide(
+                index,
+                &state["contentScroll"]["frame"],
+                &state["stack"]["contentFrame"],
+            );
+            continue;
+        }
+        assert_eq!(state["largeFirst"], true, "default sheet at step {index}");
+        assert_eq!(state["stopCount"], 1, "default sheet at step {index}");
+        assert_eq!(state["hasGrabber"], false, "default sheet at step {index}");
+        assert_ne!(state["hits"][taps[depth - 1]], taps[depth - 1]);
+        check_guide(
+            index,
+            &state["sheetScrollFrame"],
+            &state["sheetContentFrame"],
+        );
+        let edges: [f64; 4] = serde_json::from_value(state["presenterInsets"].clone()).unwrap();
+        let expected = format!(
+            "{} presenter {} {} {} {}",
+            if depth == 1 { "Outer" } else { "Inner" },
+            edges[0].round(),
+            edges[1].round(),
+            edges[2].round(),
+            edges[3].round()
+        );
+        assert!(
+            labels.iter().any(|l| l["shown"] == true
+                && l["text"]
+                    .as_str()
+                    .is_some_and(|t| t.split_whitespace().eq(expected.split_whitespace()))),
+            "step {index} expected {expected}"
+        );
+        assert!(!labels
+            .iter()
+            .any(|l| l["text"] == "differs" || l["text"] == "Waiting for measurements"));
+    }
+    for (edge, growth) in [(0, 17.), (2, 34.)] {
+        let inset = |step: usize| states[step]["presenterInsets"][edge].as_f64().unwrap();
+        assert!((inset(3) - inset(2) - growth).abs() <= 0.5);
+        assert_eq!(inset(2), inset(4));
+    }
+    assert_eq!(states[1]["sheetScrollFrame"], states[5]["sheetScrollFrame"]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "check Duo Lab page sheet and document sizes against UIKit"]
+fn duo_page_sheet_keeps_the_document_allocation() -> Result<()> {
+    let route = "/safe-areas/sheet-page";
+    let remember = "Remember the viewport";
+    let open = "Open the page sheet";
+    let steps = [
+        json!({"press": remember}),
+        json!({"press": open}),
+        json!({"press": "Done"}),
+    ];
+    let states = duo_presentations("page", route, &steps)?;
+    assert_eq!(states.len(), 4);
+    let document = &states[0]["stack"]["frame"];
+    for (index, state) in states.iter().enumerate() {
+        let labels = state["labels"].as_array().unwrap();
+        let check_size = |title: &str, bounds: &super::Value| {
+            let value = labels
+                .iter()
+                .filter_map(|l| l["text"].as_str())
+                .find_map(|s| s.strip_prefix(title))
+                .unwrap();
+            let (width, height) = value.split_once(" × ").unwrap();
+            for (axis, text) in [(2, width), (3, height)] {
+                let expected = bounds[axis].as_f64().unwrap();
+                assert!(
+                    (text.parse::<f64>().unwrap() - expected).abs() <= 0.5,
+                    "step {index} {title}{value} vs {bounds}"
+                );
+            }
+        };
+        check_size("Viewport ", document);
+        check_size("Document ", document);
+        if index > 0 {
+            check_size("Saved ", document);
+        }
+        let count = labels.iter().filter(|l| l["text"] == "holds").count();
+        assert_eq!(count, [4, 5, 11, 5][index], "step {index}");
+        if index == 2 {
+            assert_eq!(state["url"], "/safe-areas/sheet-page/sheet");
+            assert_eq!(state["modalDepth"], 1);
+            assert_ne!(state["hits"][open], open);
+            assert_ne!(state["hits"][remember], remember);
+            assert_eq!(state["hits"]["Done"], "Done");
+            assert_eq!(state["pageSheet"], true);
+            let sheet = &state["sheetBounds"];
+            check_size("Sheet ", sheet);
+            check_size("Window ", document);
+            assert!(sheet[3].as_f64().unwrap() < document[3].as_f64().unwrap());
+            check_guide(
+                index,
+                &state["sheetScrollFrame"],
+                &state["sheetContentFrame"],
+            );
+        } else {
+            assert_eq!(state["url"], route);
+            assert_eq!(state["modalDepth"], 0);
+            assert_eq!(state["hits"][open], open);
+            check_guide(
+                index,
+                &state["contentScroll"]["frame"],
+                &state["stack"]["contentFrame"],
+            );
+        }
+    }
+    assert_eq!(
+        states[0]["contentScroll"]["frame"],
+        states[3]["contentScroll"]["frame"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "compare the Duo Lab form sheet to its UIKit window and layout guide"]
+fn duo_form_sheet_follows_the_window_edge() -> Result<()> {
+    let route = "/safe-areas/sheet-form";
+    let open = "Open the form sheet";
+    let steps = [json!({"press": open}), json!({"press": "Done"})];
+    let states = duo_presentations("form", route, &steps)?;
+    assert_eq!(states.len(), 3);
+    for (index, state) in states.iter().enumerate() {
+        let labels = state["labels"].as_array().unwrap();
+        assert!(
+            !labels.iter().any(|l| l["text"] == "differs"),
+            "step {index}: {state}"
+        );
+        let count = labels.iter().filter(|l| l["text"] == "holds").count();
+        if index == 1 {
+            assert_eq!(state["url"], "/safe-areas/sheet-form/sheet");
+            assert_eq!(state["modalDepth"], 1);
+            assert_eq!(state["formSheet"], true);
+            assert_ne!(state["hits"][open], open);
+            assert_eq!(state["hits"]["Done"], "Done");
+            let edge = |field: &str| {
+                let frame = &state[field];
+                frame[1].as_f64().unwrap() + frame[3].as_f64().unwrap()
+            };
+            let window = state["windowBottom"].as_f64().unwrap();
+            let gap = edge("windowBounds") - edge("sheetFrame");
+            let clear = gap > 0.5 && edge("sheetFrame") <= edge("windowBounds") - window + 0.5;
+            let placement = if clear {
+                "Clear of the bottom band"
+            } else {
+                "At the bottom edge"
+            };
+            assert!(labels
+                .iter()
+                .any(|l| l["text"] == placement && l["shown"] == true));
+            let bottom = if clear { 0. } else { window };
+            assert!((state["sheetBottom"].as_f64().unwrap() - bottom).abs() <= 0.5);
+            assert_eq!(count, 9);
+            check_guide(
+                index,
+                &state["sheetScrollFrame"],
+                &state["sheetContentFrame"],
+            );
+        } else {
+            assert_eq!(state["url"], route);
+            assert_eq!(state["modalDepth"], 0);
+            assert_eq!(state["hits"][open], open);
+            assert_eq!(count, 4);
+            check_guide(
+                index,
+                &state["contentScroll"]["frame"],
+                &state["stack"]["contentFrame"],
+            );
+        }
+    }
+    assert_eq!(
+        states[0]["contentScroll"]["frame"],
+        states[2]["contentScroll"]["frame"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "compare the Duo Lab detents and presenter interaction to the UIKit sheet"]
+fn duo_sheet_detents_follow_the_live_presentation() -> Result<()> {
+    let route = "/safe-areas/sheet-detents";
+    let behind = "Press behind the sheet";
+    let steps = [
+        json!({"press": "Open the 300 / large sheet"}),
+        json!({"press": behind}),
+        json!({"press": "Done"}),
+        json!({"press": "Open the medium / large sheet"}),
+        json!({"press": "Done"}),
+    ];
+    let states = duo_presentations("detents", route, &steps)?;
+    assert_eq!(states.len(), 6);
+    for (index, state) in states.iter().enumerate() {
+        let labels = state["labels"].as_array().unwrap();
+        assert!(
+            !labels.iter().any(|l| l["text"] == "differs"),
+            "step {index}: {labels:?}"
+        );
+        let custom = matches!(index, 1 | 2);
+        if custom || index == 4 {
+            assert_eq!(state["modalDepth"], 1);
+            check_guide(
+                index,
+                &state["sheetScrollFrame"],
+                &state["sheetContentFrame"],
+            );
+            assert_eq!(state["stopCount"], 2);
+            assert_eq!(state["hasGrabber"], true);
+            assert_eq!(state["edgeAttached"], true);
+            assert_eq!(state["scrollExpands"], !custom);
+            assert_eq!(state["widthFollows"], custom);
+            if custom {
+                // UIKit adds the window band to the detent. The floating page can
+                // have a smaller local inset and a transform in window coordinates.
+                let bottom = state["windowBottom"].as_f64().unwrap();
+                let local = state["sheetBottom"].as_f64().unwrap();
+                let page = state["sheetBounds"][3].as_f64().unwrap();
+                let scroll = state["sheetScrollFrame"][3].as_f64().unwrap();
+                assert!(
+                    (page - bottom - 300.).abs() <= 0.5,
+                    "step {index}: {page}, {bottom}"
+                );
+                assert!((scroll + local - page).abs() <= 0.5);
+                assert!(state["undimmed"].is_string());
+                assert_eq!(state["undimmed"], state["firstStop"]);
+                let reported = labels
+                    .iter()
+                    .find_map(|l| {
+                        l["text"]
+                            .as_str()?
+                            .strip_prefix("Content height ")?
+                            .parse::<f64>()
+                            .ok()
+                    })
+                    .unwrap();
+                assert!((reported - scroll).abs() <= 0.5);
+                assert_eq!(state["hits"][behind], behind);
+            } else {
+                assert!(state["undimmed"].is_null());
+                assert_ne!(state["hits"][behind], behind);
+            }
+        } else {
+            assert_eq!(state["url"], route);
+            assert_eq!(state["modalDepth"], 0);
+            check_guide(
+                index,
+                &state["contentScroll"]["frame"],
+                &state["stack"]["contentFrame"],
+            );
+        }
+        let expect = |id: &str, text: &str| {
+            let found = labels.iter().find(|l| l["testId"] == id);
+            assert_eq!(
+                found.and_then(|l| l["text"].as_str()),
+                Some(text),
+                "step {index}: {id}"
+            );
+        };
+        if custom {
+            expect("sheet-detents-selected", "300");
+            expect("sheet-detents-300-tall-verdict", "holds");
+        } else if index == 4 {
+            expect("sheet-detents-medium-selected", "medium");
+        }
+        if index != 4 {
+            expect("sheet-detents-taps", if index < 2 { "0" } else { "1" });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "select the native sheet stops and check local layout and presenter input"]
+fn duo_sheet_buttons_move_the_same_controller() -> Result<()> {
+    for (name, open, lower) in [
+        ("custom", "Open the 300 / large sheet", "300"),
+        ("medium", "Open the medium / large sheet", "Medium"),
+    ] {
+        let custom = name == "custom";
+        let steps = [
+            json!({"press":open}),
+            json!({"press":"Large","wait-for-clock":"settle"}),
+            json!({"press":lower,"wait-for-clock":"settle"}),
+            json!({"press":"Done"}),
+        ];
+        let states = duo_presentations(name, "/safe-areas/sheet-detents", &steps)?;
+        assert_eq!(states.len(), 5);
+        let height = |i: usize| states[i]["sheetBounds"][3].as_f64().unwrap();
+        assert!(height(2) > height(1) + 100., "{name}: {states:?}");
+        assert!((height(3) - height(1)).abs() <= 0.5);
+        for (i, s) in states.iter().enumerate().take(4).skip(1) {
+            assert_eq!(s["modalDepth"], 1);
+            assert_eq!(s["url"], states[1]["url"]);
+            assert_eq!(s["sheetIdentity"], states[1]["sheetIdentity"]);
+            assert!(s["sheetIdentity"].is_string());
+            check_guide(i, &s["sheetScrollFrame"], &s["sheetContentFrame"]);
+            assert_eq!(
+                s["hits"]["Press behind the sheet"] == "Press behind the sheet",
+                custom && i != 2,
+                "{name} {i}"
+            );
+            let labels = s["labels"].as_array().unwrap();
+            assert!(!labels.iter().any(|l| l["text"] == "differs"), "{name} {i}");
+        }
+        assert_eq!(states[4]["modalDepth"], 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "toggle one-stop and resizable UIKit sheet grabbers without replaying the height"]
+fn duo_sheet_grabber_preserves_the_native_stop() -> Result<()> {
+    let page = duo_presentations(
+        "grabber-page",
+        "/safe-areas/sheet-page",
+        &[
+            json!({"press": "Open the page sheet"}),
+            json!({"press": "Auto grabber"}),
+            json!({"press": "Show grabber"}),
+        ],
+    )?;
+    let stops = duo_presentations(
+        "grabber-stops",
+        "/safe-areas/sheet-detents",
+        &[
+            json!({"press": "Open the 300 / large sheet"}),
+            json!({"sheet-large": "yes", "wait-for-clock": "settle"}),
+            json!({"press": "Hide grabber"}),
+            json!({"press": "Auto grabber"}),
+            json!({"press": "300", "wait-for-clock": "settle"}),
+        ],
+    )?;
+    let height = |i: usize| stops[i]["sheetBounds"][3].as_f64().unwrap();
+    assert!(height(2) > height(1) + 100.);
+    assert!((height(5) - height(1)).abs() <= 0.5);
+    for (states, first, count) in [(&page, 1, 1), (&stops, 2, 2)] {
+        for (i, visible) in [true, false, true].into_iter().enumerate() {
+            let s = &states[first + i];
+            assert_eq!(s["hasGrabber"], visible, "step {i} with {count} stops");
+            assert_eq!(s["stopCount"], count);
+            assert_eq!(s["sheetIdentity"], states[first]["sheetIdentity"]);
+            assert_eq!(s["sheetBounds"], states[first]["sheetBounds"]);
+            check_guide(i, &s["sheetScrollFrame"], &s["sheetContentFrame"]);
+        }
+    }
+    Ok(())
 }

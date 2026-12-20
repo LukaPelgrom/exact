@@ -1,6 +1,6 @@
 use crate::{Scalar, Size};
 /// Attachment and idle reasons are independent; only loss requires resource rebuilding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceState {
     pub attached: Option<(Size, Scalar)>,
     pub resting: bool,
@@ -46,13 +46,7 @@ pub struct Lifecycle {
 impl Lifecycle {
     pub fn new(generation: u32) -> Self {
         Self {
-            state: SurfaceState {
-                attached: None,
-                resting: false,
-                hidden: false,
-                interrupted: false,
-                lost: false,
-            },
+            state: SurfaceState::default(),
             generation,
             #[cfg(test)]
             fault: 0,

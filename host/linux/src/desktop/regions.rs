@@ -14,26 +14,16 @@ pub fn present<H: crate::Http + Send + 'static>(
     failure: oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let catalogue = super::vector::decode(&app)?;
-    super::window(
-        app.name,
-        super::Options {
-            entry,
-            dev: app.dev,
-            sample_failure: Some(failure),
-            ..Default::default()
-        },
-        move |font, channels| {
-            super::worker::work::<false, H>(
-                plan,
-                false,
-                ((), provider),
-                catalogue,
-                app.images,
-                font,
-                channels,
-            )
-        },
-    )
+    let options = super::Options {
+        entry,
+        dev: app.dev,
+        sample_failure: Some(failure),
+        ..Default::default()
+    };
+    let start = super::worker::work::<false, _, H>(plan, false, catalogue, move |_| {
+        Ok((app.images, (), provider))
+    });
+    super::window(app.name, options, start)
 }
 
 pub(super) fn warn(root: &gtk4::Overlay, signal: oneshot::Receiver<()>) {
@@ -151,48 +141,5 @@ impl Native {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    struct Probe;
-    impl Pane for Probe {
-        fn widget(&self) -> Widget {
-            unreachable!()
-        }
-        fn present(&mut self, revision: u64, bytes: &[u8]) -> bool {
-            assert!(
-                matches!(revision, 1 | 3 | 4),
-                "a stale or duplicate frame was replayed"
-            );
-            bytes == b"ok"
-        }
-    }
-
-    #[test]
-    fn seeded_region_rejects_stale_frames_before_mount_and_keeps_the_last_good_child() {
-        let mut packet = Packet {
-            key: Key {
-                site: 1,
-                row: Some("m".into()),
-            },
-            projection: Projection {
-                create: Box::new(|| Box::new(Probe)),
-                frame: None,
-            },
-        };
-        let mut m = Mount::new(&packet);
-        assert!(!m.update(&packet.projection));
-        for (r, b, visible) in [
-            (1, "bad", false),
-            (1, "ok", false),
-            (3, "ok", true),
-            (2, "bad", true),
-            (4, "bad", true),
-        ] {
-            packet.projection.frame = Some((r, Arc::from(b.as_bytes())));
-            assert_eq!(m.update(&packet.projection), visible);
-        }
-        packet.projection.frame = None;
-        assert!(m.update(&packet.projection));
-        assert!(!Mount::new(&packet).update(&packet.projection));
-    }
-}
+#[path = "regions_tests.rs"]
+mod tests;

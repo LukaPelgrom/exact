@@ -2,7 +2,108 @@
 //! identically, or be refused identically, on both paths (LLP 1191 S4a). Their `test`
 //! blocks are replayed step by step.
 
+#[path = "injects.rs"]
+mod injects;
+
 pub const PROGRAMS: &[(&str, &str)] = &[
+    ("local-action-calls-an-action-prop", super::STEPPER),
+    ("uses-read-an-inject", injects::BADGES),
+    ("injected-action-through-wrappers", injects::CHOICES),
+    (
+        "uses-set-aria-state-from-a-bool-prop",
+        r#"component App:
+  state open = false
+  action flip:
+    open = !open
+  view:
+    column:
+      button "flip" press=flip testId="flip"
+      Disclosure(label="a", open=open)
+      Disclosure(label="b", open=!open)
+      Disclosure(label="c", open=open)
+component Disclosure:
+  props:
+    label: string
+    open: bool
+  view:
+    row aria-expanded=open aria-hidden=!open aria-pressed=open:
+      text label testId=label
+test "flip":
+  tap "flip"
+  tap "flip"
+"#,
+    ),
+    (
+        "uses-under-section-containers",
+        r#"component App:
+  state on = false
+  action flip:
+    on = !on
+  view:
+    main:
+      button "flip" press=flip testId="flip"
+      Badge(label="direct", disabled=on)
+      header:
+        Badge(label="a", disabled=on)
+      section:
+        Badge(label="b", disabled=!on)
+      nav:
+        Badge(label="c", disabled=on)
+      article:
+        Badge(label="d", disabled=!on)
+      aside:
+        Badge(label="e", disabled=on)
+      footer:
+        Badge(label="f", disabled=!on)
+component Badge:
+  props:
+    label: string
+    disabled: bool
+  derive caption = disabled ? `${label} (off)` : label
+  view:
+    row gap=4:
+      text caption testId=label
+test "flip":
+  tap "flip"
+  expect text "direct" == "direct (off)"
+  expect text "a" == "a (off)"
+  expect text "b" == "b"
+  tap "flip"
+  expect text "f" == "f (off)"
+"#,
+    ),
+    (
+        "uses-read-a-device-fact",
+        r#"type Viewport = { width: number }
+type Page = { visibilityState: string }
+component App:
+  resource page = exactPage() as shape Page
+  state on = false
+  action flip:
+    on = !on
+  view:
+    column:
+      button "flip" press=flip testId="flip"
+      Badge(label="a", on=on)
+      Badge(label="b", on=!on)
+      Badge(label="c", on=on)
+      row a11y-merge=true testId="group":
+        Badge(label="d", on=!on)
+        Badge(label="e", on=on)
+component Badge:
+  props:
+    label: string
+    on: bool
+  resource viewport = exactViewport() as shape Viewport
+  derive caption = on ? `${label} ${viewport.width > 600 ? "wide" : "narrow"}` : label
+  view:
+    row gap=4:
+      text caption testId=label aria-pressed=on
+test "flip":
+  tap "flip"
+  tap "flip"
+"#,
+    ),
     (
         "display-uses-follow-taps",
         r#"component App:
@@ -129,7 +230,7 @@ component Pane
 "#,
     ),
     (
-        "handler-capture-evaluated-at-dispatch",
+        "unread-prop-on-press",
         r#"component App
   state n = -1
   view
@@ -229,6 +330,39 @@ component Card
 "#,
     ),
     (
+        "one-use-in-a-helper-under-two-contexts",
+        r#"component App:
+  state on = false
+  action flip:
+    on = !on
+  view:
+    column:
+      button "flip" press=flip testId="flip"
+      Pair(on=on, id="a")
+      Pair(on=!on, id="b")
+      column popover="manual":
+        Pair(on=on, id="c")
+        Pair(on=!on, id="d")
+component Pair:
+  props:
+    on: bool
+    id: string
+  view:
+    if on:
+      Badge(value=id)
+    else:
+      strong "off"
+component Badge:
+  props:
+    value: string
+  view:
+    text value testId=value
+test "flip":
+  tap "flip"
+  tap "flip"
+"#,
+    ),
+    (
         "native-button-under-popover-child",
         r#"component App
   view
@@ -263,6 +397,168 @@ mod checks {
 
     fn program(name: &str) -> &'static str {
         PROGRAMS.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    #[test]
+    fn aria_states_from_bool_props_share_one_body() {
+        let (compiled, _) = accepted(program("uses-set-aria-state-from-a-bool-prop"));
+        assert_eq!(compiled.component_defs.len(), 1);
+        assert_eq!(compiled.component_uses.len(), 3);
+    }
+
+    #[test]
+    fn merged_label_skips_text_hidden_by_the_caller() {
+        let (compiled, inline) = accepted(
+            r#"component App:
+  view:
+    column:
+      row a11y-merge=true testId="summary":
+        Detail(label="shown", hide=false)
+        Detail(label="omitted", hide=true)
+      Detail(label="first", hide=true)
+      Detail(label="second", hide=false)
+      Summary(id="short", hide=true)
+      Summary(id="long", hide=false)
+component Detail(label: string, hide: bool):
+  view:
+    row aria-hidden=hide:
+      text label
+component Summary(id: string, hide: bool):
+  view:
+    column a11y-merge=true testId=id:
+      text "shown"
+      text "optional" aria-hidden=hide
+"#,
+        );
+        for plan in [&inline, &compiled] {
+            let runner = boot(plan.redecode().unwrap()).unwrap();
+            for (id, label) in [
+                ("summary", "shown"),
+                ("short", "shown"),
+                ("long", "shown, optional"),
+            ] {
+                let view = find_by_test_id(&runner, id).unwrap();
+                let node = runner.kernel().node(view).unwrap();
+                assert_eq!(
+                    node.props.str(PropId::AccessibilityLabel),
+                    Some(label),
+                    "{id}"
+                );
+            }
+        }
+        assert_eq!(compiled.component_uses.len(), 2, "the two unmerged details");
+    }
+
+    #[test]
+    fn uses_under_section_containers_share_one_body() {
+        let (compiled, _) = accepted(program("uses-under-section-containers"));
+        assert_eq!(compiled.component_defs.len(), 1);
+        assert_eq!(compiled.component_uses.len(), 7);
+    }
+
+    #[test]
+    fn uses_that_read_a_device_fact_share_one_body() {
+        let (compiled, _) = accepted(program("uses-read-a-device-fact"));
+        assert_eq!(compiled.component_defs.len(), 1);
+        assert_eq!(compiled.component_uses.len(), 3);
+        assert_eq!(compiled.resources.len(), 2);
+        let mut runner = boot(compiled.redecode().unwrap()).unwrap();
+        for (width, size) in [(601.0, "wide"), (600.0, "narrow")] {
+            runner.set_viewport(width, 800.0).unwrap();
+            for (id, prop, expected) in [
+                ("b", PropId::Text, format!("b {size}")),
+                ("b", PropId::AccessibilityPressed, "true".into()),
+                ("c", PropId::AccessibilityPressed, "false".into()),
+                ("group", PropId::AccessibilityLabel, format!("d {size}, e")),
+            ] {
+                let view = find_by_test_id(&runner, id).unwrap();
+                let node = runner.kernel().node(view).unwrap();
+                assert_eq!(node.props.str(prop), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn framed_actions_can_read_shared_facts_but_gates_and_refreshes_stay_inline() {
+        let source = r#"type Viewport = { width: number }
+component App:
+  view:
+    column:
+      Meter(label="a", active=true)
+      Meter(label="b", active=false)
+component Meter(label: string, active: bool):
+  resource vp = exactViewport() as shape Viewport
+  state saved = 0
+  action save:
+    saved = vp.width
+  view:
+    button appearance="none" press=save:
+      text `${saved}` testId=label
+"#;
+        let (compiled, _) = accepted(source);
+        assert_eq!(compiled.component_def_frames.len(), 1);
+        assert_eq!(compiled.resources.len(), 1);
+        let mut runner = boot(compiled.redecode().unwrap()).unwrap();
+        runner.set_viewport(720.0, 800.0).unwrap();
+        runner
+            .dispatch(pressable_views(&runner)[0], Event::Press)
+            .unwrap();
+        for (id, expected) in [("a", "720"), ("b", "0")] {
+            let view = find_by_test_id(&runner, id).unwrap();
+            let node = runner.kernel().node(view).unwrap();
+            assert_eq!(node.props.str(PropId::Text), Some(expected));
+        }
+
+        let gated = source.replace("exactViewport()", "exactViewport() when active");
+        let (plan, _) = accepted(&gated);
+        assert!(plan.component_defs.is_empty());
+        assert_eq!(plan.resources.len(), 2);
+
+        let refresh = source.replace("saved = vp.width", "refresh vp");
+        let (plan, _) = accepted(&refresh);
+        assert!(plan.component_defs.is_empty());
+        assert_eq!(plan.resources.len(), 1);
+    }
+
+    #[test]
+    fn an_unread_prop_keeps_a_stateful_button_shared() {
+        let mut source = String::from("component App:\n  state n = -1\n  view:\n    column:\n");
+        for i in 0..8 {
+            source += &format!("      Counter(unused=range(n), tag=\"{i}\")\n");
+        }
+        source += r#"component Counter:
+  props:
+    unused: number[]
+    tag: string
+  state count = 0
+  derive caption = `${tag}=${count}`
+  action inc:
+    count = count + 1
+  view:
+    button appearance="none" press=inc:
+      text caption testId=tag
+"#;
+        let file = contract_syntax::parse(&source).unwrap();
+        let checked = contract_types::check(&file, contract_lower::is_module_tag).unwrap();
+        let analysis = contract_analyze::check(&checked).unwrap();
+        let plan = contract_lower::lower(&checked, &analysis, None).unwrap();
+        assert_eq!(plan.component_defs.len(), 1);
+        assert!(checked.expanded.unexpanded.contains("Counter"));
+        assert_eq!(plan.component_def_frames.len(), 1);
+        assert_eq!(plan.component_uses.len(), 8);
+        assert!(plan.component_uses.iter().all(|call| call.args.len == 1));
+
+        let mut runner = boot(plan.redecode().unwrap()).unwrap();
+        let buttons = pressable_views(&runner);
+        runner.dispatch(buttons[0], Event::Press).unwrap();
+        for (tag, expected) in [("0", "0=1"), ("1", "1=0")] {
+            let view = find_by_test_id(&runner, tag).unwrap();
+            let node = runner.kernel().node(view).unwrap();
+            assert_eq!(node.props.str(PropId::Text), Some(expected));
+        }
+
+        let mistyped = source.replacen("range(n)", "false", 1);
+        assert_eq!(contract::compile(&mistyped).unwrap_err().id, "type-prop");
     }
 
     #[test]
@@ -341,6 +637,79 @@ component Editor(key: string, submit: action()):
         let (compiled, inline) = accepted(src);
         assert!(!compiled.component_defs.is_empty() && inline.component_defs.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_use_met_under_two_contexts_keeps_both_variants() {
+        fn targets(plan: &Plan) -> Vec<&str> {
+            plan.component_uses
+                .iter()
+                .map(|u| plan.str(plan.component_def(u.def).name))
+                .collect()
+        }
+
+        let src = program("one-use-in-a-helper-under-two-contexts");
+        let plan = contract::compile_at_tier(src, contract::ComponentTier::Frames).unwrap();
+        assert_eq!(plan.component_defs.len(), 2);
+        assert_eq!(targets(&plan), ["Badge", "Badge", "Badge$pop", "Badge$pop"]);
+
+        let hidden = src.replacen("Pair(on=on", "Pair(on=false", 1);
+        let (pruned, map) =
+            contract::compile_path_source_mapped(Path::new("app.contract"), &hidden).unwrap();
+        let (full, _) = map.unpruned().unwrap();
+        assert_eq!(targets(full), targets(&plan));
+        assert_eq!(targets(&pruned), ["Badge$pop", "Badge$pop"]);
+
+        let singleton = src.replace("        Pair(on=!on, id=\"d\")\n", "");
+        let plan = contract::compile_at_tier(&singleton, contract::ComponentTier::Defs).unwrap();
+        assert_eq!(plan.component_defs.len(), 1);
+        assert_eq!(targets(&plan), ["Badge", "Badge"]);
+
+        for parent in ["column a11y-merge=true", "button"] {
+            let mixed = src.replace("column popover=\"manual\"", parent);
+            let plan = contract::compile_at_tier(&mixed, contract::ComponentTier::Frames).unwrap();
+            assert!(plan.component_uses.is_empty(), "{parent}");
+        }
+    }
+
+    #[test]
+    fn a_stateful_slot_fill_uses_its_nearest_element_for_retention() {
+        let src = r#"component App:
+  view:
+    column:
+      column popover="manual":
+        Shell():
+          column:
+            Counter()
+        Shell():
+          column:
+            Counter()
+      button:
+        Counter()
+component Shell:
+  slot
+  view:
+    column:
+      children
+component Counter:
+  state n = 0
+  view:
+    text `${n}`
+"#;
+        let (plan, inline) = accepted(src);
+        let defs: Vec<_> = plan
+            .component_defs
+            .iter()
+            .map(|d| plan.str(d.name))
+            .collect();
+        assert_eq!(defs, ["Counter", "Shell$pop"]);
+        assert_eq!(plan.component_uses.len(), 4);
+        compare(
+            "stateful slot fill",
+            (Outcome::Accepted(plan), Outcome::Accepted(inline)),
+            &[],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -596,6 +965,8 @@ fn unread_arguments_select_no_formatting_or_binding_work() {
 
 #[path = "generated_styles.rs"]
 mod generated_styles;
+#[path = "literal_inputs.rs"]
+mod literal_inputs;
 
 #[test]
 fn shared_body_readers_follow_the_arguments_of_each_use() {
@@ -656,94 +1027,6 @@ component Badge
         !correct(&seeded),
         "the second use read the first caller's arguments: {wrong:?}"
     );
-}
-
-#[test]
-fn prop_fed_literal_attributes_match_inline() {
-    for (name, ty, value, body, refusal) in [
-        (
-            "hover",
-            "number",
-            "0.5",
-            "text id testId=id\n      :hover\n        opacity=value",
-            None,
-        ),
-        (
-            "loading",
-            "string",
-            r#""lazy""#,
-            "column\n      image \"/sample.png\" loading=value testId=id",
-            None,
-        ),
-        (
-            "intersect-margin",
-            "string",
-            r#""20px""#,
-            "text id testId=id intersect-margin=value",
-            None,
-        ),
-        (
-            "glassGroup",
-            "number",
-            "4",
-            "column glassGroup=value testId=id",
-            None,
-        ),
-        (
-            "negative glassGroup",
-            "number",
-            "-2",
-            "column glassGroup=value testId=id",
-            Some("lower-attr-value"),
-        ),
-        (
-            "image src",
-            "string",
-            r#""symbol:gear""#,
-            "column\n      image value testId=id",
-            None,
-        ),
-        (
-            "backgroundMaterial",
-            "string",
-            r#""nope""#,
-            "column testId=id backgroundMaterial=value",
-            Some("lower-attr-value"),
-        ),
-        (
-            "markup",
-            "string",
-            r#""nope""#,
-            "text id testId=id markup=value",
-            Some("lower-attr-value"),
-        ),
-    ] {
-        let source = format!("component App\n  view\n    column\n      Badge(id=\"a\", value={value})\n      Badge(id=\"b\", value={value})\ncomponent Badge\n  props\n    id: string\n    value: {ty}\n  view\n    {body}\n");
-        let pair = super::compile_both_source(&source).unwrap();
-        match (&pair.0, &pair.1, refusal) {
-            (super::Outcome::Accepted(compiled), super::Outcome::Accepted(_), None) => {
-                assert!(compiled.component_uses.is_empty(), "{name}");
-                if name == "image src" {
-                    let runner = super::boot(compiled.redecode().unwrap()).unwrap();
-                    for id in ["a", "b"] {
-                        let node = runner
-                            .kernel()
-                            .node(super::find_by_test_id(&runner, id).unwrap())
-                            .unwrap();
-                        assert_eq!(
-                            node.props.str(exact_kernel_style::PropId::ImageSource),
-                            Some("symbol:settings")
-                        );
-                    }
-                }
-            }
-            (super::Outcome::Refused(a), super::Outcome::Refused(b), Some(id)) => {
-                assert_eq!((*a, *b), (id, id), "{name}");
-            }
-            _ => panic!("{name} has unexpected admission"),
-        }
-        super::compare(name, pair, &[]).unwrap();
-    }
 }
 
 #[test]
@@ -943,26 +1226,6 @@ component Badge
 }
 
 #[test]
-fn shared_admission_checks_constant_style_derives() {
-    for (row, value) in [("margin-top", "nope"), ("color", "not-a-color")] {
-        let source = format!(
-            "component App\n  view\n    column\n      Badge()\n      Badge()\n\
-             component Badge\n  derive styled = {value:?}\n  view\n    text \"Badge\" {row}=styled\n"
-        );
-        assert!(
-            matches!(
-                super::compile_both_source(&source).unwrap(),
-                (
-                    super::Outcome::Refused("lower-attr-value"),
-                    super::Outcome::Refused("lower-attr-value")
-                )
-            ),
-            "{row}"
-        );
-    }
-}
-
-#[test]
 fn shared_admission_checks_the_weights_available_in_bundled_faces() {
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
@@ -1006,6 +1269,20 @@ component Badge
     ));
 
     let source = std::fs::read_to_string(&entry).unwrap();
+    for attr in ["font-weight=700", "font-style=\"italic\""] {
+        let rows =
+            format!("text \"first\" {attr}\n      text \"second\" font-family=\"Bundled\" {attr}");
+        std::fs::write(
+            &entry,
+            source.replace("Badge(weight=400)\n      Badge(weight=700)", &rows),
+        )
+        .unwrap();
+        assert_eq!(
+            contract::compile_path(&entry).unwrap_err().id,
+            "lower-font-face",
+            "{attr}"
+        );
+    }
     std::fs::write(
         &entry,
         source.replace("font-family=\"Bundled\"", "font-family=\"serif\""),

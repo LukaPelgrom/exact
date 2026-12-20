@@ -3,6 +3,9 @@
 //! an envelope its schema accepts; each repaired command passes. Run with
 //! `EXACT_BLESS=1` to write the records the CLI now produces.
 
+#[path = "support/android.rs"]
+mod android;
+
 mod support;
 
 use std::collections::BTreeSet;
@@ -101,20 +104,76 @@ fn check_entry(entry: &Entry, emitted: &mut BTreeSet<(String, String)>) -> Vec<S
         let text = String::from_utf8_lossy(error);
         let (stream, error) = text.trim().split_once('\n').unwrap_or(("stdout", ""));
         (exact_cli::output_failed(stream, error), None)
-    } else if let Some(path) = input(entry, "missing-sdk") {
-        let scratch = Scratch::new(&[]);
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_exact"))
-            .current_dir(&scratch.0)
-            .env(
-                "ANDROID_HOME",
-                scratch.0.join(std::str::from_utf8(path).unwrap().trim()),
-            )
-            .args(["build", "android", "--json"])
-            .output()
-            .unwrap();
+    } else if input(entry, "missing-sdk").is_some() || input(entry, "android-stderr").is_some() {
+        let mut build = std::process::Command::new(env!("CARGO_BIN_EXE_exact"));
+        build.args(["build", "android", "--json"]);
+        let (scratch, verdict) = if let Some(stderr) = input(entry, "android-stderr") {
+            let core = serde_json::json!({
+                "version": 2, "commit": "a".repeat(40), "target": exact_toolchain::TARGET,
+                "component": "core", "parts": {},
+                "files": { (format!("bin/exact{}", std::env::consts::EXE_SUFFIX)):
+                    {"sha256":"a".repeat(64), "bytes":1, "executable":true} }
+            });
+            let scratch = Scratch::new(&[
+                ("manifest.json", core.to_string().as_bytes()),
+                (
+                    "app.contract",
+                    b"component App:\n  view:\n    text \"Scan\"\n",
+                ),
+                (
+                    "app.json",
+                    br#"{"app":{"id":"dev.exact.scan","name":"Scan"}}"#,
+                ),
+                ("platforms/android-36/android.jar", b""),
+                (
+                    "android/hybrid/build.sh",
+                    b"cat android-stderr >&2\nexit 1\n",
+                ),
+            ]);
+            let root = &scratch.0;
+            build
+                .current_dir(root)
+                .env("EXACT_TOOLCHAIN_ROOT", root)
+                .env("ANDROID_HOME", root);
+            android::install(root, root);
+            android::configure(&mut build, root);
+            #[cfg(windows)]
+            {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let dirs = std::iter::once(root.join("bin")).chain(std::env::split_paths(&path));
+                build.env("PATH", std::env::join_paths(dirs).unwrap());
+            }
+            #[cfg(unix)]
+            {
+                for tool in ["sh", "cat"] {
+                    std::os::unix::fs::symlink(format!("/bin/{tool}"), root.join("bin").join(tool))
+                        .unwrap();
+                }
+            }
+            let report = std::str::from_utf8(stderr)
+                .unwrap()
+                .strip_prefix("exact-android-tool: ")
+                .unwrap()
+                .repeat(10);
+            let file = root.join("android-stderr");
+            std::fs::write(&file, format!("compiler log\nexact-android-tool: {report}")).unwrap();
+            let long: Value = serde_json::from_slice(&build.output().unwrap().stdout).unwrap();
+            assert_eq!(long["findings"][0]["message"], report.trim_end());
+            std::fs::write(file, stderr).unwrap();
+            (scratch, Verdict::Findings)
+        } else {
+            let scratch = Scratch::new(&[]);
+            let path = std::str::from_utf8(input(entry, "missing-sdk").unwrap())
+                .unwrap()
+                .trim();
+            build.env("ANDROID_HOME", scratch.0.join(path));
+            (scratch, Verdict::Environment)
+        };
+        build.current_dir(&scratch.0);
+        let output = build.output().unwrap();
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(Verdict::Environment.exit_code()));
-        assert_eq!(json["verdict"], "environment");
+        assert_eq!(output.status.code(), Some(verdict.exit_code()));
+        assert_eq!(json["verdict"], verdict.word());
         assert_eq!(json["findings"].as_array().unwrap().len(), 1);
         let record: exact_diag::Diagnostic =
             serde_json::from_value(json["findings"][0].clone()).unwrap();

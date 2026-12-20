@@ -1,14 +1,26 @@
 //! Replay the Android fill trial’s first timed apple-list step after twenty warm-up scrolls.
 use super::apply_tests::{assert_snapshot_eq, by_node_side_table_count, node_item};
 use super::*;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
 const PADDING_ROOT: u32 = 10_000_000;
 
+// Tables added since the capture have no rows in this scroll.
+fn captured_revision(rows: Map<String, Value>) -> Revision {
+    let mut current = serde_json::to_value(Revision::default()).unwrap();
+    current.as_object_mut().unwrap().extend(rows);
+    let mut revision: Revision = serde_json::from_value(current).unwrap();
+    revision.header.schema = SCHEMA;
+    revision
+}
+
 fn fixture(total: usize) -> (Snapshot, Revision) {
-    let (list, whole, mut delta): (u32, Revision, Revision) =
+    let (list, whole, delta): (u32, _, _) =
         serde_json::from_str(include_str!("../tests/fixtures/list-apply.json")).unwrap();
+    let whole = captured_revision(whole);
+    let mut delta = captured_revision(delta);
     let mut tables = Tables::of(&whole).unwrap();
     let padding = total.checked_sub(tables.items.len()).expect("captured list exceeds total");
     assert!(padding > 0);
@@ -71,29 +83,59 @@ fn fixture(total: usize) -> (Snapshot, Revision) {
     (before, delta)
 }
 
+fn checked_counts(base: &Snapshot, delta: &Revision) -> (usize, usize) {
+    let (_, _, incoming) = decode(delta).unwrap();
+    let gone = delta.removals.iter().filter(|r| r.table == Table::Node as u32).count();
+    let side_removals = delta.removals.len() - gone;
+    let upserts = crate::sides::count_rows(&incoming);
+    let bound = 2 * upserts + 2 * side_removals + gone * by_node_side_table_count();
+    let (mut original, mut updated) = (base.clone(), base.clone());
+    original.reset_work();
+    original.apply_reference::<true, true>(delta).unwrap();
+    let before = original.work.finish();
+    updated.reset_work();
+    updated.apply(delta).unwrap();
+    let after = updated.work.finish();
+    assert_snapshot_eq(&updated, &original, false, "captured scroll step");
+    assert!(after.side_rows <= bound && after.side_rows < before.side_rows);
+    // The smallest scene has fewer paint, font and colour rows than departing nodes.
+    // R7 probes only the smaller set for each populated table.
+    let held = &base.sides;
+    let probes: usize = [
+        held.texts.len(),
+        held.roles.len(),
+        held.labels.len(),
+        held.stacking.len(),
+        held.clips.len(),
+        held.paints.len(),
+        held.fonts.len(),
+        held.colours.len(),
+    ]
+    .into_iter()
+    .map(|rows| rows.min(gone))
+    .sum();
+    assert_eq!(after.side_rows, 2 * (upserts + side_removals) + probes);
+    (before.side_rows, after.side_rows)
+}
+
+const SIZES: [usize; 3] = [100, 1_000, 8_000];
+
+#[test]
+fn captured_scroll_replaces_ten_rows() {
+    for total in SIZES {
+        let (base, delta) = fixture(total);
+        checked_counts(&base, &delta);
+    }
+}
+
 #[test]
 #[ignore = "release-profile timing; run with cargo test --release -p exact-scene --lib apply_bench_10_row_at_three_sizes -- --ignored --nocapture"]
 fn apply_bench_10_row_at_three_sizes() {
     let (warm, samples) = (20, 200);
-    let mut side_counts = [0; 3];
-    for (i, total) in [100, 1_000, 8_000].into_iter().enumerate() {
+    for total in SIZES {
         let (base, delta) = fixture(total);
-        let (_, _, incoming) = decode(&delta).unwrap();
-        let gone = delta.removals.iter().filter(|r| r.table == Table::Node as u32).count();
-        let side_removals = delta.removals.len() - gone;
-        let upserts = crate::sides::count_rows(&incoming);
-        let bound = 2 * upserts + 2 * side_removals + gone * by_node_side_table_count();
-        let (mut original, mut updated) = (base.clone(), base.clone());
-        original.reset_work();
-        original.apply_reference::<true, true>(&delta).unwrap();
-        let before = original.work.finish();
-        updated.reset_work();
-        updated.apply(&delta).unwrap();
-        let after = updated.work.finish();
-        assert_snapshot_eq(&updated, &original, false, "captured scroll step");
-        assert!(after.side_rows <= bound && after.side_rows < before.side_rows);
-        side_counts[i] = after.side_rows;
-        for (reference, count) in [(true, before.side_rows), (false, after.side_rows)] {
+        let (before, after) = checked_counts(&base, &delta);
+        for (reference, count) in [(true, before), (false, after)] {
             let mut timings = Vec::with_capacity(samples);
             for i in 0..warm + samples {
                 let mut snap = base.clone();
@@ -116,5 +158,4 @@ fn apply_bench_10_row_at_three_sizes() {
             println!("{label} nodes={total} delta_bytes={} turnover=10/10 side_ops={count} p50={p50:.2}us p95={p95:.2}us", delta.size());
         }
     }
-    assert!(side_counts[1..].iter().all(|count| *count == side_counts[0]));
 }

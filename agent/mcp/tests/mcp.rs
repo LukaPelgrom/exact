@@ -388,6 +388,21 @@ fn seeded_constant_tool_surface_and_bounded_describe() {
     }
     assert_eq!(seen_names.len(), 12);
 
+    let mut describe = |max_bytes: usize| {
+        rpc(
+            &mut session,
+            json!({"jsonrpc":"2.0", "id":50, "method":"tools/call", "params":{
+                "name":"describe", "arguments":{"scope":"operations", "max_bytes":max_bytes}
+            }}),
+        )["result"]["structuredContent"]
+            .take()
+    };
+    let all = describe(8192);
+    assert_eq!(all["returned"], 12);
+    let bytes = all.to_string().len();
+    assert_eq!(describe(bytes), all);
+    assert_eq!(describe(bytes - 1)["returned"], 11);
+
     // Audit scope is strictly host-only (refused via MCP describe).
     let audit_err = rpc(
         &mut session,

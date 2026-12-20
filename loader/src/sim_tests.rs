@@ -426,6 +426,11 @@ fn seeded_unpruned_refused_history_exceeds_o1_bound() {
         "seeded skip must retain all 50 refusals"
     );
     loaded.seed_skip_prune_refused = false;
+    let next = loaded.next_turn_index();
+    loaded.forget_turns(next - 4);
+    assert_eq!(loaded.retained_refused_len(), 5);
+    assert!(loaded.retained_refused_capacity() <= 8);
+    assert_eq!(loaded.turns(next - 1)[0].index, next - 1);
     loaded.forget_turns(loaded.next_turn_index());
     assert!(
         loaded.retained_refused_len() <= 2,

@@ -34,47 +34,46 @@ impl Animation {
             Direction::AlternateReverse => odd,
         };
         let progress = self.directed_progress(t)?;
-        let track = self
-            .keyframes
-            .track(property, underlying, dark, &self.easing);
-        let mut interval = track.len().saturating_sub(2);
-        for (i, pair) in track.windows(2).enumerate() {
-            if pair[0].0 <= progress && progress < pair[1].0 {
-                interval = i;
-                break;
-            }
-        }
-        let (a, b) = (&track[interval], &track[interval + 1]);
-        let span = b.0 - a.0;
-        let edge = if a.2 == b.2 || span <= 0.0 {
-            if forwards {
-                b.0
-            } else {
-                a.0
-            }
-        } else {
-            match a.1 {
-                Easing::Steps { count, position } => {
-                    let local = (progress - a.0) / span;
-                    let n = *count as f64;
-                    let step = if forwards {
-                        (local * n).floor() + 1.0
-                    } else {
-                        // At a reverse boundary the closed-form sampler still
-                        // holds the upper step. Cross it before sleeping again.
-                        let step = (local * n).floor();
-                        if *position == StepPosition::JumpNone {
-                            // jump-none has no jump at progress 1, including
-                            // the start of a reverse or alternate iteration.
-                            step.min(n - 1.0)
-                        } else {
-                            step
+        let edge =
+            self.keyframes
+                .with_track(property, underlying, dark, &self.easing, |track, _| {
+                    let mut interval = track.len().saturating_sub(2);
+                    for (i, pair) in track.windows(2).enumerate() {
+                        if pair[0].0 <= progress && progress < pair[1].0 {
+                            interval = i;
+                            break;
                         }
-                    };
-                    a.0 + (step / n).clamp(0.0, 1.0) * span
-                }
-                _ => return Some(t),
-            }
+                    }
+                    let (a, b) = (&track[interval], &track[interval + 1]);
+                    let span = b.0 - a.0;
+                    if a.2 == b.2 || span <= 0.0 {
+                        return Some(if forwards { b.0 } else { a.0 });
+                    }
+                    match a.1 {
+                        Easing::Steps { count, position } => {
+                            let local = (progress - a.0) / span;
+                            let n = *count as f64;
+                            let step = if forwards {
+                                (local * n).floor() + 1.0
+                            } else {
+                                // At a reverse boundary the closed-form sampler still
+                                // holds the upper step. Cross it before sleeping again.
+                                let step = (local * n).floor();
+                                if *position == StepPosition::JumpNone {
+                                    // jump-none has no jump at progress 1, including
+                                    // the start of a reverse or alternate iteration.
+                                    step.min(n - 1.0)
+                                } else {
+                                    step
+                                }
+                            };
+                            Some(a.0 + (step / n).clamp(0.0, 1.0) * span)
+                        }
+                        _ => None,
+                    }
+                });
+        let Some(edge) = edge else {
+            return Some(t);
         };
         // Reverse traversal changes a step just below its boundary, because
         // `sample_in` uses the upper value at the boundary itself.

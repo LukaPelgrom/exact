@@ -436,12 +436,7 @@ mod imp {
             make_err(vm, &format!("tui.serve local_addr failed: {e}"))
         })?;
         let actual_port = bound_addr.port();
-        let url_host = if hostname.contains(':') && !hostname.starts_with('[') {
-            format!("[{hostname}]")
-        } else {
-            hostname.clone()
-        };
-        let scheme_host = format!("http://{url_host}:{actual_port}");
+        let scheme_host = format!("http://{}:{actual_port}", url_host(&hostname));
         let url = format!("{scheme_host}/");
 
         let security = Arc::new(build_security_policy(

@@ -58,7 +58,7 @@ fn spacing_tree(e: &Expr) -> bool {
 /// Arms that disagree otherwise are refused as
 /// any expression's are. A `let` around the choice (a shared derive's or
 /// prop's) leaves its arms the value's.
-pub(super) fn style_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError> {
+pub fn style_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError> {
     if matches!(e, Expr::None(_)) {
         return Ok(Ty::Unknown);
     }

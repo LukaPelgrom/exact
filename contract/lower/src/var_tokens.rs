@@ -286,8 +286,9 @@ fn mentions(e: &Expr, at: &impl Fn(Span) -> bool) -> bool {
 }
 
 /// Whether `a` is a style row carrying a foreign `var()` outside a `let` value.
-fn is_carried_candidate(a: &Attr, own: &std::collections::BTreeSet<Span>) -> bool {
-    let foreign = |span| !own.contains(&span);
+fn is_carried_candidate(a: &Attr, file: &FileTokens<'_>) -> bool {
+    // Index the file's literals only when a style actually mentions var().
+    let foreign = |span| !file.own_literals().contains(&span);
     tags::style(&a.name)
         && mentions(&a.value, &foreign)
         && !a
@@ -299,9 +300,8 @@ fn is_carried_candidate(a: &Attr, own: &std::collections::BTreeSet<Span>) -> boo
 /// Rewrite carried `var(--token)` calls on an already-expanded view in place
 /// (used for selective expansion after `components::prepare_with_expanded_tier`).
 pub(crate) fn carry_view(view: &mut [Node], file: &FileTokens<'_>) {
-    let own = file.own_literals();
     let has_candidate = Node::walk(view).any(|node| match node {
-        Node::Element { attrs, .. } => attrs.iter().any(|a| is_carried_candidate(a, own)),
+        Node::Element { attrs, .. } => attrs.iter().any(|a| is_carried_candidate(a, file)),
         _ => false,
     });
     if !has_candidate {
@@ -309,7 +309,7 @@ pub(crate) fn carry_view(view: &mut [Node], file: &FileTokens<'_>) {
     }
     let tokens = file.get();
     rewrite_element_attrs(view, &mut |attrs| {
-        for a in attrs.iter_mut().filter(|a| is_carried_candidate(a, own)) {
+        for a in attrs.iter_mut().filter(|a| is_carried_candidate(a, file)) {
             let mut written = a.value.clone();
             let (mut out, mut refused) = (Rewritten::default(), None);
             value(&mut written, tokens, Mode::Row, &mut out, &mut refused);
@@ -329,9 +329,8 @@ pub(crate) fn carry<'a>(
     checked: &Checked<'a>,
     file: &mut FileTokens<'_>,
 ) -> (Option<Checked<'a>>, Vec<(Span, String)>) {
-    let own = file.own_literals();
     let has_candidate = Node::walk(&checked.expanded.root.view).any(|node| match node {
-        Node::Element { attrs, .. } => attrs.iter().any(|a| is_carried_candidate(a, own)),
+        Node::Element { attrs, .. } => attrs.iter().any(|a| is_carried_candidate(a, file)),
         _ => false,
     });
     if !has_candidate {
@@ -346,7 +345,7 @@ pub(crate) fn carry<'a>(
     let mut said: Vec<Span> = Vec::new();
     let (tokens, own) = (file.get(), file.own_literals());
     rewrite_element_attrs(&mut next.expanded.root.view, &mut |attrs| {
-        for a in attrs.iter_mut().filter(|a| is_carried_candidate(a, own)) {
+        for a in attrs.iter_mut().filter(|a| is_carried_candidate(a, file)) {
             let mut written = a.value.clone();
             let (mut out, mut refused) = (Rewritten::default(), None);
             value(&mut written, tokens, Mode::Row, &mut out, &mut refused);
@@ -725,6 +724,8 @@ pub(crate) fn host_property(name: &str) -> bool {
             .is_some()
     };
     name == env::KEYBOARD_BOTTOM.trim_start_matches('-')
+        || env::BAR_INSETS.iter().any(|v| name == &v[2..])
+        || env::InlineInset::parse(name).is_some()
         || edge(env::LOCAL_PREFIX)
         || edge(env::WINDOW_PREFIX)
         || edge(env::SCREEN_PREFIX)

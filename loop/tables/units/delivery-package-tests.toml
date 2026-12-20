@@ -6,5 +6,6 @@ readings_ms = [6207, 5763, 5412, 5549, 5595]
 gate = false
 
 package = "exact-delivery"
+paths = ["layout/api/tests/support/allocations.rs"]
 
 reason = "The complete delivery suite exceeds the 3,500 ms blocking ceiling and runs hourly."

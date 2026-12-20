@@ -274,7 +274,10 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
             None => e.clone(),
         },
         Expr::Call(n, args, span) => {
-            if crate::scope::STATUS_CALLS.contains(&n.as_str()) {
+            if s.resources.is_some()
+                && args.len() == 1
+                && crate::scope::STATUS_CALLS.contains(&n.as_str())
+            {
                 if let [Expr::Ident(target, target_span)] = args.as_slice() {
                     if let Some(lifted) = s.resource_name(target) {
                         return Expr::Call(
@@ -285,7 +288,11 @@ pub(super) fn subst_expr<T: SubstitutionValue>(e: &Expr, s: &mut Subst<'_, T>) -
                     }
                 }
             }
-            let args: Vec<Expr> = args.iter().map(|a| subst_expr(a, s)).collect();
+            let args: Vec<Expr> = if args.is_empty() {
+                Vec::new()
+            } else {
+                args.iter().map(|a| subst_expr(a, s)).collect()
+            };
             if !s.calls || s.value_only.contains(n) || s.records.contains(n) || s.binds_call(n) {
                 return Expr::Call(n.clone(), args, *span);
             }

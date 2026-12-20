@@ -1,5 +1,4 @@
 import AppKit
-import Foundation
 import QuartzCore
 
 /// Session-owned monotonic deadline wake timer (`LLP 1172.005` E1, `LLP 1258.003` D3, `P12`).
@@ -21,10 +20,10 @@ private final class MacDisplayLinkTarget: NSObject {
 
 final class MacWakeHost {
   private let framePaced: Bool
-  private let isBackground: Bool
   private var timer: DispatchSourceTimer?
   private var displayLink: CADisplayLink?
-  private var displayLinkTarget: MacDisplayLinkTarget?
+  private lazy var displayLinkTarget = MacDisplayLinkTarget(owner: self)
+  private weak var timerHost: SessionView?
   private weak var displayLinkHost: SessionView?
   private var occlusionObserver: NSObjectProtocol?
   private weak var observedWindow: NSWindow?
@@ -32,8 +31,8 @@ final class MacWakeHost {
   private var armedToken: OpaquePointer?
 
   init(framePaced: Bool = false) {
-    self.framePaced = framePaced
-    self.isBackground = ProcessInfo.processInfo.arguments.contains("--exact-background")
+    self.framePaced =
+      framePaced && !ProcessInfo.processInfo.arguments.contains("--exact-background")
   }
 
   deinit {
@@ -41,21 +40,27 @@ final class MacWakeHost {
   }
 
   func cancel() {
-    timer?.cancel()
-    timer = nil
+    if let token = disarm(keepTimer: false) { releaseAppDeadlineArm(token) }
     stopDisplayLink()
     removeOcclusionObserver()
+  }
+
+  private func stopTimer() {
+    timer?.cancel()
+    timer = nil
+    timerHost = nil
+  }
+
+  private func disarm(keepTimer: Bool = false) -> OpaquePointer? {
+    if !keepTimer { stopTimer() }
     armedAt = nil
-    if let tok = armedToken {
-      releaseAppDeadlineArm(tok)
-      armedToken = nil
-    }
+    defer { armedToken = nil }
+    return armedToken
   }
 
   private func stopDisplayLink() {
     displayLink?.invalidate()
     displayLink = nil
-    displayLinkTarget = nil
     displayLinkHost = nil
   }
 
@@ -90,35 +95,17 @@ final class MacWakeHost {
     return max(minimum, Int(raw))
   }
 
-  private func shouldUseDisplayLink(host: SessionView, delayMs: Double) -> Bool {
-    guard framePaced, !isBackground, delayMs <= 25.0,
-      let window = host.window,
-      window.occlusionState.contains(.visible)
-    else { return false }
-    return true
-  }
-
   fileprivate func handleDisplayLink(_ link: CADisplayLink) {
     guard displayLink === link else { return }
-    guard let host = displayLinkHost, let at = armedAt else {
-      cancel()
-      return
-    }
+    guard let host = displayLinkHost, let at = armedAt else { return cancel() }
     let now = macHostNowMs()
     guard now >= at else { return }
     fireArmed(host, now: now)
   }
 
   private func fireArmed(_ host: SessionView, now: Double) {
-    guard let session = host.session else {
-      cancel()
-      return
-    }
-    let tok = armedToken
-    armedToken = nil
-    timer?.cancel()
-    timer = nil
-    armedAt = nil
+    guard let session = host.session else { return cancel() }
+    let tok = disarm(keepTimer: true)
     let ran = postAppWake(session, tok, now)
     if let tok { releaseAppDeadlineArm(tok) }
     if ran {
@@ -127,29 +114,29 @@ final class MacWakeHost {
       rearm(host)
     }
     // A turn can end before take() queries the next deadline.
-    if armedAt == nil { stopDisplayLink() }
+    if armedAt == nil {
+      stopDisplayLink()
+      stopTimer()
+    }
   }
 
   func rearm(_ host: SessionView) {
-    guard let session = host.session else {
-      cancel()
-      return
-    }
+    guard let session = host.session else { return cancel() }
+    let canPace: Bool
     if framePaced, let window = host.window {
       observeWindowOcclusionIfNeeded(host, window: window)
-    } else if !framePaced || host.window == nil {
+      canPace = window.occlusionState.contains(.visible)
+    } else {
       removeOcclusionObserver()
+      canPace = false
     }
     var at = 0.0
     var leeway = 0.0
     var token: OpaquePointer?
     let now = macHostNowMs()
-    guard queryAppDeadline(session, now, &at, &leeway, &token) else {
-      cancel()
-      return
-    }
+    guard queryAppDeadline(session, now, &at, &leeway, &token) else { return cancel() }
     let delayMs = max(0, at - now)
-    let wantLink = shouldUseDisplayLink(host: host, delayMs: delayMs)
+    let wantLink = canPace && delayMs <= 25.0
     if let prevAt = armedAt, abs(prevAt - at) < 0.01,
       sameAppDeadlineArm(armedToken, token),
       wantLink ? displayLink != nil : timer != nil
@@ -157,36 +144,38 @@ final class MacWakeHost {
       if let tok = token { releaseAppDeadlineArm(tok) }
       return
     }
-    timer?.cancel()
-    timer = nil
-    if let tok = armedToken { releaseAppDeadlineArm(tok) }
+    if let old = disarm(keepTimer: !wantLink) { releaseAppDeadlineArm(old) }
     armedAt = at
     armedToken = token
 
     if wantLink {
       // Consecutive frame deadlines on this window share the same display subscription.
       if displayLink != nil { return }
-      let target = MacDisplayLinkTarget(owner: self)
       let link = host.displayLink(
-        target: target, selector: #selector(MacDisplayLinkTarget.step(_:)))
+        target: displayLinkTarget, selector: #selector(MacDisplayLinkTarget.step(_:)))
       link.add(to: .main, forMode: .common)
-      displayLinkTarget = target
       displayLinkHost = host
       displayLink = link
       return
     }
 
     stopDisplayLink()
+    timerHost = host
+    let deadline = DispatchTime.now() + .microseconds(Self.clampedMicros(delayMs))
+    let tol = DispatchTimeInterval.microseconds(Self.clampedMicros(leeway, minimum: 100))
+    if let source = timer {
+      source.schedule(deadline: deadline, repeating: .never, leeway: tol)
+      return
+    }
     let source = DispatchSource.makeTimerSource(queue: .main)
-    source.setEventHandler { [weak self, weak host, weak source] in
-      guard let self, let host, let source, self.timer === source else { return }
+    source.setEventHandler { [weak self, weak source] in
+      guard let self, let source, self.timer === source, let host = self.timerHost,
+        self.armedAt != nil
+      else { return }
       self.fireArmed(host, now: macHostNowMs())
     }
     timer = source
-    source.schedule(
-      deadline: .now() + .microseconds(Self.clampedMicros(delayMs)),
-      repeating: .never,
-      leeway: .microseconds(Self.clampedMicros(leeway, minimum: 100)))
+    source.schedule(deadline: deadline, repeating: .never, leeway: tol)
     source.resume()
   }
 }

@@ -67,6 +67,18 @@ impl Pending {
     }
 }
 
+// Converting even an empty option through a closure can keep the renderer's
+// vtable alive. Mount and replay both select the hook before the cast.
+pub(in crate::state) fn row_hook<'a, const SELECT: u32>(
+    sites: Option<&'a RefCell<Sites<'_>>>,
+) -> Option<&'a dyn rows::WindowHook> {
+    if const { SELECT & crate::WINDOWS != 0 } {
+        sites.map(|s| s as &dyn rows::WindowHook)
+    } else {
+        None
+    }
+}
+
 impl Sole for Sites<'_> {
     fn keeps(&self, _: &Plan, region: u32, _: bool) -> bool {
         self.keeps_window(region)
@@ -115,29 +127,33 @@ impl Sole for Sites<'_> {
         // A scroll can replace the mounted rows and their charge between
         // whole renders. Consult the current registry, including ports in
         // keyed arms. If any charge would fail, replay in declaration order.
-        let ports = || {
-            self.windows
-                .registry
-                .paths
-                .range_from(path)
-                .take_while(|(key, _)| key.starts_with(path))
-                .filter(|(key, _)| {
-                    matches!(key.as_bytes().get(path.len()), None | Some(b'/' | b':'))
-                })
-        };
         let mut budget = self.landing.budget;
         budget.outer += outer;
         if budget.outer > budget.remaining_for_outer() {
             return false;
         }
-        for (_, &id) in ports() {
+        // The usual single port needs no allocation before all charges succeed.
+        let mut last = None;
+        let mut matched = Vec::new();
+        for (key, &id) in self.windows.registry.paths.range_from(path) {
+            if !key.starts_with(path) {
+                break;
+            }
+            if !matches!(key.as_bytes().get(path.len()), None | Some(b'/' | b':')) {
+                continue;
+            }
             let list = &self.windows.get(id).expect("mounted window").list;
             if self.wanted.contains(&id) || budget.charge(list.bytes, list.site.region).is_err() {
                 return false;
             }
+            if let Some(previous) = last.replace(id) {
+                matched.push(previous);
+            }
         }
         self.landing.budget = budget;
-        self.landing.retained.extend(ports().map(|(_, &id)| id));
+        self.landing
+            .retained
+            .extend(matched.into_iter().chain(last));
         true
     }
 
@@ -377,7 +393,7 @@ impl<'a> Sites<'a> {
         let Some(old) = old else {
             let mut live = Instances::default();
             let (nodes, list) = List::new(
-                site,
+                Rc::new(site),
                 &self.program,
                 p,
                 scope,
@@ -434,9 +450,14 @@ impl<'a> Sites<'a> {
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
         }
-        let mut pending =
-            old.list
-                .prepare(Some(site), &self.program, p, scope, self.changed, &inside)?;
+        let mut pending = old.list.prepare(
+            Some(Rc::new(site)),
+            &self.program,
+            p,
+            scope,
+            self.changed,
+            &inside,
+        )?;
         pending.enclosing_changed |= refresh_rows;
         let realized = pending.next.realize(
             pending.next.children()?,
@@ -531,9 +552,14 @@ impl<'a> Sites<'a> {
         let frames = &site.unwrap_or(&old.list.site).frames;
         let earlier = scope.reads().map(core::mem::take);
         let prepared = within(frames, scope, |scope| {
-            let prepared =
-                old.list
-                    .prepare(site.cloned(), &self.program, p, scope, self.changed, writes)?;
+            let prepared = old.list.prepare(
+                site.cloned().map(Rc::new),
+                &self.program,
+                p,
+                scope,
+                self.changed,
+                writes,
+            )?;
             let realized = prepared.next.realize(
                 prepared.next.children()?,
                 &old.list,
@@ -653,12 +679,11 @@ impl<'a> Sites<'a> {
                     }
                     Some(Pending::New(window, _)) => {
                         let site = window.list.site;
-                        let frames = site.frames.clone();
                         let region = site.region;
                         let mut live = Instances::default();
-                        let (nodes, list) = within(&frames, scope, |scope| {
+                        let (nodes, list) = within(&site.frames, scope, |scope| {
                             List::new(
-                                site,
+                                site.clone(),
                                 &self.program,
                                 p,
                                 scope,
@@ -715,7 +740,7 @@ impl<'a> Sites<'a> {
         nodes: Vec<Node<Value>>,
         old: &Instances<Value>,
         live: &mut Instances<Value>,
-        siblings: Option<&tree::Siblings>,
+        siblings: Option<&tree::Siblings<Value>>,
     ) -> Result<(), CoreFault> {
         if !self.placed("", parent) {
             tree::reconcile_with(
@@ -962,7 +987,7 @@ pub(super) struct Window {
     pub(super) live: Instances<Value>,
 }
 
-fn slot_key(id: SlotId) -> u64 {
+pub(super) fn slot_key(id: SlotId) -> u64 {
     u64::from(id.slot) << 32 | u64::from(id.generation)
 }
 
@@ -1044,22 +1069,6 @@ impl Windows {
                     .iter()
                     .any(|m| waits(m.facts.panels.as_deref()))
             })
-    }
-
-    #[cfg(test)]
-    pub(in crate::state) fn charges(&self) -> (usize, usize) {
-        (self.budget.outer, self.budget.windows)
-    }
-
-    #[cfg(test)]
-    pub(super) fn index_entries(&self, id: SlotId, cell: usize) -> [*const (); 3] {
-        let window = self.registry.mounted.get(slot_key(id)).unwrap();
-        let path = self.registry.paths.get_key_value(&*window.list.site.node);
-        [
-            core::ptr::from_ref(window).cast(),
-            Rc::as_ptr(path.unwrap().0).cast(),
-            core::ptr::from_ref(self.readers[cell].get(slot_key(id)).unwrap()).cast(),
-        ]
     }
 
     pub(in crate::state) fn new(
@@ -1148,14 +1157,6 @@ impl Windows {
 
     pub(super) fn get(&self, id: SlotId) -> Option<&Window> {
         self.registry.mounted.get(slot_key(id)).map(Rc::as_ref)
-    }
-
-    pub(super) fn mounted_slots(&self) -> Vec<SlotId> {
-        self.registry
-            .mounted
-            .iter()
-            .map(|(key, _)| slot(key))
-            .collect()
     }
 
     pub(super) fn slots(&self) -> impl Iterator<Item = SlotId> + '_ {
@@ -1254,20 +1255,32 @@ impl Subscriptions {
         new: Option<&List>,
         work: &exact_core::table_work::TableWork,
     ) {
-        // The cells either list holds outside its measurements, and the measured cells that
-        // came or went since `old`: a measurement history that did not change is not read.
-        let mut cells = BTreeSet::new();
-        for list in [old, new].into_iter().flatten() {
-            cells.extend(&list.subject);
-            if let Some(reader) = &list.options.follow_reader {
-                cells.extend(&reader.reads);
-            }
-            cells.extend(&list.body_reads);
-        }
         #[cfg(test)]
         let delta = !windows.scan_measured;
         #[cfg(not(test))]
         let delta = true;
+        if let (Some(a), Some(b)) = (old, new) {
+            if delta
+                && Rc::ptr_eq(&a.subject, &b.subject)
+                && Rc::ptr_eq(&a.body_reads, &b.body_reads)
+                && a.options.follow_reader.as_ref().map(|r| &r.reads)
+                    == b.options.follow_reader.as_ref().map(|r| &r.reads)
+                && !b.measured_reads.reset
+                && b.measured_reads.toggled.is_empty()
+            {
+                return;
+            }
+        }
+        // The cells either list holds outside its measurements, and the measured cells that
+        // came or went since `old`: a measurement history that did not change is not read.
+        let mut cells = BTreeSet::new();
+        for list in [old, new].into_iter().flatten() {
+            cells.extend(list.subject.iter().copied());
+            if let Some(reader) = &list.options.follow_reader {
+                cells.extend(&reader.reads);
+            }
+            cells.extend(list.body_reads.iter().copied());
+        }
         match (old, new) {
             (Some(_), Some(list)) if delta && !list.measured_reads.reset => {
                 cells.extend(&list.measured_reads.toggled);
@@ -1356,7 +1369,7 @@ impl Changes {
         }
         self.reads.install(windows);
         for (id, site) in self.sites {
-            windows.get_mut(id).expect("retained window").list.site = site;
+            windows.get_mut(id).expect("retained window").list.site = Rc::new(site);
         }
         for (id, patch) in self.edited {
             let window = windows.get_mut(id).expect("retained window");
@@ -1366,52 +1379,5 @@ impl Changes {
 }
 
 #[cfg(test)]
-mod seeds {
-    use super::*;
-    use exact_core::table_work::TableWork;
-    pub(super) fn registry(previous: &Registry, work: &TableWork) -> Registry {
-        let mut next = Registry::default();
-        for (key, window) in previous.mounted.iter() {
-            next.mounted.put(key, window.clone());
-            work.count(|count| count.port_registry_entries += 1);
-        }
-        for (path, id) in previous.paths.iter() {
-            next.paths.insert(Rc::from(&**path), *id);
-            work.count(|count| count.port_registry_entries += 1);
-        }
-        next
-    }
-
-    pub(super) fn subscribers(previous: &Directory<()>, work: &TableWork) -> Directory<()> {
-        let mut next = Directory::default();
-        for (key, ()) in previous.iter() {
-            next.put(key, ());
-            work.count(|count| count.port_subscriber_entries += 1);
-        }
-        next
-    }
-}
-
-#[cfg(test)]
-impl<const DATA: bool, const SELECT: u32> crate::state::Session<DATA, SELECT> {
-    /// Seed: whole renders preview every row of a window under tabs.
-    pub(crate) fn preview_window_panels(&mut self) {
-        let region = self.state.as_mut().unwrap().region.as_mut().unwrap();
-        let payload = region.program.downcast_mut::<Payload>().unwrap();
-        payload.windows.preview_panels = true;
-    }
-
-    /// Seed: the windows' selection runs again on no cell it read.
-    pub(crate) fn forget_selection_cells(&mut self) {
-        let region = self.state.as_mut().unwrap().region.as_mut().unwrap();
-        let payload = region.program.downcast_mut::<Payload>().unwrap();
-        payload.windows.forget_cells = true;
-    }
-
-    /// The window rows whole renders have previewed for the selection.
-    pub(crate) fn window_previews(&self) -> usize {
-        let region = self.state.as_ref().unwrap().region.as_ref().unwrap();
-        let payload = region.program.downcast_ref::<Payload>().unwrap();
-        payload.windows.previewed.get()
-    }
-}
+#[path = "forest_tests.rs"]
+mod seeds;

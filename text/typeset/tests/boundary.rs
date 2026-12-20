@@ -567,3 +567,21 @@ fn the_interval_law_checks_the_visual_pen() {
         );
     }
 }
+
+#[path = "../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
+#[test]
+fn checking_more_lines_reuses_cluster_storage() {
+    let styles = [TextStyle {
+        white_space: WhiteSpace::PreLine,
+        ..Default::default()
+    }];
+    let (lines, flow) = broken(&"one line\n".repeat(50), &styles[0], 400., Direction::Ltr);
+    assert_eq!(lines.len(), 50);
+    let (result, allocs, bytes, _) =
+        allocations::measure(|| law(&lines, &flow, &styles, Direction::Ltr));
+    result.unwrap();
+    println!("50 lines took {allocs} allocations and {bytes} bytes");
+    assert!(allocs <= 6);
+}

@@ -220,6 +220,42 @@ fn compile_refusal_names_the_missing_import_not_its_importer() {
 }
 
 #[test]
+fn compile_refusal_names_captured_data_sound_and_strings() {
+    let app = WriterApp::new("missing-inputs");
+    fs::create_dir(app.0.join("guide")).unwrap();
+    fs::write(
+        app.0.join("guide/page.contract"),
+        "data title: string from \"./title.txt\"\ncomponent Page\n  view\n    text title\n",
+    )
+    .unwrap();
+    let check = |source: &str, input: &str| {
+        let error = contract::compile_path(&app.write(source)).unwrap_err();
+        let refusal = compile_refusal(error, &app.0, Some("iOS"));
+        let message = refusal.message();
+        assert!(
+            message.starts_with(&format!("captured compiler input {input}:"))
+                && message.contains("restore it or close and reopen the iOS host")
+                && !message.contains(app.0.to_str().unwrap()),
+            "{message}"
+        );
+    };
+    let page = "use Page from \"./guide/page.contract\"\ncomponent App\n  view\n    Page()\n";
+    check(page, "guide/title.txt");
+    fs::create_dir(app.0.join("guide/title.txt")).unwrap();
+    check(page, "guide/title.txt");
+    check(
+        "sound \"assets/bell.wav\"\ncomponent App\n  view\n    text \"Bell\"\n",
+        "assets/bell.wav",
+    );
+    fs::write(
+        app.0.join("app.json"),
+        r#"{"app":{"id":"org.exact.labels","name":"Labels"},"strings":{"base":"en"}}"#,
+    )
+    .unwrap();
+    check("component App\n  view\n    text \"Hi\"\n", "strings");
+}
+
+#[test]
 fn compile_refusal_keeps_the_compilers_repair() {
     let error =
         contract::compile("component App\n  view\n    text \"A\" opacity=\"20px\"\n").unwrap_err();

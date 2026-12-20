@@ -21,15 +21,26 @@ pub(super) enum Sent {
     Selection(Option<Identity>),
 }
 
-impl Sent {
-    pub(super) fn digest_input(&self) -> String {
+impl std::fmt::Display for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             #[cfg(test)]
-            Self::SeededSecureType(_) => Self::SecureType.digest_input(),
-            Self::Selection(change) => format!("selection {change:?}"),
-            Self::ReopenedToken(record, _) => format!("reopen {record:?}"),
-            other => format!("{other:?}"),
+            Self::SeededSecureType(_) => f.write_str("SecureType"),
+            Self::Selection(change) => write!(f, "selection {change:?}"),
+            Self::ReopenedToken(record, _) => write!(f, "reopen {record:?}"),
+            other => write!(f, "{other:?}"),
         }
+    }
+}
+
+impl Sent {
+    pub(super) fn digest(&self, at: u64) -> u64 {
+        crate::digest_fmt(at, format_args!("{self}"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn digest_input(&self) -> String {
+        self.to_string()
     }
 
     pub(super) fn is_edit(&self) -> bool {

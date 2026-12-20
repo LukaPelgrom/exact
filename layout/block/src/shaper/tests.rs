@@ -44,3 +44,41 @@ fn failed_run_retains_the_deterministic_glyphs_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn inline_em_and_metrics_caches_avoid_single_font_hashmap_and_spill_accurately() {
+    let mut shaper = BatchShaper::default();
+    let style0 = TextStyle {
+        font: FontStyle {
+            font: FontId(11),
+            size: 14.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    shaper.configure(core::slice::from_ref(&style0), 0, EnvRevision(1), Epoch(1));
+    assert!(shaper.em.is_empty(), "single font stays in inline em0 slot");
+    assert_eq!(shaper.em_get(FontId(11)), Some(14.));
+    let m0 = shaper.metrics(FontId(11));
+    assert!(
+        shaper.metrics.is_empty(),
+        "single font metrics stays in inline metrics0 slot"
+    );
+    assert_eq!(shaper.metrics(FontId(11)), m0);
+
+    let style1 = TextStyle {
+        font: FontStyle {
+            font: FontId(22),
+            size: 20.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    shaper.configure(&[style0, style1], 0, EnvRevision(1), Epoch(1));
+    assert_eq!(shaper.em_get(FontId(11)), Some(14.));
+    assert_eq!(shaper.em_get(FontId(22)), Some(20.));
+    let m1 = shaper.metrics(FontId(22));
+    assert_eq!(shaper.metrics(FontId(11)), m0);
+    assert_eq!(shaper.metrics(FontId(22)), m1);
+    assert_ne!(m0.ascent, m1.ascent);
+}

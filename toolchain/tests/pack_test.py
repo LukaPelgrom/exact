@@ -100,7 +100,9 @@ class PackHost(unittest.TestCase):
             (kit / "recipe").write_text("a" * 64)
             pack.stage_android(core, kit, "expected")
             self.assertEqual((core / "bin/android/contract").read_text(), "contract")
-            self.assertTrue((core / "android/hybrid/build.sh").is_file())
+            for name in ("android/hybrid/build.sh", "android/hybrid/compile/ExactProtocol.kt",
+                         "android/hybrid/compile/ImageResultsStub.kt"):
+                self.assertEqual((core / name).read_bytes(), (pack.ROOT / name).read_bytes())
             self.assertFalse(list(core.rglob("debug.keystore")))
 
     @unittest.skipUnless(os.name == "nt", "Windows byte-range lock")
@@ -868,7 +870,7 @@ class ExternalParts(unittest.TestCase):
                 helper, libraries = run()
                 verify.assert_called_once_with(str(root / "bootstrap"), "verify-payload", "managed-rust", target, str(compiler))
                 self.assertEqual(libraries, [plan, dep])
-                self.assertEqual(helper, root / "target" / target / ("release/exact-web-bake" + suffix))
+                self.assertEqual(helper, root / pack.BUILD_DIRECTORY / target / pack.BUILD_PROFILE / ("exact-web-bake" + suffix))
                 expected = {**env, "RUSTFLAGS": "-Ctarget-feature=+crt-static"} if suffix else env
                 self.assertEqual(native.call_args.kwargs["env"], expected)
                 self.assertNotIn("RUSTFLAGS", build.call_args.kwargs["env"])

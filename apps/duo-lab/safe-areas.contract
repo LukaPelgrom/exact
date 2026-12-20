@@ -1,0 +1,396 @@
+type Frame = { x: number, y: number, width: number, height: number }
+type Insets = { top: number, right: number, bottom: number, left: number }
+type Band = { relation: string?, insets: Insets?, frame: Frame? }
+type Hierarchy = { entries: Band[]? }
+type Size = { width: number, height: number }
+type Reading = { frame: Frame?, ownerSize: Size? }
+type Probe = { frame: Frame? }
+
+fn entries(chain: Hierarchy) -> Band[] = match chain.entries { case some(rows) => rows, case none => [] }
+fn related(b: Band, name: string) -> bool = match b.relation { case some(r) => r == name, case none => false }
+fn insets(b: Band?) -> Insets? = match b { case some(v) => v.insets, case none => none }
+fn describe(i: Insets) -> string = `${round(i.top * 10) / 10}  ${round(i.right * 10) / 10}  ${round(i.bottom * 10) / 10}  ${round(i.left * 10) / 10}`
+fn compare(a: number, b: number) -> string = max(a - b, b - a) <= 0.5 ? "holds" : "differs"
+
+fn gaps(box: Frame, size: Size) -> Insets = Insets(top=box.y, right=size.width - box.x - box.width, bottom=size.height - box.y - box.height, left=box.x)
+fn distances(box: Reading) -> Insets? = match box.frame { case some(f) => match box.ownerSize { case some(s) => some(gaps(f, s)), case none => none }, case none => none }
+fn available(i: Insets?) -> bool = match i { case some(v) => true, case none => false }
+fn values(i: Insets?) -> Insets = match i { case some(v) => v, case none => Insets(top=0, right=0, bottom=0, left=0) }
+fn reading(i: Insets?) -> string = match i { case some(v) => describe(v), case none => "Unavailable" }
+
+style Surface:
+  position="absolute"
+  inset=0
+  box-sizing="border-box"
+  padding-top="var(--exact-safe-area-inset-top)"
+  padding-right="var(--exact-safe-area-inset-right)"
+  padding-bottom="var(--exact-safe-area-inset-bottom)"
+  padding-left="var(--exact-safe-area-inset-left)"
+
+component EdgeChecks:
+  props:
+    prefix: string
+    label: string
+    actual: Insets?
+    reference: Insets?
+  derive measured = values(actual)
+  derive expected = values(reference)
+  view:
+    column gap=6:
+      text label font-weight=600
+      if available(actual) && available(reference):
+        row gap=6:
+          column flex=1 gap=3:
+            text "Top" font-size=14 color="-exact-secondary-label"
+            text `${round(measured.top * 10) / 10}` font-weight=600
+            text compare(measured.top, expected.top) font-size=14 testId=`${prefix}-top-verdict`
+          column flex=1 gap=3:
+            text "Right" font-size=14 color="-exact-secondary-label"
+            text `${round(measured.right * 10) / 10}` font-weight=600
+            text compare(measured.right, expected.right) font-size=14 testId=`${prefix}-right-verdict`
+          column flex=1 gap=3:
+            text "Bottom" font-size=14 color="-exact-secondary-label"
+            text `${round(measured.bottom * 10) / 10}` font-weight=600
+            text compare(measured.bottom, expected.bottom) font-size=14 testId=`${prefix}-bottom-verdict`
+          column flex=1 gap=3:
+            text "Left" font-size=14 color="-exact-secondary-label"
+            text `${round(measured.left * 10) / 10}` font-weight=600
+            text compare(measured.left, expected.left) font-size=14 testId=`${prefix}-left-verdict`
+      else:
+        text "Waiting for measurements"
+
+component RootChecks:
+  props:
+    name: string
+    box: Reading
+    chain: Hierarchy
+  derive first = entries(chain).at(0)
+  derive actual = distances(box)
+  view:
+    column gap=8 testId=`${name}-content-root`:
+      text "Top, right, bottom, left in points" color="-exact-secondary-label"
+      text `Controller  ${reading(insets(first))}` testId=`${name}-band`
+      EdgeChecks(prefix=`${name}-root`, label="Content edges", actual=actual, reference=insets(first))
+
+component FullScreen:
+  props:
+    routeKey: string
+    open: action
+  resource chain = exactNativeChain("fullscreen-root") as shape Hierarchy
+  resource box = exactGeometry("fullscreen-root") as shape Reading
+  view:
+    column navigationKey=routeKey navigationScroll="fullscreen-root" class=Surface:
+      header:
+        text "Full Screen" role="heading" aria-level=1
+      scroll id="fullscreen-root" testId="fullscreen-root" flex=1 min-height=0:
+        column padding=16 gap=16:
+          text "Open a screen without navigation bars. Tap Done to check that these edges return."
+          button "Open full screen" press=open buttonStyle="filled" testId="fullscreen-open"
+          RootChecks(name="fullscreen", box=box, chain=chain)
+
+component FullScreenCover:
+  props:
+    routeKey: string
+    close: action
+  resource chain = exactNativeChain("fullscreen-cover") as shape Hierarchy
+  resource box = exactGeometry("fullscreen-cover") as shape Reading
+  derive owner = insets(entries(chain).at(0))
+  derive window = insets(entries(chain).find(b => related(b, "window")))
+  view:
+    column navigationKey=routeKey navigationScroll="fullscreen-cover" navigationPresentation="fullscreen" navigationBar="none" class=Surface background-color="-exact-secondary-background":
+      scroll id="fullscreen-cover" testId="fullscreen-cover" flex=1 min-height=0:
+        column padding=16 gap=16:
+          row align-items="center" gap=12:
+            text "Full Screen" role="heading" aria-level=1 font-weight=700 flex=1
+            button "Done" press=close buttonStyle="filled" testId="fullscreen-done"
+          text "With no bars, the controller and window should have the same safe edges."
+          RootChecks(name="fullscreen-cover", box=box, chain=chain)
+          text `Window  ${reading(window)}` testId="fullscreen-window"
+          EdgeChecks(prefix="fullscreen-band", label="Controller edges", actual=owner, reference=window)
+
+component NestedSheets:
+  props:
+    routeKey: string
+    open: action
+  resource chain = exactNativeChain("sheet-nested-root") as shape Hierarchy
+  resource box = exactGeometry("sheet-nested-root") as shape Reading
+  view:
+    column navigationKey=routeKey navigationScroll="sheet-nested-root" class=Surface:
+      header:
+        text "Nested sheets" role="heading" aria-level=1
+      scroll id="sheet-nested-root" testId="sheet-nested-scroll" flex=1 min-height=0:
+        column padding=16 gap=16:
+          text "Open both sheets. Each one should follow its own safe area and read the insets of the controller that presented it."
+          button "Open the outer sheet" press=open buttonStyle="filled" testId="sheet-nested-open-outer"
+          RootChecks(name="sheet-nested", box=box, chain=chain)
+
+component PresenterChecks:
+  props:
+    name: string
+    title: string
+    chain: Hierarchy
+    probe: Probe
+  derive presenter = insets(entries(chain).find(b => related(b, "presenter")))
+  derive raw = values(presenter)
+  view:
+    column gap=8:
+      text `${title} presenter  ${reading(presenter)}` testId=`${name}-presenter`
+      if available(presenter):
+        column id=`${name}-probe` position="absolute" width=raw.top height=raw.bottom
+        match probe.frame:
+          case some(f):
+            row gap=8:
+              text "Top"
+              text compare(f.width, raw.top) testId=`${name}-presenter-top-read-verdict`
+              text "Bottom"
+              text compare(f.height, raw.bottom) testId=`${name}-presenter-bottom-read-verdict`
+          case none:
+            text "Waiting for measurements"
+
+component OuterSheet:
+  props:
+    routeKey: string
+    close: action
+    open: action
+  resource chain = exactNativeChain("sheet-nested-outer") as shape Hierarchy
+  resource box = exactGeometry("sheet-nested-outer") as shape Reading
+  resource probe = exactGeometry("sheet-nested-outer-probe") as shape Probe
+  view:
+    column navigationKey=routeKey navigationPresentation="modal" navigationScroll="sheet-nested-outer" class=Surface:
+      header testId="sheet-nested-outer-header":
+        text "Outer sheet" role="heading" aria-level=2
+      scroll id="sheet-nested-outer" testId="sheet-nested-outer-scroll" flex=1 min-height=0:
+        column padding=16 gap=16:
+          button "Close outer" press=close buttonStyle="bordered" testId="sheet-nested-outer-done"
+          button "Open the inner sheet" press=open buttonStyle="filled" testId="sheet-nested-open-inner"
+          RootChecks(name="sheet-nested-outer", box=box, chain=chain)
+          PresenterChecks(name="sheet-nested-outer", title="Outer", chain=chain, probe=probe)
+
+component InnerSheet:
+  props:
+    routeKey: string
+    close: action
+  resource chain = exactNativeChain("sheet-nested-inner") as shape Hierarchy
+  resource box = exactGeometry("sheet-nested-inner") as shape Reading
+  resource probe = exactGeometry("sheet-nested-inner-probe") as shape Probe
+  view:
+    column navigationKey=routeKey navigationPresentation="modal" navigationScroll="sheet-nested-inner" class=Surface:
+      header testId="sheet-nested-inner-header":
+        text "Inner sheet" role="heading" aria-level=2
+      scroll id="sheet-nested-inner" testId="sheet-nested-inner-scroll" flex=1 min-height=0:
+        column padding=16 gap=16:
+          button "Close inner" press=close buttonStyle="bordered" testId="sheet-nested-inner-done"
+          text "The outer sheet is now the presenter. Close this sheet to return to it."
+          RootChecks(name="sheet-nested-inner", box=box, chain=chain)
+          PresenterChecks(name="sheet-nested-inner", title="Inner", chain=chain, probe=probe)
+
+fn dimensions(w: number, h: number) -> string = `${w} × ${h}`
+fn allocation(box: Reading) -> string = match box.ownerSize { case some(s) => dimensions(round(s.width * 10) / 10, round(s.height * 10) / 10), case none => "Unavailable" }
+
+component PageScreen:
+  props:
+    routeKey: string
+    width: number
+    height: number
+    open: action
+  resource chain = exactNativeChain("sheet-page-root") as shape Hierarchy
+  resource box = exactGeometry("sheet-page-root") as shape Reading
+  derive viewport = dimensions(width, height)
+  state remembered = ""
+  action remember:
+    remembered = viewport
+  view:
+    column navigationKey=routeKey navigationScroll="sheet-page-root" class=Surface:
+      header:
+        text "Page sheet" role="heading" aria-level=1
+      scroll id="sheet-page-root" testId="sheet-page-scroll" flex=1 min-height=0:
+        column padding=16 gap=14:
+          text "Remember the viewport, then open the sheet. The document should keep its size even as it recedes behind the sheet."
+          button "Remember the viewport" press=remember buttonStyle="bordered" testId="sheet-page-remember"
+          button "Open the page sheet" press=open buttonStyle="filled" testId="sheet-page-open"
+          column gap=6:
+            text `Viewport ${viewport}` testId="sheet-page-viewport"
+            text `Document ${allocation(box)}` testId="sheet-page-document"
+            if remembered != "":
+              row gap=8:
+                text `Saved ${remembered}`
+                text (remembered == viewport ? "holds" : "size changed") testId="sheet-page-viewport-kept-verdict"
+          RootChecks(name="sheet-page", box=box, chain=chain)
+
+component PageSheet:
+  props:
+    routeKey: string
+    width: number
+    height: number
+    close: action
+  state showGrabber = true
+  action toggleGrabber:
+    showGrabber = !showGrabber
+  resource chain = exactNativeChain("sheet-page-sheet") as shape Hierarchy
+  resource box = exactGeometry("sheet-page-sheet") as shape Reading
+  resource probe = exactGeometry("sheet-page-sheet-probe") as shape Probe
+  view:
+    column navigationKey=routeKey navigationPresentation="modal" navigationScroll="sheet-page-sheet" navigationGrabber=(showGrabber ? "visible" : "auto") class=Surface:
+      header testId="sheet-page-sheet-header":
+        text "Page sheet" role="heading" aria-level=2
+      scroll id="sheet-page-sheet" testId="sheet-page-sheet-scroll" flex=1 min-height=0:
+        column padding=16 gap=14:
+          row gap=8:
+            button (showGrabber ? "Auto grabber" : "Show grabber") press=toggleGrabber buttonStyle="bordered"
+            column flex=1
+            button "Done" press=close buttonStyle="filled" testId="sheet-page-done"
+          text "Drag the sheet down a little and let go. It should return to the same size."
+          column gap=6:
+            text `Sheet ${allocation(box)}` font-weight=600 testId="sheet-page-size"
+            text `Window ${dimensions(width, height)}`
+          RootChecks(name="sheet-page-sheet", box=box, chain=chain)
+          PresenterChecks(name="sheet-page-sheet", title="Page", chain=chain, probe=probe)
+
+component FormScreen:
+  props:
+    routeKey: string
+    open: action
+  resource chain = exactNativeChain("sheet-form-root") as shape Hierarchy
+  resource box = exactGeometry("sheet-form-root") as shape Reading
+  view:
+    column navigationKey=routeKey navigationScroll="sheet-form-root" class=Surface:
+      header:
+        text "Form sheet" role="heading" aria-level=1
+      scroll id="sheet-form-root" testId="sheet-form-scroll" flex=1 min-height=0:
+        column padding=16 gap=16:
+          text "Open the form sheet and change the window size. Watch the bottom inset as the sheet moves to or from the edge."
+          button "Open the form sheet" press=open buttonStyle="filled" testId="sheet-form-open"
+          RootChecks(name="sheet-form", box=box, chain=chain)
+
+fn bottomEdge(row: Band?) -> number? = match row { case some(b) => match b.frame { case some(f) => some(f.y + f.height), case none => none }, case none => none }
+
+component FormSheet:
+  props:
+    routeKey: string
+    close: action
+  resource chain = exactNativeChain("sheet-form-sheet") as shape Hierarchy
+  resource box = exactGeometry("sheet-form-sheet") as shape Reading
+  derive owner = entries(chain).at(0)
+  derive window = entries(chain).filter(b => related(b, "window")).at(0)
+  derive gap = match bottomEdge(window) { case some(w) => match bottomEdge(owner) { case some(b) => some(w - b), case none => none }, case none => none }
+  derive bottom = values(insets(window)).bottom
+  derive clear = match gap { case some(g) => g + 0.5 >= bottom && g > 0.5, case none => false }
+  derive expected = clear ? 0 : bottom
+  view:
+    column navigationKey=routeKey navigationPresentation="modal" navigationScroll="sheet-form-sheet" class=Surface:
+      header testId="sheet-form-sheet-header":
+        text "Form sheet" role="heading" aria-level=2
+      scroll id="sheet-form-sheet" testId="sheet-form-sheet-scroll" flex=1 min-height=0:
+        column padding=16 gap=14:
+          button "Done" press=close buttonStyle="filled" testId="sheet-form-done"
+          if available(insets(owner)) && available(insets(window)) && (match gap { case some(g) => true, case none => false }):
+            text (clear ? "Clear of the bottom band" : "At the bottom edge") font-weight=600 testId="sheet-form-placement"
+            text `Window bottom ${bottom} · Expected ${expected}`
+            text compare(values(insets(owner)).bottom, expected) testId="sheet-form-bottom-band-verdict"
+          RootChecks(name="sheet-form-sheet", box=box, chain=chain)
+
+component DetentScreen:
+  props:
+    routeKey: string
+    custom: action
+    medium: action
+  state taps = 0
+  action countTap:
+    taps = taps + 1
+  resource chain = exactNativeChain("sheet-detents-root") as shape Hierarchy
+  resource box = exactGeometry("sheet-detents-root") as shape Reading
+  view:
+    column navigationKey=routeKey navigationScroll="sheet-detents-root" class=Surface:
+      header:
+        text "Sheet detents" role="heading" aria-level=1
+      scroll id="sheet-detents-root" testId="sheet-detents-scroll" flex=1 min-height=0:
+        column padding=16 gap=12:
+          button "Press behind the sheet" press=countTap buttonStyle="bordered" testId="sheet-detents-behind"
+          row gap=6:
+            text "Presses behind"
+            text `${taps}` testId="sheet-detents-taps"
+          button "Open the 300 / large sheet" press=custom buttonStyle="filled" testId="sheet-detents-open"
+          button "Open the medium / large sheet" press=medium buttonStyle="filled" testId="sheet-detents-open-medium"
+          text "Swipe up inside each sheet. At 300 points the content scrolls first. At Medium the sheet can grow first."
+          RootChecks(name="sheet-detents", box=box, chain=chain)
+
+type DockedKeyboard = { occupancy: Frame? }
+type DetentBox = { frame: Frame?, ownerSize: Size?, keyboard: DockedKeyboard? }
+
+fn dockedHeight(box: DetentBox) -> number = match box.keyboard {
+  case some(keys) => match keys.occupancy { case some(rect) => rect.height, case none => 0 },
+  case none => 0
+}
+
+fn sheetEdges(safe: Insets?, docked: number) -> Insets? = match safe {
+  case some(i) => some(Insets(top=i.top, right=i.right, bottom=max(i.bottom, docked), left=i.left)),
+  case none => none
+}
+
+component DetentSheet:
+  props:
+    routeKey: string
+    custom: bool
+    close: action
+  state note = ""
+  action write(value: string):
+    note = value
+  state hideGrabber = false
+  action toggleGrabber:
+    hideGrabber = !hideGrabber
+  state request = ""
+  state serial = 0
+  action choose(stop: string):
+    request = stop
+    serial = serial + 1
+  derive lower = custom ? "300" : "medium"
+  derive selected = request == "" ? lower : request
+  derive name = custom ? "sheet-detents-sheet" : "sheet-detents-medium"
+  resource customChain = exactNativeChain("sheet-detents-sheet") as shape Hierarchy
+  resource customBox = exactGeometry("sheet-detents-sheet") as shape DetentBox
+  resource mediumChain = exactNativeChain("sheet-detents-medium") as shape Hierarchy
+  resource mediumBox = exactGeometry("sheet-detents-medium") as shape DetentBox
+  derive box = custom ? customBox : mediumBox
+  derive chain = custom ? customChain : mediumChain
+  derive safe = insets(entries(chain).at(0))
+  derive docked = dockedHeight(box)
+  derive window = insets(entries(chain).filter(b => related(b, "window")).at(0))
+  derive page = match box.ownerSize { case some(size) => size.height, case none => 0 }
+  derive stop = page - values(window).bottom
+  derive actual = distances(Reading(frame=box.frame, ownerSize=box.ownerSize))
+  derive height = match box.frame { case some(f) => f.height, case none => 0 }
+  view:
+    column navigationKey=routeKey navigationPresentation="modal" navigationBar="none" navigationSelectedDetent=selected navigationDetentRequest=serial navigationGrabber=(hideGrabber ? "hidden" : "auto") navigationScroll=name class=Surface:
+      scroll id=`sheet-detents-${custom ? "sheet" : "medium"}` testId=`${name}-scroll` flex=1 min-height=0:
+        column padding=16 gap=10:
+          row gap=8 align-items="center":
+            button (custom ? "300" : "Medium") press=choose(lower) buttonStyle="bordered" testId=(custom ? "sheet-detents-300" : "sheet-detents-medium")
+            button "Large" press=choose("large") buttonStyle="bordered" testId=(custom ? "sheet-detents-large" : "sheet-detents-medium-large")
+            column flex=1
+            button "Done" press=close buttonStyle="filled" testId=(custom ? "sheet-detents-done" : "sheet-detents-medium-done")
+          row gap=8 align-items="center":
+            text `Content height ${round(height * 10) / 10}` font-weight=600 testId=`${name}-height`
+            column flex=1
+            button (hideGrabber ? "Auto grabber" : "Hide grabber") press=toggleGrabber buttonStyle="bordered"
+          input value=note input=write placeholder="Type to raise the keyboard" aria-label="Note" testId=`${name}-field`
+          column gap=8 testId=`${name}-content-root`:
+            text `Controller  ${reading(safe)}` testId=`${name}-band`
+            text `Docked keyboard  ${round(docked * 10) / 10}` testId=`${name}-keyboard`
+            EdgeChecks(prefix=`${name}-root`, label="Content edges", actual=actual, reference=sheetEdges(safe, docked))
+          column gap=8 padding-top=8:
+            text "Sheet position" font-weight=600
+            row gap=6:
+              text "Requested stop"
+              text selected testId=(custom ? "sheet-detents-selected" : "sheet-detents-medium-selected")
+            text `Controller height ${round(page * 10) / 10}`
+            if available(window):
+              text `Window bottom inset ${round(values(window).bottom * 10) / 10}`
+              if custom:
+                row gap=6:
+                  text "At the 300-point stop"
+                  text (compare(stop, 300) == "holds" ? "holds" : "away") testId="sheet-detents-300-tall-verdict"
+              text "The controller includes the window’s bottom inset. Its own inset can be smaller." color="-exact-secondary-label"
+          column gap=8 padding-top=8:
+            text "Try the grabber" font-weight=600
+            text (custom ? "Drag the grabber up to expand. Drag back to 300 and tap the counter behind the sheet." : "Drag the grabber between Medium and Large. The sheet blocks the counter at both heights.")
+            text "Hide the grabber and bring it back. The sheet should stay at the height you chose." color="-exact-secondary-label"

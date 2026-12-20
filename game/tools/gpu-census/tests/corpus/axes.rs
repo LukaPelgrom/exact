@@ -97,6 +97,7 @@ pub const TYPES: &[(&str, &str, Methods)] = &[
             ("glows", "swept"),
             // The selections family registers both choices across the other solids axes.
             ("effects", "swept"),
+            ("effects_without_patterns", "native-plant-life"),
             ("diffuse_bounce", "swept"),
             ("no_sky", "data"),
             ("cloud_shadow", "swept"),

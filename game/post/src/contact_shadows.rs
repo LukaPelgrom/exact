@@ -107,10 +107,12 @@ impl Effect for ContactShadows {
     const GLOBALS: bool = true;
     const NAME: &'static str = "contact-shadows";
     const STEPS: Option<&'static EffectSteps> = Some(&EffectSteps {
-        vertex: "cs_vertex",
+        vertex: "post_vertex",
         single: "cs_single",
         steps: &CS_STEPS,
     });
+    // At screen centre both NDC coordinates vanish. Skipping cs_world there
+    // keeps the call depth within four levels on mobile Vulkan (LLP 1232.003 D3).
     const WGSL: &'static str = include_str!("contact_shadows.wgsl");
     const FIELDS: &'static [SnippetField] = &[
         SnippetField {

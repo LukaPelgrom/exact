@@ -42,10 +42,11 @@ internal class CanvasPrimitives(
     private val tmpPath = Path()
     private val tmpRadii = FloatArray(8)
 
-    fun isInvisibleLeaf(node: SceneNode): Boolean =
+    fun isInvisibleLeaf(node: SceneNode, scene: SceneState): Boolean =
         node.kind == KIND_BOX &&
             node.children.isEmpty() &&
             node.bgColor == 0 &&
+            (!EXACT_GRADIENTS_ENABLED || !scene.gradients.hasGradient(node.id)) &&
             node.borderTop == 0f &&
             node.borderRight == 0f &&
             node.borderBottom == 0f &&
@@ -72,7 +73,7 @@ internal class CanvasPrimitives(
         if (depth < MAX_SCENE_DEPTH) {
             for (id in node.children) {
                 val child = scene.nodes[id] ?: continue
-                if (child.isCovered || child.isDialogRoot || child.opacity <= 0f || (child.bgColor ushr 24) != 0) continue
+                if (child.isCovered || child.isDialogRoot || child.opacity <= 0f || (child.bgColor ushr 24) != 0 || (EXACT_GRADIENTS_ENABLED && scene.gradients.isPainted(child.id))) continue
                 val colour = contentColour(scene, child, fallbackInk, depth + 1)
                 if (colour != 0) return colour
             }
@@ -100,9 +101,7 @@ internal class CanvasPrimitives(
             val alpha = (color ushr 24) * (if (node.isDisabled) 0.38f else 1f)
             return (alpha.roundToInt() shl 24) or (color and 0xffffff)
         }
-        val paint = measurer.drawPaintFor(
-            face.fontSize, face.fontWeight, face.fontFamily, face.italic, face.tabularNums, tint(face),
-        )
+        val paint = measurer.drawPaintFor(face, tint(face))
         val size = if (symbol == null) 0f else {
             val points = if (symbol.fontSize > 0f) symbol.fontSize else 18f
             minOf(wPx, hPx, points * density)
@@ -128,37 +127,34 @@ internal class CanvasPrimitives(
         canvas.restoreToCount(save)
     }
 
-    fun drawBackground(canvas: Canvas, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean) {
-        val filter = if (node.hasTextColor) tintFilter(node.textColor) else null
-        if (hasRadius) {
-            fillPaint.color = node.bgColor
-            if (uniformRadius(node)) {
-                val r = node.radiusTL * density
-                canvas.drawRoundRect(0f, 0f, wPx, hPx, r, r, fillPaint)
-            } else {
-                fillRoundPath(node, wPx, hPx)
-                canvas.drawPath(tmpPath, fillPaint)
-            }
-        } else {
-            rectFillPaint.color = node.bgColor
-            canvas.drawRect(0f, 0f, wPx, hPx, rectFillPaint)
+    fun drawBackground(canvas: Canvas, scene: SceneState, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean) {
+        if (!EXACT_GRADIENTS_ENABLED || (node.bgColor != 0 && !scene.gradients.isOpaque(node.id))) {
+            val paint = if (hasRadius) fillPaint else rectFillPaint
+            paint.color = node.bgColor
+            drawFill(canvas, paint, node, wPx, hPx, hasRadius)
+        }
+        if (EXACT_GRADIENTS_ENABLED) {
+            val gradient = scene.gradients.paintFor(node.id, wPx, hPx) ?: return
+            drawFill(canvas, gradient, node, wPx, hPx, hasRadius)
+            gradient.shader = null
         }
     }
 
     fun punchClearShape(canvas: Canvas, clear: Paint, node: SceneNode, wPx: Float, hPx: Float) {
         if (wPx <= 0f || hPx <= 0f) return
         val hasRadius = node.radiusTL > 0f || node.radiusTR > 0f || node.radiusBR > 0f || node.radiusBL > 0f
-        val filter = if (node.hasTextColor) tintFilter(node.textColor) else null
-        if (hasRadius) {
-            if (uniformRadius(node)) {
-                val r = node.radiusTL * density
-                canvas.drawRoundRect(0f, 0f, wPx, hPx, r, r, clear)
-            } else {
-                fillRoundPath(node, wPx, hPx)
-                canvas.drawPath(tmpPath, clear)
-            }
+        drawFill(canvas, clear, node, wPx, hPx, hasRadius)
+    }
+
+    private fun drawFill(canvas: Canvas, paint: Paint, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean) {
+        if (!hasRadius) {
+            canvas.drawRect(0f, 0f, wPx, hPx, paint)
+        } else if (uniformRadius(node)) {
+            val r = node.radiusTL * density
+            canvas.drawRoundRect(0f, 0f, wPx, hPx, r, r, paint)
         } else {
-            canvas.drawRect(0f, 0f, wPx, hPx, clear)
+            fillRoundPath(node, wPx, hPx)
+            canvas.drawPath(tmpPath, paint)
         }
     }
 
@@ -316,14 +312,7 @@ internal class CanvasPrimitives(
     fun drawTextFast(canvas: Canvas, node: SceneNode, wPx: Float, fallbackInk: Int) {
         val color = if (node.hasTextColor) node.textColor else fallbackInk
         if (node.singleLineState != 2) {
-            val drawPaint = measurer.drawPaintFor(
-                node.fontSize,
-                node.fontWeight,
-                node.fontFamily,
-                node.italic,
-                node.tabularNums,
-                color,
-            )
+            val drawPaint = measurer.drawPaintFor(node, color)
             if (node.singleLineState == 0) {
                 val text = node.text
                 if (text.indexOf('\n') < 0 && (!node.singleLine || text.indexOf('\r') < 0)) {
@@ -381,14 +370,7 @@ internal class CanvasPrimitives(
         if (cached != null && node.cachedLayoutWidthPx == widthInt) {
             return cached
         }
-        val drawPaint = measurer.drawPaintFor(
-            node.fontSize,
-            node.fontWeight,
-            node.fontFamily,
-            node.italic,
-            node.tabularNums,
-            color,
-        )
+        val drawPaint = measurer.drawPaintFor(node, color)
         val align = when (node.textAlign) {
             1 -> Layout.Alignment.ALIGN_CENTER
             2 -> Layout.Alignment.ALIGN_OPPOSITE

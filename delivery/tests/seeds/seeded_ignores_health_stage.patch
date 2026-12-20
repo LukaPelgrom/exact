@@ -1,6 +1,6 @@
 --- a/delivery/src/boot.rs
 +++ b/delivery/src/boot.rs
-@@ -553,7 +553,7 @@
+@@ -581,7 +581,7 @@
                      return Err(Error::BootTime);
                  }
              }

@@ -4,9 +4,34 @@
 //! whole or of the attempts added together leaves green. The readings are made here, so
 //! the test runs on any host; the command that takes them from the counter is
 //! `tests/laws.rs`.
-use exact_core_cost::drive::{rows_op_with, Op, Options, APPLICATION, BLOCKED};
+use exact_core_cost::drive::{body, rows_op_with, Op, Options, APPLICATION, BLOCKED};
 use exact_core_cost::judge::*;
 use exact_core_cost::{decode, product};
+
+#[test]
+fn row_fixtures_preserve_keys_and_field_order() {
+    assert_eq!(body(1, Op::Equal), br#"[{"title":"Note 1","id":1}]"#);
+    assert_eq!(body(1, Op::One(0)), br#"[{"id":1,"title":"Note 1x"}]"#);
+    let moved = br#"[{"id":2,"title":"Note 2"},{"id":1,"title":"Note 1"}]"#;
+    assert_eq!(body(2, Op::Move), moved);
+    assert_eq!(body(1, Op::Insert(0)), moved);
+    assert_eq!(body(2, Op::Remove(0)), br#"[{"id":2,"title":"Note 2"}]"#);
+}
+
+#[test]
+fn row_fixtures_refuse_operations_outside_the_list() {
+    for (n, op) in [
+        (2, Op::One(2)),
+        (2, Op::Remove(2)),
+        (2, Op::Insert(3)),
+        (0, Op::Move),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| body(n, op)).is_err(),
+            "{op:?} with {n} rows"
+        );
+    }
+}
 
 /// A turn as its driver records it, bracket by bracket in the order they ran, with the
 /// nodes each publication attempt changes: the seeds alter one bracket of it, before any

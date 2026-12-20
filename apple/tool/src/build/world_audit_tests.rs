@@ -309,3 +309,84 @@ fn seeded_pre_embed_verifier_failure_refuses_build_before_include_bytes() {
     );
     assert!(err.contains("world-0.shaders"), "{err}");
 }
+
+#[test]
+fn bmh_embedded_ranges_and_single_pass_object_audit_preserve_priority_and_boundaries() {
+    let hay = b"ababaXababa";
+    let ranges = find_embedded_ranges(hay, &[b"aba".to_vec(), b"X".to_vec()]);
+    assert_eq!(ranges, vec![0..3, 6..9, 5..6]);
+    assert_eq!(find_embedded_ranges(b"abc", &[b"abc".to_vec()]), vec![0..3]);
+
+    // Unsorted/overlapping excluded ranges suppress straddling markers at both boundaries.
+    let mut obj = Vec::new();
+    obj.extend_from_slice(b"pad@ver");
+    let ex1_start = obj.len() - 2;
+    obj.extend_from_slice(b"tex_inside_shader_@fragment");
+    let ex1_end = obj.len();
+    obj.extend_from_slice(b"__tail_clean");
+    let excluded = vec![ex1_start + 4..ex1_end, ex1_start..ex1_start + 8];
+    audit_object_bytes(&obj, &excluded, &["exact.dev/spawn"]).unwrap();
+
+    // Marker priority order: FORBIDDEN_WGSL_MARKERS[0] ("@vertex") wins over an earlier
+    // lower-priority marker ("fn vs_main") and dev markers.
+    let prioritized = b"prefix exact.dev/spawn mid fn vs_main late @vertex end";
+    let err = audit_object_bytes(prioritized, &[], &["exact.dev/spawn"])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("\"@vertex\""), "{err}");
+    assert!(err.contains("byte offset 43"), "{err}");
+
+    // When WGSL markers are excluded, dev marker priority order is preserved.
+    let dev_only = b"first exact.dev/b then exact.dev/a";
+    let err = audit_object_bytes(dev_only, &[], &["", "exact.dev/a", "exact.dev/b"])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("\"exact.dev/a\""), "{err}");
+    assert!(err.contains("byte offset 23"), "{err}");
+
+    // Archive audit caps reported forbidden symbols at 8 even when more exist.
+    let mut many = String::new();
+    for i in 0..12 {
+        many.push_str(&format!("{i:016x} t naga::front::wgsl::fn_{i}\n"));
+    }
+    let err = audit_archive_symbols(&many).unwrap_err().to_string();
+    assert_eq!(
+        err.matches(" in naga::front::wgsl::fn_").count(),
+        8,
+        "{err}"
+    );
+    assert!(!err.contains("fn_8"), "{err}");
+
+    // Single-pass executable marker scan checks all 5 binary markers accurately.
+    let sym_text = "\
+00000001 T _exact_host_create
+00000002 T _exact_development_sites
+00000003 T _exact_snapshot_admits_canvas
+00000004 t +[C ownURL]
+00000005 t +[C revisionWork]
+00000006 t +[C sceneDidBecomeActive]
+";
+    let idx = crate::selection::SymbolIndex::parse(sym_text).unwrap();
+    let bin = b"--open-own-url|org.exact.launch|accessibility automation entry unavailable|org.exact.skeleton|exact-launch-mark";
+    let expect = || crate::build::publication::MarkerExpectations {
+        flavor: "dev",
+        platform: "sim",
+        development: true,
+        reference: false,
+        resident: true,
+        launch_marks: true,
+        notes_checks: true,
+        observed: true,
+        own_observed: true,
+        admits_canvas: true,
+        sites_symbol: "exact_development_sites",
+    };
+    crate::build::publication::verify_executable_markers(&idx, bin, expect()).unwrap();
+    let missing_tail = &bin[..bin.len() - 1];
+    assert!(
+        crate::build::publication::verify_executable_markers(&idx, missing_tail, expect())
+            .unwrap_err()
+            .to_string()
+            .contains("exact-launch-mark")
+    );
+}

@@ -1,29 +1,24 @@
 use Page from "./shapes.contract"
 
-component Spiral:
-  view:
-    svg viewBox="0 0 522 322" fill="none" stroke="currentColor" aria-hidden=true:
-      path d="M1 1h520v320H1z" pathLength=1
-      path d="M322 1v320M322 199h199M399 199v122M322 246h77M369 199v47M369 229h30M384 229v17" pathLength=1
-      path d="M1 321A320 320 0 0 1 321 1 200 200 0 0 1 521 201 122 122 0 0 1 399 321 77 77 0 0 1 322 244 47 47 0 0 1 369 199 30 30 0 0 1 399 229 16 16 0 0 1 383 245 14 14 0 0 1 369 231" pathLength=1
-
 component Landing:
   props:
     page: Page
   view:
     main id="landing" testId="root-placeholder":
+      h1 "Exact" id="landing-name"
       text position="absolute" top=0 left=0 width="0.0625rem" height="0.0625rem" overflow="hidden" white-space="nowrap" data-markdown-ignore="true" testId="agent-note":
         text "This documentation is available as Markdown for AI agents and LLMs. See the full Markdown index at "
         text "/llms.txt" href="https://exact.expo.dev/llms.txt" target="_blank" tabindex=-1
         text ", or add .md to any page's URL."
       row id="landing-header" align-items="center" justify-content="space-between":
-        view id="landing-wordmark":
-          h1 "Exact"
-          Spiral()
-        row align-items="center" gap=12:
-          link href="/docs" color="inherit" testId="placeholder-docs-link":
-            text "Exact Docs"
-            image "symbol:icon.book" aria-hidden=true width=15 height=15
+        link href="https://github.com/expo/exact" color="inherit" testId="landing-github-link":
+          image "/assets/landing/github.svg" aria-hidden=true width=16 height=16
+          text "expo/exact"
+        row align-items="center" gap=8:
+          link "v3.0.1" href="/docs" color="inherit" testId="placeholder-docs-link"
+          link id="landing-stars" href="https://github.com/expo/exact/stargazers" aria-label="GitHub stars for expo/exact" color="inherit" data-markdown-ignore="true":
+            image "/assets/landing/star.svg" aria-hidden=true width=14 height=14
+            text "Star" id="landing-star-count"
           button id="landing-theme" role="switch" aria-label="Dark mode" aria-checked=false:
             view id="landing-thumb":
               image "symbol:icon.sun" aria-hidden=true width=11 height=11
@@ -32,19 +27,42 @@ component Landing:
         text id="landing-copy":
           strong "Exact." id="landing-title" font-weight=600
           text " Ultra high speed native apps with complete control over every detail. Agent native. Build exactly what you want."
-        row id="landing-actions" align-items="center" gap=20 flex-wrap="wrap":
-          link href="/docs/agents" color="light-dark(#ffffff, #17181a)" testId="placeholder-agents-link":
-            text "For AI agents"
-            image "symbol:icon.terminal" aria-hidden=true width=17 height=17
-          link href="/docs" color="inherit" testId="placeholder-start-link":
-            text "Start here"
-            image "symbol:icon.chevronright" aria-hidden=true width=12 height=12
-        text "Web. iOS. macOS. Android. Windows. Linux. And more." id="landing-platforms"
-      for prompt in page.blocks key=prompt.id:
-        column testId="agent-prompt":
-          row align-items="center" justify-content="space-between" gap=8:
-            h2 prompt.title font-size=14 font-weight=600
-            button testId="agent-prompt-copy" data-markdown-ignore="true":
-              image "symbol:icon.copy" aria-hidden=true width=13 height=13
-              text "Copy prompt"
-          text prompt.text testId="agent-prompt-text"
+        row id="landing-actions" align-items="center" gap=4 flex-wrap="wrap":
+          link href="/docs" color="light-dark(#ffffff, #17181a)" testId="placeholder-start-link":
+            text "Docs"
+          for prompt in page.blocks key=prompt.id:
+            view testId="agent-prompt":
+              view testId="landing-copy-control":
+                button testId="agent-prompt-copy" data-markdown-ignore="true":
+                  text "Try it"
+                  image "/assets/landing/copy.svg" testId="landing-copy-icon" aria-hidden=true width=16 height=16
+                  image "/assets/landing/check.svg" testId="landing-check-icon" aria-hidden=true width=16 height=16 loading="eager"
+                text "" testId="landing-copy-feedback" role="status" aria-live="polite" aria-atomic=true data-markdown-ignore="true"
+              text prompt.text testId="agent-prompt-text" display="none"
+          row id="landing-platforms" align-items="center" gap=12 role="group" aria-label="Build for":
+            image "/assets/landing/web.svg" alt="Web" tabindex=0 aria-controls="platform-web-hint" width=16 height=16
+            image "/assets/landing/apple.svg" alt="iOS" tabindex=0 aria-controls="platform-ios-hint" width=16 height=16
+            image "/assets/landing/macos.svg" alt="macOS" tabindex=0 aria-controls="platform-macos-hint" width=16 height=16
+            image "/assets/landing/android.svg" alt="Android" tabindex=0 aria-controls="platform-android-hint" width=16 height=16
+            image "/assets/landing/windows.svg" alt="Windows" tabindex=0 aria-controls="platform-windows-hint" width=12.8 height=12.8
+            image "/assets/landing/linux.svg" alt="Linux" tabindex=0 aria-controls="platform-linux-hint" width=13.641 height=16
+            image "/assets/landing/terminal.svg" alt="Terminal" tabindex=0 aria-controls="platform-terminal-hint" width=16 height=16
+            text "Web" id="platform-web-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "iOS" id="platform-ios-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "macOS" id="platform-macos-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "Android" id="platform-android-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "Windows" id="platform-windows-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "Linux" id="platform-linux-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+            text "Terminal" id="platform-terminal-hint" role="tooltip" popover="manual" data-markdown-ignore="true"
+      view id="landing-showcase":
+        view id="landing-icon-stage" data-markdown-ignore="true":
+          image "/assets/landing/icon-grid.svg" id="landing-grid" aria-hidden=true
+          view id="landing-art" tabindex=0 role="img" aria-label="Pearlescent sphere. Move your pointer or use arrow keys to tilt."
+        footer id="landing-footer":
+          text:
+            text "See a bug? "
+            text "File an issue" href="https://github.com/expo/exact/issues" color="inherit"
+          row align-items="center" gap=4:
+            text "Maintained by"
+            link href="https://expo.dev" color="inherit":
+              image "/assets/landing/expo.svg" alt="Expo" width=39.078 height=11

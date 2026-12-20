@@ -112,6 +112,28 @@ pub enum Property {
     D = 28,
 }
 
+macro_rules! property_names {
+    ($($property:ident => $name:literal,)+) => {
+        /// CSS name, or the internal name of a host or engine property.
+        pub fn name(self) -> &'static str {
+            match self {
+                $(Self::$property => $name,)+
+                Self::ShadowColor => "box-shadow-color",
+                Self::Layout => "layout",
+                Self::D => "d",
+            }
+        }
+
+        /// Names shared by transitions and keyframes. Only transitions also accept SVG `d`.
+        pub fn from_author_name(name: &str) -> Option<Self> {
+            match name {
+                $($name => Some(Self::$property),)+
+                _ => None,
+            }
+        }
+    };
+}
+
 impl Property {
     /// The property numbered `slot` (its discriminant): every property,
     /// [`Property::Layout`] and [`Property::D`] included.
@@ -180,40 +202,33 @@ impl Property {
         Property::ShadowColor,
     ];
 
-    /// The CSS property name (`box-shadow-color` is the engine's own name
-    /// for `box-shadow`'s colour half, and not CSS).
-    pub fn name(self) -> &'static str {
-        match self {
-            Property::Translate => "translate",
-            Property::Scale => "scale",
-            Property::Rotate => "rotate",
-            Property::Opacity => "opacity",
-            Property::Height => "height",
-            Property::StrokeDashoffset => "stroke-dashoffset",
-            Property::R => "r",
-            Property::Color => "color",
-            Property::BackgroundColor => "background-color",
-            Property::Fill => "fill",
-            Property::Stroke => "stroke",
-            Property::Cx => "cx",
-            Property::Cy => "cy",
-            Property::X => "x",
-            Property::Y => "y",
-            Property::Rx => "rx",
-            Property::Ry => "ry",
-            Property::BorderTopColor => "border-top-color",
-            Property::BorderRightColor => "border-right-color",
-            Property::BorderBottomColor => "border-bottom-color",
-            Property::BorderLeftColor => "border-left-color",
-            Property::TintColor => "-exact-tint-color",
-            Property::BoxShadow => "box-shadow",
-            Property::ShadowColor => "box-shadow-color",
-            Property::FontWeight => "font-weight",
-            Property::FontStretch => "font-stretch",
-            Property::FontVariationSettings => "font-variation-settings",
-            Property::Layout => "layout",
-            Property::D => "d",
-        }
+    property_names! {
+        Translate => "translate",
+        Scale => "scale",
+        Rotate => "rotate",
+        Opacity => "opacity",
+        Height => "height",
+        StrokeDashoffset => "stroke-dashoffset",
+        R => "r",
+        Color => "color",
+        BackgroundColor => "background-color",
+        Fill => "fill",
+        Stroke => "stroke",
+        Cx => "cx",
+        Cy => "cy",
+        X => "x",
+        Y => "y",
+        Rx => "rx",
+        Ry => "ry",
+        BorderTopColor => "border-top-color",
+        BorderRightColor => "border-right-color",
+        BorderBottomColor => "border-bottom-color",
+        BorderLeftColor => "border-left-color",
+        TintColor => "-exact-tint-color",
+        BoxShadow => "box-shadow",
+        FontWeight => "font-weight",
+        FontStretch => "font-stretch",
+        FontVariationSettings => "font-variation-settings",
     }
 
     /// The name a browser knows the property by: [`Property::name`], but
@@ -226,22 +241,16 @@ impl Property {
         }
     }
 
-    /// From a name an author writes; `box-shadow`'s colour half has none,
-    /// and the host's own `--exact-tint` is not one (LLP 1081 D5).
-    pub fn from_author_name(name: &str) -> Option<Property> {
-        Property::ALL
-            .into_iter()
-            .find(|p| *p != Property::ShadowColor && p.name() == name)
-    }
-
     /// From a name in stored plan text: an author name, or the
     /// [`Property::css_name`] a serialized keyframes rule carries
     /// `-exact-tint-color` by (LLP 1081 D5). Author text goes through
     /// [`Property::from_author_name`].
     pub fn from_name(name: &str) -> Option<Property> {
-        Property::ALL
-            .into_iter()
-            .find(|p| *p != Property::ShadowColor && (p.name() == name || p.css_name() == name))
+        if name == Self::TintColor.css_name() {
+            Some(Property::TintColor)
+        } else {
+            Self::from_author_name(name)
+        }
     }
 
     /// From the wire discriminant ([`Property::Layout`] is never on it).

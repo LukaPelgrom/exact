@@ -43,7 +43,9 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
     Task { @MainActor in
       var report: [String: Any] = [:]
       do {
-        if args[3] == "same-turn" {
+        if args[3] == "redisplay" {
+          report = try await fixture.redisplay(args[1])
+        } else if args[3] == "same-turn" {
           report = try await fixture.sameTurn(args[1])
         } else if let screenSize {
           report = try await fixture.screen(args[1], size: screenSize)
@@ -61,7 +63,7 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
         } else if args[3] == "refusal" {
           try await fixture.checkRefusal(args[1])
         } else if args[3] == "abort" {
-          try await fixture.checkAbort(args[1])
+          try await fixture.checkAbort(args[1], priority: .nearby)
         } else {
           for (name, count, expired) in [
             ("fresh-control", 2, false), ("fresh", 2, false), ("expired", 2, true),
@@ -72,7 +74,8 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
           }
           if args[2] == "control" {
             try await fixture.checkRefusal(args[1])
-            try await fixture.checkAbort(args[1])
+            try await fixture.checkAbort(args[1], priority: .nearby)
+            try await fixture.checkAbort(args[1] + "/visible", priority: .visible)
             report["disk"] = try await fixture.disk(args[1] + "/cache-probe")
           }
         }
@@ -126,6 +129,62 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
     }
     throw NSError(
       domain: "the server did not receive \(count) initial requests at \(prefix)", code: 1)
+  }
+
+  func redisplay(_ prefix: String) async throws -> [String: Any] {
+    loader.setDecodedLimit(65536)
+    let size = CGSize(width: 40, height: 20)
+    var report: [String: Any] = [:]
+    func wait(_ condition: () -> Bool) async throws {
+      let limit = CACurrentMediaTime() + 10
+      while !condition() {
+        guard CACurrentMediaTime() < limit else { throw URLError(.timedOut) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+      }
+    }
+    for mode in ["headers", "body", "late", "visible"] {
+      let url = URL(string: prefix + "/" + mode)!
+      let release = url.appendingPathComponent("release")
+      var first: Result<LoadedImage, Error>?
+      var next: Result<LoadedImage, Error>?
+      func showAgain() { loader.load(url, pixels: size, fit: 2) { next = $0 } }
+      let ticket = loader.load(url, pixels: size, fit: 2) { result in
+        first = result
+        // The last consumer can request a replacement from the completion itself.
+        if mode == "visible" { showAgain() }
+      }
+      if mode != "visible" {
+        if mode == "headers" {
+          try awaitRequests(url.absoluteString, count: 1)
+        } else {
+          try await wait { self.loader.flights[url]?.receivedByteCount() == 1024 }
+        }
+        loader.cancel(url, ticket)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        if mode != "late" { showAgain() }
+        _ = try await URLSession.shared.data(from: release)
+        if mode == "late" {
+          try await wait { self.loader.flights[url] == nil }
+          showAgain()
+        }
+      }
+      try await wait { next != nil }
+      _ = try first?.get()
+      let image = try next!.get().image.cgImage!
+      var pixel = [UInt8](repeating: 0, count: 4)
+      CIContext().render(
+        CIImage(cgImage: image), toBitmap: &pixel, rowBytes: 4,
+        bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
+        colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+      guard (first != nil) == (mode == "visible") else { throw URLError(.cancelled) }
+      report[mode] = [
+        "orange": pixel[0] > 220 && pixel[2] < 30,
+        "blue": pixel[0] < 20 && pixel[2] > 210,
+        "ram": loader.cachedRemoteLoaded(url: url, pixels: size, fit: 2, scale: 1) != nil,
+        "disk": loader.diskCache.cachedByteCount(for: url) != nil,
+      ]
+    }
+    return report
   }
 
   func sameTurn(_ prefix: String) async throws -> [String: Any] {
@@ -310,6 +369,9 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
   }
 
   func checkAppImages() async throws {
+    for source in ["data:image/svg+xml,%3Csvg/%3E", " DATA:IMAGE/SVG+XML;base64,PHN2Zy8+"] {
+      try await refused(source, domain: NSURLErrorDomain, code: NSURLErrorUnsupportedURL)
+    }
     let manager = FileManager.default
     let support = try manager.url(
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -336,9 +398,24 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
       try manager.createDirectory(at: dir, withIntermediateDirectories: true)
       try png.write(to: dir.appendingPathComponent("a b.png"))
     }
-    try renderer.jpegData(withCompressionQuality: 0.9, actions: draw).write(
-      to: tmp.appendingPathComponent("preview.jpg"))
+    let jpeg = renderer.jpegData(withCompressionQuality: 0.9, actions: draw)
+    try jpeg.write(to: tmp.appendingPathComponent("preview.jpg"))
     loader.setDecodedLimit(1024 * 1024)
+    for source in [
+      "data:image/png;base64," + png.base64EncodedString(),
+      " DATA:IMAGE/JPEG;BASE64," + jpeg.base64EncodedString() + " ",
+    ] {
+      let image = try await asset(source)
+      guard image.natural == size, image.image.cgImage?.width == 128, !image.decodedOnMain,
+        try await asset(source) === image
+      else { throw NSError(domain: "data image missed its thumbnail or cache", code: 1) }
+    }
+    for invalid in [
+      "data:image/png;base64,%%%", "data:image/png;base64,",
+      "data:image/png;base64," + jpeg.base64EncodedString(),
+    ] {
+      try await refused(invalid, domain: NSURLErrorDomain, code: NSURLErrorCannotDecodeContentData)
+    }
     for source in ["data/\(key)/a b.png", "cache/\(key)/a b.png", "tmp/\(key)/preview.jpg"] {
       let image = try await asset("app:/\(source)")
       guard image.natural == size, image.image.cgImage?.width == 128, !image.decodedOnMain else {
@@ -400,23 +477,26 @@ final class ReuseScene: UIResponder, UIWindowSceneDelegate {
     }
   }
 
-  func checkAbort(_ prefix: String) async throws {
+  func checkAbort(_ prefix: String, priority: ImagePriority) async throws {
     let abort = URL(string: prefix + "/abort")!
     let (primed, resp) = try await loader.session.data(for: URLRequest(url: abort))
-    loader.diskCache.storeSync(abort, response: resp as? HTTPURLResponse, data: primed)
+    loader.diskCache.storeSync(
+      abort, response: resp as? HTTPURLResponse, data: primed, nowWallMs: 0)
     guard loader.diskCache.cachedByteCount(for: abort) == primed.count else {
       throw NSError(domain: "the abort fixture did not prime the disk cache", code: 1)
     }
-    try await Task.sleep(nanoseconds: 1_400_000_000)
     var called = false
-    let ticket = loader.load(abort, pixels: CGSize(width: 40, height: 20), fit: 2) { _ in
+    let ticket = loader.load(
+      abort, pixels: CGSize(width: 40, height: 20), fit: 2, priority: priority
+    ) { _ in
       called = true
     }
-    try await Task.sleep(nanoseconds: 200_000_000)
+    try awaitRequests(abort.absoluteString, count: 2)
     loader.cancel(abort, ticket)
-    try await Task.sleep(nanoseconds: 700_000_000)
-    guard !called else { throw NSError(domain: "a cancelled load settled", code: 1) }
+    // Let the posted cancellation run before another ticket can join the flight.
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     try await load(abort)
+    guard !called else { throw NSError(domain: "a cancelled load settled", code: 1) }
   }
 
   func disk(_ prefix: String) async throws -> [String: Any] {

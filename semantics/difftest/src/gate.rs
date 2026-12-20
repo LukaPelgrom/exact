@@ -14,6 +14,7 @@ const PROGRAMS: &[&str] = &[
     "timers/after-refused.contract",
     "timers/change-before-press.contract",
     "timers/gated-after.contract",
+    "timers/reconnect.contract",
     "timers/remove-before-press.contract",
     "timers/rename-before-press.contract",
     "timers/wait-idle-order.contract",

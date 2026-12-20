@@ -2,7 +2,7 @@
 
 **Type:** RFC
 **Status:** Accepted
-**Systems:** `contract/`, `plan/`, `runner/`, `web/`, `apple/`, `android/`, `cli/`
+**Systems:** `contract/`, `plan/`, `engine/`, `web/`, `apple/`, `android/`, `cli/`
 **Related:** LLP 1209.006 (D2 localization contract), LLP 1172.004 (E10–E13 bidi, host formatting, Android HWUI shaping), LLP 1172.007 (URL routing), LLP 1172.011 (web static rendering), LLP 1172.014 (E2 binary/OTA classification), LLP 1198 (D4 `app.json` `locales` and `Intl`), LLP 1206 (Value 1a zero JS before first pixel)
 
 ## Properties
@@ -10,6 +10,7 @@
 | Id | Statement | Check | Status |
 |---|---|---|---|
 | `1060/single-locale-manifest` | Supported locales are declared once in `app.json` (`locales`); native builds derive bundle localizations, `supportsRtl`, and Android locale config from that declaration, and single-locale apps ship zero locale tables (`P9`). | `cargo test -p exact-plan --lib i18n::tests::` | holds |
+| `1060/core-locale` | Initializers read the launch table, and each accepted place change updates live translations and the resolved locale together (§2). | `cargo test -p exact-core-plan --test localized` | holds |
 | `1060/compile-time-catalog-audit` | One JSON catalog per locale backs `t("key", name=value)` and is checked at compile time for missing keys, unused keys, placeholder mismatches, and untranslated accessibility labels. | `cargo test -p exact-plan --lib i18n::tests::catalog_audit_catches_missing_unused_mismatch_and_untranslated_ax_labels` | holds |
 | `1060/pre-pixel-plural-select` | Plural and select messages compile at build time into deterministic CLDR-backed match tables evaluated in Rust with zero JS before first pixel. | `cargo test -p exact-plan --lib i18n::tests::mf2_match_plural_compiles_and_evaluates_english_japanese_and_arabic` | holds |
 | `1060/pseudo-locale-verify` | Pseudo-localization applies deterministic 35% text expansion and framing while preserving interpolation placeholders strictly under `exact verify --pseudo-locale`. | `cargo test -p exact-plan --lib i18n::tests::pseudo_localize_expands_text_and_preserves_placeholders` | holds |
@@ -29,11 +30,12 @@ Supported locales are declared once in `app.json` under `"locales"` (`LLP 1198` 
 - **Delivery boundary (`LLP 1172.014` E2):** Adding a new native locale alters native bundle metadata and is therefore a binary release; any future lazy OTA locale pack requires an explicit amendment to `LLP 1172.014` preserving whole-or-absent offline rollback.
 - **Pay for what you use (`P9`):** Apps with no `locales` declaration ship zero string tables and zero locale formatting data.
 
-With only the default English catalog, Contract emits locale tables when the app translates text, uses a localized formatter, calls `setLocale`, or declares an `exactTime()` result with the `resolvedLocale` field. Displaying those names as text costs no locale table.
+When `strings/en.json` is the only catalog, Contract checks the key, decodes message escapes and compiles `t("key")` to a string literal. Calls with placeholder arguments, localized formatters, `setLocale` and an `exactTime()` result with the `resolvedLocale` field still require locale tables. Displaying those names as text costs no locale table.
 
 ## 2. Active-locale ownership and Web URL projection (`P10`)
 
 - **Session preference:** The active locale is a session preference initialized from OS or browser locale settings using RFC 4647 longest-prefix lookup against the declared `locales`, overridable at runtime by user preference.
+- **Core sessions** resolve the display locale before the first slot initializer. Without a place they use the base table. A place change updates live `t` calls and `exactTime().resolvedLocale` in one turn. Values already stored by initializers keep their original text. Apple and Android select the device place sample for runtime text lookups even when no resource reads `exactTime()`.
 - **Web static URL projection (`LLP 1172.007`):** On Web, per-locale static URL prefixes (such as `/ar/...` or `/ja/...`) project onto the active-locale session preference during static HTML generation and navigation so SEO indexing and zero-script first paints work cleanly while native deep links remain portable across locales.
 
 ## 3. JSON catalogs and compile-time checks

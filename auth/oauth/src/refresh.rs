@@ -23,8 +23,9 @@
 //! answer is bound to the store it began in too, by an identity the store keeps under its
 //! own key, so committing it to another store writes nothing and hands it back.
 use super::{
-    clear_slot, encode, next_generation, read_record, retryable_storage, slot_keys, token_hash,
-    write_confirmed, Deadline, Login, State, Stored, Tombstone, SESSION, VERSION,
+    clear_slot, encode, next_generation, read_record, retryable_storage, slot_key, tagged_access,
+    token_hash, token_hash_hex, write_confirmed, Deadline, Login, State, Stored, Tombstone,
+    SESSION, VERSION,
 };
 use crate::transport::contains_credential;
 use crate::{AuthError, AuthSessionController, TokenResponse, TokenTransport};
@@ -49,6 +50,7 @@ const STORE: &str = "auth.store";
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refresh {
     pub(super) endpoint: Url,
+    resource: Option<(&'static str, String)>,
     pub(super) client_id: String,
     pub(super) login: Login,
 }
@@ -195,7 +197,8 @@ impl Refresh {
             Standing::Superseded => return Ok(Prepared::Done(Refreshed::Superseded)),
             Standing::Revoked | Standing::Foreign => return Ok(Prepared::Done(Refreshed::Revoked)),
         }
-        let flight = match backend.try_flight(&flight_name(&self.login)) {
+        let mut fbuf = [0u8; 64];
+        let flight = match backend.try_flight(flight_name(&self.login, &mut fbuf)) {
             Err(SecretError::Busy) => return Ok(Prepared::Done(Refreshed::Joined)),
             flight => flight?,
         };
@@ -210,6 +213,7 @@ impl Refresh {
                 ("refresh_token", token.as_str()),
                 ("client_id", self.client_id.as_str()),
             ])
+            .extend_pairs(&self.resource)
             .finish();
         let refresh = self.clone();
         Ok(Prepared::Send(RefreshRequest {
@@ -252,11 +256,11 @@ impl RefreshCompletion {
         backend: &impl LeasedBackend,
         judge: impl FnOnce(&Option<Stored>, &Login, bool) -> Standing,
     ) -> Commit {
-        let written = backend
+        match backend
             .lease()
             .map_err(AuthError::from)
-            .and_then(|lease| self.write(&lease, judge));
-        match written {
+            .and_then(|l| self.write(&l, judge))
+        {
             Ok(done) => Commit::Done(done),
             Err(error) => Commit::Again(error, self),
         }
@@ -288,14 +292,16 @@ impl RefreshCompletion {
         lease: &impl CredentialLease,
         judge: impl FnOnce(&Option<Stored>, &Login, bool) -> Standing,
     ) -> Result<Result<Refreshed, AuthError>, AuthError> {
-        let store = lease.read_credential(STORE)?;
-        let stored = read_record(lease).map_err(|error| match retryable_storage(error) {
-            true => error,
-            false => AuthError::CorruptSession,
-        });
+        let same_store = lease.read_credential(STORE)?.as_deref() == Some(self.store.as_str());
+        let stored = read_record(lease).map_err(|e| {
+            if retryable_storage(e) {
+                e
+            } else {
+                AuthError::CorruptSession
+            }
+        })?;
         let login = &self.refresh.login;
-        let same_store = store.as_deref() == Some(self.store.as_str());
-        let done = match (judge(&stored?, login, same_store), &self.answer) {
+        let done = match (judge(&stored, login, same_store), &self.answer) {
             (Standing::Foreign, _) => return Err(AuthError::StaleGeneration),
             (Standing::Revoked, _) => Ok(Refreshed::Revoked),
             (Standing::Superseded, _) => Ok(Refreshed::Superseded),
@@ -328,12 +334,9 @@ pub(super) fn standing(stored: &Option<Stored>, login: &Login, same_store: bool)
 }
 
 /// Whether `next` is `previous` refreshed: the same login under the same revision.
-pub(super) fn same_login(previous: &Login, next: &Login) -> bool {
-    previous.rev == next.rev
-        && previous.issuer == next.issuer
-        && previous.subject == next.subject
-        && previous.access_secret == next.access_secret
-        && previous.client_id == next.client_id
+pub(super) fn same_login(a: &Login, b: &Login) -> bool {
+    (a.rev, &a.issuer, &a.subject, &a.access_secret, &a.client_id)
+        == (b.rev, &b.issuer, &b.subject, &b.access_secret, &b.client_id)
 }
 
 /// Write the answer's pair to the inactive slot, name it in the record, then drop the old
@@ -366,14 +369,7 @@ fn rotate(
     // beside it is the only one the provider still honours.
     let expires_at = tokens
         .expires_in
-        .map(|seconds| {
-            let lifetime = Deadline::Seconds(seconds).elapsed();
-            lifetime
-                .and_then(|lifetime| started.checked_add(lifetime))
-                .filter(|deadline| *deadline <= Deadline::MAX)
-                .map(Deadline::Precise)
-                .ok_or(AuthError::InvalidTokenResponse)
-        })
+        .map(|s| Deadline::from_lifetime(started, s))
         .transpose()?;
     let next = Login {
         slot: 1 - login.slot,
@@ -386,14 +382,11 @@ fn rotate(
         ..login.clone()
     };
     let raw = encode(&next)?;
-    let tag = super::access_tag(&raw, &tokens.access_token);
-    let [access_key, refresh_key] = slot_keys(&next.access_secret, next.slot);
-    write_confirmed(
-        lease,
-        &access_key,
-        Some(&format!("{tag}\n{}", tokens.access_token)),
-    )?;
-    write_confirmed(lease, &refresh_key, Some(refresh))?;
+    let (mut ab, mut rb) = ([0u8; 32], [0u8; 32]);
+    let ak = slot_key(&mut ab, false, &next.access_secret, next.slot);
+    let rk = slot_key(&mut rb, true, &next.access_secret, next.slot);
+    write_confirmed(lease, ak, Some(&tagged_access(&raw, &tokens.access_token)))?;
+    write_confirmed(lease, rk, Some(refresh))?;
     write_confirmed(lease, SESSION, Some(&raw))?;
     let _ = clear_slot(lease, &login.access_secret, login.slot);
     Ok(Refreshed::Committed)
@@ -402,41 +395,45 @@ fn rotate(
 /// The provider refused the refresh token: the account signs out under a raised revision,
 /// its credential slots cleared. The account's partition is not touched.
 fn sign_out(lease: &impl CredentialLease, login: &Login) -> Result<Refreshed, AuthError> {
-    let mut tombstone = Tombstone {
+    let mut t = Tombstone {
         v: VERSION,
         state: State::SignedOut,
         rev: next_generation(login.rev)?,
         access_secret: login.access_secret.clone(),
         cleanup: vec![0, 1],
     };
-    write_confirmed(lease, SESSION, Some(&encode(&tombstone)?))?;
-    tombstone
-        .cleanup
+    write_confirmed(lease, SESSION, Some(&encode(&t)?))?;
+    t.cleanup
         .retain(|&slot| clear_slot(lease, &login.access_secret, slot).is_err());
-    if tombstone.cleanup.len() < 2 {
+    if t.cleanup.len() < 2 {
         // A controller finishes what is left when it next reads the record.
-        let _ = write_confirmed(lease, SESSION, Some(&encode(&tombstone)?));
+        let _ = write_confirmed(lease, SESSION, Some(&encode(&t)?));
     }
     Ok(Refreshed::SignedOut)
 }
 
 /// The name of `login`'s flight: its credential binding and its revision, so a later login
 /// over the same binding never finds an earlier one's flight held.
-fn flight_name(login: &Login) -> String {
-    let binding = &token_hash(&login.access_secret)[..16];
-    format!("auth.flight.{binding}.r{}", login.rev)
+fn flight_name<'b>(login: &Login, buf: &'b mut [u8; 64]) -> &'b str {
+    use std::io::Write as _;
+    let hash = token_hash_hex(&login.access_secret);
+    let binding = std::str::from_utf8(&hash[..16]).expect("hex");
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    write!(cur, "auth.flight.{binding}.r{}", login.rev).expect("flight name fits in 64 bytes");
+    let n = cur.position() as usize;
+    std::str::from_utf8(&buf[..n]).expect("ASCII")
 }
 
 /// The identity of the store `lease` holds, made by the first refresh prepared over it.
 fn store_identity(lease: &impl CredentialLease) -> Result<String, AuthError> {
-    if let Some(identity) = lease.read_credential(STORE)? {
-        return Ok(identity);
+    if let Some(id) = lease.read_credential(STORE)? {
+        return Ok(id);
     }
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| AuthError::RandomUnavailable)?;
-    let identity: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    write_confirmed(lease, STORE, Some(&identity))?;
-    Ok(identity)
+    let mut b = [0; 16];
+    getrandom::fill(&mut b).map_err(|_| AuthError::RandomUnavailable)?;
+    let id: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+    write_confirmed(lease, STORE, Some(&id))?;
+    Ok(id)
 }
 
 pub(super) fn unix_now() -> Result<Duration, AuthError> {
@@ -446,13 +443,26 @@ pub(super) fn unix_now() -> Result<Duration, AuthError> {
 }
 
 impl<B: LeasedBackend, T: TokenTransport> AuthSessionController<'_, B, T> {
+    fn refreshable_login(&self) -> Option<&Login> {
+        self.ready().ok()?;
+        self.stored
+            .as_ref()?
+            .login()
+            .filter(|l| l.refresh_hash.is_some())
+    }
+
+    /// Whether a refresh can be prepared from the last read record without cloning it.
+    pub fn can_refresh(&self) -> bool {
+        self.refreshable_login().is_some()
+    }
+
     /// The committed login's refresh, as this controller last read the record: `None` with
     /// no login, a login that keeps no refresh token, or a store it cannot read.
     pub fn refresh(&self) -> Option<Refresh> {
-        let login = self.stored.as_ref()?.login()?;
-        let usable = self.ready().is_ok() && login.refresh_hash.is_some();
-        usable.then(|| Refresh {
+        let login = self.refreshable_login()?;
+        Some(Refresh {
             endpoint: self.endpoints.token.clone(),
+            resource: self.endpoints.resource(),
             client_id: self.config.client_id.clone(),
             login: login.clone(),
         })
@@ -460,15 +470,18 @@ impl<B: LeasedBackend, T: TokenTransport> AuthSessionController<'_, B, T> {
 
     /// How many refreshes the committed login has committed, as last read.
     pub fn turn(&self) -> u64 {
-        let login = self.stored.as_ref().and_then(Stored::login);
-        login.map_or(0, |login| login.turn)
+        self.stored
+            .as_ref()
+            .and_then(Stored::login)
+            .map_or(0, |l| l.turn)
     }
 
     /// Prepare a refresh of the committed login under the store's lease, let go before this
     /// returns: the request to send, or why there is none to send.
     pub fn begin_refresh(&self) -> Result<Prepared, AuthError> {
-        let refresh = self.refresh().ok_or(AuthError::NoRefreshToken)?;
-        refresh.prepare(self.backend)
+        self.refresh()
+            .ok_or(AuthError::NoRefreshToken)?
+            .prepare(self.backend)
     }
 
     /// Commit `completion` under the store's lease, whichever controller began it, and read
@@ -485,18 +498,17 @@ impl<B: LeasedBackend, T: TokenTransport> AuthSessionController<'_, B, T> {
     /// sending nothing, unless the controller has since read another login's revision: that
     /// answer is let go, and this call refreshes the login it read.
     pub fn refresh_access(&mut self) -> Result<Refreshed, AuthError> {
-        let current = self.stored.as_ref().and_then(Stored::login);
-        let current = current.map(|login| login.rev);
+        let rev = self.stored.as_ref().and_then(Stored::login).map(|l| l.rev);
         let kept = self
             .unsettled
             .take()
-            .filter(|completion| current.is_none_or(|rev| rev == completion.refresh.login.rev));
+            .filter(|c| rev.is_none_or(|r| r == c.refresh.login.rev));
         let commit = match kept {
-            Some(completion) => completion.commit(self.backend),
-            None => {
-                let refresh = self.refresh().ok_or(AuthError::NoRefreshToken)?;
-                refresh.run(self.backend, &self.transport)
-            }
+            Some(c) => c.commit(self.backend),
+            None => self
+                .refresh()
+                .ok_or(AuthError::NoRefreshToken)?
+                .run(self.backend, &self.transport),
         };
         let done = commit.result();
         if let Commit::Again(_, completion) = commit {

@@ -267,7 +267,12 @@ fn txn_text_style_and_paragraph_limit_preserve_ancestor_epochs_and_rollback_clea
     let root_ep = job.tree().epoch(root);
     let parent_ep = job.tree().epoch(parent);
 
-    // 1. txn_set_text_style mutates only child's epoch and rolls back bit-for-bit.
+    let check_inline = |job: &mut LayoutJob| {
+        assert!(matches!(
+            job.state.txn.undo.last_mut(),
+            Some(TxnUndo::TextField { .. })
+        ));
+    };
     job.begin_txn();
     let mut ts = job.tree().text_style(child).clone();
     ts.font.size = 24.;
@@ -275,6 +280,7 @@ fn txn_text_style_and_paragraph_limit_preserve_ancestor_epochs_and_rollback_clea
     props.indent.amount = LengthValue::Percent(0.25);
     ts.properties = Some(SharedTextProperties::from(props));
     job.txn_set_text_style(child, ts);
+    check_inline(&mut job);
     assert_eq!(job.tree().epoch(root), root_ep);
     assert_eq!(job.tree().epoch(parent), parent_ep);
     assert_eq!(job.tree().deps(root).percentage[0], 1);
@@ -284,9 +290,11 @@ fn txn_text_style_and_paragraph_limit_preserve_ancestor_epochs_and_rollback_clea
     assert_eq!(job.tree().epoch(parent), parent_ep);
     assert_eq!(job.tree().deps(root).percentage[0], 0);
 
-    // 2. txn_set_paragraph_limit mutates only child's epoch and rolls back bit-for-bit.
     job.begin_txn();
     job.txn_set_paragraph_limit(child, core::num::NonZeroU32::new(2));
+    check_inline(&mut job);
+    job.txn_set_text(child, "wrapped text".into());
+    check_inline(&mut job);
     assert_eq!(job.tree().epoch(root), root_ep);
     assert_eq!(job.tree().epoch(parent), parent_ep);
     while job.rollback_txn(&mut Budget::new(64)).is_none() {}
@@ -317,6 +325,15 @@ fn replacing_a_posted_leaf_saves_no_style_snapshot() {
     let mut job =
         LayoutReleases::default().into_job(1, 1, tree, SolverRegistry::new(|_, _| unreachable!()));
     let state = job.state_text();
+    // Changing the font invalidates the posted measurement. Undo must restore both.
+    job.begin_txn();
+    let mut style = job.tree().text_style(key).clone();
+    style.font.size = 24.;
+    job.txn_set_text_style(key, style);
+    assert!(job.tree().measured_leaf(key).is_none());
+    while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+    assert_eq!(job.state_text(), state);
+
     job.begin_txn();
     for _ in 0..64 {
         job.txn_set_leaf(key, Some(posted()));
@@ -367,24 +384,305 @@ fn check_posted_offers(commit: bool) {
     let before = job.tree().epoch(key);
     job.begin_txn();
     job.txn_set_leaf(key, Some(source()));
-    let after = job.tree().epoch(key);
-    assert_ne!(before, after);
+    check_turn_offers(&mut job, [(key, before)], commit);
+}
+
+fn check_turn_offers<const N: usize>(
+    job: &mut LayoutJob,
+    edited: [(NodeKey, Epoch); N],
+    commit: bool,
+) {
     let offer = |epoch| IntrinsicInput {
         epoch,
         ..Default::default()
     };
     let arena = job.state.arena.clone();
-    let cache = job.state.caches.cache_for(&arena, key);
-    for epoch in [before, after] {
-        cache.store_intrinsic(Solver::Block, offer(epoch), MinMaxSizes::default());
+    let epochs = edited.map(|(key, before)| (key, before, job.tree().epoch(key)));
+    for &(key, before, after) in &epochs {
+        assert_ne!(before, after);
+        let cache = job.state.caches.cache_for(&arena, key);
+        for epoch in [before, after] {
+            cache.store_intrinsic(Solver::Block, offer(epoch), MinMaxSizes::default());
+        }
     }
     if commit {
         while !job.commit_txn(&mut Budget::new(1)) {}
     } else {
         while job.rollback_txn(&mut Budget::new(1)).is_none() {}
     }
-    let cache = job.state.caches.get_mut(&key).unwrap();
-    for (epoch, live) in [(before, !commit), (after, commit)] {
-        assert_eq!(cache.intrinsic(Solver::Block, offer(epoch)).is_some(), live);
+    for (key, before, after) in epochs {
+        let cache = job.state.caches.get_mut(&key).unwrap();
+        assert_eq!(
+            cache.intrinsic(Solver::Block, offer(before)).is_some(),
+            !commit
+        );
+        assert_eq!(
+            cache.intrinsic(Solver::Block, offer(after)).is_some(),
+            commit
+        );
     }
+}
+
+#[test]
+fn child_edits_retire_parent_offers_and_discarded_inline_nodes() {
+    #[derive(Default)]
+    struct TrackingInlineCache(Vec<NodeKey>);
+    impl InlineCacheTable for TrackingInlineCache {
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+        fn evict_node(&mut self, node: NodeKey, _arena: &FragmentArena) {
+            self.0.push(node);
+        }
+        fn close(self: alloc::boxed::Box<Self>, _arena: &FragmentArena) {}
+    }
+
+    let mut tree = SimpleTree::default();
+    let [a, b] = [(); 2].map(|_| tree.insert(None, BoxStyle::default()));
+    let mut job =
+        LayoutReleases::default().into_job(1, 1, tree, SolverRegistry::new(|_, _| unreachable!()));
+    job.state
+        .inline_cache
+        .with_or_init(TrackingInlineCache::default, |_| {});
+    let before = |job: &LayoutJob, key| (key, job.tree().epoch(key));
+    let arena = job.state.arena.clone();
+    let mut insert = |commit| {
+        let parent = before(&job, a);
+        job.begin_txn();
+        let child = job.txn_insert(Some(a), BoxStyle::default());
+        let anon = child.anonymous_text();
+        job.state.caches.cache_for(&arena, anon);
+        check_turn_offers(&mut job, [parent], commit);
+        assert_eq!(job.state.caches.get(&anon).is_some(), commit);
+        child
+    };
+    let discarded = insert(false);
+    let child = insert(true);
+    for commit in [false, true] {
+        let parents = [a, b].map(|key| before(&job, key));
+        job.begin_txn();
+        job.txn_reparent(child, b, 0);
+        check_turn_offers(&mut job, parents, commit);
+    }
+    for commit in [false, true] {
+        let parent = before(&job, b);
+        job.begin_txn();
+        job.txn_remove_begin(child);
+        while !job.txn_remove_step() {}
+        check_turn_offers(&mut job, [parent], commit);
+    }
+    assert!(job.state.caches.get(&child.anonymous_text()).is_none());
+    assert_eq!(
+        job.write(move |tree| tree.remove(a)),
+        WriteDisposition::Applied
+    );
+    job.state
+        .inline_cache
+        .with_if_present(|cache: &mut TrackingInlineCache| {
+            assert_eq!(
+                cache.0,
+                [
+                    discarded,
+                    discarded.anonymous_text(),
+                    child,
+                    child.anonymous_text(),
+                    a,
+                    a.anonymous_text(),
+                ]
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_replacement_can_use_the_removed_slots_cache_and_leaf_memo_positions() {
+    let mut tree = SimpleTree::default();
+    let first = tree.insert(None, BoxStyle::default());
+    let mut job =
+        LayoutReleases::default().into_job(1, 1, tree, SolverRegistry::new(|_, _| unreachable!()));
+    let arena = job.state.arena.clone();
+    let install = |job: &mut LayoutJob, key: NodeKey| {
+        let epoch = job.tree.epoch(key);
+        let input = IntrinsicInput {
+            epoch,
+            ..Default::default()
+        };
+        job.state.caches.cache_for(&arena, key).store_intrinsic(
+            Solver::Block,
+            input,
+            MinMaxSizes::default(),
+        );
+        job.state
+            .leaf_memos
+            .insert(key, LeafMemo::empty(epoch, EnvRevision::default()));
+        input
+    };
+    let mut old = first;
+    let mut offer = install(&mut job, old);
+    for rollback in [false, true] {
+        let before = job.state_text();
+        job.begin_txn();
+        job.txn_remove_begin(old);
+        assert!(job.txn_remove_step());
+        assert!(job.state.caches.get(&old).is_some());
+        assert!(job.state.leaf_memos.get(&old).is_some());
+        let next = job.txn_insert(None, BoxStyle::default());
+        assert_eq!(old.index, next.index);
+        assert_ne!(old.generation, next.generation);
+        let next_offer = install(&mut job, next);
+        assert!(job.state.caches.get(&old).is_none());
+        assert!(job.state.leaf_memos.get(&old).is_none());
+        if rollback {
+            while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+            assert_eq!(job.state_text(), before);
+            assert!(job.state.caches.get(&next).is_none());
+            assert!(job.state.leaf_memos.get(&next).is_none());
+        } else {
+            while !job.commit_txn(&mut Budget::new(1)) {}
+            old = next;
+            offer = next_offer;
+        }
+        assert!(job
+            .state
+            .caches
+            .get(&old)
+            .unwrap()
+            .intrinsic(Solver::Block, offer)
+            .is_some());
+        assert_eq!(job.state.leaf_memos.get(&old).unwrap().epoch, offer.epoch);
+    }
+}
+
+#[test]
+fn bulk_removal_releases_empty_buffers_on_commit_and_rollback() {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, BoxStyle::default());
+    let keep = tree.insert(Some(root), BoxStyle::default());
+    let mut job = LayoutReleases::default().into_job(
+        1,
+        1,
+        tree,
+        SolverRegistry::new(|_, _| unreachable!("no solver needed")),
+    );
+    job.begin_txn();
+    let burst: Vec<_> = (0..8_192)
+        .map(|_| job.txn_insert(Some(root), BoxStyle::default()))
+        .collect();
+    while !job.commit_txn(&mut Budget::new(32)) {}
+
+    for rollback in [false, true] {
+        let before = job.state_text();
+        job.begin_txn();
+        for &key in &burst {
+            let node = if rollback {
+                job.txn_insert(Some(root), BoxStyle::default())
+            } else {
+                key
+            };
+            job.txn_remove_begin(node);
+            while !job.txn_remove_step() {}
+        }
+        assert_eq!(job.tree.removed.as_ref().unwrap().len(), burst.len());
+        // Model the spare capacity left after the last retirement walk.
+        job.writes.reserve(128);
+        job.state.txn.retiring.reserve(128);
+        job.state.txn.retired.reserve(128);
+        if rollback {
+            while job.rollback_txn(&mut Budget::new(32)).is_none() {}
+            assert_eq!(job.state_text(), before);
+        } else {
+            while !job.commit_txn(&mut Budget::new(32)) {}
+        }
+        assert_eq!(job.tree.children(root), [keep]);
+        let capacities = [
+            job.writes.capacity(),
+            job.tree.removed.as_ref().unwrap().capacity(),
+            job.state.txn.retired.capacity(),
+            job.state.txn.retiring.capacity(),
+        ];
+        assert!(capacities.iter().all(|&n| n <= 64), "{capacities:?}");
+    }
+}
+
+#[test]
+fn trim_post_burst_shrinks_trailing_slots_and_preserves_generation_uniqueness() {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, BoxStyle::default());
+    let keep = tree.insert(Some(root), BoxStyle::default());
+    let mut job = LayoutReleases::default().into_job(
+        1,
+        1,
+        tree,
+        SolverRegistry::new(|_, _| unreachable!("no solver needed")),
+    );
+    let arena = job.state.arena.clone();
+    job.begin_txn();
+    let burst: Vec<_> = (0..512)
+        .map(|_| {
+            let k = job.txn_insert(Some(root), BoxStyle::default());
+            job.state.caches.cache_for(&arena, k);
+            k
+        })
+        .collect();
+    while !job.commit_txn(&mut Budget::new(32)) {}
+    assert!(job.tree.slot_count() >= 514);
+
+    job.begin_txn();
+    for &key in &burst {
+        job.txn_remove_begin(key);
+        while !job.txn_remove_step() {}
+    }
+    let mut previous = job.tree.slot_count();
+    loop {
+        let done = job.commit_txn(&mut Budget::new(1));
+        let remaining = job.tree.slot_count();
+        assert!(
+            previous - remaining <= 256,
+            "trimmed {} slots in one charge",
+            previous - remaining
+        );
+        previous = remaining;
+        if done {
+            break;
+        }
+    }
+    assert_eq!(job.tree.slot_count(), 2);
+
+    // Re-inserting at previously trimmed indices must not collide with removed NodeKeys,
+    // and rollback after trimming must remain exact.
+    let before = job.state_text();
+    job.begin_txn();
+    let fresh = job.txn_insert(Some(root), BoxStyle::default());
+    assert_eq!(fresh.index, burst[0].index);
+    assert!(fresh.generation > burst[0].generation);
+    assert!(!job.tree.contains(burst[0]));
+    while job.rollback_txn(&mut Budget::new(32)).is_none() {}
+    assert_eq!(job.state_text(), before);
+    assert_eq!(job.tree.children(root), [keep]);
+}
+
+#[test]
+fn refused_burst_keeps_the_committed_free_list() {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, BoxStyle::default());
+    let old = tree.insert(Some(root), BoxStyle::default());
+    let mut job = LayoutReleases::default().into_job(
+        1,
+        1,
+        tree,
+        SolverRegistry::new(|_, _| unreachable!("no solver needed")),
+    );
+    job.begin_txn();
+    job.txn_remove_begin(old);
+    while !job.txn_remove_step() {}
+    while !job.commit_txn(&mut Budget::new(1)) {}
+    let before = job.state_text();
+    let arena = job.state.arena.clone();
+    job.begin_txn();
+    for _ in 0..128 {
+        let key = job.txn_insert(Some(root), BoxStyle::default());
+        job.state.caches.cache_for(&arena, key);
+    }
+    while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+    assert_eq!(job.state_text(), before);
 }

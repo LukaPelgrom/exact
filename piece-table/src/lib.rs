@@ -1,5 +1,5 @@
 //! Source ceilings, including legacy additive rows.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use toml::{Table, Value};
 
 mod revision;
@@ -9,6 +9,16 @@ pub use source::{is_counted, source_lines};
 
 /// Point both the queue and the source census at the same review before a raise.
 pub const SOURCE_REVIEW: &str = "llp/1177.010.000-reviewing-source-growth.principle.md";
+
+/// Whether a repository path equals the prefix or descends from it.
+/// The empty prefix denotes the repository root.
+pub fn under(path: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 type Growth = (i64, String);
 type Rows = BTreeMap<String, Row>;
@@ -35,7 +45,10 @@ impl Row {
         let entries = growth.as_deref().unwrap_or_default();
         if growth.is_some() && base.is_none()
             || entries.iter().any(|(_, reason)| reason.trim().is_empty())
-            || entries.iter().collect::<BTreeSet<_>>().len() != entries.len()
+            || (entries.len() > 1 && {
+                let mut seen = HashSet::with_capacity(entries.len());
+                entries.iter().any(|entry| !seen.insert(entry))
+            })
         {
             return Err(invalid);
         }
@@ -43,7 +56,7 @@ impl Row {
             .map(|b| {
                 let sum = entries
                     .iter()
-                    .fold(i128::from(b), |sum, (n, _)| sum + i128::from(*n));
+                    .fold(i128::from(b), |s, (n, _)| s + i128::from(*n));
                 usize::try_from(sum).map_err(|_| "ceiling sum must fit a nonnegative count")
             })
             .transpose()?;
@@ -76,7 +89,7 @@ fn error(path: &str, reason: &str) -> String {
 }
 
 fn rows(text: &str) -> Result<Rows, String> {
-    let table: Table = toml::from_str(text).map_err(|e: toml::de::Error| {
+    let mut table: Table = toml::from_str(text).map_err(|e: toml::de::Error| {
         let at = e.span().map_or(0, |s| s.start);
         let start = text[..at].rfind("[[piece]]").unwrap_or(0);
         let end = text[at..].find("[[piece]]").map_or(text.len(), |i| at + i);
@@ -89,23 +102,26 @@ fn rows(text: &str) -> Result<Rows, String> {
             .unwrap_or("unknown");
         error(path, &format!("{e}; repair the row before merging"))
     })?;
-    let Some(pieces) = table.get("piece") else {
-        return Ok(Rows::new());
+    let pieces = match table.remove("piece") {
+        None => return Ok(Rows::new()),
+        Some(Value::Array(pieces)) => pieces,
+        Some(_) => return Err(error("unknown", "use [[piece]] rows")),
     };
     let mut result = Rows::new();
-    for piece in pieces
-        .as_array()
-        .ok_or_else(|| error("unknown", "use [[piece]] rows"))?
-    {
-        let path = piece
+    for piece in pieces {
+        let Value::Table(map) = piece else {
+            return Err(error("unknown", "use [[piece]] rows"));
+        };
+        let path = map
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| error("unknown", "name the row's path"))?;
-        let row =
-            Row::parse(piece.as_table().unwrap().clone()).map_err(|reason| error(path, reason))?;
-        if result.insert(path.into(), row).is_some() {
-            return Err(error(path, "duplicate row; keep one row per piece"));
+            .ok_or_else(|| error("unknown", "name the row's path"))?
+            .to_owned();
+        let row = Row::parse(map).map_err(|reason| error(&path, reason))?;
+        if result.contains_key(&path) {
+            return Err(error(&path, "duplicate row; keep one row per piece"));
         }
+        result.insert(path, row);
     }
     Ok(result)
 }
@@ -129,13 +145,10 @@ pub fn ceilings(text: &str) -> Result<BTreeMap<String, usize>, String> {
 pub fn transition(before: &str, after: &str) -> Result<(), String> {
     let new = rows(after)?;
     for (path, a) in rows(before)? {
-        let Some(b) = new
+        if new
             .get(&path)
-            .filter(|b| a.base.is_some() && b.base.is_some())
-        else {
-            continue;
-        };
-        if !a.retains_growth(b) {
+            .is_some_and(|b| a.base.is_some() && b.base.is_some() && !a.retains_growth(b))
+        {
             return Err(growth_error(&path));
         }
     }

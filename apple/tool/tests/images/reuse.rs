@@ -3,6 +3,34 @@ use std::path::Path;
 
 const SWIFT: &[&str] = &["apple/tool/tests/images/ImageReuse.swift"];
 
+fn check_redisplay(
+    device: &mut Simulator,
+    product: &build::Product,
+    server: &network::Server,
+    report: &Path,
+) -> Result<()> {
+    // Removing no-store seeds stale reuse on each side of the response boundary.
+    for (policy, count, color) in [("control", 1, "blue"), ("private", 2, "orange")] {
+        let prefix = format!("/redisplay/{policy}");
+        let base = format!("{}{prefix}", server.base);
+        let row = launch(device, product, report, [&base, policy, "redisplay"])?;
+        let counts = server.counts.lock().unwrap();
+        for mode in ["headers", "body", "late", "visible"] {
+            let gets = counts
+                .get(&format!("{prefix}/{mode}"))
+                .copied()
+                .unwrap_or(0);
+            eprintln!("{policy}/{mode} requests={gets} {}", row[mode]);
+            assert_eq!(gets, count, "{mode}: {row}");
+            assert_eq!(row[mode][color], true, "{mode}: {row}");
+            for cache in ["ram", "disk"] {
+                assert_eq!(row[mode][cache], count == 1, "{mode}: {row}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "reads app files through the UIKit image loader on a simulator"]
 fn image_loader_confines_app_files_and_reads_replacements() -> Result<()> {
@@ -41,6 +69,9 @@ pub(super) fn same_turn(device: &mut Simulator, out: &Path) -> Result<()> {
         let product = loader_product(&out.join(build), development, SWIFT)?;
         device.install(&product)?;
         let report = device.documents(&product)?.join("image-reuse.json");
+        if !development {
+            check_redisplay(device, &product, &server, &report)?;
+        }
         for seed in ["control", "image-cancels-in-turn"] {
             if !development && seed != "control" {
                 continue;
@@ -156,6 +187,7 @@ pub(super) fn check(device: &mut Simulator, out: &Path) -> Result<()> {
             let counts = server.counts.lock().unwrap();
             assert_eq!(counts[&format!("{prefix}/corrupt")], 2);
             assert_eq!(counts[&format!("{prefix}/abort")], 3);
+            assert_eq!(counts[&format!("{prefix}/visible/abort")], 2);
         }
         eprintln!("{build}: corrupt image requested twice; aborted request settled no view");
 
@@ -183,33 +215,24 @@ pub(super) fn check(device: &mut Simulator, out: &Path) -> Result<()> {
             assert!(rows.get("error").is_none(), "{seed}: {rows}");
             let repeats = revisit_counts(&server, &prefix, &rows, development);
             assert_eq!(repeats["fresh-control"], 0);
+            assert_eq!(repeats["fresh"], 0);
             assert_eq!(repeats["expired"], 2, "{seed} escaped: {repeats:?}");
             assert_eq!(repeats["wide"], 16, "{seed} escaped: {repeats:?}");
             eprintln!("{seed} refused: expired images were requested again at both sizes");
 
             let seed = "image-remembers-unaccepted";
-            for (leg, endpoint, diagnostic, expected_requests) in [
-                ("refusal", "corrupt", "refused bytes were reused", 2usize),
-                ("abort", "abort", "a cancelled load settled", 1usize),
-            ] {
+            // A corrupt response leaves no bytes to reuse. A cancelled speculative
+            // load leaves an expired entry that only the seed accepts on retry.
+            for (leg, endpoint) in [("refusal", "corrupt"), ("abort", "abort")] {
                 let prefix = format!("/reuse/development/{seed}/{leg}");
                 let origin = format!("{}{prefix}", server.base);
                 let row = launch(device, &product, &report, [&origin, seed, leg])?;
-                if leg == "abort" {
-                    assert!(row["error"].as_str().unwrap().contains(diagnostic), "{row}");
-                    assert_eq!(
-                        server.counts.lock().unwrap()[&format!("{prefix}/{endpoint}")],
-                        expected_requests
-                    );
-                } else {
-                    // With post-decode disk persistence, corrupt bytes never enter ImageDiskCache,
-                    // so retry always re-fetches even if deliveredInSession was seeded early.
-                    assert_eq!(
-                        server.counts.lock().unwrap()[&format!("{prefix}/{endpoint}")],
-                        expected_requests
-                    );
-                }
-                eprintln!("{seed} checked ({leg}): {diagnostic}");
+                assert!(row.get("error").is_none(), "{seed}/{leg}: {row}");
+                assert_eq!(
+                    server.counts.lock().unwrap()[&format!("{prefix}/{endpoint}")],
+                    2,
+                    "{seed}/{leg}"
+                );
             }
         }
         screen_profiles(device, &product, &server, build)?;
@@ -256,9 +279,7 @@ fn revisit_counts(
         if development {
             assert_eq!(row["returnDecodes"], returning, "{route}: {row}");
         }
-        if leg.starts_with("fresh") {
-            assert!(row["elapsedMs"].as_f64().unwrap() < 1000., "{row}");
-        } else {
+        if matches!(leg, "expired" | "wide") {
             assert!(row["returnAfterMs"].as_f64().unwrap() >= 1400., "{row}");
         }
         (leg, requests.into_iter().map(|n| n - 1).sum())

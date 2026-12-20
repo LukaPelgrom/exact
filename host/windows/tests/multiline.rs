@@ -860,6 +860,66 @@ fn shifted_wraps(hwnd: HWND) -> Result<()> {
 }
 
 #[test]
+#[ignore = "paint wrapped words on an isolated Windows desktop"]
+fn seeded_word_drag_stays_on_the_pointed_row() -> Result<()> {
+    let _desktop = isolated::enter()?;
+    let window = window()?;
+    let hwnd = window.0;
+    show(hwnd)?;
+    let line = Line::new()?;
+    for dpi in [96, 120, 144, 192] {
+        let doc = Document::new(FIELD, 1, "red green WWWWWW blue").unwrap();
+        let store = Store::multiline(hwnd, doc);
+        store.enable_history();
+        let binding = Binding::focus(&store)?;
+        let area = RECT {
+            right: RECTANGLE.left + 100 * dpi as i32 / 96,
+            ..RECTANGLE
+        };
+        line.paint(&store, area, dpi)?;
+        let green = query(&binding, 5)?.0;
+        let next = query(&binding, 10)?.0;
+        let screen = unsafe { binding.context().GetActiveView()?.GetScreenExt()? };
+        let margin = POINT {
+            x: screen.right - 2,
+            y: (green.top + green.bottom) / 2,
+        };
+        assert!(next.top > green.top);
+        let center = |rect: RECT| POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        };
+        store.navigate(Motion::WordAt(center(green)), false)?;
+        assert_eq!(store.selection(), 4..10);
+        line.paint(&store, area, dpi)?;
+        store.navigate(Motion::LineStart, false)?;
+        assert_eq!(store.selection(), 0..0);
+
+        store.navigate(Motion::ScreenPoint(margin), false)?;
+        assert_eq!(store.selection(), 10..10);
+        store.navigate(Motion::WordAt(margin), false)?;
+        assert_eq!(store.selection(), 4..10);
+        store.navigate(Motion::ExtendWord(center(next), [4, 10]), true)?;
+        assert_eq!(store.selection(), 4..17);
+        store.navigate(Motion::ExtendWord(margin, [4, 10]), true)?;
+        assert_eq!(store.selection(), 4..10);
+        store.insert("X")?;
+        assert_eq!(store.value()?, "red XWWWWWW blue");
+        assert!(store.undo()?);
+        assert_eq!(store.selection(), 4..10);
+        line.paint(&store, area, dpi)?;
+        store.navigate(Motion::LineStart, false)?;
+        assert_eq!(store.selection(), 0..0);
+
+        store.navigate(Motion::WordAt(center(next)), false)?;
+        assert_eq!(store.selection(), 10..17);
+        store.navigate(Motion::ExtendWord(margin, [10, 17]), true)?;
+        assert_eq!(store.selection(), 4..17);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "compare range movement on an isolated Windows desktop"]
 fn seeded_line_ranges_follow_the_painted_wraps() -> Result<()> {
     use exact_windows_editor::tsf::SpanUnit;

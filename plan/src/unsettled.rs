@@ -24,6 +24,23 @@ impl Plan {
         (code, owner)
     }
 
+    /// Follow a body consisting of one at-read load without materializing a paged pool.
+    pub fn read_code_at(
+        &self,
+        code: crate::Code,
+    ) -> (crate::CodeSlice<'_>, Option<Option<crate::ArmsId>>) {
+        let mut slice = self.code_at(code);
+        let mut owner = None;
+        for _ in 0..64 {
+            let Some(row) = self.executable_alias(&slice) else {
+                break;
+            };
+            slice = self.code_at(row.body);
+            owner = Some(row.owner);
+        }
+        (slice, owner)
+    }
+
     fn executable_alias(&self, code: &[u8]) -> Option<&DerivesRow> {
         let [op, a, b, c, d, ret] = code else {
             return None;
@@ -86,7 +103,10 @@ impl Plan {
         Some(cut)
     }
 
-    pub(crate) fn validate_unsettled(&self) -> Result<(), PlanError> {
+    pub(crate) fn validate_unsettled_in(
+        &self,
+        code: &mut crate::code_pool::CodeReader<'_>,
+    ) -> Result<(), PlanError> {
         for (i, row) in self.derives.iter().enumerate() {
             if !row.unsettled {
                 if row.owner.is_some() {
@@ -98,33 +118,22 @@ impl Plan {
                 }
                 continue;
             }
-            let mut reader = crate::bytes::Reader::new(self.code(row.body));
+            let bytes = code.get(row.body).expect("validated derive range");
+            let mut reader = crate::bytes::Reader::new(&bytes);
             while !reader.is_empty() {
                 let op = Opcode::from_wire(reader.u8()?).expect("validated opcode");
-                for operand in op.operands() {
-                    match operand {
-                        Operand::U8 | Operand::Enum(_) => {
-                            reader.u8()?;
-                        }
-                        Operand::U16 => {
-                            reader.u16()?;
-                        }
-                        Operand::U32 | Operand::Str | Operand::Idx(_) => {
-                            let n = reader.u32()?;
-                            if op == Opcode::LoadDerive
-                                && self.unsettled_body(n).is_some()
-                                && n as usize >= i
-                            {
-                                return Err(PlanError::DeriveOrder {
-                                    row: i as u32,
-                                    dependency: n,
-                                });
-                            }
-                        }
-                        Operand::F64 => {
-                            reader.f64()?;
-                        }
+                if op == Opcode::LoadDerive {
+                    let n = reader.u32()?;
+                    if self.unsettled_body(n).is_some() && n as usize >= i {
+                        return Err(PlanError::DeriveOrder {
+                            row: i as u32,
+                            dependency: n,
+                        });
                     }
+                    continue;
+                }
+                for operand in op.operands() {
+                    reader.bytes(operand_width(operand))?;
                 }
             }
         }
@@ -132,56 +141,79 @@ impl Plan {
     }
 }
 
-/// Whether `code` is a literal — pushes of values and `Return`, nothing
-/// read — so a binding can be told from an expression without running it
-/// (LLP 1035.002 D5: a row bound by an expression is `dynamic`). Malformed
-/// code is not a literal.
+#[inline]
+fn operand_width(operand: &Operand) -> usize {
+    match operand {
+        Operand::U8 | Operand::Enum(_) => 1,
+        Operand::U16 => 2,
+        Operand::U32 | Operand::Str | Operand::Idx(_) => 4,
+        Operand::F64 => 8,
+    }
+}
+
+// Stop before the first derive so a straight-line literal needs no work stack.
+#[inline]
+fn skip_literals(mut code: &[u8]) -> Option<&[u8]> {
+    while let Some((&byte, tail)) = code.split_first() {
+        let op = Opcode::from_wire(byte)?;
+        match op {
+            Opcode::LoadDerive => break,
+            Opcode::Number
+            | Opcode::Bool
+            | Opcode::Str
+            | Opcode::None
+            | Opcode::Unit
+            | Opcode::Some
+            | Opcode::Return => {}
+            _ => return None,
+        }
+        code = match op.operands() {
+            [] => tail,
+            [operand] => tail.get(operand_width(operand)..)?,
+            _ => return None,
+        };
+    }
+    Some(code)
+}
+
+/// Whether the body only pushes literals, including through at-read derives
+/// (LLP 1035.002 D5). Truncated operands and unknown opcodes fail this check.
+#[inline]
 pub fn is_literal(plan: &Plan, code: &[u8]) -> bool {
-    let mut bodies = alloc::vec![code];
-    let mut seen = alloc::collections::BTreeSet::new();
-    while let Some(body) = bodies.pop() {
-        let mut r = crate::bytes::Reader::new(body);
-        while !r.is_empty() {
-            let Some(op) = r.u8().ok().and_then(Opcode::from_wire) else {
+    skip_literals(code).is_some_and(|tail| tail.is_empty() || is_literal_with_derives(plan, tail))
+}
+
+#[cold]
+fn is_literal_with_derives(plan: &Plan, first: &[u8]) -> bool {
+    let mut bodies = crate::bytes::SmallStack::<crate::Code, 8>::default();
+    let mut seen = crate::bytes::SmallSet::<u32, 8>::default();
+    let mut body = crate::CodeSlice::borrowed(first);
+    loop {
+        let mut tail = &body[..];
+        loop {
+            let Some(rest) = skip_literals(tail) else {
                 return false;
             };
-            let mut first = 0u64;
-            for (i, operand) in op.operands().iter().enumerate() {
-                let value = match operand {
-                    Operand::U8 | Operand::Enum(_) => r.u8().ok().map(u64::from),
-                    Operand::U16 => r.u16().ok().map(u64::from),
-                    Operand::U32 | Operand::Str | Operand::Idx(_) => r.u32().ok().map(u64::from),
-                    Operand::F64 => r.f64().ok().map(|_| 0),
-                };
-                let Some(value) = value else {
-                    return false;
-                };
-                if i == 0 {
-                    first = value;
-                }
+            if rest.is_empty() {
+                break;
             }
-            if op == Opcode::LoadDerive {
-                let Some(row) = plan.unsettled_body(first as u32) else {
-                    return false;
-                };
-                if seen.insert(first) {
-                    bodies.push(plan.code(row.body));
-                }
-            } else if !matches!(
-                op,
-                Opcode::Number
-                    | Opcode::Bool
-                    | Opcode::Str
-                    | Opcode::None
-                    | Opcode::Unit
-                    | Opcode::Some
-                    | Opcode::Return
-            ) {
+            let [_, a, b, c, d, next @ ..] = rest else {
                 return false;
+            };
+            let id = u32::from_le_bytes([*a, *b, *c, *d]);
+            let Some(row) = plan.unsettled_body(id) else {
+                return false;
+            };
+            if seen.insert(id) {
+                bodies.push(row.body);
             }
+            tail = next;
         }
+        let Some(next) = bodies.pop() else {
+            return true;
+        };
+        body = plan.code_at(next);
     }
-    true
 }
 
 #[cfg(test)]

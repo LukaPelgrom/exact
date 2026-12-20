@@ -1,4 +1,5 @@
 use exact_diag::{Applicability, Class, Diagnostic, Fix, Id, Severity};
+use std::borrow::Cow;
 
 // These rows await admission to the shared diagnostic catalogue (LLP 1172.025 A5).
 pub(crate) const STATIC: Id = Id {
@@ -12,6 +13,12 @@ pub(crate) const REGION_FALLBACK: Id = Id {
     class: Class::Finding,
     severity: Severity::Warning,
     title: "The full route session is published",
+};
+pub(crate) const SHARE_TARGET: Id = Id {
+    name: "web.share-target-get",
+    class: Class::Finding,
+    severity: Severity::Warning,
+    title: "The web share target accepts text fields over GET",
 };
 pub(crate) const REPEATED: Id = Id {
     name: "web.repeated-active-site",
@@ -70,10 +77,19 @@ pub(crate) fn compiler_refusal(
     error: contract::CompileError,
     entry: &std::path::Path,
     app: &std::path::Path,
+    session: Option<&contract::CompileSession>,
 ) -> Diagnostic {
+    if error.id == "target-account-unsupported" {
+        for fix in [contract::WEB_FIX, contract::WEB_PATHS] {
+            if let Some(message) = error.message.strip_suffix(&format!(". {fix}")) {
+                return refusal(STATIC, message, fix);
+            }
+        }
+        return refusal(STATIC, &error.message, contract::WEB_FIX);
+    }
     let file = error.file.as_deref().unwrap_or(entry);
     let name = file.strip_prefix(app).unwrap_or(file).to_string_lossy();
-    if error.pass == "app" {
+    if error.pass == "app" && error.id != "app-auth-required" {
         let (pointer, remedy) = error
             .message
             .strip_prefix('/')
@@ -88,27 +104,35 @@ pub(crate) fn compiler_refusal(
         diagnostic.range = Some(exact_diag::Range::in_text(name, &text, 0, text.len()));
         return diagnostic;
     }
-    let mut diagnostic = refusal(
-        INPUT,
-        error.message,
-        "Repair the Contract source at the compiler's range",
-    );
-    if error.id == "contract-module-target-unsupported" {
-        diagnostic.id = error.id;
-    }
-    if let Ok(text) = std::fs::read_to_string(file) {
-        let start = text
-            .split_inclusive('\n')
-            .take(error.span.line.saturating_sub(1) as usize)
-            .map(str::len)
-            .sum::<usize>();
-        diagnostic.range = Some(exact_diag::Range::in_text(
-            name,
-            &text,
-            start + error.span.col.saturating_sub(1) as usize,
-            start + error.span.end_col.saturating_sub(1) as usize,
-        ));
-    }
+    let mut diagnostic = match error.id.as_str() {
+        "target-secret-header" => refusal(
+            STATIC,
+            error.message,
+            "Let the same-origin backend add the header",
+        ),
+        "app-auth-required" => crate::admission::account_refusal(
+            error.auth_required_construct().unwrap_or(&error.message),
+            None,
+        ),
+        "contract-module-target-unsupported" => {
+            let mut diagnostic = refusal(INPUT, &error.message, &error.message);
+            diagnostic.id = error.id;
+            diagnostic
+        }
+        _ => refusal(
+            INPUT,
+            error.message,
+            "Repair the Contract source at the compiler's range",
+        ),
+    };
+    let text = session
+        .and_then(|session| session.contract_overlay(file))
+        .map(Cow::Borrowed)
+        .or_else(|| std::fs::read_to_string(file).ok().map(Cow::Owned));
+    diagnostic.range = text.and_then(|text| {
+        let (start, end) = contract::edits::span_byte_range(&text, error.span)?;
+        Some(exact_diag::Range::in_text(name, &text, start, end))
+    });
     diagnostic
 }
 

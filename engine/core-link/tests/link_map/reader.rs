@@ -10,7 +10,8 @@ pub(super) struct Map {
 }
 
 pub(super) struct Section {
-    /// The symbol's leading path, or the object's crate for an unnamed section.
+    /// The symbol's leading path. Unnamed sections use the object's crate
+    /// except for unwind records that cover only shared allocator code.
     pub(super) path: Vec<String>,
     /// The crate whose object holds the section.
     pub(super) object: String,
@@ -36,9 +37,7 @@ impl Section {
         let name = self.name.split(".llvm.").next().unwrap_or(&self.name);
         name.strip_suffix(&id).unwrap_or(name).contains(&id)
     }
-}
 
-impl Section {
     /// Whether the symbol names an item called `id`: a v0 name spells an identifier as
     /// its length and its bytes, after a tag letter or an underscore, never a digit.
     pub(super) fn names_item(&self, id: &str) -> bool {
@@ -51,6 +50,19 @@ impl Section {
 }
 
 impl Map {
+    fn keep(&mut self, object: String, name: &str, symbol: Option<&str>, size: u64) {
+        let path = symbol
+            .and_then(symbol_path)
+            .unwrap_or_else(|| vec![object.clone()]);
+        self.total += size;
+        self.sections.push(Section {
+            path,
+            object,
+            name: name.into(),
+            size,
+        });
+    }
+
     pub(super) fn family(&self, path: &[&str]) -> u64 {
         self.held(path).map(|s| s.size).sum()
     }
@@ -81,6 +93,8 @@ pub(super) fn read_map(text: &str) -> Map {
     );
     let mut map = Map::default();
     let mut allocated = false;
+    let mut shared_alloc = BTreeMap::new();
+    let mut frames = Vec::new();
     for line in lines {
         let Some(rest) = line.get(49..) else { continue };
         let mut fields = line[..49].split_whitespace();
@@ -106,18 +120,23 @@ pub(super) fn read_map(text: &str) -> Map {
         let (file, section) = input
             .rsplit_once(":(")
             .map_or((input, ""), |(f, s)| (f, s.trim_end_matches(')')));
-        let object = object_crate(file);
-        let path = section
-            .find("._R")
-            .and_then(|at| symbol_path(&section[at + 3..]))
-            .unwrap_or_else(|| vec![object.clone()]);
-        map.total += size;
-        map.sections.push(Section {
-            path,
-            object,
-            name: section.to_owned(),
-            size,
-        });
+        let i = map.sections.len();
+        let symbol = section.split_once("._R").map(|(_, s)| s);
+        map.keep(object_crate(file), section, symbol, size);
+        if section.starts_with(".eh_frame+") {
+            frames.push((file, i));
+        } else {
+            let s = &map.sections[i];
+            *shared_alloc.entry(file).or_insert(true) &=
+                section.starts_with(".text.") && s.of(&["alloc"]) && !s.of(&[&s.object]);
+        }
+    }
+    // lld lists unwind records separately. When the entire object contributes
+    // only shared allocator code, those records belong to the same code.
+    for (file, i) in frames {
+        if shared_alloc.get(file) == Some(&true) {
+            map.sections[i].path = vec!["alloc".into()];
+        }
     }
     map
 }
@@ -150,18 +169,7 @@ fn read_object_map(text: &str) -> Map {
                 .and_then(|s| s.strip_prefix("0x"))
                 .and_then(|s| u64::from_str_radix(s, 16).ok())
                 .expect("symbol size");
-            let object = objects[index].clone();
-            let path = name
-                .strip_prefix("__R")
-                .and_then(symbol_path)
-                .unwrap_or_else(|| vec![object.clone()]);
-            map.total += size;
-            map.sections.push(Section {
-                path,
-                object,
-                name: name.to_owned(),
-                size,
-            });
+            map.keep(objects[index].clone(), name, name.strip_prefix("__R"), size);
         }
     }
     assert!(map.total > 0, "no kept symbols");
@@ -264,45 +272,54 @@ fn the_map_reader_names_crates_and_modules() {
     // to `alloc::rc` and not to the columns' family.
     let erased = "NvMs6_NtCs6SjEax68zxx_5alloc2rcINtB5_2RcDNtNtNtCslXmIYPpdu2g_10exact_core11scene_delta7columns3SetEL_E9drop_slowBK_";
     assert_eq!(symbol_path(erased).unwrap(), ["alloc", "rc"]);
-    // A shared instance a crate emitted over no item of its own is not its family's, and
-    // one over its own item is.
-    let section = |name: &str| Section {
-        path: symbol_path(name).unwrap(),
-        object: "exact_route".into(),
-        name: format!("__R{name}"),
-        size: 1,
-    };
+    // Only object 0 has exclusively shared allocator text. Objects 1 and 3
+    // mix sections in opposite orders. Object 2 has only an unwind record.
     let shared =
         "NvMs3_NtCs6SjEax68zxx_5alloc7raw_vecINtB5_6RawVecjE8grow_oneCs4oJygdwv3t_11exact_route";
-    assert!(!section(shared).of(&["exact_route"]));
     let own = "NvMs3_NtCs6SjEax68zxx_5alloc7raw_vecINtB5_6RawVecNtNtCs4oJygdwv3t_11exact_route5visit5VisitE8grow_oneBQ_";
-    assert!(section(own).of(&["exact_route"]));
-    assert_eq!(
-        object_crate("/t/x-1.exact_runner-2.exact_runner.3-cgu.0.rcgu.o.rcgu.o"),
-        "exact_runner"
-    );
     let line = |indent: &str, text: &str| {
         format!(
             "{:>16} {:>16} {:>8} {:>5} {indent}{text}",
             "1000", "1000", "20", "16"
         )
     };
-    let text = [
-        "             VMA              LMA     Size Align Out     In      Symbol".to_owned(),
-        line("", ".text"),
+    let route = |unit, section: &str| {
         line(
             "        ",
-            "/t/x-1.exact_core-2.exact_core.3-cgu.0.rcgu.o:(.text._RNvCs1_10exact_core4boot)",
-        ),
-        line("                ", "_RNvCs1_10exact_core4boot"),
-        line(
-            "        ",
-            "/t/x-1.exact_color-2.exact_color.3-cgu.0.rcgu.o:(.rodata..Lanon.1)",
-        ),
-    ]
-    .join("\n");
-    let map = read_map(&text);
-    assert_eq!(map.total, 64);
-    assert_eq!(map.family(&["exact_core"]), 32);
+            &format!("/t/x-1.exact_route-2.exact_route.3-cgu.{unit}.rcgu.o.rcgu.o:({section})"),
+        )
+    };
+    let map = read_map(
+        &[
+            "             VMA              LMA     Size Align Out     In      Symbol".into(),
+            line("", ".eh_frame"),
+            route(0, ".eh_frame+0x18"),
+            route(1, ".eh_frame+0x18"),
+            route(2, ".eh_frame+0x18"),
+            route(3, ".eh_frame+0x18"),
+            line("", ".text"),
+            route(0, &format!(".text._R{shared}")),
+            route(1, &format!(".text._R{own}")),
+            route(1, &format!(".text._R{shared}")),
+            route(3, &format!(".text._R{shared}")),
+            line(
+                "        ",
+                "/t/x-1.exact_core-2.exact_core.3-cgu.0.rcgu.o:(.text._RNvCs1_10exact_core4boot)",
+            ),
+            line("                ", "_RNvCs1_10exact_core4boot"),
+            line("", ".rodata"),
+            route(3, &format!(".rodata._R{shared}")),
+            line(
+                "        ",
+                "/t/libexact_color-2.rlib(member.o):(.rodata..Lanon.1)",
+            ),
+        ]
+        .join("\n"),
+    );
+    assert_eq!(map.total, 11 * 32);
+    assert_eq!(map.family(&["exact_core", "boot"]), 32);
+    assert_eq!(map.by_crate()["exact_route"], 9 * 32);
+    assert_eq!(map.family(&["exact_route"]), 4 * 32);
+    assert_eq!(map.family(&["alloc"]), 6 * 32);
     assert_eq!(map.family(&["exact_color"]), 32);
 }

@@ -28,10 +28,8 @@ extension SessionView {
       field.tag == Int(id), field.textInputIsEnabled, field.window === window,
       field.canBecomeFirstResponder
     else { return false }
-    var ancestor: UIView? = field
-    while let view = ancestor, !view.isHidden, view.isUserInteractionEnabled {
-      ancestor = view.superview
-    }
-    return ancestor == nil && (field.isFirstResponder || field.becomeFirstResponder())
+    let hierarchy = sequence(first: field as UIView, next: \.superview)
+    return hierarchy.allSatisfy { !$0.isHidden && $0.isUserInteractionEnabled }
+      && (field.isFirstResponder || field.becomeFirstResponder())
   }
 }

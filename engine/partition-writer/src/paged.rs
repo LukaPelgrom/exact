@@ -89,16 +89,12 @@ impl<'a, D: StoreDirectory> PagedWriter<'a, D> {
         )
         .map_err(crate::served::open_error)?;
         let path = absolute_path(path)?;
-        let opened = open_next_checked(&directory, &path, |store| {
+        let (handle, epoch, prepared) = open_next_checked(&directory, &path, |store| {
             admitted
                 .prepare_open(store)
                 .map(|prepared| (prepared, OpenDecision::Accept))
                 .map_err(crate::served::open_error)
-        });
-        let (handle, epoch, prepared) = match opened {
-            Ok(opened) => opened,
-            Err(why) => return Err(why),
-        };
+        })?;
         let pages = prepared.attach(handle);
         Ok(Self {
             directory,
@@ -244,7 +240,7 @@ impl<D: StoreDirectory> PagedWriter<'_, D> {
     pub fn answer(&mut self, op: CollectionOp) -> CollectionReply {
         let port = |why: PageRefusal| match why {
             PageRefusal::Writer(Refused::Origin(why) | Refused::Partition(why)) => why,
-            PageRefusal::Store(why) if lost_authority(&PageRefusal::Store(why.clone())) => {
+            PageRefusal::Store(ref why) if store_lost_authority(why) => {
                 OriginRefusal::RecoveryRequired
             }
             _ => OriginRefusal::Store(exact_collection_api::origin::StoreWhy::ReopenStore),
@@ -281,9 +277,7 @@ impl<D: StoreDirectory> PagedWriter<'_, D> {
             CollectionOp::CommitPage(page) => {
                 let answer = self.post_page(*page).map_err(|why| match why {
                     PageRefusal::DifferentRows => PageRefused::DifferentRows,
-                    PageRefusal::Store(why)
-                        if !lost_authority(&PageRefusal::Store(why.clone())) =>
-                    {
+                    PageRefusal::Store(why) if !store_lost_authority(&why) => {
                         PageRefused::Replace(ReplaceRefusal::Store(why))
                     }
                     why => PageRefused::Replace(ReplaceRefusal::Port(port(why))),
@@ -305,11 +299,15 @@ impl<D: StoreDirectory> PagedWriter<'_, D> {
     }
 }
 
-fn lost_authority(why: &PageRefusal) -> bool {
+fn store_lost_authority(why: &Refusal) -> bool {
     matches!(
         why,
-        PageRefusal::Store(Refusal::HostFailure | Refusal::LostAuthority | Refusal::LostReply)
+        Refusal::HostFailure | Refusal::LostAuthority | Refusal::LostReply
     )
+}
+
+fn lost_authority(why: &PageRefusal) -> bool {
+    matches!(why, PageRefusal::Store(why) if store_lost_authority(why))
 }
 
 fn head(seq: u64) -> OriginHead {

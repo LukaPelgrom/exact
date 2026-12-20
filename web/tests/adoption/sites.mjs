@@ -27,6 +27,9 @@ const viewport = routed.replace('component App:', 'type Window = { width: number
 const resource = routed.replace('component App:', read + 'component App:')
   .replace('  state limit', '  resource rows = read(0) as shape number[] else empty()\n  state limit')
   .replace('      text delayed', '      text `${rows.length}` testId="rows"\n      text delayed');
+// The route gate keeps the launch separate. Request rendering keeps activation inline in both modes.
+const gated = resource.replace('tab start "/"', 'tab start "/" render=request')
+  .replace('read(0) as shape', 'read(0) when top(nav).name == "start" as shape');
 export const kinds = {plain, routed, split: request, deferred, resource};
 
 export function publications(shapes, referencePublisher) {
@@ -52,7 +55,7 @@ export function publications(shapes, referencePublisher) {
       [kind+"-buttons",source.split("\n").filter(line=>!line.trimStart().startsWith("input ")).join("\n")]));
     const pressAndFocus = source => source.replace('button press=revise testId', 'button press=revise focus=reject testId');
     const listeners = {buttonListeners:pressAndFocus(buttons['routed-buttons']), mixedListeners:pressAndFocus(routed)};
-    for (const [kind, source] of Object.entries(shapes ?? {...kinds, ...buttons, ...listeners, literalMode, feed, members, group, unread, viewport, ordered, retained})) {
+    for (const [kind, source] of Object.entries(shapes ?? {...kinds, ...buttons, ...listeners, gated, literalMode, feed, members, group, unread, viewport, ordered, retained})) {
       const app = join(work, kind);
       mkdirSync(app);
       writeFileSync(join(app, 'app.json'), '{"name":"Early controls","app":{"name":"Early controls","id":"dev.exact.early"}}');
@@ -94,6 +97,14 @@ export function regionScripts(dir, mutate) {
   return {seal, chunk};
 }
 
+// Constant requests can share the activation script. An import map can follow it.
+export function activationScript(html, path = '/') {
+  const start = Math.max(html.lastIndexOf('<script>'), html.lastIndexOf('<script data-exact-route-requests>'));
+  const end = html.indexOf('</script>', start);
+  if (start < 0 || end < 0) throw Error('No activation script on ' + path);
+  return {start, bodyStart: html.indexOf('>', start) + 1, end};
+}
+
 // Hold the actual bytes on the wire. The original inline script still executes in its document.
 export function site(dir, moment, mutate = s => s, policy = false) {
   const {seal,chunk} = regionScripts(dir, mutate);
@@ -127,37 +138,30 @@ export function site(dir, moment, mutate = s => s, policy = false) {
     if (!['/', '/home', '/away', '/detail'].includes(path)) return new Response(null, {status:404});
     const file = path === '/' ? 'index.html' :
       documentFor(await Bun.file(join(dir,'routes.json')).json(), path).document;
-    let html = seal(mutate((await Bun.file(join(dir,file)).text()).replaceAll('https://rows.example', server.url.origin)));
-    let at = html.lastIndexOf('<script>');
-    if(moment==='back-image'){
-      const tag='<img src="/eager.png" alt="">';
-      html=html.slice(0,at)+tag+html.slice(at);
-      at+=tag.length;
-    }
-    if (at < 0) throw Error('No activation script on ' + path);
+    const html = seal(mutate((await Bun.file(join(dir,file)).text()).replaceAll('https://rows.example', server.url.origin)));
+    const {start, bodyStart, end} = activationScript(html, path);
+    const before = html.slice(0, start) + (moment === 'back-image' ? '<img src="/eager.png" alt="">' : '');
     scripts++;
     const headers = {'content-type':'text/html'};
     if (moment?.startsWith('back')) headers['cache-control'] = 'no-store';
     if (policy) headers['content-security-policy'] = "script-src-attr 'none'";
-    if (!(moment === 'script' && scripts === 1 || moment?.startsWith('back') && scripts === 2)) return new Response(html, {headers});
+    if (!(moment === 'script' && scripts === 1 || moment?.startsWith('back') && scripts === 2)) return new Response(before + html.slice(start), {headers});
     if(moment==='back-loaded'){
       // Complete parsing and native restoration before the test attaches the saved script.
-      const end=html.indexOf('</script>',at);
-      activation=html.slice(at+'<script>'.length,end);
+      activation = html.slice(bodyStart, end);
       requested.resolve();
-      return new Response(html.slice(0,at)+'<script type="text/plain" id="activation"></script>'+html.slice(end+'</script>'.length),{headers});
+      return new Response(before+'<script type="text/plain" id="activation"></script>'+html.slice(end+'</script>'.length),{headers});
     }
     return new Response(new ReadableStream({async start(body) {
       const bytes = new TextEncoder();
-      body.enqueue(bytes.encode(html.slice(0, at)));
+      body.enqueue(bytes.encode(before));
       requested.resolve();
       await reply.promise;
       if(moment==='back-stream'||moment==='back-image'){
-        const end=html.lastIndexOf('</script>');
-        body.enqueue(bytes.encode(html.slice(at,end)+'\n;window.scriptArrived=true;window.onScriptArrival?.();</script>'));
+        body.enqueue(bytes.encode(html.slice(start,end)+'\n;window.scriptArrived=true;window.onScriptArrival?.();</script>'));
         await eof.promise;
         body.enqueue(bytes.encode(html.slice(end+'</script>'.length)));
-      }else body.enqueue(bytes.encode(html.slice(at)));
+      }else body.enqueue(bytes.encode(html.slice(start)));
       body.close();
     }}), {headers});
   }});

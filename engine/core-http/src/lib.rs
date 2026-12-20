@@ -9,6 +9,7 @@ pub use json::Json as Tokens;
 mod matching;
 use alloc::{vec, vec::Vec};
 use exact_core::{
+    codec::WireKind,
     keyed::{KeyedCollection, KeyedEdit, KeyedReceipt, Scalar},
     CoreFault,
 };
@@ -43,9 +44,7 @@ impl IngestionCounters {
                 + self.key_operations
         }
         #[cfg(not(debug_assertions))]
-        {
-            0
-        }
+        0
     }
 }
 pub struct StreamingJsonDecoder<'a> {
@@ -73,22 +72,19 @@ impl<'a> StreamingJsonDecoder<'a> {
         body: &[u8],
     ) -> Result<IngestionCounters, exact_core::CoreVerdict> {
         use exact_core::door::{CapabilityClass, Completion};
-        session.deliver(
-            cap,
-            Completion {
-                class: CapabilityClass::Resource,
-                seq: None,
-            },
-            |turn| {
-                let old = turn
-                    .collection(base.parent)
-                    .filter(|c| c.base() == base)
-                    .ok_or(CoreFault::StaleBase)?;
-                let (receipt, counts) = self.decode(body, old)?;
-                turn.apply_keyed(receipt)?;
-                Ok(counts)
-            },
-        )
+        let comp = Completion {
+            class: CapabilityClass::Resource,
+            seq: None,
+        };
+        session.deliver(cap, comp, |turn| {
+            let old = turn
+                .collection(base.parent)
+                .filter(|c| c.base() == base)
+                .ok_or(CoreFault::StaleBase)?;
+            let (receipt, counts) = self.decode(body, old)?;
+            turn.apply_keyed(receipt)?;
+            Ok(counts)
+        })
     }
     pub fn decode(
         &self,
@@ -148,11 +144,7 @@ impl<'a> StreamingJsonDecoder<'a> {
     ) -> Result<(Json<I>, usize), CoreFault> {
         let schema = old.schema();
         if self.names.len() != schema.desc.fields.len()
-            || self
-                .names
-                .iter()
-                .enumerate()
-                .any(|(i, n)| self.names[..i].contains(n))
+            || (0..self.names.len()).any(|i| self.names[..i].contains(&self.names[i]))
         {
             return Err(CoreFault::InvalidPlan);
         }
@@ -161,16 +153,17 @@ impl<'a> StreamingJsonDecoder<'a> {
             .desc
             .fields
             .iter()
-            .filter(|field| field.wire_kind == exact_core::codec::WireKind::Utf8)
-            .map(|field| field.max_len as usize)
+            .filter(|f| f.wire_kind == WireKind::Utf8)
+            .map(|f| f.max_len as usize)
             .max()
             .unwrap_or(0);
         // A decoded byte can take six input bytes when written as a Unicode escape.
         let token_limit = name_limit
             .max(string_limit)
             .saturating_mul(6)
-            .saturating_add(2);
-        let token_limit = token_limit.max(64).max(self.fallback_budget);
+            .saturating_add(2)
+            .max(64)
+            .max(self.fallback_budget);
         Ok((Json::new(bytes, token_limit), name_limit))
     }
 
@@ -183,29 +176,42 @@ impl<'a> StreamingJsonDecoder<'a> {
     ) -> Result<IngestionCounters, CoreFault> {
         let schema = old.schema();
         #[cfg(debug_assertions)]
-        let steps = old.order().counters().tree_steps;
-        #[cfg(debug_assertions)]
-        let keys = old.key_operations();
+        let (steps, keys) = (old.order().counters().tree_steps, old.key_operations());
         let mut m = matching::Matcher::new(old, self.fallback_budget);
         let mut inserts = Vec::new();
         let mut at = 0u32;
         json.expect(b'[')?;
         if !json.take(b']') {
+            let mut scratch = vec![(Scalar::Null, 0u64); self.names.len()];
+            let take = |s: &mut [(Scalar, u64)]| -> Vec<Scalar> {
+                s.iter_mut()
+                    .map(|(v, _)| core::mem::replace(v, Scalar::Null))
+                    .collect()
+            };
             loop {
                 json.expect(b'{')?;
-                let mut fields = vec![None; self.names.len()];
+                let (mut filled, stamp) = (0usize, u64::from(at) + 1);
                 if !json.take(b'}') {
                     loop {
                         let field = json.name(self.names, name_limit)?;
                         json.expect(b':')?;
                         if let Some(i) = field {
                             let desc = &schema.desc.fields[i];
-                            let value = json.value(desc.wire_kind, desc.max_len)?;
-                            if value.with_bytes(|b| b.len() > desc.max_len as usize)
-                                || fields[i].replace(value).is_some()
+                            let (slot, seen) = &mut scratch[i];
+                            if let (WireKind::Utf8, Scalar::Utf8(out)) =
+                                (desc.wire_kind, &mut *slot)
+                            {
+                                out.clear();
+                                json.string_into(desc.max_len as usize, out)?;
+                            } else {
+                                *slot = json.value(desc.wire_kind, desc.max_len)?;
+                            }
+                            if slot.with_bytes(|b| b.len() > desc.max_len as usize)
+                                || core::mem::replace(seen, stamp) == stamp
                             {
                                 return Err(CoreFault::MalformedRecord);
                             }
+                            filled += 1;
                             #[cfg(debug_assertions)]
                             {
                                 m.counts.fields += 1;
@@ -219,17 +225,17 @@ impl<'a> StreamingJsonDecoder<'a> {
                         json.expect(b',')?;
                     }
                 }
-                let fields = fields
-                    .into_iter()
-                    .collect::<Option<Vec<Scalar>>>()
-                    .ok_or(CoreFault::MalformedRecord)?;
-                if let Some(id) = m.resolve(&fields[schema.key_field], &mut sink)? {
+                if filled != self.names.len() {
+                    return Err(CoreFault::MalformedRecord);
+                }
+                let key = &scratch[schema.key_field].0;
+                if let Some(id) = m.resolve(key, &mut sink)? {
                     let row = old.row(id).ok_or(CoreFault::StaleBase)?;
                     #[cfg(debug_assertions)]
                     {
                         m.counts.old_rows += 1;
                     }
-                    let equal = row.fields().iter().zip(&fields).all(|(a, b)| {
+                    let equal = row.fields().iter().zip(&scratch).all(|(a, (b, _))| {
                         #[cfg(debug_assertions)]
                         {
                             m.counts.comparisons += 1;
@@ -237,9 +243,11 @@ impl<'a> StreamingJsonDecoder<'a> {
                         a == b
                     });
                     if !equal {
+                        let fields = take(&mut scratch);
                         sink(KeyedEdit::Update { id, fields })?
                     }
                 } else {
+                    let fields = take(&mut scratch);
                     inserts.try_reserve(1)?;
                     inserts.push(KeyedEdit::Insert { at, fields })
                 }

@@ -173,4 +173,15 @@ fn execution_preserves_source_error_code_across_stateless_reply() {
             other => panic!("{source}: expected Called(Err), got {other:?}"),
         }
     }
+    assert!(execution.wire_buf.capacity() > 0);
+    let oversized = Asked {
+        key: 5,
+        source: "plainError".into(),
+        args: vec![0; MAX_RETAINED_WIRE_BUF],
+    };
+    assert!(matches!(
+        execution.run(&oversized, &options),
+        Reply::Called(Err(_))
+    ));
+    assert!(execution.wire_buf.capacity() <= MAX_RETAINED_WIRE_BUF);
 }

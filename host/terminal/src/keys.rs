@@ -47,6 +47,10 @@ impl Key {
             "End" => Key::Named("End"),
             "PageUp" => Key::Named("PageUp"),
             "PageDown" => Key::Named("PageDown"),
+            "F1" => Key::Named("F1"),
+            "F2" => Key::Named("F2"),
+            "F3" => Key::Named("F3"),
+            "F4" => Key::Named("F4"),
             "Space" => Key::Char(' '),
             s => {
                 if let Some(rest) = s
@@ -281,6 +285,70 @@ fn format_modified(base: &str, mods: u16) -> Key {
     Key::Chord(parts.join("+"))
 }
 
+// SS3 and CSI share these final bytes. R also ends a CSI cursor position report.
+fn letter_key(action: char) -> Option<&'static str> {
+    match action {
+        'A' => Some("ArrowUp"),
+        'B' => Some("ArrowDown"),
+        'C' => Some("ArrowRight"),
+        'D' => Some("ArrowLeft"),
+        'H' => Some("Home"),
+        'F' => Some("End"),
+        'P' => Some("F1"),
+        'Q' => Some("F2"),
+        'S' => Some("F4"),
+        _ => None,
+    }
+}
+
+fn csi_key(intermediates: &[u8], action: char, params: &[u16]) -> Option<Key> {
+    let mods = params.get(1).copied().unwrap_or(1);
+    let mut utf8 = [0; 4];
+    let base: &str = match (intermediates, action, params) {
+        // The kitty private-use key numbers apply only to CSI u.
+        // Some terminals report a typing keypad key this way too.
+        (b"", 'u', [code @ 57399..=57413, ..]) => {
+            &"0123456789./*-+"[usize::from(code - 57399)..][..1]
+        }
+        (b"", 'u', [57415, ..]) => "=",
+        (b"", 'u', [57416, ..]) => ",",
+        (b"", 'u', [57414, ..]) => "Enter",
+        (b"", 'u', [57417, ..]) => "ArrowLeft",
+        (b"", 'u', [57418, ..]) => "ArrowRight",
+        (b"", 'u', [57419, ..]) => "ArrowUp",
+        (b"", 'u', [57420, ..]) => "ArrowDown",
+        (b"", 'u', [57421, ..]) => "PageUp",
+        (b"", 'u', [57422, ..]) => "PageDown",
+        (b"", 'u', [57423, ..]) => "Home",
+        (b"", 'u', [57424, ..]) => "End",
+        (b"", 'u', [57426, ..]) => "Delete",
+        (b"", 'u', [57344..=63743, ..]) => return None,
+        // xterm modifyOtherKeys carries the character code in the third parameter.
+        (b"", 'u', [code, ..]) | (b"", '~', [27, _, code, ..]) => match *code {
+            13 => "Enter",
+            9 => "Tab",
+            27 => "Escape",
+            127 => "Backspace",
+            32 => "Space",
+            c => char::from_u32(u32::from(c))?.encode_utf8(&mut utf8),
+        },
+        (_, '~', [1 | 7, ..]) => "Home",
+        (_, '~', [3, ..]) => "Delete",
+        (_, '~', [4 | 8, ..]) => "End",
+        (_, '~', [5, ..]) => "PageUp",
+        (_, '~', [6, ..]) => "PageDown",
+        (b"", '~', [11, ..]) => "F1",
+        (b"", '~', [12, ..]) => "F2",
+        (b"", '~', [13, ..]) => "F3",
+        (b"", '~', [14, ..]) => "F4",
+        (_, 'Z', _) => return Some(Key::BackTab),
+        // Cursor keys also accept xterm's private prefix and legacy modifier form.
+        (_, 'A'..='D' | 'H' | 'F', _) | (b"", _, [] | [0 | 1, ..]) => letter_key(action)?,
+        _ => return None,
+    };
+    Some(format_modified(base, mods))
+}
+
 impl vte::Perform for State {
     fn print(&mut self, c: char) {
         if self.ss3 {
@@ -289,17 +357,8 @@ impl vte::Perform for State {
                 return;
             }
             let named = match c {
-                'A' => Some("ArrowUp"),
-                'B' => Some("ArrowDown"),
-                'C' => Some("ArrowRight"),
-                'D' => Some("ArrowLeft"),
-                'H' => Some("Home"),
-                'F' => Some("End"),
-                'P' => Some("F1"),
-                'Q' => Some("F2"),
                 'R' => Some("F3"),
-                'S' => Some("F4"),
-                _ => None,
+                _ => letter_key(c),
             };
             if let Some(name) = named {
                 self.out.push(TermInput::Key(Key::Named(name)));
@@ -375,16 +434,15 @@ impl vte::Perform for State {
             let btn = p[0];
             let col = i32::from(p[1].saturating_sub(1));
             let row = i32::from(p[2].saturating_sub(1));
-            let kind = if btn == 64 {
-                MouseKind::WheelUp
-            } else if btn == 65 {
-                MouseKind::WheelDown
-            } else if btn & 32 != 0 {
-                MouseKind::Move
-            } else if action == 'm' {
-                MouseKind::Up
-            } else {
-                MouseKind::Down
+            // Held Shift, Meta and Control add 4, 8 and 16 to the button.
+            let kind = match btn & !(4 | 8 | 16) {
+                64 => MouseKind::WheelUp,
+                65 => MouseKind::WheelDown,
+                // Buttons 6 and 7: the wheel tilted or swiped sideways.
+                66 | 67 => return,
+                _ if btn & 32 != 0 => MouseKind::Move,
+                _ if action == 'm' => MouseKind::Up,
+                _ => MouseKind::Down,
             };
             self.out
                 .push(TermInput::Mouse(MouseEvent { col, row, kind }));
@@ -402,47 +460,8 @@ impl vte::Perform for State {
             }
             return;
         }
-        // Kitty sends CSI code ; mods u, xterm modifyOtherKeys sends CSI 27 ; mods ; code ~.
-        let mods = p.get(1).copied().unwrap_or(1);
-        if let (b"", 'u', [code, ..]) | (b"", '~', [27, _, code, ..]) =
-            (intermediates, action, p.as_slice())
-        {
-            let base = match *code {
-                13 => Some("Enter".to_string()),
-                9 => Some("Tab".to_string()),
-                27 => Some("Escape".to_string()),
-                127 => Some("Backspace".to_string()),
-                32 => Some("Space".to_string()),
-                c => char::from_u32(u32::from(c)).map(|ch| ch.to_string()),
-            };
-            if let Some(base) = base {
-                self.out.push(TermInput::Key(format_modified(&base, mods)));
-            }
-            return;
-        }
-        let named = match action {
-            'A' => Some("ArrowUp"),
-            'B' => Some("ArrowDown"),
-            'C' => Some("ArrowRight"),
-            'D' => Some("ArrowLeft"),
-            'H' => Some("Home"),
-            'F' => Some("End"),
-            'Z' => {
-                self.out.push(TermInput::Key(Key::BackTab));
-                return;
-            }
-            '~' => match p.first().copied().unwrap_or(0) {
-                1 | 7 => Some("Home"),
-                3 => Some("Delete"),
-                4 | 8 => Some("End"),
-                5 => Some("PageUp"),
-                6 => Some("PageDown"),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(name) = named {
-            self.out.push(TermInput::Key(format_modified(name, mods)));
+        if let Some(key) = csi_key(intermediates, action, &p) {
+            self.out.push(TermInput::Key(key));
         }
     }
 
@@ -464,97 +483,5 @@ impl vte::Perform for State {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kitty_replies_and_releases_do_not_move_focus() {
-        let mut decoder = Decoder::new();
-        assert!(decoder.feed(b"\x1b[?9u\x1b[9;2:3u\x1b[1;1:3B").is_empty());
-        let back = [TermInput::Key(Key::BackTab)];
-        assert_eq!(decoder.feed(b"\x1b[9;2:1u"), back);
-        assert_eq!(decoder.feed(b"\x1b[27;2;9~"), back);
-        assert_eq!(
-            decoder.feed(b"\x1b[1;1:2B"),
-            [TermInput::Key(Key::Named("ArrowDown"))]
-        );
-    }
-
-    #[test]
-    fn decoder_handles_trailing_escape_split_csi_and_ss3() {
-        let mut dec = Decoder::new();
-        let mut evs = dec.feed(b"iAB\x7f!\r\x1b");
-        assert!(dec.has_pending_escape(), "trailing 0x1b waits for timeout");
-        evs.extend(dec.flush_escape());
-        assert!(!dec.has_pending_escape());
-        assert_eq!(
-            evs,
-            vec![
-                TermInput::Key(Key::Char('i')),
-                TermInput::Key(Key::Char('A')),
-                TermInput::Key(Key::Char('B')),
-                TermInput::Key(Key::Named("Backspace")),
-                TermInput::Key(Key::Char('!')),
-                TermInput::Key(Key::Named("Enter")),
-                TermInput::Key(Key::Named("Escape")),
-            ]
-        );
-
-        // Split CSI across reads: `0x1b` then `[A` -> ArrowUp (no spurious Escape).
-        assert!(dec.feed(b"\x1b").is_empty());
-        assert!(dec.has_pending_escape());
-        assert_eq!(dec.feed(b"[A"), vec![TermInput::Key(Key::Named("ArrowUp"))]);
-        assert!(!dec.has_pending_escape());
-
-        // Double Escape + timeout -> 2 Escapes.
-        let mut dbl = dec.feed(b"\x1b\x1b");
-        dbl.extend(dec.flush_escape());
-        assert_eq!(
-            dbl,
-            vec![
-                TermInput::Key(Key::Named("Escape")),
-                TermInput::Key(Key::Named("Escape")),
-            ]
-        );
-
-        // SS3 application-mode arrow keys and F1..F4 (no literal P/Q/R/S leaked).
-        assert_eq!(
-            dec.feed(b"\x1bOA\x1bOB\x1bOP\x1bOQ\x1bOR\x1bOS\x1bOZ"),
-            vec![
-                TermInput::Key(Key::Named("ArrowUp")),
-                TermInput::Key(Key::Named("ArrowDown")),
-                TermInput::Key(Key::Named("F1")),
-                TermInput::Key(Key::Named("F2")),
-                TermInput::Key(Key::Named("F3")),
-                TermInput::Key(Key::Named("F4")),
-            ]
-        );
-
-        // CSI 1;2R is Shift+F3 when no cursor-position query is pending, and CursorPos when expected.
-        assert_eq!(
-            dec.feed(b"\x1b[1;2R"),
-            vec![TermInput::Key(Key::Chord("Shift+F3".into()))]
-        );
-        dec.set_expect_cursor_pos(true);
-        assert_eq!(
-            dec.feed(b"\x1b[1;2R"),
-            vec![TermInput::CursorPos { row: 1, col: 2 }]
-        );
-        dec.set_expect_cursor_pos(false);
-
-        // Single-chunk bracketed paste containing ESC ESC and ESC CR must not emit Escape or Alt+Enter.
-        let pasted = dec.feed(b"\x1b[200~hi\x1b\x1b\x1b\rbye\x1b[201~");
-        assert_eq!(pasted, vec![TermInput::Paste("hi\nbye".into())]);
-
-        // Unterminated huge paste is capped at MAX_PASTE_BYTES.
-        let mut dec2 = Decoder::new();
-        let mut huge = Vec::from(&b"\x1b[200~"[..]);
-        huge.resize(huge.len() + MAX_PASTE_BYTES + 1024, b'x');
-        huge.extend_from_slice(b"\x1b[201~");
-        let capped = dec2.feed(&huge);
-        match capped.as_slice() {
-            [TermInput::Paste(s)] => assert_eq!(s.len(), MAX_PASTE_BYTES),
-            other => panic!("expected single capped paste, got {other:?}"),
-        }
-    }
-}
+#[path = "keys_tests.rs"]
+mod tests;

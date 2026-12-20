@@ -1,5 +1,5 @@
 //! Lower a recorded Canvas 2D list into typed commands for the selected UIKit renderer.
-use exact_canvas::list::{Op, Record};
+use exact_canvas::list::Op;
 
 #[allow(dead_code)]
 #[path = "../../canvas/commands.rs"]
@@ -7,14 +7,14 @@ pub(crate) mod replay;
 
 /// Refuse a malformed or unsupported list before generating Swift commands.
 pub fn commands(bytes: &[u8]) -> Result<Vec<String>, String> {
-    replay::records(bytes)?.into_iter().map(command).collect()
+    let mut out = Vec::new();
+    replay::for_each_validated(bytes, |op, args| out.push(command(op, args)))?;
+    Ok(out)
 }
 
-fn command(record: Record<'_>) -> Result<String, String> {
+fn command(op: Op, args: [f64; 6]) -> String {
     use Op::*;
-    let op = record.op;
-    replay::validate(&record)?;
-    let at = |i| format!("{:?}", record.at(i));
+    let at = |i| format!("{:?}", args[i]);
     let point = |i| format!("CGPoint(x: {}, y: {})", at(i), at(i + 1));
     let rect = || {
         format!(
@@ -25,13 +25,13 @@ fn command(record: Record<'_>) -> Result<String, String> {
             at(3)
         )
     };
-    let text = match op {
+    match op {
         SetTransform => {
-            let [a, b, c, d, x, y] = std::array::from_fn(|index| record.at(index));
+            let [a, b, c, d, x, y] = args;
             format!(".setTransform(CGAffineTransform(a: {a:?}, b: {b:?}, c: {c:?}, d: {d:?}, tx: {x:?}, ty: {y:?}))")
         }
         FillColor | StrokeColor => {
-            let [r, g, b, a] = std::array::from_fn(|index| record.at(index));
+            let [r, g, b, a, ..] = args;
             let method = if op == FillColor {
                 "fillColor"
             } else {
@@ -52,15 +52,14 @@ fn command(record: Record<'_>) -> Result<String, String> {
             point(4)
         ),
         ClosePath => ".closePath".into(),
-        Fill if record.at(0) == 0.0 => ".fill(.winding)".into(),
+        Fill if args[0] == 0.0 => ".fill(.winding)".into(),
         Fill => ".fill(.evenOdd)".into(),
         Stroke => ".stroke".into(),
         FillRect => format!(".fillRect({})", rect()),
         StrokeRect => format!(".strokeRect({})", rect()),
         ClearRect => format!(".clearRect({})", rect()),
         _ => unreachable!("format only validated UIKit replay commands"),
-    };
-    Ok(text)
+    }
 }
 
 /// The ordinary scene publisher cannot yet supply a drawing for these nodes.

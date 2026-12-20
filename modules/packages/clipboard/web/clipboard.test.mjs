@@ -253,6 +253,16 @@ describe("@exact/clipboard web session", () => {
 });
 
 describe("@exact/clipboard web implementation", () => {
+  test("an empty clipboard reads as no text", async () => {
+    const fake = makeClipboard();
+    const session = createClipboardSession(fake);
+    // `navigator.clipboard.readText()` answers "" when the clipboard holds no text.
+    await fake.clipboard.writeText("");
+    expect(await session.readText(GRANTED)).toEqual({ text: null });
+    await fake.clipboard.writeText(" ");
+    expect(await session.readText(GRANTED)).toEqual({ text: " " });
+  });
+
   test("derives the call context from grants, foreground and user activation", async () => {
     const fake = makeClipboard();
     let shown = true;
@@ -274,6 +284,23 @@ describe("@exact/clipboard web implementation", () => {
     impl.destroy();
     expect(await impl.writeText({ text: "late" })).toEqual({ error: "SESSION_DESTROYED" });
     expect(fake.touches).toEqual(["writeText", "readText", "write"]);
+  });
+
+  test("a browser's refusal answers a string code, never its numeric legacy code", async () => {
+    const refusing = (name) => {
+      const refuse = async () => {
+        throw new DOMException("refused", name);
+      };
+      const clipboard = { readText: refuse, writeText: refuse, write: refuse };
+      const host = { navigator: { clipboard, userActivation: { isActive: true } }, ClipboardItem: makeClipboard().ClipboardItem, Blob };
+      return implementation({ grants: "clipboard.read\nclipboard.write", foreground: () => true }, host);
+    };
+    expect(new DOMException("", "NotAllowedError").code).toBe(0);
+    const denied = refusing("NotAllowedError");
+    expect(await denied.readText()).toEqual({ error: "PERMISSION_DENIED" });
+    expect(await denied.writeText({ text: "x" })).toEqual({ error: "PERMISSION_DENIED" });
+    expect(await denied.writeHtml({ html: "<b>x</b>" })).toEqual({ error: "PERMISSION_DENIED" });
+    expect(await refusing("DataError").readText()).toEqual({ error: "UNAVAILABLE" });
   });
 
   test("runs on the real globals and refuses without throwing", async () => {

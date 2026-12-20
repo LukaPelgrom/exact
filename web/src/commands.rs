@@ -1,7 +1,7 @@
 //! Browser commands validate their declared target before a turn commits.
 use crate::plan::Plan;
 use crate::projection::props::{self, idref};
-use exact_plan::{Code, Opcode};
+use exact_plan::{Code, EventKind, Opcode};
 use std::{cell::Cell, rc::Rc};
 
 const ROWS: &[(&str, &str)] = &[("showModal", "dialog"), ("close", "dialog")];
@@ -29,6 +29,8 @@ pub(crate) struct Selection {
     dialog: bool,
     close_dialog: bool,
     defer_dialog: bool,
+    field_dialog: bool,
+    replayed_window: bool,
     pub(crate) focus: bool,
     select_text: bool,
     reveal: bool,
@@ -45,6 +47,7 @@ pub(crate) struct Selection {
     module_command: bool,
     pub(crate) scheme: bool,
     pub(crate) root_font: bool,
+    haptic: bool,
     pub window: bool,
     pub(crate) open_window: bool,
     /// True only when a synchronous user-input handler reaches a command requiring
@@ -111,26 +114,25 @@ pub(crate) fn handler_body(
     (body, captures_row)
 }
 
+fn handler_roots(plan: &Plan, include: impl Fn(EventKind) -> bool) -> Vec<Code> {
+    plan.view_handlers()
+        .filter(|h| include(h.event))
+        .map(|h| h.action)
+        .chain(plan.component_use_actions.iter().map(|a| a.target))
+        .map(|id| plan.action(id).body)
+        .collect()
+}
+
 fn command_roots(plan: &Plan) -> Vec<Code> {
     if plan.facts.cold_region.is_some() {
-        crate::regions::codes(plan)
-    } else {
-        plan.view_handlers()
-            .map(|h| plan.action(h.action).body)
-            .chain(
-                plan.component_use_actions
-                    .iter()
-                    .map(|ua| plan.action(ua.target).body),
-            )
-            .chain(
-                plan.mutations
-                    .iter()
-                    .filter_map(|m| m.then.map(|a| plan.action(a).body)),
-            )
-            .chain(plan.timers.iter().map(|t| plan.action(t.action).body))
-            .chain(plan.facts.replies.actions().map(|id| plan.action(id).body))
-            .collect()
+        return crate::regions::codes(plan);
     }
+    let mut roots = handler_roots(plan, |_| true);
+    let replies = plan.mutations.iter().filter_map(|m| m.then);
+    let timers = plan.timers.iter().map(|t| t.action);
+    let actions = replies.chain(timers).chain(plan.facts.replies.actions());
+    roots.extend(actions.map(|id| plan.action(id).body));
+    roots
 }
 
 pub(crate) fn reaches_command(plan: &Plan, name: &str) -> bool {
@@ -139,14 +141,13 @@ pub(crate) fn reaches_command(plan: &Plan, name: &str) -> bool {
 
 pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
     plan.facts.commands.get_or_init(|| {
+        let roots = command_roots(plan);
         let mut seen = Selection {
             // Defer when a handler can navigate and open a dialog in the same turn.
             // A separate navigation button must not disable dialog rollback.
-            defer_dialog: plan
-                .view_handlers()
-                .any(|h| h.event == exact_plan::EventKind::Close)
+            defer_dialog: plan.view_handlers().any(|h| h.event == EventKind::Close)
                 || plan.router.is_some_and(|router| {
-                    command_roots(plan).into_iter().any(|body| {
+                    roots.iter().any(|&body| {
                         reached(plan, vec![body]).any(|op| op == "showModal")
                             && crate::active::access(plan, body, Opcode::StoreSlot)
                                 .contains(&router.0)
@@ -160,7 +161,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
         });
         seen.focus = seen.context || plan.facts.mounted_refs;
         seen.browser = seen.focus;
-        for instruction in crate::active::walk(plan, command_roots(plan)) {
+        for instruction in crate::active::walk(plan, roots) {
             if instruction.op == Opcode::Command
                 && instruction.args[1] == 7
                 && plan.str(exact_plan::StrId(instruction.args[0] as u32)) == "scrollIntoView"
@@ -212,31 +213,31 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     seen.select_text |= name == "selectText";
                     seen.blur |= name == "blur";
                     seen.root_font |= name == "setRootFontSize";
+                    seen.haptic |= name == "haptic";
                     seen.event_commands |= matches!(name, "preventDefault" | "stopPropagation");
                 }
             }
         }
-        let sync_handler_codes: Vec<Code> = plan
-            .view_handlers()
-            .filter(|h| {
-                matches!(
-                    h.event,
-                    exact_plan::EventKind::Press | exact_plan::EventKind::Submit
-                )
-            })
-            .map(|h| plan.action(h.action).body)
-            .chain(
-                plan.component_use_actions
-                    .iter()
-                    .map(|ua| plan.action(ua.target).body),
-            )
-            .collect();
+        if plan.router.is_some() && (seen.dialog || seen.open_window) {
+            let fields = |e| matches!(e, EventKind::Blur | EventKind::Change);
+            for command in routed_commands(plan, fields) {
+                seen.field_dialog |= seen.dialog && command == "showModal";
+                seen.replayed_window |= command == "openWindow";
+            }
+            if seen.open_window && !seen.replayed_window {
+                seen.replayed_window = routed_commands(plan, |e| e == EventKind::Navigate)
+                    .any(|name| name == "openWindow");
+            }
+        }
+        let sync_handler_codes =
+            handler_roots(plan, |e| matches!(e, EventKind::Press | EventKind::Submit));
         seen.activation_gated_handler = reached(plan, sync_handler_codes).any(|name| {
             !matches!(
                 name,
                 "setMode"
                     | "setScheme"
                     | "setRootFontSize"
+                    | "haptic"
                     | "showModal"
                     | "close"
                     | "blur"
@@ -278,7 +279,7 @@ pub(crate) fn prove_row_ids(plan: &Plan) {
         if node.handlers.len == 0 || !idref::repeated_site(plan, site) {
             continue;
         }
-        let mut scope = idref::site_scope(plan, node.parent, node.arm);
+        let mut scope = crate::expr::Scope::at_arm(plan, node.arm);
         scope.turns = true;
         for id in node.handlers.iter() {
             let handler = plan.handler(id);
@@ -312,6 +313,23 @@ fn body_shows_dialog(plan: &Plan, body: Code) -> bool {
     exact_plan::bytecode::instructions(plan.code(body))
         .flatten()
         .any(|i| dialog_command(plan, &i))
+}
+
+fn routed_commands<'a>(
+    plan: &'a Plan,
+    include: impl Fn(EventKind) -> bool,
+) -> impl Iterator<Item = &'a str> {
+    let roots = plan
+        .handlers
+        .iter()
+        .filter(|h| include(h.event))
+        .map(|h| h.action)
+        .collect();
+    let bodies = plan
+        .action_targets(roots)
+        .into_iter()
+        .map(|id| plan.action(id).body);
+    reached(plan, bodies.collect())
 }
 
 fn can_remove_dialog(plan: &Plan, body: Code, dialog: usize) -> bool {
@@ -413,7 +431,7 @@ pub(crate) fn lower(
             if handler.is_some_and(|site| {
                 matches!(
                     site.event,
-                    exact_plan::EventKind::Wheel | exact_plan::EventKind::Cancel
+                    EventKind::Wheel | EventKind::Cancel | EventKind::Beforeunload
                 )
             }) =>
         {
@@ -464,6 +482,7 @@ pub(crate) fn lower(
         ("setRootFontSize", [value]) => {
             return Ok(format!("browserCommands.push([setRootFontSize,{value}]);"));
         }
+        ("haptic", [kind]) => return Ok(format!("browserCommands.push([hapticCue,{kind}]);")),
         ("blur", []) => return Ok("browserCommands.push([blurActive]);".into()),
         ("blur", [id]) => return Ok(format!("browserCommands.push([blurActive,{id}]);")),
         ("focus" | "selectText", _) => {
@@ -530,6 +549,17 @@ pub(crate) fn menu_turn(plan: &Plan, event: exact_plan::EventKind, turn: String)
 }
 
 impl Selection {
+    fn departing_dialog(&self, plan: &Plan) -> bool {
+        self.field_dialog && plan.facts.route_blur.get()
+    }
+
+    pub(crate) fn queues_window(&self, plan: &Plan, data_module: bool) -> bool {
+        self.replayed_window && (plan.facts.route_blur.get() || crate::regions::redirects(plan))
+            || self.open_window
+                && (data_module
+                    || !plan.route_guards.is_empty() && crate::routes::operations(plan).reset)
+    }
+
     fn ordered(&self) -> bool {
         self.focus
             || self.blur
@@ -539,6 +569,7 @@ impl Selection {
             || self.game_message
             || self.module_command
             || self.root_font
+            || self.haptic
             || self.close_dialog
             || self.dialog && self.defer_dialog
     }
@@ -559,48 +590,56 @@ pub(crate) fn share_dialog_copies(plan: &Plan, authored: Option<&Plan>) -> Resul
 
 pub(crate) fn turn_template(plan: &Plan, template: &str, popovers: bool) -> Result<String, String> {
     let selection = selected(plan);
-    // Focus can dispatch actions synchronously while opening or restoring a dialog.
-    // Hold those actions until the turn accepts, and discard them on rollback.
-    let hooks = match (selection.dialog, transactional(plan)) {
-        (true, false) => ["", "", "prepareBrowserDialogs();", "", "", "", ""].map(String::from),
-        (true, true) => TRANSACTION.map(|parts| stack(parts, popovers)),
-        (false, _) => Default::default(),
-    };
+    let transaction = transactional(plan);
     let mut template = template.to_owned();
-    for (marker, code) in TURN_MARKERS.into_iter().zip(hooks) {
+    for (marker, parts) in TRANSACTION {
+        let mut code = if transaction {
+            stack(parts, popovers)
+        } else {
+            String::new()
+        };
+        if marker == PREPARE_DIALOGS && selection.dialog {
+            if !transaction {
+                code.push_str("prepareBrowserDialogs();");
+            } else if selection.departing_dialog(plan) {
+                // Only a departing field shares the outer queue. A button dialog
+                // can still be closed if its own turn fails.
+                code.insert_str(0, "if(routeBlur.field){for(const id of dialogCommands)browserCommands.push([openBrowserDialog,id]);prepareBrowserDialogs()}else ");
+            }
+        }
         template = crate::active::events::replace_once(&template, marker, &code)?;
     }
     Ok(template)
 }
 
-/// The dialog transaction's turn hooks, one per marker in `TURN_MARKERS`. A part marked `true`
-/// carries the popover stack's list.
-const TRANSACTION: [&[(bool, &str)]; 7] = [
-    &[(false, "if(dialogBusy){dialogBusy.push(body);return;}")],
-    &[
+const PREPARE_DIALOGS: &str = "/*turn.commands*/";
+/// A part marked `true` carries the popover stack's list.
+const TRANSACTION: [(&str, &[(bool, &str)]); 7] = [
+    ("/*turn.command-entry*/", &[(false, "if(dialogBusy){dialogBusy.push(body);return;}")]),
+    ("/*turn.command-begin*/", &[
         (false, "const _dc=dialogCommands,_d=[]"),
         (true, ",_po=[]"),
         (false, ";dialogCommands=[];let _df;"),
-    ],
-    &[
+    ]),
+    (PREPARE_DIALOGS, &[
         (false, "if(dialogCommands.length){const _dp=prepared;_df=document.activeElement;dialogBusy=[];try{prepareDialogs(_d"),
         (true, ",_po"),
         (false, ");}finally{prepared=_dp;}}"),
-    ],
-    &[(false, "if(_d.length)try{reconcileDialogs(_d);}catch{}")],
-    &[
+    ]),
+    ("/*turn.effects*/", &[(false, "if(_d.length)try{reconcileDialogs(_d);}catch{}")]),
+    ("/*turn.commit*/", &[
         (false, "_d.length=0;"),
         (true, "_po.length=0;"),
         (false, "_df=null;dialogCommands=_dc;const due=dialogBusy;dialogBusy=0;if(due)for(const body of due)queueMicrotask(()=>turn(body));"),
-    ],
-    &[(false, "try{if(_d.length){dialogBusy=[];try{closeDialogs(_d);}catch{}}")],
-    &[
+    ]),
+    ("/*turn.rollback*/", &[(false, "try{if(_d.length){dialogBusy=[];try{closeDialogs(_d);}catch{}}")]),
+    ("/*turn.abort*/", &[
         (false, "}finally{if(_d.length){try{restoreDialogs(_df"),
         (true, ",_po"),
         (false, ");}catch{}_d.length=0;"),
         (true, "_po.length=0;"),
         (false, "}_df=null;dialogBusy=0;dialogCommands=_dc;}"),
-    ],
+    ]),
 ];
 
 /// The parts of the dialog transaction a page ships: the popover stack's only with `popovers`.
@@ -621,16 +660,6 @@ pub(crate) fn popovers(authored: &Plan, fragment: bool) -> bool {
             .any(|site| props::has_prop(authored, site, exact_kernel_style::PropId::Popover))
 }
 
-const TURN_MARKERS: [&str; 7] = [
-    "/*turn.command-entry*/",
-    "/*turn.command-begin*/",
-    "/*turn.commands*/",
-    "/*turn.effects*/",
-    "/*turn.commit*/",
-    "/*turn.rollback*/",
-    "/*turn.abort*/",
-];
-
 /// Whether the page's dialogs take the turn's transaction rather than the ordered command queue.
 pub(crate) fn transactional(plan: &Plan) -> bool {
     let selection = selected(plan);
@@ -650,8 +679,9 @@ pub(crate) fn wire(
         return Err("browser Command showModal needs the live dialog transaction".into());
     }
     let mut script = String::new();
+    let command_queue = scoped || selection.ordered() || selection.departing_dialog(plan);
     if selection.dialog {
-        if scoped || selection.ordered() {
+        if command_queue {
             let dialog = crate::routes::select_template(
                 include_str!("focus-dialog.js"),
                 "close-dialog",
@@ -672,7 +702,8 @@ pub(crate) fn wire(
             {
                 script.push_str("const dialogCommands={push(id){browserCommands.push([openBrowserDialog,id]);}};");
             }
-        } else {
+        }
+        if transactional(plan) {
             script.push_str(&stack(&HELPER, popovers));
         }
     }
@@ -735,18 +766,25 @@ pub(crate) fn wire(
     if selection.root_font {
         script.push_str(include_str!("root-font.js"));
     }
+    if selection.haptic {
+        let kinds = serde_json::to_string(&exact_plan::HAPTIC_KINDS).unwrap();
+        script.push_str(&format!("const hapticKinds={kinds};"));
+        script.push_str(include_str!("haptic.js"));
+    }
     if selection.blur {
         script.push_str(include_str!("blur-target.js"));
     }
-    if scoped || selection.ordered() {
+    if command_queue || selection.queues_window(plan, data_module) {
         // The route splitter wraps a stable turn declaration to retry a missing view.
         if data_module {
             runtime = module_turn(&runtime)?;
         }
+        let turn =
+            crate::routes::select_template(include_str!("focus-turn.js"), "module", data_module);
         script.push_str(&crate::routes::select_template(
-            include_str!("focus-turn.js"),
-            "module",
-            data_module,
+            &turn,
+            "commit-blur",
+            plan.facts.route_blur.get(),
         ));
     }
     script.push_str(&runtime);
@@ -845,7 +883,14 @@ pub(crate) fn scheme_turn(
             "/*scheme.begin*/",
             "const previousScheme=schemeNext;schemeNext=undefined;",
         ),
-        ("/*scheme.release*/", "releaseScheme(previousScheme);"),
+        (
+            "/*scheme.release*/",
+            if plan.facts.route_blur.get() {
+                "if(routeBlur.field)schemeNext??=previousScheme;else releaseScheme(previousScheme);"
+            } else {
+                "releaseScheme(previousScheme);"
+            },
+        ),
         ("/*scheme.abort*/", "schemeNext=previousScheme;"),
     ] {
         template = crate::active::events::replace_once(
@@ -913,7 +958,7 @@ mod tests {
             close_pos < put_back_pos && put_back_pos < restore_pos && restore_pos < busy_clear_pos,
             "closeDialogs must run before DOM rollback and restoreDialogs after DOM rollback before clearing dialogBusy"
         );
-        for from in TURN_MARKERS {
+        for (from, _) in TRANSACTION {
             for changed in [
                 runtime.replace(from, ""),
                 runtime.replace(from, &from.repeat(2)),

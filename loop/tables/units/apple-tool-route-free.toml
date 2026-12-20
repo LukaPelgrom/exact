@@ -1,4 +1,4 @@
-check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 --exact painted_tab_roots_match_the_hostless_engine route_free_viewport_products_compile checkpoint::sampled_tab_handoff_keeps_covered_frames"
+check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 --exact painted_tab_roots_match_the_hostless_engine route_free_viewport_products_compile checkpoint::sampled_tab_handoff_keeps_covered_frames session_client::typescript_guide"
 
 exclusive = ["simulator"]
 
@@ -10,8 +10,8 @@ platform = "macos"
 
 package = "exact-apple-tool"
 
-paths = ["apple", "scene", "engine", "apps/apple-navigation", "apps/apple-tabs"]
+paths = ["apple", "scene", "engine", "apps/apple-navigation", "apps/apple-tabs", "docs/site/pages/typescript.md"]
 
 requires = ["xcrun --find simctl"]
 
-reason = "Independent UIKit navigation comparisons and painted outlet checks cover scroll clips, appearance, paint-only turns, focused stacks, sheets, Back and system margins."
+reason = "Independent UIKit navigation comparisons and painted outlet checks cover scroll clips, appearance, paint-only turns, focused stacks, sheets, Back and system margins. Run the TypeScript guide’s counter in two sessions."

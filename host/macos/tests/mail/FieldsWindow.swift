@@ -294,6 +294,8 @@ extension ExactMacAppDelegate {
     guard area.string == "海🌊", text("saved-note") == "" else { fatalError("lost multiline draft") }
     let wave = NSRange(location: 1, length: 2)
     area.setSelectedRange(wave)
+    until("selection in the uncommitted draft") { text("note-selection") == "海🌊 1 3" }
+    precondition(text("saved-note") == "" && area.selectedRange() == wave)
     let previewKey = NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: .command,
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -528,6 +530,13 @@ extension ExactMacAppDelegate {
       window.firstResponder === area && area.selectedRange() == NSRange(location: 0, length: 4)
     }
     precondition(window.makeFirstResponder(host))
+    window.sendEvent(stroke("r", 15))
+    until("replace the selection and then the emoji in the same turn") {
+      field.activeEditor?.string == "a🌴z"
+        && field.activeEditor?.selectedRange() == NSRange(location: 1, length: 2)
+    }
+    precondition(window.makeFirstResponder(host))
+    until("committed the replacement") { text("saved-subject") == "a🌴z" }
     // A shortcut without a focus command must return input to the list exactly once.
     precondition(host.performKeyEquivalent(with: stroke("u", 32, .command)))
     window.sendEvent(stroke("a", 0))

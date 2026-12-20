@@ -33,6 +33,15 @@ pub(crate) struct LinkControl {
     jobs: std::sync::Mutex<mpsc::Sender<Job>>,
 }
 
+// Scheduling copies the block. An immutable global block shares its storage on copy.
+block2::global_block! {
+    static STOP_RUN_LOOP = || {
+        if let Some(current) = CFRunLoop::current() {
+            current.stop();
+        }
+    };
+}
+
 impl LinkControl {
     fn send(&self, job: Job) -> Result<(), String> {
         self.jobs
@@ -41,16 +50,12 @@ impl LinkControl {
             .send(job)
             .map_err(|_| "Metal pacing thread has ended".to_string())?;
         // A queued block also runs if the job arrived between runs, when there was no run to stop.
-        let stop = block2::RcBlock::new(|| {
-            if let Some(current) = CFRunLoop::current() {
-                current.stop();
-            }
-        });
-        // SAFETY: The default mode is permanent and the run loop copies the capture-free block.
+        // SAFETY: The mode and capture-free block both have static lifetime.
         unsafe {
-            self.run_loop
-                .0
-                .perform_block(kCFRunLoopDefaultMode.map(AsRef::as_ref), Some(&stop))
+            self.run_loop.0.perform_block(
+                kCFRunLoopDefaultMode.map(AsRef::as_ref),
+                Some(&STOP_RUN_LOOP),
+            )
         };
         self.run_loop.0.wake_up();
         Ok(())

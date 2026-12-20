@@ -1239,16 +1239,20 @@ fn seeded_a_pair_init_behind_more_proxies_than_it_follows_is_refused() {
 }
 
 #[test]
-fn btoa_encodes_binary_strings_and_refuses_non_bytes() {
+fn btoa_and_atob_handle_binary_strings_and_web_errors() {
     let module = compile_module(
         "base64.ts",
         r#"
-        export function encode(): string {
-            let invalid = "", missing = "";
-            try { btoa("\u0100"); } catch (e) { invalid = e.name; }
-            try { btoa(); } catch (e) { missing = e.name; }
-            return [btoa(""), btoa("abc"), btoa("\xff"), btoa("\0a"),
-                btoa(123), invalid, missing].join("|");
+        function errorName(run: () => unknown): string {
+            try { run(); } catch (e) { return e.name; }
+            return "no error";
+        }
+        export function codecs(): string {
+            return [btoa(""), btoa("abc"), btoa("\xff"), btoa("\0a"), btoa(123),
+                errorName(() => btoa("\u0100")), errorName(() => btoa()),
+                atob("AP+A"), atob({toString() { return "YQ=="; }}), errorName(() => atob()),
+                btoa.length, atob.length, errorName(() => new btoa("a")), errorName(() => new atob("YQ=="))
+            ].join("|");
         }
     "#,
     )
@@ -1260,14 +1264,17 @@ fn btoa_encodes_binary_strings_and_refuses_non_bytes() {
     let mut engine = IbexEngine::new(EngineConfig::default()).unwrap();
     for _ in 0..2 {
         let out = engine
-            .call_stateless(&module, "encode", &[], Some(&sig))
+            .call_stateless(&module, "codecs", &[], Some(&sig))
             .unwrap();
         assert_eq!(
             Value::from_bytes(&out.value_bytes)
                 .unwrap()
                 .as_str()
                 .unwrap(),
-            "|YWJj|/w==|AGE=|MTIz|InvalidCharacterError|TypeError"
+            concat!(
+                "|YWJj|/w==|AGE=|MTIz|InvalidCharacterError|TypeError|",
+                "\0\u{ff}\u{80}|a|TypeError|1|1|TypeError|TypeError"
+            )
         );
     }
 }

@@ -998,6 +998,31 @@ fn message(panic: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
+#[test]
+fn missing_and_borrowed_resources_report_the_rust_type() {
+    fn check(access: impl FnOnce()) {
+        let text = message(catch_unwind(AssertUnwindSafe(access)).unwrap_err());
+        assert!(text.contains(std::any::type_name::<Wind>()), "{text}");
+    }
+
+    let mut sim =
+        Sim::new::<games::slow::Tuned>(Default::default(), 0, Identity::default()).unwrap();
+    sim.edit(|w| {
+        assert!(w.try_resource::<Wind>().is_none());
+        check(|| drop(w.resource::<Wind>()));
+        w.insert_resource(Wind {
+            push: Vec2::ZERO,
+            gusts: 0,
+        });
+        let write = w.resource_mut::<Wind>();
+        check(|| drop(w.resource::<Wind>()));
+        check(|| drop(w.try_resource::<Wind>()));
+        drop(write);
+        let _read = w.resource::<Wind>();
+        check(|| drop(w.resource_mut::<Wind>()));
+    });
+}
+
 fn borrows(fault: Option<Fault>) -> Check {
     let mut sim = start(Args::default());
     inject(&sim, fault);

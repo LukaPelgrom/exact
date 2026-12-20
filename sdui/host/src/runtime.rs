@@ -529,21 +529,35 @@ impl WidgetRegion {
         cell_idx: u16,
         value: ScalarValue,
     ) -> Result<WidgetStepOutcome, WireError> {
+        match self.set_cell_if_changed(host, cell_idx, value)? {
+            Some(outcome) => Ok(outcome),
+            None => Ok(WidgetStepOutcome {
+                rendered_texts: self.projected.visible_texts(),
+                projected: self.projected.clone(),
+                emitted_event: None,
+            }),
+        }
+    }
+
+    pub(crate) fn set_cell_if_changed(
+        &mut self,
+        host: &mut WidgetHost,
+        cell_idx: u16,
+        value: ScalarValue,
+    ) -> Result<Option<WidgetStepOutcome>, WireError> {
         if let ScalarValue::Str(s) = &value {
             if s.len() > MAX_STRING_BYTES {
                 return Err(WireError::BudgetExceeded);
             }
         }
         let graph = self.graph.as_mut().ok_or(WireError::InvalidTag)?;
-        let prev_graph_state = graph.snapshot_mutable_state();
-        let changed = graph.set_cell(cell_idx, value)?;
-        if !changed {
-            return Ok(WidgetStepOutcome {
-                rendered_texts: self.projected.visible_texts(),
-                projected: self.projected.clone(),
-                emitted_event: None,
-            });
+        let cur = graph.cell_value(cell_idx).ok_or(WireError::InvalidTag)?;
+        if *cur == value {
+            graph.last_turn_ops = 0;
+            return Ok(None);
         }
+        let prev_graph_state = graph.snapshot_mutable_state();
+        graph.set_cell(cell_idx, value)?;
         let projected_nodes = match build_widget_nodes(&self.nodes, graph, &self.style_presets) {
             Ok(n) => n,
             Err(e) => {
@@ -573,11 +587,11 @@ impl WidgetRegion {
         self.revision = next_rev;
         self.mounted_slots = slots;
         self.projected = projected.clone();
-        Ok(WidgetStepOutcome {
+        Ok(Some(WidgetStepOutcome {
             rendered_texts: projected.visible_texts(),
             projected,
             emitted_event: None,
-        })
+        }))
     }
 
     /// Update a boolean control cell (native `switch`).
@@ -709,15 +723,25 @@ impl WidgetRegion {
     ) -> Result<Vec<ChartVectorLowering>, WireError> {
         let graph = self.graph.as_ref().ok_or(WireError::InvalidTag)?;
         let mut out = Vec::new();
-        let mut visible_flags = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
+        let mut stack_vis = [false; 512];
+        let use_heap_vis = self.nodes.len() > stack_vis.len();
+        let mut heap_vis = if use_heap_vis {
+            Vec::with_capacity(self.nodes.len())
+        } else {
+            Vec::new()
+        };
+        for (idx, node) in self.nodes.iter().enumerate() {
             let parent_visible = if node.parent == u16::MAX {
                 true
             } else {
-                visible_flags
-                    .get(usize::from(node.parent))
-                    .copied()
-                    .unwrap_or(false)
+                let p = usize::from(node.parent);
+                if use_heap_vis {
+                    heap_vis.get(p).copied().unwrap_or(false)
+                } else if p < idx {
+                    stack_vis[p]
+                } else {
+                    false
+                }
             };
             let mut own_visible = true;
             let mut spec = None;
@@ -735,7 +759,11 @@ impl WidgetRegion {
                 }
             }
             let visible = parent_visible && own_visible;
-            visible_flags.push(visible);
+            if use_heap_vis {
+                heap_vis.push(visible);
+            } else {
+                stack_vis[idx] = visible;
+            }
             if !visible {
                 continue;
             }

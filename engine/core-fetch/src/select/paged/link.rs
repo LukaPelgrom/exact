@@ -1,4 +1,5 @@
 use super::{Counts, PageFailure, PageReply};
+use std::borrow::Cow;
 use url::Url;
 
 const BAD_LINK: PageFailure =
@@ -9,8 +10,8 @@ pub(in crate::select) fn next(
     counts: &mut Counts,
     repeat_header: bool,
 ) -> Result<Option<String>, PageFailure> {
-    let current = request_url(reply.current_url);
-    let mut next = None;
+    let mut current: Option<Url> = None;
+    let mut next: Option<&str> = None;
     for (name, header) in reply.headers {
         if !name.eq_ignore_ascii_case("link") {
             continue;
@@ -43,7 +44,7 @@ pub(in crate::select) fn next(
                     reader.space();
                     reader.parameter()?
                 } else {
-                    String::new()
+                    Cow::Borrowed("")
                 };
                 if name.eq_ignore_ascii_case("rel") && rel.is_none() {
                     if value.is_empty() {
@@ -62,17 +63,24 @@ pub(in crate::select) fn next(
                 rel.split_ascii_whitespace()
                     .any(|r| r.eq_ignore_ascii_case("next"))
             }) {
-                let current = current.as_ref().ok_or(PageFailure::InvalidRequestUrl)?;
-                if anchor.is_some_and(|anchor| current.join(&anchor).as_ref() != Ok(current)) {
+                let current_url = match &mut current {
+                    Some(u) => u,
+                    None => current.insert(
+                        request_url(reply.current_url).ok_or(PageFailure::InvalidRequestUrl)?,
+                    ),
+                };
+                if anchor
+                    .is_some_and(|anchor| current_url.join(&anchor).as_ref() != Ok(current_url))
+                {
                     continue;
                 }
-                if next.replace((reference, current)).is_some() {
+                if next.replace(reference).is_some() {
                     return Err(PageFailure::Link("MultipleNextLinks", "send one next Link"));
                 }
             }
         }
     }
-    next.map(|(reference, current)| resolve(reply.first_url, current, reference))
+    next.map(|reference| resolve(reply, current.as_ref().unwrap(), reference))
         .transpose()
 }
 
@@ -128,19 +136,27 @@ impl<'a> Header<'a, '_> {
         Ok(&input[..input.len() - self.tail.len() - 1])
     }
 
-    fn parameter(&mut self) -> Result<String, PageFailure> {
+    fn parameter(&mut self) -> Result<Cow<'a, str>, PageFailure> {
         if !self.take('"') {
-            return self.token().map(str::to_owned);
+            return self.token().map(Cow::Borrowed);
         }
-        let mut value = String::new();
+        let start = self.tail;
+        let mut value: Option<String> = None;
         while !self.take('"') {
-            self.take('\\');
+            if self.take('\\') {
+                value.get_or_insert_with(|| start[..start.len() - self.tail.len() - 1].to_owned());
+            }
             let ch = self
                 .take_if(|ch| !ch.is_ascii_control() || ch == '\t')
                 .ok_or(BAD_LINK)?;
-            value.push(ch);
+            if let Some(buf) = &mut value {
+                buf.push(ch);
+            }
         }
-        Ok(value)
+        Ok(value.map_or_else(
+            || Cow::Borrowed(&start[..start.len() - self.tail.len() - 1]),
+            Cow::Owned,
+        ))
     }
 }
 
@@ -164,26 +180,34 @@ fn authority_ok(reference: &str) -> bool {
     !authority.is_empty() && !authority.contains('@') && !authority.ends_with(':')
 }
 
-fn resolve(first: &str, current: &Url, reference: &str) -> Result<String, PageFailure> {
+fn resolve(reply: &PageReply<'_>, current: &Url, reference: &str) -> Result<String, PageFailure> {
     if reference.contains('#') {
         return Err(PageFailure::Link(
             "FragmentNext",
             "remove the next Link fragment",
         ));
     }
-    let first = request_url(first).ok_or(PageFailure::InvalidRequestUrl)?;
+    let parsed_first;
+    let first_url = if reply.first_url == reply.current_url {
+        current
+    } else {
+        parsed_first = request_url(reply.first_url).ok_or(PageFailure::InvalidRequestUrl)?;
+        &parsed_first
+    };
     if !authority_ok(reference) {
         return Err(BAD_LINK);
     }
     let target = current.join(reference).map_err(|_| BAD_LINK)?;
-    let (first, origin) = (first.origin(), target.origin());
-    if origin != first {
-        let fix = "send a next Link on the first request's scheme, host and port";
-        return Err(PageFailure::CrossOriginNext(
-            first.ascii_serialization(),
-            origin.ascii_serialization(),
-            fix,
-        ));
+    if target.scheme() == first_url.scheme()
+        && target.host() == first_url.host()
+        && target.port_or_known_default() == first_url.port_or_known_default()
+    {
+        return Ok(target.into());
     }
-    Ok(target.into())
+    let (first, origin) = (first_url.origin(), target.origin());
+    Err(PageFailure::CrossOriginNext(
+        first.ascii_serialization(),
+        origin.ascii_serialization(),
+        "send a next Link on the first request's scheme, host and port",
+    ))
 }

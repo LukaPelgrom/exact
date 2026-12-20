@@ -1,4 +1,5 @@
-check = "cargo test -p exact-apple-tool --test simulator -- --ignored applier_fixtures"
+check = """cargo test -p exact-apple-tool --test simulator --test orientationlock -- --ignored --exact --test-threads=1 \
+    fixtures::applier_fixtures orientationlock_matches_hostless_masks_and_rotates_both_ways"""
 
 exclusive = ["simulator", "target/skelios/simulator-notes-development"]
 
@@ -11,4 +12,6 @@ package = "exact-apple-tool"
 
 paths = ["apple", "scene", "engine"]
 
-reason = "Boundary fixture apps compare incremental UIKit application with a fresh mount and scene frames."
+requires = ["xcrun --find simctl"]
+
+reason = "Compare UIKit updates with a fresh mount and scene frames. Rotate the simulator both ways and compare the supported orientations with the hostless engine."

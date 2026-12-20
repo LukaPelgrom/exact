@@ -763,6 +763,15 @@ fn empirical_llm_regression_patterns_compile_and_repair_in_one_turn() {
     let rep_huge = dry_run_widget(huge_max_series);
     assert!(!rep_huge.ok);
     assert_eq!(rep_huge.diagnostics[0].code, "BUDGET_EXCEEDED");
+    // The fix for a mistyped max names the limit the next check applies.
+    let rep_typed = dry_run_widget(&huge_max_series.replace("65537", "\"200\""));
+    assert_eq!(rep_typed.diagnostics[0].code, "TYPE_MISMATCH");
+    let limit = exact_sdui_wire::MAX_SERIES_POINTS_PER;
+    let fix = rep_typed.diagnostics[0].fix.as_deref();
+    assert_eq!(
+        fix,
+        Some(format!("set \"max\" to an integer between 1 and {limit}").as_str())
+    );
 
     // 7. Seeded ScreenBuilder::column(0) self-parenting must be refused by try_encode_skeleton!
     let mut bad_sb = exact_sdui_server::ScreenBuilder::new("cyc", "Cycle", 1);

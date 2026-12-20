@@ -113,6 +113,7 @@ pub const PATTERNS: &[(&str, &str)] = &[
 /// Grammar words a recipe is the answer to, which builders looked up by the word:
 /// `sequence` for sequencing and `keyframes` for motion.
 const ALIASES: &[(&str, &str)] = &[
+    ("exactViewport", "foldables"),
     ("every", "timers"),
     ("after", "timers"),
     ("tolerance", "timers"),

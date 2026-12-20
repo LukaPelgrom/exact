@@ -174,12 +174,13 @@ pub fn undo(src: &str, inverse: &[Op], vocab: &Vocab) -> Result<Edited, Vec<Diag
     }
     // The preimage as it was, even a design that did not check.
     let mut text = src.to_string();
-    let mut undone = Vec::new();
+    let mut undone = Vec::with_capacity(inverse.len());
     for op in inverse {
         let (next, back) = step(&text, op, vocab, &crate::params::NONE, None)?;
         text = next;
-        undone.insert(0, back);
+        undone.push(back);
     }
+    undone.reverse();
     Ok(Edited {
         text,
         inverse: undone,
@@ -202,7 +203,7 @@ fn step(
         // A word colour syntax reads (a channel, a space, a hue method) is
         // never renamed from or to, whatever it folds to now.
         for n in [from, to] {
-            if KEYWORDS.contains(&n.to_ascii_lowercase().as_str()) {
+            if KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(n)) {
                 return Err(refuse(format!(
                     "`{n}` is a word colour syntax reads: rename it by hand"
                 )));
@@ -210,50 +211,59 @@ fn step(
         }
         // A role override keeps its role's name, which rows spell three ways:
         // a name the schema's roles have, whether or not the design checks.
-        let roles: Vec<(String, bool)> = vocab
-            .roles
-            .iter()
-            .map(|r| (r.name.clone(), r.system))
-            .collect();
-        if role_key(&roles, from).is_some() {
-            let line = token_index(&design, &roles, from).map_or(1, |i| design.tokens[i].name.line);
+        if vocab_role_key(&vocab.roles, from).is_some() {
+            let line = token_index_roles(&design, &vocab.roles, from)
+                .map_or(1, |i| design.tokens[i].name.line);
             return Err(refuse_at(
                 line,
                 format!("`{from}` overrides a role: a role keeps its name"),
             ));
         }
     }
-    let before = Doc::new(src);
     let mut doc = Doc::new(src);
-    doc.roles = vocab
-        .roles
-        .iter()
-        .map(|r| (r.name.clone(), r.system))
-        .collect();
-    doc.apply(&design, op)?;
+    doc.apply(&design, &vocab.roles, op, None)?;
+    let out_text = doc.text();
     if let Op::RenameToken { .. } = op {
-        modes::prove_rename(src, &doc.text(), vocab, params, modes)?;
+        modes::prove_rename(src, &out_text, vocab, params, modes)?;
     }
-    let undo = restore(&before, &doc.lines);
-    Ok((doc.text(), undo))
+    let undo = restore_lines(src, &doc.lines);
+    Ok((out_text, undo))
 }
 
 /// The restore that puts `before`'s lines back where `after` changed them.
-fn restore(before: &Doc, after: &[String]) -> Op {
-    let (a, b) = (&before.lines, after);
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+fn restore_lines(before: &str, after: &[impl AsRef<str>]) -> Op {
+    let newline = before.ends_with('\n');
+    let body = before.strip_suffix('\n').unwrap_or(before);
+    let a: Vec<&str> = body.split('\n').collect();
+    let prefix = a
+        .iter()
+        .zip(after)
+        .take_while(|(x, y)| **x == y.as_ref())
+        .count();
     let suffix = a[prefix..]
         .iter()
         .rev()
-        .zip(b[prefix..].iter().rev())
-        .take_while(|(x, y)| x == y)
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(x, y)| **x == y.as_ref())
         .count();
     Op::Restore {
         line: prefix as u32 + 1,
-        remove: (b.len() - prefix - suffix) as u32,
-        lines: a[prefix..a.len() - suffix].to_vec(),
-        newline: before.newline,
+        remove: (after.len() - prefix - suffix) as u32,
+        lines: a[prefix..a.len() - suffix]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        newline,
     }
+}
+
+fn restore_str(before: &str, after: &str) -> Op {
+    let lines: Vec<_> = after
+        .strip_suffix('\n')
+        .unwrap_or(after)
+        .split('\n')
+        .collect();
+    restore_lines(before, &lines)
 }
 
 /// An operation's fields, each its own kind: a value on one line, names and
@@ -269,19 +279,21 @@ pub(crate) fn valid(op: &Op) -> Result<(), Vec<Diagnostic>> {
     let value = |v: &str| {
         // Past the checker's bound, refused before anything reads it, in words that give its
         // size and never echo it; measured trimmed, as a design's line is read.
-        if let Some((id, why)) = crate::css::over_limit(v.trim()) {
+        let trimmed = v.trim();
+        if let Some((id, why)) = crate::css::over_limit(trimmed) {
             return Err(vec![Diagnostic::new(id, why, 1, 1)]);
         }
         one_line("value", v)?;
-        let words = lex::words(v.trim());
-        let clause = words.last().is_some_and(|(_, w)| {
-            w.split_once('=')
-                .is_some_and(|(k, x)| lex::is_ident(k) && !x.is_empty())
-        }) || words.iter().any(|(_, w)| *w == "in");
-        if lex::split_comment(v).1.is_some() || clause || v.trim().is_empty() {
+        let clause = (trimmed.as_bytes().contains(&b'=') || trimmed.contains("in")) && {
+            let words = lex::words(trimmed);
+            words.last().is_some_and(|(_, w)| {
+                w.split_once('=')
+                    .is_some_and(|(k, x)| lex::is_ident(k) && !x.is_empty())
+            }) || words.iter().any(|(_, w)| *w == "in")
+        };
+        if lex::split_comment(v).1.is_some() || clause || trimmed.is_empty() {
             return Err(refuse(format!(
-                "`{}`: a value alone, with no comment, metadata or range after it",
-                v.trim()
+                "`{trimmed}`: a value alone, with no comment, metadata or range after it"
             )));
         }
         Ok(())
@@ -316,9 +328,17 @@ pub(crate) fn valid(op: &Op) -> Result<(), Vec<Diagnostic>> {
         ))),
     };
     let conds = |c: &[(String, String)]| {
-        let mut seen = std::collections::HashSet::new();
-        if !c.iter().all(|(a, _)| seen.insert(a)) {
-            return Err(refuse("a `when` names each axis once"));
+        if c.len() <= 4 {
+            for (i, (a, _)) in c.iter().enumerate() {
+                if c[..i].iter().any(|(prev, _)| prev == a) {
+                    return Err(refuse("a `when` names each axis once"));
+                }
+            }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(c.len());
+            if !c.iter().all(|(a, _)| seen.insert(a.as_str())) {
+                return Err(refuse("a `when` names each axis once"));
+            }
         }
         c.iter()
             .try_for_each(|(a, v)| ident(a).and_then(|_| ident(v)))
@@ -428,8 +448,16 @@ pub(crate) fn valid(op: &Op) -> Result<(), Vec<Diagnostic>> {
             name: n, values, ..
         } => {
             ident(n)?;
-            let mut seen = std::collections::HashSet::new();
-            if values.is_empty() || !values.iter().all(|v| seen.insert(v)) {
+            let dup = if values.len() <= 8 {
+                values
+                    .iter()
+                    .enumerate()
+                    .any(|(i, v)| values[..i].iter().any(|p| p == v))
+            } else {
+                let mut seen = std::collections::HashSet::with_capacity(values.len());
+                !values.iter().all(|v| seen.insert(v.as_str()))
+            };
+            if values.is_empty() || dup {
                 return Err(refuse(format!("`{n}`: an axis has values, each once")));
             }
             values.iter().try_for_each(|v| ident(v))
@@ -474,7 +502,7 @@ fn run(
     // one restore that puts back every line they changed; anything else a
     // parse each (the checker bound's sweep: a parse per operation was K x N).
     let batched = batch::stepped(src, ops, vocab).map(|text| {
-        let undo = restore(&Doc::new(src), &Doc::new(&text).lines);
+        let undo = restore_str(src, &text);
         (text, vec![undo])
     });
     let (text, inverse) = match batched {
@@ -501,12 +529,12 @@ fn run(
                     })
                     .count();
                 if let Some(next) = batch::mixed(&text, &ops[k..k + seg], vocab) {
-                    inverse.push(restore(&Doc::new(&text), &Doc::new(&next).lines));
+                    inverse.push(restore_str(&text, &next));
                     (text, k) = (next, k + seg);
                     continue;
                 }
                 if let Some((next, taken)) = batch::added(&text, &ops[k..], vocab) {
-                    inverse.push(restore(&Doc::new(&text), &Doc::new(&next).lines));
+                    inverse.push(restore_str(&text, &next));
                     (text, k) = (next, k + taken);
                     continue;
                 }
@@ -525,7 +553,7 @@ fn run(
                     let take = found.min(run);
                     if take >= 2 {
                         if let Some(next) = batch::stepped(&text, &ops[k..k + take], vocab) {
-                            inverse.push(restore(&Doc::new(&text), &Doc::new(&next).lines));
+                            inverse.push(restore_str(&text, &next));
                             (text, k) = (next, k + take);
                             continue;
                         }
@@ -639,12 +667,6 @@ struct Doc {
     lines: Vec<String>,
     /// Whether the text ended with a newline.
     newline: bool,
-    /// The schema's roles, by their row spelling, which a role override
-    /// answers to in any case.
-    roles: Vec<(String, bool)>,
-    /// The design's tokens by name and by role, each the first, when one
-    /// parse serves many operations (`batch`): what [`token_index`] scans for.
-    index: Option<batch::Index>,
     /// Where the last new token's lines ended (`batch::added` puts the next
     /// one there).
     added_at: Option<usize>,
@@ -657,18 +679,28 @@ impl Doc {
         Doc {
             lines: body.split('\n').map(str::to_string).collect(),
             newline,
-            roles: Vec::new(),
-            index: None,
             added_at: None,
         }
     }
 
     fn text(&self) -> String {
-        let mut out = self.lines.join("\n");
+        let cap: usize = self.lines.iter().map(|l| l.len() + 1).sum();
+        let mut out = String::with_capacity(cap);
+        for (i, l) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(l);
+        }
         if self.newline {
             out.push('\n');
         }
         out
+    }
+
+    fn indent_of(&self, n: u32) -> usize {
+        let raw = self.lines[n as usize - 1].trim_end_matches('\r');
+        raw.bytes().take_while(|&b| b == b' ').count()
     }
 
     /// The line `n` (1-based) split into its indent, code and comment.
@@ -678,12 +710,12 @@ impl Doc {
         let indent = design
             .tokens
             .first()
-            .map_or(2, |t| self.parts(t.name.line).0);
+            .map_or(2, |t| self.indent_of(t.name.line));
         let when_indent = design
             .tokens
             .iter()
             .find_map(|t| t.whens.first())
-            .map_or(indent + 2, |w| self.parts(w.line).0);
+            .map_or(indent + 2, |w| self.indent_of(w.line));
         (indent, when_indent)
     }
 
@@ -716,7 +748,13 @@ impl Doc {
         self.lines[n as usize - 1] = l;
     }
 
-    fn apply(&mut self, design: &Design, op: &Op) -> Result<Vec<Op>, Vec<Diagnostic>> {
+    fn apply(
+        &mut self,
+        design: &Design,
+        roles: &[crate::Role],
+        op: &Op,
+        resolved_token: Option<usize>,
+    ) -> Result<(), Vec<Diagnostic>> {
         match op {
             Op::Restore {
                 line,
@@ -732,7 +770,7 @@ impl Doc {
                 let end = end.unwrap_or(start);
                 self.lines.splice(start..end, lines.iter().cloned());
                 self.newline = *newline;
-                Ok(Vec::new())
+                Ok(())
             }
             Op::SetDial { name, value } => {
                 let d = design
@@ -743,17 +781,13 @@ impl Doc {
                 let (indent, code, comment) = self.parts(d.name.line);
                 let line = Line {
                     indent,
-                    text: code.clone(),
+                    text: code,
                     line: d.name.line,
                     col: 1,
                 };
-                let old = d.value.value.clone();
                 let new = crate::fmt::dial_with(&line, value.trim());
                 self.set(d.name.line, indent, &new, comment.as_deref());
-                Ok(vec![Op::SetDial {
-                    name: name.clone(),
-                    value: old,
-                }])
+                Ok(())
             }
             Op::SetToken {
                 name,
@@ -762,9 +796,9 @@ impl Doc {
                 at,
                 comment,
             } => {
-                let i = match &self.index {
-                    Some(index) => index.token(&self.roles, name)?,
-                    None => token_index(design, &self.roles, name)?,
+                let i = match resolved_token {
+                    Some(i) => i,
+                    None => token_index_roles(design, roles, name)?,
                 };
                 let t = &design.tokens[i];
                 if when.is_empty() {
@@ -777,32 +811,20 @@ impl Doc {
                     };
                     let new = crate::fmt::token_with(&line, value.trim());
                     self.set(t.name.line, indent, &new, trailing.as_deref());
-                    return Ok(vec![Op::SetToken {
-                        name: name.clone(),
-                        when: Vec::new(),
-                        value: t.value.value.clone(),
-                        at: None,
-                        comment: None,
-                    }]);
+                    return Ok(());
                 }
-                let code = when_code(when, value.trim());
                 if let Some(w) = t.whens.iter().find(|w| same_conds(&w.conds, when)) {
                     // The line's own order of its conditions.
                     let code = when_code(&w.conds, value.trim());
                     let (indent, _, trailing) = self.parts(w.line);
                     self.set(w.line, indent, &code, trailing.as_deref());
-                    return Ok(vec![Op::SetToken {
-                        name: name.clone(),
-                        when: when.clone(),
-                        value: w.value.value.clone(),
-                        at: None,
-                        comment: None,
-                    }]);
+                    return Ok(());
                 }
+                let code = when_code(when, value.trim());
                 // A new `when` line: among the token's, at its siblings' indent.
                 let indent = match t.whens.first() {
-                    Some(w) => self.parts(w.line).0,
-                    None => self.parts(t.name.line).0 + 2,
+                    Some(w) => self.indent_of(w.line),
+                    None => self.indent_of(t.name.line) + 2,
                 };
                 let index = at.unwrap_or(t.whens.len()).min(t.whens.len());
                 let after = match index {
@@ -811,30 +833,19 @@ impl Doc {
                 };
                 let new = self.ended(line(indent, &code, comment.as_deref()));
                 self.lines.insert(after as usize, new);
-                Ok(vec![Op::UnsetTokenWhen {
-                    name: name.clone(),
-                    when: when.clone(),
-                }])
+                Ok(())
             }
             Op::UnsetTokenWhen { name, when } => {
-                let t = &design.tokens[token_index(design, &self.roles, name)?];
-                let (k, w) = t
+                let t = &design.tokens[token_index_roles(design, roles, name)?];
+                let w = t
                     .whens
                     .iter()
-                    .enumerate()
-                    .find(|(_, w)| same_conds(&w.conds, when))
+                    .find(|w| same_conds(&w.conds, when))
                     .ok_or_else(|| {
                         refuse_at(t.name.line, format!("`{name}` has no such `when` line"))
                     })?;
-                let (_, _, trailing) = self.parts(w.line);
                 self.lines.remove(w.line as usize - 1);
-                Ok(vec![Op::SetToken {
-                    name: name.clone(),
-                    when: w.conds.clone(),
-                    value: w.value.value.clone(),
-                    at: Some(k),
-                    comment: trailing,
-                }])
+                Ok(())
             }
             Op::AddToken {
                 name,
@@ -855,7 +866,7 @@ impl Doc {
                 let new = added_lines(indents, name, kind, value, meta, whens, comment);
                 let at = match before {
                     Some(b) => {
-                        let t = &design.tokens[token_index(design, &self.roles, b)?];
+                        let t = &design.tokens[token_index_roles(design, roles, b)?];
                         t.name.line as usize - 1
                     }
                     // After the block's last line, a comment closing it too;
@@ -892,22 +903,22 @@ impl Doc {
                     },
                 };
                 let count = new.len();
-                for (k, l) in new.into_iter().enumerate() {
-                    let l = self.ended(l);
-                    self.lines.insert(at + k, l);
-                }
+                let cr = self.lines.first().is_some_and(|f| f.ends_with('\r'));
+                self.lines.splice(
+                    at..at,
+                    new.into_iter().map(|mut l| {
+                        if cr {
+                            l.push('\r');
+                        }
+                        l
+                    }),
+                );
                 self.added_at = Some(at + count);
-                Ok(vec![Op::RemoveToken { name: name.clone() }])
+                Ok(())
             }
             Op::RemoveToken { name } => {
-                let i = token_index(design, &self.roles, name)?;
+                let i = token_index_roles(design, roles, name)?;
                 let t = &design.tokens[i];
-                let (_, _, comment) = self.parts(t.name.line);
-                let whens = t
-                    .whens
-                    .iter()
-                    .map(|w| (w.conds.clone(), w.value.value.clone(), self.parts(w.line).2))
-                    .collect();
                 let last = t.whens.last().map_or(t.name.line, |w| w.line);
                 let at = t.name.line as usize - 1;
                 self.lines.drain(at..last as usize);
@@ -919,18 +930,10 @@ impl Doc {
                 if blank(self.lines.get(at)) && opens && at < self.lines.len() {
                     self.lines.remove(at);
                 }
-                Ok(vec![Op::AddToken {
-                    name: t.name.value.clone(),
-                    kind: t.kind.clone(),
-                    value: t.value.value.clone(),
-                    meta: t.meta.iter().map(|(k, v)| meta_word(k, v)).collect(),
-                    whens,
-                    comment,
-                    before: design.tokens.get(i + 1).map(|n| n.name.value.clone()),
-                }])
+                Ok(())
             }
             Op::RenameToken { from, to } => {
-                let token = &design.tokens[token_index(design, &self.roles, from)?];
+                let token = &design.tokens[token_index_roles(design, roles, from)?];
                 if !lex::is_name(to) {
                     return Err(refuse(format!(
                         "`{to}`: a token's name is identifiers joined by `.`"
@@ -949,6 +952,9 @@ impl Doc {
                     let line = &mut self.lines[t.value.line as usize - 1];
                     let start = t.value.col as usize - 1 + t.value.value.len();
                     let (meta, _) = lex::split_comment(&line[start..]);
+                    if !meta.contains("pair=") {
+                        continue;
+                    }
                     let end = start + meta.len();
                     let renamed = rename_pairs(meta, from, to);
                     line.replace_range(start..end, &renamed);
@@ -966,19 +972,21 @@ impl Doc {
                             .flat_map(|c| c.params.iter().map(|p| &p.value)),
                     );
                 for value in values {
+                    if !value.value.contains(from.as_str()) {
+                        continue;
+                    }
                     let line = &mut self.lines[value.line as usize - 1];
                     let start = value.col as usize - 1;
                     let renamed =
                         lex::rewrite_names(&value.value, |name| (name == from).then(|| to.clone()));
-                    line.replace_range(start..start + value.value.len(), &renamed);
+                    if renamed != value.value {
+                        line.replace_range(start..start + value.value.len(), &renamed);
+                    }
                 }
                 let line = &mut self.lines[token.name.line as usize - 1];
                 let start = token.name.col as usize - 1;
                 line.replace_range(start..start + from.len(), to);
-                Ok(vec![Op::RenameToken {
-                    from: to.clone(),
-                    to: from.clone(),
-                }])
+                Ok(())
             }
             Op::AddAxisValue {
                 axis,
@@ -1005,10 +1013,7 @@ impl Doc {
                 };
                 values.insert(at, value.clone());
                 self.set_axis(a, &values);
-                Ok(vec![Op::RemoveAxisValue {
-                    axis: axis.clone(),
-                    value: value.clone(),
-                }])
+                Ok(())
             }
             Op::AddAxis {
                 name,
@@ -1020,12 +1025,16 @@ impl Doc {
                 when,
                 value,
                 respell,
-            } => self.set_param(design, name, when, value, respell.as_deref()),
+            } => self
+                .set_param(design, name, when, value, respell.as_deref())
+                .map(|_| ()),
             Op::UnsetParam {
                 name,
                 when,
                 respell,
-            } => self.unset_param(design, name, when, respell.as_deref()),
+            } => self
+                .unset_param(design, name, when, respell.as_deref())
+                .map(|_| ()),
             Op::RemoveAxisValue { axis, value } => {
                 let a = design
                     .axes
@@ -1041,11 +1050,7 @@ impl Doc {
                 let mut values = a.values.clone();
                 values.remove(at);
                 self.set_axis(a, &values);
-                Ok(vec![Op::AddAxisValue {
-                    axis: axis.clone(),
-                    value: value.clone(),
-                    before: a.values.get(at + 1).cloned(),
-                }])
+                Ok(())
             }
         }
     }
@@ -1058,7 +1063,7 @@ impl Doc {
         name: &str,
         values: &[String],
         under_dark: bool,
-    ) -> Result<Vec<Op>, Vec<Diagnostic>> {
+    ) -> Result<(), Vec<Diagnostic>> {
         if let Some(a) = design.axes.iter().find(|a| a.name.value == name) {
             return Err(refuse_at(
                 a.name.line,
@@ -1071,7 +1076,7 @@ impl Doc {
         }
         match (design.axes.last(), self.block_end("axes")) {
             (Some(last), Some(end)) => {
-                let indent = self.parts(last.name.line).0;
+                let indent = self.indent_of(last.name.line);
                 let l = self.ended(line(indent, &code, None));
                 self.lines.insert(end, l);
             }
@@ -1101,7 +1106,7 @@ impl Doc {
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// The index after block `name`'s last line that is not blank (its
@@ -1136,7 +1141,11 @@ impl Doc {
 
 /// A line: its indent, its code and its trailing comment, as fmt writes them.
 fn line(indent: usize, code: &str, comment: Option<&str>) -> String {
-    let mut out = " ".repeat(indent);
+    let extra = comment.map_or(0, |c| 2 + c.len());
+    let mut out = String::with_capacity(indent + code.len() + extra);
+    for _ in 0..indent {
+        out.push(' ');
+    }
     out.push_str(code);
     if let Some(c) = comment {
         out.push_str("  ");
@@ -1154,7 +1163,24 @@ pub(crate) fn token_index(
     roles: &[(String, bool)],
     name: &str,
 ) -> Result<usize, Vec<Diagnostic>> {
-    let key = |n: &str| role_key(roles, n);
+    find_token(design, name, |n| {
+        role_name(roles.iter().map(|(r, sys)| (r.as_str(), *sys)), n)
+    })
+}
+
+fn token_index_roles(
+    design: &Design,
+    roles: &[crate::Role],
+    name: &str,
+) -> Result<usize, Vec<Diagnostic>> {
+    find_token(design, name, |n| vocab_role_key(roles, n))
+}
+
+fn find_token<'a>(
+    design: &Design,
+    name: &str,
+    key: impl Fn(&str) -> Option<&'a str>,
+) -> Result<usize, Vec<Diagnostic>> {
     design
         .tokens
         .iter()
@@ -1164,28 +1190,34 @@ pub(crate) fn token_index(
             design
                 .tokens
                 .iter()
-                .position(|t| key(&t.name.value).as_ref() == Some(&k))
+                .position(|t| key(&t.name.value) == Some(k))
         })
         .ok_or_else(|| refuse(format!("no token `{name}`")))
 }
 
-/// The role a name spells, by its schema name, or `None` for a plain name.
+fn vocab_role_key<'a>(roles: &'a [crate::Role], n: &str) -> Option<&'a str> {
+    role_name(roles.iter().map(|r| (r.name.as_str(), r.system)), n)
+}
+
 pub(crate) fn role_key(roles: &[(String, bool)], n: &str) -> Option<String> {
-    let lower = n.to_ascii_lowercase();
-    let found = match lower.strip_prefix("-exact-") {
-        Some(bare) => roles
-            .iter()
-            .find(|(r, system)| !system && r.eq_ignore_ascii_case(bare)),
-        None => roles
-            .iter()
-            .find(|(r, system)| *system && r.eq_ignore_ascii_case(&lower))
-            .or_else(|| {
-                roles
-                    .iter()
-                    .find(|(r, system)| !system && r.eq_ignore_ascii_case(&lower))
-            }),
-    };
-    found.map(|(r, _)| r.clone())
+    role_name(roles.iter().map(|(r, sys)| (r.as_str(), *sys)), n).map(str::to_owned)
+}
+
+/// A bare name prefers a system role. The `-exact-` prefix selects an Exact role.
+fn role_name<'a>(roles: impl Iterator<Item = (&'a str, bool)>, name: &str) -> Option<&'a str> {
+    let bare = crate::exact_role(name);
+    let mut exact = None;
+    for (row, system) in roles {
+        if row.eq_ignore_ascii_case(bare.unwrap_or(name)) {
+            if system && bare.is_none() {
+                return Some(row);
+            }
+            if !system {
+                exact.get_or_insert(row);
+            }
+        }
+    }
+    exact
 }
 
 /// A new token's lines (`add-token`'s), at the token and `when` indents.
@@ -1198,43 +1230,78 @@ pub(crate) fn added_lines(
     whens: &[WhenLine],
     comment: &Option<String>,
 ) -> Vec<String> {
-    let mut code = match kind {
-        Some(k) => format!("{name}: {k} = {}", value.trim()),
-        None => format!("{name} = {}", value.trim()),
+    let val = value.trim();
+    let meta_len: usize = if meta.is_empty() {
+        0
+    } else {
+        2 + meta.iter().map(|m| m.len() + 1).sum::<usize>()
     };
+    let kind_len = kind.as_ref().map_or(0, |k| k.len() + 2);
+    let mut code = String::with_capacity(name.len() + kind_len + 3 + val.len() + meta_len);
+    code.push_str(name);
+    if let Some(k) = kind {
+        code.push_str(": ");
+        code.push_str(k);
+    }
+    code.push_str(" = ");
+    code.push_str(val);
     if !meta.is_empty() {
         code.push_str("  ");
-        code.push_str(&meta.join(" "));
+        for (i, m) in meta.iter().enumerate() {
+            if i > 0 {
+                code.push(' ');
+            }
+            code.push_str(m);
+        }
     }
-    let mut new = vec![line(indent, &code, comment.as_deref())];
+    let mut new = Vec::with_capacity(1 + whens.len());
+    new.push(line(indent, &code, comment.as_deref()));
     for (conds, v, c) in whens {
         new.push(line(when_indent, &when_code(conds, v.trim()), c.as_deref()));
     }
     new
 }
 
-/// `when a=b c=d: value`.
+/// `a=b c=d`.
 fn conditions(conds: &[(String, String)]) -> String {
-    conds
-        .iter()
-        .map(|(a, v)| format!("{a}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    condition_text(conds, "", 0)
 }
 
 fn when_code(conds: &[(String, String)], value: &str) -> String {
-    format!("when {}: {value}", conditions(conds))
+    let mut out = condition_text(conds, "when ", 2 + value.len());
+    out.push_str(": ");
+    out.push_str(value);
+    out
 }
 
-/// A metadata word as a token line writes it, quoting a value that needs it.
-pub(crate) fn meta_word(k: &str, v: &str) -> String {
-    match v
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-_.%#".contains(c))
-    {
-        true => format!("{k}={v}"),
-        false => format!("{k}=\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+fn condition_text(conds: &[(String, String)], prefix: &str, extra: usize) -> String {
+    let len: usize = conds.iter().map(|(a, v)| a.len() + v.len() + 2).sum();
+    let mut out = String::with_capacity(prefix.len() + len + extra);
+    out.push_str(prefix);
+    for (i, (a, v)) in conds.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(a);
+        out.push('=');
+        out.push_str(v);
     }
+    out
+}
+
+/// A metadata word as a token line writes it, quoting a value that needs it
+/// with the escapes [`lex::unquote`] reads.
+pub(crate) fn meta_word(k: &str, v: &str) -> String {
+    let bare = |c: char| c.is_ascii_alphanumeric() || "-_.%#".contains(c);
+    if !v.is_empty() && v.chars().all(bare) {
+        return format!("{k}={v}");
+    }
+    let quoted = v
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    format!("{k}=\"{quoted}\"")
 }
 
 /// A token line's metadata with each `pair=` list's `from` as `to`, the

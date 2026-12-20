@@ -1,25 +1,13 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -263,13 +263,17 @@
-             self.commit_initialization()?;
-             trust
-         };
--        let root = match verify_root_chain(
--            &trust,
--            update.now,
--            update.root_chain,
--            &verifier,
--            Default::default(),
--        ) {
+@@ -316,7 +316,11 @@
+             roots = &roots[skip.map_or(0, |end| end + 1)..];
+         }
+
+-        let root = match verify(&trust, roots) {
 +        let root = {
 +            let _signature_lock = self.transaction()?;
-+            verify_root_chain(
-+                &trust,
-+                update.now,
-+                update.root_chain,
-+                &verifier,
-+                Default::default(),
-+            )
++            verify(&trust, roots)
 +        };
 +        let root = match root {
              Ok(root) => root,

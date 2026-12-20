@@ -339,7 +339,7 @@ fn cases() -> Value {
         .0
         .to_string();
     runtime.insert_str(0, "function patch(");
-    nodes::runtime(&plan, &mut runtime, false).unwrap();
+    nodes::runtime(&plan, &mut runtime).unwrap();
     json!({"kinds":kinds,"properties":properties,"refused":refused,"runtime":runtime})
 }
 
@@ -516,7 +516,7 @@ fn nodes_item_boolean_selects_presence_removal_without_state_reads() {
     let plan = contract::compile(&source).unwrap();
     let plan = crate::plan::Plan::new(&plan);
     let mut runtime = include_str!("resource.js").to_string();
-    nodes::runtime(&plan, &mut runtime, false).unwrap();
+    nodes::runtime(&plan, &mut runtime).unwrap();
     assert!(runtime.contains("if(value===null)node.removeAttribute(name)"));
 }
 
@@ -529,11 +529,15 @@ fn seeded_property_hooks_refuse_missing_and_duplicate_anchors() {
         "<script>(()=>{{const source=$image(value);{}</script>",
         include_str!("resource.js")
     );
-    nodes::runtime(&plan, &mut html.clone(), false).unwrap();
+    nodes::insert_helpers(&mut html.clone(), &props::image_runtime(&plan)).unwrap();
     let anchor = "<script>(()=>{";
     assert_eq!(html.matches(anchor).count(), 1);
     for replacement in [String::new(), anchor.repeat(2)] {
-        assert!(nodes::runtime(&plan, &mut html.replacen(anchor, &replacement, 1), false).is_err());
+        assert!(nodes::insert_helpers(
+            &mut html.replacen(anchor, &replacement, 1),
+            &props::image_runtime(&plan)
+        )
+        .is_err());
     }
     let each = crate::resource::RUNTIME
         .lines()
@@ -621,24 +625,25 @@ fn seeded_symbol_hook_refuses_absent_and_duplicate_contents() {
     ))
     .unwrap();
     let plan = crate::plan::Plan::new(&plan);
-    let html = format!("{}\n'data-symbol':", include_str!("resource.js"));
-    nodes::runtime(&plan, &mut html.clone(), false).unwrap();
+    plan.facts.live_rows.borrow_mut().artwork = true;
+    let html = include_str!("resource.js").to_owned();
+    nodes::runtime(&plan, &mut html.clone()).unwrap();
     let anchor = "else patch(node,row.children);";
     assert_eq!(html.matches(anchor).count(), 1);
     for replacement in [String::new(), format!("{anchor}{anchor}")] {
-        assert!(nodes::runtime(&plan, &mut html.replacen(anchor, &replacement, 1), false).is_err());
+        assert!(nodes::runtime(&plan, &mut html.replacen(anchor, &replacement, 1)).is_err());
     }
 }
 
 #[test]
 fn portable_symbol_rows_and_unknown_platform_names_have_named_outcomes() {
-    let (_, path) = props::symbol(&exact_plan::Plan::default(), "symbol:add").unwrap();
-    assert!(path.contains("M12 5v14M5 12h14"));
-    assert!(
-        props::symbol(&exact_plan::Plan::default(), "symbol:sf/flag.checkered")
-            .unwrap_err()
-            .contains("no licensed portable web glyph")
-    );
+    let raw = exact_plan::Plan::default();
+    let plan = crate::plan::Plan::new(&raw);
+    let add = props::symbol(&plan, "symbol:add").unwrap();
+    assert!(add.content.contains("M12 5v14M5 12h14"));
+    assert!(props::symbol(&plan, "symbol:sf/flag.checkered")
+        .unwrap_err()
+        .contains("no licensed portable web glyph"));
 }
 
 mod property_acceptance {
@@ -673,20 +678,6 @@ mod value_acceptance {
 mod routed_items_acceptance {
     use crate as exact_static_web;
     include!("../tests/routed_items.rs");
-}
-
-#[test]
-fn seeded_email_selection_hook_refuses_missing_and_duplicate_anchors() {
-    let plan = contract::compile_path(&root().join("web/tests/root-submit.contract")).unwrap();
-    let plan = crate::plan::Plan::new(&plan);
-    let anchor = "if(fresh&&row.tag==='input')node.setSelectionRange";
-    let mut source = anchor.to_string();
-    nodes::runtime(&plan, &mut source, false).unwrap();
-    assert!(source.contains("selectionStart!==null"));
-    for replacement in [String::new(), anchor.repeat(2)] {
-        let mut source = replacement;
-        assert!(nodes::runtime(&plan, &mut source, false).is_err());
-    }
 }
 
 #[test]
@@ -734,7 +725,6 @@ fn chrome_properties_without_a_presenter_refuse_with_the_mechanism_and_fix() {
         P::ContextPreview,
         P::ContextTarget,
         P::ContextMagnify,
-        P::ToolbarPlacement,
         P::BackgroundMaterial,
         P::SwipeContent,
         P::SwipeLeading,

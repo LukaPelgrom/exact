@@ -735,7 +735,7 @@ impl DevReloadDriver {
                 }
                 Err(e) => {
                     if swap.has_ts {
-                        host.calls().abort_ts_reload(swap.generation);
+                        host.calls().abort_ts_reload();
                     }
                     self.fail_before_commit(
                         host,
@@ -828,12 +828,12 @@ impl DevReloadDriver {
         self.supervisor_status = None;
         match std::mem::replace(&mut self.state, DriverState::Idle) {
             DriverState::Staging { swap, .. } => {
-                host.calls().abort_ts_reload(swap.generation);
+                host.calls().abort_ts_reload();
                 req_ids.extend(swap.req_ids);
             }
             DriverState::WaitingIdle(swap) => {
                 if swap.has_ts {
-                    host.calls().abort_ts_reload(swap.generation);
+                    host.calls().abort_ts_reload();
                 }
                 req_ids.extend(swap.req_ids);
             }
@@ -1023,7 +1023,7 @@ impl DevReloadDriver {
                 else {
                     unreachable!();
                 };
-                host.calls().abort_ts_reload(swap.generation);
+                host.calls().abort_ts_reload();
                 self.fail_before_commit(
                     host,
                     swap.seq,

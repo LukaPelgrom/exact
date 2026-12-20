@@ -37,7 +37,35 @@ pub fn bake_metal(
     target: MetalTarget,
     math_mode: MetalMathMode,
 ) -> Result<BakedMetalVariant, String> {
-    let translation = translate_metal(wgsl, vertex_layouts)?;
+    compile_translation(
+        translate_metal(wgsl, vertex_layouts)?,
+        vertex_layouts,
+        target,
+        math_mode,
+    )
+}
+
+pub(crate) fn bake_metal_parsed(
+    shader: &Shader,
+    vertex_layouts: &[VertexLayout],
+    target: MetalTarget,
+    math_mode: MetalMathMode,
+) -> Result<BakedMetalVariant, String> {
+    let (sources, stages) = translate(shader, vertex_layouts)?;
+    let translation = MetalTranslation {
+        sources,
+        reflection: shader.reflection.clone(),
+        stages,
+    };
+    compile_translation(translation, vertex_layouts, target, math_mode)
+}
+
+fn compile_translation(
+    translation: MetalTranslation,
+    vertex_layouts: &[VertexLayout],
+    target: MetalTarget,
+    math_mode: MetalMathMode,
+) -> Result<BakedMetalVariant, String> {
     let (abi, libraries) = compiler::compile(&translation.sources, target, math_mode)?;
     let variant = BakedMetalVariant::new(
         vertex_layouts.to_vec(),
@@ -83,7 +111,7 @@ pub(super) fn translate(
         emit_int_div_checks: true,
         ..Default::default()
     };
-    let mut stages = Vec::new();
+    let mut stages = Vec::with_capacity(entries.len());
     for (i, entry) in entries
         .iter()
         .enumerate()
@@ -144,11 +172,11 @@ fn stage_slots(
     mappings: &[msl::VertexBufferMapping],
 ) -> Result<(MetalStageSlots, msl::EntryPointResources), String> {
     let is_vertex = entry.stage == Stages::Vertex;
-    let vertex_buffer_slots: Vec<_> = mappings
-        .iter()
-        .filter(|_| is_vertex)
-        .map(|m| m.id as u8)
-        .collect();
+    let vertex_buffer_slots: Vec<_> = if is_vertex {
+        mappings.iter().map(|m| m.id as u8).collect()
+    } else {
+        Vec::new()
+    };
     let has_vertex_pulling = !vertex_buffer_slots.is_empty();
     let usage = shader.info.get_entry_point(index);
     let mut runtime_bindings = Vec::new();
@@ -172,7 +200,7 @@ fn stage_slots(
         .or(resources.sizes_buffer)
         .unwrap_or(BUFFER_LIMIT);
     let [mut buffers, mut textures, mut samplers] = [0; 3];
-    let mut bindings = Vec::new();
+    let mut bindings = Vec::with_capacity(entry.bindings.len());
     for b in &entry.bindings {
         let mut target = msl::BindTarget::default();
         let mut slot = MetalBindingSlot {
@@ -184,37 +212,40 @@ fn stage_slots(
             sampler: None,
             binding_array_size: None,
         };
+        use BindingKind::*;
         match b.kind {
-            BindingKind::Uniform | BindingKind::StorageRead | BindingKind::StorageReadWrite => {
+            Uniform | StorageRead | StorageReadWrite => {
                 slot.buffer = Some(take_slot(&mut buffers, buffer_limit, "buffer")?);
                 target.buffer = slot.buffer;
             }
-            BindingKind::Texture
-            | BindingKind::TextureArray
-            | BindingKind::DepthTexture
-            | BindingKind::TextureUnfilterable
-            | BindingKind::TextureUint
-            | BindingKind::StorageTextureWriteRgba16Float
-            | BindingKind::StorageTextureWriteR32Float
-            | BindingKind::StorageTextureWriteRgba8Unorm => {
+            Texture
+            | TextureArray
+            | DepthTexture
+            | TextureUnfilterable
+            | TextureUint
+            | StorageTextureWriteRgba16Float
+            | StorageTextureWriteR32Float
+            | StorageTextureWriteRgba8Unorm => {
                 slot.texture = Some(take_slot(&mut textures, TEXTURE_LIMIT, "texture")?);
                 target.texture = slot.texture;
             }
-            BindingKind::Sampler | BindingKind::ComparisonSampler => {
+            Sampler | ComparisonSampler => {
                 slot.sampler = Some(take_slot(&mut samplers, SAMPLER_LIMIT, "sampler")?);
                 target.sampler = slot.sampler.map(msl::BindSamplerTarget::Resource);
             }
         }
-        resources.resources.insert(
-            ResourceBinding {
-                group: b.group,
-                binding: b.binding,
-            },
-            target,
-        );
+        let key = ResourceBinding {
+            group: b.group,
+            binding: b.binding,
+        };
+        resources.resources.insert(key, target);
         bindings.push(slot);
     }
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(if needs_sizes_buffer {
+        runtime_bindings.len() + mappings.len()
+    } else {
+        0
+    });
     if needs_sizes_buffer {
         fields.extend(
             runtime_bindings
@@ -244,7 +275,7 @@ fn stage_slots(
 }
 
 fn vertex_mappings(layouts: &[VertexLayout]) -> Result<Vec<msl::VertexBufferMapping>, String> {
-    let mut mappings = Vec::new();
+    let mut mappings = Vec::with_capacity(layouts.len());
     for (i, layout) in layouts.iter().enumerate() {
         let stride = u32::try_from(layout.stride).map_err(|_| "Metal vertex stride exceeds u32")?;
         if stride == 0 {
@@ -252,15 +283,16 @@ fn vertex_mappings(layouts: &[VertexLayout]) -> Result<Vec<msl::VertexBufferMapp
         }
         let mut attributes = Vec::with_capacity(layout.attributes.len());
         for attr in &layout.attributes {
+            use naga_types::VertexFormat as Vf;
             let offset = u32::try_from(attr.offset)
                 .map_err(|_| "Metal vertex attribute offset exceeds u32")?;
             let format = match attr.format {
-                VertexFormat::Float32 => naga_types::VertexFormat::Float32,
-                VertexFormat::Float32x2 => naga_types::VertexFormat::Float32x2,
-                VertexFormat::Float32x3 => naga_types::VertexFormat::Float32x3,
-                VertexFormat::Float32x4 => naga_types::VertexFormat::Float32x4,
-                VertexFormat::Uint32 => naga_types::VertexFormat::Uint32,
-                VertexFormat::Unorm8x4 => naga_types::VertexFormat::Unorm8x4,
+                VertexFormat::Float32 => Vf::Float32,
+                VertexFormat::Float32x2 => Vf::Float32x2,
+                VertexFormat::Float32x3 => Vf::Float32x3,
+                VertexFormat::Float32x4 => Vf::Float32x4,
+                VertexFormat::Uint32 => Vf::Uint32,
+                VertexFormat::Unorm8x4 => Vf::Unorm8x4,
             };
             attributes.push(msl::AttributeMapping {
                 shader_location: attr.location,

@@ -85,15 +85,26 @@ where
             activities: None,
             calls,
             http,
+            #[cfg(feature = "loopback")]
+            loopback: None,
+            #[cfg(feature = "copy-output")]
+            copy: None,
+            #[cfg(feature = "text-export")]
+            export: None,
+            #[cfg(feature = "desktop-audio")]
+            seek: None,
             mailbox: Arc::default(),
             asked: HashMap::new(),
             calls_asked: 0,
             size,
             snapshot: Snapshot::default(),
             navigation: Default::default(),
+            dark: false,
             companion: TerminalCompanion::default(),
             sheet: None,
             menus: Default::default(),
+            #[cfg(feature = "shortcut-menu")]
+            shortcut: None,
             #[cfg(all(target_os = "linux", feature = "desktop"))]
             media,
             unshown: None,

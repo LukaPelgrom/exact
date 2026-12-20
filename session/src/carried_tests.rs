@@ -42,6 +42,32 @@ printf '%s\n' 'exact-carrier {"key":1,"reply":{"Called":{"Ok":[1]}}}' \
 }
 
 #[test]
+fn cancelling_queued_replies_preserves_order_and_releases_burst_capacity() {
+    let inbox = Inbox::default();
+    for key in 0..512 {
+        inbox.lock().slots.insert(key, None);
+        inbox.put(
+            0,
+            Heard::Answered(Answered {
+                key,
+                reply: Reply::Called(Ok(vec![])),
+            }),
+        );
+    }
+    for key in 128..384 {
+        inbox.cancel(key);
+    }
+    for expected in (0..128).chain(384..512) {
+        let Some(Heard::Answered(reply)) = inbox.next(Duration::ZERO) else {
+            panic!("missing answer {expected}")
+        };
+        assert_eq!(reply.key, expected);
+    }
+    assert!(inbox.next(Duration::ZERO).is_none());
+    assert!(inbox.lock().slots.capacity() <= 256);
+}
+
+#[test]
 fn process_loss_fails_only_pending_calls_and_the_next_ask_restarts() {
     let started = Cell::new(false);
     let mut channel = CarrierChannel::new(Box::new(move || {

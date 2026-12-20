@@ -1,8 +1,13 @@
 package exact.android
 
+import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RenderNode
+import android.os.Build
 import android.widget.EdgeEffect
+import android.widget.OverScroller
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal typealias NativeViewPreLayerPunch = (
@@ -17,7 +22,7 @@ internal typealias NativeViewPreLayerPunch = (
     (Canvas, SceneNode, Float, Float) -> Unit,
 ) -> Unit
 
-internal fun isRippleTargetLiveInScene(
+internal fun isCanvasTargetLive(
     scene: SceneState,
     nodeId: Int,
     generation: Int,
@@ -200,47 +205,80 @@ internal fun pointInsideRoundedNativeNode(
         !pointOutsideClosedRoundedCorners(localX, localY, node.shownWidth, effH, rTL, rTR, rBR, rBL)
 }
 
-internal fun drawOverscrollEdges(
-    canvas: Canvas,
-    wPx: Float,
-    hPx: Float,
-    topEdge: EdgeEffect,
-    bottomEdge: EdgeEffect,
-    leftEdge: EdgeEffect,
-    rightEdge: EdgeEffect,
-): Boolean {
-    var needsInvalidate = false
-    if (!topEdge.isFinished) {
-        val es = canvas.save()
-        topEdge.setSize(wPx.roundToInt(), hPx.roundToInt())
-        if (topEdge.draw(canvas)) needsInvalidate = true
-        canvas.restoreToCount(es)
+internal class ScrollEdges(context: Context) {
+    val top = EdgeEffect(context)
+    val bottom = EdgeEffect(context)
+    val left = EdgeEffect(context)
+    val right = EdgeEffect(context)
+    val active get() = !top.isFinished || !bottom.isFinished || !left.isFinished || !right.isFinished
+
+    fun release() {
+        top.onRelease()
+        bottom.onRelease()
+        left.onRelease()
+        right.onRelease()
     }
-    if (!bottomEdge.isFinished) {
-        val es = canvas.save()
-        canvas.translate(wPx, hPx)
-        canvas.rotate(180f)
-        bottomEdge.setSize(wPx.roundToInt(), hPx.roundToInt())
-        if (bottomEdge.draw(canvas)) needsInvalidate = true
-        canvas.restoreToCount(es)
+
+    inline fun draw(
+        canvas: Canvas, owner: Boolean, wPx: Float, hPx: Float, content: (Canvas) -> Unit,
+    ): Boolean {
+        if (!owner || !active) {
+            content(canvas)
+            return false
+        }
+        if (Build.VERSION.SDK_INT < 31 || !canvas.isHardwareAccelerated || wPx < 1f || hPx < 1f) {
+            content(canvas)
+            return drawEdges(canvas, wPx, hPx)
+        }
+        // Stretch affects the entire recording and accumulates on a reused
+        // RenderNode. Only View can clear it. Isolate this frame's viewport.
+        val layer = RenderNode("scroll")
+        layer.setPosition(0, 0, wPx.roundToInt(), hPx.roundToInt())
+        val target = layer.beginRecording()
+        val more = try {
+            content(target)
+            drawEdges(target, wPx, hPx)
+        } finally {
+            layer.endRecording()
+        }
+        canvas.drawRenderNode(layer)
+        return more
     }
-    if (!leftEdge.isFinished) {
-        val es = canvas.save()
-        canvas.rotate(270f)
-        canvas.translate(-hPx, 0f)
-        leftEdge.setSize(hPx.roundToInt(), wPx.roundToInt())
-        if (leftEdge.draw(canvas)) needsInvalidate = true
-        canvas.restoreToCount(es)
+
+    fun drawEdges(canvas: Canvas, wPx: Float, hPx: Float): Boolean {
+        var needsInvalidate = false
+        if (!top.isFinished) {
+            val es = canvas.save()
+            top.setSize(wPx.roundToInt(), hPx.roundToInt())
+            if (top.draw(canvas)) needsInvalidate = true
+            canvas.restoreToCount(es)
+        }
+        if (!bottom.isFinished) {
+            val es = canvas.save()
+            canvas.translate(wPx, hPx)
+            canvas.rotate(180f)
+            bottom.setSize(wPx.roundToInt(), hPx.roundToInt())
+            if (bottom.draw(canvas)) needsInvalidate = true
+            canvas.restoreToCount(es)
+        }
+        if (!left.isFinished) {
+            val es = canvas.save()
+            canvas.rotate(270f)
+            canvas.translate(-hPx, 0f)
+            left.setSize(hPx.roundToInt(), wPx.roundToInt())
+            if (left.draw(canvas)) needsInvalidate = true
+            canvas.restoreToCount(es)
+        }
+        if (!right.isFinished) {
+            val es = canvas.save()
+            canvas.rotate(90f)
+            canvas.translate(0f, -wPx)
+            right.setSize(hPx.roundToInt(), wPx.roundToInt())
+            if (right.draw(canvas)) needsInvalidate = true
+            canvas.restoreToCount(es)
+        }
+        return needsInvalidate
     }
-    if (!rightEdge.isFinished) {
-        val es = canvas.save()
-        canvas.rotate(90f)
-        canvas.translate(0f, -wPx)
-        rightEdge.setSize(hPx.roundToInt(), wPx.roundToInt())
-        if (rightEdge.draw(canvas)) needsInvalidate = true
-        canvas.restoreToCount(es)
-    }
-    return needsInvalidate
 }
 
 internal inline fun isNodeOccludedByOpaqueChild(
@@ -261,7 +299,7 @@ internal inline fun isNodeOccludedByOpaqueChild(
             val cgt = transformFor(child.id)
             if (cgt != null && (cgt.opacity < 0.999f || cgt.hasNonIdentity() || !cgt.heightOverride.isNaN())) continue
         }
-        if ((child.bgColor ushr 24) != 0xFF) continue
+        if (!scene.hasOpaqueBackground(child, 255)) continue
         if (child.radiusTL > 0f || child.radiusTR > 0f || child.radiusBR > 0f || child.radiusBL > 0f) continue
         if (child.shownX <= 0.5f &&
             child.shownY <= 0.5f &&
@@ -329,4 +367,68 @@ internal fun SceneNode.moveScroll(x: Float, y: Float): Boolean {
     scrollX = x
     scrollY = y
     return reportOffset != before
+}
+
+internal interface VideoTouch {
+    val accessibilityView: android.view.View? get() = null
+    fun hitsBar(fromBottomDp: Float): Boolean
+    fun tap()
+}
+
+internal fun shouldFirePressOnUp(
+    dragging: Boolean,
+    downTargetId: Int,
+    downTargetGen: Int,
+    scene: SceneState,
+    downX: Float,
+    downY: Float,
+    upX: Float,
+    upY: Float,
+    touchSlopPx: Float,
+    videoTap: VideoTouch? = null,
+): Boolean {
+    if (dragging || downTargetId == 0) return false
+    // The down point passed the transformed hit test. Motion within slop stays a tap.
+    if (ExactCanvasView.exceededTouchSlop(abs(upX - downX), abs(upY - downY), touchSlopPx)) return false
+    val live = scene.nodes[downTargetId] ?: return false
+    if (live.inert || live.isDisabled || live.isPointerNone || live.generation != downTargetGen) return false
+    if (EXACT_VIDEO_CONTROLS_ENABLED && videoTap != null) {
+        return live.kind == KIND_VIDEO && scene.videoControls?.invoke(live.id) === videoTap
+    }
+    return live.isPressable
+}
+
+internal fun OverScroller.releaseScroll(
+    scene: SceneState, node: SceneNode, across: Boolean, velocity: Float, minVelocity: Int, density: Float,
+): Boolean {
+    val maximum = if (across) node.maxScrollX else node.maxScrollY
+    val coast = abs(velocity) >= minVelocity
+    if (maximum <= 0f || (!coast && !SCROLL_SNAP)) return false
+    val x = (node.scrollX * density).roundToInt()
+    val y = (node.scrollY * density).roundToInt()
+    if (coast) {
+        val limit = (maximum * density).roundToInt()
+        if (across) {
+            fling(x, y, velocity.roundToInt(), 0, 0, limit, y, y)
+        } else {
+            fling(x, y, 0, velocity.roundToInt(), x, x, 0, limit)
+        }
+    }
+    if (!SCROLL_SNAP) return coast
+
+    // Choose in document points before rounding the destination to a display pixel.
+    val projected = when {
+        !coast -> if (across) node.scrollX else node.scrollY
+        across -> finalX / density
+        else -> finalY / density
+    }
+    val target = scene.snapTarget(node, across, projected)
+    if (target == projected) return coast
+    val delta = (target * density).roundToInt() - (if (across) x else y)
+    if (delta == 0) {
+        if (coast) forceFinished(true)
+        return false
+    }
+    startScroll(x, y, if (across) delta else 0, if (across) 0 else delta)
+    return true
 }

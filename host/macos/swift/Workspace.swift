@@ -1,31 +1,30 @@
 import AppKit
 
+@MainActor func trimMacWorkspaceCaches(_ host: SessionView) {
+  (host.workspaceStorage as? MacWorkspace)?.trimForIdle()
+}
+
 /// The scene owns pane widths. The split view projects the dividers over those exact frames,
 /// leaving text editors and scrolling views attached to their original superviews during a drag.
 @MainActor
 final class MacWorkspace: NSObject, NSSplitViewDelegate {
   struct Options: Decodable {
-    let panes: [String]
-    let dividers: [String]
-    let rows: String
+    let panes, dividers: [String]
+    let rows, documentField, documentTitle: String
     let unsavedIndicator: String?
-    let documentField: String
-    let documentTitle: String
   }
 
   let options: Options
   weak var host: SessionView?
   private let names: Set<String>
-  private var bindings: [String: UInt32] = [:]
+  private var bindings: [String: UInt32] = [:], initialWidths: [String: CGFloat] = [:]
   private let split = MacDividers()
   private var table: MacDataTable?
   private let preferences: UserDefaults?
   private var layout: MacWorkspaceLayout
-  private var lastWidths: [CGFloat] = []
-  private var initialWidths: [String: CGFloat] = [:]
+  private var lastWidths: [CGFloat] = [], paneFrames: [NSRect] = []
   var showingTable: Bool { layout.table }
   var tableWork: MacTableWork { table?.work ?? MacTableWork() }
-  private var paneFrames: [NSRect] = []
   private var pendingResize: (index: Int, value: CGFloat)?
   private var projecting = false
   var waitingForReview = false
@@ -48,9 +47,7 @@ final class MacWorkspace: NSObject, NSSplitViewDelegate {
     split.isVertical = true
     split.dividerStyle = .thin
     split.setAccessibilityLabel("Workspace panes")
-    for _ in options.panes {
-      split.addArrangedSubview(NSView())
-    }
+    for _ in options.panes { split.addArrangedSubview(NSView()) }
     split.delegate = self
   }
 
@@ -254,6 +251,11 @@ final class MacWorkspace: NSObject, NSSplitViewDelegate {
     paneFrames = []
     if let snapshot = host?.snapshot { sync(snapshot, whole: false, changed: [], removed: []) }
   }
+
+  func trimForIdle() {
+    compactMacDict(&bindings, floor: 32)
+    table?.compact()
+  }
 }
 
 private final class MacDividers: NSSplitView {
@@ -294,36 +296,23 @@ private final class MacTableHeading: NSTableHeaderCell {
   }
 }
 
-struct MacTableWork {
-  var pageReads = 0
-  var rowReads = 0
-  var reloads = 0
-  var patches = 0
-  var selections = 0
-}
+struct MacTableWork { var pageReads = 0, rowReads = 0, reloads = 0, patches = 0, selections = 0 }
 
 /// Only the current page is projected. AppKit owns column geometry and keyboard selection.
 /// The row action is always sent to its current scene identity.
 @MainActor
 private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   struct Row: Equatable {
-    let id: UInt32
-    let generation: UInt32
-    let title: String
-    let detail: String
+    let id, generation: UInt32
+    let title, detail: String
     var selected: Bool
   }
 
-  let container = NSScrollView()
-  let table = NSTableView()
-  private weak var host: SessionView?
-  private weak var replaced: NSView?
+  let container = NSScrollView(), table = NSTableView()
+  private weak var host: SessionView?, replaced: NSView?
   private(set) var work = MacTableWork()
-  private var childLists: [UInt32: [UInt32]] = [:]
-  private var indices: [UInt32: Int] = [:]
-  private var selected = IndexSet()
-  private var rows: [Row] = []
-  private var applying = false
+  private var childLists: [UInt32: [UInt32]] = [:], indices: [UInt32: Int] = [:]
+  private var selected = IndexSet(), rows: [Row] = [], applying = false
 
   init(host: SessionView, autosaveName: String?) {
     self.host = host
@@ -331,37 +320,41 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     for title in ["Title", "Details"] {
       let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(title))
       column.headerCell = MacTableHeading(textCell: title)
-      column.width = title == "Title" ? 148 : 112
-      column.minWidth = 70
+      (column.width, column.minWidth) = (title == "Title" ? 148 : 112, 70)
       column.resizingMask = [.autoresizingMask, .userResizingMask]
       table.addTableColumn(column)
     }
-    table.style = .fullWidth
-    table.rowSizeStyle = .medium
+    (table.style, table.rowSizeStyle, table.autoresizingMask) = (.fullWidth, .medium, [.width])
     table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-    table.autoresizingMask = [.width]
-    table.allowsColumnReordering = true
-    table.allowsColumnResizing = true
-    table.usesAlternatingRowBackgroundColors = true
-    table.allowsMultipleSelection = false
-    table.dataSource = self
-    table.delegate = self
+    (table.allowsColumnReordering, table.allowsColumnResizing) = (true, true)
+    (table.usesAlternatingRowBackgroundColors, table.allowsMultipleSelection) = (true, false)
+    (table.dataSource, table.delegate) = (self, self)
     table.setAccessibilityLabel("Items")
     if let autosaveName {
       table.autosaveName = "ExactWorkspace.Columns." + autosaveName
       table.autosaveTableColumns = true
     }
-    container.autohidesScrollers = true
-    container.hasVerticalScroller = true
-    container.hasHorizontalScroller = true
-    container.documentView = table
+    (container.autohidesScrollers, container.hasVerticalScroller) = (true, true)
+    (container.hasHorizontalScroller, container.documentView) = (true, table)
   }
 
   func detach() {
+    guard container.superview != nil || replaced != nil || !childLists.isEmpty else { return }
     container.removeFromSuperview()
     replaced?.isHidden = false
     replaced = nil
-    childLists.removeAll()
+    childLists = [:]
+    indices = [:]
+    selected = IndexSet()
+    if !rows.isEmpty {
+      rows = []
+      table.reloadData()
+    }
+  }
+
+  func compact() {
+    compactMacDict(&childLists, floor: 64)
+    compactMacDict(&indices, floor: 64)
   }
 
   func sync(
@@ -444,10 +437,11 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       if row.selected { selected.insert(next.count) }
       next.append(row)
     }
-    guard next != rows else { return }
+    guard next != rows else { return compact() }
     applying = true
     defer { applying = false }
     rows = next
+    compact()
     work.reloads += 1
     table.reloadData()
     applySelection()
@@ -473,8 +467,7 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       let id = UInt32(truncatingIfNeeded: removal.key)
       switch removal.table {
       case SceneTable.text.rawValue, SceneTable.label.rawValue: markText(id)
-      case SceneTable.authored.rawValue:
-        if let index = indices[id] { stateIndices.insert(index) }
+      case SceneTable.authored.rawValue: if let index = indices[id] { stateIndices.insert(index) }
       default: break
       }
     }
@@ -513,16 +506,13 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
       table.deselectAll(nil)
     }
   }
-
   func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-
   func tableView(_ tableView: NSTableView, objectValueFor column: NSTableColumn?, row index: Int)
     -> Any?
   {
     guard rows.indices.contains(index) else { return nil }
     return column?.identifier.rawValue == "Title" ? rows[index].title : rows[index].detail
   }
-
   func tableView(_ tableView: NSTableView, shouldSelectRow index: Int) -> Bool {
     guard rows.indices.contains(index), let snapshot = host?.snapshot else { return false }
     let row = rows[index]
@@ -530,7 +520,6 @@ private final class MacDataTable: NSObject, NSTableViewDataSource, NSTableViewDe
     return snapshot.acceptsTarget(row.id, generation: row.generation) && !snapshot.inert(row.id)
       && snapshot.node(row.id).map { $0.flags & SceneFlag.disabled == 0 } == true
   }
-
   func tableViewSelectionDidChange(_ notification: Notification) {
     let index = table.selectedRow
     guard !applying, tableView(table, shouldSelectRow: index) else { return }

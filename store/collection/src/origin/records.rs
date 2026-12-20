@@ -1,17 +1,18 @@
 use super::{store_reason, Origin};
-use crate::storage::{family_key, order_prefix, read_primary, PrimaryRecord};
+use crate::storage::{family_bytes, ordered_bytes, range, read_primary, PrimaryRecord};
 use exact_collection_api::{
     origin::*, Collection, Cut, Holding, Identity, Invalid, Key, Position, Scalar, Value, Wire,
 };
-use exact_store_api::{Batch, Bound, Operation, Range, Store};
+use exact_store_api::{Batch, Bound, Operation, Store};
 
 pub(super) const CATALOG_KEY: &[u8] = b"O\x01\x01";
 
 pub(super) fn encode_head(head: OriginHead) -> Vec<u8> {
-    let mut bytes = head.seq.to_be_bytes().to_vec();
+    let mut bytes = Vec::with_capacity(if head.last_op.is_some() { 24 } else { 8 });
+    bytes.extend_from_slice(&head.seq.to_be_bytes());
     if let Some(op) = head.last_op {
-        bytes.extend(op.epoch.to_be_bytes());
-        bytes.extend(op.counter.to_be_bytes());
+        bytes.extend_from_slice(&op.epoch.to_be_bytes());
+        bytes.extend_from_slice(&op.counter.to_be_bytes());
     }
     bytes
 }
@@ -140,9 +141,8 @@ struct Point {
 }
 
 fn locator(collection: &Collection<'_>, position: &Position) -> Result<Vec<u8>, Invalid> {
-    let mut locator = order_prefix(collection.id, &[], 0);
-    locator.extend(collection.position_key(position)?);
-    Ok(locator)
+    let pos = collection.position_key(position)?;
+    Ok([&ordered_bytes(collection.id, 2)[..], &[0; 8], &pos].concat())
 }
 
 impl Point {
@@ -164,28 +164,32 @@ impl Point {
             }
             Write::Remove(key) => (at(key), None, None),
         };
-        let mut primary = family_key(collection.id, 1, false);
-        primary.extend(collection.key(&position.key)?);
+        let primary = [
+            &family_bytes(collection.id, 1)[..],
+            &collection.key(&position.key)?,
+        ]
+        .concat();
         let locator = if !PROJECTED || row.is_some() {
             locator(collection, &position)?
         } else {
             Vec::new()
         };
         let change = match (row, set) {
-            (Some(body), _) => Change::Put(
-                PrimaryRecord {
+            (Some(body), _) => {
+                let identity = Identity {
+                    collection: collection.id,
+                    key: position.key.clone(),
+                };
+                let rec = PrimaryRecord {
                     body,
-                    identity: Identity {
-                        collection: collection.id,
-                        key: position.key.clone(),
-                    },
+                    identity,
                     position,
                     generation: 0,
                     stamp,
                     apart: Vec::new(),
-                }
-                .encode(None)?,
-            ),
+                };
+                Change::Put(rec.encode(None)?)
+            }
             (None, Some(fields)) => Change::Set(fields.into_boxed_slice()),
             (None, None) => Change::Remove,
         };
@@ -237,12 +241,12 @@ pub(super) fn stage_ordered<const PROJECTED: bool, S: Store + ?Sized>(
         .map(|write| Point::new::<PROJECTED>(collection, write, next.seq))
         .collect();
     let mut staged: Vec<Staged> = Vec::with_capacity(points.len());
-    for point in points.iter().flatten() {
-        if !staged.iter().any(|entry| entry.key == point.primary) {
+    for p in points.iter().flatten() {
+        if !staged.iter().any(|e| e.key == p.primary) {
             staged.push(Staged {
-                key: point.primary.clone(),
+                key: p.primary.clone(),
                 kept: None,
-                locator: point.locator.clone(),
+                locator: p.locator.clone(),
                 prior: false,
                 outcome: None,
             });
@@ -250,8 +254,8 @@ pub(super) fn stage_ordered<const PROJECTED: bool, S: Store + ?Sized>(
     }
     let keys: Vec<_> = staged
         .iter()
-        .flat_map(|entry| {
-            [entry.key.as_slice(), entry.locator.as_slice()]
+        .flat_map(|e| {
+            [e.key.as_slice(), e.locator.as_slice()]
                 .into_iter()
                 .take(2 - usize::from(PROJECTED))
         })
@@ -262,12 +266,12 @@ pub(super) fn stage_ordered<const PROJECTED: bool, S: Store + ?Sized>(
     }
     let mut values = values.into_iter();
     for entry in &mut staged {
-        let prior = read_primary(collection, &entry.key, values.next().ok_or(Damaged)?)
-            .map_err(|_| Damaged)?;
+        let raw = values.next().ok_or(Damaged)?;
+        let prior = read_primary(collection, &entry.key, raw.as_deref()).map_err(|_| Damaged)?;
         if !PROJECTED {
-            let locator = values.next().ok_or(Damaged)?;
+            let loc = values.next().ok_or(Damaged)?;
             if !matches!(
-                (prior.is_some(), locator.as_deref()),
+                (prior.is_some(), loc.as_deref()),
                 (true, Some([])) | (false, None)
             ) {
                 return Err(Damaged);
@@ -282,7 +286,7 @@ pub(super) fn stage_ordered<const PROJECTED: bool, S: Store + ?Sized>(
             if points
                 .iter()
                 .flatten()
-                .any(|point| point.primary == entry.key && matches!(point.change, Change::Set(_)))
+                .any(|p| p.primary == entry.key && matches!(p.change, Change::Set(_)))
             {
                 entry.kept = Some(prior);
             }
@@ -297,15 +301,16 @@ pub(super) fn stage_ordered<const PROJECTED: bool, S: Store + ?Sized>(
     }
     .into_iter();
     applied?;
-    let mut operations = vec![Operation::Put(origin.head_key.clone(), encode_head(next))];
+    let mut operations = Vec::with_capacity(1 + staged.len() * 3);
+    operations.push(Operation::Put(origin.head_key.clone(), encode_head(next)));
     for entry in staged {
-        let destination = if PROJECTED {
-            destinations
-                .next()
-                .expect("a destination for each staged row")
-        } else {
-            None
-        };
+        let destination = PROJECTED
+            .then(|| {
+                destinations
+                    .next()
+                    .expect("a destination for each staged row")
+            })
+            .flatten();
         match entry.outcome {
             Some(Outcome::Put(row)) => {
                 if !PROJECTED {
@@ -431,25 +436,24 @@ pub(crate) fn visit_primaries(
     mut visit: impl FnMut(PrimaryRecord) -> Result<(), OriginRefusal>,
 ) -> Result<(), OriginRefusal> {
     use OriginRefusal::Damaged;
-    let start = family_key(collection.id, 1, false);
-    let end = family_key(collection.id, 2, false);
-    let (edge, after) = match from {
-        Cut::Low => (start.clone(), false),
-        Cut::High => (end.clone(), false),
+    let id = collection.id;
+    let (start, end) = (family_bytes(id, 1), family_bytes(id, 2));
+    let edge_buf;
+    let (edge, after): (&[u8], bool) = match from {
+        Cut::Low => (&start, false),
+        Cut::High => (&end, false),
         Cut::Before(position) | Cut::After(position) => {
             let encode = |key| collection.key(key).map_err(OriginRefusal::InvalidWindow);
-            let order = encode(&position.order)?;
-            let key = encode(&position.key)?;
-            // The row at this order has the same primary key as its order projection.
+            let (order, key) = (encode(&position.order)?, encode(&position.key)?);
             let after = order < key || order == key && matches!(from, Cut::After(_));
-            ([start.as_slice(), &order].concat(), after)
+            edge_buf = [&start[..], &order].concat();
+            (&edge_buf, after)
         }
     };
-    // A cut before its row includes it forward. A cut after it includes it in reverse.
     let at = if reverse == after {
-        Bound::Included(edge.as_slice())
+        Bound::Included(edge)
     } else {
-        Bound::Excluded(edge.as_slice())
+        Bound::Excluded(edge)
     };
     let (lo, hi) = if reverse {
         (Bound::Included(start.as_slice()), at)
@@ -458,24 +462,16 @@ pub(crate) fn visit_primaries(
     };
     let mut checked = Ok(());
     store
-        .range(
-            Range {
-                lo,
-                hi,
-                reverse,
-                limit,
-            },
-            &mut |key, value| {
-                checked = (|| {
-                    let row = read_primary(collection, key, Some(value.to_vec()))
-                        .map_err(|_| Damaged)?
-                        .ok_or(Damaged)?;
-                    check_primary(&row, seq)?;
-                    visit(row)
-                })();
-                checked.is_ok()
-            },
-        )
+        .range(range(lo, hi, limit, reverse), &mut |key, value| {
+            checked = (|| {
+                let row = read_primary(collection, key, Some(value))
+                    .map_err(|_| Damaged)?
+                    .ok_or(Damaged)?;
+                check_primary(&row, seq)?;
+                visit(row)
+            })();
+            checked.is_ok()
+        })
         .map_err(store_reason)?;
     checked
 }

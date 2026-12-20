@@ -4,11 +4,16 @@
 component App:
   state toast = ""
   state until = 0
+  state delayMs = 0
   state fired = 0
   state at = 0
   action show(t: string):
     toast = t
-    until = performanceNow() + 500
+    let delay = t == "a" ? 400 : 500
+    until = performanceNow() + delay
+    delayMs = delay
+  action clearDelay:
+    delayMs = 0
   action hide:
     toast = ""
   action expire:
@@ -16,12 +21,13 @@ component App:
     at = performanceNow()
     toast = ""
   task gone when toast != "" key=until:
-    after(500, expire)
+    after(delayMs, expire)
   view:
     column:
       text toast testId="toast"
       button "a" press=show("a") testId="a"
       button "b" press=show("b") testId="b"
+      button "clear" press=clearDelay testId="clear"
       button "hide" press=hide testId="hide"
 
 test "on then off fires nothing":
@@ -36,6 +42,8 @@ test "a new key restarts it":
   tap "a"
   clock +300
   tap "b"
+  tap "clear"
+  expect state delayMs == 0
   clock +400
   expect state fired == 0
   clock +100

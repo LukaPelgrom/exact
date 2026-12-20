@@ -14,7 +14,7 @@ fn plain_flow(s: &BoxStyle, space: &ConstraintSpace) -> bool {
     s.display == Display::Block
         && s.writing == Writing::default()
         && s.aspect_ratio.is_none()
-        && s.columns.is_none()
+        && s.block.is_none()
         && !content_alignment::Alignment::new(s).is_active()
         && plain_align(s.grid_container.justify_items)
         && space.fragmentainer.is_none()
@@ -57,19 +57,23 @@ pub(crate) fn scroll_container(
             [Some((_, Definite(true))), Some((_, Definite(true)))]
         )
         && ctx.tree.children(ctx.node).len() <= CHUNK_SIZE * 64
-        && ctx.tree.deps(ctx.node).percentage[1] == 0
+        // The parent has resolved the port's own height. No row may read that basis.
+        && ctx.tree.deps(ctx.node).percentage[1] == u32::from(s.size[1].is_percentage())
         && ctx.tree.deps(ctx.node).calc[1] == 0
+        && ctx.tree.deps(ctx.node).viewport == 0
 }
 
 #[inline]
 pub(crate) fn child_style_ok(s: &BoxStyle) -> bool {
+    reusable_row(s, false)
+}
+
+#[inline]
+pub(crate) fn reusable_row(s: &BoxStyle, scroll: bool) -> bool {
     matches!(s.display, Display::Block | Display::Flex | Display::Grid)
-        && s.position == Position::Static
-        && s.float == FloatSide::None
-        && s.clear == ClearSide::None
-        && s.writing == Writing::default()
-        && s.margin.iter().all(|m| *m != LengthValue::Auto)
-        && plain_align(s.grid_item.justify_self)
+        && (s.position == Position::Static
+            || scroll && s.position == Position::Relative && s.inset == [LengthValue::Auto; 4])
+        && plain_placement(s)
 }
 
 #[inline]
@@ -447,8 +451,15 @@ impl Resuming for Resume {
         }
 
         let avail_w = (inner_w - m.left - m.right).max(Z);
+        let block = if cs.display == Display::Block
+            && space.needs_orthogonal_fallback(ctx.tree.deps(key))
+        {
+            space.available[1]
+        } else {
+            Available::MaxContent
+        };
         let child_space = ConstraintSpace {
-            available: [Available::Definite(avail_w), Available::MaxContent],
+            available: [Available::Definite(avail_w), block],
             percent_basis: [Some(inner_w), None],
             new_formatting_context: bfc,
             margin_strut: if bfc { MarginStrut::default() } else { strut },

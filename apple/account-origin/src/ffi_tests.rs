@@ -124,3 +124,13 @@ fn an_answer_carries_its_headers_and_a_redirect_reaches_the_door() {
         failed => panic!("{failed:?}"),
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seeded_macos_account_lease_follows_the_rows_even_with_a_different_home() {
+    let app = "com.exact.notes";
+    let root = tempfile::tempdir().unwrap();
+    let support = root.path().join(app);
+    let store = account_store(app, &support).unwrap();
+    assert_eq!(store.lease_path().parent(), Some(support.as_path()));
+}

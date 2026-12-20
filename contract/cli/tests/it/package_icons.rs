@@ -167,6 +167,7 @@ fn a_package_svg_is_read_from_the_packages_assets() {
         .canonicalize()
         .unwrap();
     let mut session = contract::CompileSession::new();
+    session.compile_path(&entry).unwrap();
     let mut build = || {
         let (result, paths) = session.observe_source_paths(|session| session.compile_path(&entry));
         assert!(
@@ -194,6 +195,13 @@ fn a_package_svg_is_read_from_the_packages_assets() {
     assert!(format!("{e}").contains("reading.forma:7:"), "{e}");
     std::fs::write(&icon, shape(PACKAGE_STAR)).unwrap();
     assert_eq!(build().unwrap().encode(), plan.encode());
+    // The same bytes outside the package still fail the ownership check.
+    let copy = dir.join("assets/copy.svg");
+    std::fs::rename(&icon, &copy).unwrap();
+    std::os::unix::fs::symlink(copy, &icon).unwrap();
+    assert_eq!(refused(&dir).id, "forma-icon-svg");
+    assert_eq!(build().unwrap_err().id, "forma-icon-svg");
+    assert_eq!(session.cache_stats().plan_hits, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

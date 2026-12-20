@@ -31,14 +31,25 @@ pub fn build_unmeasured(options: &Build) -> Envelope {
 #[derive(Default)]
 pub struct DevSession {
     compiler: contract::CompileSession,
+    cache: DevCache,
+}
+
+#[derive(Default)]
+struct DevCache {
     assets: std::sync::Arc<crate::assets::Cache>,
+    app_bundle: exact_js_ts_build::AppBundleCache,
 }
 
 impl DevSession {
+    #[cfg(test)]
+    pub(crate) fn bundle_builds(&self) -> usize {
+        self.cache.app_bundle.builds()
+    }
+
     /// Report the actual lookups of this generation even when publication fails.
     pub fn build_observed(&mut self, options: &Build) -> (Envelope, Vec<PathBuf>) {
         self.compiler.observe_source_paths(|session| {
-            build_cached(options, session, Measure::RawOnly, &mut self.assets)
+            build_cached(options, session, Measure::RawOnly, Some(&mut self.cache))
         })
     }
 }
@@ -48,7 +59,7 @@ pub fn build_dev(options: &Build, dev: &mut DevSession) -> Envelope {
         options,
         &mut dev.compiler,
         Measure::RawOnly,
-        &mut dev.assets,
+        Some(&mut dev.cache),
     )
 }
 
@@ -59,17 +70,20 @@ pub fn build_in_session(
     session: &mut contract::CompileSession,
     measure: Measure,
 ) -> Envelope {
-    build_cached(options, session, measure, &mut Default::default())
+    build_cached(options, session, measure, None)
 }
 
 fn build_cached(
     options: &Build,
     session: &mut contract::CompileSession,
     measure: Measure,
-    assets: &mut std::sync::Arc<crate::assets::Cache>,
+    mut cache: Option<&mut DevCache>,
 ) -> Envelope {
     let mut census = census::Census::default();
-    census.asset_cache = Some(std::mem::take(assets));
+    if let Some(cache) = &mut cache {
+        census.asset_cache = Some(std::mem::take(&mut cache.assets));
+        census.app_bundle = Some(std::mem::take(&mut cache.app_bundle));
+    }
     let compiled;
     let checked = match options.app.canonicalize() {
         Ok(app)
@@ -86,7 +100,9 @@ fn build_cached(
                 }
                 Err(errors) => Err(errors
                     .into_iter()
-                    .map(|error| crate::admission::compile_refusal(error, &entry, &app))
+                    .map(|error| {
+                        crate::diagnostic::compiler_refusal(error, &entry, &app, Some(session))
+                    })
                     .collect()),
             }
         }
@@ -105,8 +121,9 @@ fn build_cached(
             path.canonicalize()
         },
     );
-    if result.exit_code == 0 {
-        *assets = census.asset_cache.unwrap_or_default();
+    if let Some(cache) = cache.filter(|_| result.exit_code == 0) {
+        cache.assets = census.asset_cache.unwrap_or_default();
+        cache.app_bundle = census.app_bundle.unwrap_or_default();
     }
     result
 }
@@ -410,5 +427,40 @@ mod tests {
         assert!(fs::read_to_string(options.out.join("index.html"))
             .unwrap()
             .contains("Ready"));
+    }
+
+    /// The publisher checks an arm a use's argument decides never shows
+    /// before the plan leaves it out.
+    #[test]
+    fn a_decided_arm_is_checked_before_the_plan_leaves_it_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("app.json"),
+            r#"{"name":"Arms","app":{"id":"test.arms","name":"Arms"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("app.contract"),
+            "source answer() -> number:\n  url \"https://fixture.example/answer\"\ncomponent App\n  resource value = answer() as shape number else empty()\n  view\n    column\n      Button(loading=false)\ncomponent Button(loading: bool)\n  view\n    if loading:\n      column aria-controls=\"absent\":\n        text \"Hidden\"\n    else:\n      text \"go\"\n",
+        )
+        .unwrap();
+        for development in [true, false] {
+            let options = Build {
+                app: app.clone(),
+                out: temp.path().join("site"),
+                development,
+                fragment: None,
+            };
+            let refused = build_unmeasured(&options);
+            assert!(
+                refused.findings.iter().any(|d| d.message.contains("absent")
+                    && d.range.as_ref().is_some_and(|r| r.line == 11)),
+                "{development}: {:?}",
+                refused.findings
+            );
+            assert!(!options.out.exists());
+        }
     }
 }

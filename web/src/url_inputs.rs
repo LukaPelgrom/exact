@@ -1,9 +1,6 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
-use crate::plan::Plan;
+use crate::{plan::Plan, projection::frame_region};
 use exact_diag::Diagnostic;
 use exact_plan::bytecode::{instructions, Instruction};
 use exact_plan::{ArmsId, Code, NodesId, Opcode, Operand, RegionKind, Stdlib, TypeKind, TypesId};
@@ -31,7 +28,7 @@ pub(crate) fn first_read(plan: &Plan, query_snapshot: bool) -> Option<Input> {
     *plan.facts.url_input[usize::from(query_snapshot)].get_or_init(|| {
         let mut analyzer = Analyzer::new(plan, query_snapshot);
         for (site, node) in plan.nodes.iter().enumerate() {
-            let arm = crate::projection::enclosing_arm(plan, NodesId(site as u32));
+            let arm = node.arm;
             for binding in node.bindings.iter() {
                 if let Some(input) = analyzer.reads(plan.binding(binding).expr, arm) {
                     return Some((input, Some(site)));
@@ -39,7 +36,7 @@ pub(crate) fn first_read(plan: &Plan, query_snapshot: bool) -> Option<Input> {
             }
         }
         for (index, region) in plan.regions.iter().enumerate() {
-            let arm = crate::projection::enclosing_region_arm(plan, region);
+            let arm = region.arm;
             for code in [region.subject, region.key] {
                 if let Some(input) = analyzer.reads(code, arm) {
                     let dependent = plan.nodes.iter().position(|node| {
@@ -86,11 +83,18 @@ fn join_ty(a: AbsTy, b: AbsTy) -> AbsTy {
     }
 }
 
+fn location(name: &str, query_snapshot: bool) -> Option<&'static str> {
+    match name {
+        "fragment" => Some("fragment"),
+        "url" if !query_snapshot => Some("url"),
+        _ => None,
+    }
+}
+
 struct Analyzer<'a, 'b> {
     plan: &'a Plan<'b>,
-    entry_types: BTreeSet<u32>,
     unique_entry: Option<TypesId>,
-    location_fields: BTreeMap<u16, &'static str>,
+    location_fields: BTreeSet<u16>,
     query_snapshot: bool,
     pending: Vec<(Code, Option<ArmsId>)>,
     visited: BTreeSet<(u32, u32, Option<ArmsId>)>,
@@ -98,32 +102,22 @@ struct Analyzer<'a, 'b> {
 
 impl<'a, 'b> Analyzer<'a, 'b> {
     fn new(plan: &'a Plan<'b>, query_snapshot: bool) -> Self {
-        let entry_types: BTreeSet<u32> = plan
-            .types
-            .iter()
-            .enumerate()
-            .filter(|(_, ty)| plan.str(ty.name) == "Entry")
-            .map(|(index, _)| index as u32)
-            .collect();
-        let unique_entry =
-            (entry_types.len() == 1).then(|| TypesId(*entry_types.iter().next().unwrap()));
-        let mut location_fields = BTreeMap::new();
-        for ty in plan.types.iter().filter(|ty| plan.str(ty.name) == "Entry") {
+        let mut entries = Vec::new();
+        let mut location_fields = BTreeSet::new();
+        for (id, ty) in plan.types.iter().enumerate() {
+            if plan.str(ty.name) != "Entry" {
+                continue;
+            }
+            entries.push(TypesId(id as u32));
             for (index, field) in ty.fields.iter().enumerate() {
-                match plan.str(plan.fields[field.0 as usize].name) {
-                    "fragment" => {
-                        location_fields.insert(index as u16, "fragment");
-                    }
-                    "url" if !query_snapshot => {
-                        location_fields.insert(index as u16, "url");
-                    }
-                    _ => {}
+                if location(plan.str(plan.field(field).name), query_snapshot).is_some() {
+                    location_fields.insert(index as u16);
                 }
             }
         }
+        let unique_entry = (entries.len() == 1).then(|| entries[0]);
         Self {
             plan,
-            entry_types,
             unique_entry,
             location_fields,
             query_snapshot,
@@ -133,48 +127,24 @@ impl<'a, 'b> Analyzer<'a, 'b> {
     }
 
     fn resolve_frame(&mut self, arm: Option<ArmsId>, depth: u64, expected: RegionKind) -> AbsTy {
-        let mut row = arm;
-        for _ in 0..depth {
-            row = row.and_then(|arm| {
-                crate::projection::enclosing_region_arm(
-                    self.plan,
-                    self.plan.region(self.plan.arm(arm).region),
-                )
-            });
-        }
-        let Some(region) = row
-            .map(|arm| self.plan.region(self.plan.arm(arm).region))
-            .filter(|region| region.kind == expected)
+        let Some(region) = frame_region(self.plan, arm, depth).filter(|r| r.kind == expected)
         else {
             return AbsTy::Unknown;
         };
-        let outer = crate::projection::enclosing_region_arm(self.plan, region);
-        let subject_ty = self.infer_code(region.subject, outer);
-        match subject_ty {
-            AbsTy::Known(ty) => {
+        let outer = region.arm;
+        match self.analyze_body(region.subject, outer, false) {
+            Ok(AbsTy::Known(ty)) => {
                 let row = self.plan.type_(ty);
-                let ok = match expected {
-                    RegionKind::Each => row.kind == TypeKind::List,
-                    RegionKind::Match => row.kind == TypeKind::Option,
-                    _ => false,
-                };
-                if ok {
-                    row.elem.map_or(AbsTy::Unknown, AbsTy::Known)
-                } else {
-                    AbsTy::Unknown
+                match (expected, row.kind) {
+                    (RegionKind::Each, TypeKind::List) | (RegionKind::Match, TypeKind::Option) => {
+                        row.elem.map_or(AbsTy::Unknown, AbsTy::Known)
+                    }
+                    _ => AbsTy::Unknown,
                 }
             }
-            AbsTy::OptKnown(ty) if expected == RegionKind::Match => AbsTy::Known(ty),
+            Ok(AbsTy::OptKnown(ty)) if expected == RegionKind::Match => AbsTy::Known(ty),
             _ => AbsTy::Unknown,
         }
-    }
-
-    fn infer_code(&mut self, code: Code, arm: Option<ArmsId>) -> AbsTy {
-        let Ok(insns) = instructions(self.plan.code(code)).collect::<Result<Vec<_>, _>>() else {
-            return AbsTy::Unknown;
-        };
-        self.analyze_range(&insns, 0, insns.len(), &[], arm, false)
-            .unwrap_or(AbsTy::Unknown)
     }
 
     // Stop at the first refusal. A fully visited body is safe to skip in the same arm.
@@ -182,7 +152,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         self.pending.push((code, arm));
         while let Some((body, arm)) = self.pending.pop() {
             if self.visited.insert((body.offset, body.len, arm)) {
-                if let Err(input) = self.analyze_body(body, arm) {
+                if let Err(input) = self.analyze_body(body, arm, true) {
                     return Some(input);
                 }
             }
@@ -190,12 +160,16 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         None
     }
 
-    fn analyze_body(&mut self, code: Code, arm: Option<ArmsId>) -> Result<(), &'static str> {
+    fn analyze_body(
+        &mut self,
+        code: Code,
+        arm: Option<ArmsId>,
+        check_reads: bool,
+    ) -> Result<AbsTy, &'static str> {
         let Ok(insns) = instructions(self.plan.code(code)).collect::<Result<Vec<_>, _>>() else {
             return Err("query or fragment");
         };
-        self.analyze_range(&insns, 0, insns.len(), &[], arm, true)?;
-        Ok(())
+        self.analyze_range(&insns, 0, insns.len(), &[], arm, check_reads)
     }
 
     fn analyze_range(
@@ -266,24 +240,6 @@ impl<'a, 'b> Analyzer<'a, 'b> {
             let mut fallthrough = Some(idx + 1);
 
             match ins.op {
-                Opcode::Number
-                | Opcode::Bool
-                | Opcode::Str
-                | Opcode::None
-                | Opcode::Unit
-                | Opcode::LoadIndex
-                | Opcode::PendingResource
-                | Opcode::PendingMutation
-                | Opcode::FailedResource
-                | Opcode::FailedMutation
-                | Opcode::CurrentResource
-                | Opcode::HasMoreResource
-                | Opcode::CappedResource
-                | Opcode::FailedMoreResource
-                | Opcode::FailureMoreResource
-                | Opcode::PendingMoreResource
-                | Opcode::FailureResource
-                | Opcode::FailureMutation => stack.push(AbsTy::NonEntry),
                 Opcode::Some => {
                     let v = stack.pop().unwrap_or(AbsTy::Unknown);
                     stack.push(match v {
@@ -323,93 +279,30 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                     stack.push(ty);
                 }
                 Opcode::LoadParam => stack.push(AbsTy::Unknown),
-                Opcode::Record => {
-                    let ty = TypesId(a0 as u32);
-                    let count = self.plan.type_(ty).fields.len as usize;
-                    for _ in 0..count {
-                        stack.pop();
-                    }
-                    stack.push(AbsTy::Known(ty));
-                }
-                Opcode::List => {
-                    for _ in 0..(a0 as usize) {
-                        stack.pop();
-                    }
-                    stack.push(AbsTy::NonEntry);
-                }
-                Opcode::NativeProps => {
-                    for _ in 0..(a0 as usize * 2) {
-                        stack.pop();
-                    }
-                    stack.push(AbsTy::NonEntry);
-                }
                 Opcode::Field => {
-                    let field_idx = a0 as u16;
-                    let recv = stack.pop().unwrap_or(AbsTy::Unknown);
-                    match recv {
-                        AbsTy::Known(ty) if self.entry_types.contains(&ty.0) => {
-                            let row = self.plan.type_(ty);
-                            if let Some(field_id) = row.fields.iter().nth(field_idx as usize) {
-                                let field = &self.plan.fields[field_id.0 as usize];
-                                if check_reads && self.plan.router.is_some() {
-                                    match self.plan.str(field.name) {
-                                        "fragment" => return Err("fragment"),
-                                        "url" if !self.query_snapshot => return Err("url"),
-                                        _ => {}
-                                    }
-                                }
-                                stack.push(AbsTy::Known(field.ty));
-                            } else {
-                                if check_reads
-                                    && self.plan.router.is_some()
-                                    && self.location_fields.contains_key(&field_idx)
-                                {
-                                    return Err("query or fragment");
-                                }
-                                stack.push(AbsTy::Unknown);
-                            }
-                        }
-                        AbsTy::Known(ty) => {
-                            let row = self.plan.type_(ty);
-                            if let Some(field_id) = row.fields.iter().nth(field_idx as usize) {
-                                stack.push(AbsTy::Known(self.plan.fields[field_id.0 as usize].ty));
-                            } else {
-                                stack.push(AbsTy::Unknown);
-                            }
-                        }
-                        AbsTy::NonEntry | AbsTy::Unknown | AbsTy::OptKnown(_) => {
-                            if check_reads
-                                && self.plan.router.is_some()
-                                && self.location_fields.contains_key(&field_idx)
+                    let index = a0 as u16;
+                    let row = match stack.pop() {
+                        Some(AbsTy::Known(ty)) => Some(self.plan.type_(ty)),
+                        _ => None,
+                    };
+                    let field = row
+                        .and_then(|ty| ty.fields.iter().nth(index as usize))
+                        .map(|id| self.plan.field(id));
+                    if check_reads
+                        && self.plan.router.is_some()
+                        && row.is_none_or(|ty| self.plan.str(ty.name) == "Entry")
+                    {
+                        if let Some(field) = field {
+                            if let Some(input) =
+                                location(self.plan.str(field.name), self.query_snapshot)
                             {
-                                return Err("query or fragment");
+                                return Err(input);
                             }
-                            stack.push(AbsTy::Unknown);
+                        } else if self.location_fields.contains(&index) {
+                            return Err("query or fragment");
                         }
                     }
-                }
-                Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::Div
-                | Opcode::Rem
-                | Opcode::Eq
-                | Opcode::Ne
-                | Opcode::Lt
-                | Opcode::Le
-                | Opcode::Gt
-                | Opcode::Ge
-                | Opcode::Concat => {
-                    stack.pop();
-                    stack.pop();
-                    stack.push(AbsTy::NonEntry);
-                }
-                Opcode::Neg | Opcode::Not => {
-                    stack.pop();
-                    stack.push(AbsTy::NonEntry);
-                }
-                Opcode::Pop | Opcode::StoreSlot => {
-                    stack.pop();
+                    stack.push(field.map_or(AbsTy::Unknown, |f| AbsTy::Known(f.ty)));
                 }
                 Opcode::BindLocal => {
                     locals.push(stack.pop().unwrap_or(AbsTy::Unknown));
@@ -420,17 +313,6 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 Opcode::DropLocal => {
                     locals.pop();
                 }
-                Opcode::Command => {
-                    for _ in 0..(ins.args[1] as usize) {
-                        stack.pop();
-                    }
-                }
-                Opcode::Send => {
-                    for _ in 0..(ins.args[2] as usize) {
-                        stack.pop();
-                    }
-                }
-                Opcode::Refresh | Opcode::MoreResource | Opcode::RetryResource => {}
                 Opcode::Return => {
                     let top = stack.pop().unwrap_or(AbsTy::Unknown);
                     result = Some(result.map_or(top, |prev| join_ty(prev, top)));
@@ -525,6 +407,16 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                     };
                     stack.push(ret);
                 }
+                _ => {
+                    let (pop, produces) =
+                        self.plan.stack_effect(&ins).ok_or("query or fragment")?;
+                    stack.truncate(stack.len().saturating_sub(pop));
+                    if ins.op == Opcode::Record {
+                        stack.push(AbsTy::Known(TypesId(a0 as u32)));
+                    } else if produces {
+                        stack.push(AbsTy::NonEntry);
+                    }
+                }
             }
 
             if let Some(next) = fallthrough {
@@ -561,21 +453,15 @@ pub(crate) fn needed(plan: &Plan) -> bool {
 pub(crate) fn shared_hrefs(plan: &Plan) -> BTreeSet<exact_plan::NodesId> {
     use crate::projection::props;
     plan.view_nodes()
-        .filter_map(|(site, _)| {
+        .filter_map(|(site, node)| {
             let href = props::binding(plan, site, exact_kernel_style::PropId::Href)?;
             let site = NodesId(site as u32);
-            shared_href(
-                plan,
-                href.expr,
-                crate::projection::enclosing_arm(plan, site),
-            )
-            .then_some(site)
+            shared_href(plan, href.expr, node.arm).then_some(site)
         })
         .collect()
 }
 
 fn shared_href(plan: &Plan, expression: Code, arm: Option<ArmsId>) -> bool {
-    use crate::projection::enclosing_region_arm;
     let mut pending = vec![(expression, arm)];
     let mut visited = BTreeSet::new();
     while let Some((code, arm)) = pending.pop() {
@@ -589,19 +475,12 @@ fn shared_href(plan: &Plan, expression: Code, arm: Option<ArmsId>) -> bool {
                     return true;
                 }
                 Opcode::LoadItem | Opcode::LoadIndex => {
-                    let mut row = arm;
-                    for _ in 0..id {
-                        row = row.and_then(|arm| {
-                            enclosing_region_arm(plan, plan.region(plan.arm(arm).region))
-                        });
-                    }
-                    let Some(region) = row
-                        .map(|arm| plan.region(plan.arm(arm).region))
+                    let Some(region) = frame_region(plan, arm, id)
                         .filter(|region| region.kind == RegionKind::Each)
                     else {
                         return true;
                     };
-                    pending.push((region.subject, enclosing_region_arm(plan, region)));
+                    pending.push((region.subject, region.arm));
                 }
                 Opcode::LoadDerive => {
                     let derive = &plan.derives[id as usize];

@@ -296,7 +296,69 @@ fn a_product_checks_each_nonempty_range_once_and_counts_every_reference() {
 }
 
 #[test]
-fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
+fn property_words_are_required_for_each_binding_that_reads_them() {
+    let missing = |node: &str| {
+        let plan = contract::compile(&format!("component App:\n  view:\n    {node}\n")).unwrap();
+        DYNAMIC
+            .admit_linked::<true, { DYNAMIC.selection() & !PROPERTY_WORDS }>(&plan)
+            .unwrap()
+            .missing
+            .get("property-words.unlinked")
+            .copied()
+            .unwrap_or(0)
+    };
+    let button = r#"button "OK""#;
+    let dialog = r#"dialog id="sheet""#;
+    for (node, attribute, required) in [
+        (button, r#"-exact-control-size="small""#, true),
+        ("view", r#"-exact-press-haptic="none""#, true),
+        (dialog, r#"navigationDetent="medium""#, !cfg!(exact_native)),
+        (dialog, r#"navigationGrabber="hidden""#, !cfg!(exact_native)),
+        ("view", "width=44", false),
+    ] {
+        assert_eq!(
+            missing(&format!("{node} {attribute}")),
+            missing(node) + usize::from(required),
+            "{attribute}"
+        );
+    }
+}
+
+#[test]
+fn routed_grabbers_are_portable_and_require_closed_values() {
+    let source = r#"routes nav:
+  home "/":
+    detail "/detail" modal-on-compact
+component App:
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` navigationGrabber="hidden":
+          text "Content"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let missing = |host, plan: &Plan| DYNAMIC.admit_on(host, plan, |_, _| {}).unwrap().missing;
+    let key = "prop.navigationGrabber";
+    for host in [
+        AdmissionHost::UIKit,
+        AdmissionHost::AppKit,
+        AdmissionHost::AndroidCanvas,
+        AdmissionHost::Gtk,
+        AdmissionHost::Portable,
+    ] {
+        assert!(!missing(host, &plan).contains_key(key));
+    }
+    let mut seeded = plan.clone();
+    let index = plan.strings.iter().position(|s| s == "hidden").unwrap();
+    seeded.strings.set(index, "shown");
+    assert_eq!(
+        missing(AdmissionHost::UIKit, &seeded).get("value.prop.navigationGrabber"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn native_dialog_sheets_admit_closed_heights_and_grabbers() {
     let compile = |node: &str, attrs: &str| {
         contract::compile(&format!(
             "component App\n  view\n    column\n      {node} {attrs}\n        text \"Contents\"\n"
@@ -305,7 +367,11 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
     };
     let inspect = |plan: &Plan, host| DYNAMIC.admit_on(host, plan, |_, _| {}).unwrap().missing;
     let dialog = r#"dialog id="sheet""#;
-    let apple = [AdmissionHost::UIKit, AdmissionHost::AppKit];
+    let sheet_hosts = [
+        AdmissionHost::UIKit,
+        AdmissionHost::AppKit,
+        AdmissionHost::AndroidCanvas,
+    ];
     let mask = |attrs| native_tables::selection_for_native(&compile(dialog, attrs), false);
     let reader = mask(r#"closedby="none""#);
     assert_ne!(mask(""), reader);
@@ -313,34 +379,43 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
     assert_eq!(mask(r#"navigationDetent="large""#), reader);
     for heights in [
         "",
+        "medium",
+        "large",
         "medium large",
         "  medium   large  ",
         "fit-content",
         "fit-content large",
+        "45% large",
         "20% medium 100%",
         "128.5 300 large",
     ] {
-        let plan = compile(
-            dialog,
-            &format!(r#"navigationDetent="{heights}" navigationGrabber="auto""#),
-        );
-        for host in apple {
-            let gaps = inspect(&plan, host);
-            assert!(gaps.is_empty(), "{heights}: {gaps:?}");
+        for grabber in ["auto", "visible", "hidden"] {
+            let plan = compile(
+                dialog,
+                &format!(r#"navigationDetent="{heights}" navigationGrabber="{grabber}""#),
+            );
+            for host in sheet_hosts {
+                let gaps = inspect(&plan, host);
+                assert!(gaps.is_empty(), "{heights}/{grabber}: {gaps:?}");
+            }
         }
     }
     let attrs = r#"navigationDetent="medium large" navigationGrabber="hidden""#;
-    for (node, host) in [
-        ("column", AdmissionHost::UIKit),
-        (r#"column navigationKey="route""#, AdmissionHost::UIKit),
-        ("column", AdmissionHost::AppKit),
-        (r#"column navigationKey="route""#, AdmissionHost::AppKit),
-        (r#"dialog id="menu" popover="auto""#, AdmissionHost::AppKit),
-        (dialog, AdmissionHost::AndroidCanvas),
-    ] {
-        let gaps = inspect(&compile(node, attrs), host);
+    let refused = |plan: &Plan, host| {
+        let gaps = inspect(plan, host);
         for key in ["prop.navigationDetent", "prop.navigationGrabber"] {
-            assert_eq!(gaps.get(key), Some(&1), "{node}: {gaps:?}");
+            assert_eq!(gaps.get(key), Some(&1), "{key}: {gaps:?}");
+        }
+    };
+    refused(&compile(dialog, attrs), AdmissionHost::Portable);
+    for node in [
+        "column",
+        r#"column navigationKey="route""#,
+        r#"dialog id="sheet" popover="auto""#,
+    ] {
+        let plan = compile(node, attrs);
+        for host in sheet_hosts {
+            refused(&plan, host);
         }
     }
     let alert = contract::compile(&format!(
@@ -353,9 +428,20 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
 "#
     ))
     .unwrap();
-    let gaps = inspect(&alert, AdmissionHost::AppKit);
-    for key in ["prop.navigationDetent", "prop.navigationGrabber"] {
-        assert_eq!(gaps.get(key), Some(&1), "{gaps:?}");
+    let titled_alert = contract::compile(&format!(
+        r#"component App
+  view
+    column
+      dialog id="sheet" role="alertdialog" {attrs}
+        text "Title"
+        text "Contents"
+        button "OK" commandfor="sheet" command="close"
+"#
+    ))
+    .unwrap();
+    for host in sheet_hosts {
+        refused(&alert, host);
+        refused(&titled_alert, host);
     }
     let mut branch = contract::compile(
         r#"component App
@@ -372,7 +458,7 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
     .unwrap();
     let index = branch.strings.iter().position(|s| s == "240").unwrap();
     branch.strings.set(index, "-1");
-    for host in apple {
+    for host in sheet_hosts {
         assert_eq!(
             inspect(&branch, host).get("value.prop.navigationDetent"),
             Some(&1)
@@ -384,7 +470,7 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
         let mut seeded = plan.clone();
         let index = plan.strings.iter().position(|s| s == word).unwrap();
         seeded.strings.set(index, bad);
-        for host in apple {
+        for host in sheet_hosts {
             let gaps = inspect(&seeded, host);
             assert_eq!(gaps.get(key), Some(&1), "{bad}: {gaps:?}");
         }
@@ -401,4 +487,193 @@ fn apple_dialog_sheets_admit_closed_heights_and_grabbers() {
         reject("medium large", bad, "value.prop.navigationDetent");
     }
     reject("hidden", "shown", "value.prop.navigationGrabber");
+}
+
+#[test]
+fn android_open_url_needs_the_command_drain() {
+    let compile = |args: &str| {
+        contract::compile(&format!(
+            "component App:\n  action go:\n    openURL({args})\n  view:\n    button id=\"status\" press=go:\n      text \"Open\"\n"
+        )).unwrap()
+    };
+    let open = compile("\"app-settings:\"");
+    let reply = compile("\"https://example.com\", \"status\"");
+    assert!(open_url_required(&open) && !open_url_required(&reply));
+    for host in [AdmissionHost::AndroidCanvas, AdmissionHost::Portable] {
+        for drain in [false, true] {
+            let mut links = DYNAMIC;
+            links.property_mask |= TEXT_ROOT | IMAGE_ERRORS | ORIENTATIONLOCK;
+            if drain {
+                links.property_mask |= HOST_COMMANDS;
+            }
+            let missing =
+                |plan: &exact_plan::Plan| links.admit_on(host, plan, |_, _| {}).unwrap().missing;
+            let bridge = host == AdmissionHost::AndroidCanvas && support::URL_ROWS;
+            assert_eq!(
+                missing(&open).contains_key("command.openURL"),
+                !(bridge && drain)
+            );
+            let refused = missing(&reply);
+            assert_eq!(refused.contains_key("command.openURL.reply"), bridge);
+            assert_eq!(refused.contains_key("command.openURL"), !bridge);
+        }
+    }
+}
+
+#[test]
+fn orientationlock_requires_its_own_consumer_and_a_wired_host() {
+    let plan = contract::compile(
+        "component App\n  view\n    column orientationlock=\"current\"\n      text \"a\"\n",
+    )
+    .unwrap();
+    assert!(orientationlock_required(&plan));
+    assert!(!wakelock_required(&plan));
+    check_screen_column(PropId::Orientationlock, support::ORIENTATION_ROWS);
+    // A reader cannot consume a column the product omitted.
+    let without_columns = DYNAMIC
+        .with_orientationlock(true)
+        .admit_linked::<false, 0>(&plan)
+        .unwrap();
+    assert!(without_columns.missing.contains_key("prop.orientationlock"));
+    for (name, host) in SCREEN_HOSTS {
+        for linked in [false, true] {
+            let links = DYNAMIC.with_wakelock(!linked).with_orientationlock(linked);
+            let admission = links.admit_on(host, &plan, |_, _| {}).unwrap();
+            let allowed = linked
+                && support::ORIENTATION_ROWS
+                && matches!(host, AdmissionHost::UIKit | AdmissionHost::Portable);
+            assert_eq!(
+                admission.missing.contains_key("prop.orientationlock"),
+                !allowed,
+                "{name} linked={linked}"
+            );
+            assert_eq!(links.selection(), DYNAMIC.selection());
+        }
+    }
+}
+
+#[test]
+fn seeded_portable_copy_needs_both_the_command_link_and_the_writer() {
+    let plan = contract::compile(
+        r#"component App:
+  action copy:
+    copyText("tea")
+  view:
+    button "Copy" press=copy
+"#,
+    )
+    .unwrap();
+    for linked in [false, true] {
+        for command in [None, DYNAMIC.clipboard] {
+            let links = Links {
+                clipboard: command,
+                ..DYNAMIC.with_clipboard_writer(linked)
+            };
+            let checked = links
+                .admit_on(AdmissionHost::Portable, &plan, |_, _| {})
+                .unwrap();
+            assert_eq!(
+                checked.missing.contains_key("command.copyText"),
+                !(linked && command.is_some()),
+                "linked={linked}, command={}",
+                command.is_some()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "desktop-audio")]
+#[test]
+fn seeded_desktop_audio_requires_its_own_presenter() {
+    let compile = |leaf: &str| {
+        contract::compile(&format!(
+            r#"component App:
+  state paused = true
+  action finish:
+    paused = true
+  action reject(reason: string):
+    paused = true
+  action clock(seconds: number):
+    paused = seconds == 0
+  view:
+    column:
+      {leaf}
+"#
+        ))
+        .unwrap()
+    };
+    let audio = r#"audio "track" paused=paused ended=finish error=reject"#;
+    let links = Links {
+        native: Some(&native_tables::NativeTables::DESKTOP_AUDIO),
+        ..DYNAMIC
+    };
+    let admits = |links: Links, leaf: &str| {
+        links
+            .admit_on(AdmissionHost::Portable, &compile(leaf), |_, _| {})
+            .unwrap()
+            .missing
+            .is_empty()
+    };
+    assert!(!admits(DYNAMIC, audio));
+    assert!(admits(links, audio));
+    assert!(admits(links, r#"audio "track""#));
+    let movies = Links {
+        native: Some(&native_tables::NativeTables::DESKTOP_VIDEO),
+        ..DYNAMIC
+    };
+    assert!(admits(movies, audio));
+    let video = audio.replace("audio ", "video ");
+    assert!(admits(movies, &video));
+    let timed = Links {
+        native: Some(&const { native_tables::NativeTables::DESKTOP_VIDEO.with_media_time(true) }),
+        ..DYNAMIC
+    };
+    let seek = contract::compile(
+        r#"component App:
+  action jump:
+    fastSeek("track", 10)
+  view:
+    column:
+      audio "music" id="track"
+      button "Jump" press=jump
+"#,
+    )
+    .unwrap();
+    let seeking = Links {
+        native: Some(
+            &const {
+                native_tables::NativeTables::DESKTOP_AUDIO
+                    .with_media_time(true)
+                    .with_media_seek(true)
+            },
+        ),
+        ..DYNAMIC
+    };
+    for (presenter, allowed) in [(links, false), (timed, false), (seeking, true)] {
+        let checked = presenter
+            .admit_on(AdmissionHost::Portable, &seek, |_, _| {})
+            .unwrap();
+        assert_eq!(checked.missing.contains_key("command.fastSeek"), !allowed);
+    }
+    for handler in ["timeupdate", "durationchange"] {
+        for leaf in [audio, &video] {
+            let element = format!("{leaf} {handler}=clock");
+            assert!(!admits(movies, &element));
+            assert!(!admits(links, &element));
+            assert!(admits(timed, &element));
+        }
+    }
+    for option in ["controls=true", "loop=true", "muted=true", "playbackRate=2"] {
+        assert!(!admits(movies, &format!("{video} {option}")));
+    }
+    for leaf in [
+        &format!("{audio} controls=true"),
+        &format!("{audio} volume=0.5"),
+        &format!("{audio} loop=true"),
+        r#"video "track""#,
+        &audio.replace("audio ", "video "),
+        r#"image "plant.png" error=reject"#,
+    ] {
+        assert!(!admits(links, leaf), "{leaf}");
+    }
 }

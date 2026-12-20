@@ -232,6 +232,7 @@ fn composed_positions_and_cuts_have_the_declared_order() {
 
 fn packet<T: Record + std::fmt::Debug + PartialEq>(value: &T) -> Vec<u8> {
     let bytes = encode(&SCHEMA, value).unwrap();
+    assert_eq!(bytes.len(), 2 + value.encoded_size());
     assert_eq!(&decode::<T>(&SCHEMA, &bytes).unwrap(), value);
     for prefix in 0..bytes.len() {
         assert!(

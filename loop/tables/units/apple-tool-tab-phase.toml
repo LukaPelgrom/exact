@@ -1,11 +1,10 @@
-check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 --exact live_and_cold_tab_urls_match_the_hostless_engine tab_selection_touches_only_the_departed_and_entered_tabs auto_chrome_matches_at_each_tab_root viewport_work::system_bars_follow_the_visible_route_and_presentation viewport_work::duo_scroll_policies_follow_the_controller_guide"
+check = "cargo test -p exact-apple-tool --test navigation_phase -- --ignored --nocapture --test-threads=1 --exact live_and_cold_tab_urls_match_the_hostless_engine tab_selection_touches_only_the_departed_and_entered_tabs auto_chrome_matches_at_each_tab_root viewport_work::system_bars_follow_the_visible_route_and_presentation viewport_work::duo_scroll_policies_follow_the_controller_guide viewport_work::moving_edge_applies_bar_settings_and_moves_the_first_row_once"
 
 exclusive = ["simulator"]
 
 prebuilt = ["cache:apple-simulator"]
 
 gate = false
-daily = true
 platform = "macos"
 
 package = "exact-apple-tool"
@@ -14,4 +13,4 @@ paths = ["apple", "scene", "engine", "apps/apple-navigation", "apps/apple-tabs",
 
 requires = ["xcrun --find simctl"]
 
-reason = "Independent UIKit navigation comparisons and painted outlet checks cover scroll clips, appearance, paint-only turns, focused stacks, sheets, Back and system margins."
+reason = "Compare tab selection and visible bars with the hostless engine. In Duo Lab, check scroll insets and the first row as the navigation bar moves."

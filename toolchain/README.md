@@ -80,7 +80,7 @@ For iOS, supply the device and simulator host descriptors through
 The first build installs the pinned platform part and checks the actual
 links. `--plan` can inspect the available pins without a download. An
 unpublished combination needs a new release from its producer. For local
-phone previews run `exact build ios --profile app-drop` or
+phone previews run `exact build ios --profile app-drop --unsigned` or
 `exact build android --profile app-drop`. Upload the resulting IPA or APK
 separately. The preview commands do not contact AppDrop.
 

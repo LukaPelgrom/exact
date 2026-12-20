@@ -62,6 +62,38 @@ fn space_modes_and_source_map() {
     assert_eq!(items.utf16_offset(6), Some(4));
 }
 #[test]
+fn justification_expands_no_break_spaces() {
+    let style = TextStyle {
+        text_align: TextAlign::Justify,
+        ..Default::default()
+    };
+    // Each character advances 1 px. The browser skips the last character
+    // when sharing extra space between word separators.
+    for (text, width, expected) in [
+        (
+            "aa\u{a0}bb cc dddddddd",
+            10.,
+            &[0., 1., 2., 4., 5., 6., 8., 9.][..],
+        ),
+        ("aa\u{a0}bb dddddddd", 8., &[0., 1., 2., 6., 7.][..]),
+        ("aa bb\u{a0} dddddddd", 8., &[0., 1., 2., 5., 6., 7.][..]),
+        // The figure space keeps its fixed width.
+        (
+            "aa\u{2007}bb\u{a0}cc dddddddd",
+            10.,
+            &[0., 1., 2., 3., 4., 5., 8., 9.][..],
+        ),
+    ] {
+        let p = prepare(text, style.clone(), width);
+        let lines = p.layout(&mut DeterministicShaper { em: 1. }, None);
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert_eq!(lines[0].used, px(width), "{text:?}");
+        let at: Vec<_> = lines[0].glyphs.iter().map(|g| g.inline).collect();
+        let expected: Vec<_> = expected.iter().map(|&x| px(x)).collect();
+        assert_eq!(at, expected, "{text:?}");
+    }
+}
+#[test]
 fn browser_corpus() {
     let corpus = include_str!("breaks.txt");
     let key = corpus
@@ -904,4 +936,100 @@ fn conditionally_hanging_spaces_count_toward_max_content() {
         (soft.used, soft.max_content_used, soft.hanging.is_some()),
         (px(2.), px(2.), true)
     );
+}
+
+// The deterministic shaper advances 10 px for each scalar it receives.
+fn check_letter_spacing(cases: &[(&str, f64, f64)]) {
+    let shaper = &mut DeterministicShaper { em: 10. };
+    for &(text, glyphs, gaps) in cases {
+        let items = Items::plain(text);
+        for spacing in [2., -2.] {
+            let style = TextStyle {
+                letter_spacing: px(spacing),
+                ..Default::default()
+            };
+            let p = Prepared::new(&items, &[style], Settings::default(), shaper).unwrap();
+            let width = px(glyphs * 10. + gaps * spacing);
+            let lines = p.layout(shaper, None);
+            assert_eq!(lines.len(), 1, "{text:?}");
+            assert_eq!(lines[0].used, width, "{text:?}");
+            assert_eq!(p.max_content_width(shaper), width, "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn letter_spacing_follows_each_grapheme_cluster() {
+    check_letter_spacing(&[
+        ("cafe", 4., 4.),
+        ("cafe\u{301}", 5., 4.),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 5., 1.),
+        ("\u{1f44d}\u{1f3fd}", 2., 1.),
+        ("\u{1f1fb}\u{1f1f3}", 2., 1.),
+        ("\u{915}\u{94d}\u{937}", 3., 1.),
+        ("\u{5d1}\u{5bc}\u{5d2}", 3., 2.),
+        ("a\u{200c}b", 3., 2.),
+        ("a\u{200d}b", 3., 2.),
+        ("a\u{fe0f}b", 3., 2.),
+        ("a\u{200b}b", 2., 2.),
+        ("\u{200d}A", 2., 1.),
+        ("\u{200c}A", 2., 1.),
+        ("\u{fe0f}A", 2., 1.),
+        ("a\u{2062}b", 3., 2.),
+        ("\u{34f}A", 2., 1.),
+        ("\u{e0100}A", 2., 1.),
+    ]);
+}
+
+#[test]
+fn letter_spacing_leaves_cursive_letters_joined() {
+    check_letter_spacing(&[
+        ("\u{633}\u{644}\u{627}\u{645}", 4., 0.),
+        ("\u{633}\u{644} \u{639}\u{644}", 5., 1.),
+        ("\u{633}\u{a0}\u{639}", 3., 1.),
+        ("ab \u{633}\u{644}", 5., 3.),
+        ("\u{182e}\u{1823}", 2., 0.),
+        ("\u{710}\u{712}", 2., 0.),
+        ("\u{7ca}\u{7cb}", 2., 0.),
+        ("\u{840}\u{841}", 2., 0.),
+        ("\u{a840}\u{a841}", 2., 0.),
+        ("\u{10d00}\u{10d01}", 2., 0.),
+    ]);
+}
+
+#[test]
+fn letter_spacing_keeps_marks_on_their_base_in_visual_order() {
+    let styles = [TextStyle {
+        letter_spacing: px(2.),
+        ..Default::default()
+    }];
+    let shaper = &mut DeterministicShaper { em: 10. };
+    for text in ["e\u{301}x", "a\u{94d}b", "\u{5d2}\u{5d1}\u{5bc}"] {
+        let items = Items::plain(text);
+        let p = Prepared::new(&items, &styles, Settings::default(), shaper).unwrap();
+        let glyphs = &p.layout(shaper, None)[0].glyphs;
+        let at: Vec<_> = glyphs.iter().map(|g| g.inline).collect();
+        assert_eq!(at, [px(0.), px(10.), px(22.)], "{text:?}");
+    }
+}
+
+#[test]
+fn letter_spacing_wraps_at_the_measured_cluster_width() {
+    let items = Items::plain("e\u{301} x");
+    let shaper = &mut DeterministicShaper { em: 10. };
+    for (spacing, width) in [(2., 49.), (-2., 37.)] {
+        let style = TextStyle {
+            letter_spacing: px(spacing),
+            word_spacing: px(3.),
+            ..Default::default()
+        };
+        let mut p = Prepared::new(&items, &[style], Settings::default(), shaper).unwrap();
+        assert_eq!(p.max_content_width(shaper), px(width));
+        p.settings.width = px(width);
+        assert_eq!(p.layout(shaper, None).len(), 1);
+        p.settings.width = px(width - 1.);
+        let lines = p.layout(shaper, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].used, px(20. + spacing));
+    }
 }

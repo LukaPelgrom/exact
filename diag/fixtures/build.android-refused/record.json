@@ -1,0 +1,29 @@
+{
+  "id": "build.android-refused",
+  "class": "finding",
+  "severity": "error",
+  "message": "local/scan -> reader.aar!/proguard.txt: unsupported Android library contribution. Use a library without consumer shrinker rules.\nlocal/scan -> reader.aar!/AndroidManifest.xml: missing approval for android.permission.CAMERA. Approve it in app.json android.permissions or use a library without it.",
+  "range": null,
+  "lost": "No new Android APK was published.",
+  "expected": null,
+  "actual": null,
+  "related": [],
+  "host_fact": null,
+  "fixes": [
+    {
+      "title": "Retry after resolving the build errors",
+      "applicability": "none",
+      "action": {
+        "kind": "command",
+        "argv": [
+          "exact",
+          "build",
+          "android",
+          "--json"
+        ]
+      }
+    }
+  ],
+  "doc": "diag/REFERENCE.md#build.android-refused",
+  "consequences": []
+}

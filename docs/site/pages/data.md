@@ -35,7 +35,19 @@ component Settings:
 - A persisted state holds a number, a string, a bool, or an option or list of those. A string can have a fixed set of values, as in `state level: enum<"low", "high"> = "low" persist`. A declared type such as `enum Level = Low | High` or a record gets `type-persist-type`. Save the selected case as a string or each field as a separate state.
 - Only the root component's state can be persisted. A child component's state is refused with `type-persist-child`.
 - The web keeps each value in the browser's `localStorage`. [Offline data on the web](../../@main/web/DATA.md#offline-data-on-the-web) covers its size limit and how to keep a value across publications.
-- iOS and macOS keep each value in the app's preferences, named after `app.id` in `app.json`; without an `app.id`, values are not saved or loaded. Android keeps each value in the app's private `SharedPreferences` (`exact.state`). On iOS, macOS and Android, a value longer than 16 KiB once encoded is not saved.
+- iOS and macOS keep each value in the app's preferences, named after `app.id` in `app.json`; without an `app.id`, values are not saved or loaded. Android keeps each value in the app's private `SharedPreferences` (`exact.state`). On iOS, macOS and Android, a value longer than 256 KiB once encoded is not saved.
+
+### Isolate a packaged macOS probe
+
+Pass `--exact-settings-dir <dir>` with `--exact-probe` to keep the app's persisted root state in a directory you control. Start with an empty directory for a fresh run. Reuse it to test a relaunch of the same app, then delete it to clear those settings.
+
+```sh
+settings=$(mktemp -d)
+out/Probe.app/Contents/MacOS/Probe --exact-background --exact-exit-after-probe \
+  --exact-probe report.json --exact-settings-dir "$settings"
+```
+
+Without the flag, the probe shares the installed app's preferences. A bad directory or failed save stops the probe before it replaces the report. The flag leaves Keychain items and other AppKit preferences alone. For a local collection, choose its store separately with `--exact-origin-dir <dir>`.
 
 ## Keep records in a collection
 

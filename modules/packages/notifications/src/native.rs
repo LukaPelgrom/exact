@@ -473,7 +473,7 @@ impl NativeNotificationsHost {
                     id: text("id"),
                     channel_id: "default".into(),
                     title: text("title"),
-                    body: String::new(),
+                    body: text("body"),
                     trigger: LocalTrigger::Immediate,
                     tap_url: None,
                     data: Json::Null,

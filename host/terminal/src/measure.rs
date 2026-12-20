@@ -45,13 +45,14 @@ pub fn columns(px: f32) -> usize {
 
 /// Display width of a single grapheme cluster in terminal columns.
 pub fn cluster_cols(g: &str) -> usize {
-    if g == "\n" || g == "\r" || g == "\r\n" {
-        return 0;
+    if g.len() == 1 {
+        return match g.as_bytes()[0] {
+            0x20..=0x7E => 1,
+            b'\t' => 4,
+            _ => 0,
+        };
     }
-    if g == "\t" {
-        return 4;
-    }
-    if g.chars().any(|c| c.is_control()) {
+    if g.chars().any(char::is_control) {
         return 0;
     }
     let w = UnicodeWidthStr::width(g);
@@ -108,14 +109,14 @@ pub(crate) fn rows(
             let mut cols = 0;
             let mut ink = (start, 0);
             let mut space = None;
-            let mut clusters = raw[start..].graphemes(true);
+            let mut clusters = (!ascii).then(|| raw[start..].graphemes(true));
             let mut end = start;
             while end < raw.len() {
                 let pos = end;
                 let g = if ascii {
                     &raw[pos..pos + 1]
                 } else {
-                    clusters.next().unwrap()
+                    clusters.as_mut().unwrap().next().unwrap()
                 };
                 end += g.len();
                 let width = cluster_cols(g);
@@ -150,10 +151,15 @@ pub struct CellPlatform;
 
 impl StyledPlatform for CellPlatform {
     fn measure(&self, request: &Measurement<'_>) -> Metrics {
-        let mut joined = String::new();
-        for run in request.runs {
-            joined.push_str(run.text.as_ref());
-        }
+        let text: std::borrow::Cow<'_, str> = match request.runs {
+            [] => "".into(),
+            [only] => only.text.as_ref().into(),
+            many => many
+                .iter()
+                .map(|r| r.text.as_ref())
+                .collect::<String>()
+                .into(),
+        };
         let preserve_ws = matches!(
             request.paragraph.white_space,
             exact_scene::text::WhiteSpace::Pre | exact_scene::text::WhiteSpace::PreWrap
@@ -174,7 +180,7 @@ impl StyledPlatform for CellPlatform {
 
         let mut max_w_cols = 0;
         let mut count = 0usize;
-        for (_, _, cols) in rows(&joined, max_cols, preserve_ws) {
+        for (_, _, cols) in rows(&text, max_cols, preserve_ws) {
             max_w_cols = max_w_cols.max(cols);
             count += 1;
         }

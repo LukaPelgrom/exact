@@ -7,6 +7,7 @@
 //! through `PropValue` by the prop's declared kind, style rows through the
 //! kernel's own generated `StyleProps::set_dynamic`. Nothing is redeclared.
 
+pub use exact_core_plan::icons::icon_of;
 use exact_kernel_style::{PropId, PropValue, StyleId, StyleProps, StyleValue, StyleValueError};
 use exact_plan::Value;
 use std::collections::HashMap;
@@ -144,25 +145,6 @@ pub enum BridgeError {
     },
 }
 
-/// @ref LLP 1121 stage 14 C2 — the icon a plan `icons` row is: the ONE
-/// place a row's path leaves its `IconPathId` (its one method), handed
-/// straight to `exact_kernel_style::Icon::of_row`, which strips an even-odd
-/// icon's `evenodd:` marker into its rule. Every reader of the table calls
-/// this (a guard test holds that nothing else calls that method); `None`
-/// for a row no reader reads (a rule it doesn't know).
-pub fn icon_of<'a>(
-    plan: &'a exact_plan::Plan,
-    row: &exact_plan::IconsRow,
-) -> Option<exact_kernel_style::Icon<'a>> {
-    let s = |id: exact_plan::StrId| plan.strings.get(id.0 as usize).unwrap_or("");
-    exact_kernel_style::Icon::of_row(
-        s(row.sf),
-        s(row.view_box),
-        s(row.path.raw_for_icon()),
-        s(row.svg),
-    )
-}
-
 /// @ref LLP 1045.000 D2 — a Markdown node's `atomFaces` with each face's
 /// `color` and `backgroundColor` read as a bound colour row of `plan` reads
 /// one, in the tuple bound (a theme entry's name as the colour it stands
@@ -216,33 +198,13 @@ pub fn atom_face_paint(
     PropValue::Str(serde_json::Value::Array(faces).to_string().into())
 }
 
-/// @ref LLP 1121 D10 — a computed `symbol:` source naming an icon token, by
-/// its name or (`sf/<name>`) by its SF Symbol, written as the source form a
-/// host reads, as the compiler writes a literal one; any other value as it is.
 pub fn icon_source(plan: &exact_plan::Plan, prop: PropId, value: PropValue) -> PropValue {
-    let PropValue::Str(text) = &value else {
+    let (PropId::ImageSource, PropValue::Str(text)) = (prop, &value) else {
         return value;
     };
-    let Some(name) = text
-        .strip_prefix("symbol:")
-        .filter(|_| prop == PropId::ImageSource)
-    else {
-        return value;
-    };
-    let s = |id| plan.strings.get(id as usize).unwrap_or("");
-    let icon = match name.strip_prefix("sf/") {
-        Some(sf) => plan
-            .icons
-            .iter()
-            .find(|i| !sf.is_empty() && s(i.sf.0) == sf),
-        None => plan.icons.iter().find(|i| s(i.name.0) == name),
-    };
-    // The row read through the one reader of it, which keeps an even-odd
-    // icon's rule (stage 14 C2); a row it doesn't read leaves the value.
-    match icon.and_then(|i| icon_of(plan, i)) {
-        Some(icon) => PropValue::Str(format!("symbol:{}", icon.form()).into()),
-        None => value,
-    }
+    exact_core_plan::icons::resolve_source(plan, text)
+        .map(|src| PropValue::Str(src.into()))
+        .unwrap_or(value)
 }
 
 /// A prop value by the prop's declared kind.
@@ -408,64 +370,71 @@ pub fn set_plan_style(
 
 /// Apply named mode pins to the plan's mixed-radix window tuple.
 pub fn window_with(plan: &exact_plan::Plan, window: u32, pins: &[(&str, &str)]) -> Option<u32> {
-    let axes: Vec<(&str, Vec<&str>)> = plan
-        .axes
-        .iter()
-        .map(|a| (plan.str(a.name), plan.str(a.values).split('|').collect()))
-        .collect();
-    let mut digits = vec![0u32; axes.len()];
-    let mut rest = window;
-    for (i, (_, values)) in axes.iter().enumerate().rev() {
-        digits[i] = rest % values.len() as u32;
-        rest /= values.len() as u32;
-    }
-    let mut seen = vec![false; axes.len()];
-    for (axis, value) in pins {
-        let i = axes.iter().position(|(name, _)| name == axis)?;
-        if std::mem::replace(&mut seen[i], true) {
-            return None;
-        }
-        digits[i] = axes[i].1.iter().position(|v| v == value)? as u32;
-    }
-    Some(
-        axes.iter()
-            .zip(&digits)
-            .fold(0, |tuple, ((_, values), d)| tuple * values.len() as u32 + d),
+    apply_pins(
+        plan,
+        window,
+        pins.iter().copied().map(Some),
+        plan.axes.len(),
     )
 }
 
-/// The full app tuple `text`'s pins (`axis=value`, space- or comma-
-/// separated) make over `base`, axis by axis (LLP 1121 D5); `None` when a
-/// pin names no axis or value of `plan`'s.
+/// The full app tuple for a nonempty list of space- or comma-separated
+/// `axis=value` pins. Literal pins can name only the first 64 axes (LLP 1121 D5).
 pub fn pinned(plan: &exact_plan::Plan, text: &str, base: u32) -> Option<u32> {
-    let axes: Vec<(&str, Vec<&str>)> = plan
-        .axes
-        .iter()
-        .map(|a| (plan.str(a.name), plan.str(a.values).split('|').collect()))
-        .collect();
-    // The base's digit per axis, the first axis most significant.
-    let mut digits = vec![0u32; axes.len()];
-    let mut rest = base;
-    for (i, (_, values)) in axes.iter().enumerate().rev() {
-        digits[i] = rest % values.len() as u32;
-        rest /= values.len() as u32;
+    let mut pins = text
+        .split([' ', ','])
+        .filter(|p| !p.is_empty())
+        .map(|pin| pin.split_once('='))
+        .peekable();
+    pins.peek()?;
+    apply_pins(plan, base, pins, 64)
+}
+
+fn apply_pins<'a>(
+    plan: &exact_plan::Plan,
+    mut base: u32,
+    pins: impl Iterator<Item = Option<(&'a str, &'a str)>>,
+    pin_limit: usize,
+) -> Option<u32> {
+    #[derive(Clone, Copy, Default)]
+    struct Digit {
+        radix: u32,
+        value: u32,
+        pinned: bool,
     }
-    // Each axis once, as the compiler checks a literal pin.
-    let mut pinned = 0u64;
-    for pin in text.split([' ', ',']).filter(|p| !p.is_empty()) {
-        let (axis, value) = pin.split_once('=')?;
-        let i = axes.iter().position(|(name, _)| *name == axis)?;
-        if i >= 64 || pinned & (1 << i) != 0 {
+
+    let count = plan.axes.len();
+    let mut inline = [Digit::default(); 64];
+    let mut heap;
+    let digits = if count <= inline.len() {
+        &mut inline[..count]
+    } else {
+        heap = vec![Digit::default(); count];
+        &mut heap[..]
+    };
+    // The first axis is the most significant.
+    for (axis, digit) in plan.axes.iter().zip(digits.iter_mut()).rev() {
+        let values = plan.str(axis.values);
+        digit.radix = values.bytes().filter(|&b| b == b'|').count() as u32 + 1;
+        digit.value = base % digit.radix;
+        base /= digit.radix;
+    }
+    for pin in pins {
+        let (axis, value) = pin?;
+        let i = plan
+            .axes
+            .iter()
+            .take(pin_limit)
+            .position(|a| plan.str(a.name) == axis)?;
+        if std::mem::replace(&mut digits[i].pinned, true) {
             return None;
         }
-        pinned |= 1 << i;
-        digits[i] = axes[i].1.iter().position(|v| *v == value)? as u32;
+        digits[i].value = plan
+            .str(plan.axes[i].values)
+            .split('|')
+            .position(|v| v == value)? as u32;
     }
-    (pinned != 0).then(|| {
-        axes.iter()
-            .zip(&digits)
-            .fold(0, |tuple, ((_, values), d)| tuple * values.len() as u32 + d)
-    })
+    Some(digits.iter().fold(0, |tuple, d| tuple * d.radix + d.value))
 }
 
 /// A plan's theme and strings buffers and the theme's length: which plan a
@@ -829,7 +798,7 @@ pub fn set_binding_style(
     if binding.written
         && value
             .as_str()
-            .is_some_and(|text| exact_kernel_style::style::metrics::named(text).is_some())
+            .is_some_and(|text| exact_kernel_style::style::metrics::sheet(text).is_some())
     {
         let style =
             StyleId::from_bit(binding.id as u32).ok_or(BridgeError::UnknownStyle(binding.id))?;
@@ -1036,3 +1005,7 @@ fn keep_mounted_check(value: &Value) -> Option<()> {
     }
     Some(())
 }
+
+#[cfg(test)]
+#[path = "bridge_tests.rs"]
+mod tests;

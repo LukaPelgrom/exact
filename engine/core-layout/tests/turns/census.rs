@@ -4,7 +4,7 @@
 //! none of these lists, and fails until it has a place and, where it can come between an
 //! operation's calls, a call in this test. A method of another type that takes no budget
 //! is not in the census.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +97,7 @@ const PLACES: &[(&str, Place, &[&str])] = &[
         Read,
         &[
             "get",
+            "borrow",
             "with",
             "contains",
             "fragment_count",
@@ -326,48 +327,43 @@ fn every_public_call_has_a_place() {
     walk(&here.join("src"), &mut found);
     methods(&here.join("../core/src/layout_seam/driver.rs"), &mut found);
 
-    let listed: BTreeSet<_> = PLACES.iter().map(|(of, ..)| *of).collect();
-    let mut placed = BTreeSet::new();
-    for (of, place, names) in PLACES {
-        for name in *names {
-            assert!(placed.insert((*of, *name)), "{of}::{name} has two places");
-            let method = found.iter().find(|(t, n, _)| t == of && n == name);
-            let (_, _, signature) = method.unwrap_or_else(|| panic!("{of}::{name} is no call"));
-            if *place == Read {
-                assert!(!signature.contains("&mut self"), "{of}::{name} is no read");
-            }
-        }
-    }
-    for (of, name, signature) in &found {
-        // A call that takes a budget is a part of an operation, whatever its type.
-        let counts = listed.contains(of.as_str()) || signature.contains("Budget");
-        assert!(
-            !counts || placed.contains(&(of.as_str(), name.as_str())),
-            "{of}::{name} is a public call with no place in {}",
-            file!()
-        );
-    }
-
     // What can come between an operation's calls is called by the test it belongs to.
-    let tests = [
+    let tests = concat!(
         include_str!("../turns.rs"),
         include_str!("drops.rs"),
         include_str!("page.rs"),
         include_str!("shapes.rs"),
         include_str!("stage.rs"),
-    ]
-    .concat();
+    );
     let mut calls = 0;
-    for (of, place, names) in PLACES {
-        let called = matches!(place, Operation | Part | Beside);
-        for name in names.iter().filter(|_| called) {
-            let made = [format!(".{name}("), format!("{of}::{name}(")];
-            assert!(
-                made.iter().any(|call| tests.contains(call)),
-                "{of}::{name} is not called here"
-            );
-            calls += 1;
+    let listed: BTreeSet<_> = PLACES.iter().map(|(of, ..)| *of).collect();
+    let mut methods = BTreeMap::new();
+    for (of, name, sig) in &found {
+        if listed.contains(of.as_str()) || sig.contains("Budget") {
+            // Every variant of a read must leave the arena and its fragments alone.
+            let read = methods.entry((of.as_str(), name.as_str())).or_insert(true);
+            *read &= !sig.contains("&mut self") && !sig.contains("RefMut<");
         }
     }
-    println!("CENSUS {} calls placed, {calls} made here", placed.len());
+    let placed = methods.len();
+    for &(of, place, names) in PLACES {
+        for &name in names {
+            let read = methods
+                .remove(&(of, name))
+                .unwrap_or_else(|| panic!("{of}::{name} is missing or has two places"));
+            assert!(place != Read || read, "{of}::{name} is no read");
+            if matches!(place, Operation | Part | Beside) {
+                assert!(
+                    tests.contains(&format!(".{name}("))
+                        || tests.contains(&format!("{of}::{name}(")),
+                    "{of}::{name} is not called here"
+                );
+                calls += 1;
+            }
+        }
+    }
+    if let Some(((of, name), _)) = methods.first_key_value() {
+        panic!("{of}::{name} is a public call with no place in {}", file!());
+    }
+    println!("CENSUS {placed} calls placed, {calls} made here");
 }

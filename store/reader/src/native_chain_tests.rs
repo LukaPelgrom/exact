@@ -4,6 +4,18 @@ use std::println;
 
 const STORE: [u8; 16] = [7; 16];
 
+#[test]
+fn checksums_agree_at_every_four_byte_boundary_and_tail() {
+    let bytes = b"123456789";
+    for i in 0..=bytes.len() {
+        assert_eq!(crc32(&[&bytes[..i], &bytes[i..]]), 0xcbf4_3926);
+        assert_eq!(
+            crate::crc(&bytes[..i]),
+            crate::writer_tests::crc(&bytes[..i])
+        );
+    }
+}
+
 fn ids(file: u64) -> [u8; 24] {
     let mut ids = [0; 24];
     ids[..16].copy_from_slice(&STORE);

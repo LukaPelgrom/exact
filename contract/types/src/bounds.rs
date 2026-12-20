@@ -87,6 +87,7 @@ impl Shapes {
     /// How deep a value of `t` can nest: 0 for a scalar, one more than what
     /// it holds for an option, list or record. `?` and an action are 0. A
     /// shape not yet measured counts 1, the least it can be.
+    #[inline]
     pub fn depth(&self, mut t: &Ty) -> u32 {
         let mut wrappers = 0;
         while let Ty::Option(inner) | Ty::List(inner) | Ty::BoundedList(inner, _) = t {
@@ -160,7 +161,18 @@ impl Shapes {
     }
 
     /// Refuse `t` if no target could hold a value of it as the runner does.
+    #[inline]
     pub fn bounded(&self, t: &Ty, span: Span) -> Result<(), TypeError> {
+        if !matches!(
+            t,
+            Ty::Option(_) | Ty::List(_) | Ty::BoundedList(_, _) | Ty::Record(_) | Ty::TaggedEnum(_)
+        ) {
+            return Ok(());
+        }
+        self.bounded_slow(t, span)
+    }
+
+    fn bounded_slow(&self, t: &Ty, span: Span) -> Result<(), TypeError> {
         if let Some(inner) = option_in_option(t) {
             return err(
                 "type-option-option",

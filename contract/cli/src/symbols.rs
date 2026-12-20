@@ -1205,15 +1205,7 @@ impl<'a> Resolver<'a> {
         match (a.name.as_str(), &a.value) {
             ("id" | "testId", Expr::Str(..)) => {}
             ("font-family", Expr::Str(name, span)) => self.refer("font", name, *span, None, None),
-            ("class", Expr::Ident(name, span)) => self.refer("style", name, *span, None, None),
-            ("class", Expr::Ternary(cond, yes, no, _)) => {
-                self.expr(cond);
-                for side in [yes, no] {
-                    if let Expr::Ident(name, span) = &**side {
-                        self.refer("style", name, *span, None, None);
-                    }
-                }
-            }
+            ("class", value) => self.class_expr(value),
             ("navigationBack" | "contextTarget" | "popovertarget", Expr::Str(id, span)) => {
                 self.graph.id(id, *span)
             }
@@ -1226,6 +1218,18 @@ impl<'a> Resolver<'a> {
                 }
             }
             _ => self.expr(&a.value),
+        }
+    }
+    fn class_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(name, span) => self.refer("style", name, *span, None, None),
+            Expr::None(_) => {}
+            Expr::Ternary(cond, yes, no, _) => {
+                self.expr(cond);
+                self.class_expr(yes);
+                self.class_expr(no);
+            }
+            other => self.expr(other),
         }
     }
     fn expr(&mut self, expr: &Expr) {

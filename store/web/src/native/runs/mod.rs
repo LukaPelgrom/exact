@@ -799,8 +799,11 @@ impl<F: FileLayer + FileInventory + RunFiles> Native<F> {
         // back every file its manifest does not name but the layout's run files (`kept`).
         store.state.first = 1;
         store.rewrite = None;
-        store.requests.needed = crate::maintenance::upcoming(store.ahead);
-        store.requests.needed.truncate(1);
+        store.requests.needed.clear();
+        store
+            .requests
+            .needed
+            .extend(crate::maintenance::upcoming(store.ahead).take(1));
         #[cfg(any(test, feature = "observe"))]
         parts.count_files();
         Ok(Self {

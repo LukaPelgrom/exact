@@ -67,3 +67,11 @@ test('u64 bounds are checked from the text of app.json, where the maximum and th
     }
   } finally { rmSync(dir,{recursive:true}); }
 });
+
+test('native id spellings name the platform setting that works', () => {
+  for (const [platform, key] of [['ios', 'bundleId'], ['android', 'applicationId']]) {
+    const app = { app: { id: 'org.sample', name: 'Sample' }, host: { [platform]: { id: 'org.wrong' } } };
+    const bytes = Buffer.from(JSON.stringify(app));
+    expect(() => readManifest('.', 'sample', { path: 'app.json', bytes }, null)).toThrow(`host.${platform}.${key}`);
+  }
+});

@@ -67,6 +67,16 @@ impl Wire for Value {
             _ => Err(Invalid::Tag),
         }
     }
+
+    fn encoded_size(&self) -> usize {
+        match self {
+            Self::Null => 1,
+            Self::Unsigned(_) | Self::Signed(_) | Self::Number(_) => 9,
+            Self::Boolean(_) => 2,
+            Self::Text(v) => 5 + v.len(),
+            Self::Bytes(v) => 5 + v.len(),
+        }
+    }
 }
 choice! { Durability { 0 Strict, 1 Relaxed } }
 choice! { SourceState { 0 Keep, 1 Advance(Advance) } }
@@ -237,6 +247,9 @@ impl Wire for Row {
             fields,
         })
     }
+    fn encoded_size(&self) -> usize {
+        12 + self.fields.encoded_size()
+    }
 }
 
 const PUT: u8 = 0;
@@ -293,6 +306,15 @@ impl Wire for DeltaEdit {
         let opcode = u8::read(input)?;
         Self::read_payload(opcode, input)
     }
+
+    fn encoded_size(&self) -> usize {
+        1 + match self {
+            Self::Put(row) => row.encoded_size(),
+            Self::Remove(key) => key.encoded_size(),
+            Self::Replace(page) => page.encoded_size(),
+            Self::Mark(mark) => mark.encoded_size(),
+        }
+    }
 }
 
 impl Wire for Delta {
@@ -307,6 +329,10 @@ impl Wire for Delta {
         let edit = DeltaEdit::read_payload(opcode, &mut payload)?;
         finish(payload)?;
         Ok(Self { collection, edit })
+    }
+
+    fn encoded_size(&self) -> usize {
+        8 + self.edit.encoded_size()
     }
 }
 

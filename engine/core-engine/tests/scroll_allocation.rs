@@ -134,6 +134,10 @@ fn a_clean_scroll_allocates_nothing_for_what_was_visited() {
 }
 
 fn rows(count: u32) -> Tables {
+    row_window(1..=count)
+}
+
+fn row_window(range: core::ops::RangeInclusive<u32>) -> Tables {
     let mut tables = Tables {
         roots: vec![1],
         ..Tables::default()
@@ -148,8 +152,8 @@ fn rows(count: u32) -> Tables {
             children,
         })
     };
-    add(1, (1..=count).map(|i| i * 2).collect());
-    for i in 1..=count {
+    add(1, range.clone().map(|i| i * 2).collect());
+    for i in range {
         let node = i * 2 + 1;
         add(node - 1, vec![node]);
         add(node, vec![]);
@@ -165,6 +169,88 @@ fn rows(count: u32) -> Tables {
         );
     }
     tables
+}
+
+#[test]
+fn ordered_rows_need_no_hit_allocations_or_per_row_walk_buffers() {
+    use exact_scene::{PaintOrder, Side};
+
+    for ranked in [false, true] {
+        let mut tables = rows(1024);
+        if ranked {
+            <PaintOrder as Side>::of_mut(&mut tables.sides)
+                .insert(2048, (PaintOrder::new(2048, 1, 0, 0), String::new()));
+        }
+        let mut producer = Producer::new(1, 1).unwrap();
+        producer.walked(tables).unwrap().unwrap();
+        let scene = producer.snapshot();
+
+        ALLOCATIONS.with(|c| c.set(Some(0)));
+        let hit = scene.hit(0., 0., &|_| (0., 0.));
+        let hits = ALLOCATIONS.with(|c| c.replace(Some(0))).unwrap();
+        let painted = scene.paint_order();
+        let paint = ALLOCATIONS.with(|c| c.replace(Some(0))).unwrap();
+        let read = scene.reading_order();
+        let reading = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+        assert_eq!(hit, None);
+        assert_eq!(painted, read);
+        assert_eq!(read.len(), 2049);
+        assert_eq!(hits, 0);
+        assert!(
+            paint <= 4 && reading <= 4,
+            "paint {paint}, reading {reading}"
+        );
+    }
+}
+
+#[test]
+fn retiring_a_window_packs_removals_without_per_node_allocations() {
+    fn retire(count: u32) -> usize {
+        let mut producer = Producer::new(1, 1).unwrap();
+        let whole = producer.next(rows(count)).unwrap().unwrap();
+        producer
+            .acknowledge(&exact_scene::Acknowledgement::new(
+                1,
+                whole.header.revision,
+                1,
+            ))
+            .unwrap();
+        let next = rows(64);
+        ALLOCATIONS.with(|c| c.set(Some(0)));
+        let delta = producer.next(next).unwrap().unwrap();
+        let allocated = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+        assert_eq!(delta.removals.len(), 2 * (count as usize - 64));
+        assert_eq!(delta.nodes.len(), 1);
+        allocated
+    }
+
+    let small = retire(128);
+    let large = retire(1024);
+    println!("retire 128 rows: {small}, 1024 rows: {large}");
+    assert!(large <= small + 8);
+}
+
+#[test]
+fn applying_frame_changes_to_a_window_allocates_nothing() {
+    let mut producer = Producer::new(1, 1).unwrap();
+    let mut consumer = exact_scene::Snapshot::default();
+    let whole = producer.next(rows(32)).unwrap().unwrap();
+    consumer.apply(&whole).unwrap();
+    producer
+        .acknowledge(&exact_scene::Acknowledgement::new(1, 1, 1))
+        .unwrap();
+    let mut moved = rows(32);
+    for row in moved.items.iter_mut().skip(1).step_by(2) {
+        row.node.y += 10.0;
+    }
+    let delta = producer.next(moved.clone()).unwrap().unwrap();
+    assert_eq!(delta.nodes.len(), 32);
+    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let applied = consumer.apply(&delta);
+    let allocated = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+    applied.unwrap();
+    assert_eq!(consumer.tables(), moved);
+    assert_eq!(allocated, 0);
 }
 
 #[test]
@@ -378,4 +464,136 @@ component App:
     let many = load("many", 100);
     println!("numeric rows allocations ten={few} hundred={many}");
     assert!(many <= few + 6 * 90, "ten rows {few}, one hundred {many}");
+}
+
+#[cfg(not(exact_core_no_std))]
+#[test]
+fn display_metadata_reads_role_tokens_without_copying_each_one() {
+    let source = r#"component App:
+  view:
+    column:
+      column(role="log", testId="direct")
+      column(role="region log", testId="second")
+      column(role="region catalog", testId="other")
+      for i in range(96) key=i:
+        button(height=24):
+          text(`Select ${i}`)
+"#;
+    let mut bare = open(source);
+    let mut display = open(source);
+    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let baseline = bare.take_revision().unwrap().unwrap();
+    let scene = ALLOCATIONS.with(|c| c.replace(Some(0))).unwrap();
+    let (revision, metadata) = display.take_revision_with_display(None).unwrap().unwrap();
+    let both = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+    assert_eq!(
+        Tables::of(&revision).unwrap(),
+        Tables::of(&baseline).unwrap()
+    );
+    let log = |id| {
+        metadata
+            .nodes
+            .values()
+            .find(|m| m.test_id.as_deref() == Some(id))
+            .unwrap()
+            .role_log
+    };
+    assert!(log("direct") && log("second") && !log("other"));
+    let count = metadata.nodes.len();
+    assert!(count >= 192);
+    assert!(
+        both <= scene + count / 3,
+        "{both} with display, {scene} without, {count} nodes"
+    );
+}
+
+#[test]
+fn replacements_without_listitem_roles_skip_pairing_allocations() {
+    use exact_scene::{row_pairs::collect_from_revision, Acknowledgement, Authored, Role};
+    let held = rows(32);
+    let mut next = held.clone();
+    next.items[1].node.generation += 1;
+    next.sides.roles.insert(
+        2,
+        (Authored::new(2, Role::Dialog as u32, 0, 0), String::new()),
+    );
+    let mut producer = Producer::new(1, 1).unwrap();
+    producer.next(held.clone()).unwrap().unwrap();
+    producer
+        .acknowledge(&Acknowledgement::new(1, 1, 1))
+        .unwrap();
+    let delta = producer.next(next).unwrap().unwrap();
+    assert_eq!(
+        (delta.nodes.len(), delta.removals.len(), delta.roles.len()),
+        (1, 1, 1)
+    );
+    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let pairs = collect_from_revision(&held, &delta, &[1], None);
+    let allocated = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+    assert!(pairs.is_empty());
+    assert_eq!(allocated, 0);
+}
+
+#[test]
+fn pairing_two_rows_allocates_only_the_result() {
+    use exact_scene::{row_pairs::collect_from_revision, Authored, Replace, Role};
+    let mut held = row_window(1..=32);
+    let mut next = row_window(3..=34);
+    for (scene, start) in [(&mut held, 2u32), (&mut next, 66)] {
+        for id in [start, start + 2] {
+            scene.sides.roles.insert(
+                id.into(),
+                (
+                    Authored::new(id, Role::Listitem as u32, 0, 0),
+                    String::new(),
+                ),
+            );
+        }
+    }
+    let mut producer = Producer::new(1, 1).unwrap();
+    producer.next(held.clone()).unwrap().unwrap();
+    producer
+        .acknowledge(&Acknowledgement::new(1, 1, 1))
+        .unwrap();
+    let delta = producer.next(next).unwrap().unwrap();
+    let positions = [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)];
+    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let pairs = collect_from_revision(&held, &delta, &[1], Some(&positions));
+    let allocated = ALLOCATIONS.with(|c| c.replace(None)).unwrap();
+    assert_eq!(pairs, [Replace::new(66, 2), Replace::new(68, 4)]);
+    assert_eq!(allocated, 1);
+}
+
+#[cfg(feature = "typed-drag")]
+#[test]
+fn a_stationary_drag_reuses_the_preview_path() {
+    let mut engine = open(
+        r#"component App:
+  state active = false
+  state members: string[] = ["b"]
+  action enter:
+    active = true
+  view:
+    column:
+      link href="/item" draggable=true dataTransfer=DataTransfer(text="Card", type="x-exact/card", data="a É") testId="card":
+        text "Card"
+      view dropAccept="x-exact/card" drop=enter dropReject=members dragenter=enter testId="tile":
+        text "Target"
+"#,
+    );
+    settle(&mut engine);
+    let card = find(&mut engine, "card");
+    let tile = find(&mut engine, "tile");
+    let source = engine.drag_source(card).unwrap();
+    let receiver = engine.drop_receiver(tile).unwrap();
+    assert!(receiver.accepts(&source));
+    let mut drag = engine.begin_drag(&source).unwrap().unwrap();
+    let path = [(receiver, [11., 24., 4., 5.])];
+    for _ in 0..2 {
+        engine.preview_drag(&mut drag, &path).unwrap();
+    }
+    ALLOCATIONS.with(|c| c.set(Some(0)));
+    engine.preview_drag(&mut drag, &path).unwrap();
+    assert_eq!(ALLOCATIONS.with(|c| c.replace(None)), Some(0));
+    engine.end_drag(drag).unwrap();
 }

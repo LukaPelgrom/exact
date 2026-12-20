@@ -10,7 +10,8 @@
 
 use super::{lock, throw, Context2d, DomException, Inner, Paint};
 use crate::geom::Matrix;
-use crate::list::{text_operands, Op};
+use crate::list::Op;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The decoded image handles a context can draw. [`ImageTable`] is the one
@@ -69,23 +70,30 @@ pub struct ImageTable {
 
 #[derive(Default)]
 struct ImageState {
-    ready: Vec<(String, (u32, u32))>,
+    ready: HashMap<String, (u32, u32)>,
     broken: Vec<(String, String)>,
-    pending: Vec<String>,
+    pending: HashSet<String>,
     requests: Vec<String>,
-    subscribers: Vec<(String, Vec<u64>)>,
+    subscribers: HashMap<String, Vec<u64>>,
 }
 
 impl ImageState {
-    fn subscribers(&mut self, src: &str) -> &mut Vec<u64> {
-        let i = match self.subscribers.iter().position(|(s, _)| s == src) {
-            Some(i) => i,
-            None => {
-                self.subscribers.push((src.to_string(), Vec::new()));
-                self.subscribers.len() - 1
+    fn subscribe(&mut self, src: &str, canvas: u64) {
+        if let Some(subs) = self.subscribers.get_mut(src) {
+            if !subs.contains(&canvas) {
+                subs.push(canvas);
             }
-        };
-        &mut self.subscribers[i].1
+        } else {
+            self.subscribers.insert(src.to_string(), vec![canvas]);
+        }
+    }
+
+    fn subscribers(&mut self, src: &str) -> &mut Vec<u64> {
+        if self.subscribers.contains_key(src) {
+            self.subscribers.get_mut(src).unwrap()
+        } else {
+            self.subscribers.entry(src.to_string()).or_default()
+        }
     }
 }
 
@@ -100,15 +108,12 @@ impl Images for ImageTable {
         let mut s = self.state();
         // A canvas that drew it is drawn again when it is answered again: the
         // host decodes a released handle a draw in flight still used.
-        let subs = s.subscribers(src);
-        if !subs.contains(&canvas) {
-            subs.push(canvas);
+        s.subscribe(src, canvas);
+        if let Some(&size) = s.ready.get(src) {
+            return Some(size);
         }
-        if let Some((_, size)) = s.ready.iter().find(|(r, _)| r == src) {
-            return Some(*size);
-        }
-        if !s.broken.iter().any(|(b, _)| b == src) && !s.pending.iter().any(|p| p == src) {
-            s.pending.push(src.to_string());
+        if !s.broken.iter().any(|(b, _)| b == src) && !s.pending.contains(src) {
+            s.pending.insert(src.to_string());
             s.requests.push(src.to_string());
         }
         None
@@ -124,11 +129,13 @@ impl Images for ImageTable {
 
     fn answer(&self, src: &str, result: Result<(u32, u32), String>, also: &[u64]) -> Vec<u64> {
         let mut s = self.state();
-        s.pending.retain(|p| p != src);
-        s.ready.retain(|(r, _)| r != src);
+        s.pending.remove(src);
+        s.ready.remove(src);
         s.broken.retain(|(b, _)| b != src);
         match result {
-            Ok(size) if size.0 > 0 && size.1 > 0 => s.ready.push((src.to_string(), size)),
+            Ok(size) if size.0 > 0 && size.1 > 0 => {
+                s.ready.insert(src.to_string(), size);
+            }
             Ok(_) => s
                 .broken
                 .push((src.to_string(), "the image is zero-sized".into())),
@@ -149,15 +156,15 @@ impl Images for ImageTable {
             .iter()
             .filter(|(src, _)| {
                 s.subscribers
-                    .iter()
-                    .any(|(x, l)| x == src && l.contains(&canvas))
+                    .get(src.as_str())
+                    .is_some_and(|l| l.contains(&canvas))
             })
             .map(|(src, why)| format!("{src}: {why}"))
             .collect()
     }
 
     fn release(&self, src: &str) {
-        self.state().ready.retain(|(r, _)| r != src);
+        self.state().ready.remove(src);
     }
 }
 
@@ -337,12 +344,12 @@ impl CanvasPattern {
     /// `setTransform(DOMMatrix2DInit)`: the pattern space's matrix, applied
     /// at later paints.
     pub fn set_transform(&self, m: &Matrix) -> Result<(), DomException> {
-        if !m.operands().iter().all(|v| v.is_finite()) {
+        let ops = m.operands();
+        if !ops.iter().all(|v| v.is_finite()) {
             return throw("TypeError", "The matrix has non-finite entries.");
         }
-        let mut ops = vec![self.id as f64];
-        ops.extend_from_slice(&m.operands());
-        lock(&self.inner).op(Op::PatternTransform, &ops);
+        let [a, b, c, d, e, f] = ops;
+        lock(&self.inner).op(Op::PatternTransform, &[self.id as f64, a, b, c, d, e, f]);
         Ok(())
     }
 }
@@ -361,9 +368,19 @@ impl Inner {
             return *id;
         }
         let id = self.next_object();
-        let mut ops = vec![id as f64];
-        text_operands(src, &mut ops);
-        self.op(Op::Image, &ops);
+        if src.is_ascii() {
+            self.op_iter(
+                Op::Image,
+                1 + src.len(),
+                std::iter::once(id as f64).chain(src.bytes().map(f64::from)),
+            );
+        } else {
+            self.op_iter(
+                Op::Image,
+                1 + src.chars().count(),
+                std::iter::once(id as f64).chain(src.chars().map(|c| c as u32 as f64)),
+            );
+        }
         self.image_ids.push((src.to_string(), id));
         id
     }
@@ -614,37 +631,67 @@ impl Context2d {
             return Ok(());
         }
         let (x0, y0, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        let mut g = self.g();
+        let canvas_space = if g.env.p3 {
+            ColorSpace::DisplayP3
+        } else {
+            ColorSpace::Srgb
+        };
         // Pixels in another space than the canvas's are converted, as HTML's put does.
         let convert: Option<fn(exact_color::Rgba8) -> exact_color::Rgba8> =
-            match (data.color_space, self.color_space()) {
+            match (data.color_space, canvas_space) {
                 (a, b) if a == b => None,
                 (ColorSpace::Srgb, _) => Some(exact_color::srgb8_to_p3),
                 (ColorSpace::DisplayP3, _) => Some(exact_color::p3_8_to_srgb),
             };
-        let mut ops = Vec::with_capacity(4 + w * h);
-        ops.extend_from_slice(&[dx + x, dy + y, w as f64, h as f64]);
-        for row in y0..y0 + h {
-            for col in x0..x0 + w {
-                let i = (row * data.width as usize + col) * 4;
-                let mut p = [
-                    data.data[i],
-                    data.data[i + 1],
-                    data.data[i + 2],
-                    data.data[i + 3],
-                ];
-                if let Some(convert) = convert {
-                    let c = convert(exact_color::Rgba8 {
-                        r: p[0],
-                        g: p[1],
-                        b: p[2],
-                        a: 1.0,
-                    });
-                    p[..3].copy_from_slice(&[c.r, c.g, c.b]);
-                }
-                ops.push(u32::from_be_bytes(p) as f64);
-            }
+        let header = [dx + x, dy + y, w as f64, h as f64];
+        let stride = data.width as usize;
+        let bytes = data.data.as_slice();
+        if let Some(convert) = convert {
+            let pixels = (y0..y0 + h).flat_map(move |row| {
+                let row_start = (row * stride + x0) * 4;
+                bytes[row_start..row_start + w * 4]
+                    .chunks_exact(4)
+                    .map(move |chunk| {
+                        let c = convert(exact_color::Rgba8 {
+                            r: chunk[0],
+                            g: chunk[1],
+                            b: chunk[2],
+                            a: 1.0,
+                        });
+                        u32::from_be_bytes([c.r, c.g, c.b, chunk[3]]) as f64
+                    })
+            });
+            g.op_iter(
+                Op::PutImageData,
+                4 + w * h,
+                header.into_iter().chain(pixels),
+            );
+        } else if x0 == 0 && w == stride {
+            let start = y0 * stride * 4;
+            let pixels = bytes[start..start + h * stride * 4]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64);
+            g.op_iter(
+                Op::PutImageData,
+                4 + w * h,
+                header.into_iter().chain(pixels),
+            );
+        } else {
+            let pixels = (y0..y0 + h).flat_map(move |row| {
+                let row_start = (row * stride + x0) * 4;
+                bytes[row_start..row_start + w * 4]
+                    .chunks_exact(4)
+                    .map(|chunk| {
+                        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                    })
+            });
+            g.op_iter(
+                Op::PutImageData,
+                4 + w * h,
+                header.into_iter().chain(pixels),
+            );
         }
-        self.g().op(Op::PutImageData, &ops);
         Ok(())
     }
 }

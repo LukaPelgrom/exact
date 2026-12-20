@@ -1,0 +1,80 @@
+component App:
+  state attempt = 0
+  state delayMs = 250
+  state divisor = 1
+  state enabled = true
+  state log = ""
+  action reconnect:
+    let next = attempt + 1
+    log = `${log}${attempt.toString()},`
+    attempt = next
+    delayMs = next == 1 ? 500 : (next == 2 ? 1000 : (next == 3 ? 2000 : (next == 4 ? 5000 : 0)))
+  action pause:
+    enabled = false
+  action resume:
+    enabled = true
+  action edit:
+    delayMs = 0
+  action schedule(ms: number, scale: number):
+    delayMs = ms
+    divisor = scale
+    attempt = attempt + 1
+    enabled = true
+  task sseRetry when enabled && attempt < 5 key=attempt:
+    after(delayMs / divisor, reconnect)
+  view:
+    column:
+      text log testId="log"
+      text `${attempt}/${delayMs}/${divisor}` testId="values"
+      button "Pause" press=pause testId="pause"
+      button "Resume" press=resume testId="resume"
+      button "Edit" press=edit testId="edit"
+      button "Zero" press=schedule(0, 1) testId="zero"
+      button "Negative" press=schedule(-1, 1) testId="negative"
+      button "Fraction" press=schedule(3, 2) testId="fraction"
+      button "NaN" press=schedule(0, 0) testId="nan"
+      button "Infinity" press=schedule(1, 0) testId="infinity"
+      button "Overflow" press=schedule(4294967296, 1) testId="overflow"
+      button "Maximum" press=schedule(4294967295, 1) testId="maximum"
+      button "Minimum" press=schedule(1, 1) testId="minimum"
+
+test "invalid retries leave the pending deadline alone":
+  clock +100
+  tap "zero"
+  expect state attempt == 0
+  tap "negative"
+  expect state attempt == 0
+  tap "fraction"
+  expect state attempt == 0
+  tap "nan"
+  expect state attempt == 0
+  tap "infinity"
+  expect state attempt == 0
+  tap "overflow"
+  expect state attempt == 0
+  clock +149
+  expect state log == ""
+  clock +1
+  expect state log == "0,"
+  clock +500
+  expect state log == "0,1,"
+  clock +1000
+  expect state log == "0,1,2,"
+  clock +2000
+  expect state log == "0,1,2,3,"
+  clock +5000
+  expect state log == "0,1,2,3,4,"
+  clock +5000
+  expect state attempt == 5
+
+test "reopening the gate resets the deadline":
+  clock +100
+  tap "pause"
+  clock +200
+  tap "resume"
+  tap "edit"
+  expect state delayMs == 0
+  clock +249
+  expect state log == ""
+  clock +1
+  expect state log == "0,"

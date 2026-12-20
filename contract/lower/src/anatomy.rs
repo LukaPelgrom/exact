@@ -166,23 +166,14 @@ fn element_spans(nodes: &[Node], out: &mut Vec<Span>) {
     }));
 }
 
-/// The styles a node's `class` names: one, or each side of a choice.
+/// The styles a node's `class` names: one, or each arm of a choice.
 fn classes(attrs: &[Attr]) -> Vec<(&str, Span)> {
-    fn names<'e>(e: &'e Expr, out: &mut Vec<(&'e str, Span)>) {
-        match e {
-            Expr::Ident(name, span) => out.push((name, *span)),
-            Expr::Ternary(_, yes, no, _) => {
-                names(yes, out);
-                names(no, out);
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    if let Some(c) = attrs.iter().find(|a| a.name == "class") {
-        names(&c.value, &mut out);
-    }
-    // A style both sides name is one.
+    let mut out = attrs
+        .iter()
+        .find(|a| a.name == "class")
+        .map(|c| contract_syntax::class::style_names(&c.value))
+        .unwrap_or_default();
+    // A style several arms name is one.
     let mut seen: Vec<&str> = Vec::new();
     out.retain(|(name, _)| {
         let first = !seen.contains(name);

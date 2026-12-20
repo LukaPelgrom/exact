@@ -4,43 +4,37 @@
 //! instantiated a generic. The name is read by its grammar, so a crate root is found
 //! where a path has one and nowhere else.
 
-/// What a symbol's name says of crates.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct Named<'a> {
-    /// The crate that defines the item: the root of its path, or of the impl it is in.
-    pub defined: &'a str,
-    /// Crates whose functions or closures are among the item's generic arguments or are
-    /// an impl's self type: the instance is that code, called or inlined.
-    pub over: Vec<&'a str>,
-    /// Crates otherwise named: a type or trait in a generic argument, an impl's self type
-    /// or its trait.
-    pub types: Vec<&'a str>,
-    /// The crate that instantiated a generic, which the symbol ends with: where the
-    /// instance was compiled. It names no code or type of that crate.
-    pub instantiated: Option<&'a str>,
-}
+type Hit = (&'static str, &'static str);
 
-/// Read a symbol as the link map writes it (`__R…`, with any vendor suffix). `None` when
-/// it is no v0 symbol or its name does not follow the grammar to its end.
-pub(super) fn read(symbol: &str) -> Option<Named<'_>> {
+/// Classifies a v0 symbol (`__R…`) without allocating: `None` on grammar failure,
+/// `Some(hit)` with `(0 = defined, 1 = over, 2 = types)`.
+pub(super) fn classify<F: Fn(&str) -> Option<Hit>>(
+    symbol: &str,
+    match_crate: F,
+) -> Option<Option<(usize, Hit)>> {
     let mangled = symbol.strip_prefix("__R")?;
-    // A vendor suffix (`.llvm.1`, `$x`) follows the mangled name.
     let end = mangled.find(['.', '$']).unwrap_or(mangled.len());
     let mut reader = Reader {
         text: &mangled[..end],
         at: 0,
         depth: 0,
-        named: Named::default(),
         defined: None,
+        over: None,
+        types: None,
+        match_crate,
     };
-    // An encoding version, which no compiler writes yet.
     reader.at = reader.text.bytes().take_while(u8::is_ascii_digit).count();
     reader.path(Part::Defines)?;
     if reader.at < reader.text.len() {
-        reader.named.instantiated = Some(reader.crate_root()?);
+        reader.crate_root()?;
     }
-    reader.named.defined = reader.defined?;
-    (reader.at == reader.text.len()).then_some(reader.named)
+    let defined = reader.defined?;
+    (reader.at == reader.text.len()).then(|| {
+        (reader.match_crate)(defined)
+            .map(|k| (0, k))
+            .or_else(|| reader.over.map(|k| (1, k)))
+            .or_else(|| reader.types.map(|k| (2, k)))
+    })
 }
 
 /// The part a path has where it stands in a name.
@@ -55,15 +49,17 @@ enum Part {
     Names,
 }
 
-struct Reader<'a> {
+struct Reader<'a, F> {
     text: &'a str,
     at: usize,
     depth: u32,
-    named: Named<'a>,
     defined: Option<&'a str>,
+    over: Option<Hit>,
+    types: Option<Hit>,
+    match_crate: F,
 }
 
-impl<'a> Reader<'a> {
+impl<'a, F: Fn(&str) -> Option<Hit>> Reader<'a, F> {
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.at).copied()
     }
@@ -149,13 +145,13 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A crate root reached in `part`; `code` is whether the path it roots ends in a
-    /// function, closure or shim.
     fn root(&mut self, name: &'a str, part: Part, code: bool) {
         match part {
             Part::Defines => self.defined = Some(name),
-            Part::Argument if code => self.named.over.push(name),
-            Part::Argument | Part::Names => self.named.types.push(name),
+            Part::Argument if code => self.over = self.over.or_else(|| (self.match_crate)(name)),
+            Part::Argument | Part::Names => {
+                self.types = self.types.or_else(|| (self.match_crate)(name));
+            }
         }
     }
 

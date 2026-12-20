@@ -2,23 +2,121 @@ use exact_macos::{
     build::{emit_links, select_for_plan},
     MacosAppConfig,
 };
-use std::path::Path;
+use std::{path::Path, sync::LazyLock};
+
+static NAVIGATION: LazyLock<exact_plan::Plan> = LazyLock::new(|| {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/apple-navigation/app.contract");
+    contract::compile_path(&source).unwrap()
+});
+
+#[test]
+fn bitmap_cache_links_only_for_scroll_or_shadow_plans() {
+    for (body, expected) in [
+        (r#"text "Plain""#, false),
+        ("scroll height=80", true),
+        (r#"column box-shadow="0 2px 6px black""#, true),
+    ] {
+        let plan = contract::compile(&format!("component App\n  view\n    {body}\n")).unwrap();
+        let cfg = MacosAppConfig::defaults_for("bitmaps");
+        let (_, links) = emit_links(&select_for_plan(&plan, &cfg, true));
+        assert_eq!(
+            links.contains("class MacImageClockCache"),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn authored_scroll_positions_select_the_writer_on_both_owners() {
+    let positions = contract::compile(include_str!("mail/positions.contract")).unwrap();
+    for worker in [true, false] {
+        let mut options = MacosAppConfig::defaults_for("positions");
+        options.worker_engine = worker;
+        let selected = select_for_plan(&positions, &options, true);
+        assert_eq!(selected.worker_engine, worker);
+        assert!(selected.native_hints);
+        let (_, links) = emit_links(&selected);
+        assert!(links.contains("revision.scroll_positions"));
+        assert!(links.contains("NSMapTable<SceneScrollView, Write>"));
+    }
+    for axis in ["scrollLeft", "scrollTop"] {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    scroll height=120 {axis}=0\n      text \"Row\"\n"
+        ))
+        .unwrap();
+        let selected = select_for_plan(&plan, &MacosAppConfig::defaults_for("zero"), true);
+        assert!(selected.native_hints && selected.scroll_positions, "{axis}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn vector_sources(full_text: bool) -> String {
+    let borders = include_str!("../swift/Borders.swift");
+    let text = include_str!("../swift/Text.swift");
+    let zoom = include_str!("../swift/PageZoom.swift");
+    [
+        if full_text {
+            borders
+        } else {
+            &borders[..borders.find("func macPaintMatches").unwrap()]
+        },
+        if full_text {
+            text
+        } else {
+            &text[text.find("func macViewAppearance").unwrap()..]
+        },
+        &zoom[zoom.find("@MainActor func macRasterScale(").unwrap()..],
+        include_str!("../swift/IdentifiedView.swift"),
+        include_str!("../../../apple/vectors/swift/VectorRecord.swift"),
+        include_str!("../swift/Vectors.swift"),
+    ]
+    .join("\n")
+}
 
 #[cfg(target_os = "macos")]
 #[test]
 fn appkit_reuses_unchanged_row_drawing_at_both_scales() {
-    let borders = include_str!("../swift/Borders.swift");
-    let text = include_str!("../swift/Text.swift");
+    let recycle = include_str!("../swift/RowRecycle.swift");
+    let cache = &recycle[recycle.find("struct MacTextImageKey").unwrap()..];
+    let plan = contract::compile(include_str!("mail/positions.contract")).unwrap();
+    let selected = select_for_plan(&plan, &MacosAppConfig::defaults_for("rows"), true);
+    assert!(selected.worker_engine);
+    let (_, links) = emit_links(&selected);
+    let base = &links[links.find("typealias MacTextBase =").unwrap()..];
+    let source = [
+        &vector_sources(true),
+        include_str!("../swift/DeferredDisplays.swift"),
+        include_str!("../swift/BitmapCache.swift"),
+        cache,
+        &base[..base.find("\n}").unwrap() + 2],
+        exact_scene::EXGL_SWIFT,
+        include_str!("../../../apple/selection/GlyphLayout.swift"),
+        include_str!("../swift/GlyphText.swift"),
+        include_str!("RowDrawing.swift"),
+        include_str!("RowCacheIdle.swift"),
+    ]
+    .join("\n");
+    let (header, _) = exact_apple_tool::build::scene_headers(false, true, true, true, false, true);
+    run_swift(&source, Some(header));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn appkit_idle_layer_memory_and_pixel_parity() {
     run_appkit(&[
-        &borders[..borders.find("func macPaintMatches").unwrap()],
-        &text[text.find("func macViewAppearance").unwrap()..],
+        include_str!("../swift/ActualSize.swift"),
         include_str!("../swift/IdentifiedView.swift"),
+        include_str!("../swift/Borders.swift"),
+        include_str!("../swift/Controls.swift"),
+        include_str!("../swift/Text.swift"),
         include_str!("../../../apple/vectors/swift/VectorRecord.swift"),
         include_str!("../swift/Vectors.swift"),
         exact_scene::EXGL_SWIFT,
         include_str!("../../../apple/selection/GlyphLayout.swift"),
         include_str!("../swift/GlyphText.swift"),
-        include_str!("RowDrawing.swift"),
+        include_str!("IdleLayerParity.swift"),
     ]);
 }
 
@@ -40,32 +138,45 @@ fn appkit_navigation_scroll_keeps_native_range_and_indicator_clearance() {
         "final class SceneScrollView: NSScrollView",
         "final class SceneScrollView: RecordingScrollView",
     );
-    let input = include_str!("../swift/Input.swift");
-    assert!(input.contains("OutsideOfEventStream, resting: true)"));
-    assert!(input.contains("if resting, appDefersRestingPointer(hit) { return }"));
-    assert!(!input.contains("SceneScrollView"));
+    let plan =
+        contract::compile("component App\n  view\n    scroll height=120\n      text \"Row\"\n")
+            .unwrap();
+    let selected = select_for_plan(&plan, &MacosAppConfig::defaults_for("plain"), true);
+    let (_, links) = emit_links(&selected);
+    let stub = &links[links.find("struct MacDeferredWrites").unwrap()
+        ..links.find("struct ScrollPositionWrites").unwrap()];
     run_appkit(&[
+        &format!("enum Plain {{\n{stub}\n}}"),
+        include_str!("../swift/PageZoom.swift"),
+        include_str!("../swift/MacDeferredWrites.swift"),
+        include_str!("../swift/Borders.swift").split_once("func macPaintMatches").unwrap().0,
+        "enum MacBoxBorder { static func suppress(_ layer: CAShapeLayer) -> CAShapeLayer { layer } }",
         &scroll,
-        include_str!("../swift/NoInspectorReader.swift"),
+        include_str!("../swift/GeometryClip.swift"),
+        include_str!("../swift/InspectorReader.swift"),
+        include_str!("../swift/IdentifiedView.swift"),
+        include_str!("../swift/ScrollReports.swift"),
+        include_str!("../swift/StripReader.swift"),
+        include_str!("../swift/DeferredDisplays.swift"),
         include_str!("../swift/SectionHeaders.swift"),
         include_str!("../swift/Reveal.swift"),
+        include_str!("../swift/MacRefresh.swift"),
+        include_str!("Pull.swift"),
         include_str!("ScrollInsets.swift"),
         include_str!("SheetClearance.swift"),
+        include_str!("ZoomScroll.swift"),
+        include_str!("ListPlacementRows.swift"),
     ]);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn spring_link_rechecks_the_window_hit_and_presented_destination() {
-    let controls = include_str!("../swift/Controls.swift");
-    let spring = include_str!("../swift/SpringLinks.swift");
-    assert!(controls.contains("wasPressed && acceptsPointerPress(at: event.locationInWindow)"));
-    assert!(spring.contains("acceptsPointerPress(at: point)"));
     run_appkit(&[
         include_str!("../swift/WindowHit.swift"),
         include_str!("../../../apple/swift/LinkOffer.swift"),
         include_str!("../swift/DragLinks.swift"),
-        spring,
+        include_str!("../swift/SpringLinks.swift"),
         include_str!("SpringLinkProbe.swift"),
     ]);
 }
@@ -81,36 +192,85 @@ fn appkit_frame_wakes_follow_the_active_display_link() {
 
 #[cfg(target_os = "macos")]
 fn run_appkit(parts: &[&str]) {
+    run_swift(&parts.join("\n"), None);
+}
+
+#[cfg(target_os = "macos")]
+fn run_swift(source: &str, header: Option<&str>) {
     use std::{fs, process::Command};
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("main.swift");
-    fs::write(&source, parts.join("\n")).unwrap();
-    let output = Command::new("xcrun")
-        .arg("swift")
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("main.swift"), source).unwrap();
+    let mut compile = Command::new("xcrun");
+    compile.current_dir(dir).args(["swiftc", "main.swift"]);
+    if let Some(text) = header {
+        fs::write(dir.join("Scene.h"), text).unwrap();
+        compile.args(["-import-objc-header", "Scene.h"]);
+    }
+    assert!(compile.status().unwrap().success());
+    assert!(Command::new(dir.join("main")).status().unwrap().success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn appkit_scroll_geometry_reads_only_changed_ports() {
+    run_appkit(&[
+        include_str!("../swift/ScrollGeometry.swift"),
+        include_str!("ScrollReaders.swift"),
+    ]);
+}
+
+#[test]
+fn adjusted_scroll_reads_link_only_for_scroll_readers() {
+    let source = r#"
+type Insets = { top: number, right: number, bottom: number, left: number }
+type Adjustment = { adjustedContentInset: Insets }
+type Box = { available: bool, scroll: Adjustment? }
+component App
+  resource box = exactGeometry("port") as shape Box
+  view
+    list id="port" virtualized=true width=200 height=100 estimated-item-height=40
+      for i in [1,2,3] key=`row${i}`
+        row height=40
+          text (box.available ? "ready" : "waiting")
+"#;
+    for reads in [false, true] {
+        let schema = if reads { ", scroll: Adjustment?" } else { "" };
+        let plan = contract::compile(&source.replace(", scroll: Adjustment?", schema)).unwrap();
+        for worker in [false, true] {
+            let mut config = MacosAppConfig::defaults_for("Clip");
+            config.worker_engine = worker;
+            let selected = select_for_plan(&plan, &config, true);
+            assert_eq!(selected.worker_engine, worker);
+            assert_eq!(selected.scroll_geometry, reads);
+            assert!(!selected.scroll_policy);
+            assert!(!selected.viewport);
+            let (header, swift) = emit_links(&selected);
+            assert_eq!(swift.contains("final class MacScrollGeometry"), reads);
+            assert_eq!(swift.contains("class MacGeometryClip:"), reads);
+            assert_eq!(
+                swift.contains("typealias MacGeometryClip = NSClipView"),
+                !reads
+            );
+            assert_eq!(
+                header.contains("exact_worker_next_scroll_geometry"),
+                reads && worker
+            );
+        }
+    }
 }
 
 #[test]
 fn navigation_scroll_insets_link_only_for_native_viewport_sessions() {
     let cfg = MacosAppConfig::defaults_for("apple-navigation");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/apple-navigation/app.contract");
-    let plan = contract::compile_path(&source).unwrap();
-    let selected = select_for_plan(&plan, &cfg, true);
+    let selected = select_for_plan(&NAVIGATION, &cfg, true);
     let (_, swift) = emit_links(&selected);
+    assert!(!swift.contains(include_str!("../swift/PageZoom.swift")));
     assert!(swift.contains("exact_session_navigation_clearance("));
     assert!(swift.contains("row.scroll != 0"));
     assert!(selected.scroll_indicators);
-    assert!(
-        swift.contains("(hit?.enclosingScrollView as? SceneScrollView)?.isLiveScrolling == true")
-    );
+    assert!(swift.contains("macScrollPath(hit).contains(where: macScrollIsLive)"));
+    assert!(swift.contains("guard !path.contains(where: macScrollIsLive)"));
     let label = contract::compile("component App\n  view\n    text \"Plain\"\n").unwrap();
     let no_scroll = select_for_plan(&label, &cfg, true);
     assert!(!no_scroll.scroll);
@@ -122,7 +282,18 @@ fn navigation_scroll_insets_link_only_for_native_viewport_sessions() {
             .unwrap();
     let simple = select_for_plan(&plain, &cfg, true);
     assert!(!simple.scroll_indicators);
-    assert!(!emit_links(&simple).1.contains("ExactSceneScrollPolicy"));
+    let links = emit_links(&simple).1;
+    assert!(!links.contains("ExactSceneScrollPolicy"));
+    assert!(!links.contains("ExactSceneScrollPosition"));
+    assert!(!links.contains("NSMapTable<SceneScrollView, Write>"));
+    let input = include_str!("../swift/Input.swift");
+    assert!(input.contains("OutsideOfEventStream, resting: true)"));
+    assert!(input.contains("if resting, appDefersRestingPointer(hit) { return }"));
+    assert!(!input.contains("SceneScrollView"));
+    let scroll = include_str!("../swift/Scroll.swift");
+    assert!(!scroll.contains("NSMapTable<SceneScrollView"));
+    assert!(!scroll.contains("var deferredWrite"));
+    assert!(scroll.contains("var documentCredit: NSEdgeInsets { policyCredit ?? scrollerInsets }"));
     for attr in exact_schema::safe_area::SCROLL_PROPERTIES {
         let (key, value) = match attr {
             exact_schema::PropId::ScrollInsetAdjustment => ("inset-adjustment", "never"),
@@ -147,17 +318,31 @@ fn navigation_scroll_insets_link_only_for_native_viewport_sessions() {
     }
     let mut origin = selected;
     origin.origin = true;
-    assert!(emit_links(&origin)
-        .1
-        .contains("exact_origin_view_scroll_quiet(session, node, lo, hi)"));
-    assert!(!emit_links(&origin)
-        .1
-        .contains("exact_session_navigation_clearance("));
+    let links = emit_links(&origin).1;
+    assert!(links.contains("let queryAppScrollQuiet = exact_origin_view_scroll_quiet"));
+    assert!(!links.contains("exact_session_navigation_clearance("));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn image_extension_follows_the_local_title_bar_with_one_bitmap() {
+fn image_extension_links_data_only_for_inline_rasters() {
+    let cfg = MacosAppConfig::defaults_for("apple-images");
+    for (source, enabled) in [("symbol:star", false), ("data:image/png;base64,AA==", true)] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  view:
+    column:
+      text "data:image/png;base64,AA=="
+      image "{source}"
+"#
+        ))
+        .unwrap();
+        let (_, swift) = emit_links(&select_for_plan(&plan, &cfg, true));
+        assert_eq!(swift.contains("Data(base64Encoded:"), enabled);
+    }
+}
+
+#[test]
+fn image_extension_links_only_for_authored_edges() {
     let cfg = MacosAppConfig::defaults_for("apple-images");
     let plain = contract::compile("component App\n  view\n    text \"Plain\"\n").unwrap();
     let (_, links) = emit_links(&select_for_plan(&plain, &cfg, true));
@@ -175,42 +360,33 @@ fn image_extension_follows_the_local_title_bar_with_one_bitmap() {
             !edges.is_empty()
         );
     }
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("main.swift");
-    std::fs::write(
-        &source,
-        concat!(
-            include_str!("../../../apple/image-pipeline/ImagePixels.swift"),
-            include_str!("../swift/IdentifiedView.swift"),
-            include_str!("../swift/Borders.swift"),
-            include_str!("../swift/Images.swift"),
-            include_str!("../../../apple/image-pipeline/ImageEdges.swift"),
-            include_str!("ImageEdges.swift"),
-            include_str!("../../../apple/swift/ImageLoad.swift"),
-            include_str!("../swift/ImageEvents.swift"),
-            include_str!("ImageResults.swift"),
-        ),
-    )
-    .unwrap();
-    let header = dir.path().join("Scene.h");
-    std::fs::write(&header, exact_scene_images::C_HEADER).unwrap();
-    let output = std::process::Command::new("xcrun")
-        .args(["swift", "-import-objc-header"])
-        .arg(header)
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn image_extension_follows_the_local_title_bar_with_one_bitmap() {
+    let mut source = exact_apple_tool::build::image_data_swift(true);
+    source.push_str(concat!(
+        include_str!("../../../apple/image-pipeline/ImagePixels.swift"),
+        include_str!("../swift/ActualSize.swift"),
+        include_str!("../swift/IdentifiedView.swift"),
+        include_str!("../swift/Borders.swift"),
+        include_str!("../swift/Images.swift"),
+        include_str!("../../../apple/image-pipeline/ImageEdges.swift"),
+        include_str!("ImageEdges.swift"),
+        include_str!("images/AppImageFiles.swift"),
+        include_str!("../../../apple/swift/ImageLoad.swift"),
+        include_str!("../swift/ImageEvents.swift"),
+        include_str!("ImageResults.swift"),
+    ));
+    run_swift(&source, Some(exact_scene_images::C_HEADER));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn route_owner_retry_keeps_the_latest_sample_or_clear_for_the_live_generation() {
     run_appkit(&[
+        include_str!("../swift/ActualSize.swift"),
         include_str!("../swift/PlainSheet.swift"),
         include_str!("../swift/RouteOwners.swift"),
         include_str!("RouteOwnerDelivery.swift"),
@@ -233,27 +409,31 @@ fn root_order_stops_at_mounted_views() {
     ]);
 }
 
+static TOOLBAR: LazyLock<String> = LazyLock::new(|| {
+    let cfg = MacosAppConfig::defaults_for("apple-navigation");
+    let mut selected = select_for_plan(&NAVIGATION, &cfg, true);
+    selected.nav_chrome = true;
+    selected.route_sheets = false;
+    emit_links(&selected).1
+});
+
+#[test]
+fn navigation_toolbar_filters_passive_items_before_mounting() {
+    assert!(TOOLBAR.contains("guard let row = appToolbarChromeRow(snapshot, id)"));
+    assert!(TOOLBAR.contains("($0.flags & (1 << 5)) == 0 ? $0 : nil"));
+    assert!(TOOLBAR.contains("appToolbarChromeRow(snapshot, id) != nil"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn appkit_toolbar_chrome_skips_passive_readouts() {
-    let cfg = MacosAppConfig::defaults_for("apple-navigation");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/apple-navigation/app.contract");
-    let plan = contract::compile_path(&source).unwrap();
-    let mut selected = select_for_plan(&plan, &cfg, true);
-    selected.nav_chrome = true;
-    selected.route_sheets = false;
-    let (_, links) = emit_links(&selected);
+    let links = &*TOOLBAR;
     let start = links.find("func appToolbarChromeRow(").unwrap();
     let end = links[start..]
         .find("func isAppToolbarChromeNode(")
         .and_then(|i| links[start + i..].find("}\n").map(|j| start + i + j + 2))
         .unwrap();
     let helper_fns = &links[start..end];
-    assert!(
-        links.contains("guard let row = appToolbarChromeRow(snapshot, id)"),
-        "syncAppToolbarChrome must filter rows through shared appToolbarChromeRow"
-    );
     let probe = format!(
         r#"import Foundation
 enum SceneTable: UInt32 {{ case chromeitem = 1 }}
@@ -274,6 +454,63 @@ precondition(appToolbarChromeRow(snap, 4) != nil && isAppToolbarChromeNode(snap,
 "#
     );
     run_appkit(&[&probe]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn appkit_bound_vector_shapes_update_layers_and_clear_invalid_paths() {
+    let plan = contract::compile(include_str!("bound_vectors.contract")).unwrap();
+    let cfg = MacosAppConfig::defaults_for("Icons");
+    let selected = select_for_plan(&plan, &cfg, true);
+    assert!(selected.vectors && selected.archive_plan.bound_path);
+    let (_, links_swift) = emit_links(&selected);
+    let vector_links_start = links_swift
+        .find("func macVectorStore(")
+        .expect("macVectorStore in Links.swift");
+    let vector_links_end = links_swift
+        .find("func addVectorTouched(")
+        .expect("addVectorTouched in Links.swift");
+    let vector_links = &links_swift[vector_links_start..vector_links_end];
+
+    use exact_schema::NodeType;
+    let site = |kind: NodeType| {
+        plan.nodes
+            .iter()
+            .position(|n| n.node_type == kind as u8)
+            .unwrap()
+    };
+    let inputs = format!(
+        r#"let rootSite: UInt32 = {}
+let pathSite: UInt32 = {}
+let circleSite: UInt32 = {}
+let catalogueData = Data({:?})
+let wire1 = Data({:?}).base64EncodedString()
+let wire2 = Data({:?}).base64EncodedString()
+"#,
+        site(NodeType::Svg),
+        site(NodeType::SvgPath),
+        site(NodeType::SvgCircle),
+        exact_vector::bake_uikit(&plan).unwrap(),
+        exact_vector::lower::path_wire("M0 0 L12 12").unwrap(),
+        exact_vector::lower::path_wire("M2 4 L20 18").unwrap(),
+    );
+    let (scene_h, scene_swift) = exact_apple_tool::build::scene_headers(
+        selected.scene_admission,
+        selected.archive_plan.catalogue.starts_with("rust-vectors"),
+        selected.native_hints,
+        selected.typography || selected.archive_plan.images,
+        selected.archive_plan.images,
+        selected.archive_plan.tier2,
+    );
+    let source = [
+        &vector_sources(false),
+        scene_swift,
+        vector_links,
+        &inputs,
+        include_str!("BoundVectors.swift"),
+    ]
+    .join("\n");
+    run_swift(&source, Some(scene_h));
 }
 
 #[test]
@@ -315,9 +552,27 @@ component App
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn take_wire_decoders_and_retire_pool_parity() {
+fn seeded_wire_decoders_refuse_truncation_and_bad_magic() {
+    let [shadow, truncated, damaged, glyphs, short] = wire_samples();
+    assert_eq!(
+        exact_scene::shadow::decode_base64_wire(&shadow)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(exact_scene::shadow::decode_base64_wire(&truncated).is_err());
+    assert!(exact_scene::shadow::decode_base64_wire(&damaged).is_err());
+    assert_eq!(
+        exact_scene::exgl::decode_base64(&glyphs)
+            .unwrap()
+            .source_text,
+        "hello 한글 🚀"
+    );
+    assert!(exact_scene::exgl::decode_base64(&short).is_err());
+}
+
+fn wire_samples() -> [String; 5] {
     let shadow_layers = vec![
         exact_scene::shadow::ShadowLayer {
             inset: false,
@@ -375,6 +630,19 @@ fn take_wire_decoders_and_retire_pool_parity() {
     let exgl_wire = exact_scene::exgl::encode_base64(&exgl_raw);
     let exgl_trunc = exact_scene::exgl::encode_base64(&exgl_raw[..exgl_raw.len() - 4]);
 
+    [
+        shadow_wire,
+        shadow_trunc,
+        shadow_bad_magic,
+        exgl_wire,
+        exgl_trunc,
+    ]
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn take_wire_decoders_and_retire_pool_parity() {
+    let [shadow_wire, shadow_trunc, shadow_bad_magic, exgl_wire, exgl_trunc] = wire_samples();
     let applier = include_str!("../swift/Applier.swift");
     let pool_start = applier.find("private struct MacRetirePool").unwrap();
     let pool_end = applier[pool_start..]

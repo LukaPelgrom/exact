@@ -1,6 +1,7 @@
 //! LLP 1017 P6: named styles, proven on the kernel's rows after boot.
-use crate::exact_runner::{DataError, DataSource, Runner};
 use crate::exact_runner::Kernel;
+use crate::exact_runner::{DataError, DataSource, Runner};
+use crate::style_snapshot::{project, style};
 use exact_kernel_style::{Color, Dimension, WhiteSpace};
 use exact_plan::Value;
 use std::path::Path;
@@ -475,21 +476,21 @@ fn transparent_is_a_colour() {
 fn background_image_takes_one_gradient_and_refuses_the_rest_by_name() {
     use exact_kernel_style::gradient::BackgroundImage;
     let fade = "linear-gradient(transparent, light-dark(#ffffff, #000000) 40%)";
-    let r = boot(&format!("style Veil\n  background-image=\"{fade}\"\n\ncomponent App\n  state on = true\n  view\n    column\n      view class=Veil testId=\"a\"\n      view background-image=(on ? \"radial-gradient(circle at top, #000, #fff)\" : \"none\") testId=\"b\"\n      view background-image=\"none\" testId=\"c\"\n"));
+    let r = project(&format!("style Veil\n  background-image=\"{fade}\"\n\ncomponent App\n  state on = true\n  view\n    column\n      view class=Veil testId=\"a\"\n      view background-image=(on ? \"radial-gradient(circle at top, #000, #fff)\" : \"none\") testId=\"b\"\n      view background-image=\"none\" testId=\"c\"\n"));
     assert_eq!(
-        style_of(&r, "a").background_image,
+        style(&r, "a").background_image,
         BackgroundImage::parse(fade).unwrap()
     );
-    assert!(style_of(&r, "a")
+    assert!(style(&r, "a")
         .background_image
         .gradient()
         .unwrap()
         .is_scheme_aware());
     assert_eq!(
-        style_of(&r, "b").background_image,
+        style(&r, "b").background_image,
         BackgroundImage::parse("radial-gradient(circle at top, #000, #fff)").unwrap()
     );
-    assert_eq!(style_of(&r, "c").background_image.gradient(), None);
+    assert_eq!(style(&r, "c").background_image.gradient(), None);
     for (value, says) in [
         (
             "repeating-conic-gradient(#000, #fff)",
@@ -526,16 +527,16 @@ fn background_image_takes_one_gradient_and_refuses_the_rest_by_name() {
     );
     let e = refused("mask-image=(true ? `url(${\"a\"}.png)` : \"none\")");
     assert!(e.message.contains("image as a background"), "{e}");
-    let hatch = boot("component App\n  state stop = 5.657\n  view\n    view testId=\"hatch\" background-image=`repeating-linear-gradient(-45deg, transparent 0 4.243px, #e6e6e6 4.243px ${stop}px)`\n");
+    let hatch = project("component App\n  state stop = 5.657\n  view\n    view testId=\"hatch\" background-image=`repeating-linear-gradient(-45deg, transparent 0 4.243px, #e6e6e6 4.243px ${stop}px)`\n");
     assert!(
-        style_of(&hatch, "hatch")
+        style(&hatch, "hatch")
             .background_image
             .gradient()
             .unwrap()
             .repeating
     );
-    let fine = boot("component App\n  state stop = 40\n  view\n    view background-image=`linear-gradient(#000, #fff ${stop}%)` testId=\"a\"\n");
-    assert!(style_of(&fine, "a").background_image.gradient().is_some());
+    let fine = project("component App\n  state stop = 40\n  view\n    view background-image=`linear-gradient(#000, #fff ${stop}%)` testId=\"a\"\n");
+    assert!(style(&fine, "a").background_image.gradient().is_some());
 }
 
 #[test]
@@ -576,7 +577,10 @@ fn pre_and_backdrop_filter_reach_the_kernel_and_the_rest_of_css_filters_is_refus
             .style
             .clone()
     };
-    assert_eq!(style("code").white_space, exact_kernel_style::WhiteSpace::Pre);
+    assert_eq!(
+        style("code").white_space,
+        exact_kernel_style::WhiteSpace::Pre
+    );
     assert_eq!(
         style("glass").backdrop_filter.css(),
         "blur(8px) saturate(1.14)"
@@ -776,7 +780,9 @@ fn a_glass_group_is_a_spacing_and_refused_where_it_cannot_group() {
 fn a_box_that_clips_transforms_or_animates_is_lowered_relative() {
     use exact_kernel_style::PositionType::{Absolute, Relative, Static};
     let r = boot(
-        r#"component App
+        r#"style Overlay
+  position="absolute"
+component App
   view
     column testId="plain"
       box testId="clips" overflow="hidden"
@@ -795,6 +801,10 @@ fn a_box_that_clips_transforms_or_animates_is_lowered_relative() {
       box testId="open" overflow="visible"
       box testId="clips-holding" overflow="hidden"
         box position="absolute"
+      box testId="clips-class" overflow="hidden"
+        box class=Overlay
+      box testId="clips-override" overflow="hidden"
+        box class=Overlay position="relative"
       box testId="clips-a-component" overflow="hidden"
         Pin()
 component Pin
@@ -811,6 +821,8 @@ component Pin
         ("presses", Static),
         ("fades", Static),
         ("clips-holding", Relative),
+        ("clips-class", Relative),
+        ("clips-override", Static),
         ("clips-a-component", Relative),
         ("glass", Relative),
         ("dim", Static),
@@ -1059,7 +1071,10 @@ fn repeated_context_branches_contain_descendants_in_every_instance() {
                 (p.frame.x + 95., p.frame.y + 25.),
                 "{virtualized}: {id}"
             );
-            assert_eq!(p.style.position_type, exact_kernel_style::PositionType::Relative);
+            assert_eq!(
+                p.style.position_type,
+                exact_kernel_style::PositionType::Relative
+            );
         }
     }
 }
@@ -1350,21 +1365,19 @@ component App
       button "Finish" press=finish testId="finish"
       text "Card" class=Card border-top="thick #abcdef" border-bottom="solid" text-decoration=(done ? "underline line-through" : "none") testId="card"
 "##;
-    let plan = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
-    let mut runner = Runner::boot(
-        plan,
-        NoData,
-        Kernel::with_monospace(),
-        Default::default(),
-        "/",
-    )
-    .unwrap();
+    let mut runner = boot(source);
     let card = runner.kernel().find_by_test_id("card")[0];
     let style = runner.kernel().node_by_key(card).unwrap().style;
     assert_eq!(style.border_width_top, 5.0);
-    assert_eq!(style.border_style_top, exact_kernel_style::BorderStyle::None);
+    assert_eq!(
+        style.border_style_top,
+        exact_kernel_style::BorderStyle::None
+    );
     assert_eq!(style.border_width_right, 2.0);
-    assert_eq!(style.border_style_right, exact_kernel_style::BorderStyle::Solid);
+    assert_eq!(
+        style.border_style_right,
+        exact_kernel_style::BorderStyle::Solid
+    );
     assert_eq!(style.border_width_bottom, 3.0);
     assert_eq!(
         style.border_color_bottom, None,

@@ -15,6 +15,8 @@ routes nav:
 component App:
   resource chain = exactNativeChain("nested-probe") as shape Chain
   state rows = range(80)
+  action zoom(factor: number):
+    setPageZoom(factor)
   action compose:
     nav = push(nav, "/compose")
   action options:
@@ -36,5 +38,9 @@ component App:
               text "Options"
         if e.name == "options":
           column navigationKey=`${e.id}` position="absolute" inset=0:
-            column id="nested-probe" width=4 height=8
+            column id="nested-probe" position="absolute" left=0 top=0 width=4 height="var(--exact-safe-area-inset-top, 0px)" testId="local"
+            column position="absolute" left=4 top=0 width=4 height="env(safe-area-inset-top)" testId="document"
+            button "Larger" press=zoom(1.25) testId="larger"
+            button "Smaller" press=zoom(0.5) testId="smaller"
+            button "Reset" press=zoom(1) testId="reset"
             text `${round(firstTop(chain))},${round(relationTop(chain, "presenter"))},${round(relationTop(chain, "session"))},${round(relationTop(chain, "window"))},${round(relationTop(chain, "window-content"))},${round(relationTop(chain, "screen"))},${round(relationY(chain, "presenter"))},${round(relationY(chain, "session"))}` testId="nested-chain"

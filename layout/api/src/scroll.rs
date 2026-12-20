@@ -36,7 +36,7 @@ impl BoxSizing {
 
 impl BoxStyle {
     pub fn is_scroll_container(&self) -> bool {
-        self.overflow.into_iter().any(Overflow::is_scrollable)
+        self.overflow[0].is_scrollable() || self.overflow[1].is_scrollable()
     }
 
     /// The physical inset to the padding edge. A gutter belongs outside padding.
@@ -215,23 +215,7 @@ impl ScrollContent {
         port: LayoutRect,
         reverse: [bool; 2],
     ) {
-        #[cfg(debug_assertions)]
-        {
-            self.visits += 1;
-        }
-        let axes = [
-            (port.x, port.width, offset.x + overflow.x, overflow.width),
-            (port.y, port.height, offset.y + overflow.y, overflow.height),
-        ];
-        for (axis, (origin, extent, start, length)) in axes.into_iter().enumerate() {
-            let (low, high) = (raw(origin), raw(origin) + raw(extent));
-            if (reverse[axis] && raw(start) >= high)
-                || (!reverse[axis] && raw(start) + raw(length) <= low)
-            {
-                return;
-            }
-        }
-        self.include_visual(overflow, offset);
+        self.include_positioned(overflow, offset, LayoutSize::default(), port, reverse);
     }
 
     /// A positioned box past the unreachable side of either axis cannot
@@ -252,7 +236,7 @@ impl ScrollContent {
             return;
         }
         // With no border area, reachability belongs to the overflow itself.
-        let (offset_x, offset_y, width, height) = if size.width > Z && size.height > Z {
+        let (ox, oy, w, h) = if size.width > Z && size.height > Z {
             (offset.x, offset.y, size.width, size.height)
         } else {
             (
@@ -262,11 +246,11 @@ impl ScrollContent {
                 overflow.height,
             )
         };
-        let axes = [
-            (port.x, port.width, offset_x, width),
-            (port.y, port.height, offset_y, height),
-        ];
-        for (axis, (origin, extent, start, length)) in axes.into_iter().enumerate() {
+        for (axis, (origin, extent, start, length)) in
+            [(port.x, port.width, ox, w), (port.y, port.height, oy, h)]
+                .into_iter()
+                .enumerate()
+        {
             let (low, high) = (raw(origin), raw(origin) + raw(extent));
             if (reverse[axis] && raw(start) >= high)
                 || (!reverse[axis] && raw(start) + raw(length) <= low)
@@ -329,6 +313,20 @@ impl ScrollContent {
         let edges = &mut self.bounds;
         edges[1] = edges[1].saturating_add(raw(shift));
         edges[3] = edges[3].saturating_add(raw(shift));
+    }
+
+    /// Vertical block flow measures from the top and block-start. Map
+    /// its bounds once the physical width is known, before adding visual
+    /// overflow. Saturation preserves the empty accumulator's sentinels.
+    pub fn vertical_to_physical(mut self, width: U, from_right: bool) -> Self {
+        let [top, start, bottom, end] = self.bounds;
+        let [left, right] = if from_right {
+            [end, start].map(|edge| raw(width).saturating_sub(edge))
+        } else {
+            [start, end]
+        };
+        self.bounds = [left, top, right, bottom];
+        self
     }
 
     pub fn finish(

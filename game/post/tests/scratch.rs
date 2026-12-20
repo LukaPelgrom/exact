@@ -194,3 +194,58 @@ fn seeded_a_copied_payload_is_refused() {
         }
     }
 }
+
+fn call_depth(module: &Module, f: &Function) -> usize {
+    let mut called = Vec::new();
+    calls(&f.body, &mut called);
+    1 + called
+        .into_iter()
+        .map(|h| call_depth(module, &module.functions[h]))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn ambient_occlusion_stays_within_four_call_levels() {
+    let deepest = |source: &str| {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        module
+            .entry_points
+            .iter()
+            .filter(|entry| entry.name.starts_with("ao_"))
+            .map(|entry| call_depth(&module, &entry.function))
+            .max()
+            .unwrap()
+    };
+    let shader = text(post!(lit; builtins, AmbientOcclusion));
+    let levels = deepest(&shader);
+    assert!(levels <= 4, "ambient occlusion needs {levels} call levels");
+    let (centre, general) = crate::multipass_depth::GENERAL_CAMERA;
+    assert!(deepest(&shader.replace(centre, general)) > 4);
+}
+
+#[test]
+fn contact_shadow_fragments_stay_within_four_calls() {
+    let source = text(post!(lit; builtins, ContactShadows));
+    let levels = |text: &str| {
+        let module = naga::front::wgsl::parse_str(text).unwrap();
+        ["cs_trace", "cs_composite", "cs_single"].map(|name| {
+            let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
+            call_depth(&module, &entry.function)
+        })
+    };
+    let actual = levels(&source);
+    assert!(
+        actual.iter().all(|n| *n <= 4),
+        "contact shadow depths {actual:?}"
+    );
+
+    // A helper can write its result through a pointer without returning a value.
+    let mut seeded = source.replace(
+        "let cam = cs_cam(m);",
+        "var cam: CsCam; extra_camera(m, &cam);",
+    );
+    seeded
+        .push_str("\nfn extra_camera(m: mat4x4f, cam: ptr<function, CsCam>) { *cam = cs_cam(m); }");
+    assert!(levels(&seeded)[0] > 4);
+}

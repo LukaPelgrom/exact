@@ -226,27 +226,18 @@ pub(crate) fn attribute(a: &Attr, errors: &mut Vec<CompileError>, live: bool) {
 /// Each named class alternative, with the node's own attributes winning as in
 /// lowering. Cross-row checks must see a complete alternative, not their union.
 pub(super) fn variants<'a>(file: &'a File, attrs: &'a [Attr]) -> Vec<Vec<&'a Attr>> {
-    let class = attrs.iter().find(|a| a.name == "class");
-    let names = match class.map(|a| &a.value) {
-        Some(Expr::Ident(n, _)) => vec![n],
-        Some(Expr::Ternary(_, a, b, _)) => [a, b]
-            .into_iter()
-            .filter_map(|e| match &**e {
-                Expr::Ident(n, _) => Some(n),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    if names.is_empty() {
+    let Some(class) = attrs.iter().find(|a| a.name == "class") else {
         return vec![attrs.iter().collect()];
-    }
+    };
+    let Ok(names) = contract_syntax::class::alternatives(&class.value) else {
+        return vec![attrs.iter().collect()];
+    };
     names
         .into_iter()
         .map(|name| {
             file.styles
                 .iter()
-                .filter(|s| &s.name == name)
+                .filter(|s| Some(s.name.as_str()) == name)
                 .flat_map(|s| &s.attrs)
                 .filter(|a| !attrs.iter().any(|own| own.name == a.name))
                 .chain(attrs)

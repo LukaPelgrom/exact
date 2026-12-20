@@ -1,0 +1,5 @@
+{
+  "name": "Process Identity",
+  "app": { "name": "Process Identity", "id": "dev.exact.processidentity" },
+  "packages": ["local/diagnostics"]
+}

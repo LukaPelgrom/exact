@@ -132,3 +132,107 @@ fn page_resources_and_scroll_actions_select_independent_links() {
         }
     }
 }
+
+#[test]
+fn failure_handlers_alone_select_the_extension_and_scheduler() {
+    let plain = r#"source store() -> number:
+  url "https://requests.example/save"
+component App:
+  state note = ""
+  mutation saved as shape number
+  action save:
+    send saved = store()
+  view:
+    column:
+      button "Save" press=save
+      text note
+"#;
+    let arm = plain.replace(
+        "  action save:",
+        "    on failed(e):\n      note = e.reason\n  action save:",
+    );
+    let plan = contract::compile(&arm).unwrap();
+    let base = contract::compile(plain).unwrap();
+    for (p, enabled) in [(&plan, true), (&base, false)] {
+        let product = exact_core_link::emit(p).unwrap();
+        for selected in [
+            ".with_failures()",
+            "Decoder::with_failures",
+            "FAILURE_RECORDS",
+            "SCHEDULED_HTTP_SENDS",
+        ] {
+            assert_eq!(
+                product.contains(selected),
+                enabled,
+                "{selected} in {product}"
+            );
+        }
+        assert_eq!(
+            p.populated_tables_mask() & exact_plan::table_id::FAILURE_MASK != 0,
+            enabled
+        );
+        let bytes = p.encode();
+        assert_eq!(
+            exact_plan::Plan::decode_admitted::<{ exact_plan::table_id::BASE_MASK }>(&bytes)
+                .is_err(),
+            enabled
+        );
+        assert_eq!(exact_plan::Plan::decode(&bytes).unwrap().encode(), bytes);
+    }
+    let mut invalid = plan.clone();
+    invalid
+        .mutation_failures
+        .push(plan.mutation_failures[0].clone());
+    assert!(invalid.validate().is_err());
+    invalid.mutation_failures.pop();
+    invalid.mutation_failures[0].action = plan.handlers[0].action;
+    assert!(invalid.validate().is_err());
+    assert_failure_reader(&arm);
+}
+
+#[test]
+fn literal_timers_do_not_admit_the_computed_delay_table() {
+    let source = include_str!("../../../../semantics/corpus/timers/reconnect.contract");
+    for (app, computed) in [
+        (source.to_owned(), true),
+        (source.replace("delayMs / divisor", "250"), false),
+    ] {
+        let plan = contract::compile(&app).unwrap();
+        let product = exact_core_link::emit(&plan).unwrap();
+        assert_eq!(product.contains("Decoder::with_timer_delays"), computed);
+        assert_eq!(
+            plan.populated_tables_mask() & exact_plan::table_id::TIMER_MASK != 0,
+            computed
+        );
+    }
+}
+
+#[test]
+fn seeded_http_refusal_fields_require_their_own_decoder() {
+    let app = r#"source get() -> string:
+  url "https://example.com/item"
+  refusal "error"
+component App:
+  resource item = get()
+  view:
+    text match failure(item) { case some(f) => f.code, case none => "" }
+"#;
+    let mut plan = contract::compile(app).unwrap();
+    let plain = contract::compile(&app.replace("  refusal \"error\"\n", "")).unwrap();
+    for (p, enabled) in [(&plain, false), (&plan, true)] {
+        let links = exact_core_link::emit(p).unwrap();
+        assert_eq!(links.contains(".with_refusals()"), enabled);
+        assert_eq!(links.contains("::REFUSAL_FIELDS"), enabled);
+        let bytes = p.encode();
+        let base = exact_plan::Plan::decode_admitted::<{ exact_plan::table_id::BASE_MASK }>(&bytes);
+        assert_eq!(base.is_err(), enabled);
+        let decoded = exact_plan::Plan::decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.refusal_field(p.fetches[0].source),
+            enabled.then_some("error")
+        );
+        assert_eq!(decoded.encode(), bytes);
+    }
+    plan.refusals.push(plan.refusals[0].clone());
+    assert!(plan.validate().is_err());
+}

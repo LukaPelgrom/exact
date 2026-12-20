@@ -11,10 +11,10 @@
 
 use super::{Animation, AnimationError, Animations, Direction, FillMode, Keyframe, Keyframes};
 use crate::easing::Easing;
-use crate::parse::{easing, split_top_level, time, ParseError};
+use crate::parse::{easing, time, ParseError};
 use crate::property::{Property, Value};
 use crate::transition::TimingFunction;
-use crate::word;
+use crate::word::{self, split_top_level};
 use exact_num::Shortest;
 use std::fmt::Write as _;
 
@@ -28,7 +28,7 @@ struct Grammars {
 }
 
 const GRAMMARS: Grammars = Grammars {
-    animations: Animations::grammar,
+    animations: Animations::grammar::<false>,
     keyframes: Keyframes::grammar,
 };
 
@@ -70,29 +70,37 @@ impl Animations {
         parse_linked(text, |g| g.animations)
     }
 
-    fn grammar(text: &str) -> Result<Animations, ParseError> {
+    /// Keep each shorthand position until the compiler has applied the
+    /// longhands. Even an unnamed entry can supply a duration to a new name.
+    pub fn parse_for_longhands(text: &str) -> Result<Animations, ParseError> {
+        Self::grammar::<true>(text)
+    }
+
+    fn grammar<const KEEP_UNNAMED: bool>(text: &str) -> Result<Animations, ParseError> {
         let text = text.trim();
         if text.is_empty() || text.eq_ignore_ascii_case("none") {
             return Ok(Animations::NONE);
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(1);
         for decl in split_top_level(text, ',') {
             let decl = decl.trim();
-            let parts: Vec<&str> = split_top_level(decl, ' ')
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .collect();
-            if parts.is_empty() {
+            let mut parts = [""; 8];
+            let mut nparts = 0usize;
+            for p in split_top_level(decl, ' ').filter(|p| !p.is_empty()) {
+                if nparts == 8 {
+                    return Err(ParseError::BadShape(format!("`{decl}` has more than eight parts: an animation is a name, a duration, an easing, a delay, an iteration count, a direction, a fill mode and a play state")));
+                }
+                parts[nparts] = p;
+                nparts += 1;
+            }
+            if nparts == 0 {
                 return Err(ParseError::BadShape(format!(
                     "`{text}` has an empty entry: each comma separates two animations"
                 )));
             }
-            if parts.len() > 8 {
-                return Err(ParseError::BadShape(format!("`{decl}` has more than eight parts: an animation is a name, a duration, an easing, a delay, an iteration count, a direction, a fill mode and a play state")));
-            }
             let mut a = Animation::default();
-            let (mut slots, mut named) = (Slots::default(), false);
-            for part in parts {
+            let mut slots = Slots::default();
+            for &part in &parts[..nparts] {
                 let delay = slots.times > 0;
                 match slots.take(part) {
                     Some(Role::Time) if delay => a.delay = time(part)?,
@@ -102,10 +110,7 @@ impl Animations {
                     Some(Role::Direction) => a.direction = direction(part).unwrap(),
                     Some(Role::Fill) => a.fill = fill(part).unwrap(),
                     Some(Role::Play) => a.paused = play_state(part).unwrap(),
-                    Some(Role::Name) => {
-                        a.name = held_name(part);
-                        named = true;
-                    }
+                    Some(Role::Name) => a.name = held_name(part),
                     None if time(part).is_ok() => {
                         return Err(ParseError::BadShape(format!(
                         "`{decl}` has a third time: an animation takes a duration, then a delay"
@@ -118,9 +123,13 @@ impl Animations {
                 }
             }
             a.validate().map_err(ParseError::InvalidAnimation)?;
-            if named && a.name != "none" {
-                out.push(a);
+            if !slots.named || a.name == "none" {
+                if !KEEP_UNNAMED {
+                    continue;
+                }
+                a.name = "none".into();
             }
+            out.push(a);
         }
         if out.len() > super::MAX_ANIMATIONS {
             return Err(ParseError::InvalidAnimation(AnimationError::TooMany));
@@ -160,18 +169,14 @@ impl Animations {
         if self.0.is_empty() {
             return "none".into();
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.0.len() * 48);
         for (i, a) in self.0.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(
-                out,
-                "{}s {} {}s ",
-                Shortest(a.duration),
-                easing_css(&a.easing),
-                Shortest(a.delay)
-            );
+            let _ = write!(out, "{}s ", Shortest(a.duration));
+            write_easing_css(&mut out, &a.easing);
+            let _ = write!(out, " {}s ", Shortest(a.delay));
             if a.iterations.is_infinite() {
                 out.push_str("infinite");
             } else {
@@ -179,12 +184,12 @@ impl Animations {
             }
             let _ = write!(
                 out,
-                " {} {} {} {}",
+                " {} {} {} ",
                 a.direction.name(),
                 a.fill.name(),
                 if a.paused { "paused" } else { "running" },
-                css_ident(&name(a))
             );
+            write_css_ident(&mut out, &name(a));
         }
         out
     }
@@ -256,10 +261,16 @@ impl Keyframes {
             let selectors = &rest[..open];
             let body = &rest[open + 1..close];
             let mut easing_here = None;
-            let mut values: Vec<(Property, Value)> = Vec::new();
+            let decl_cap = body
+                .as_bytes()
+                .iter()
+                .filter(|&&b| b == b';')
+                .count()
+                .saturating_add(1)
+                .min(super::MAX_VALUES);
+            let mut values: Vec<(Property, Value)> = Vec::with_capacity(decl_cap);
             let mut dark: Vec<(Property, Value)> = Vec::new();
             for decl in split_top_level(body, ';')
-                .into_iter()
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
             {
@@ -281,18 +292,20 @@ impl Keyframes {
                 let declared = keyframe_values(property, value)?;
                 // A later declaration replaces the whole value: every axis
                 // of a `font-variation-settings`, both halves of a shadow.
-                for (property, _, _) in &declared {
-                    values.retain(|(p, _)| p != property);
-                    dark.retain(|(p, _)| p != property);
+                for &(property, _, _) in declared.as_slice() {
+                    values.retain(|(p, _)| *p != property);
+                    dark.retain(|(p, _)| *p != property);
                 }
-                for (property, light, night) in declared {
+                for &(property, light, night) in declared.as_slice() {
                     values.push((property, light));
                     if let Some(night) = night {
                         dark.push((property, night));
                     }
                 }
             }
-            for selector in selectors.split(',').map(str::trim) {
+            let mut selector_iter = selectors.split(',').map(str::trim).peekable();
+            while let Some(selector) = selector_iter.next() {
+                let is_last = selector_iter.peek().is_none();
                 let offset = match word::keyword(selector, &["from", "to"]) {
                     Some("from") => 0.0,
                     Some(_) => 1.0,
@@ -317,12 +330,32 @@ impl Keyframes {
                         frame.values.extend(values.iter().copied());
                         frame.dark.extend(dark.iter().copied());
                     }
-                    None => frames.push(Keyframe {
-                        offset,
-                        easing: easing_here.clone(),
-                        values: values.clone(),
-                        dark: dark.clone(),
-                    }),
+                    None if is_last => {
+                        if values.capacity() > values.len().saturating_mul(2) {
+                            values.shrink_to_fit();
+                        }
+                        if dark.capacity() > dark.len().saturating_mul(2) {
+                            dark.shrink_to_fit();
+                        }
+                        frames.push(Keyframe {
+                            offset,
+                            easing: easing_here.take(),
+                            values: std::mem::take(&mut values),
+                            dark: std::mem::take(&mut dark),
+                        });
+                    }
+                    None => {
+                        let mut v = Vec::with_capacity(values.len());
+                        v.extend_from_slice(&values);
+                        let mut d = Vec::with_capacity(dark.len());
+                        d.extend_from_slice(&dark);
+                        frames.push(Keyframe {
+                            offset,
+                            easing: easing_here.clone(),
+                            values: v,
+                            dark: d,
+                        });
+                    }
                 }
             }
             rest = rest[close + 1..].trim_start();
@@ -336,56 +369,69 @@ impl Keyframes {
     /// The body as CSS (percentages, CSS units), for a web host's
     /// `@keyframes name { … }`.
     pub fn css(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.0.len() * 48);
         for frame in self.0.iter() {
             let _ = write!(out, "{}%{{", Shortest(frame.offset * 100.0));
             if let Some(e) = &frame.easing {
-                let _ = write!(out, "animation-timing-function:{};", easing_css(e));
+                out.push_str("animation-timing-function:");
+                write_easing_css(&mut out, e);
+                out.push(';');
             }
-            // The axes are one `font-variation-settings`, where its first is.
-            let axes: Vec<String> = (frame.values.iter())
-                .filter(|(p, _)| *p == Property::FontVariationSettings)
-                .map(|(p, v)| value_css(*p, *v))
-                .collect();
-            let mut axes = Some(axes.join(","));
+            let mut axes_written = false;
             // The shadow's colour is written in its `box-shadow`.
-            for (p, v) in frame
+            for &(p, v) in frame
                 .values
                 .iter()
                 .filter(|(p, _)| *p != Property::ShadowColor)
             {
-                if *p == Property::FontVariationSettings {
-                    if let Some(axes) = axes.take() {
-                        let _ = write!(out, "font-variation-settings:{axes};");
+                if p == Property::FontVariationSettings {
+                    if !axes_written {
+                        axes_written = true;
+                        out.push_str("font-variation-settings:");
+                        let mut first_axis = true;
+                        for &(ap, av) in frame
+                            .values
+                            .iter()
+                            .filter(|(ap, _)| *ap == Property::FontVariationSettings)
+                        {
+                            if !first_axis {
+                                out.push(',');
+                            }
+                            first_axis = false;
+                            write_value_css(&mut out, ap, av);
+                        }
+                        out.push(';');
                     }
                     continue;
                 }
-                let colour = |p: Property, v: Value| match frame.dark.iter().find(|(q, _)| *q == p)
-                {
-                    Some((_, night)) => format!(
-                        "light-dark({}, {})",
-                        crate::color::css(v),
-                        crate::color::css(*night)
-                    ),
-                    None => crate::color::css(v),
+                out.push_str(p.css_name());
+                out.push(':');
+                let write_colour = |out: &mut String, prop: Property, val: Value| {
+                    if let Some((_, night)) = frame.dark.iter().find(|(q, _)| *q == prop) {
+                        out.push_str("light-dark(");
+                        crate::color::write_css(out, val);
+                        out.push_str(", ");
+                        crate::color::write_css(out, *night);
+                        out.push(')');
+                    } else {
+                        crate::color::write_css(out, val);
+                    }
                 };
-                let text = match p {
-                    p if p.is_color() => colour(*p, *v),
+                match p {
+                    p if p.is_color() => write_colour(&mut out, p, v),
                     Property::BoxShadow => {
                         let shade = frame
                             .values
                             .iter()
                             .find(|(q, _)| *q == Property::ShadowColor)
                             .map_or(Value::ZERO, |(_, c)| *c);
-                        format!(
-                            "{} {}",
-                            value_css(*p, *v),
-                            colour(Property::ShadowColor, shade)
-                        )
+                        write_value_css(&mut out, p, v);
+                        out.push(' ');
+                        write_colour(&mut out, Property::ShadowColor, shade);
                     }
-                    _ => value_css(*p, *v),
-                };
-                let _ = write!(out, "{}:{};", p.css_name(), text);
+                    _ => write_value_css(&mut out, p, v),
+                }
+                out.push(';');
             }
             out.push('}');
         }
@@ -395,16 +441,32 @@ impl Keyframes {
 
 /// A property value in CSS, with the unit CSS requires.
 pub fn value_css(property: Property, v: Value) -> String {
+    let mut out = String::with_capacity(24);
+    write_value_css(&mut out, property, v);
+    out
+}
+
+fn write_value_css(out: &mut String, property: Property, v: Value) {
     match property {
         Property::Translate => {
-            let axis = |px: f64, pct: f64| match (px, pct) {
-                (_, 0.0) => format!("{}px", Shortest(px)),
-                (0.0, _) => format!("{}%", Shortest(pct)),
-                _ => format!("calc({}px + {}%)", Shortest(px), Shortest(pct)),
+            let write_axis = |out: &mut String, px: f64, pct: f64| match (px, pct) {
+                (_, 0.0) => {
+                    let _ = write!(out, "{}px", Shortest(px));
+                }
+                (0.0, _) => {
+                    let _ = write!(out, "{}%", Shortest(pct));
+                }
+                _ => {
+                    let _ = write!(out, "calc({}px + {}%)", Shortest(px), Shortest(pct));
+                }
             };
-            format!("{} {}", axis(v.x, v.z), axis(v.y, v.w))
+            write_axis(out, v.x, v.z);
+            out.push(' ');
+            write_axis(out, v.y, v.w);
         }
-        Property::Rotate => format!("{}deg", Shortest(v.x)),
+        Property::Rotate => {
+            let _ = write!(out, "{}deg", Shortest(v.x));
+        }
         Property::R
         | Property::Height
         | Property::Cx
@@ -412,64 +474,99 @@ pub fn value_css(property: Property, v: Value) -> String {
         | Property::X
         | Property::Y
         | Property::Rx
-        | Property::Ry => format!("{}px", Shortest(v.x)),
-        Property::Scale | Property::Opacity | Property::StrokeDashoffset | Property::FontWeight => {
-            format!("{}", Shortest(v.x))
+        | Property::Ry => {
+            let _ = write!(out, "{}px", Shortest(v.x));
         }
-        Property::FontStretch => format!("{}%", Shortest(v.x)),
+        Property::Scale | Property::Opacity | Property::StrokeDashoffset | Property::FontWeight => {
+            let _ = write!(out, "{}", Shortest(v.x));
+        }
+        Property::FontStretch => {
+            let _ = write!(out, "{}%", Shortest(v.x));
+        }
         Property::FontVariationSettings => {
-            let tag: String = v.axis_tag().to_be_bytes().map(char::from).iter().collect();
-            format!("\"{tag}\" {}", Shortest(v.x))
+            out.push('"');
+            for b in v.axis_tag().to_be_bytes() {
+                out.push(char::from(b));
+            }
+            let _ = write!(out, "\" {}", Shortest(v.x));
         }
         // Offset and blur; the colour is `box-shadow`'s other half.
-        Property::BoxShadow => format!(
-            "{}px {}px {}px",
-            Shortest(v.x),
-            Shortest(v.y),
-            Shortest(v.z)
-        ),
-        Property::Layout => format!(
-            "{}px {}px {}px {}px",
-            Shortest(v.x),
-            Shortest(v.y),
-            Shortest(v.z),
-            Shortest(v.w)
-        ),
-        _ => crate::color::css(v),
+        Property::BoxShadow => {
+            let _ = write!(
+                out,
+                "{}px {}px {}px",
+                Shortest(v.x),
+                Shortest(v.y),
+                Shortest(v.z)
+            );
+        }
+        Property::Layout => {
+            let _ = write!(
+                out,
+                "{}px {}px {}px {}px",
+                Shortest(v.x),
+                Shortest(v.y),
+                Shortest(v.z),
+                Shortest(v.w)
+            );
+        }
+        _ => crate::color::write_css(out, v),
     }
 }
 
 /// An easing in CSS.
 pub fn easing_css(e: &Easing) -> String {
+    let mut out = String::with_capacity(32);
+    write_easing_css(&mut out, e);
+    out
+}
+
+fn write_easing_css(out: &mut String, e: &Easing) {
     match e {
-        Easing::Linear => "linear".into(),
-        Easing::Ease => "ease".into(),
-        Easing::EaseIn => "ease-in".into(),
-        Easing::EaseOut => "ease-out".into(),
-        Easing::EaseInOut => "ease-in-out".into(),
-        Easing::CubicBezier { x1, y1, x2, y2 } => format!(
-            "cubic-bezier({}, {}, {}, {})",
-            Shortest(*x1),
-            Shortest(*y1),
-            Shortest(*x2),
-            Shortest(*y2)
-        ),
-        Easing::Steps { count, position } => format!("steps({count}, {})", position.name()),
+        Easing::Linear => out.push_str("linear"),
+        Easing::Ease => out.push_str("ease"),
+        Easing::EaseIn => out.push_str("ease-in"),
+        Easing::EaseOut => out.push_str("ease-out"),
+        Easing::EaseInOut => out.push_str("ease-in-out"),
+        Easing::CubicBezier { x1, y1, x2, y2 } => {
+            let _ = write!(
+                out,
+                "cubic-bezier({}, {}, {}, {})",
+                Shortest(*x1),
+                Shortest(*y1),
+                Shortest(*x2),
+                Shortest(*y2)
+            );
+        }
+        Easing::Steps { count, position } => {
+            let _ = write!(out, "steps({count}, {})", position.name());
+        }
         Easing::PiecewiseLinear(stops) => {
-            let parts: Vec<String> = stops
-                .iter()
-                .map(|s| format!("{} {}%", Shortest(s.output), Shortest(s.input * 100.0)))
-                .collect();
-            format!("linear({})", parts.join(", "))
+            out.push_str("linear(");
+            for (i, s) in stops.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{} {}%", Shortest(s.output), Shortest(s.input * 100.0));
+            }
+            out.push(')');
         }
     }
 }
 
-fn css_ident(name: &str) -> String {
+fn write_css_ident(out: &mut String, name: &str) {
     if name.is_empty() || !is_name(name) {
-        format!("\"{}\"", name.replace('"', "\\\""))
+        out.push('"');
+        for ch in name.chars() {
+            if ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
     } else {
-        name.to_string()
+        out.push_str(name);
     }
 }
 
@@ -683,13 +780,26 @@ fn length(value: &str) -> Option<f64> {
     exact_num::parse_f64(n.trim()).ok()
 }
 
+enum ParsedValues {
+    One([(Property, Value, Option<Value>); 1]),
+    Two([(Property, Value, Option<Value>); 2]),
+    Many(Vec<(Property, Value, Option<Value>)>),
+}
+
+impl ParsedValues {
+    fn as_slice(&self) -> &[(Property, Value, Option<Value>)] {
+        match self {
+            ParsedValues::One(v) => v,
+            ParsedValues::Two(v) => v,
+            ParsedValues::Many(v) => v,
+        }
+    }
+}
+
 /// One declaration's values: usually one property's, a `light-dark()`
 /// colour's dark value beside it (LLP 1062 D9), and `box-shadow`'s two
 /// halves, its geometry and its colour.
-fn keyframe_values(
-    property: Property,
-    value: &str,
-) -> Result<Vec<(Property, Value, Option<Value>)>, ParseError> {
+fn keyframe_values(property: Property, value: &str) -> Result<ParsedValues, ParseError> {
     let bad = || {
         ParseError::BadValue(format!(
             "`{value}` is not a value `{}` takes",
@@ -702,8 +812,9 @@ fn keyframe_values(
             .strip_prefix("light-dark(")
             .and_then(|b| b.strip_suffix(')'))
         {
-            let parts = split_top_level(body, ',');
-            let [light, night] = parts.as_slice() else {
+            let mut parts = split_top_level(body, ',');
+            let (Some(light), Some(night), None) = (parts.next(), parts.next(), parts.next())
+            else {
                 return Err(bad());
             };
             let light = crate::color::parse(light).ok_or_else(bad)?;
@@ -715,41 +826,59 @@ fn keyframe_values(
     Ok(match property {
         p if p.is_color() => {
             let (light, night) = colour(value)?;
-            vec![(p, light, night)]
+            ParsedValues::One([(p, light, night)])
         }
-        Property::FontVariationSettings => variation_axes(value.trim(), bad)?
-            .into_iter()
-            .map(|(tag, n)| (property, Value::axis(tag, n), None))
-            .collect(),
+        Property::FontVariationSettings => ParsedValues::Many(
+            variation_axes(value.trim(), bad)?
+                .into_iter()
+                .map(|(tag, n)| (property, Value::axis(tag, n), None))
+                .collect(),
+        ),
         // `none` is CSS's transparent, zero-length shadow, which a shadow
         // interpolates from and to.
-        Property::BoxShadow if value.trim().eq_ignore_ascii_case("none") => vec![
+        Property::BoxShadow if value.trim().eq_ignore_ascii_case("none") => ParsedValues::Two([
             (Property::BoxShadow, Value::ZERO, None),
             (Property::ShadowColor, Value::ZERO, None),
-        ],
+        ]),
         Property::BoxShadow => {
             // `<x> <y> [<blur>] <colour>`, one outer shadow, the colour last.
-            let parts: Vec<&str> = split_top_level(value.trim(), ' ')
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .collect();
-            let (color, lengths) = parts.split_last().ok_or_else(bad)?;
-            let lengths: Vec<f64> = lengths
-                .iter()
-                .map(|l| length(l).ok_or_else(bad))
-                .collect::<Result<_, _>>()?;
-            let (x, y, blur) = match lengths.as_slice() {
-                [x, y] => (*x, *y, 0.0),
-                [x, y, blur] if *blur >= 0.0 => (*x, *y, *blur),
+            let mut parts = [""; 4];
+            let mut nparts = 0usize;
+            for p in split_top_level(value.trim(), ' ').filter(|p| !p.is_empty()) {
+                if nparts == 4 {
+                    return Err(bad());
+                }
+                parts[nparts] = p;
+                nparts += 1;
+            }
+            let (x, y, blur, color) = match &parts[..nparts] {
+                [x, y, color] => (
+                    length(x).ok_or_else(bad)?,
+                    length(y).ok_or_else(bad)?,
+                    0.0,
+                    *color,
+                ),
+                [x, y, blur, color] => {
+                    let blur = length(blur).ok_or_else(bad)?;
+                    if blur < 0.0 {
+                        return Err(bad());
+                    }
+                    (
+                        length(x).ok_or_else(bad)?,
+                        length(y).ok_or_else(bad)?,
+                        blur,
+                        *color,
+                    )
+                }
                 _ => return Err(bad()),
             };
             let (light, night) = colour(color)?;
-            vec![
+            ParsedValues::Two([
                 (Property::BoxShadow, Value::four(x, y, blur, 0.0), None),
                 (Property::ShadowColor, light, night),
-            ]
+            ])
         }
-        p => vec![(p, keyframe_value(p, value)?, None)],
+        p => ParsedValues::One([(p, keyframe_value(p, value)?, None)]),
     })
 }
 
@@ -771,11 +900,16 @@ fn keyframe_value(property: Property, value: &str) -> Result<Value, ParseError> 
                     .map(|n| (0.0, n)),
                 None => length(part).map(|l| (l, 0.0)),
             };
-            let parts: Vec<&str> = value.split_whitespace().collect();
-            let ((x, px), (y, py)) = match parts.as_slice() {
-                [x] => (axis(x).ok_or_else(bad)?, (0.0, 0.0)),
-                [x, y] => (axis(x).ok_or_else(bad)?, axis(y).ok_or_else(bad)?),
-                _ => return Err(bad()),
+            let mut parts = value.split_whitespace();
+            let first = parts.next().ok_or_else(bad)?;
+            let second = parts.next();
+            if parts.next().is_some() {
+                return Err(bad());
+            }
+            let (x, px) = axis(first).ok_or_else(bad)?;
+            let (y, py) = match second {
+                Some(y) => axis(y).ok_or_else(bad)?,
+                None => (0.0, 0.0),
             };
             Value::four(x, y, px, py)
         }

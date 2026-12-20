@@ -8,55 +8,9 @@ import QuartzCore
 #endif
 
 #if canImport(UIKit)
-  // UIKit looks through an explicit automation list in order. A full-size
-  // native subtree listed first can hide the button the window actually hits.
   @MainActor
-  func nativeViewAutomation(_ publisher: UIView, _ elements: [Any], candidates: [Any]) -> [Any] {
-    guard let window = publisher.window else { return elements }
-    let native = candidates.compactMap { $0 as? SceneNativeViewContainer }
-    guard !native.isEmpty else { return elements }
-    // UIKit may traverse either the surface or the button through an identified
-    // group. Keep one path to each and preserve the order of all surface groups.
-    let exposed = Set(elements.compactMap { ($0 as? UIView).map(ObjectIdentifier.init) })
-    func entry(for view: UIView) -> UIView? {
-      var current: UIView? = view
-      while let node = current, !exposed.contains(ObjectIdentifier(node)) {
-        current = node.superview
-      }
-      return current
-    }
-    var surfaces: [UIView] = []
-    var owners = Set<ObjectIdentifier>()
-    for surface in native {
-      guard surface.window === window, !surface.isHidden, !surface.accessibilityElementsHidden,
-        let owner = entry(for: surface)
-      else { continue }
-      surfaces.append(surface)
-      owners.insert(ObjectIdentifier(owner))
-    }
-    guard !surfaces.isEmpty else { return elements }
-    var overlays = Set<ObjectIdentifier>()
-    for case let control as UIControl in candidates where control.window === window {
-      guard let branch = entry(for: control), !owners.contains(ObjectIdentifier(branch)),
-        !overlays.contains(ObjectIdentifier(branch))
-      else { continue }
-      let center = CGPoint(x: control.bounds.midX, y: control.bounds.midY)
-      let point = control.convert(center, to: window)
-      guard
-        surfaces.contains(where: {
-          !$0.isDescendant(of: branch) && !branch.isDescendant(of: $0)
-            && $0.bounds.contains($0.convert(point, from: window))
-        }), let hit = window.hitTest(point, with: nil), hit.isDescendant(of: control)
-      else { continue }
-      overlays.insert(ObjectIdentifier(branch))
-    }
-    guard !overlays.isEmpty else { return elements }
-    // The route’s full-window identifier can also obscure the control.
-    func overlay(_ entry: Any) -> Bool {
-      guard let view = entry as? UIView else { return false }
-      return overlays.contains(ObjectIdentifier(view))
-    }
-    return elements.filter(overlay) + elements.filter { !overlay($0) }
+  func nativeAutomationSurfaces(_ entries: [Any]) -> [UIView] {
+    entries.compactMap { $0 as? SceneNativeViewContainer }
   }
 #endif
 
@@ -132,8 +86,8 @@ final class SceneNativeViewContainer: ExactNativeView {
         let snapshot = sessionView.snapshot
       {
         // A replacement child sees its viewport as soon as it enters the window.
-        let (target, rect, origin) = sessionView.placement(nodeId, in: snapshot)
-        let snapped = PixelGrid(scale: sessionView.textScale).snapRect(rect, origin: origin)
+        let (target, rect, origin, grid) = sessionView.placement(nodeId, in: snapshot)
+        let snapped = grid.snapRect(rect, origin: origin, in: target)
         let transform: ExactSceneTransform? = snapshot.row(nodeId, .transform)
         if parent !== target || transform != nil || frameRotation != 0 || frame != snapped
           || bounds != CGRect(origin: .zero, size: snapped.size)

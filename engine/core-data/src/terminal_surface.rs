@@ -3,10 +3,8 @@
 //! Linked only via `exact_core_link::terminal()` so mobile and web builds pay zero bytes
 //! for terminal surface projection (P9).
 
-use super::{Plan, TypeKind, TypesId, Value};
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use super::{viewport::project_record, Plan, TypesId, Value};
+use alloc::string::String;
 
 /// Host-supplied terminal surface snapshot observed synchronously by
 /// `resource terminal = exactSurface("terminal") as shape Terminal`.
@@ -35,33 +33,16 @@ impl Default for Sample {
 
 pub type Project = fn(&Plan, TypesId, &Sample) -> Option<Value>;
 
-pub(super) struct Samples {
-    pub rows: Vec<usize>,
-    pub sample: Sample,
-    pub project: Project,
-}
-
 pub fn project(plan: &Plan, ty: TypesId, sample: &Sample) -> Option<Value> {
-    let record = plan.type_(ty);
-    if record.kind != TypeKind::Record {
-        return None;
-    }
-    let fields = record
-        .fields
-        .iter()
-        .map(|index| {
-            let field = plan.field(index);
-            let value = match plan.str(field.name) {
-                "mode" => Value::str(&sample.mode),
-                "images" => Value::str(&sample.images),
-                "colors" => Value::Number(f64::from(sample.colors)),
-                "log" => Value::Number(sample.log as f64),
-                "printed" => Value::str(&sample.printed),
-                "seq" => Value::Number(sample.seq as f64),
-                _ => return None,
-            };
-            value.conforms(plan, field.ty).then_some(value)
+    project_record::<6>(plan, ty, |name, _| {
+        Some(match name {
+            "mode" => Value::str(&sample.mode),
+            "images" => Value::str(&sample.images),
+            "colors" => Value::Number(f64::from(sample.colors)),
+            "log" => Value::Number(sample.log as f64),
+            "printed" => Value::str(&sample.printed),
+            "seq" => Value::Number(sample.seq as f64),
+            _ => return None,
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Value::record(fields))
+    })
 }

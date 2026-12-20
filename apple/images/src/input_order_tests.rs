@@ -193,10 +193,7 @@ fn order(input: Input, rows: usize, overtakes: bool) -> Result<(), String> {
         !edit_queued(),
         "a parked observation belongs to another session"
     );
-    assert_eq!(
-        session.run_next::<0>(Some(dispatch_shown)).unwrap().0,
-        Verdict::WrongSession
-    );
+    assert_eq!(session.run_next::<0>().unwrap().0, Verdict::WrongSession);
     let before = session.base.engine().unwrap().engine.next_turn_index();
     assert!(input.post(raw, owner, shown));
     assert_eq!(edit_queued(), matches!(input, Input::Text));
@@ -470,17 +467,11 @@ fn a_shown_press_reads_the_already_due_timer() {
     time.set(6.);
     assert!(unsafe { exact_images_press(raw, &target, &shown, &mut queued) } && queued);
     time.set(10.);
-    assert_eq!(
-        session.run_next::<0>(Some(dispatch_shown)).unwrap().0,
-        Verdict::Accepted
-    );
+    assert_eq!(session.run_next::<0>().unwrap().0, Verdict::Accepted);
     let engine = session.base.engine().unwrap();
     if let Some(arm) = engine.engine.armed_deadline() {
         assert_eq!(engine.engine.post_deadline(arm, 10.), Verdict::Queued);
-        assert_eq!(
-            session.run_next::<0>(Some(dispatch_shown)).unwrap().0,
-            Verdict::Accepted
-        );
+        assert_eq!(session.run_next::<0>().unwrap().0, Verdict::Accepted);
     }
     let engine = session.base.engine().unwrap();
     let turns = engine.turns(before);

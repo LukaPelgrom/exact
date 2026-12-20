@@ -4,7 +4,7 @@ extension SessionView {
   fileprivate var imageResultsReady: Bool { !retired }
 
   fileprivate func currentImageSource(_ scene: Snapshot, _ id: UInt32) -> String {
-    macImagePath(scene, id)
+    scene.sideText(id, .imagesource)
   }
 
   fileprivate func postImageResult(_ scene: Snapshot, _ id: UInt32, _ event: SceneNativeEvent)

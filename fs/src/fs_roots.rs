@@ -75,7 +75,7 @@ fn known_parts(path: &str) -> Option<(&'static str, &str)> {
     .find_map(|name| Some((name, path.strip_prefix(name)?.strip_prefix(":/")?)))
 }
 
-fn parts(rest: &str) -> Result<Vec<String>, FsError> {
+fn parts<'a, T: From<&'a str>>(rest: &'a str) -> Result<Vec<T>, FsError> {
     rest.split('/')
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -84,7 +84,7 @@ fn parts(rest: &str) -> Result<Vec<String>, FsError> {
                     "TypeError: path has a . or .. part or NUL".into(),
                 ))
             } else {
-                Ok(part.to_owned())
+                Ok(T::from(part))
             }
         })
         .collect()
@@ -231,58 +231,49 @@ fn resolve_root(resolver: &KnownFolderResolver, name: &str) -> Result<KnownFolde
 }
 
 #[cfg(unix)]
-type Namespaced = (&'static str, KnownFolder, Vec<String>);
+type Namespaced<'a> = (&'static str, KnownFolder, Vec<&'a str>);
 
 #[cfg(unix)]
-fn namespaced(roots: &FsRoots, path: &str) -> Option<Result<Namespaced, FsError>> {
-    let (namespace, rest) = match path.strip_prefix("home:/") {
-        Some(rest) => ("home", rest),
-        None => match path.strip_prefix("bundle:/") {
-            Some(rest) => ("bundle", rest),
-            None => {
-                let (name, rest) = known_parts(path)?;
-                return Some((|| {
-                    let resolver = roots
-                        .known_folder
-                        .as_ref()
-                        .ok_or_else(|| FsError::Unavailable(UNSUPPORTED.into()))?;
-                    let root = resolve_root(resolver, name)?;
-                    Ok((name, root, parts(rest)?))
-                })());
-            }
-        },
+fn namespaced<'a>(roots: &FsRoots, path: &'a str) -> Result<Namespaced<'a>, FsError> {
+    if let Some((name, rest)) = known_parts(path) {
+        let resolver = roots
+            .known_folder
+            .as_ref()
+            .ok_or_else(|| FsError::Unavailable(UNSUPPORTED.into()))?;
+        return Ok((name, resolve_root(resolver, name)?, parts(rest)?));
+    }
+    let (name, root, rest) = if let Some(rest) = path.strip_prefix("home:/") {
+        ("home", &roots.home, rest)
+    } else if let Some(rest) = path.strip_prefix("bundle:/") {
+        ("bundle", &roots.bundle, rest)
+    } else {
+        return Err(FsError::Unavailable(format!(
+            "unsupported: not a home: or bundle: path: {path}"
+        )));
     };
-    let root = match namespace {
-        "home" => roots.home.clone(),
-        _ => roots.bundle.clone(),
-    };
-    Some((|| {
-        let root = root.ok_or_else(|| {
-            FsError::Unavailable(format!("unsupported: no {namespace}: directory here"))
-        })?;
-        let parts: Vec<String> = (rest.split('/').filter(|part| !part.is_empty()))
-            .map(str::to_owned)
-            .collect();
-        if parts
-            .iter()
-            .any(|part| part == ".." || part == "." || part.contains('\0'))
-        {
-            return Err(FsError::OutsideRoot(format!(
-                "TypeError: path has a . or .. part: {path}"
-            )));
-        }
-        Ok((namespace, root.into(), parts))
-    })())
+    let root = root
+        .as_ref()
+        .ok_or_else(|| FsError::Unavailable(format!("unsupported: no {name}: directory here")))?;
+    let parts = parts(rest)
+        .map_err(|_| FsError::OutsideRoot(format!("TypeError: path has a . or .. part: {path}")))?;
+    Ok((name, root.clone().into(), parts))
 }
 
 #[cfg(unix)]
-pub(crate) fn below(
+pub(crate) fn below<'a>(
     roots: &FsRoots,
+    path: &'a str,
+    need_native: bool,
+) -> Result<(crate::app_fs::Below<'a>, PathBuf), FsError> {
+    open_below(path, namespaced(roots, path)?, need_native)
+}
+
+#[cfg(unix)]
+fn open_below<'a>(
     path: &str,
-) -> Result<(crate::app_fs::Below, PathBuf), FsError> {
-    let (name, root, parts) = namespaced(roots, path).ok_or_else(|| {
-        FsError::Unavailable(format!("unsupported: not a home: or bundle: path: {path}"))
-    })??;
+    (name, root, parts): Namespaced<'a>,
+    need_native: bool,
+) -> Result<(crate::app_fs::Below<'a>, PathBuf), FsError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     {
@@ -290,18 +281,31 @@ pub(crate) fn below(
         options.custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC);
     }
     let failed = |e: std::io::Error| FsError::from_io(path, e);
-    let (opened, native) = match root.directory {
-        Some(directory) => (directory, root.path),
+    let (opened, mut native) = match root.directory {
+        Some(directory) => (
+            directory,
+            if need_native {
+                root.path
+            } else {
+                PathBuf::new()
+            },
+        ),
         None => (
             options.open(&root.path).map_err(failed)?,
-            std::fs::canonicalize(&root.path).map_err(failed)?,
+            if need_native {
+                std::fs::canonicalize(&root.path).map_err(failed)?
+            } else {
+                PathBuf::new()
+            },
         ),
     };
-    let native = native.join(parts.join("/"));
+    if need_native {
+        native.push(parts.join("/"));
+    }
     Ok((
         crate::app_fs::Below {
-            root: opened,
-            parts,
+            root: crate::app_fs::RootFd::Owned(opened),
+            parts: crate::app_fs::BelowParts::Slices(parts),
             name,
         },
         native,
@@ -325,11 +329,9 @@ pub(crate) fn run_namespaced(
         ));
     }
     #[cfg(unix)]
-    for p in [Some(path), destination].into_iter().flatten() {
-        if let Some(Err(e)) = namespaced(roots, p) {
-            return Err(e);
-        }
-    }
+    let source = namespaced(roots, path)?;
+    #[cfg(unix)]
+    let target = destination.map(|to| namespaced(roots, to)).transpose()?;
     let (needs_read, needs_write) = op.required();
     let written = match destination {
         Some(to) => [Some(to), (op == FsOp::Rename).then_some(path)],
@@ -347,13 +349,15 @@ pub(crate) fn run_namespaced(
     admit_as(grants, op, Path::new(path), destination.map(Path::new))?;
     #[cfg(unix)]
     {
-        let (source, native) = below(roots, path)?;
-        if op == FsOp::Realpath {
+        let need_native = op == FsOp::Realpath;
+        let (source, native) = open_below(path, source, need_native)?;
+        if need_native {
             source.open()?;
             return Ok(FsResult::Text(native.display().to_string()));
         }
         let target = destination
-            .map(|d| below(roots, d))
+            .zip(target)
+            .map(|(to, target)| open_below(to, target, false))
             .transpose()?
             .map(|(b, _)| b);
         crate::app_fs::run_below(locks, op, source, target, data.unwrap_or(&[]))
@@ -372,9 +376,11 @@ pub(crate) fn line_native(roots: &FsRoots, line: &PathPrefix) -> Option<PathBuf>
         "" => PathBuf::from("/"),
         "home:" => roots.home.clone()?,
         _ => {
-            return roots
-                .resolve_known_folder(&format!("{namespace}/{}", parts.join("/")))
-                .ok();
+            let name = namespace.strip_suffix(':')?;
+            if known_parts(&format!("{name}:/")).is_none() {
+                return None;
+            }
+            return resolve_in(roots, name, parts).ok();
         }
     };
     Some(parts.iter().fold(root, |at, part| at.join(part)))
@@ -416,8 +422,9 @@ pub(crate) fn run_known(
     )?;
     #[cfg(unix)]
     {
-        let (target, native) = below(roots, target)?;
-        if op == FsOp::Realpath {
+        let need_native = op == FsOp::Realpath;
+        let (target, native) = below(roots, target, need_native)?;
+        if need_native {
             target.exists()?;
             return Ok(FsResult::Text(native.display().to_string()));
         }
@@ -432,7 +439,7 @@ pub(crate) fn run_known(
     {
         let (name, rest) =
             known_parts(target).ok_or_else(|| FsError::InvalidArgument(target.into()))?;
-        let parts = parts(rest)?;
+        let parts = parts::<String>(rest)?;
         for part in &parts {
             crate::windows_path::validate_name(part).map_err(|e| FsError::failed(e.to_string()))?;
         }

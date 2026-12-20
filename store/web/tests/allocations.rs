@@ -322,3 +322,31 @@ fn batched_read_allocates_at_most_once_per_nonempty_hit() {
     }
     assert_eq!(results, [Ok(()), Ok(())]);
 }
+
+#[cfg(unix)]
+#[test]
+fn native_slot_validation_needs_no_layout_allocation() {
+    use exact_store_web::native::{layout_slot_bytes, read_layout, read_root, runs, Slot, UNIT};
+
+    let root = Slot {
+        store: 1,
+        generation: 1,
+        next: 5,
+        logs: [0, 2],
+        files: [0, 3],
+        ids: [0, 1],
+        frames: [0, UNIT as u64],
+        firsts: [0, 1],
+        ..Slot::default()
+    };
+    let layout = runs::Layout {
+        store: root.store,
+        files: vec![runs::RunFile::stated(4, 2, 8192, 4096)],
+        ..runs::Layout::default()
+    };
+    let (bytes, write, _) = measured(0, || layout_slot_bytes(root, false, &layout));
+    let (slot, read, _) = measured(0, || read_root(&bytes));
+    assert_eq!(slot, Some(root));
+    assert_eq!(read_layout(&bytes), Some(layout));
+    assert_eq!((write.calls, read.calls), (1, 0));
+}

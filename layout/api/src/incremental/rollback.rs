@@ -1,17 +1,24 @@
 //! Completing a turn a bounded group of undo records or release edges at a time.
-use super::{finished, TxnEnd, TxnUndo};
+use super::{finished, TxnEnd, TxnUndo, NO_NODE};
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
 use crate::{style::AncestorUndo, *};
+use core::cmp::Ordering;
 
 impl TxnUndo {
-    fn edited_node(&self) -> Option<NodeKey> {
+    fn edited_nodes(&self) -> [Option<NodeKey>; 2] {
         match self {
-            Self::Fields { key, .. } | Self::Epoch { key, .. } | Self::Leaf { key, .. } => {
-                Some(*key)
-            }
-            _ => None,
+            Self::Insert { parent, .. } => [(*parent != NO_NODE).then_some(*parent), None],
+            Self::Fields { key, snapshot } => [Some(*key), snapshot.parent_epoch.map(|(p, _)| p)],
+            Self::TextField { key, .. }
+            | Self::Epoch { key, .. }
+            | Self::Leaf { key, .. }
+            | Self::Observed { key, .. }
+            | Self::AcceptedRoot { key, .. } => [Some(*key), None],
+            Self::Reparent(r) => [r.old_parent, Some(r.new_parent)],
+            Self::Remove(rm) => [rm.removed.parent, None],
+            _ => [None, None],
         }
     }
 }
@@ -25,6 +32,7 @@ impl LayoutJob {
             return true;
         }
         self.state.txn.ending = Some(TxnEnd::Commit);
+        let mut last_evicted = None;
         while budget.charge(1) {
             for _ in 0..32 {
                 // A turn that asked for no layout after an edit retired one.
@@ -38,16 +46,14 @@ impl LayoutJob {
                         continue;
                     }
                     self.state.txn.removed_on_commit.pop();
-                    self.state.caches.remove(&key);
-                    self.state.leaf_memos.remove(&key);
-                    self.state.arena.clear_natural(&key);
+                    self.state.discard_node_caches(key);
                     if let Some((s, _, f)) = self.state.accepted_roots.remove(&key) {
                         self.state.arena.release_space(s);
                         self.state.arena.release(f);
                     }
                     self.forget_patched(key);
                 } else if let Some(item) = self.state.txn.undo.pop() {
-                    self.evict_stale(item.edited_node(), core::cmp::Ordering::Less);
+                    self.evict_stale(item.edited_nodes(), Ordering::Less, &mut last_evicted);
                     item.release(&self.state.arena);
                 } else if self.state.txn.dirty.pop().is_some() {
                     // A box of an edit no layout was asked for.
@@ -58,7 +64,7 @@ impl LayoutJob {
                     .is_some_and(|table| table.retire_saved())
                 {
                     if self.drain_turn_releases() {
-                        self.finish_end();
+                        self.clear_txn();
                         return true;
                     }
                     break;
@@ -68,16 +74,11 @@ impl LayoutJob {
         false
     }
 
-    fn finish_end(&mut self) {
-        if let Some(removed) = &mut self.tree.removed {
-            removed.clear();
-        }
-        self.clear_txn();
-    }
-
     fn drain_turn_releases(&mut self) -> bool {
         self.state.txn.reclaim_marks(&self.state.arena);
-        self.drain_releases(RELEASE_PER_CHARGE) == 0
+        let burst = self.state.trim_post_burst();
+        let commit = self.state.txn.ending == Some(TxnEnd::Commit);
+        self.tree.trim_post_burst(burst, commit) && self.drain_releases(RELEASE_PER_CHARGE) == 0
     }
 
     /// A suspended rollback resumes at its next undo record. Epochs remain monotone.
@@ -90,6 +91,9 @@ impl LayoutJob {
         let replayed = match self.state.txn.ending {
             Some(TxnEnd::Rollback(count)) => count,
             _ => {
+                // A refused burst can reach its peak before any committed layout sees it.
+                let state = &mut self.state;
+                state.caches_peak = state.caches_peak.max(state.caches.len());
                 self.cancel();
                 self.state.txn.retired.clear();
                 // What an abandoned revalidation kept goes with the turn's releases.
@@ -102,6 +106,7 @@ impl LayoutJob {
         let mut suspended = self.state.txn.ancestor_undo.take();
         let mut local = AncestorUndo::default();
         let walk = suspended.as_deref_mut().unwrap_or(&mut local);
+        let mut last_evicted: Option<(NodeKey, Epoch)> = None;
         while budget.charge(1) {
             let mut ancestors = super::LEVELS;
             for record in 0..32 {
@@ -109,8 +114,8 @@ impl LayoutJob {
                     break;
                 }
                 // A removed box's children are restored 64 a record, before it is.
-                if let Some(TxnUndo::Remove { removed, .. }) = self.state.txn.undo.last_mut() {
-                    if self.tree.restore_children(removed) {
+                if let Some(TxnUndo::Remove(rm)) = self.state.txn.undo.last_mut() {
+                    if self.tree.restore_children(&mut rm.removed) {
                         continue;
                     }
                 }
@@ -124,9 +129,15 @@ impl LayoutJob {
                         break;
                     }
                     let item = self.state.txn.undo.pop().unwrap();
-                    let edited = item.edited_node();
+                    let edited = item.edited_nodes();
+                    if let TxnUndo::Insert {
+                        displaced: Some(_), ..
+                    } = &item
+                    {
+                        last_evicted = None;
+                    }
                     self.undo_record(item, walk);
-                    self.evict_stale(edited, core::cmp::Ordering::Greater);
+                    self.evict_stale(edited, Ordering::Greater, &mut last_evicted);
                     if wide {
                         break;
                     }
@@ -138,7 +149,7 @@ impl LayoutJob {
                     self.tree.calc.expressions.pop();
                 } else {
                     if self.drain_turn_releases() {
-                        self.finish_end();
+                        self.clear_txn();
                         return Some(replayed);
                     }
                     break;
@@ -160,7 +171,8 @@ impl LayoutJob {
     fn restore_patched(&mut self) -> bool {
         let key = match self.state.txn.undo.last_mut() {
             Some(TxnUndo::PatchedLive { key, .. }) => *key,
-            Some(TxnUndo::PatchedChain { key, chain }) => {
+            Some(TxnUndo::PatchedChain(boxed)) => {
+                let (key, chain) = &**boxed;
                 let live = self.state.patched_live.get_mut(key);
                 let live = &mut live.expect("the entry its fragment was given to").1;
                 for &above in chain[live.len()..].iter().take(super::LEVELS) {
@@ -178,12 +190,13 @@ impl LayoutJob {
         let Some(TxnUndo::PatchedLive { old, .. }) = self.state.txn.undo.last_mut() else {
             unreachable!("read above")
         };
-        let Some((fragment, chain)) = old.take() else {
+        let Some(boxed) = old.take() else {
             return true;
         };
+        let (fragment, chain) = *boxed;
         let live = (fragment, Vec::with_capacity(chain.len()));
         self.state.patched_live.insert(key, live);
-        *self.state.txn.undo.last_mut().unwrap() = TxnUndo::PatchedChain { key, chain };
+        *self.state.txn.undo.last_mut().unwrap() = TxnUndo::PatchedChain(Box::new((key, chain)));
         false
     }
 
@@ -195,16 +208,11 @@ impl LayoutJob {
             TxnUndo::Insert { key, .. } => tree.parent(*key).is_some_and(|p| wide(p, 0)),
             // Moved in or detached from the parent it was given, or else attached to
             // the parent it had.
-            TxnUndo::Reparent {
-                key,
-                old_parent,
-                new_parent,
-                ..
-            } => match tree.parent(*key) {
-                Some(_) => wide(*new_parent, 0),
-                None => old_parent.is_some_and(|p| wide(p, 1)),
+            TxnUndo::Reparent(r) => match tree.parent(r.key) {
+                Some(_) => wide(r.new_parent, 0),
+                None => r.old_parent.is_some_and(|p| wide(p, 1)),
             },
-            TxnUndo::Remove { removed, .. } => removed.parent.is_some_and(|p| wide(p, 1)),
+            TxnUndo::Remove(rm) => rm.removed.parent.is_some_and(|p| wide(p, 1)),
             _ => false,
         }
     }
@@ -251,28 +259,42 @@ impl LayoutJob {
             TxnUndo::Insert {
                 key,
                 grew_slots,
+                displaced,
+                parent,
                 parent_epoch,
             } => {
                 self.tree.undo_insert(key, grew_slots, walk);
                 self.state.bookmarks.remove(&self.state.arena, &key);
-                if let Some((p, ep)) = parent_epoch {
-                    self.restore_epoch_if_live(p, ep);
+                if parent != NO_NODE {
+                    self.restore_epoch_if_live(parent, parent_epoch);
                 }
-                self.state.caches.remove(&key);
-                self.state.leaf_memos.remove(&key);
-                self.state.arena.clear_natural(&key);
+                self.state.discard_node_caches(key);
                 self.restore_root(key, None);
+                if let Some(saved) = displaced {
+                    let (old, cache, memo) = *saved;
+                    if let Some(cache) = cache {
+                        self.state.caches.insert(old, cache);
+                    }
+                    if let Some(memo) = memo {
+                        self.state.leaf_memos.insert(old, memo);
+                    }
+                }
             }
-            TxnUndo::Fields {
-                key,
-                snapshot,
-                parent_epoch,
-            } => {
+            TxnUndo::Fields { key, snapshot } => {
+                let parent_epoch = snapshot.parent_epoch;
                 self.state.leaf_memos.remove(&key);
                 self.tree.restore_fields(key, *snapshot, walk);
                 if let Some((p, ep)) = parent_epoch {
                     self.restore_epoch_if_live(p, ep);
                 }
+            }
+            TxnUndo::TextField {
+                key,
+                field,
+                old_epoch,
+            } => {
+                self.state.leaf_memos.remove(&key);
+                self.tree.restore_text_field(key, field, old_epoch, walk);
             }
             TxnUndo::Leaf { key, epoch } => {
                 self.state.leaf_memos.remove(&key);
@@ -280,39 +302,28 @@ impl LayoutJob {
                 self.tree.set_epoch(key, epoch);
             }
             TxnUndo::Epoch { key, old_epoch } => self.restore_epoch_if_live(key, old_epoch),
-            TxnUndo::Reparent {
-                key,
-                old_parent,
-                old_index,
-                old_parent_epoch,
-                new_parent,
-                new_parent_epoch,
-            } => {
+            TxnUndo::Reparent(r) => {
                 if !self
                     .tree
-                    .undo_reparent(key, old_parent.zip(old_index), walk)
+                    .undo_reparent(r.key, r.old_parent.zip(r.old_index), walk)
                 {
                     // Attached to its former parent by the record's next step.
-                    self.state.txn.undo.push(item);
+                    self.state.txn.undo.push(TxnUndo::Reparent(r));
                     return;
                 }
-                if let Some((parent, epoch)) = old_parent.zip(old_parent_epoch) {
+                if let Some((parent, epoch)) = r.old_parent.zip(r.old_parent_epoch) {
                     self.tree.set_epoch(parent, epoch);
                 }
-                self.restore_epoch_if_live(new_parent, new_parent_epoch);
+                self.restore_epoch_if_live(r.new_parent, r.new_parent_epoch);
             }
-            TxnUndo::Remove {
-                removed,
-                observed,
-                accepted_root,
-            } => {
-                let key = removed.key;
-                self.tree.restore_removed(*removed, walk);
-                if observed.is_some() {
-                    self.restore_observation(key, observed);
+            TxnUndo::Remove(rm) => {
+                let key = rm.removed.key;
+                self.tree.restore_removed(rm.removed, walk);
+                if rm.observed.is_some() {
+                    self.restore_observation(key, rm.observed);
                 }
-                if accepted_root.is_some() {
-                    self.restore_root(key, accepted_root);
+                if rm.accepted_root.is_some() {
+                    self.restore_root(key, rm.accepted_root);
                 }
             }
             TxnUndo::Observed { key, old } => self.restore_observation(key, old),
@@ -329,7 +340,7 @@ impl LayoutJob {
             }
             TxnUndo::AcceptedRoot { key, old } => self.restore_root(key, old),
             // Put back a part at a time before it is taken off the log.
-            TxnUndo::PatchedLive { .. } | TxnUndo::PatchedChain { .. } => {}
+            TxnUndo::PatchedLive { .. } | TxnUndo::PatchedChain(..) => {}
             TxnUndo::AcceptedLegacy(old) => {
                 if let Some(cur) = self.state.accepted.take() {
                     self.state.arena.release(cur);
@@ -339,10 +350,21 @@ impl LayoutJob {
         }
     }
 
-    fn evict_stale(&mut self, edited: Option<NodeKey>, order: core::cmp::Ordering) {
-        if let Some(key) = edited {
-            if let Some(cache) = self.state.caches.get_mut(&key) {
-                cache.evict_epochs(self.tree.epoch(key), order);
+    fn evict_stale(
+        &mut self,
+        edited: [Option<NodeKey>; 2],
+        order: Ordering,
+        last: &mut Option<(NodeKey, Epoch)>,
+    ) {
+        for key in edited.into_iter().flatten() {
+            if self.tree.contains(key) {
+                let ep = self.tree.epoch(key);
+                if *last != Some((key, ep)) {
+                    *last = Some((key, ep));
+                    if let Some(cache) = self.state.caches.get_mut(&key) {
+                        cache.evict_epochs(ep, order);
+                    }
+                }
             }
         }
     }

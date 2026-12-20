@@ -1,14 +1,39 @@
 //! The session's turns on its core: its layout turns, the host's publication, and the
 //! core's records of its transactions.
-use super::{Demand, Session};
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use super::{ActionIntents, Demand, Session, State};
+use crate::host_facts::HostFacts;
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use exact_core::layout_seam::Constraints;
 use exact_core::{CoreSession, SlotId};
+use exact_core_data::viewport::Sample;
+use exact_core_eval::routes::ViewportGeometry;
+use exact_plan::{Plan, SlotsId, Value};
 
-fn refresh_rows(rows: &[usize]) -> super::ActionIntents {
-    super::ActionIntents {
+impl State {
+    /// Resolve the table once for both `t` and `exactTime().resolvedLocale`.
+    /// Only a host resource needs the full sample and its rollback value.
+    pub(super) fn stage_host_facts<'p, const DATA: bool>(
+        &mut self,
+        plan: &'p Plan,
+        mut facts: Option<HostFacts>,
+    ) -> (Option<(SlotsId, &'p str)>, Option<HostFacts>) {
+        let locale = plan.locale.and_then(|slot| {
+            let requested = facts.as_ref().map_or("", |f| f.locale.as_str());
+            Some((slot, plan.resolve_locale(requested)?))
+        });
+        let previous = self.data.as_mut().filter(|_| DATA).and_then(|data| {
+            if let Some((_, table)) = locale {
+                data.host_facts()?;
+                table.clone_into(&mut facts.get_or_insert_with(HostFacts::default).resolved_locale);
+            }
+            data.replace_host_facts(facts?)
+        });
+        (locale, previous)
+    }
+}
+
+pub(super) fn refresh_rows(rows: &[usize]) -> ActionIntents {
+    ActionIntents {
         demands: rows.iter().map(|&i| (i, Demand::Refresh)).collect(),
         ..Default::default()
     }
@@ -122,16 +147,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         }
         let next = match bounds {
             Some((w, h)) => {
-                let Some(c) = Constraints::from_points(w, h) else {
+                let Some(c) =
+                    Constraints::from_points(w, h).filter(|c| c.width > 0 && c.height > 0)
+                else {
                     return Err(exact_core::CoreVerdict::Refused(
                         exact_core::RefusalCause::Fault(exact_core::CoreFault::InvalidPlan),
                     ));
                 };
-                if c.width <= 0 || c.height <= 0 {
-                    return Err(exact_core::CoreVerdict::Refused(
-                        exact_core::RefusalCause::Fault(exact_core::CoreFault::InvalidPlan),
-                    ));
-                }
                 Some((c.width, c.height))
             }
             None => None,
@@ -208,121 +230,78 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         points: [f32; 2],
         change: impl FnOnce(&mut exact_core::Turn<'_>) -> Result<(), exact_core::CoreFault>,
     ) -> Result<(), super::ActionError> {
-        let body = self.state.effective(host)?;
-        let edit = move |turn: &mut exact_core::Turn<'_>| {
-            change(turn)?;
-            turn.set_font_viewport(points)?;
-            turn.set_body_font(roots, body)?;
-            roots
-                .iter()
-                .try_for_each(|&id| turn.constrain_root(id, space))
-        };
-        let next_width_px = u32::try_from((space.width / 64).max(0)).unwrap_or(0);
-        let prev_split_geom = if self.plan.router.is_some() {
-            self.state.as_mut().and_then(|s| {
-                let prev = s.split_geometry?;
-                let mut next_geom = match prev.hinge {
-                    Some(h) => exact_core_eval::routes::ViewportGeometry::with_separating_hinge(
-                        next_width_px,
+        let width = (space.width / 64).max(0) as u32;
+        let split = self
+            .state
+            .as_ref()
+            .and_then(|s| s.split_geometry)
+            .map(|prev| {
+                let mut next = match prev.hinge {
+                    Some(h) => ViewportGeometry::with_separating_hinge(
+                        width,
                         prev.dual_screen,
                         true,
                         h.x_px,
                         h.width_px,
                     ),
-                    None => exact_core_eval::routes::ViewportGeometry::new(
-                        next_width_px,
-                        prev.dual_screen,
-                    ),
+                    None => ViewportGeometry::new(width, prev.dual_screen),
                 };
-                next_geom.compact_split = prev.compact_split;
-                s.split_geometry = Some(next_geom);
-                Some((prev, next_geom))
-            })
-        } else {
-            None
-        };
-        let previous = if DATA {
-            self.state
-                .as_mut()
-                .and_then(|s| s.data.as_mut())
-                .and_then(|d| d.viewport_sample_mut())
-                .and_then(|sample| {
-                    let next = exact_core_data::viewport::Sample { points, ..*sample };
-                    sample.resize(next, host.points())
-                })
-        } else {
-            None
-        };
-        let Some(previous) = previous else {
-            let plan = &self.plan;
-            let mut state_ref = self.state.as_mut();
-            let pane_before = prev_split_geom
-                .as_ref()
-                .and_then(|_| state_ref.as_deref().map(|s| s.split_saved_styles.clone()));
-            let result = self
-                .core
-                .turn(|turn| {
-                    edit(turn)?;
-                    if let (Some(state), Some((_, geom))) =
-                        (state_ref.as_deref_mut(), prev_split_geom)
-                    {
-                        super::splits::apply_column_styles(plan, state, None, turn, geom)?;
-                    }
-                    Ok(())
-                })
-                .map_err(super::ActionError::Core);
-            if result.is_err() {
-                if let (Some(state), Some((prev, _))) = (self.state.as_mut(), prev_split_geom) {
-                    state.split_geometry = Some(prev);
-                    if let Some(saved) = pane_before {
-                        state.split_saved_styles = saved;
-                    }
-                }
-            }
-            return self.state.resized(host, result);
-        };
-        let result = self.settle(
-            &Default::default(),
-            |_, state| {
-                let data = state.data.as_ref().expect("viewport source");
-                Ok(refresh_rows(data.sampled_rows()))
+                next.compact_split = prev.compact_split;
+                next
+            });
+        self.resize_with(
+            roots,
+            space,
+            host,
+            split,
+            |sample| Sample { points, ..sample },
+            |turn| {
+                change(turn)?;
+                turn.set_font_viewport(points)
             },
-            |turn, _| edit(turn),
-        );
-        if result.is_err() {
-            let state = self.state.as_mut().expect("sampled viewport");
-            if let Some((prev, _)) = prev_split_geom {
-                state.split_geometry = Some(prev);
-            }
-            *state
-                .data
-                .as_mut()
-                .and_then(|d| d.viewport_sample_mut())
-                .expect("viewport source") = previous;
-        }
-        self.state.resized(host, result.map(drop))
+        )
     }
 
     /// Atomically apply a complete viewport, `LayoutEnv`, `exactViewport()` sample, and
     /// split geometry in one staged turn (`LLP 1245.000` S1), rolling back all copies
     /// on refusal.
-    #[allow(clippy::too_many_arguments)]
     pub fn resize_env_sample(
         &mut self,
         roots: &[SlotId],
         space: Constraints,
         host: exact_core::style_ir::BodyFont,
-        viewport_sample: exact_core_data::viewport::Sample,
+        viewport_sample: Sample,
         env: Option<exact_core::layout_seam::LayoutEnv>,
-        split_geom: Option<exact_core_eval::routes::ViewportGeometry>,
+        split_geom: Option<ViewportGeometry>,
+    ) -> Result<(), super::ActionError> {
+        self.resize_with(
+            roots,
+            space,
+            host,
+            split_geom,
+            |_| viewport_sample,
+            |turn| {
+                if let Some(env) = env {
+                    turn.set_layout_env(env)
+                } else {
+                    turn.set_font_viewport(viewport_sample.points)
+                }
+            },
+        )
+    }
+
+    fn resize_with(
+        &mut self,
+        roots: &[SlotId],
+        space: Constraints,
+        host: exact_core::style_ir::BodyFont,
+        split_geom: Option<ViewportGeometry>,
+        next_sample: impl FnOnce(Sample) -> Sample,
+        change: impl FnOnce(&mut exact_core::Turn<'_>) -> Result<(), exact_core::CoreFault>,
     ) -> Result<(), super::ActionError> {
         let body = self.state.effective(host)?;
         let edit = move |turn: &mut exact_core::Turn<'_>| {
-            if let Some(env) = env {
-                turn.set_layout_env(env)?;
-            } else {
-                turn.set_font_viewport(viewport_sample.points)?;
-            }
+            change(turn)?;
             turn.set_body_font(roots, body)?;
             roots
                 .iter()
@@ -342,7 +321,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 .as_mut()
                 .and_then(|s| s.data.as_mut())
                 .and_then(|d| d.viewport_sample_mut())
-                .and_then(|sample| sample.resize(viewport_sample, host.points()))
+                .and_then(|sample| sample.resize(next_sample(*sample), host.points()))
         } else {
             None
         };
@@ -402,35 +381,27 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         next: exact_core_data::terminal_surface::Sample,
     ) -> Result<bool, super::ActionError> {
-        let previous = if DATA {
-            self.state
-                .as_mut()
-                .and_then(|s| s.data.as_mut())
-                .and_then(|d| d.replace_terminal_surface(next))
-        } else {
-            None
-        };
-        let Some(previous) = previous else {
+        let Some(data) = self.data_mut() else {
             return Ok(false);
         };
-        let result = self.settle(
-            &Default::default(),
-            |_, state| {
-                let data = state.data.as_ref().expect("terminal surface source");
-                Ok(refresh_rows(data.surface_rows()))
-            },
-            |_, _| Ok(()),
-        );
+        let Some(previous) = data.replace_terminal_surface(next) else {
+            return Ok(false);
+        };
+        let intents = refresh_rows(data.surface_rows());
+        let result = self.settle_intents(intents);
         if result.is_err() {
-            self.state
-                .as_mut()
-                .expect("terminal surface")
-                .data
-                .as_mut()
+            self.data_mut()
                 .expect("terminal surface source")
                 .replace_terminal_surface(previous);
         }
         result.map(|_| true)
+    }
+
+    pub(super) fn settle_intents(
+        &mut self,
+        intents: ActionIntents,
+    ) -> Result<Vec<SlotsId>, super::ActionError> {
+        self.settle(&Default::default(), |_, _| Ok(intents), |_, _| Ok(()))
     }
 
     /// Force-refresh all mounted resources backed by `sources` (or all non-runner-owned
@@ -443,46 +414,24 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         if !DATA {
             return Ok(false);
         }
-        let refresh: alloc::collections::BTreeMap<usize, Demand> = self
-            .plan
-            .resources
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                let name = self.plan.str(row.source);
-                if exact_plan::runner_owned_source(name) {
-                    return false;
-                }
-                sources.is_empty() || sources.contains(&name)
-            })
-            .map(|(i, _)| (i, Demand::Refresh))
-            .collect();
-        if refresh.is_empty() {
+        let mut intents = ActionIntents::default();
+        for (i, row) in self.plan.resources.iter().enumerate() {
+            let name = self.plan.str(row.source);
+            if !exact_plan::runner_owned_source(name)
+                && (sources.is_empty() || sources.contains(&name))
+            {
+                intents.demands.insert(i, Demand::Refresh);
+            }
+        }
+        if intents.demands.is_empty() {
             return Ok(false);
         }
-        self.settle(
-            &Default::default(),
-            |_, _| {
-                Ok(super::ActionIntents {
-                    demands: refresh.clone(),
-                    ..Default::default()
-                })
-            },
-            |_, _| Ok(()),
-        )?;
-        Ok(true)
+        self.settle_intents(intents).map(|_| true)
     }
 
     /// Current host-owned facts held by the session's data book, when linked.
-    pub fn host_facts(&self) -> Option<&exact_core_data::host_facts::HostFacts> {
-        if DATA {
-            self.state
-                .as_ref()
-                .and_then(|s| s.data.as_ref())
-                .and_then(|d| d.host_facts())
-        } else {
-            None
-        }
+    pub fn host_facts(&self) -> Option<&HostFacts> {
+        self.data()?.host_facts()
     }
 
     /// Change only the subscribed page rows. Large surface answers stay in place.
@@ -500,32 +449,18 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         if current == page {
             return Ok(false);
         }
-        let demands: alloc::collections::BTreeMap<usize, Demand> = data
-            .host_fact_rows()
-            .iter()
-            .filter_map(|&i| {
-                exact_core_data::host_facts::reads_window(
-                    &self.plan,
-                    &self.plan.resources[i],
-                    Some((current, page)),
-                )
-                .then_some((i, Demand::Refresh))
-            })
-            .collect();
-        if demands.is_empty() {
+        let mut intents = ActionIntents::default();
+        for &i in data.host_fact_rows() {
+            let row = &self.plan.resources[i];
+            if crate::host_facts::reads_window(&self.plan, row, Some((current, page))) {
+                intents.demands.insert(i, Demand::Refresh);
+            }
+        }
+        if intents.demands.is_empty() {
             return Ok(false);
         }
         let previous = data.replace_window_page(Some(page));
-        let result = self.settle(
-            &Default::default(),
-            |_, _| {
-                Ok(super::ActionIntents {
-                    demands,
-                    ..Default::default()
-                })
-            },
-            |_, _| Ok(()),
-        );
+        let result = self.settle_intents(intents);
         if result.is_err() {
             if let Some(data) = self.state.as_mut().and_then(|s| s.data.as_mut()) {
                 data.replace_window_page(previous);
@@ -534,45 +469,46 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         result.map(|_| true)
     }
 
-    /// Transactionally replace host-owned facts (`exactTime`, `exactDelivery`,
-    /// `exactActivities`, `exactSurface`) and re-settle their dependent resources
-    /// and any mounted `<time datetime=...>` elements.
-    pub fn update_host_facts(
-        &mut self,
-        next: exact_core_data::host_facts::HostFacts,
-    ) -> Result<bool, super::ActionError> {
-        let next_ctx = crate::live_time::TimeContext::from_host_facts(&next);
-        let previous = if DATA {
-            self.state
-                .as_mut()
-                .and_then(|s| s.data.as_mut())
-                .and_then(|d| d.replace_host_facts(next))
-        } else {
-            None
+    /// Settle the locale, host resources and live time elements in one turn.
+    pub fn update_host_facts(&mut self, next: HostFacts) -> Result<bool, super::ActionError> {
+        let Some(state) = self.state.as_mut() else {
+            return Ok(false);
         };
-        let Some(previous) = previous else {
-            return self.set_time_context(next_ctx);
+        let next_ctx = state
+            .live_times
+            .as_ref()
+            .map(|_| crate::live_time::TimeContext::from_host_facts(&next));
+        let (locale, previous) = state.stage_host_facts::<DATA>(&self.plan, Some(next));
+        let mut intents = match &state.data {
+            Some(data) if previous.is_some() => refresh_rows(data.host_fact_rows()),
+            _ => ActionIntents::default(),
         };
+        if let Some((slot, table)) = locale {
+            if self.slot(slot).and_then(Value::as_str) != Some(table) {
+                intents.writes.push((slot, Value::str(table)));
+            }
+        }
+        if previous.is_none() && intents.writes.is_empty() {
+            return next_ctx.map_or(Ok(false), |ctx| self.set_time_context(ctx));
+        }
         let prev_ctx = self
             .state
             .as_mut()
             .and_then(|s| s.live_times.as_mut())
-            .map(|lt| core::mem::replace(&mut lt.context, next_ctx));
-        let result = self.settle(
-            &Default::default(),
-            |_, state| {
-                let data = state.data.as_ref().expect("host facts source");
-                Ok(refresh_rows(data.host_fact_rows()))
-            },
-            |_, _| Ok(()),
-        );
+            .zip(next_ctx)
+            .map(|(lt, ctx)| {
+                lt.context_changed = *lt.context != ctx;
+                core::mem::replace(&mut lt.context, ctx.into())
+            });
+        let result = self.settle_intents(intents);
         if result.is_err() {
             if let Some(state) = self.state.as_mut() {
-                if let Some(data) = state.data.as_mut() {
+                if let (Some(data), Some(previous)) = (state.data.as_mut(), previous) {
                     data.replace_host_facts(previous);
                 }
                 if let (Some(lt), Some(prev_ctx)) = (state.live_times.as_mut(), prev_ctx) {
                     lt.context = prev_ctx;
+                    lt.context_changed = false;
                 }
             }
         }
@@ -584,46 +520,35 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         &mut self,
         next_ctx: crate::live_time::TimeContext,
     ) -> Result<bool, super::ActionError> {
-        let Some(state) = self.state.as_mut() else {
+        self.stage_live_times(Some(&next_ctx))
+    }
+
+    /// Presentation-only tick for due `<time datetime=...>` nodes.
+    pub(super) fn tick_live_times(&mut self) -> Result<Vec<SlotsId>, super::ActionError> {
+        self.stage_live_times(None)?;
+        Ok(Vec::new())
+    }
+
+    fn stage_live_times(
+        &mut self,
+        next: Option<&crate::live_time::TimeContext>,
+    ) -> Result<bool, super::ActionError> {
+        let Some(times) = self.state.as_mut().and_then(|s| s.live_times.as_mut()) else {
             return Ok(false);
         };
-        let Some(lt) = state.live_times.as_deref() else {
-            return Ok(false);
-        };
-        if lt.context == next_ctx {
+        if next == Some(&times.context) {
             return Ok(false);
         }
+        let context = next.unwrap_or(&times.context);
         let mut names = self.mounted.names.clone();
         let now_ms = self.now_ms;
         let (next_lt, mutated) = self
             .core
-            .turn(|turn| lt.stage(turn, &mut names, now_ms, &next_ctx))
+            .turn(|turn| times.stage(turn, &mut names, now_ms, context))
             .map_err(super::ActionError::Core)?;
         self.mounted.names = names;
-        state.live_times = Some(Box::new(next_lt));
+        **times = next_lt;
         Ok(mutated)
-    }
-
-    /// Presentation-only tick for due `<time datetime=...>` nodes.
-    pub(super) fn tick_live_times(
-        &mut self,
-    ) -> Result<Vec<exact_plan::SlotsId>, super::ActionError> {
-        let Some(state) = self.state.as_mut() else {
-            return Ok(Vec::new());
-        };
-        let Some(lt) = state.live_times.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let mut names = self.mounted.names.clone();
-        let now_ms = self.now_ms;
-        let ctx = lt.context.clone();
-        let (next_lt, _) = self
-            .core
-            .turn(|turn| lt.stage(turn, &mut names, now_ms, &ctx))
-            .map_err(super::ActionError::Core)?;
-        self.mounted.names = names;
-        state.live_times = Some(Box::new(next_lt));
-        Ok(Vec::new())
     }
     /// Freeze the reader for a host revision just taken.
     pub fn taken(
@@ -642,6 +567,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     ) -> Result<(), exact_core::CoreFault> {
         host.settle(&mut self.core, revision, present)
     }
+    /// Append a line to the session's journal buffer.
+    pub fn push_log(&mut self, line: String) {
+        self.journal.push(line);
+    }
+
     pub fn reader(&self) -> exact_core::scene_delta::ReaderProjection {
         self.core.reader()
     }

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 pub struct Held {
     pub(crate) scene: Snapshot,
     grid: exact_scene::PixelGrid,
-    roots: Vec<u32>,
+    stack: UnsafeCell<Vec<u32>>,
     order: UnsafeCell<Vec<u32>>,
     order_ready: Cell<bool>,
     all: UnsafeCell<Vec<u32>>,
@@ -79,10 +79,46 @@ pub unsafe extern "C" fn exact_snapshot_pixel_rect(
     }
 }
 
+fn trim_vec<T>(v: &mut Vec<T>, high: usize, keep: usize) {
+    let live = v.len().max(keep);
+    if v.capacity() > high && live.saturating_mul(4) <= v.capacity() {
+        v.shrink_to(live);
+    }
+}
+
 impl Held {
-    fn update_modals(&mut self, r: &Revision) {
-        if r.header.whole != 0 {
+    #[cfg(test)]
+    pub(super) fn assert_compact(&mut self) {
+        assert!(self.name.capacity() <= 256);
+        assert!(self.entries.capacity() <= 64);
+        for buf in [
+            self.order.get_mut(),
+            self.all.get_mut(),
+            self.stack.get_mut(),
+        ] {
+            assert!(buf.capacity() <= 128);
+        }
+    }
+
+    fn sync_applied(&mut self, r: &Revision) {
+        self.name = String::new();
+        let whole = r.header.whole != 0;
+        if whole {
             self.modal_nodes.clear();
+        }
+        // A generation replacement can remove and reintroduce the same node.
+        let mut entries_changed = whole || !r.entries.is_empty();
+        for rem in &r.removals {
+            entries_changed |= rem.table == Table::Entry as u32;
+            if rem.table == Table::Node as u32 || rem.table == Table::Authored as u32 {
+                self.modal_nodes.remove(&(rem.key as u32));
+            }
+        }
+        if entries_changed {
+            self.entries.clear();
+            self.entries
+                .extend(self.scene.entries().iter().map(|(e, _)| *e));
+            trim_vec(&mut self.entries, 64, 16);
         }
         for row in Authored::rows(r) {
             if row.role == Role::Alertdialog as u32 {
@@ -91,15 +127,24 @@ impl Held {
                 self.modal_nodes.remove(&row.node);
             }
         }
-        if !self.modal_nodes.is_empty() {
-            for rem in &r.removals {
-                if rem.table == Table::Node as u32 || rem.table == Table::Authored as u32 {
-                    self.modal_nodes.remove(&(rem.key as u32));
-                }
+        if whole || !r.removals.is_empty() {
+            // A scroll can replace as many nodes as it removes. Size the
+            // invalidated traversal buffers against the applied tree.
+            let live = self.scene.node_count();
+            for buf in [
+                self.order.get_mut(),
+                self.all.get_mut(),
+                self.stack.get_mut(),
+            ] {
+                buf.clear();
+                trim_vec(buf, 128, live.max(32));
             }
         }
     }
     fn ensure_order(&self) -> &[u32] {
+        if cfg!(exact_text_root) {
+            return self.scene.roots();
+        }
         // Safety: Held is single-threaded and only mutated through exclusive FFI calls.
         let order = unsafe { &mut *self.order.get() };
         if !self.order_ready.get() {
@@ -109,20 +154,32 @@ impl Held {
         order
     }
     fn ensure_all(&self) -> &[u32] {
-        let all = unsafe { &mut *self.all.get() };
-        if !self.all_ready.get() {
-            all.clear();
-            let mut stack = self.roots.clone();
-            stack.reverse();
-            while let Some(id) = stack.pop() {
-                all.push(id);
-                if let Some(item) = self.scene.item(id) {
-                    stack.extend(item.children.iter().rev());
-                }
-            }
-            self.all_ready.set(true);
+        if cfg!(exact_text_root) {
+            return self.scene.roots();
         }
-        all
+        if !self.all_ready.get() {
+            self.collect_all(|| {});
+        }
+        unsafe { &*self.all.get() }
+    }
+
+    fn collect_all(&self, mut visit: impl FnMut()) {
+        // A valid scene can have an arbitrarily deep chain. Reuse the stack
+        // across reads and keep only siblings that still need visiting.
+        let stack = unsafe { &mut *self.stack.get() };
+        let all = unsafe { &mut *self.all.get() };
+        all.clear();
+        stack.extend(self.scene.roots().iter().rev());
+        while let Some(id) = stack.pop() {
+            visit();
+            all.push(id);
+            if let Some(item) = self.scene.item(id) {
+                stack.extend(item.children.iter().rev());
+            }
+        }
+        trim_vec(all, 128, 32);
+        trim_vec(stack, 128, all.len().max(32));
+        self.all_ready.set(true);
     }
 }
 /// # Safety
@@ -153,13 +210,13 @@ pub unsafe extern "C" fn exact_snapshot_apply(raw: *mut c_void, revision: *const
     }
     match h.scene.apply(r) {
         Ok(()) => {
-            h.roots.clear();
-            h.roots
-                .extend_from_slice(&r.children[..r.header.roots as usize]);
+            // A fixed text leaf has no siblings, modals or navigation entries.
+            if cfg!(exact_text_root) {
+                return true;
+            }
             h.order_ready.set(false);
             h.all_ready.set(false);
-            h.update_modals(r);
-            h.entries = h.scene.entries().iter().map(|(e, _)| *e).collect();
+            h.sync_applied(r);
             true
         }
         Err(e) => {
@@ -222,6 +279,9 @@ pub unsafe extern "C" fn exact_snapshot_name(
     node: u32,
     len: *mut usize,
 ) -> *const u8 {
+    if cfg!(exact_text_root) {
+        return exact_snapshot_text(raw, node, len);
+    }
     let h = &mut *raw.cast::<Held>();
     h.name = h.scene.name(node).unwrap_or_default();
     *len = h.name.len();
@@ -460,7 +520,7 @@ pub unsafe extern "C" fn exact_snapshot_row(
     }
     impl exact_scene::Visit for Row<'_> {
         fn side<R: exact_scene::Side>(&mut self) {
-            if R::BY_NODE && R::TABLE as u32 == self.table {
+            if self.found.is_null() && R::BY_NODE && R::TABLE as u32 == self.table {
                 self.found = self
                     .scene
                     .row::<R>(self.node)
@@ -486,25 +546,23 @@ pub unsafe extern "C" fn exact_snapshot_node_table_mask(raw: *const c_void, node
     struct Mask<'a> {
         scene: &'a Snapshot,
         node: u32,
-        row_template: Option<exact_scene::Table>,
         mask: u64,
     }
     impl exact_scene::Visit for Mask<'_> {
         fn side<R: exact_scene::Side>(&mut self) {
-            let bit = R::TABLE as u32;
             // `RowTemplate` is an SDUI/catalogue metadata row with no visual effect on rasterization.
-            if self.row_template == Some(R::TABLE) {
+            #[cfg(all(not(target_os = "ios"), not(exact_no_scene_colours)))]
+            if R::TABLE == Table::RowTemplate {
                 return;
             }
             if R::BY_NODE && self.scene.row::<R>(self.node).is_some() {
-                self.mask |= exact_scene::Header::table_bit(bit);
+                self.mask |= exact_scene::Header::table_bit(R::TABLE as u32);
             }
         }
     }
     let mut m = Mask {
         scene: &(*raw.cast::<Held>()).scene,
         node,
-        row_template: exact_scene::Table::named("RowTemplate"),
         mask: 0,
     };
     exact_scene::each_side(&mut m);
@@ -534,7 +592,7 @@ pub unsafe extern "C" fn exact_snapshot_side_text(
         Some(Table::GlyphLines) => read::<exact_scene::GlyphLines>(scene, node),
         #[cfg(exact_native)]
         Some(table) => match table {
-            #[cfg(exact_host_appkit)]
+            #[cfg(exact_apple_markdown)]
             Table::MarkdownRuns => read::<exact_scene::MarkdownRuns>(scene, node),
             Table::DragOffer => read::<exact_scene::DragOffer>(scene, node),
             Table::DropTarget => read::<exact_scene::DropTarget>(scene, node),
@@ -543,6 +601,7 @@ pub unsafe extern "C" fn exact_snapshot_side_text(
                 .get(&node)
                 .map(|(_, s)| s.as_str()),
             Table::Href => read::<exact_scene::Href>(scene, node),
+            Table::ParagraphLinks => read::<exact_scene::ParagraphLinks>(scene, node),
             Table::Gesture => read::<exact_scene::Gesture>(scene, node),
             Table::Reorder => read::<exact_scene::Reorder>(scene, node),
             Table::Chrome => read::<exact_scene::Chrome>(scene, node),
@@ -555,6 +614,8 @@ pub unsafe extern "C" fn exact_snapshot_side_text(
             Table::WebViewSource => read::<exact_scene::WebViewSource>(scene, node),
             Table::VideoMedia => read::<exact_scene::VideoMedia>(scene, node),
             Table::NativeViewData => read::<exact_scene::NativeViewData>(scene, node),
+            #[cfg(exact_hatches)]
+            Table::Hatch => read::<exact_scene::Hatch>(scene, node),
             Table::TabBarItem => read::<exact_scene::TabBarItem>(scene, node),
             Table::BoxShadow => read::<exact_scene::BoxShadow>(scene, node),
             Table::KeyframeAnim => read::<exact_scene::KeyframeAnim>(scene, node),
@@ -719,33 +780,13 @@ pub unsafe extern "C" fn exact_snapshot_apply_measured(
     revision: *const c_void,
     work: *mut usize,
 ) -> bool {
+    if !exact_snapshot_apply(raw, revision) {
+        return false;
+    }
     let h = &mut *raw.cast::<Held>();
-    let r = &*revision.cast::<Revision>();
-    if let Err(error) = uikit_presentation(r) {
-        h.error = error;
-        return false;
-    }
-    if let Err(error) = h.scene.apply(r) {
-        h.error = format!("{error}; request a whole snapshot with Engine::refuse");
-        return false;
-    }
-    h.roots.clear();
-    h.roots
-        .extend_from_slice(&r.children[..r.header.roots as usize]);
     *h.order.get_mut() = h.scene.reading_order_visiting(|| *work += 1);
     h.order_ready.set(true);
-    let all = h.all.get_mut();
-    all.clear();
-    let mut stack = h.roots.clone();
-    stack.reverse();
-    while let Some(id) = stack.pop() {
-        *work.add(1) += 1;
-        all.push(id);
-        stack.extend(h.scene.item(id).unwrap().children.iter().rev());
-    }
-    h.all_ready.set(true);
-    h.update_modals(r);
-    h.entries = h.scene.entries().iter().map(|(entry, _)| *entry).collect();
+    h.collect_all(|| *work.add(1) += 1);
     true
 }
 

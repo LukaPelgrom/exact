@@ -3,6 +3,21 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
 #[test]
+fn existing_metadata_does_not_hide_a_non_file_destination() {
+    let origin = tempfile::tempdir().unwrap();
+    let trust = origin.path().join("trust");
+    fs::create_dir_all(trust.join("timestamp.txt")).unwrap();
+    fs::write(trust.join("targets.txt"), b"").unwrap();
+    let fd = directory(CWD, origin.path()).unwrap();
+    assert_eq!(
+        trust_publish::origin_has_trust_metadata(&fd)
+            .unwrap_err()
+            .code,
+        "toolchain.origin-invalid"
+    );
+}
+
+#[test]
 fn repair_bridge_in_later_second_advances_timestamp_seq_without_equivocation() {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
@@ -81,6 +96,7 @@ fn repair_bridge_in_later_second_advances_timestamp_seq_without_equivocation() {
     );
 
     // Backward wall-clock jump (now < head.signed_at) must not lock out bridged publish/repair.
+    let old_targets = fs::read(origin.join("trust/targets.txt")).unwrap();
     let head_future = ReleaseHead {
         sequence: 2,
         signed_at: now + 5_000,
@@ -103,6 +119,20 @@ fn repair_bridge_in_later_second_advances_timestamp_seq_without_equivocation() {
     assert_eq!(ts3_meta.timestamp_seq, 3);
     assert_eq!(ts3_meta.issued_at, head_future.signed_at);
     assert_eq!(ts3_meta.targets_sequence, 2);
+
+    // A swap can leave the prior timestamp bound to a retained targets snapshot.
+    let bound = origin.join("trust/.trust-ts-targets.1.txt");
+    let previous = origin.join("trust/.trust-prev-targets.1.txt");
+    fs::write(origin.join("trust/timestamp.txt"), ts2).unwrap();
+    fs::write(&bound, old_targets).unwrap();
+    let floor =
+        || trust_publish::origin_floor_state(&origin_fd, &root_bytes, 3, head_future.signed_at);
+    floor().unwrap();
+    fs::write(&previous, b"incomplete").unwrap();
+    assert_eq!(floor().err().unwrap().code, "toolchain.trust-refused");
+    fs::remove_file(previous).unwrap();
+    fs::remove_file(bound).unwrap();
+    fs::write(origin.join("trust/timestamp.txt"), &ts3).unwrap();
 
     // Plain --repair-head without --trust-bridge must refuse if origin trust/ is
     // behind or incomplete relative to the ledger head, and accept once aligned.

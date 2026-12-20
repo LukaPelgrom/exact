@@ -1,3 +1,5 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Web emitter
 
 See the [website guide](AUTHORING.md) to build an app with the installed `exact` tool. Run the examples below through Cargo when working on this checkout. [Web emitter internals](INTERNALS.md) records how the emitter is built and checked.
@@ -123,9 +125,21 @@ child on the home page. Release builds omit this file.
 
 Contract's grouped sheet supplies the section and action layout. Publication
 reads its neutral metrics for `inset-grouped`, `grouped` and `plain`. Authored
-styles take precedence. Each document carries the sheet for the list sites
-it can render. The development session can open any declared route in place.
-A list-free development page may carry the grouped sheet needed for an in-place open.
+styles take precedence.
+
+On an `inset-grouped` list, set `cardInset` to a nonnegative number literal
+to fix both side margins of each card. Header and footer padding defaults
+to the row inset plus the card margin on each side. With `cardInset=8`,
+the 16 px row inset and 8 px margin give 24 px of padding on each side.
+You can override either side independently. Omit `cardInset` or write
+`cardInset="automatic"` for automatic margins. The `grouped` style keeps its
+platform margins.
+
+Each document carries the sheet for the list sites it can render.
+The development session can open any declared route in place.
+A list-free development page may carry the grouped sheet needed for an
+in-place open.
+
 A row background draws the one-pixel separator from the
 leading content edge to the trailing padding edge. A shown unsized leading
 symbol moves the line to the title's edge using the row's fixed column gap.
@@ -161,6 +175,12 @@ so only use it with trusted app code and assets.
 
 The publisher resolves ARIA and native button ID references against the plan.
 A reference can name one unconditional target or a target in its own keyed row.
+The `aria-controls` of a `role="tab"` button can also name a `role="tabpanel"`
+drawn by a separate loop. Both loops walk the same router's `tabs` directly,
+outside any conditional, filter or other loop. Both use the tab name as the key
+and build the ID from the same literal prefix and suffix around the name, such
+as `` aria-controls=`pane-${tab.name}` `` and `` id=`pane-${panel.name}` ``.
+No other declaration may take any of the resulting IDs.
 Each constant result of an admitted finite reference must name a target.
 A button inside its own dialog may also use the same constant string template
 as the dialog's ID. The compiler expands the component's arguments at each
@@ -186,12 +206,32 @@ buttons that can use it. An authored button color supplies its own ink.
 | `web.repeated-active-site` | For a repeated active site without per-instance lowering, move the named site outside its loop. Routed and live-resource rows can use keyed instances. The refusal carries the active site’s source range. |
 | `web.credential-in-address` | Give password, payment card and one-time-code fields their own actions and slots. Send them in request bodies and keep them out of route addresses, request URLs and URL-valued node properties. The refusal points to both the address and the credential field. |
 | `web.input-invalid` | Give every declared snapshot URL a matching route pattern besides notfound. Repair malformed JSON, a missing name, invalid lang, Contract source, unresolved source graph, an input outside the app tree or duplicate route output. Restore source text needed for development provenance. |
+| `web.url-continuity` | Restore the removed page, or declare `redirect "<url>" -> <route>` for it in `routes`. A build with `--previous DIRECTORY` refuses a `pages=` URL the earlier build published unless this build publishes it, a literal route matches it or a declared redirect covers it. |
 | `web.environment`: inputs | Supply an existing readable app, manifest and source inputs. |
 | `web.environment`: output | Choose a new destination; restore parent-directory write access or disk space for staging, artifact writes and publication. Correct a system clock before the Unix epoch. |
 | `web.environment`: measurement | Restore Brotli measurement as named by the failing step. |
 | `web.environment`: provenance encoding | Rebuild if development-table serialization fails. |
 | `web.rust-bake-type` | Match the Rust answer's field names and order to its declared shapes, and supply values of the declared types. |
+| `web.rust-bake-plan` | Check that the plan selects a Rust data source, that the build can fold resource reads into the plan and that the initial render settles. The message identifies which step failed. |
+| `web.rust-bake-carrier` | Give each Rust resource arguments known when the site is built. Resources that refresh or take runtime arguments need a runtime carrier, as do app mutations. |
+| `web.rust-bake-tool` | Build `exact-web-bake` beside `exact` (`cargo build --release -p exact-web-bake`) or point `EXACT_WEB_BAKE` at it. A release installs it as the `web-bake` part when the app selects a Rust source for publication. |
+| `web.rust-bake-protocol` | Check the reported failure in the exchange with `exact-web-bake`, such as a missing or malformed reply. |
+| `web.rust-bake-dispatch` | Declare the data source once with an unconditional `exact_logic_abi::export!` that names the data type's unit constructor. Define the type in the app's Cargo package or a direct path dependency inside the app. The query must match on the source name and return a plan value. A snapshot needs a stateless export in `rust/src/lib.rs` that reads no external input. |
+| `web.rust-bake-build` | Fix the reported error building the generated Wasm crate. |
+| `web.rust-bake-wasm` | The compiled data module must be valid WebAssembly of at most 16 MiB. |
+| `web.rust-bake-imports` | The compiled data module must import nothing. The message names its imports. |
+| `web.rust-bake-start` | The compiled data module must have no start function. |
+| `web.rust-bake-table` | Give each table of the compiled data module a declared maximum, at most 1,048,576 elements in total, and make none shared or 64-bit. |
+| `web.rust-bake-memory` | The compiled data module needs exactly one private 32-bit memory with a declared maximum of at most 64 MiB. |
+| `web.rust-bake-execution` | Check the reported failure while loading or running the data module. It may lack a required export, trap or exhaust its evaluation budget. |
+| `web.rust-bake-reply` | Answer each query with exactly one plan value. Arguments and replies are bounded at 16 MiB. |
+| `web.rust-bake-history` | Answer the same query with the same reply every time. The build asks a fresh instance and a retained one and refuses when their replies differ. |
 | `web.usage` | Use `exact --static-web build APP --out DIRECTORY`. Start fragment ids with an ASCII letter or `_`, then use ASCII letters, digits, `_` or `-`. |
+| `web.region-fallback` (warning) | The build published the full route session. To publish active regions, fix the reason given for refusing the region build. |
+| `web.share-target-get` (warning) | The static site receives shares by GET. Use distinct query parameter names for the shared title, text and URL. The web manifest omits file fields. |
+| `web.ts-check-skipped` (warning) | The build skipped checking `app.ts` against its Contract source signatures. Set `EXACT_TS_TOOLS_DIR` to the directory containing the TypeScript tools (esbuild and `tsc`), or install them in the versioned folder in `exact/ts-tools` under `$XDG_CACHE_HOME` or `$HOME/.cache`. |
+| `web.control-readonly` (warning) | The text field defaults to read-only because it has a bound `value`, no `input=` or `change=` handler and no `readonly=`. To allow edits, add one of those handlers or set `readonly=false`. |
+| `web.kept-values-disabled` (warning) | A routed publication with a sensitive field keeps no component values in browser history entries. The build checks for `type="password"` and for `autocomplete` tokens starting with `cc-` or matching `one-time-code`, `current-password`, `new-password`, `off`, `transaction-currency` or `transaction-amount`. It also treats a field as sensitive if it cannot rule out those values. |
 
 Requirement refusals carry their declaration or dependent node's compiler
 range. Tables without a mapped declaration or dependent node carry no range.
@@ -277,10 +317,11 @@ commands run in source order in the accepted turn's task. Native focus and
 blur handlers run in browser order. Commands queued by a refused turn have
 no effect.
 
-A button with `retainFocus=true` cancels the pointer-down default on the
-button and its noneditable content. Mouse and touch can press it while the
-editor keeps focus and its selection. The button remains in its authored
-Tab order and responds to Enter and Space when focused.
+Set `retainFocus=true` on a button or on a container such as a toolbar.
+A mouse or touch press on the element or any descendant keeps the editor's
+focus and selection. Inputs, textareas, selects and editable text inside
+the container still take focus. Buttons keep their Tab order and respond
+to Enter and Space when focused.
 
 A plain `textarea` bakes its initial value as text and uses the text
 control's value, input, focus and blur paths. While a composition is open,
@@ -345,33 +386,64 @@ Plans without a repeated handler retain their existing script bytes.
 
 ## Account sign-in
 
-An app whose `app.json` gives `auth.web` (`kind: "cookie-session"` with
-same-origin `session`, `signIn` and `signOut` paths, beside a valid
-`auth.issuer`) publishes `exactAccount()`, `exactSignIn()` and `exactSignOut()`
-for a page without routes. A backend on the page's origin
-holds the tokens and sets an `HttpOnly` session cookie; the page asks `session`
-for the public account record with `cache: 'no-store'`, posts to `signIn` and
-`signOut` with an `X-Exact-Account` header, and sends every request with
-`credentials: 'same-origin'`. A sign-in that answers `ok` may name a `location`
-the browser opens, only on the page's origin or the issuer's. Any page that
-declares web sign-in carries the account runtime, one that only reads the
-account or only signs out included. A change of login, in this tab or another,
-fences at once: readers show signed out, account-scoped answers and sends are
-put back, requests in flight are dropped and the partition closes; those
-sources are asked again only once the session confirms the login. Each
-signed-in account opens its own origin private file system directory,
-`account-` and a SHA-256 prefix of the app, the configured issuer and the
-subject, reached through the root's `exactAccount` handle (`partition`, `list`,
-`read`, `write`). A listing or read checks the login again after its I/O, a
-write is staged, moved into place only while the login holds and checked again
-once in place, and a directory that cannot open reports storage unavailable. A
-tab whose sign-out is in flight hears no other tab, asks no session and sends
-no account-scoped request until it settles. Tabs tell each other on a channel
-named for the app and the configured issuer. A sign-in continues only at an
-HTTPS or loopback HTTP URL on the page's or the issuer's origin. A snapshot
-publication of an account page is refused like a routed one. An endpoint off the
-page's origin, a `{secret:…}` header, routes, split regions and `keep` are
-refused at build. Every other page carries none of this runtime.
+Configure `auth.web` in `app.json` with `kind: "cookie-session"`, `session`,
+`signIn` and `signOut` paths on one account origin and a valid `auth.issuer`.
+Declare `exactAccount()`, `exactSignIn()` or `exactSignOut()` in Contract to
+enable the account runtime. The manifest alone leaves requests anonymous.
+
+The three paths resolve against the page's origin by default. To use a
+separate account server, set `auth.web.origin` to an HTTPS origin without a
+path or query. HTTP works only on loopback. On that server, enable
+[credentialed CORS](../docs/site/pages/sign-in.md#sign-in-on-the-web) for
+the exact page origin and expose `Exact-Login`. Use absolute URLs on the
+account origin for sources that need the session.
+
+One live document shares its account across all visits. The router cancels
+requests when their visit ends. On direct entry, even a read whose arguments
+come entirely from the URL waits for session confirmation. A backend on the
+account origin holds the tokens and sets an `HttpOnly` session cookie. The
+page asks `session` for the public account record and posts to `signIn` and
+`signOut` with an `X-Exact-Account` header. A successful sign-in may return a
+`location` on the account origin or the issuer's origin. The page follows it
+only over HTTPS or loopback HTTP. A successful sign-out may return a
+`location` on the account origin alone. After confirming sign-out and
+notifying the other tabs, only the initiating tab opens it. See
+[Continue sign-out at the provider](../docs/site/pages/sign-in.md#continue-sign-out-at-the-provider)
+for the server requirements.
+
+Requests to the account origin use `credentials: 'same-origin'` when the page
+shares that origin and `credentials: 'include'` otherwise. Declared requests
+to other origins omit credentials. GETs use `cache: 'no-store'`.
+
+When the login changes in this tab or another, readers show signed out,
+account-scoped answers and sends reset, requests in flight stop and the
+partition closes. Those sources wait for the session to confirm the login.
+Tabs announce login changes on a channel named for the app and the configured
+issuer. While signing out, a tab ignores messages from other tabs and sends
+no session or account-scoped requests.
+
+Each signed-in account opens its own directory in the origin private file
+system. Its name combines `account-` with a prefix of the SHA-256 hash of
+the app, configured issuer and subject. The root's `exactAccount` handle
+provides `partition`, `list`, `read` and `write`. A listing or read checks
+the login again after its I/O. A write moves the staged file into place
+only while the login holds and checks again afterward. If the directory
+cannot open, the handle reports storage unavailable.
+
+The publisher refuses account endpoints off the account origin, `{secret:…}`
+headers, snapshots, split regions, fragments, embedding, `keep`,
+`event_streams` and a source that declares `Exact-Login`. Pages without
+account operations carry none of this runtime.
+
+All cookie sessions use Web Locks and BroadcastChannel to coordinate the
+account POSTs. The session GET establishes an in-memory `Exact-Login` value.
+Every source on the account origin and both account POSTs must confirm it in
+both directions. See the [backend contract](../contract/reference/APP-JSON.md#web-cookie-sessions)
+and [reference middleware](tests/auth-cookie/login.mjs). A mismatch clears
+drafts and answers, fails queued writes and triggers a session check. A tab
+that hears a new document confirm the same subject reads the session again
+and clears nothing unless the generation changed.
+Routed pages omit visit values from history and refuse root `persist` state.
 
 ## Route histories
 
@@ -469,6 +541,12 @@ A read of `prefersReducedMotion: bool` follows the browser’s
 `when env.reducedMotion` reads the same preference. Changing it updates
 mounted consumers. A page with no read installs no preference listener.
 
+Declare `prefersContrast: string` to read the browser’s `prefers-contrast`
+media feature. It reports `"more"`, `"less"`, `"custom"` or `"no-preference"`
+and updates when the preference changes. The snapshot and browsers without
+support use `"no-preference"`. Under `"custom"`, Badge uses the system
+highlight and text colours for role tints and keeps literal fills.
+
 The baked posture and segment counts are `continuous`, 1 and 1. Browsers
 without posture or segment primitives report those same undivided viewport facts.
 Posture follows the Device Posture API or the `device-posture` media feature.
@@ -534,11 +612,33 @@ the interpolation. With K distinct tests, at most 2^K alternatives reach the
 length grammar, and each distinct reachable string is checked once.
 The publisher keeps up to 16 distinct numeric stops for a bound length.
 Offsets, box dimensions, flex basis, flex factors and scale can also read
-continuous numbers. Offsets and scale allow negative values. Sizes and flex
-factors must be nonnegative. Each number must be finite. A length may also
-interpolate a number followed by a fixed `px` or `%` unit. For example,
-`width=pct(progress)` can use a function that returns `` `${round(progress)}%` ``.
-The page checks the number before applying the unit.
+continuous numbers. Each number must be finite. Offsets and scale allow
+negative values. Sizes and flex factors must be nonnegative.
+
+A line height must be nonnegative. Use `line-height=n` to multiply the font
+size by `n`, or `` line-height=`${n}px` `` for a length. Write `aspect-ratio=n`
+for a ratio of `n` to 1 or `` aspect-ratio=`${w} / ${h}` `` for two nonnegative
+terms. A transform origin takes one or two signed pixel lengths, as in
+`` transform-origin=`${x}px ${y}px` ``. SVG positions (`x`, `y`, `cx`, `cy`) can
+be negative. SVG radii (`r`, `rx`, `ry`) must be nonnegative.
+
+A length may interpolate one number followed by `px`, `%`, `em`, `rem`, `vw`,
+`vh`, `vmin`, `vmax`, `svw`, `svh`, `lvw`, `lvh`, `dvw` or `dvh`. The property
+must accept that unit as a literal. For example, `` width=`${size}em` ``
+scales with the element's font size, and `width=pct(progress)` can use a
+function that returns `` `${round(progress)}%` ``. The page checks the number
+before applying the unit.
+
+In `calc()`, `min()`, `max()` and `clamp()`, each slot supplies a complete
+number before `px` or `%`, or a unitless factor or divisor. For example,
+`` width=`calc(${span} * (100% - ${gap}px) / ${columns})` `` sizes a grid
+item and `` left=`calc(${at}% - 2px)` `` positions a slider thumb.
+
+Write a divisor as a nonzero number or one slot. To divide by a computed
+value, put the calculation inside the slot, as in `` width=`calc(100% / ${n + 1})` ``.
+The publisher checks the expression with a sample value in each slot.
+The page accepts fractions and keeps the last valid length if a slot is
+negative or nonfinite, or if a divisor is zero.
 
 Use `translate` with one or two pixel lengths and `scale` with a number. Grid rows
 and columns accept up to 16 tracks in `px` or `fr`. Write the units in the

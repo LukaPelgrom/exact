@@ -464,7 +464,7 @@ class ExactNotificationsSession(
         check(context.sessionId == sessionId && context.generation == generation) {
             "stale lease for notifications session $sessionId"
         }
-        scheduleLocal(ExactLocalReminder(id = args.id, title = args.title))
+        scheduleLocal(ExactLocalReminder(id = args.id, title = args.title, body = args.body.orEmpty()))
     }
 
     fun scheduleLocal(reminder: ExactLocalReminder) {

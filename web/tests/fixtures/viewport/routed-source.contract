@@ -1,0 +1,11 @@
+type Screen = { width: number }
+routes nav:
+  home "/"
+  detail "/detail"
+
+component App:
+  resource title = label(screen.width, top(nav).url) as shape string
+  resource screen = exactViewport() as shape Screen
+  view:
+    link href="/detail":
+      text title

@@ -99,24 +99,33 @@ fn target(selector: &str, dark: bool) -> Result<Option<Target>, String> {
 /// none.
 fn literal(value: &str) -> Option<String> {
     super::colour_literal(value).or_else(|| {
-        let v = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        if v.contains('(') || v.is_empty() {
+        let trimmed = value.trim();
+        if trimmed.contains('(') || trimmed.is_empty() {
             return None;
         }
-        super::colour_literal(&format!("hsl({v})"))
+        let mut buf = String::with_capacity(trimmed.len() + 5);
+        buf.push_str("hsl(");
+        for (i, part) in trimmed.split_whitespace().enumerate() {
+            if i > 0 {
+                buf.push(' ');
+            }
+            buf.push_str(part);
+        }
+        buf.push(')');
+        super::colour_literal(&buf)
     })
 }
 
 /// The name a variable becomes: `--chart-1` → `chart.s1`, `--sidebar-x` →
 /// `sidebar.x`, the rest whole.
-fn segments(var: &str) -> Vec<String> {
+fn segments(var: &str) -> (&str, Option<&str>) {
     let bare = var.trim_start_matches('-');
     for group in ["chart", "sidebar"] {
         if let Some(rest) = bare.strip_prefix(group).and_then(|r| r.strip_prefix('-')) {
-            return vec![group.to_string(), rest.to_string()];
+            return (group, Some(rest));
         }
     }
-    vec![bare.to_string()]
+    (bare, None)
 }
 
 /// Import `css` under `prefix` (`shadcn` by default), planned against
@@ -283,10 +292,9 @@ fn import_unbounded(
             1,
         )]);
     }
-    let named = engine::name(&decls, |var| {
-        let segs = segments(var);
-        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        Some(forma_name(prefix, &refs))
+    let named = engine::name(&decls, |var| match segments(var) {
+        (a, Some(b)) => Some(forma_name(prefix, &[a, b])),
+        (a, None) => Some(forma_name(prefix, &[a])),
     });
     let names = &named.names;
     let (mut tokens, fates) = engine::assemble(&decls, &named, &themes, &literal);
@@ -311,11 +319,13 @@ fn import_unbounded(
     // (Coloured; then none read yet, `Some(None)` kinds that differ, or the one kind.)
     type Seen = (bool, Option<Option<Option<&'static str>>>);
     let mut seen_as: HashMap<&str, Seen> = HashMap::new();
-    for ((_, v, x, _), f) in decls.iter().zip(&fates) {
+    let mut decl_other_kind: Vec<Option<&'static str>> = vec![None; decls.len()];
+    for (i, ((_, v, x, _), f)) in decls.iter().zip(&fates).enumerate() {
         let e = seen_as.entry(v.as_str()).or_insert((false, None));
         e.0 |= !matches!(f, Fate::NotColour | Fate::Superseded);
         if matches!(f, Fate::NotColour) {
             let k = kinds.other_kind(v, x);
+            decl_other_kind[i] = k;
             e.1 = match e.1 {
                 None => Some(Some(k)),
                 Some(Some(was)) if was == k => Some(Some(k)),
@@ -330,10 +340,7 @@ fn import_unbounded(
         let (coloured, uniform) = seen_as[var.as_str()];
         // (Only a declaration that is no colour has one: a colour's chain is
         // not walked again for each link of it.)
-        let kind = match fate {
-            Fate::NotColour => kinds.other_kind(var, value),
-            _ => None,
-        };
+        let kind = decl_other_kind[i];
         let one_kind = !coloured && uniform.is_none_or(|u| u == Some(kind));
         if let (Fate::NotColour, Some(kind), true) = (fate, kind, one_kind) {
             others.push((i, kind));
@@ -586,28 +593,26 @@ fn other_kinds(
         let own: &[(usize, &'static str)] = &own_of[var];
         let kind = own[0].1;
         // Each block's winner: the last that sets it.
-        let mut winner: std::collections::BTreeMap<&Target, &str> = Default::default();
+        let mut winner: std::collections::BTreeMap<(Option<&str>, bool), &str> = Default::default();
         for (i, _) in own {
             for t in &decls[*i].3 {
-                winner.insert(t, &decls[*i].2);
+                winner.insert((t.0.as_deref(), t.1), &decls[*i].2);
             }
         }
-        let get = |theme: &Option<String>, dark: bool| {
-            winner.get(&(theme.clone(), dark)).map(|v| v.trim())
-        };
+        let get = |theme: Option<&str>, dark: bool| winner.get(&(theme, dark)).map(|v| v.trim());
         // A theme's sides as CSS reads them, as the colours' are.
-        let side = |theme: &Option<String>| {
-            let light = get(theme, false).or_else(|| get(&None, false));
+        let side = |theme: Option<&str>| {
+            let light = get(theme, false).or_else(|| get(None, false));
             let dark = get(theme, true)
                 .or_else(|| get(theme, false))
-                .or_else(|| get(&None, true));
+                .or_else(|| get(None, true));
             (light.or(dark), dark.or(light))
         };
         let all: Vec<usize> = own.iter().map(|(i, _)| *i).collect();
-        let mut values: Vec<(Option<String>, &str)> = Vec::new();
+        let mut values: Vec<(Option<&str>, &str)> = Vec::new();
         let mut sided = false;
-        for theme in std::iter::once(None).chain(themes.iter().cloned().map(Some)) {
-            match side(&theme) {
+        for theme in std::iter::once(None).chain(themes.iter().map(|t| Some(t.as_str()))) {
+            match side(theme) {
                 (Some(l), Some(d)) if l == d => values.push((theme, l)),
                 (Some(_), Some(_)) => sided = true,
                 _ => {}
@@ -623,10 +628,10 @@ fn other_kinds(
             let (_, default) = values.first().ok_or("no value")?;
             let default = kinds::bare(default, token_of)?;
             let mut whens = Vec::new();
-            for (theme, v) in &values[1..] {
+            for &(theme, v) in &values[1..] {
                 let v = kinds::bare(v, token_of)?;
                 if v != default {
-                    let t = theme.clone().unwrap_or_default();
+                    let t = theme.unwrap_or_default().to_string();
                     whens.push((vec![("theme".to_string(), t)], v));
                 }
             }

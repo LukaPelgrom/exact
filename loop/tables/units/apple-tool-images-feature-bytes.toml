@@ -1,12 +1,15 @@
-check = "cargo test -p exact-apple-tool --test images feature_bytes_follow_the_image_plan -- --ignored --nocapture"
+check = """cargo test -p exact-apple-tool --test images --test orientationlock -- --ignored --nocapture --exact --test-threads=1 \
+    bytes::feature_bytes_follow_the_image_plan bytes::image_lists_link_placement_answers_to_their_publisher \
+    orientationlock_is_absent_from_hello_and_wake_only_products"""
 
+exclusive = ["target/skelios/device-hello-release"]
 prebuilt = ["cache:apple-device"]
 
 gate = false
 platform = "macos"
 
-paths = ["apple", "engine/api/images", "scene", "apps/apple-images"]
+paths = ["apple", "engine", "scene", "apps/apple-images", "apps/hello"]
 
 requires = ["xcrun --sdk iphoneos --show-sdk-path"]
 
-reason = "The release image product and the same data-only control record feature bytes by every ledger group, with a one-byte refusal kept in the blocking image harness. It reads the published device catalogue."
+reason = "Compare image bytes with a data-only control by ledger group. Check that list placement links to its publisher and that Hello and the wake-only app omit orientation support."

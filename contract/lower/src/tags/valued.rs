@@ -1,5 +1,28 @@
 use super::{attr, AttrTarget};
-use exact_kernel_style::StyleId;
+use exact_kernel_style::{PropId, StyleId};
+
+/// What a prop attribute's value must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropTy {
+    /// Text.
+    Str,
+    /// `true`/`false`.
+    Bool,
+    /// A whole number.
+    Int,
+    /// A finite number, including a fractional pixel.
+    Float,
+}
+
+/// The type a prop attribute takes, by the kernel prop's name.
+pub fn prop_ty(prop: PropId) -> PropTy {
+    match prop.kind() {
+        exact_kernel_style::PropKind::Bool => PropTy::Bool,
+        exact_kernel_style::PropKind::Int => PropTy::Int,
+        exact_kernel_style::PropKind::Float => PropTy::Float,
+        exact_kernel_style::PropKind::Str => PropTy::Str,
+    }
+}
 
 pub(super) fn insets(name: &str) -> Option<exact_kernel_style::PropId> {
     use exact_kernel_style::PropId::*;
@@ -42,6 +65,7 @@ pub(crate) fn requires_authored_value(name: &str) -> bool {
 /// Look up an attribute as written, routing names whose admission depends on the value.
 pub fn attr_valued(name: &str, value: &contract_syntax::Expr) -> Option<AttrTarget> {
     use contract_syntax::Expr;
+    let value = crate::values::style_binding(value);
     match (value_admission(name), value) {
         // A reset-only outline keeps the single style row used by existing native plans.
         (Some(ValueAdmission::Outline), _)

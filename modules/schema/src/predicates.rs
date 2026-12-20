@@ -150,17 +150,53 @@ fn is_numeric_type(ty: &crate::TypeRef) -> bool {
     )
 }
 
+enum ResolvedTerm<'a> {
+    Json(&'a Json),
+    Int(i64),
+    Str(&'a str),
+    Bool(bool),
+}
+
+impl ResolvedTerm<'_> {
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Json(v) => v.as_f64(),
+            Self::Int(n) => Some(*n as f64),
+            Self::Str(_) | Self::Bool(_) => None,
+        }
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Json(a), Self::Json(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Json(j), Self::Int(n)) | (Self::Int(n), Self::Json(j)) => {
+                matches!(j, Json::Number(num) if *num == serde_json::Number::from(*n))
+            }
+            (Self::Json(j), Self::Str(s)) | (Self::Str(s), Self::Json(j)) => j.as_str() == Some(*s),
+            (Self::Json(j), Self::Bool(b)) | (Self::Bool(b), Self::Json(j)) => {
+                j.as_bool() == Some(*b)
+            }
+            _ => false,
+        }
+    }
+}
+
 fn resolve_term<'a>(
     term: &'a PredicateTerm,
     request: &'a BTreeMap<String, Json>,
     reply: &'a Json,
-) -> Option<Json> {
+) -> Option<ResolvedTerm<'a>> {
     match term {
-        PredicateTerm::RequestField { field } => request.get(field).cloned(),
-        PredicateTerm::ReplyField { field } => reply.as_object()?.get(field).cloned(),
-        PredicateTerm::IntLit { value } => Some(Json::from(*value)),
-        PredicateTerm::StrLit { value } => Some(Json::String(value.clone())),
-        PredicateTerm::BoolLit { value } => Some(Json::Bool(*value)),
+        PredicateTerm::RequestField { field } => request.get(field).map(ResolvedTerm::Json),
+        PredicateTerm::ReplyField { field } => {
+            reply.as_object()?.get(field).map(ResolvedTerm::Json)
+        }
+        PredicateTerm::IntLit { value } => Some(ResolvedTerm::Int(*value)),
+        PredicateTerm::StrLit { value } => Some(ResolvedTerm::Str(value.as_str())),
+        PredicateTerm::BoolLit { value } => Some(ResolvedTerm::Bool(*value)),
     }
 }
 
@@ -178,8 +214,8 @@ pub fn evaluate_response_predicate(
         return false;
     };
     match pred.op {
-        PredicateOp::Eq => lhs == rhs,
-        PredicateOp::Ne => lhs != rhs,
+        PredicateOp::Eq => lhs.equals(&rhs),
+        PredicateOp::Ne => !lhs.equals(&rhs),
         PredicateOp::Lt | PredicateOp::Le | PredicateOp::Gt | PredicateOp::Ge => {
             let (Some(a), Some(b)) = (lhs.as_f64(), rhs.as_f64()) else {
                 return false;

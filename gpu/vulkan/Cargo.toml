@@ -11,6 +11,7 @@ exact-gpu-device = { path = "../device" }
 exact-gpu-manifest = { path = "../manifest" }
 
 [features]
+readback-reuse = []
 runtime-creation = []
 borrowed-presentation = []
 frame-pacing = []

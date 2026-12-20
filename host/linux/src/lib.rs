@@ -11,11 +11,10 @@ pub mod desktop;
 pub mod font;
 pub mod frame;
 pub mod host;
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "reads", feature = "signed-network")
-))]
+#[cfg(any(feature = "loopback", all(target_os = "linux", feature = "http-tls")))]
 mod http_agent;
+#[cfg(any(test, feature = "script-worker"))]
+mod idle;
 pub mod keymap;
 pub mod keys;
 #[cfg(all(target_os = "linux", feature = "queries"))]
@@ -28,13 +27,21 @@ pub mod paint;
 pub mod providers;
 #[cfg(all(target_os = "linux", feature = "reads"))]
 pub mod reads;
+#[cfg(all(feature = "loopback", not(all(target_os = "linux", feature = "reads"))))]
+mod reads;
+#[cfg(feature = "loopback")]
+pub use reads::Loopback;
 pub mod remote;
 #[cfg(all(target_os = "linux", feature = "sends"))]
 mod sends;
 #[cfg(target_os = "linux")]
 pub mod wayland;
+#[cfg(feature = "script-worker")]
+pub mod worker;
 
 pub use answer::{Answer, HttpAnswer, Typed};
+#[cfg(feature = "desktop-audio")]
+pub use exact_core_engine::{AudioEvent, AudioTrack};
 pub use frame::{Frame, Picture, Rect};
 pub use host::{After, Calls, Host, Http, Keyboard, Leave, Pictures, Search, TOUCH_SLOP};
 pub use keys::{Held, Key, Keys};

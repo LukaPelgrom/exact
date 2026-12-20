@@ -23,9 +23,10 @@ pub struct PaintFragment {
     pub visible_bounds: LayoutRect,
 }
 
+#[derive(Clone, Copy)]
 enum Entry {
-    Box(PaintFragment),
-    Group(usize),
+    Box(u32),
+    Group(u32),
 }
 
 impl<T: LayoutTree> LayoutJob<T> {
@@ -36,12 +37,12 @@ impl<T: LayoutTree> LayoutJob<T> {
         &self,
         paint: impl FnMut(NodeKey) -> PaintStyle,
     ) -> Result<Vec<PaintFragment>, LayoutRefusal> {
-        self.project_paint(|id| self.arena().get(id), paint)
+        self.project_paint(|id| self.arena().borrow(id), paint)
     }
 
-    fn project_paint(
+    fn project_paint<F: core::ops::Deref<Target = Fragment>>(
         &self,
-        mut read: impl FnMut(FragmentId) -> alloc::rc::Rc<Fragment>,
+        mut read: impl FnMut(FragmentId) -> F,
         mut paint: impl FnMut(NodeKey) -> PaintStyle,
     ) -> Result<Vec<PaintFragment>, LayoutRefusal> {
         finished!(self, "paint_order", "batch of writes", "layout");
@@ -49,8 +50,12 @@ impl<T: LayoutTree> LayoutJob<T> {
             .accepted_root()
             .ok_or(LayoutRefusal::UnsupportedSpace)?;
         let tree = self.tree();
-        let mut boxes = HashMap::<NodeKey, Vec<PaintFragment>>::new();
+        let mut boxes = HashMap::<NodeKey, u32>::new();
+        let mut painted = Vec::<(PaintFragment, u32)>::new();
         let mut fragments = vec![(root, LayoutPoint::default(), [None; 2])];
+        let intersect = |a: LayoutUnit, b: LayoutUnit, limit: Option<(LayoutUnit, LayoutUnit)>| {
+            limit.map_or((a, b), |(lo, hi)| (a.max(lo), b.min(hi)))
+        };
         while let Some((id, origin, mut clip)) = fragments.pop() {
             let f = read(id);
             if !tree.contains(f.node) || f.key.1 != tree.epoch(f.node) {
@@ -62,13 +67,9 @@ impl<T: LayoutTree> LayoutJob<T> {
                 width: f.size.width,
                 height: f.size.height,
             };
-            let intersect =
-                |a: LayoutUnit, b: LayoutUnit, limit: Option<(LayoutUnit, LayoutUnit)>| {
-                    limit.map_or((a, b), |(lo, hi)| (a.max(lo), b.min(hi)))
-                };
             let (x, right) = intersect(bounds.x, bounds.x + bounds.width, clip[0]);
             let (y, bottom) = intersect(bounds.y, bounds.y + bounds.height, clip[1]);
-            boxes.entry(f.node).or_default().push(PaintFragment {
+            let pf = PaintFragment {
                 node: f.node,
                 index: f.index,
                 bounds,
@@ -78,19 +79,20 @@ impl<T: LayoutTree> LayoutJob<T> {
                     width: (right - x).max(LayoutUnit::ZERO),
                     height: (bottom - y).max(LayoutUnit::ZERO),
                 },
-            });
+            };
+            let prev = boxes
+                .insert(f.node, painted.len() as u32)
+                .unwrap_or(u32::MAX);
+            painted.push((pf, prev));
             let style = tree.style(f.node);
             let port = style.scrollport(f.size);
-            for (axis, (start, length)) in [
-                (origin.x + port.x, port.width),
-                (origin.y + port.y, port.height),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let logical = axis ^ usize::from(style.writing.mode != WritingMode::HorizontalTb);
-                if style.overflow[logical] != Overflow::Visible {
-                    clip[axis] = Some(intersect(start, start + length, clip[axis]));
+            let vertical = usize::from(style.writing.mode != WritingMode::HorizontalTb);
+            for (axis, start, len) in [
+                (0, origin.x + port.x, port.width),
+                (1, origin.y + port.y, port.height),
+            ] {
+                if style.overflow[axis ^ vertical] != Overflow::Visible {
+                    clip[axis] = Some(intersect(start, start + len, clip[axis]));
                 }
             }
             for c in f.children.iter() {
@@ -108,9 +110,10 @@ impl<T: LayoutTree> LayoutJob<T> {
         // Each group starts with its owner's background. The stable ordering
         // within each phase follows order-modified document order, including
         // a positioned descendant placed elsewhere in the fragment tree.
-        let root = read(root).node;
-        let mut groups: Vec<Vec<((i8, i32), Entry)>> = vec![Vec::new()];
-        let mut nodes = vec![(root, 0, 0, false)];
+        let mut counts = vec![0u32];
+        let mut entries = Vec::<(u32, (i8, i32), Entry)>::with_capacity(painted.len() * 2);
+        let mut nodes = vec![(read(root).node, 0u32, 0u32, false)];
+        let mut sorted = Vec::new();
         while let Some((node, context, flow, item)) = nodes.pop() {
             let s = tree.style(node);
             if s.display == Display::None {
@@ -128,62 +131,83 @@ impl<T: LayoutTree> LayoutJob<T> {
             let isolates = level.is_some()
                 || p.isolates
                 || matches!(s.position, Position::Fixed | Position::Sticky);
-            let (context, flow, phase) = if positioned || isolates {
-                let id = groups.len();
-                let z = level.unwrap_or(0);
-                let phase = if z < 0 {
-                    -1
-                } else if z == 0 {
-                    2
+            let (context, flow, phase) = if positioned || isolates || item {
+                let id = counts.len() as u32;
+                let (owner, key) = if positioned || isolates {
+                    let z = level.unwrap_or(0);
+                    let phase = match z.cmp(&0) {
+                        core::cmp::Ordering::Less => -1,
+                        core::cmp::Ordering::Equal => 2,
+                        core::cmp::Ordering::Greater => 3,
+                    };
+                    (context, (phase, z))
                 } else {
-                    3
+                    (flow, (1, 0))
                 };
-                groups[context].push(((phase, z), Entry::Group(id)));
-                groups.push(Vec::new());
+                counts[owner as usize] += 1;
+                entries.push((owner, key, Entry::Group(id)));
+                counts.push(0);
                 (if isolates { id } else { context }, id, (-2, 0))
-            } else if item {
-                let id = groups.len();
-                groups[flow].push(((1, 0), Entry::Group(id)));
-                groups.push(Vec::new());
-                (context, id, (-2, 0))
             } else {
                 (context, flow, (0, 0))
             };
-            if let Some(mut pieces) = boxes.remove(&node) {
-                pieces.sort_by_key(|f| f.index);
-                groups[flow].extend(pieces.into_iter().map(|f| (phase, Entry::Box(f))));
-            }
-            let items = matches!(s.display, Display::Flex | Display::Grid);
-            let mut children = tree.children(node).to_vec();
-            if items {
-                children.sort_by_key(|&child| {
-                    let style = tree.style(child);
-                    if matches!(style.position, Position::Absolute | Position::Fixed) {
-                        0
-                    } else {
-                        style.order
-                    }
+            if let Some(mut head) = boxes.remove(&node) {
+                let start = entries.len();
+                while head != u32::MAX {
+                    entries.push((flow, phase, Entry::Box(head)));
+                    head = painted[head as usize].1;
+                }
+                counts[flow as usize] += (entries.len() - start) as u32;
+                // The chain is newest first. Break index ties in traversal order.
+                entries[start..].sort_unstable_by_key(|&(_, _, e)| match e {
+                    Entry::Box(i) => (painted[i as usize].0.index, i),
+                    Entry::Group(_) => unreachable!(),
                 });
             }
-            nodes.extend(
-                children
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, context, flow, items)),
-            );
+            let items = matches!(s.display, Display::Flex | Display::Grid);
+            let order_key = |c| {
+                let st = tree.style(c);
+                matches!(st.position, Position::Absolute | Position::Fixed)
+                    .then_some(0)
+                    .unwrap_or(st.order)
+            };
+            let raw = tree.children(node);
+            let children = if items && raw.len() > 1 && raw.iter().any(|&c| order_key(c) != 0) {
+                sorted.clear();
+                sorted.extend_from_slice(raw);
+                sorted.sort_by_key(|&c| order_key(c));
+                sorted.as_slice()
+            } else {
+                raw
+            };
+            nodes.extend(children.iter().rev().map(|&c| (c, context, flow, items)));
         }
         if !boxes.is_empty() {
             return Err(LayoutRefusal::UnlinkedSolver("paint-anonymous-fragment"));
         }
-        let mut output = Vec::new();
+        // Each end offset becomes the start of its group as we fill it backwards.
+        let mut sum = 0;
+        for count in &mut counts {
+            sum += *count;
+            *count = sum;
+        }
+        counts.push(sum);
+        let mut flat = vec![((0i8, 0i32), Entry::Group(0)); entries.len()];
+        for (group, key, entry) in entries.into_iter().rev() {
+            let slot = &mut counts[group as usize];
+            *slot -= 1;
+            flat[*slot as usize] = (key, entry);
+        }
+        let mut output = Vec::with_capacity(painted.len());
         let mut stack = vec![Entry::Group(0)];
         while let Some(entry) = stack.pop() {
             match entry {
-                Entry::Box(f) => output.push(f),
+                Entry::Box(i) => output.push(painted[i as usize].0),
                 Entry::Group(id) => {
-                    let entries = &mut groups[id];
-                    entries.sort_by_key(|(key, _)| *key);
-                    stack.extend(entries.drain(..).rev().map(|(_, e)| e));
+                    let i = id as usize;
+                    let slice = &mut flat[counts[i] as usize..counts[i + 1] as usize];
+                    slice.sort_by_key(|(key, _)| *key);
+                    stack.extend(slice.iter().rev().map(|&(_, e)| e));
                 }
             }
         }
@@ -206,7 +230,7 @@ mod tests {
                     let mut styles = 0;
                     let mut read = |id| {
                         reads += 1;
-                        job.arena().get(id)
+                        job.arena().borrow(id)
                     };
                     let start = std::time::Instant::now();
                     let order = job

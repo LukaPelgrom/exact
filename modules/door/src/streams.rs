@@ -142,12 +142,16 @@ impl<T: Clone> LosslessStream<T> {
             return Ok(0);
         }
         let n = self.queue.len().min(max_batch.max(1));
-        let batch: Vec<T> = self.queue.iter().take(n).cloned().collect();
-        match deliver(&batch) {
+        // Rotating a full ring on every small drain would move the entire backlog.
+        let (front, _) = self.queue.as_slices();
+        let batch = if front.len() >= n {
+            &front[..n]
+        } else {
+            &self.queue.make_contiguous()[..n]
+        };
+        match deliver(batch) {
             Ok(()) => {
-                for _ in 0..n {
-                    self.queue.pop_front();
-                }
+                self.queue.drain(..n);
                 Ok(n)
             }
             Err(StreamRefusal::DoorSuspended) => {
@@ -156,9 +160,7 @@ impl<T: Clone> LosslessStream<T> {
             }
             Err(StreamRefusal::CommitRefused(cause)) => {
                 // LLP 1172.005 E12: commit refusal spends the delivery and terminates with original cause.
-                for _ in 0..n {
-                    self.queue.pop_front();
-                }
+                self.queue.drain(..n);
                 let err = DoorError::CommitRefused { cause };
                 self.terminated = Some(Err(err.clone()));
                 Err(err)
@@ -248,9 +250,12 @@ impl<T: Clone> LossTolerantStream<T> {
         if self.pending_gap.is_none() && self.buffer.is_empty() {
             return Ok(0);
         }
-        let mut out = Vec::new();
         let mut seq_cursor = self.next_delivery_seq;
         let had_gap = self.pending_gap;
+        let gap_len = usize::from(had_gap.is_some());
+        let item_slots = max_batch.max(1).saturating_sub(gap_len);
+        let take_items = self.buffer.len().min(item_slots);
+        let mut out = Vec::with_capacity(gap_len + take_items);
         if let Some((first, last)) = had_gap {
             out.push(LossTolerantRecord::Gap {
                 dropped_count: last - first + 1,
@@ -260,8 +265,6 @@ impl<T: Clone> LossTolerantStream<T> {
             });
             seq_cursor += 1;
         }
-        let item_slots = max_batch.max(1).saturating_sub(out.len());
-        let take_items = self.buffer.len().min(item_slots);
         for (pseq, val) in self.buffer.iter().take(take_items) {
             out.push(LossTolerantRecord::Item {
                 producer_seq: *pseq,

@@ -4,7 +4,10 @@ mod records;
 
 pub(crate) use records::{check_primary, visit_primaries};
 
-use crate::{storage::family_key, Engine};
+use crate::{
+    storage::{family_bytes, span_range},
+    Engine,
+};
 use exact_collection_api::{
     origin::{
         check_catalog, Edit, EditDelivery, EditReply, OriginHead, OriginPort, OriginRefusal,
@@ -12,7 +15,7 @@ use exact_collection_api::{
     },
     Collection, Cut, Descriptor,
 };
-use exact_store_api::{Batch, Bound, Durability, Operation, Range, Refusal as StoreRefusal, Store};
+use exact_store_api::{Batch, Durability, Operation, Refusal as StoreRefusal, Store};
 use std::cell::Cell;
 
 type Stage = fn(&Origin<'_>, &dyn Store, Vec<Write>, OriginHead) -> Result<Batch, OriginRefusal>;
@@ -68,7 +71,7 @@ impl<'a, S: Store> Engine<'a, S> {
             names: (app_id, name),
             collection,
             links,
-            head_key: family_key(collection.id, 8, false),
+            head_key: family_bytes(collection.id, 8).to_vec(),
             blocked: Cell::new(Some(OriginRefusal::NotOpen)),
         };
         Ok(Self::from_store(
@@ -154,18 +157,10 @@ impl Origin<'_> {
             None if head.is_none() => {
                 let mut occupied = false;
                 store
-                    .range(
-                        Range {
-                            lo: Bound::Included(b"C\x01"),
-                            hi: Bound::Excluded(b"C\x02"),
-                            reverse: false,
-                            limit: 1,
-                        },
-                        &mut |_, _| {
-                            occupied = true;
-                            false
-                        },
-                    )
+                    .range(span_range(b"C\x01", b"C\x02", 1, false), &mut |_, _| {
+                        occupied = true;
+                        false
+                    })
                     .map_err(store_reason)?;
                 if occupied {
                     return Err(Damaged);

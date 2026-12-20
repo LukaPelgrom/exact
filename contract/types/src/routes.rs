@@ -1,14 +1,22 @@
 //! @ref LLP 1038 D2/D3 — one checked table, four positional shapes, encoded paths.
 
 use super::*;
+use contract_syntax::RouteParamKindAst;
 
+#[path = "routes_reserved.rs"]
+mod reserved;
+use reserved::Pattern;
+pub use reserved::{conflict, overlapping_captures, reservations, Reservation};
 #[path = "routes_guards.rs"]
 mod guards;
+#[path = "routes_sheets.rs"]
+mod sheets;
 pub(super) use guards::check_route_guards;
+pub use guards::{external_link, under_prefix};
 #[path = "routes_pages.rs"]
 mod pages;
-pub use pages::is_external_pages_call;
 pub(super) use pages::pages_source;
+pub use pages::{is_external_pages_call, validate_typed_param};
 
 /// The router's table of the routes the author declared, unchecked: what a
 /// location is matched against at run time (`Table::matches`), so what a
@@ -76,10 +84,10 @@ fn escape_spelling(pattern: &str) -> Option<String> {
 }
 
 /// Check route order and shape against the supplied domains and locate the failing declaration.
-pub fn check_table(
-    routes: &contract_syntax::RoutesDecl,
-    table: &exact_route::Table,
-) -> Result<(), TypeError> {
+pub fn check_table(file: &File, table: &exact_route::Table) -> Result<(), TypeError> {
+    let Some(routes) = &file.routes else {
+        return Ok(());
+    };
     if let Err(e) = table.check() {
         let id = match e.code.as_str() {
             "route-duplicate" => "route-duplicate",
@@ -88,9 +96,14 @@ pub fn check_table(
             "route-root" => "route-root",
             _ => "route-pattern",
         };
+        let message = if id == "route-shadowed" {
+            conflict(file, table, Some(&table.routes[e.route].name), false).unwrap_or(e.message)
+        } else {
+            e.message
+        };
         return err(
             id,
-            e.message,
+            message,
             routes.rows.get(e.route).map_or(routes.span, |r| r.span),
         );
     }
@@ -120,7 +133,7 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
             route.allowed_values = Some(Vec::new());
         }
     }
-    check_table(routes, &table)?;
+    check_table(file, &table)?;
     for route in &mut table.routes {
         route.allowed_values = None;
     }
@@ -402,55 +415,8 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
                 }
             }
         }
+        sheets::check(row)?;
         for field in &row.fields {
-            if field.name == "detents" {
-                let is_modal = matches!(
-                    row.presentation.as_deref(),
-                    Some("modal" | "modal-on-compact" | "inspector")
-                );
-                if row.notfound || row.split || !is_modal {
-                    return err(
-                        "route-detents",
-                        format!(
-                            "`detents=` belongs only on a `modal` or `modal-on-compact` route (route `{}`)",
-                            row.name
-                        ),
-                        field.span,
-                    );
-                }
-                let Expr::Str(raw, _) = &field.value else {
-                    return err(
-                        "route-detents",
-                        format!(
-                            "`detents=` on route `{}` must be a string literal (e.g. \"medium,large\")",
-                            row.name
-                        ),
-                        field.span,
-                    );
-                };
-                let words: Vec<&str> = raw
-                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                    .filter(|w| !w.is_empty())
-                    .collect();
-                let valid_detent = |w: &str| {
-                    matches!(w, "large" | "medium" | "fit-content")
-                        || w.parse::<f64>().is_ok_and(|h| h.is_finite() && h > 0.0)
-                        || w.strip_suffix('%').is_some_and(|p| {
-                            p.parse::<f64>()
-                                .is_ok_and(|p| p.is_finite() && p > 0.0 && p <= 100.0)
-                        })
-                };
-                if words.is_empty() || !words.iter().all(|w| valid_detent(w)) {
-                    return err(
-                        "route-detents",
-                        format!(
-                            "invalid `detents=\"{raw}\"` on route `{}`: use `medium`, `large`, `fit-content`, a positive height, or a percentage (1%..=100%)",
-                            row.name
-                        ),
-                        field.span,
-                    );
-                }
-            }
             if field.name == "pending" {
                 check_pure_component(
                     "pending",
@@ -604,17 +570,7 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
         }
     }
     // Validate static acyclic single-hop redirect rows (`LLP 1209` D1/D2).
-    fn segs_of(p: &str) -> Vec<&str> {
-        p.split('/').filter(|s| !s.is_empty()).collect()
-    }
-    fn intersects(a: &[&str], b: &[&str]) -> bool {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|(x, y)| x == y || x.starts_with(':') || y.starts_with(':'))
-    }
-    let mut redirect_patterns: Vec<Vec<&str>> = Vec::with_capacity(routes.redirects.len());
-    for rd in &routes.redirects {
+    for (i, rd) in routes.redirects.iter().enumerate() {
         if !matches!(rd.status, 301 | 302 | 307 | 308) {
             return err(
                 "route-redirect",
@@ -635,45 +591,47 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
         for tp in &rd.typed_params {
             check_enum(&tp.kind, tp.span)?;
         }
-        let rsegs = segs_of(&rd.from_pattern);
-        if redirect_patterns
-            .iter()
-            .any(|prev| intersects(prev, &rsegs))
-        {
-            return err(
-                "route-redirect",
-                format!(
-                    "redirect pattern `{}` overlaps an earlier redirect",
-                    rd.from_pattern
-                ),
-                rd.span,
-            );
+        let redirect = Pattern::redirect(rd);
+        let src_captures: std::collections::BTreeSet<_> = redirect
+            .parts()
+            .filter_map(|s| s.strip_prefix(':'))
+            .collect();
+        for prev in &routes.redirects[..i] {
+            if let Some(overlap) = redirect.redirect_overlap(&Pattern::redirect(prev), file) {
+                return err(
+                    "route-redirect",
+                    format!(
+                        "Redirects {} and {} {overlap}. Choose disjoint patterns.",
+                        prev.from_pattern, rd.from_pattern
+                    ),
+                    rd.span,
+                );
+            }
         }
         // A literal redirect may reclaim a retired slug from a closed-domain static
         // `pages=` route (`LLP 1235` D2: e.g. `redirect "/docs/intro" -> home` after
         // removing `"intro"` from `doc "/docs/:slug" render=build pages=slugs`);
         // `contract/cli/src/route_pages.rs` still rejects any overlap with an active
         // enumerated slug!
-        let overlaps_route = routes.rows.iter().filter(|r| !r.notfound).any(|r| {
-            if !intersects(&segs_of(&r.pattern), &rsegs) {
-                return false;
+        for row in routes.rows.iter().filter(|r| !r.notfound) {
+            if src_captures.is_empty()
+                && row
+                    .fields
+                    .iter()
+                    .any(|f| f.name == "pages" && !is_external_pages_call(&f.value, shapes))
+            {
+                continue;
             }
-            let is_literal_redirect = !rsegs.iter().any(|s| s.starts_with(':'));
-            let is_static_pages_route = r
-                .fields
-                .iter()
-                .any(|f| f.name == "pages" && !is_external_pages_call(&f.value, shapes));
-            !(is_literal_redirect && is_static_pages_route)
-        });
-        if overlaps_route {
-            return err(
-                "route-redirect",
-                format!(
-                    "redirect pattern `{}` overlaps a declared route pattern (redirects must be disjoint and acyclic)",
-                    rd.from_pattern
-                ),
-                rd.span,
-            );
+            if let Some(overlap) = redirect.redirect_overlap(&Pattern::route(row, None), file) {
+                return err(
+                    "route-redirect",
+                    format!(
+                        "Redirect {} to {} and route {} {overlap}. Choose disjoint patterns.",
+                        rd.from_pattern, rd.to_route, row.name
+                    ),
+                    rd.span,
+                );
+            }
         }
         let Some(target) = routes
             .rows
@@ -686,10 +644,9 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
                 rd.span,
             );
         };
-        let src_captures: std::collections::BTreeSet<&str> =
-            rsegs.iter().filter_map(|s| s.strip_prefix(':')).collect();
-        for dst in segs_of(&target.pattern)
-            .iter()
+        for dst in target
+            .pattern
+            .split('/')
             .filter_map(|s| s.strip_prefix(':'))
         {
             if !src_captures.contains(dst) {
@@ -703,7 +660,6 @@ pub(super) fn declare(file: &File, shapes: &mut Shapes) -> Result<(), TypeError>
                 );
             }
         }
-        redirect_patterns.push(rsegs);
     }
     // @ref LLP 1116.009 D2 — the `notfound` the compiler writes, beside the
     // table the author wrote and checked: the check above is of that table,
@@ -965,6 +921,25 @@ pub(super) fn check_open_window(
     check_route_location(url_arg, scope, shapes)
 }
 
+fn path_kind<'a>(shapes: &'a Shapes, route: &str, param: &str) -> &'a RouteParamKindAst {
+    shapes
+        .route_param_kinds
+        .get(&(route.to_owned(), param.to_owned()))
+        .unwrap_or(&RouteParamKindAst::Text)
+}
+
+fn accepts_route_value(kind: &RouteParamKindAst, ty: &Ty) -> bool {
+    match kind {
+        RouteParamKindAst::Text => ty.is_string() || matches!(ty, Ty::Number | Ty::Id(..)),
+        RouteParamKindAst::SafeUint | RouteParamKindAst::SafeInt => matches!(
+            ty,
+            Ty::Number | Ty::Id(_, contract_syntax::IdCarrier::Number)
+        ),
+        RouteParamKindAst::Bool => *ty == Ty::Bool,
+        RouteParamKindAst::Enum(_) => ty.is_string(),
+    }
+}
+
 /// The `path()` a template location spells, when each interpolation is a
 /// whole segment of one route's pattern and simple enough to write back:
 /// `` `/day/${d.key}` `` is `path("day", d.key)`. A query after it is
@@ -1052,10 +1027,13 @@ fn path_call(
             (true, [Err(e)]) => {
                 let value = written(e)?;
                 let ty = infer(e, scope, shapes).ok()?;
-                args.push(if ty.is_string() || ty == Ty::Number {
+                let kind = path_kind(shapes, &route.name, p.strip_prefix(':')?);
+                args.push(if accepts_route_value(kind, &ty) {
                     value
-                } else {
+                } else if matches!(kind, RouteParamKindAst::Text) {
                     format!("`${{{value}}}`")
+                } else {
+                    return None;
                 });
             }
             (true, [Ok(text)]) => args.push(format!("\"{text}\"")),
@@ -1144,29 +1122,6 @@ pub fn expand_path<'a>(
     if args.len() == 1 {
         return Ok(vec![PathPart::Text(route.pattern.clone())]);
     }
-    let check_route_kind =
-        |declared_kind: &contract_syntax::RouteParamKindAst, arg_ty: &Ty| -> bool {
-            use contract_syntax::RouteParamKindAst;
-            match declared_kind {
-                RouteParamKindAst::Text => {
-                    arg_ty.is_string() || matches!(arg_ty, Ty::Number | Ty::Id(..))
-                }
-                RouteParamKindAst::SafeUint | RouteParamKindAst::SafeInt => matches!(
-                    arg_ty,
-                    Ty::Number | Ty::Id(_, contract_syntax::IdCarrier::Number)
-                ),
-                RouteParamKindAst::Bool => *arg_ty == Ty::Bool,
-                RouteParamKindAst::Enum(_) => arg_ty.is_string() || matches!(arg_ty, Ty::Enum(_)),
-            }
-        };
-    let check_arg = |arg: &Expr, ty: Ty| match ty {
-        Ty::String | Ty::Id(..) | Ty::Number | Ty::Bool | Ty::Enum(_) => Ok(()),
-        _ => err(
-            "type-argument",
-            format!("`path()` expects a string, number, bool, enum, or `Id<T>`, given `{ty}`"),
-            arg.span(),
-        ),
-    };
     let mut values = positional.into_iter();
     let mut parts = Vec::new();
     for (i, segment) in route.pattern.split('/').enumerate() {
@@ -1176,22 +1131,18 @@ pub fn expand_path<'a>(
         if let Some(param_name) = segment.strip_prefix(':') {
             let arg = values.next().expect("arity checked");
             let arg_ty = infer(arg, scope, shapes)?;
-            if let Some(declared_kind) = shapes
-                .route_param_kinds
-                .get(&(route.name.clone(), param_name.to_owned()))
-            {
-                if !check_route_kind(declared_kind, &arg_ty) {
-                    return err(
-                        "type-argument",
-                        format!(
-                            "`path(\"{}\", ...)` parameter `:{param_name}` expects `{declared_kind:?}`, given `{arg_ty}`",
-                            route.name
-                        ),
-                        arg.span(),
-                    );
-                }
+            let kind = path_kind(shapes, &route.name, param_name);
+            if !accepts_route_value(kind, &arg_ty) {
+                let message = match kind {
+                    RouteParamKindAst::Text => format!(
+                        "`path()` expects a string, number, or `Id<T>`, given `{arg_ty}`"
+                    ),
+                    _ => format!(
+                        "`path(\"{name}\", ...)` parameter `:{param_name}` expects `{kind:?}`, given `{arg_ty}`"
+                    ),
+                };
+                return err("type-argument", message, arg.span());
             }
-            check_arg(arg, arg_ty)?;
             parts.push(PathPart::Segment(arg));
         } else if !segment.is_empty() {
             parts.push(PathPart::Text(segment.into()));
@@ -1236,7 +1187,7 @@ pub fn expand_path<'a>(
                         qspan,
                     );
                 };
-                if !check_route_kind(declared_kind, &arg_ty) {
+                if !accepts_route_value(declared_kind, &arg_ty) {
                     return err(
                         "type-argument",
                         format!(
@@ -1247,7 +1198,6 @@ pub fn expand_path<'a>(
                     );
                 }
             }
-            check_arg(qval, arg_ty)?;
             let sep = if idx == 0 { "?" } else { "&" };
             parts.push(PathPart::Text(format!("{sep}{qname}=")));
             parts.push(PathPart::Query(qval));
@@ -1270,10 +1220,15 @@ pub fn check_reserved_paths(file: &File) -> Result<(), TypeError> {
     if file.fns.iter().any(|f| f.name == "path") {
         return Ok(());
     }
+    let extended = overlapping_captures(routes).then(|| table(routes));
     for call in calls(file, "path") {
         let Expr::Call(_, args, span) = call else {
             continue;
         };
+        if let Some(table) = &extended {
+            reservations(table, args, *span)?;
+            continue;
+        }
         let [Expr::Str(name, _), values @ ..] = args.as_slice() else {
             continue;
         };
@@ -1289,18 +1244,19 @@ pub fn check_reserved_paths(file: &File) -> Result<(), TypeError> {
                 continue;
             }
             let mut input = values.iter();
-            let mut literal = earlier.pattern.split('/');
+            let mut literal = earlier
+                .pattern
+                .split('/')
+                .map(|s| exact_route::loc::decode_url(s, false));
             let matches = pattern.split('/').all(|part| {
                 let Some(value) = literal.next() else {
                     return false;
                 };
                 if !part.starts_with(':') {
-                    return part == value;
+                    return exact_route::loc::decode_url(part, false) == value;
                 }
                 match input.next() {
-                    Some(Expr::Str(s, _)) => {
-                        exact_route::encode_route_segment(s).as_deref() == Ok(value)
-                    }
+                    Some(Expr::Str(s, _)) => *s == value,
                     Some(Expr::Number(n, _)) => n.to_string() == value,
                     Some(Expr::Bool(b, _)) => b.to_string() == value,
                     Some(Expr::NamedArg(..)) | None => false,

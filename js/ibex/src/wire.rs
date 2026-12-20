@@ -20,6 +20,7 @@ use ibex_vm::object::{
     get_prop_result, prototype_of, put_own_prop_unchecked,
 };
 use ibex_vm::Vm;
+use std::ops::Range;
 
 const MAX_DEPTH: usize = 64;
 const RESERVE: usize = 1024;
@@ -39,12 +40,12 @@ pub(crate) enum ReplyDecodeErr {
 // Inbound: exact_plan::Value (or canonical bytes) -> ibex3 VM heap
 // ============================================================================
 
-/// Convert `&[exact_plan::Value]` directly into rooted `ibex_value::Value`s on `vm`.
+/// Leave the arguments rooted through export lookup. The caller pops the returned range.
 pub(crate) fn encode_plan_args_to_vm(
     vm: &mut Vm,
     args: &[PlanValue],
     shapes: Option<&[Shape]>,
-) -> Result<Vec<JsValue>, RuntimeFault> {
+) -> Result<Range<usize>, RuntimeFault> {
     if let Some(s) = shapes {
         if s.len() != args.len() {
             return Err(RuntimeFault::BadArguments {
@@ -65,9 +66,7 @@ pub(crate) fn encode_plan_args_to_vm(
             }
         }
     }
-    let out: Vec<JsValue> = (0..args.len()).map(|i| vm.root_at(saved + i)).collect();
-    vm.pop_roots(saved);
-    Ok(out)
+    Ok(saved..saved + args.len())
 }
 
 fn plan_value_to_js(
@@ -254,13 +253,12 @@ enum ArgBytesErr {
     TypeMismatch,
 }
 
-/// Decode canonical `exact_plan::Value` bytes (expecting a top-level `Value::List`, tag `6`)
-/// directly onto `ibex3`'s VM heap — zero intermediate `exact_plan::Value` allocations!
+/// Decode the plan list into VM roots, as in [`encode_plan_args_to_vm`].
 pub(crate) fn decode_plan_bytes_args_to_vm(
     vm: &mut Vm,
     bytes: &[u8],
     shapes: Option<&[Shape]>,
-) -> Result<Vec<JsValue>, RuntimeFault> {
+) -> Result<Range<usize>, RuntimeFault> {
     let mut r = PlanBytesReader(bytes);
     let count = r.read_list_len()?;
     if let Some(s) = shapes {
@@ -287,9 +285,7 @@ pub(crate) fn decode_plan_bytes_args_to_vm(
         vm.pop_roots(saved);
         return Err(fault);
     }
-    let out: Vec<JsValue> = (0..count).map(|i| vm.root_at(saved + i)).collect();
-    vm.pop_roots(saved);
-    Ok(out)
+    Ok(saved..saved + count)
 }
 
 struct PlanBytesReader<'a>(&'a [u8]);

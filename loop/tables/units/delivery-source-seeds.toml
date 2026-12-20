@@ -7,6 +7,6 @@ daily = true
 platform = "linux"
 package = "exact-delivery"
 
-paths = ["delivery", "trust"]
+paths = ["delivery", "layout/api/tests/support/allocations.rs", "trust"]
 
 reason = "Verify each source mutation against the delivery behavior that should refuse it, including the Linux filesystem cases."

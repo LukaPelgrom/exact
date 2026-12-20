@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { describe, test } from 'bun:test';
 import { assertTierLinks, CEILING, EMBED, games, pageSeams, readPage } from '../pages.mjs';
-import { NIGHTLY, countsTowardRuntimeBudget, refusalSources, selectGame, selectToolchain } from '../build.mjs';
-import { appended } from '../../dev/place.mjs';
+import { NIGHTLY, countsTowardRuntimeBudget, declaredAsset, readSource, stripRingFixture, refusalSources, selectGame, selectToolchain } from '../build.mjs';
+import { appended, localName } from '../../dev/place.mjs';
 import { deviceSeams } from '../device-seams.mjs';
 import { BUILDS as IDENTITY_BUILDS, differences, main as identityMain } from './identity.mjs';
 import { pageBuild } from './page.mjs';
@@ -43,11 +43,44 @@ describe('the build reads every game from its description', () => {
     }
   });
 
+  test('nested page assets keep the same native names as the delivery audit', () => {
+    for (const paths of [posix, win32]) {
+      const root = paths === win32 ? 'C:\\Games\\dist' : '/games/dist';
+      const file = paths.join('web', 'page.mjs');
+      assert.equal(declaredAsset(root, 'web/page.mjs', paths), file);
+      assert.equal(localName(root, paths.join(root, file), paths), file);
+      assert.equal(localName(root, root, paths), '');
+      assert.equal(localName(root, paths.dirname(root), paths), null);
+      for (const name of [null, '', '.', '..', '../outside', 'web/../page.mjs', '/page.mjs', 'web//page.mjs'])
+        assert.equal(declaredAsset(root, name, paths), null, String(name));
+    }
+    assert.equal(localName('C:\\dist', 'D:\\file.mjs', win32), null);
+    assert.equal(declaredAsset('C:\\dist', 'web\\page.mjs', win32), null);
+  });
+
+  test('source markers survive a CRLF checkout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'web-source-'));
+    try {
+      const file = join(dir, 'ring.mjs'), ring = await readFile('gpu/ring/ring.mjs', 'utf8');
+      await writeFile(file, ring.replace(/\r?\n/g, '\r\n'));
+      assert.equal(stripRingFixture(await readSource(file)), stripRingFixture(ring.replaceAll('\r\n', '\n')));
+    } finally {
+      await rm(dir, { recursive: true });
+    }
+  });
+
   test('standalone examples own their source and shared runtime additions count by default', () => {
+    for (const paths of [posix, win32]) {
+      for (const dir of ['examples', 'tests', 'target', 'dist', 'dist-kept']) {
+        const file = paths.join(dir, 'game.rs');
+        assert.equal(countsTowardRuntimeBudget(file, paths), false, file);
+      }
+      assert.equal(countsTowardRuntimeBudget(paths.join('src', 'examples', 'parser.rs'), paths), true);
+    }
     for (const file of ['examples/canvas2d/src/main.rs', 'examples/another/host.mjs', 'examples/canvas2d/offline.test.mjs']) {
       assert.equal(countsTowardRuntimeBudget(file), false, file);
     }
-    for (const file of ['src/devices.rs', 'device-seams.mjs', 'new-runtime/reader.mjs', 'src/examples/parser.rs']) {
+    for (const file of ['src/devices.rs', 'device-seams.mjs', 'new-runtime/reader.mjs']) {
       assert.equal(countsTowardRuntimeBudget(file), true, file);
     }
   });

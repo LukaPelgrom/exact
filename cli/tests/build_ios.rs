@@ -4,6 +4,7 @@
 
 use exact_apple_stamp::host_manifest::{sha256_hex, HostPackManifest, HOST_MANIFEST_REL_PATH};
 use exact_apple_stamp::SdkTarget;
+use exact_toolchain_api::{Target, TARGET};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -35,21 +36,88 @@ fn make_app(dir: &Path) {
     .unwrap();
 }
 
+/// The signer needs space for a load command before the first section and a
+/// trailing `__LINKEDIT` segment for the signature.
+fn macho_segment(
+    name: &[u8],
+    address: u64,
+    offset: u64,
+    filesize: u64,
+    protection: u32,
+    sections: u32,
+) -> Vec<u8> {
+    let mut segment = Vec::new();
+    segment.extend(0x19u32.to_le_bytes());
+    segment.extend((72 + 80 * sections).to_le_bytes());
+    segment.extend(name);
+    segment.resize(segment.len() + 16 - name.len(), 0);
+    segment.extend(address.to_le_bytes());
+    segment.extend(0x4000u64.to_le_bytes());
+    segment.extend(offset.to_le_bytes());
+    segment.extend(filesize.to_le_bytes());
+    segment.extend(7u32.to_le_bytes());
+    segment.extend(protection.to_le_bytes());
+    segment.extend(sections.to_le_bytes());
+    segment.extend(0u32.to_le_bytes());
+    segment
+}
+
+fn host_executable() -> Vec<u8> {
+    const TEXT_OFFSET: usize = 512;
+    const CODE: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+    let code = CODE.len() * 16;
+    let size = TEXT_OFFSET + code;
+    let mut bytes = Vec::new();
+    for value in [0xfeedfacfu32, 0x0100_000c, 0, 2, 2, 224, 0, 0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(macho_segment(
+        b"__TEXT",
+        0x1_0000_0000,
+        0,
+        size as u64,
+        5,
+        1,
+    ));
+    bytes.extend(b"__text");
+    bytes.resize(bytes.len() + 10, 0);
+    bytes.extend(b"__TEXT");
+    bytes.resize(bytes.len() + 10, 0);
+    bytes.extend((0x1_0000_0000u64 + TEXT_OFFSET as u64).to_le_bytes());
+    bytes.extend((code as u64).to_le_bytes());
+    for value in [TEXT_OFFSET as u32, 2, 0, 0, 0x8000_0400, 0, 0, 0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(macho_segment(
+        b"__LINKEDIT",
+        0x1_0000_4000,
+        size as u64,
+        0,
+        1,
+        0,
+    ));
+    bytes.resize(TEXT_OFFSET, 0);
+    for _ in 0..16 {
+        bytes.extend(CODE);
+    }
+    bytes
+}
+
 fn make_host_pack(dir: &Path, sdk: SdkTarget) {
+    let exec_bytes = host_executable();
     let mut manifest = HostPackManifest::default_for(sdk);
     manifest.commit = COMMIT.into();
     let template = &mut manifest.hosts[0];
     let bundle_dir = dir.join(&template.bundle_dir);
     fs::create_dir_all(&bundle_dir).unwrap();
-    let exec_bytes = b"\xcf\xfa\xed\xfecli-test-unsigned-host-binary";
     let exec_path = bundle_dir.join(&template.executable_name);
-    fs::write(&exec_path, exec_bytes).unwrap();
+    fs::write(&exec_path, &exec_bytes).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    template.executable_sha256 = sha256_hex(exec_bytes);
+    template.executable_sha256 = sha256_hex(&exec_bytes);
     template.host_bytes = exec_bytes.len() as u64;
     let path = dir.join(HOST_MANIFEST_REL_PATH);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -64,6 +132,7 @@ fn build_ios_plan_classifies_in_process_without_download_or_checkout() {
         .current_dir(app.path())
         .env_remove("EXACT_TOOLCHAIN_ROOT")
         .env_remove("EXACT_TOOLCHAIN_ORIGIN")
+        .env_remove("EXACT_REMOTE_IOS_HOST")
         .args(["build", "ios", "--plan", "--json"])
         .output()
         .unwrap();
@@ -76,11 +145,12 @@ fn build_ios_plan_classifies_in_process_without_download_or_checkout() {
     assert_eq!(env["verdict"], "pass");
     assert_eq!(env["result"]["flavor"], "development");
     assert_eq!(env["result"]["stampable"], true);
-    if cfg!(windows) {
-        assert!(env["result"]["build_mode"].is_null());
-    } else {
-        assert_eq!(env["result"]["build_mode"], "local-stamp");
-    }
+    assert_eq!(env["result"]["module_link"], false);
+    let mode = match Target::parse(TARGET).unwrap() {
+        Target::LinuxX64 | Target::MacArm64 => serde_json::json!("local-stamp"),
+        Target::LinuxArm64 | Target::WindowsX64 => serde_json::Value::Null,
+    };
+    assert_eq!(env["result"].get("build_mode"), Some(&mode));
     assert_eq!(env["result"]["host"]["host_id"], "dev-device");
     assert_eq!(env["result"]["host"]["engine"], "core");
     assert!(env["result"]["entitlements"]
@@ -118,6 +188,7 @@ fn build_ios_unsigned_emits_pure_stdout_envelope_and_stderr_ndjson_events() {
     let output = Command::new(exact_bin())
         .current_dir(app.path())
         .env("PATH", "")
+        .env("EXACT_IOS_SIGNER", "missing-signer")
         .env_remove("EXACT_TOOLCHAIN_ROOT")
         .env_remove("EXACT_TOOLCHAIN_ORIGIN")
         .args([
@@ -162,26 +233,50 @@ fn build_ios_unsigned_emits_pure_stdout_envelope_and_stderr_ndjson_events() {
     assert_eq!(env["result"]["signed"], false);
     assert_eq!(env["result"]["distributable"], false);
     assert_eq!(env["result"]["flavor"], "development");
-    assert!(Path::new(env["result"]["bundle"].as_str().unwrap()).is_dir());
+    let bundle = Path::new(env["result"]["bundle"].as_str().unwrap());
+    let executable = &HostPackManifest::default_for(SdkTarget::Device).hosts[0].executable_name;
+    assert_eq!(
+        fs::read(bundle.join(executable)).unwrap(),
+        host_executable()
+    );
+    for name in [
+        "entitlements.plist",
+        "product.json",
+        "embedded.mobileprovision",
+    ] {
+        assert!(!bundle.join(name).exists(), "{name}");
+    }
+    let product = fs::read(env["result"]["product_path"].as_str().unwrap()).unwrap();
+    let product: serde_json::Value = serde_json::from_slice(&product).unwrap();
+    assert_eq!(product["signed"], false);
+    let inputs = &product["signing_inputs"];
+    assert_eq!(inputs["nested_code"], serde_json::json!([]));
+    assert!(inputs["entitlements"]
+        .get("keychain-access-groups")
+        .is_none());
     assert!(Path::new(env["result"]["entitlements_path"].as_str().unwrap()).is_file());
     assert!(Path::new(env["result"]["cohort_path"].as_str().unwrap()).is_file());
     assert!(Path::new(env["result"]["build_record_path"].as_str().unwrap()).is_file());
 
-    // stderr MUST carry structured NDJSON build.step start/done events.
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let events = build_events(&output.stderr);
+    assert!(
+        events.len() >= 8,
+        "expected >= 8 start/done build.step events, got {events:?}"
+    );
+    assert!(events.iter().any(|e| e["step"] == "bundle-assembly"
+        && e["phase"] == "done"
+        && e["elapsed_ms"].is_u64()));
+}
+
+fn build_events(stderr: &[u8]) -> Vec<serde_json::Value> {
+    let stderr = std::str::from_utf8(stderr).unwrap();
     let events: Vec<serde_json::Value> = stderr
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("valid NDJSON event on stderr"))
         .collect();
-    assert!(
-        events.len() >= 8,
-        "expected >= 8 start/done build.step events, got {events:?}"
-    );
     assert!(events.iter().all(|e| e["event"] == "build.step"));
-    assert!(events.iter().any(|e| e["step"] == "bundle-assembly"
-        && e["phase"] == "done"
-        && e["elapsed_ms"].is_u64()));
+    events
 }
 
 #[test]
@@ -202,15 +297,15 @@ fn build_ios_release_unsigned_is_always_refused() {
     );
 }
 
-#[test]
-fn release_plan_derives_metadata_without_opening_a_development_pack() {
+fn clipboard_app() -> TempDir {
     let app = TempDir::new().unwrap();
-    make_app(app.path());
-    let manifest = app.path().join("app.json");
-    let mut settings: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    settings["grants"] = serde_json::json!(["clipboard.write"]);
-    fs::write(manifest, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let settings = serde_json::json!({
+        "app": {"name":"Diary", "id":"org.example.diary", "version":"2.3.4", "buildNumber":"17"},
+        "grants": ["clipboard.write"],
+        "protocol_handlers": [{"protocol":"diary","url":"/open?source=%s"}],
+        "host": {"ios": {"associatedDomains":["applinks:example.org"]}}
+    });
+    fs::write(app.path().join("app.json"), settings.to_string()).unwrap();
     fs::write(
         app.path().join("app.contract"),
         r#"component App:
@@ -221,6 +316,43 @@ fn release_plan_derives_metadata_without_opening_a_development_pack() {
 "#,
     )
     .unwrap();
+    app
+}
+
+#[test]
+fn seeded_clipboard_link_requires_the_grant_and_a_supported_plan() {
+    let app = clipboard_app();
+    let plan = |sdk| {
+        let args = format!("build ios --sdk {sdk} --plan");
+        mobile(app.path(), &args, false)["result"].take()
+    };
+    for sdk in ["simulator", "device"] {
+        let result = plan(sdk);
+        assert_eq!(result["stampable"], false);
+        assert_eq!(result["module_link"], true, "{result}");
+        assert_eq!(result["grants"], serde_json::json!(["clipboard.write"]));
+    }
+    let modules = app.path().join("modules");
+    fs::create_dir(&modules).unwrap();
+    assert_eq!(plan("simulator")["module_link"], false);
+    fs::remove_dir(modules).unwrap();
+    let manifest = app.path().join("app.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    settings["grants"] = serde_json::json!([]);
+    fs::write(manifest, settings.to_string()).unwrap();
+    let refused = plan("simulator");
+    assert_eq!(refused["module_link"], false);
+    assert!(refused["native_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reason| reason["kind"] == "clipboard_writer_invalid"));
+}
+
+#[test]
+fn release_plan_derives_metadata_without_opening_a_development_pack() {
+    let app = clipboard_app();
     let plan = |extra: &[&str]| {
         let output = Command::new(exact_bin())
             .current_dir(app.path())
@@ -534,3 +666,267 @@ fn release_stages_an_approved_export_without_signing_or_uploading() {
     assert_eq!(fs::read(dir.path().join("submit/app.ipa")).unwrap(), blob);
     assert_ne!(run(&stage)["verdict"], "pass");
 }
+
+#[test]
+fn seeded_device_requires_external_signing_before_publication() {
+    let app = TempDir::new().unwrap();
+    let pack = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    make_app(app.path());
+    make_host_pack(pack.path(), SdkTarget::Device);
+    for args in [&["--sdk", "device"][..], &[], &["--profile", "app-drop"]] {
+        let output = signed_stamp(app.path(), pack.path(), out.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let finding = &envelope["findings"][0];
+        assert_eq!(output.status.code(), Some(3), "{envelope}");
+        assert_eq!(finding["id"], "build.signing-unavailable");
+        let why = finding["message"].as_str().unwrap();
+        assert!(
+            why.contains("--unsigned") && why.contains("externally"),
+            "{why}"
+        );
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    }
+}
+
+fn signed_stamp(app: &Path, pack: &Path, out: &Path) -> Command {
+    let mut command = Command::new(exact_bin());
+    command
+        .current_dir(app)
+        .env("PATH", "")
+        .env_remove("EXACT_TOOLCHAIN_ROOT")
+        .env_remove("EXACT_TOOLCHAIN_ORIGIN")
+        .env_remove("EXACT_APPLE_TOOLS")
+        .env_remove("EXACT_IOS_SIGNER")
+        .args(["build", "ios", "--json", "--host-pack"])
+        .arg(pack)
+        .arg("--out")
+        .arg(out);
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_host_refuses_a_missing_signer_or_an_unsigned_result() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let app = TempDir::new().unwrap();
+    let pack = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    make_app(app.path());
+    make_host_pack(pack.path(), SdkTarget::Simulator);
+
+    let mut command = signed_stamp(app.path(), pack.path(), out.path());
+    command.args(["--sdk", "simulator"]);
+    let refused = |command: &mut Command, reason: &str| {
+        let output = command.output().unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{envelope}");
+        assert_eq!(envelope["findings"][0]["id"], "build.signing-unavailable");
+        let message = envelope["findings"][0]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    };
+    refused(&mut command, "EXACT_IOS_SIGNER");
+
+    let signer = app.path().join("rcodesign");
+    fs::write(&signer, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(command.env("EXACT_IOS_SIGNER", &signer), "CodeResources");
+    fs::write(
+        &signer,
+        "#!/bin/sh\necho progress\necho 'fixture refused' >&2\nexit 7\n",
+    )
+    .unwrap();
+    refused(&mut command, "fixture refused");
+}
+
+#[cfg(target_os = "linux")]
+fn rcodesign_on_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("EXACT_RCODESIGN_TEST")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("rcodesign"))
+                .find(|candidate| candidate.is_file())
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn signature_info(rcodesign: &Path, executable: &Path) -> String {
+    let info = Command::new(rcodesign)
+        .arg("print-signature-info")
+        .arg(executable)
+        .output()
+        .unwrap();
+    assert!(info.status.success(), "{info:?}");
+    String::from_utf8(info.stdout).unwrap()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_stamped_simulator_bundle_is_signed_without_device_entitlements() {
+    #[cfg(target_os = "linux")]
+    let Some(rcodesign) = rcodesign_on_path() else {
+        eprintln!("skipping signature inspection, set EXACT_RCODESIGN_TEST or install rcodesign");
+        return;
+    };
+    let app = TempDir::new().unwrap();
+    let pack = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    make_app(app.path());
+    make_host_pack(pack.path(), SdkTarget::Simulator);
+    let mut command = signed_stamp(app.path(), pack.path(), out.path());
+    command.args(["--sdk", "simulator"]);
+    #[cfg(target_os = "linux")]
+    command.env("EXACT_IOS_SIGNER", &rcodesign);
+    let signed = command.output().unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
+    assert_eq!(envelope["verdict"], "pass");
+    assert_eq!(envelope["result"]["signed"], true);
+    let bundle = Path::new(envelope["result"]["bundle"].as_str().unwrap());
+    assert!(bundle.join("_CodeSignature/CodeResources").is_file());
+    let events = build_events(&signed.stderr);
+    assert!(events
+        .iter()
+        .any(|e| e["step"] == "signing" && e["phase"] == "done"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(bundle)
+            .output()
+            .unwrap();
+        assert!(verify.status.success(), "{verify:?}");
+        let info = Command::new("/usr/bin/codesign")
+            .args(["-d", "--entitlements", "-", "--xml"])
+            .arg(bundle)
+            .output()
+            .unwrap();
+        assert!(info.status.success(), "{info:?}");
+        let xml = String::from_utf8(info.stdout).unwrap();
+        assert!(!xml.contains("get-task-allow"), "{xml}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let template = &HostPackManifest::default_for(SdkTarget::Simulator).hosts[0];
+        let carrier = pack
+            .path()
+            .join(&template.bundle_dir)
+            .join(&template.executable_name);
+        let unsigned = signature_info(&rcodesign, &carrier);
+        assert!(!unsigned.contains("slot: CodeDirectory"), "{unsigned}");
+        // Ad hoc signatures have no CMS payload. Inspect the signed executable directly.
+        let printed = signature_info(&rcodesign, &bundle.join(&template.executable_name));
+        assert!(printed.contains("slot: CodeDirectory"), "{printed}");
+        assert!(!printed.contains("get-task-allow"), "{printed}");
+    }
+}
+
+#[test]
+fn seeded_device_signing_is_explicit_and_private() {
+    let app = TempDir::new().unwrap();
+    make_app(app.path());
+    for key in ["sign-identity", "provisioning-profile", "device"] {
+        let quoted = format!("--{key} private-value");
+        let args = ["build".into(), "ios".into(), quoted, "--json".into()];
+        let env = exact_cli::run(&args, app.path());
+        assert_eq!(env.exit_code, 2);
+        assert!(!serde_json::to_string(&env)
+            .unwrap()
+            .contains("private-value"));
+    }
+    let pair = "--sign-identity=private-name --provisioning-profile private-path";
+    for flags in [
+        "--unsigned",
+        "--release",
+        "--plan",
+        "--sdk simulator",
+        "--profile app-drop",
+        "--store-input archive",
+        "--expect digest",
+        "--sign-identity private-duplicate",
+        "--unknown",
+    ] {
+        let output = Command::new(exact_bin())
+            .current_dir(app.path())
+            .env_remove("EXACT_TOOLCHAIN_ROOT")
+            .args(["build", "ios", "--json", "--device", "private-phone"])
+            .args(pair.split_whitespace())
+            .args(flags.split_whitespace())
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(
+                !String::from_utf8_lossy(stream).contains("private-"),
+                "{flags}"
+            );
+        }
+        assert_eq!(output.status.code(), Some(2), "{flags}");
+    }
+    for args in [
+        "ios --sign-identity private-name",
+        "ios --provisioning-profile private-path",
+        "ios --device private-phone",
+        "ios --sign-identity - --provisioning-profile private-path",
+        "ios --sign-identity= --provisioning-profile private-path",
+        "linux --provisioning-profile private-path",
+        "android --device private-phone",
+        "macos --release --provisioning-profile private-path",
+    ] {
+        let args = format!("build {args} --json");
+        let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+        let env = exact_cli::run(&args, app.path());
+        assert_eq!(env.exit_code, 2);
+        assert!(!serde_json::to_string(&env).unwrap().contains("private-"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seeded_development_profile_and_keychain() {
+    let app = TempDir::new().unwrap();
+    let pack = TempDir::new().unwrap();
+    make_app(app.path());
+    make_host_pack(pack.path(), SdkTarget::Device);
+    assert!(Command::new("/usr/bin/python3")
+        .args(["-IB", "tests/build_ios/development.py"])
+        .arg(exact_bin())
+        .arg(app.path())
+        .arg(pack.path())
+        .env_remove("EXACT_TOOLCHAIN_ROOT")
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn seeded_signing_inventory_refuses_signed_and_simulator_code() {
+    use exact_toolchain::payload::unsigned_ios_file;
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("binary");
+    for (platform, signature, allowed) in [(2, false, true), (7, false, false), (2, true, false)] {
+        let mut bytes = host_executable();
+        let mut commands = vec![0x32u32, 24, platform, 0, 0, 0];
+        if signature {
+            commands.extend([0x1d, 16, 0, 0]);
+        }
+        bytes[16..20].copy_from_slice(&(3 + u32::from(signature)).to_le_bytes());
+        bytes[20..24].copy_from_slice(&(224 + 4 * commands.len() as u32).to_le_bytes());
+        for (word, value) in bytes[256..].chunks_exact_mut(4).zip(commands) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        fs::write(&file, bytes).unwrap();
+        assert_eq!(unsigned_ios_file(&file, true), allowed);
+        assert!(!unsigned_ios_file(&file, false));
+    }
+}
+
+#[path = "build_ios/data_actor.rs"]
+mod data_actor;

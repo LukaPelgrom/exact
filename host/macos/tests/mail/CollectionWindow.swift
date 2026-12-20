@@ -105,6 +105,11 @@ extension ExactMacAppDelegate {
       precondition(fresh.string == "First line" && fresh.selectedRange() == NSRange())
       paragraph.displayIfNeeded()
       precondition(reader.string == "One mountain" && reader.isSelectable && !reader.isEditable)
+      func destination() -> String? {
+        let link = reader.textStorage?.attribute(.link, at: 4, effectiveRange: nil) as? URL
+        return link?.absoluteString
+      }
+      precondition(destination() == "https://example.org/caf%C3%A9")
       precondition(reader.enabledTextCheckingTypes == 0, "paragraph scheduled text checks")
       precondition(reader.frame == paragraph.bounds && reader.textContainerInset == .zero)
       precondition(!reader.isHorizontallyResizable && !reader.isVerticallyResizable)
@@ -206,6 +211,8 @@ extension ExactMacAppDelegate {
       }
       precondition(host.performAccessiblePress(fade.key))
       wait("appearing badge") { view("badge")?.layer != nil }
+      precondition(destination() == "https://example.org/cafe%CC%81")
+      precondition(reader.selectedRange() == NSRange(location: 4, length: 8))
       guard let badge = view("badge"), let face = badge.layer,
         let remove = host.testIds.first(where: { $0.value == "removeBadge" })
       else { fatalError("missing badge") }
@@ -357,6 +364,8 @@ extension ExactMacAppDelegate {
         view("park") === park && view("lake") === lake && park.frame == target
           && lake.frame == start.insetBy(dx: 15, dy: 10)
       }
+      precondition(destination() == nil)
+      precondition(reader.selectedRange() == NSRange(location: 4, length: 8))
       if reduced {
         precondition(card.animation(forKey: layoutKey) == nil)
       } else {
@@ -415,6 +424,7 @@ extension ExactMacAppDelegate {
       precondition(reader.string == "Two lakes" && reader.selectedRange().length == 0)
       checkGradient(false)
       paragraph.displayIfNeeded()
+      precondition(destination() == nil)
       precondition(reader.string == "Two lakes" && reader.selectedRange().length == 0)
       color.displayIfNeeded()
       if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

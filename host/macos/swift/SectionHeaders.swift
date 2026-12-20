@@ -39,17 +39,23 @@ struct MacHeaderFace: Equatable {
   private var headers: [Header] = []
   private var active: Int?
   fileprivate private(set) var mounted = Set<UInt32>()
+  func reset() {
+    headers.removeAll(keepingCapacity: false)
+    active = nil
+    mounted.removeAll(keepingCapacity: false)
+  }
 
   fileprivate func bind(
-    _ list: SceneScrollView, _ host: SessionView, _ snapshot: Snapshot, _ grid: PixelGrid
+    _ list: SceneScrollView, _ host: SessionView, _ snapshot: Snapshot
   ) {
-    let origin = host.placement(list.nodeId, in: snapshot).2.y
+    let (_, _, point, grid) = host.placement(list.nodeId, in: snapshot)
+    let origin = point.y
     func edge(_ y: CGFloat) -> CGFloat { grid.snap(origin + y) - grid.snap(origin) }
     mounted.removeAll(keepingCapacity: true)
     let paint: ExactScenePaint? = snapshot.row(list.nodeId, .paint)
     let face = MacHeaderFace(
       pinned: true, light: paint?.background_light ?? 0, dark: paint?.background_dark ?? 0)
-    var next: [Header] = []
+    headers.removeAll(keepingCapacity: true)
     for section in snapshot.children(list.nodeId) {
       guard let id = snapshot.firstChild(section), let node = snapshot.node(id),
         MacHeaderFace.pins(node), let box = host.views[id] as? SceneBoxView,
@@ -63,12 +69,12 @@ struct MacHeaderFace: Equatable {
       mounted.insert(id)
       let natural = edge(group.minY + node.frame.minY)
       let local = parent === list.flippedDoc ? natural : natural - parent.frame.minY
-      next.append(
+      headers.append(
         Header(
           view: box, shadows: appOuterShadowCarriers(host, id), natural: natural,
           local: local, travel: max(0, edge(group.maxY) - natural - box.frame.height)))
     }
-    headers = next.sorted { $0.natural < $1.natural }
+    headers.sort { $0.natural < $1.natural }
     active = nil
     position(list)
     for (index, header) in headers.enumerated() where index != active {
@@ -95,9 +101,10 @@ struct MacHeaderFace: Equatable {
 // A row repaint also places its scroll ancestor for extent accounting. Only a
 // change to the list, a section or a current or former header changes the pins.
 @MainActor func applyMacSectionHeaders(
-  _ host: SessionView, _ snapshot: Snapshot, _ placements: [UInt32], _ grid: PixelGrid,
+  _ host: SessionView, _ snapshot: Snapshot, _ placements: [UInt32],
   changed: Set<UInt32>?
 ) {
+  guard !placements.isEmpty else { return }
   var owners = Set<UInt32>()
   for id in placements {
     if let list = host.views[id] as? SceneScrollView {
@@ -107,15 +114,15 @@ struct MacHeaderFace: Equatable {
       continue
     }
     guard let parent = UInt32(exactly: snapshot.parent(id)) else { continue }
+    if owners.contains(parent) { continue }
     if let list = host.views[parent] as? SceneScrollView {
-      // When a section changes lists only the parents may be in the revision.
-      // Its new owner can be receiving its first pinned heading.
+      // A moved section can give a list its first pinned heading.
       if !list.sectionHeaders.mounted.isEmpty
         || snapshot.firstChild(id).flatMap({ snapshot.node($0) }).map(MacHeaderFace.pins) == true
       {
         owners.insert(parent)
       }
-    } else if let owner = UInt32(exactly: snapshot.parent(parent)),
+    } else if let owner = UInt32(exactly: snapshot.parent(parent)), !owners.contains(owner),
       let list = host.views[owner] as? SceneScrollView,
       list.sectionHeaders.mounted.contains(id) || snapshot.node(id).map(MacHeaderFace.pins) == true
     {
@@ -124,6 +131,6 @@ struct MacHeaderFace: Equatable {
   }
   for owner in owners {
     guard let list = host.views[owner] as? SceneScrollView else { continue }
-    list.sectionHeaders.bind(list, host, snapshot, grid)
+    list.sectionHeaders.bind(list, host, snapshot)
   }
 }

@@ -72,10 +72,15 @@ extension ExactMacAppDelegate {
       else { fatalError("missing player or stale clip \(index)") }
       until("ready \(index)") { player.currentItem?.status == .readyToPlay }
       prepareMacVideoSnapshot(view)
-      guard let still = view.layer?.sublayers?.first?.contents,
+      guard let poster = view.layer?.sublayers?.first, let still = poster.contents,
         CFGetTypeID(still as CFTypeRef) == CGImage.typeID
       else {
         fatalError("bundled clip did not decode")
+      }
+      for (layer, gravity) in [(poster, "contentsGravity"), (surface, "videoGravity")] {
+        for key in ["position", "bounds", gravity] {
+          precondition(layer.actions?[key] is NSNull && layer.action(forKey: key) == nil, key)
+        }
       }
       checkEdges(index)
       return (view, player)

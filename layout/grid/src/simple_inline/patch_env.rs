@@ -5,16 +5,19 @@ use crate::geometry::*;
 #[cfg(exact_core_no_std)]
 #[allow(unused_imports)]
 use crate::no_std_prelude::*;
-use crate::simple_inline::support::solve_childless_item;
-use crate::tracks::{unit, Breadth, Track};
+use crate::simple_inline::support::{
+    can_reuse_prebuilt, col_span_area_x, insert_grid_fragment, insert_or_reuse_childless,
+    positioned_item_offset, read_container_frag, record_grid_child_obs, solve_childless_item,
+};
+use crate::tracks::Track;
 use exact_layout::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ItemCell {
-    pub(super) row_start: usize,
-    pub(super) row_end: usize,
-    pub(super) col_start: usize,
-    pub(super) col_end: usize,
+    pub(super) row_start: u16,
+    pub(super) row_end: u16,
+    pub(super) col_start: u8,
+    pub(super) col_end: u8,
 }
 
 #[inline]
@@ -78,6 +81,8 @@ pub(super) fn recover_extent(
 
 pub(super) struct PatchEnv<'a, 'b> {
     pub(super) ctx: &'a StepContext<'b>,
+    pub(super) sp: &'a ConstraintSpace,
+    pub(super) info: &'a NodeInfo<'a>,
     pub(super) s: &'a BoxStyle,
     pub(super) geom: &'a BoxGeometry,
     pub(super) cols: &'a [Track],
@@ -85,15 +90,29 @@ pub(super) struct PatchEnv<'a, 'b> {
     pub(super) pf: FragmentId,
     pub(super) solvers: ItemSolvers,
     pub(super) rec_obs: bool,
+    pub(super) prev_serial: Option<u64>,
+    pub(super) kids: &'a [NodeKey],
+    pub(super) cells: &'a [ItemCell],
+    pub(super) dirty: &'a [usize],
+    pub(super) dirty_flags: &'a [(bool, bool)],
+    pub(super) max_row: usize,
+    pub(super) row_gap: LayoutUnit,
+    pub(super) old_size: LayoutSize,
+    pub(super) old_bl: Baselines,
+    pub(super) old_proof: HeightProof,
+    pub(super) relaxed_block_fixed: bool,
+    pub(super) required_fixed_h: Option<LayoutUnit>,
 }
 
 impl<'a, 'b> PatchEnv<'a, 'b> {
     #[inline]
-    pub(super) fn col_area_x(&self, c0: usize, c1: usize) -> (i64, LayoutUnit) {
-        let cx = self.cols[c0].start;
-        let last = &self.cols[c1 - 1];
-        let cw = unit(last.start - cx + i64::from(last.base.raw()));
-        (cx + i64::from(self.geom.start[0].raw()), cw)
+    pub(super) fn col_area_x(&self, cell: ItemCell) -> (i64, LayoutUnit) {
+        col_span_area_x(
+            self.cols,
+            self.geom.start[0],
+            usize::from(cell.col_start),
+            usize::from(cell.col_end),
+        )
     }
 
     pub(super) fn item_eligible(&self, ch: NodeKey, cinfo: &NodeInfo<'_>) -> Option<(bool, bool)> {
@@ -110,24 +129,7 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
     ) -> Option<(LayoutPoint, i64)> {
         let fgeo =
             ItemGeometry::new((self.geom, self.s), (cs, is_leaf), area, false, self.calc).ok()?;
-        let ox = fgeo.offset(0, sz.width);
-        let oy = fgeo.offset(1, sz.height);
-        let mut offset = LayoutPoint {
-            x: unit(ox),
-            y: unit(oy),
-        };
-        if cs.position == Position::Relative && cs.inset != [LengthValue::Auto; 4] {
-            let delta =
-                relative_offset(cs.inset, fgeo.size.map(Some), Writing::default(), self.calc)
-                    .ok()?;
-            offset.x = offset.x + delta.x;
-            offset.y = offset.y + delta.y;
-        }
-        Some((offset, oy))
-    }
-
-    pub(super) fn recover_col_w(&self, ch: NodeKey, sp: &ConstraintSpace) -> Option<LayoutUnit> {
-        recover_extent(self.ctx.tree, self.s, self.calc, ch, sp, 0, None)
+        positioned_item_offset(&fgeo, cs, sz, self.calc)
     }
 
     pub(super) fn recover_row_h(
@@ -139,36 +141,22 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
         recover_extent(self.ctx.tree, self.s, self.calc, ch, sp, 1, Some(col_w))
     }
 
-    pub(super) fn recover_row_y(
-        &self,
-        cs: &BoxStyle,
-        is_leaf: bool,
-        col_w: LayoutUnit,
-        row_h: LayoutUnit,
-        old_p: PlacedChild,
-        old_sz: LayoutSize,
-    ) -> Option<i64> {
-        let (zero_off, _) = self.expected_offset(cs, is_leaf, [(0, col_w), (0, row_h)], old_sz)?;
-        Some(i64::from(old_p.offset.y.raw()) - i64::from(zero_off.y.raw()))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn measure_natural_height(
         &self,
-        ch: NodeKey,
+        idx: usize,
         cinfo: &NodeInfo<'_>,
-        has_kids: bool,
-        is_leaf: bool,
-        area_x: i64,
-        col_w: LayoutUnit,
+        (has_kids, is_leaf): (bool, bool),
         old_frag: FragmentId,
         cold: &mut ColdContext<'_>,
         budget: &mut Budget,
     ) -> Option<(LayoutUnit, Option<(FragmentId, ConstraintSpace, u64)>)> {
+        let ch = self.kids[idx];
         let cs = cinfo.style;
         if !self.geom.natural_height_suffices(cs, self.calc) {
             return None;
         }
+        let (area_x, col_w) = self.col_area_x(self.cells[idx]);
         let mut mgeo = ItemGeometry::new(
             (self.geom, self.s),
             (cs, is_leaf),
@@ -211,11 +199,9 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
     pub(super) fn finalize_item(
         &self,
         idx: usize,
-        ch: NodeKey,
         cinfo: &NodeInfo<'_>,
-        has_kids: bool,
-        is_leaf: bool,
-        area: [(i64, LayoutUnit); 2],
+        (has_kids, is_leaf): (bool, bool),
+        row_area: (i64, LayoutUnit),
         old_frag: FragmentId,
         prebuilt: Option<(FragmentId, ConstraintSpace, u64)>,
         cold: &mut ColdContext<'_>,
@@ -229,7 +215,9 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
         u64,
         bool,
     )> {
+        let ch = self.kids[idx];
         let cs = cinfo.style;
+        let area = [self.col_area_x(self.cells[idx]), row_area];
         let mut fgeo =
             ItemGeometry::new((self.geom, self.s), (cs, is_leaf), area, false, self.calc).ok()?;
         let arena = self.ctx.arena;
@@ -243,14 +231,18 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
             let mut reused_pb = None;
             if let Some((pid, pspace, prun)) = prebuilt {
                 let p_h = arena.with(pid, |f| f.size.height);
-                let ok = row_basis_independent(cinfo.deps)
-                    && pspace.percent_basis[0] == fgeo.space.percent_basis[0]
-                    && pspace.available[0] == fgeo.space.available[0]
-                    && pspace.fixed[0] == fgeo.space.fixed[0]
-                    && (fgeo.space.fixed[1].is_none()
-                        || (natural_grid_item(self.ctx.tree, ch, cs)
-                            && fgeo.space.fixed[1].is_some_and(|(th, d)| d.0 && th == p_h)));
-                if ok {
+                if can_reuse_prebuilt(
+                    self.ctx.tree,
+                    ch,
+                    cinfo,
+                    (
+                        pspace.available[0],
+                        pspace.fixed[0],
+                        pspace.percent_basis[0],
+                    ),
+                    &fgeo.space,
+                    p_h,
+                ) {
                     reused_pb = Some((pid, prun));
                 } else {
                     arena.release(pid);
@@ -269,16 +261,8 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
                     budget,
                 )?
             };
-            let (sz, ov, bl, pr, oof_empty) = arena.with(cid, |f| {
-                (
-                    f.size,
-                    f.overflow_for_parent(cs),
-                    f.baselines,
-                    f.proof,
-                    f.out_of_flow.is_empty(),
-                )
-            });
-            if !oof_empty || pr == HeightProof::Unproved {
+            let (sz, ov, bl, pr) = read_container_frag(arena, cid, cs)?;
+            if pr == HeightProof::Unproved {
                 arena.release(cid);
                 return None;
             }
@@ -287,120 +271,127 @@ impl<'a, 'b> PatchEnv<'a, 'b> {
             if let Some((pid, _, _)) = prebuilt {
                 arena.release(pid);
             }
-            let (w, h, pad, bl, pr) =
+            let solved =
                 solve_childless_item(self.ctx.tree, ch, cs, &mut fgeo, is_leaf, cold.leaf_memos)?;
-            if pr == HeightProof::Unproved {
+            if solved.4 == HeightProof::Unproved {
                 return None;
             }
-            let bls = Baselines {
-                first: bl,
-                last: bl,
-            };
-            let sz = LayoutSize {
-                width: w,
-                height: h,
-            };
-            let reused = if cold.has_patched(ch) {
-                None
-            } else {
-                arena.reuse_child_if_matches(
-                    self.pf,
-                    idx,
-                    ch,
-                    cinfo.epoch,
-                    &fgeo.space,
-                    cinfo.deps,
-                    cinfo.hints,
-                )
-            };
-            let (cid, crun, reused_p) = if let Some(id) = reused {
-                (id, 0, true)
-            } else {
-                let crun = if self.rec_obs { cold.alloc_serial() } else { 0 };
-                let id = arena.insert_leaf_in_space(
-                    &fgeo.space,
-                    cinfo.deps,
-                    cinfo.hints,
-                    cinfo.epoch,
-                    ch,
-                    sz,
-                    pad,
-                    cs.border,
-                    bls,
-                    (!is_leaf && cs.display == Display::Block).then_some(LayoutUnit::ZERO),
-                    pr,
-                );
-                (id, crun, false)
-            };
-            (
-                cid,
-                sz,
-                LayoutRect {
-                    width: w,
-                    height: h,
-                    ..Default::default()
-                },
-                bls,
-                crun,
-                reused_p,
+            insert_or_reuse_childless(
+                arena,
+                cold,
+                Some((self.pf, idx)),
+                (ch, cinfo, is_leaf),
+                &fgeo.space,
+                solved,
+                self.rec_obs,
             )
         };
 
-        let ox = fgeo.offset(0, f_size.width);
-        let oy = fgeo.offset(1, f_size.height);
-        let mut offset = LayoutPoint {
-            x: unit(ox),
-            y: unit(oy),
+        let Some((offset, _)) = positioned_item_offset(&fgeo, cs, f_size, self.calc) else {
+            arena.release(cid);
+            return None;
         };
-        if cs.position == Position::Relative && cs.inset != [LengthValue::Auto; 4] {
-            let Ok(delta) =
-                relative_offset(cs.inset, fgeo.size.map(Some), Writing::default(), self.calc)
-            else {
-                arena.release(cid);
-                return None;
-            };
-            offset.x = offset.x + delta.x;
-            offset.y = offset.y + delta.y;
-        }
         Some((cid, f_size, f_ov, f_bls, offset, child_run, reused_prev))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_child_obs(
+    pub(super) fn recover_cell_row(
         &self,
-        cold: &mut ColdContext<'_>,
-        prev_serial: Option<u64>,
+        jp: PlacedChild,
         ch: NodeKey,
-        display: Display,
         cell: ItemCell,
+    ) -> Option<(LayoutUnit, Option<i64>)> {
+        let (sp_id, sz) = self.ctx.arena.with(jp.fragment, |f| (f.key.0, f.size));
+        let sp = self.ctx.arena.space(sp_id);
+        let (_, cw) = self.col_area_x(cell);
+        let rh = self.recover_row_h(ch, &sp, cw)?;
+        let info = self.ctx.tree.node_info(ch);
+        let is_leaf = info.children.is_empty() && info.has_leaf;
+        let ry = self
+            .expected_offset(info.style, is_leaf, [(0, cw), (0, rh)], sz)
+            .map(|(zero_off, _)| i64::from(jp.offset.y.raw()) - i64::from(zero_off.y.raw()));
+        Some((rh, ry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_child(
+        &self,
+        list: &mut ChildList,
+        idx: usize,
+        display: Display,
         row_auto: bool,
         cid: FragmentId,
+        offset: LayoutPoint,
         child_run: u64,
         reused_prev: bool,
+        cold: &mut ColdContext<'_>,
     ) {
-        if let Some(pser) = prev_serial {
-            if !reused_prev {
-                let sp_id = self.ctx.arena.with(cid, |f| f.key.0);
-                let final_sp = self.ctx.arena.space(sp_id);
-                let col_auto = (cell.col_start..cell.col_end).any(|c| {
-                    self.cols[c].min == Breadth::Auto || self.cols[c].max == Breadth::Auto
-                });
-                let ineligible = (col_auto && final_sp.fixed[0].is_some())
-                    || (row_auto && final_sp.fixed[1].is_some());
-                cold.record_obs(ColdObs {
-                    parent: self.ctx.node,
-                    parent_solver: Solver::Grid,
-                    parent_run: pser,
-                    child: ch,
-                    child_solver: display.child_solver(),
-                    child_run: (child_run != 0).then_some(child_run),
-                    fragment: cid,
-                    space: sp_id,
-                    ineligible,
-                    measure_unconstrained_block: false,
-                    intrinsic_sizes: None,
-                });
-            }
+        let arena = self.ctx.arena;
+        if let Some(pser) = self.prev_serial.filter(|_| !reused_prev) {
+            let cell = self.cells[idx];
+            record_grid_child_obs(
+                arena,
+                cold,
+                (self.ctx.node, pser),
+                (self.kids[idx], display),
+                self.cols,
+                (
+                    usize::from(cell.col_start),
+                    usize::from(cell.col_end),
+                    row_auto,
+                ),
+                (cid, child_run),
+            );
         }
+        list.replace(
+            arena,
+            idx,
+            PlacedChild {
+                offset,
+                fragment: cid,
+            },
+        );
+        arena.release(cid);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_fragment(
+        &self,
+        size: LayoutSize,
+        children: ChildList,
+        baselines: Baselines,
+        height_changed: bool,
+        touched: u32,
+        cold: &mut ColdContext<'_>,
+        budget: &mut Budget,
+    ) -> FragmentId {
+        let proof = match (
+            self.relaxed_block_fixed,
+            self.required_fixed_h,
+            height_changed,
+        ) {
+            (true, Some(_), _) => HeightProof::Definite,
+            (true, None, _) | (false, _, true) => HeightProof::Measured,
+            (false, _, false) => self.old_proof,
+        };
+        budget.charge(touched.saturating_mul(3).saturating_add(3));
+        let frag = Fragment {
+            node: self.ctx.node,
+            key: self.ctx.key.unwrap_or_default(),
+            size,
+            children,
+            baselines,
+            padding: self.geom.padding,
+            border: self.s.border,
+            overflow: border_box(size),
+            scroll: None,
+            proof,
+            provisional: self.ctx.provisional,
+            ..Default::default()
+        };
+        let id = insert_grid_fragment(self.ctx, self.sp, self.info, frag);
+        if let Some(pser) = self.prev_serial {
+            cold.set_last_serial(pser);
+        }
+        id
     }
 }

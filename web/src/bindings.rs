@@ -4,6 +4,7 @@ use exact_plan::{ArmsId, BindingsId, Code, NodesId, Opcode};
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "binding-constants.rs"]
 mod constants;
+pub(crate) use constants::ConstantScope;
 #[path = "binding-members.rs"]
 mod members;
 #[path = "binding-stops.rs"]
@@ -119,36 +120,7 @@ pub(crate) fn dead_length_arms<'a>(plan: &'a Plan<'_>) -> &'a BTreeSet<ArmsId> {
 
 pub(crate) fn dead_length_site(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
     let dead = dead_length_arms(plan);
-    if dead.is_empty() {
-        return false;
-    }
-    let (mut parent, mut arm) = (node.parent, node.arm);
-    loop {
-        if let Some(id) = parent {
-            let parent_node = plan.node(id);
-            (parent, arm) = (parent_node.parent, parent_node.arm);
-        } else if let Some(id) = arm {
-            if dead.contains(&id) {
-                return true;
-            }
-            let region = plan.region(plan.arm(id).region);
-            (parent, arm) = (region.parent, region.arm);
-        } else {
-            return false;
-        }
-    }
-}
-
-pub(crate) fn containing_node(
-    plan: &Plan,
-    mut parent: Option<NodesId>,
-    mut arm: Option<ArmsId>,
-) -> Option<NodesId> {
-    while parent.is_none() {
-        let region = plan.region(plan.arm(arm?).region);
-        (parent, arm) = (region.parent, region.arm);
-    }
-    parent
+    !dead.is_empty() && plan.arm_path(node.arm).any(|(arm, _)| dead.contains(&arm))
 }
 
 pub(crate) fn reachable_length(plan: &Plan) -> bool {
@@ -159,7 +131,7 @@ pub(crate) fn reachable_length(plan: &Plan) -> bool {
             .any(|id| live_length(plan, &plan.binding(id)))
             && !dead_length_site(plan, &node)
             && std::iter::successors(Some(node), |node| {
-                containing_node(plan, node.parent, node.arm).map(|id| plan.node(id))
+                crate::mode::parent(plan, node).map(|id| plan.node(id))
             })
             .all(|node| node.node_type != NodeType::Head as u8)
     })
@@ -493,15 +465,7 @@ fn version_inputs(
                         format!("s{index}")
                     }
                 }
-                Opcode::LoadResource => crate::derive::resource_input(plan, id),
-                Opcode::PendingResource => format!("resources[{id}].pending"),
-                Opcode::FailedResource => format!("resources[{id}].failed"),
-                Opcode::FailureResource => format!("resources[{id}].failure"),
-                Opcode::PendingMutation => format!("mutations[{id}].pending"),
-                Opcode::FailedMutation | Opcode::FailureMutation => {
-                    format!("mutations[{id}].failure")
-                }
-                op => match crate::expr::page_read(plan, op, id) {
+                op => match crate::derive::request_input(plan, op, id) {
                     Some(value) => value,
                     None => continue,
                 },
@@ -721,7 +685,8 @@ pub(crate) fn row_plan(
 
 fn visit_visibility(plan: &Plan, site: NodesId, scope: &Scope) -> Option<String> {
     let router = plan.router?;
-    if !scope.instances
+    if !scope.flat
+        || !scope.instances
         || !crate::routes::split::pane(plan, site.0 as usize)
         || crate::routes::split::selected(plan)
         || (!plan.routes.iter().any(|route| route.parent.is_some())
@@ -975,55 +940,82 @@ pub(crate) fn rollback(source: &str, cold: bool) -> Result<String, String> {
     crate::active::events::replace_once(source, anchor, &format!("{anchor}cacheRefuse();"))
 }
 
-pub(crate) fn cache_turn(plan: &Plan, source: &str, instances: bool) -> Result<String, String> {
-    let journal = plan.facts.covered_regions.get();
-    // A staged dialog takes reentry before the cache or scope can change.
-    let scope = instances
-        && plan.facts.cold_region.is_none()
-        && (journal || plan.facts.binding_graph.get());
+pub(crate) fn cache_turn(
+    plan: &Plan,
+    source: &str,
+    instances: bool,
+    data_module: bool,
+) -> Result<String, String> {
+    let route_blur = plan.facts.route_blur.get();
+    let journal = plan.facts.cache_journal.get();
+    // A journal defers other input from the start of preparation. Without one,
+    // only publication needs the guard for the departing field.
+    let mut entry = match (journal, route_blur) {
+        (true, _) => "if(cacheUndo){queueMicrotask(()=>turn(body));return;}",
+        (false, true) => "if(publishing&&!routeBlur.enter){queueMicrotask(()=>turn(body));return;}routeBlur.enter=false;",
+        (false, false) => "",
+    }.to_owned();
+    if plan.facts.blur_redirects() {
+        let turn = crate::routes::split_hooks(include_str!("route-turn-entry.js"), data_module);
+        entry.extend(turn.lines().map(str::trim));
+    }
+    if instances && plan.facts.cold_region.is_none() && (journal || plan.facts.binding_graph.get())
+    {
+        entry.push_str("routeSeen=scopeNew();");
+    }
+    // The enclosing history write can still refuse an accepted blur.
+    let accept = match (journal, route_blur) {
+        (true, true) => "if(!routeBlur.undo)cacheUndo=null;",
+        (true, false) => "cacheUndo=null;",
+        (false, _) => "",
+    };
+    let begin = if journal { "cacheUndo=[];" } else { "" };
     hooks(
         source,
         &[
-            (
-                "/*cache.entry*/",
-                &format!(
-                    "{}{}",
-                    cache_reentry(plan),
-                    if scope { "routeSeen=scopeNew();" } else { "" },
-                ),
-            ),
-            (
-                "/*cache.begin*/",
-                if journal { "cacheUndo=[];" } else { "" },
-            ),
-            (
-                "/*cache.accept*/",
-                if journal { "cacheUndo=null;" } else { "" },
-            ),
+            ("/*cache.entry*/", &entry),
+            ("/*cache.begin*/", begin),
+            ("/*cache.accept*/", accept),
         ],
     )
 }
 
-fn cache_reentry(plan: &Plan) -> &'static str {
-    // A platform notification can synchronously submit input during preparation.
-    // Run that input against the settled view, with its own rollback boundary.
-    if plan.facts.covered_regions.get() {
-        "if(cacheUndo){queueMicrotask(()=>turn(body));return;}"
-    } else {
-        ""
-    }
-}
-
 pub(crate) fn cache_declarations(plan: &Plan) -> &'static str {
-    if plan.facts.covered_regions.get() {
+    if plan.facts.cache_journal.get() {
         "const bindingCache=cacheTrack(new Map()),regionCache=cacheTrack(new Map());"
     } else {
         "const bindingCache=new Map(),regionCache=new Map();"
     }
 }
 
-pub(crate) fn cache_runtime(plan: &Plan, runtime: String) -> Result<String, String> {
-    if !plan.facts.covered_regions.get() {
+pub(crate) fn field_runtime(plan: &Plan, scopes: bool) -> String {
+    use crate::routes::select_template;
+    let source = select_template(include_str!("binding-journal.js"), "scopes", scopes);
+    let source = select_template(&source, "leaves", crate::leaf_updates::enabled(plan));
+    let source = select_template(&source, "journal", plan.facts.cache_journal.get());
+    select_template(&source, "commit-blur", plan.facts.route_blur.get())
+}
+
+pub(crate) fn cache_runtime(
+    plan: &Plan,
+    mut runtime: String,
+    shared: bool,
+    scopes: bool,
+) -> Result<String, String> {
+    // A deferred view can supply the caller. Leaf updates also wire the region store.
+    if !plan.facts.covered_regions.get()
+        && !shared
+        && !plan.facts.development
+        && !crate::leaf_updates::enabled(plan)
+    {
+        if let Some(start) = runtime.find("\nfunction region(") {
+            let length = runtime[start..]
+                .find("\nfunction cacheRefuse(")
+                .ok_or("Expected cache rollback after region")?;
+            runtime.replace_range(start..start + length, "");
+        }
+    }
+    if !plan.facts.cache_journal.get() {
         return Ok(runtime);
     }
     let runtime = hooks(
@@ -1040,7 +1032,8 @@ pub(crate) fn cache_runtime(plan: &Plan, runtime: String) -> Result<String, Stri
         ],
     )?;
     // Preparation may replace cache records still owned by the accepted view.
-    Ok(format!("{}{runtime}", include_str!("binding-journal.js")))
+    let journal = field_runtime(plan, scopes);
+    Ok(format!("{journal}{runtime}"))
 }
 pub(crate) fn dom(
     source: &str,
@@ -1186,7 +1179,7 @@ const SCOPE_COMMIT_HOOKS: &[(&str, &str)] = &[
         "routeLocals=saved.instances;bindingVersions=saved.bindingVersions;",
     ),
 ];
-fn hooks(source: &str, rows: &[(&str, &str)]) -> Result<String, String> {
+pub(crate) fn hooks(source: &str, rows: &[(&str, &str)]) -> Result<String, String> {
     let mut source = source.to_owned();
     for (from, to) in rows {
         source = crate::active::events::replace_once(&source, from, to)?;
@@ -1315,14 +1308,38 @@ fn scope_header(plan: &Plan, locals: bool) -> Result<String, String> {
     } else {
         String::new()
     };
-    let retire = crate::active::events::replace_once(retire, "/*scope.entry.retired*/", &forget)?;
+    // Visiting each prepared scope includes keys created and dropped in the same turn.
+    let walk = if plan.facts.cache_journal.get() && plan.facts.route_blur.get() {
+        "for(const scope of cacheUndo?.via||[]){walk(old,scope);old=scope}walk(old,next);"
+    } else {
+        "walk(old,next);"
+    };
+    let retire = hooks(
+        retire,
+        &[
+            ("/*scope.entry.retired*/", &forget),
+            ("walk(old,next);", walk),
+        ],
+    )?;
     Ok(format!("{}{retire}", include_str!("binding-scopes.js")))
 }
-pub(crate) fn scope_wire(script: &str, commit: &str, snapshot: bool) -> Result<String, String> {
-    if snapshot {
+pub(crate) fn scope_wire(
+    plan: &Plan,
+    script: &str,
+    commit: &str,
+    snapshot: bool,
+) -> Result<String, String> {
+    let hook = crate::active::events::replace_once;
+    let source = if snapshot {
         hooks(script, SCOPE_COMMIT_HOOKS)
     } else {
-        crate::active::events::replace_once(script, commit, &format!("{commit}{RETIRE}"))
+        hook(script, commit, &format!("{commit}{RETIRE}"))
+    }?;
+    if plan.facts.cache_journal.get() && plan.facts.route_blur.get() {
+        // Only the outer commit can retire the previously accepted scope.
+        hook(&source, RETIRE, &format!("if(!routeBlur.undo){{{RETIRE}}}"))
+    } else {
+        Ok(source)
     }
 }
 

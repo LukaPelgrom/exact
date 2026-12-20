@@ -71,20 +71,29 @@ impl OptU {
     }
 }
 
-const FLAG_STRETCH: u8 = 1 << 0;
-const FLAG_BASIS_DEFINITE: u8 = 1 << 1;
-const FLAG_IS_LEAF: u8 = 1 << 2;
-const FLAG_IS_CONTAINER: u8 = 1 << 3;
-const FLAG_MEASURED_UNCONSTRAINED: u8 = 1 << 4;
-const FLAG_MEASURED_CONSTRAINED: u8 = 1 << 5;
-const FLAG_HAS_RATIO: u8 = 1 << 6;
-const FLAG_NEEDS_AUTO_MIN: u8 = 1 << 7;
-const OBS_CONTENT_MAIN: u8 = 1 << 0;
-const OBS_REUSED_PREV: u8 = 1 << 1;
-const OBS_HAS_REL_INSET: u8 = 1 << 2;
+macro_rules! item_flag {
+    ($field:ident, $bit:literal, $get:ident, $set:ident) => {
+        #[inline(always)]
+        pub(super) fn $get(&self) -> bool {
+            self.$field & (1 << $bit) != 0
+        }
+
+        #[inline(always)]
+        pub(super) fn $set(&mut self, on: bool) {
+            let mask = 1 << $bit;
+            if on {
+                self.$field |= mask;
+            } else {
+                self.$field &= !mask;
+            }
+        }
+    };
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SimpleItem {
+    pub(super) obs_serial: u64,
+    pub(super) through: f64,
     pub(super) node: NodeKey,
     pub(super) padding: LayoutSides,
     pub(super) border: LayoutSides,
@@ -93,18 +102,8 @@ pub(super) struct SimpleItem {
     pub(super) min: [U; 2],
     pub(super) max: [OptU; 2],
     pub(super) size: [OptU; 2],
-    pub(super) align: AlignItems,
-    pub(super) child_display: Display,
-    pub(super) prebuilt_proof: HeightProof,
-    pub(super) flags: u8,
-    pub(super) auto_margin: u8,
-    pub(super) viol_sign: i8,
-    pub(super) frozen: bool,
-    pub(super) obs_flags: u8,
-    pub(super) obs_serial: u64,
     pub(super) grow: f32,
     pub(super) shrink: f32,
-    pub(super) through: f64,
     pub(super) base: U,
     pub(super) min_content_main: U,
     pub(super) hypothetical: U,
@@ -113,50 +112,47 @@ pub(super) struct SimpleItem {
     pub(super) cross_used: U,
     pub(super) prebuilt_size: [U; 2],
     pub(super) prebuilt_overflow: LayoutRect,
-    pub(super) prebuilt_baselines: Baselines,
+    // A leaf replaces its natural first baseline during cross sizing. Containers
+    // keep both fragment baselines. Negative margins can take either to U::MIN.
+    pub(super) baselines: Baselines,
     pub(super) nat_min_w: U,
     pub(super) nat_w: U,
     pub(super) nat_h: U,
     pub(super) nat_block_cap: OptU,
-    pub(super) nat_baseline: Option<U>,
-    pub(super) baseline: Option<U>,
+    pub(super) align: AlignItems,
+    pub(super) child_display: Display,
+    pub(super) prebuilt_proof: HeightProof,
+    pub(super) flags: u8,
+    pub(super) auto_margin: u8,
+    pub(super) viol_sign: i8,
+    pub(super) frozen: bool,
+    pub(super) obs_flags: u8,
 }
+
+const ZERO_SIDES: LayoutSides = LayoutSides {
+    top: ZERO,
+    right: ZERO,
+    bottom: ZERO,
+    left: ZERO,
+};
 
 impl SimpleItem {
     pub(super) const EMPTY: Self = Self {
+        obs_serial: 0,
+        through: 0.,
         node: NodeKey {
             index: 0,
             generation: 0,
         },
-        padding: LayoutSides {
-            top: ZERO,
-            right: ZERO,
-            bottom: ZERO,
-            left: ZERO,
-        },
-        border: LayoutSides {
-            top: ZERO,
-            right: ZERO,
-            bottom: ZERO,
-            left: ZERO,
-        },
+        padding: ZERO_SIDES,
+        border: ZERO_SIDES,
         edges: [ZERO; 2],
         margin: [ZERO; 4],
         min: [ZERO; 2],
         max: [OptU::NONE; 2],
         size: [OptU::NONE; 2],
-        align: AlignItems::Stretch,
-        child_display: Display::Flex,
-        prebuilt_proof: HeightProof::Measured,
-        flags: 0,
-        auto_margin: 0,
-        viol_sign: 0,
-        frozen: false,
-        obs_flags: 0,
-        obs_serial: 0,
         grow: 0.,
         shrink: 1.,
-        through: 0.,
         base: ZERO,
         min_content_main: ZERO,
         hypothetical: ZERO,
@@ -170,7 +166,7 @@ impl SimpleItem {
             width: ZERO,
             height: ZERO,
         },
-        prebuilt_baselines: Baselines {
+        baselines: Baselines {
             first: None,
             last: None,
         },
@@ -178,119 +174,27 @@ impl SimpleItem {
         nat_w: ZERO,
         nat_h: ZERO,
         nat_block_cap: OptU::NONE,
-        nat_baseline: None,
-        baseline: None,
+        align: AlignItems::Stretch,
+        child_display: Display::Flex,
+        prebuilt_proof: HeightProof::Measured,
+        flags: 0,
+        auto_margin: 0,
+        viol_sign: 0,
+        frozen: false,
+        obs_flags: 0,
     };
 
-    #[inline(always)]
-    pub(super) fn set_flag(&mut self, bit: u8, on: bool) {
-        if on {
-            self.flags |= bit;
-        } else {
-            self.flags &= !bit;
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn stretch(&self) -> bool {
-        (self.flags & FLAG_STRETCH) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_stretch(&mut self, on: bool) {
-        self.set_flag(FLAG_STRETCH, on);
-    }
-    #[inline(always)]
-    pub(super) fn basis_definite(&self) -> bool {
-        (self.flags & FLAG_BASIS_DEFINITE) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_basis_definite(&mut self, on: bool) {
-        self.set_flag(FLAG_BASIS_DEFINITE, on);
-    }
-    #[inline(always)]
-    pub(super) fn is_leaf(&self) -> bool {
-        (self.flags & FLAG_IS_LEAF) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_is_leaf(&mut self, on: bool) {
-        self.set_flag(FLAG_IS_LEAF, on);
-    }
-    #[inline(always)]
-    pub(super) fn is_container(&self) -> bool {
-        (self.flags & FLAG_IS_CONTAINER) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_is_container(&mut self, on: bool) {
-        self.set_flag(FLAG_IS_CONTAINER, on);
-    }
-    #[inline(always)]
-    pub(super) fn measured_unconstrained(&self) -> bool {
-        (self.flags & FLAG_MEASURED_UNCONSTRAINED) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_measured_unconstrained(&mut self, on: bool) {
-        self.set_flag(FLAG_MEASURED_UNCONSTRAINED, on);
-    }
-    #[inline(always)]
-    pub(super) fn measured_constrained(&self) -> bool {
-        (self.flags & FLAG_MEASURED_CONSTRAINED) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_measured_constrained(&mut self, on: bool) {
-        self.set_flag(FLAG_MEASURED_CONSTRAINED, on);
-    }
-    #[inline(always)]
-    pub(super) fn has_ratio(&self) -> bool {
-        (self.flags & FLAG_HAS_RATIO) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_has_ratio(&mut self, on: bool) {
-        self.set_flag(FLAG_HAS_RATIO, on);
-    }
-    #[inline(always)]
-    pub(super) fn needs_auto_min(&self) -> bool {
-        (self.flags & FLAG_NEEDS_AUTO_MIN) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_needs_auto_min(&mut self, on: bool) {
-        self.set_flag(FLAG_NEEDS_AUTO_MIN, on);
-    }
-    #[inline(always)]
-    pub(super) fn obs_content_main(&self) -> bool {
-        (self.obs_flags & OBS_CONTENT_MAIN) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_obs_content_main(&mut self, on: bool) {
-        if on {
-            self.obs_flags |= OBS_CONTENT_MAIN;
-        } else {
-            self.obs_flags &= !OBS_CONTENT_MAIN;
-        }
-    }
-    #[inline(always)]
-    pub(super) fn obs_reused_prev(&self) -> bool {
-        (self.obs_flags & OBS_REUSED_PREV) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_obs_reused_prev(&mut self, on: bool) {
-        if on {
-            self.obs_flags |= OBS_REUSED_PREV;
-        } else {
-            self.obs_flags &= !OBS_REUSED_PREV;
-        }
-    }
-    #[inline(always)]
-    pub(super) fn has_rel_inset(&self) -> bool {
-        (self.obs_flags & OBS_HAS_REL_INSET) != 0
-    }
-    #[inline(always)]
-    pub(super) fn set_has_rel_inset(&mut self, on: bool) {
-        if on {
-            self.obs_flags |= OBS_HAS_REL_INSET;
-        } else {
-            self.obs_flags &= !OBS_HAS_REL_INSET;
-        }
-    }
+    item_flag!(flags, 0, stretch, set_stretch);
+    item_flag!(flags, 1, basis_definite, set_basis_definite);
+    item_flag!(flags, 2, is_leaf, set_is_leaf);
+    item_flag!(flags, 3, is_container, set_is_container);
+    item_flag!(flags, 4, measured_unconstrained, set_measured_unconstrained);
+    item_flag!(flags, 5, measured_constrained, set_measured_constrained);
+    item_flag!(flags, 6, has_ratio, set_has_ratio);
+    item_flag!(flags, 7, needs_auto_min, set_needs_auto_min);
+    item_flag!(obs_flags, 0, obs_content_main, set_obs_content_main);
+    item_flag!(obs_flags, 1, obs_reused_prev, set_obs_reused_prev);
+    item_flag!(obs_flags, 2, has_rel_inset, set_has_rel_inset);
 
     #[inline(always)]
     pub(super) fn clamp(&self, axis: usize, border: U) -> U {
@@ -493,27 +397,41 @@ pub(super) fn ratio_transfer(
 pub(super) struct PrebuiltGuard<'a> {
     pub(super) arena: &'a FragmentArena,
     pub(super) ids: &'a mut [Option<FragmentId>],
+    held: usize,
 }
 
 impl<'a> PrebuiltGuard<'a> {
     #[inline]
     pub(super) fn new(arena: &'a FragmentArena, ids: &'a mut [Option<FragmentId>]) -> Self {
-        Self { arena, ids }
+        Self {
+            arena,
+            ids,
+            held: 0,
+        }
     }
     #[inline]
     pub(super) fn set(&mut self, idx: usize, id: FragmentId) {
         if let Some(old) = self.ids[idx].replace(id) {
             self.arena.release(old);
+        } else {
+            self.held += 1;
         }
     }
     #[inline]
     pub(super) fn take(&mut self, idx: usize) -> Option<FragmentId> {
-        self.ids[idx].take()
+        let id = self.ids[idx].take();
+        if id.is_some() {
+            self.held -= 1;
+        }
+        id
     }
 }
 
 impl Drop for PrebuiltGuard<'_> {
     fn drop(&mut self) {
+        if self.held == 0 {
+            return;
+        }
         for slot in self.ids.iter_mut() {
             if let Some(id) = slot.take() {
                 self.arena.release(id);
@@ -579,7 +497,7 @@ pub(super) fn container_is_simple(tree: &dyn LayoutTree, node: NodeKey, s: &BoxS
 #[inline]
 pub(super) fn needs_general_sizing(s: &BoxStyle) -> bool {
     // An intrinsic block limit can depend on the distributed main size.
-    s.has_stretch_size() || s.has_intrinsic_bounds(1)
+    s.has_stretch_size() || s.flex_basis.is_stretch() || s.has_intrinsic_bounds(1)
 }
 
 #[inline]
@@ -596,7 +514,7 @@ pub(super) fn root_container_is_simple(tree: &dyn LayoutTree, node: NodeKey, s: 
         && matches!(s.flex_wrap, FlexWrap::Nowrap | FlexWrap::Wrap)
         && matches!(s.flex_direction, FlexDirection::Row | FlexDirection::Column)
         && zero_gutter_overflow(s)
-        && s.columns.is_none()
+        && s.block.is_none()
         && !s.uses_intrinsic_keyword(0)
         && !needs_general_sizing(s)
         && tree.text(node).is_empty()
@@ -665,7 +583,7 @@ pub(super) fn child_is_simple_inner(
         || cs.order != 0
         || cs.float != FloatSide::None
         || cs.writing != Writing::default()
-        || cs.columns.is_some()
+        || cs.block.is_some()
         || crate::item::has_item_keywords(cs)
         || needs_general_sizing(cs)
         || cinfo.has_text
@@ -786,6 +704,11 @@ pub(super) fn can_simple_flex_subtree(
     allowed: u8,
 ) -> SubtreeCheck {
     let gen = tree.natural_gen();
+    let deny = || {
+        if let Some(g) = gen {
+            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
+        }
+    };
     if let Some(g) = gen {
         if let Some(ok) = arena.natural_flag(node, g, SIMPLE_FLEX_SLOT) {
             if !ok {
@@ -798,17 +721,10 @@ pub(super) fn can_simple_flex_subtree(
     }
     let info = tree.node_info(node);
     let s = info.style;
-    if !container_is_simple(tree, node, s) {
-        if let Some(g) = gen {
-            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-        }
-        return SubtreeCheck::No;
-    }
     let kids = info.children;
-    if kids.is_empty() || kids.len() > MAX_NESTED_CHECK_ITEMS {
-        if let Some(g) = gen {
-            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-        }
+    if !container_is_simple(tree, node, s) || kids.is_empty() || kids.len() > MAX_NESTED_CHECK_ITEMS
+    {
+        deny();
         return SubtreeCheck::No;
     }
     let a = usize::from(s.flex_direction == FlexDirection::Column);
@@ -823,17 +739,13 @@ pub(super) fn can_simple_flex_subtree(
         }
         if cs.position == Position::Absolute {
             if s.position == Position::Static || s.is_scroll_container() {
-                if let Some(g) = gen {
-                    arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                }
+                deny();
                 return SubtreeCheck::No;
             }
             match abs_child_is_simple(tree, ch, &cinfo, depth, allowed) {
                 SubtreeCheck::Yes(h) => max_h = max_h.max(h),
                 SubtreeCheck::No => {
-                    if let Some(g) = gen {
-                        arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                    }
+                    deny();
                     return SubtreeCheck::No;
                 }
                 SubtreeCheck::TooDeep => return SubtreeCheck::TooDeep,
@@ -845,9 +757,7 @@ pub(super) fn can_simple_flex_subtree(
         match child_is_simple(tree, arena, s, a, ch, &cinfo, depth, allowed) {
             SubtreeCheck::Yes(h) => max_h = max_h.max(h),
             SubtreeCheck::No => {
-                if let Some(g) = gen {
-                    arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                }
+                deny();
                 return SubtreeCheck::No;
             }
             SubtreeCheck::TooDeep => return SubtreeCheck::TooDeep,
@@ -861,9 +771,7 @@ pub(super) fn can_simple_flex_subtree(
         }
         SubtreeCheck::Yes(max_h)
     } else {
-        if let Some(g) = gen {
-            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-        }
+        deny();
         SubtreeCheck::No
     }
 }
@@ -876,8 +784,8 @@ pub(super) fn resolve_border_axis(
     edge: U,
     calc: &CalcTable,
 ) -> Option<Option<U>> {
-    if value == LengthValue::Auto {
-        return Some(None);
+    if matches!(value, LengthValue::Keyword(_)) {
+        return None;
     }
     let resolved = resolve_length(value, basis, calc).ok()?;
     Some(resolved.map(|n| box_sizing.border_size(n, edge).max(edge)))
@@ -990,20 +898,25 @@ pub(super) fn validate_flex_children(
     depth: u8,
     allowed: u8,
     validated: bool,
-) -> Option<(Option<NodeKey>, usize, usize)> {
+) -> Option<(Option<NodeKey>, usize, usize, bool, bool)> {
     let nat_gen = tree.natural_gen();
     let cache_root = !validated && kids.len() <= MAX_NESTED_CHECK_ITEMS && s.aspect_ratio.is_none();
-    if cache_root {
-        if let Some(g) = nat_gen {
-            if arena.natural_flag(node, g, SIMPLE_FLEX_SLOT) == Some(false) {
-                return None;
-            }
+    let deny = || {
+        if let Some(g) = nat_gen.filter(|_| cache_root) {
+            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
+        }
+    };
+    if let Some(g) = nat_gen.filter(|_| cache_root) {
+        if arena.natural_flag(node, g, SIMPLE_FLEX_SLOT) == Some(false) {
+            return None;
         }
     }
     let mut sole_flex = None;
     let mut flex_count = 0u8;
     let mut visible_kids = 0usize;
     let mut abs_count = 0usize;
+    let mut has_container = false;
+    let mut any_explicit_flex_basis = false;
     for &ch in kids {
         let cinfo = tree.node_info(ch);
         let cs = cinfo.style;
@@ -1012,22 +925,14 @@ pub(super) fn validate_flex_children(
         }
         if cs.position == Position::Absolute {
             if s.position == Position::Static || s.is_scroll_container() {
-                if cache_root {
-                    if let Some(g) = nat_gen {
-                        arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                    }
-                }
+                deny();
                 return None;
             }
             if !validated {
                 match abs_child_is_simple(tree, ch, &cinfo, depth, allowed) {
                     SubtreeCheck::Yes(_) => {}
                     SubtreeCheck::No => {
-                        if cache_root {
-                            if let Some(g) = nat_gen {
-                                arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                            }
-                        }
+                        deny();
                         return None;
                     }
                     SubtreeCheck::TooDeep => return None,
@@ -1042,6 +947,8 @@ pub(super) fn validate_flex_children(
         }
         let inflow_idx = visible_kids;
         visible_kids += 1;
+        has_container |= !cinfo.children.is_empty();
+        any_explicit_flex_basis |= cs.flex_basis != LengthValue::Auto;
         if !validated {
             let clean_prev = prev.is_some_and(|pf| {
                 arena
@@ -1052,11 +959,7 @@ pub(super) fn validate_flex_children(
             {
                 SubtreeCheck::Yes(_) => {}
                 SubtreeCheck::No => {
-                    if cache_root {
-                        if let Some(g) = nat_gen {
-                            arena.set_natural_flag(node, g, SIMPLE_FLEX_SLOT, false);
-                        }
-                    }
+                    deny();
                     return None;
                 }
                 SubtreeCheck::TooDeep => return None,
@@ -1067,7 +970,13 @@ pub(super) fn validate_flex_children(
             sole_flex = (flex_count == 1).then_some(ch);
         }
     }
-    Some((sole_flex, visible_kids, abs_count))
+    Some((
+        sole_flex,
+        visible_kids,
+        abs_count,
+        has_container,
+        any_explicit_flex_basis,
+    ))
 }
 
 #[inline]
@@ -1202,7 +1111,8 @@ pub(super) fn measure_leaf_cross(
     env: EnvRevision,
     leaf_memos: &mut Pages<LeafMemo>,
 ) -> Option<()> {
-    if a == 0 {
+    let natural = it.baselines.first;
+    let baseline = if a == 0 {
         let w_content = it.target;
         let h_fixed = it.cross_known.get().map(|v| (v - it.edges[1]).max(ZERO));
         let min_h_c = (it.min[1] - it.edges[1]).max(ZERO);
@@ -1211,9 +1121,9 @@ pub(super) fn measure_leaf_cross(
             .map_or(U::MAX, |v| (v - it.edges[1]).max(ZERO));
         let hit = it.measured_unconstrained()
             && w_content >= it.nat_w
-            && baseline_unclamped(it.nat_baseline, it.nat_block_cap, h_fixed);
+            && baseline_unclamped(natural, it.nat_block_cap, h_fixed);
         let (nat_h, bl) = if hit {
-            (it.nat_h, it.nat_baseline)
+            (it.nat_h, natural)
         } else {
             let src = tree.leaf_source(it.node).flatten()?;
             let (_, _, nh, b) = measure_leaf_cached(
@@ -1229,15 +1139,15 @@ pub(super) fn measure_leaf_cross(
         let h_c = h_fixed.unwrap_or(nat_h).min(max_h_c).max(min_h_c);
         let bl = bl.map(|bl| bl.min(h_c));
         it.cross_used = h_c + it.edges[1];
-        it.baseline = bl.map(|bl| bl + it.padding.top + it.border.top);
+        bl
     } else {
         let h_content = it.target;
         if let Some(w_border) = it.cross_known.get() {
             let w_content = (w_border - it.edges[0]).max(ZERO);
             let bl = if it.measured_constrained()
-                && baseline_unclamped(it.nat_baseline, it.nat_block_cap, Some(h_content))
+                && baseline_unclamped(natural, it.nat_block_cap, Some(h_content))
             {
-                it.nat_baseline.map(|bl| bl.min(h_content))
+                natural.map(|bl| bl.min(h_content))
             } else {
                 let src = tree.leaf_source(it.node).flatten()?;
                 let (_, _, _, bl) = measure_leaf_cached(
@@ -1251,12 +1161,12 @@ pub(super) fn measure_leaf_cross(
                 bl.map(|bl| bl.min(h_content))
             };
             it.cross_used = w_border;
-            it.baseline = bl.map(|bl| bl + it.padding.top + it.border.top);
+            bl
         } else if col_max_content {
             let (w_c, bl) = if it.measured_unconstrained()
-                && baseline_unclamped(it.nat_baseline, it.nat_block_cap, Some(h_content))
+                && baseline_unclamped(natural, it.nat_block_cap, Some(h_content))
             {
-                (it.nat_w, it.nat_baseline.map(|bl| bl.min(h_content)))
+                (it.nat_w, natural.map(|bl| bl.min(h_content)))
             } else {
                 let src = tree.leaf_source(it.node).flatten()?;
                 let (_, max_w, nat_h, bl) = measure_leaf_cached(
@@ -1270,16 +1180,16 @@ pub(super) fn measure_leaf_cross(
                 it.set_measured_unconstrained(true);
                 it.nat_w = max_w;
                 it.nat_h = nat_h;
-                it.nat_baseline = bl;
                 it.nat_block_cap = OptU::some(h_content);
                 (it.nat_w, bl.map(|bl| bl.min(h_content)))
             };
             it.cross_used = it.clamp(0, w_c + it.edges[0]);
-            it.baseline = bl.map(|bl| bl + it.padding.top + it.border.top);
+            bl
         } else {
             return None;
         }
-    }
+    };
+    it.baselines.first = baseline.map(|bl| bl + it.padding.top + it.border.top);
     Some(())
 }
 

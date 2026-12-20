@@ -2,10 +2,9 @@
 //!
 //! Single source of truth consumed by Apple (`apple/tool`), Android (`exact-core-link --has-tier2`),
 //! and Tier-2 product link emitters (`P11`, `P18`).
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
+use crate::sites::node_bindings;
 use alloc::collections::BTreeSet;
+use alloc::{format, string::String, vec::Vec};
 use exact_plan::{BindingKind, Code, Opcode, Operand, Plan, StrId};
 use exact_schema::StyleId as S;
 
@@ -18,31 +17,23 @@ pub struct Tier2Promotion {
     pub reason: &'static str,
 }
 
-fn is_inline_box_edge_style(id: u32) -> Option<&'static str> {
-    Some(match id {
-        x if x == S::PaddingTop as u32 => "padding_top",
-        x if x == S::PaddingRight as u32 => "padding_right",
-        x if x == S::PaddingBottom as u32 => "padding_bottom",
-        x if x == S::PaddingLeft as u32 => "padding_left",
-        x if x == S::MarginTop as u32 => "margin_top",
-        x if x == S::MarginRight as u32 => "margin_right",
-        x if x == S::MarginBottom as u32 => "margin_bottom",
-        x if x == S::MarginLeft as u32 => "margin_left",
-        x if x == S::BorderWidthTop as u32 => "border_width_top",
-        x if x == S::BorderWidthRight as u32 => "border_width_right",
-        x if x == S::BorderWidthBottom as u32 => "border_width_bottom",
-        x if x == S::BorderWidthLeft as u32 => "border_width_left",
-        _ => return None,
-    })
+fn is_inline_box_edge_style(id: u16) -> bool {
+    crate::support::binding(BindingKind::Style, id)
+        .and_then(|rule| rule.style())
+        .is_some_and(|p| {
+            p.padding_side().is_some()
+                || p.margin_side().is_some()
+                || p.border_width_side().is_some()
+        })
 }
 
 fn literal_string<'a>(plan: &'a Plan, code: Code) -> Option<&'a str> {
-    let id = crate::direct(plan.code(code), Opcode::Str)?;
+    let id = crate::direct(&plan.code_at(code), Opcode::Str)?;
     Some(plan.str(StrId(id)))
 }
 
 fn pushes_str(plan: &Plan, code: Code, target: &str) -> bool {
-    let bytes = plan.code(code);
+    let bytes = plan.code_at(code);
     let mut at = 0usize;
     while at < bytes.len() {
         let Some(op) = Opcode::from_wire(bytes[at]) else {
@@ -78,65 +69,40 @@ pub fn tier2_text_promotions(plan: &Plan, skip_nodes: &BTreeSet<u32>) -> Vec<Tie
         if skip_nodes.contains(&node) {
             continue;
         }
-        let is_inline = n.bindings.iter().map(|id| plan.binding(id)).any(|b| {
+        let is_inline = node_bindings(plan, &n).any(|b| {
             b.kind == BindingKind::Style
                 && u32::from(b.id) == S::Display as u32
                 && pushes_str(plan, b.expr, "inline")
         });
-        for b in n.bindings.iter().map(|id| plan.binding(id)) {
+        for b in node_bindings(plan, &n) {
             if b.kind != BindingKind::Style {
                 continue;
             }
-            let id = u32::from(b.id);
-            if id == S::OverflowWrap as u32
-                && n.node_type != exact_schema::NodeType::TextInput as u8
-                && literal_string(plan, b.expr) == Some("anywhere")
-            {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "overflow_wrap",
-                    reason: "CSS overflow-wrap: anywhere (min-content and line breaks)",
-                });
-            } else if id == S::TextWrapStyle as u32 && literal_string(plan, b.expr) != Some("auto")
-            {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "text_wrap_style",
-                    reason: "CSS text-wrap: balance",
-                });
-            } else if id == S::WrapFlow as u32 {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "wrap_flow",
-                    reason: "CSS exclusions wrap-flow",
-                });
-            } else if id == S::ShapeOutside as u32 {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "shape_outside",
-                    reason: "CSS shapes shape-outside",
-                });
-            } else if id == S::ShapeMargin as u32 {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "shape_margin",
-                    reason: "CSS shapes shape-margin",
-                });
-            } else if id == S::TextAlign as u32 && pushes_str(plan, b.expr, "justify") {
-                out.push(Tier2Promotion {
-                    node,
-                    property: "text_align",
-                    reason: "CSS text-align: justify",
-                });
-            } else if is_inline {
-                if let Some(edge) = is_inline_box_edge_style(id) {
-                    out.push(Tier2Promotion {
-                        node,
-                        property: edge,
-                        reason: "non-atomic inline box edges",
-                    });
+            let Some(id) = S::from_bit(u32::from(b.id)) else {
+                continue;
+            };
+            let reason = match id {
+                S::OverflowWrap
+                    if n.node_type != exact_schema::NodeType::TextInput as u8
+                        && literal_string(plan, b.expr) == Some("anywhere") =>
+                {
+                    "CSS overflow-wrap: anywhere (min-content and line breaks)"
                 }
-            }
+                S::TextWrapStyle if literal_string(plan, b.expr) != Some("auto") => {
+                    "CSS text-wrap: balance"
+                }
+                S::WrapFlow => "CSS exclusions wrap-flow",
+                S::ShapeOutside => "CSS shapes shape-outside",
+                S::ShapeMargin => "CSS shapes shape-margin",
+                S::TextAlign if pushes_str(plan, b.expr, "justify") => "CSS text-align: justify",
+                _ if is_inline && is_inline_box_edge_style(b.id) => "non-atomic inline box edges",
+                _ => continue,
+            };
+            out.push(Tier2Promotion {
+                node,
+                property: id.name(),
+                reason,
+            });
         }
     }
     out

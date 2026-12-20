@@ -10,8 +10,19 @@ impl Shapes {
     /// a resource's or mutation's shape, a parameter), refusing `action`
     /// anywhere in it. `holder` names the declaration for the refusal.
     pub fn resolve_value(&self, t: &TypeExpr, holder: &str) -> Result<Ty, TypeError> {
+        self.resolve_value_with(t, || holder.to_owned())
+    }
+
+    pub(crate) fn resolve_value_with(
+        &self,
+        t: &TypeExpr,
+        holder: impl FnOnce() -> String,
+    ) -> Result<Ty, TypeError> {
         match self.action_in(t) {
-            Some(span) => Err(refusal(&format!("{holder} cannot hold an action"), span)),
+            Some(span) => Err(refusal(
+                &format!("{} cannot hold an action", holder()),
+                span,
+            )),
             None => self.resolve(t),
         }
     }

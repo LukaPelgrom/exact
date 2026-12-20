@@ -142,9 +142,17 @@ fn math(
     ch: &Channels,
     names: &mut dyn Names,
 ) -> Result<Num, FoldError> {
-    let mut each = Vec::new();
-    for arg in args {
-        each.push(sum(arg, ch, names)?);
+    // Evaluate every operand before checking types and arity so its diagnostic wins.
+    let mut local = [Num::N(0.0); 3];
+    let mut extra;
+    let each = if args.len() <= local.len() {
+        &mut local[..args.len()]
+    } else {
+        extra = vec![Num::N(0.0); args.len()];
+        &mut extra[..]
+    };
+    for (slot, arg) in each.iter_mut().zip(args) {
+        *slot = sum(arg, ch, names)?;
     }
     let same = each
         .windows(2)
@@ -160,7 +168,7 @@ fn math(
         Num::Angle(_) => Num::Angle(x),
         Num::Pct(_) => Num::Pct(x),
     };
-    match (f, each.as_slice()) {
+    match (f, &*each) {
         ("calc" | "", [one]) => Ok(*one),
         ("min", [_, ..]) => Ok(pick(each.iter().map(v).fold(f64::INFINITY, f64::min))),
         ("max", [_, ..]) => Ok(pick(each.iter().map(v).fold(f64::NEG_INFINITY, f64::max))),
@@ -249,9 +257,7 @@ fn spec(name: &str) -> Option<(MixSpace, [&'static str; 3], [Slot; 3])> {
 
 /// `color()`'s space after its leading identifier.
 fn color_space(id: &str) -> Option<(MixSpace, [&'static str; 3])> {
-    let space = Interpolation::parse(&["in", &id.to_ascii_lowercase()])?
-        .0
-        .space;
+    let space = Interpolation::parse(&["in", id])?.0.space;
     match space {
         MixSpace::Hsl
         | MixSpace::Hwb
@@ -338,6 +344,36 @@ fn channels<'i>(
     Ok((main, alpha))
 }
 
+fn push_canonical(
+    out: &mut String,
+    head: &str,
+    sub: Option<&str>,
+    c: [f64; 3],
+    pct_ch: bool,
+    a: f64,
+) {
+    out.push_str(head);
+    out.push('(');
+    if let Some(id) = sub {
+        out.push_str(id);
+        out.push(' ');
+    }
+    exact_num::push_js(c[0], out);
+    out.push(' ');
+    exact_num::push_js(c[1], out);
+    if pct_ch {
+        out.push('%');
+    }
+    out.push(' ');
+    exact_num::push_js(c[2], out);
+    if pct_ch {
+        out.push('%');
+    }
+    out.push_str(" / ");
+    exact_num::push_js(a, out);
+    out.push(')');
+}
+
 /// `rgb(…)`, `hsl(…)`, `oklch(…)`, `color(<space> …)`: each component
 /// typed for its slot (dials and `calc()` put in), then read by
 /// `exact_color` from its numbers as the kernel reads the literal. A
@@ -349,7 +385,13 @@ pub(crate) fn absolute(
     names: &mut dyn Names,
 ) -> Result<Folded, FoldError> {
     let not = || fail("forma-kind", format!("`{text}` is not a colour"));
-    let (space, slots, items): (MixSpace, [Slot; 3], Vec<&Item>) = if name == "color" {
+    let (space, slots, main_items, alpha, color_id): (
+        MixSpace,
+        [Slot; 3],
+        [&Item; 3],
+        Option<&Item>,
+        Option<&str>,
+    ) = if name == "color" {
         let [arg] = args else { return not() };
         let Some((Item::Ident(id), rest)) = arg.split_first() else {
             return not();
@@ -364,14 +406,9 @@ pub(crate) fn absolute(
                 Some(a) => component(a, Slot::Channel(1.0), &NO_CHANNELS, names)?,
                 None => 1.0,
             };
-            let n = exact_num::js;
-            return match exact_color::parse(&format!(
-                "color({id} {} {} {} / {})",
-                n(c[0]),
-                n(c[1]),
-                n(c[2]),
-                n(a)
-            )) {
+            let mut canonical = String::with_capacity(64);
+            push_canonical(&mut canonical, "color", Some(id), c, false, a);
+            return match exact_color::parse(&canonical) {
                 Some(Parsed::Wide(w)) => Ok(Folded::One(Half::Wide(w))),
                 _ => not(),
             };
@@ -379,32 +416,42 @@ pub(crate) fn absolute(
         let Some((space, _)) = color_space(id) else {
             return fail("forma-syntax", format!("`{id}` is not a `color()` space"));
         };
-        (space, [Slot::Channel(1.0); 3], rest.iter().collect())
+        let (main, alpha) = channels(rest, text)?;
+        (
+            space,
+            [Slot::Channel(1.0); 3],
+            [&main[0], &main[1], &main[2]],
+            alpha,
+            Some(id.as_str()),
+        )
     } else {
         let (space, _, slots) = spec(name).ok_or_else(|| syntax(format!("`{name}()`")))?;
         match args {
-            [one] => (space, slots, one.iter().collect()),
+            [one] => {
+                let (main, alpha) = channels(one, text)?;
+                (space, slots, [&main[0], &main[1], &main[2]], alpha, None)
+            }
             // CSS's legacy comma syntax: rgb() and hsl() only, one item each.
             [a, b, c, rest @ ..]
                 if rest.len() <= 1 && matches!(name, "rgb" | "rgba" | "hsl" | "hsla") =>
             {
-                let mut all: Vec<&Item> = Vec::new();
-                for arg in [a, b, c] {
-                    let [one] = arg.as_slice() else { return not() };
-                    all.push(one);
-                }
-                if let [alpha] = rest {
-                    let [one] = alpha.as_slice() else {
-                        return not();
-                    };
-                    all.push(&Item::Slash);
-                    all.push(one);
-                }
+                let ([a], [b], [c]) = (a.as_slice(), b.as_slice(), c.as_slice()) else {
+                    return not();
+                };
+                let alpha = match rest {
+                    [] => None,
+                    [alpha] => match alpha.as_slice() {
+                        [one] => Some(one),
+                        _ => return not(),
+                    },
+                    _ => return not(),
+                };
+                let main_items = [a, b, c];
                 // Typed after calc(): rgb() all numbers or all percentages,
                 // hsl() percentages after its hue.
                 let mut pct = [false; 3];
                 for i in 0..3 {
-                    pct[i] = matches!(operand(all[i], &NO_CHANNELS, names)?, Num::Pct(_));
+                    pct[i] = matches!(operand(main_items[i], &NO_CHANNELS, names)?, Num::Pct(_));
                 }
                 let legal = if name.starts_with("rgb") {
                     pct == [false; 3] || pct == [true; 3]
@@ -414,34 +461,22 @@ pub(crate) fn absolute(
                 if !legal {
                     return not();
                 }
-                (space, slots, all)
+                (space, slots, main_items, alpha, None)
             }
             _ => return not(),
         }
     };
-    let owned: Vec<Item> = items.into_iter().cloned().collect();
-    let (main, alpha) = channels(&owned, text)?;
     let mut c = [0.0; 3];
     for i in 0..3 {
-        c[i] = component(&main[i], slots[i], &NO_CHANNELS, names)?;
+        c[i] = component(main_items[i], slots[i], &NO_CHANNELS, names)?;
     }
     let a = match alpha {
         Some(a) => component(a, Slot::Channel(1.0), &NO_CHANNELS, names)?,
         None => 1.0,
     };
-    let n = exact_num::js;
-    let canonical = match space {
-        MixSpace::Hsl | MixSpace::Hwb => {
-            format!("{name}({} {}% {}% / {})", n(c[0]), n(c[1]), n(c[2]), n(a))
-        }
-        _ if name == "color" => {
-            let [Item::Ident(id), ..] = args[0].as_slice() else {
-                return not();
-            };
-            format!("color({id} {} {} {} / {})", n(c[0]), n(c[1]), n(c[2]), n(a))
-        }
-        _ => format!("{name}({} {} {} / {})", n(c[0]), n(c[1]), n(c[2]), n(a)),
-    };
+    let mut canonical = String::with_capacity(64);
+    let pct_ch = matches!(space, MixSpace::Hsl | MixSpace::Hwb);
+    push_canonical(&mut canonical, name, color_id, c, pct_ch, a);
     match exact_color::parse(&canonical) {
         // The unquantised colour as written, which a further fold starts
         // from: `hsl()` and `hwb()` in their own components.
@@ -504,17 +539,18 @@ pub(crate) fn relative(
             false,
             matches!(space, MixSpace::Lch | MixSpace::Oklch),
         ];
-        let rgb = components(src, MixSpace::Srgb);
         // CSS Color 4's thresholds: an hsl or hwb grey, a chroma under
         // 0.0015 in lch, under 0.000004 in oklch (§9.3, §9.5). A hue
         // written in the space is the source's own, gray or not (§4.4.1).
         let gray = !in_own_space(src, space)
             && match space {
                 MixSpace::Hsl | MixSpace::Hwb => {
+                    let rgb = components(src, MixSpace::Srgb);
                     rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]) < 1e-6
                 }
                 MixSpace::Lch => values[1].abs() < 0.0015,
-                _ => values[1].abs() < 0.000_004,
+                MixSpace::Oklch => values[1].abs() < 0.000_004,
+                _ => false,
             };
         let ch = Channels {
             names: keys,
@@ -539,11 +575,14 @@ pub(crate) fn relative(
 
 /// A Rec. 2100 space `color()` names, which no interpolation method does.
 fn hdr_space(id: &str) -> Option<Space> {
-    match id.to_ascii_lowercase().as_str() {
-        "rec2100-pq" => Some(Space::Rec2100Pq),
-        "rec2100-hlg" => Some(Space::Rec2100Hlg),
-        "rec2100-linear" => Some(Space::Rec2100Linear),
-        _ => None,
+    if id.eq_ignore_ascii_case("rec2100-pq") {
+        Some(Space::Rec2100Pq)
+    } else if id.eq_ignore_ascii_case("rec2100-hlg") {
+        Some(Space::Rec2100Hlg)
+    } else if id.eq_ignore_ascii_case("rec2100-linear") {
+        Some(Space::Rec2100Linear)
+    } else {
+        None
     }
 }
 
@@ -603,15 +642,18 @@ pub(crate) fn mix(
     let explicit = matches!(args.first().and_then(|a| a.first()), Some(Item::Ident(w)) if w.eq_ignore_ascii_case("in"));
     let (how, colours) = match args.split_first() {
         Some((first, rest)) if explicit => {
-            let words: Vec<String> = first
-                .iter()
-                .map(|i| match i {
-                    Item::Ident(w) => Ok(w.to_ascii_lowercase()),
-                    _ => Err(syntax(shape)),
-                })
-                .collect::<Result<_, _>>()?;
-            let words: Vec<&str> = words.iter().map(String::as_str).collect();
-            let Some((how, _)) = Interpolation::parse(&words).filter(|(_, n)| *n == words.len())
+            if first.len() > 4 {
+                return fail("forma-syntax", shape);
+            }
+            let mut words = [""; 4];
+            for (slot, item) in words.iter_mut().zip(first) {
+                let Item::Ident(w) = item else {
+                    return Err(syntax(shape));
+                };
+                *slot = w.as_str();
+            }
+            let words = &words[..first.len()];
+            let Some((how, _)) = Interpolation::parse(words).filter(|(_, n)| *n == words.len())
             else {
                 return fail("forma-syntax", shape);
             };
@@ -625,19 +667,25 @@ pub(crate) fn mix(
             format!("`{text}`: {shape} takes at least one colour"),
         );
     }
-    let mut folded = Vec::new();
-    let mut given = Vec::new();
+    let mut folded = Vec::with_capacity(colours.len());
+    let mut given = Vec::with_capacity(colours.len());
     for arg in colours {
-        let (color, pct): (Vec<&Item>, Vec<&Item>) = arg.iter().partition(|i| {
-            !matches!(i, Item::Percent(_)) && !matches!(i, Item::Func(f, ..) if is_math(f))
-        });
-        let [color] = color.as_slice() else {
+        let mut color = None;
+        let mut pct_item = None;
+        for item in arg {
+            let is_pct =
+                matches!(item, Item::Percent(_)) || matches!(item, Item::Func(f, ..) if is_math(f));
+            let slot = if is_pct { &mut pct_item } else { &mut color };
+            if slot.replace(item).is_some() {
+                return fail("forma-syntax", shape);
+            }
+        }
+        let Some(color) = color else {
             return fail("forma-syntax", shape);
         };
-        let pct = match pct.as_slice() {
-            [] => None,
-            [p] => Some(component(p, Slot::Percentage, &NO_CHANNELS, names)?),
-            _ => return fail("forma-syntax", shape),
+        let pct = match pct_item {
+            None => None,
+            Some(p) => Some(component(p, Slot::Percentage, &NO_CHANNELS, names)?),
         };
         if pct.is_some_and(|p| !(0.0..=100.0).contains(&p)) {
             return fail("forma-syntax", format!("`{text}`: percentages are 0–100%"));
@@ -646,8 +694,7 @@ pub(crate) fn mix(
         given.push(pct);
     }
     let (weights, multiplier) = normalise(&given);
-    let refs: Vec<&Folded> = folded.iter().collect();
-    per_side(&refs, text, |s| {
+    let fold_sides = |s: &[Half]| {
         // One colour after another: the running mix toward the next, by its
         // share of the weight so far (CSS Color 5's n-ary mix). Exact in a
         // rectangular space; in a polar one each step takes its own shorter
@@ -665,28 +712,48 @@ pub(crate) fn mix(
             acc.c,
             acc.alpha * multiplier,
         )))
-    })
+    };
+    match folded.as_slice() {
+        [a] => per_side(&[a], text, fold_sides),
+        [a, b] => per_side(&[a, b], text, fold_sides),
+        [a, b, c] => per_side(&[a, b, c], text, fold_sides),
+        _ => {
+            let refs: Vec<&Folded> = folded.iter().collect();
+            per_side(&refs, text, fold_sides)
+        }
+    }
 }
 
 /// CSS Color 5's percentage normalisation: the weights, summing to 1 (all
 /// 0 when every percentage is), and the alpha multiplier.
 fn normalise(given: &[Option<f64>]) -> (Vec<f64>, f64) {
-    let specified: f64 = given.iter().flatten().sum();
-    let omitted = given.iter().filter(|p| p.is_none()).count();
+    let mut specified = 0.0;
+    let mut omitted = 0usize;
+    for &p in given {
+        match p {
+            Some(v) => specified += v,
+            None => omitted += 1,
+        }
+    }
     let share = if omitted > 0 {
         (100.0 - specified).max(0.0) / omitted as f64
     } else {
         0.0
     };
-    let all: Vec<f64> = given.iter().map(|p| p.unwrap_or(share)).collect();
-    let sum: f64 = all.iter().sum();
+    let mut all = Vec::with_capacity(given.len());
+    let mut sum = 0.0;
+    for &p in given {
+        let w = p.unwrap_or(share);
+        sum += w;
+        all.push(w);
+    }
     if sum <= 0.0 {
         return (all, 0.0);
     }
-    (
-        all.iter().map(|w| w / sum).collect(),
-        (sum / 100.0).min(1.0),
-    )
+    for w in &mut all {
+        *w /= sum;
+    }
+    (all, (sum / 100.0).min(1.0))
 }
 
 /// A colour at one end of an interpolation in a space: its components, its

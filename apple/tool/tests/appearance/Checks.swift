@@ -31,6 +31,9 @@ final class AppearanceChecks {
   weak var host: SessionView?
   var stage = 0, comparisons = 0, failures: [String] = [], ticks = 0
   var paintRevision: UInt64?, lightBorders: [String: [Int]] = [:], paintTicks = 0
+  private weak var mountedGradient: CAGradientLayer?
+  private weak var firstTile: UIView?
+  private weak var materialInset: CALayer?
   let reference = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 100)),
     snap = ReferenceSnap()
   init(_ host: SessionView) {
@@ -84,6 +87,12 @@ final class AppearanceChecks {
       return
     }
     ticks = 0
+    if CommandLine.arguments.contains("--paint-shadow-owners")
+      || CommandLine.arguments.contains("--paint-shadow-route")
+    {
+      readShadowOwners(host)
+      return
+    }
     if CommandLine.arguments.contains("--paint-runs")
       || CommandLine.arguments.contains("--paint-glyphs")
     {
@@ -94,7 +103,9 @@ final class AppearanceChecks {
       readWindowPaint(host)
       return
     }
-    if CommandLine.arguments.contains("--paint-dark") {
+    if CommandLine.arguments.contains("--paint-dark")
+      || CommandLine.arguments.contains("--paint-viewport")
+    {
       readPaintColours(host)
       return
     }
@@ -188,6 +199,27 @@ final class AppearanceChecks {
       check(false, "disabled control missing")
     }
     #if SNAP
+      if let pages = host.views.values.compactMap({ $0 as? SceneScroll }).first(where: {
+        $0.bounds.width == 100 && $0.bounds.height == 40
+      }) {
+        // The first drag interrupts a previous page. The next stages keep only
+        // the two interior barriers and then let a flick pass every page.
+        for reverse in [false, true] {
+          func x(_ value: CGFloat) -> CGFloat { reverse ? 400 - value : value }
+          pages.contentOffset.x = x(stage == 0 ? 60 : 0)
+          host.scrollViewWillBeginDragging(pages)
+          check(pages.isPagingEnabled == (stage == 0), "native paging selection")
+          var page = CGPoint(x: x(stage == 0 ? 200 : 400), y: 0)
+          host.scrollViewWillEndDragging(
+            pages, withVelocity: CGPoint(x: reverse ? -1 : 1, y: 0), targetContentOffset: &page)
+          let expected = x([200, 100, 400][stage])
+          check(
+            page.x == expected && pages.snapDragOrigin == nil,
+            "page at \(page.x) expected \(expected)")
+        }
+      } else {
+        check(false, "pager missing")
+      }
       checkHeaders(host)
       if let scroll = host.views.values.compactMap({ $0 as? UIScrollView }).first(where: {
         $0.bounds.height == 100
@@ -199,6 +231,10 @@ final class AppearanceChecks {
           .onDrag, .interactiveWithAccessory, .none,
         ]
         check(scroll.keyboardDismissMode == dismissal[stage], "scroll keyboard dismissal")
+        check(
+          scroll.contentSize.height <= scroll.bounds.height
+            && scroll.alwaysBounceVertical == (dismissal[stage] != .none),
+          "vertical drag for keyboard dismissal on fitting content")
         snap.mode = stage
         for x: CGFloat in [0, 90, 150, 240, 280, 350, 450, 550, 600] {
           var actual = CGPoint(x: x, y: 0)
@@ -251,6 +287,8 @@ final class AppearanceChecks {
       check(false, "missing grouped row separators")
       return
     }
+    let table = UITableView(frame: .zero, style: .insetGrouped)
+    let inset = max(table.separatorInset.left, table.separatorInset.right)
     func line(_ title: String, _ x: CGFloat?) -> Bool {
       guard let label = labels.first(where: { $0.text == title }),
         let text = snapshot.node(label.tag), let row = snapshot.node(snapshot.parent(label.tag))
@@ -260,12 +298,12 @@ final class AppearanceChecks {
         path.contains(CGPoint(x: x, y: y + dy))
       }
       guard let x else { return !inside(100) }
-      let end = row.frame.maxX - 20
+      let end = row.frame.maxX - inset
       return abs(text.frame.minX - x) < 0.5 && inside(x + 0.5) && !inside(x - 0.5)
         && inside(end - 0.5) && !inside(end + 0.5) && !inside(100, -1.5) && !inside(100, 0.5)
     }
-    check(line("Atlas", 20), "plain row separator")
-    check(line("Starred", 60), "symbol row separator")
+    check(line("Atlas", inset), "plain row separator")
+    check(line("Starred", inset + 40), "symbol row separator")
     check(line("Offset", stage == 1 ? 31 : 24), "separator follows title")
     check(line("Custom", nil) && line("Last", nil), "author and end edges")
   }
@@ -406,6 +444,36 @@ final class AppearanceChecks {
       report()
       return
     }
+    // Updating the rest of the scene can remount the whole stack, hiding incremental order bugs.
+    if paintRevision == nil {
+      checkShadowStack(host, added: false)
+      paintRevision = snapshot.header.revision
+      button("Add inset")?.sendActions(for: .touchUpInside)
+      DispatchQueue.main.async { self.next() }
+      return
+    }
+    checkMountedPaint(host)
+    let reply = host.views.values.first { $0.accessibilityIdentifier == "reply" } as? UILabel
+    if stage < 2 {
+      let expected = "bold and code\n\n• item one\n• item two"
+      check(reply?.text == expected, "Markdown list \(reply?.text ?? "")")
+      if let runs = reply?.attributedText, runs.string == expected {
+        let bold = runs.attribute(.font, at: stage == 0 ? 0 : 9, effectiveRange: nil) as? UIFont
+        let code = runs.attribute(.font, at: stage == 0 ? 9 : 0, effectiveRange: nil) as? UIFont
+        check(bold?.fontDescriptor.symbolicTraits.contains(.traitBold) == true, "missing bold")
+        check(code?.fontDescriptor.symbolicTraits.contains(.traitMonoSpace) == true, "missing code")
+      } else {
+        check(false, "missing Markdown attributes")
+      }
+    } else {
+      check(reply?.text == "`bold` and **code** - item one - item two", "markup stayed enabled")
+    }
+    let nested = host.views.values.first { $0.accessibilityIdentifier == "nestedReply" } as? UILabel
+    let nestedRuns = nested?.attributedText
+    let tree =
+      nestedRuns?.string == "Read 🌲 tree"
+      ? nestedRuns?.attribute(.font, at: 8, effectiveRange: nil) as? UIFont : nil
+    check(tree?.fontDescriptor.symbolicTraits.contains(.traitBold) == true, "nested Markdown font")
     let text = stage == 2 ? "Known peak" : "Known tree 🌲"
     check(label.text == text, "paragraph text \(label.text ?? "")")
     check(label.bounds.height > 0, "paragraph has no height")
@@ -520,12 +588,297 @@ final class AppearanceChecks {
       check(false, "missing attributed paragraph")
     }
     guard stage < 2 else {
-      report()
+      checkInheritedShadows(host, finish: report)
       return
     }
     paintRevision = snapshot.header.revision
     stage += 1
     button("Advance")?.sendActions(for: .touchUpInside)
+    DispatchQueue.main.async { self.next() }
+  }
+  private func visibleInSnapshot(_ child: CALayer, _ parent: CALayer) -> Bool {
+    guard
+      let ctx = CGContext(
+        data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+      let pixel = ctx.data?.assumingMemoryBound(to: UInt8.self)
+    else { return false }
+    // render(in:) follows array order and omits shadows. Mark the carrier for this sample.
+    let background = child.backgroundColor
+    defer { child.backgroundColor = background }
+    child.backgroundColor = UIColor.green.cgColor
+    ctx.translateBy(x: -child.frame.midX, y: -child.frame.midY)
+    parent.render(in: ctx)
+    return pixel[1] > 240 && pixel[0] < 16 && pixel[2] < 16
+  }
+  private func checkShadowStack(_ host: SessionView, added: Bool) {
+    if let stack = host.views.values.first(where: { $0.accessibilityIdentifier == "shadowStack" }) {
+      if let first = stack.subviews.first(where: { $0.accessibilityIdentifier == "rankedFirst" }),
+        let last = stack.subviews.first(where: { $0.accessibilityIdentifier == "rankedLast" })
+      {
+        check(
+          first.frame == last.frame && first.layer.zPosition > last.layer.zPosition
+            && visibleInSnapshot(first.layer, stack.layer),
+          "changing the inset covered a higher-ranked sibling")
+      } else {
+        check(false, "missing ranked siblings")
+      }
+      let child = host.layers.values.first { $0.superlayer === stack.layer }
+      if !added {
+        check(child == nil, "none mounted a shadow")
+      } else if let child, let earlier = stack.subviews.first {
+        check(
+          child.frame == earlier.frame && child.frame.origin == CGPoint(x: 65, y: 13),
+          "inset lost its viewless column's offset")
+        check(
+          child.zPosition == earlier.layer.zPosition && visibleInSnapshot(child, stack.layer),
+          "inset behind the earlier sibling")
+        let point = CGPoint(x: 5, y: child.bounds.midY)
+        check(
+          child.sublayers?.first?.shadowPath?.contains(point) == (stage == 2),
+          "inset missed its spread change")
+      } else {
+        check(false, "missing shadow or earlier sibling")
+      }
+    } else {
+      check(false, "missing shadow stack")
+    }
+  }
+  private func checkMountedPaint(_ host: SessionView) {
+    func gradient(in view: UIView) -> CAGradientLayer? {
+      view.layer.sublayers?.first(where: { $0 is CAGradientLayer }) as? CAGradientLayer
+    }
+    if let advance = button("Advance"), let owner = advance.superview,
+      let gradient = gradient(in: owner)
+    {
+      if stage == 0 { mountedGradient = gradient }
+      check(gradient === mountedGradient, "resize replaced the gradient")
+      check(
+        gradient.zPosition < advance.layer.zPosition && advance.layer.zPosition < 0,
+        "gradient covered a button with negative z-index")
+      check(
+        gradient.frame == owner.bounds
+          && owner.bounds.size == CGSize(width: stage == 1 ? 260 : 220, height: 58),
+        "gradient missed mounted bounds")
+    } else {
+      check(false, "missing gradient behind the button")
+    }
+    let size = stage == 0 ? CGSize(width: 417, height: 116) : CGSize(width: 220, height: 58)
+    if let tile = host.views.values.first(where: { $0.accessibilityIdentifier == "shadowTile" }),
+      let fill = gradient(in: tile),
+      let child = host.layers.values.first(where: { $0.superlayer === tile.layer })
+    {
+      if stage == 0 { firstTile = tile }
+      if stage == 1 { check(tile === firstTile, "tile was not recycled") }
+      check(fill.frame == tile.bounds && tile.bounds.size == size, "gradient kept recycled bounds")
+      var dark = host.traitCollection.userInterfaceStyle == .dark
+      #if COLOUR_SCOPES
+        if let _: ExactSceneColourScope = host.snapshot?.row(UInt32(tile.tag), .colourscope) {
+          dark = stage == 2
+        }
+      #endif
+      let stop = (fill.colors as? [CGColor])?.first.map { UIColor(cgColor: $0) }
+      let ramp = colour(stop, tile.traitCollection)?.map { Int(($0 * 255).rounded()) }
+      check(
+        ramp == (dark ? [38, 53, 125, 255] : [45, 144, 130, 255]),
+        "gradient missed the recycled scope")
+      let ink = child.sublayers?.first?.shadowColor.map { UIColor(cgColor: $0) }
+      let rgba = colour(ink, tile.traitCollection)?.map { Int(($0 * 255).rounded()) }
+      check(
+        rgba == (dark ? [255, 221, 32, 255] : [20, 103, 61, 255]),
+        "inset kept the old scheme \(String(describing: rgba))")
+      check(
+        child.zPosition > fill.zPosition && child.sublayers?.first?.shadowPath != nil,
+        "missing inset shadow above the gradient")
+      check(visibleInSnapshot(child, tile.layer), "snapshot covered the first child")
+    } else {
+      check(false, "missing gradient or layer-only child")
+    }
+    checkShadowStack(host, added: true)
+    if let outer = host.views.values.first(where: { $0.accessibilityIdentifier == "rankHost" }),
+      let later = host.views.values.first(where: { $0.accessibilityIdentifier == "laterChild" }),
+      let owner = later.superview,
+      let first = host.layers.values.first(where: { $0.superlayer === owner.layer })
+    {
+      check((owner === outer) == (stage != 2), "gradient did not change the wrapper tier")
+      check(
+        first.zPosition == later.layer.zPosition && (first.zPosition == 0) == (stage == 2),
+        "inset kept the old wrapper rank")
+    } else {
+      check(false, "missing shadow or later sibling")
+    }
+    let stack = host.views.values.first { $0.accessibilityIdentifier == "materialStack" }
+    if let stack,
+      let earlier = host.views.values.first(where: { $0.accessibilityIdentifier == "opaqueChild" }),
+      let raised = host.views.values.first(where: { $0.accessibilityIdentifier == "raisedChild" }),
+      let lower = host.views.values.first(where: { $0.accessibilityIdentifier == "lowerChild" }),
+      let owner = earlier.superview,
+      let inset = host.layers.values.first(where: { $0.superlayer === owner.layer })
+    {
+      if stage == 0 { materialInset = inset }
+      check((owner === stack) == (stage == 1), "material did not switch containers")
+      check(inset === materialInset, "material replaced the inset")
+      check(stack.layer.sublayers?.first is CAGradientLayer, "gradient covered the material")
+      check(
+        inset.frame == earlier.frame && visibleInSnapshot(inset, stack.layer),
+        "material hid the inset behind its sibling")
+      check(
+        raised.superview === owner && lower.superview === owner && raised.frame == lower.frame
+          && raised.layer.zPosition > lower.layer.zPosition
+          && visibleInSnapshot(raised.layer, stack.layer),
+        "material hid the higher-ranked child")
+    } else {
+      check(false, "missing material or inset")
+    }
+  }
+  private func checkInheritedShadows(_ host: SessionView, finish: @escaping () -> Void) {
+    func box(_ name: String) -> UIView? {
+      host.views.values.first { $0.accessibilityIdentifier == name }
+    }
+    guard let scope = box("shadowScope"), let direct = box("directShadow"),
+      let owner = box("shadowOwner"), let control = box("pressShadow") as? UIControl,
+      let carrier = host.layers.values.first(where: { $0.superlayer === owner.layer }),
+      let material = box("shadowMaterial"),
+      let effect = material.subviews.compactMap({ $0 as? UIVisualEffectView }).first,
+      let wrapped = host.layers.values.first(where: { $0.superlayer === effect.contentView.layer })
+    else {
+      check(false, "missing shadow owners")
+      finish()
+      return
+    }
+    func inset(_ layer: CALayer) -> [Int]? {
+      let shadow = layer.sublayers?.first(where: { $0.shadowPath != nil })
+      let ink = shadow?.shadowColor.map { UIColor(cgColor: $0) }
+      return colour(ink, scope.traitCollection)?.map { Int(($0 * 255).rounded()) }
+    }
+    // A controller can change the inherited scheme without publishing another scene.
+    func apply(_ styles: ArraySlice<UIUserInterfaceStyle>) {
+      guard let style = styles.first else {
+        finish()
+        return
+      }
+      scope.overrideUserInterfaceStyle = style
+      if #available(iOS 17, *) { scope.updateTraitsIfNeeded() }
+      DispatchQueue.main.async {
+        let scheme = style == .unspecified ? host.traitCollection.userInterfaceStyle : style
+        let expected = scheme == .dark ? [255, 221, 32, 255] : [20, 103, 61, 255]
+        self.check(
+          direct.traitCollection.userInterfaceStyle == scheme
+            && owner.traitCollection.userInterfaceStyle == scheme
+            && control.traitCollection.userInterfaceStyle == scheme
+            && effect.contentView.traitCollection.userInterfaceStyle == scheme,
+          "inherited scheme did not arrive")
+        self.check(inset(direct.layer) == expected, "direct shadow ignored the delivered scheme")
+        self.check(inset(carrier) == expected, "layer shadow ignored the delivered scheme")
+        self.check(
+          inset(control.layer) == expected, "pressable shadow ignored the delivered scheme")
+        self.check(inset(wrapped) == expected, "material shadow ignored the delivered scheme")
+        apply(styles.dropFirst())
+      }
+    }
+    apply([.light, .dark, .unspecified])
+  }
+  private func readShadowOwners(_ host: SessionView) {
+    let revision = host.snapshot?.header.revision
+    func report() {
+      writePaint([
+        "refusal": host.failure?.text ?? "", "comparisons": comparisons, "failures": failures,
+      ])
+    }
+    typealias Owner = (name: String, view: UIView, layer: CALayer, controller: UIViewController?)
+    var owners: [Owner] = []
+    if CommandLine.arguments.contains("--paint-shadow-route") {
+      #if NAVIGATION
+        guard let controller = host.controllers.values.first,
+          let content = controller.view as? SceneContent, host.views.isEmpty,
+          let layer = host.layers.values.first(where: { $0.superlayer === content.layer })
+        else {
+          check(false, "expected a route containing only the shadow layer")
+          report()
+          return
+        }
+        owners.append(("route", content, layer, controller))
+      #else
+        check(false, "missing route controller")
+      #endif
+    } else {
+      for name in ["press", "link", "scroll", "button", "text", "image"] {
+        guard let (id, view) = host.views.first(where: { $0.value.accessibilityIdentifier == name })
+        else {
+          check(false, "missing shadow owner " + name)
+          continue
+        }
+        owners.append((name, view, host.layers[id] ?? view.layer, nil))
+      }
+    }
+    // Change one owner at a time. A shared ancestor would let another view's
+    // callback repaint this shadow and conceal the missed appearance change.
+    let styles: [UIUserInterfaceStyle] = [.light, .dark, .unspecified]
+    func apply(_ step: Int) {
+      guard step < owners.count * styles.count else {
+        report()
+        return
+      }
+      let owner = owners[step / styles.count]
+      let style = styles[step % styles.count]
+      if let controller = owner.controller {
+        controller.overrideUserInterfaceStyle = style
+        if #available(iOS 17, *) { controller.updateTraitsIfNeeded() }
+      } else {
+        owner.view.overrideUserInterfaceStyle = style
+      }
+      if #available(iOS 17, *) { owner.view.updateTraitsIfNeeded() }
+      DispatchQueue.main.async {
+        let scheme = style == .unspecified ? host.traitCollection.userInterfaceStyle : style
+        let expected = scheme == .dark ? [255, 221, 32, 255] : [20, 103, 61, 255]
+        let shadow = owner.layer.sublayers?.first { $0.shadowPath != nil }
+        let ink = shadow?.shadowColor.map { UIColor(cgColor: $0) }
+        let rgba = self.colour(ink, owner.view.traitCollection)?.map { Int(($0 * 255).rounded()) }
+        let name = owner.name + " style " + String(style.rawValue)
+        self.check(host.snapshot?.header.revision == revision, name + " published another scene")
+        self.check(owner.view.traitCollection.userInterfaceStyle == scheme, name + " missed traits")
+        self.check(rgba == expected, name + " shadow " + String(describing: rgba))
+        apply(step + 1)
+      }
+    }
+    apply(0)
+  }
+
+  func readViewportPaint(_ host: SessionView) {
+    guard let window = host.window, let screen = window.rootViewController?.view,
+      let revision = host.snapshot?.header.revision, let advance = button("Advance")
+    else {
+      check(false, "missing viewport or button")
+      finish()
+      return
+    }
+    func sample(_ style: UIUserInterfaceStyle, _ grouped: Bool) {
+      window.overrideUserInterfaceStyle = style
+      if #available(iOS 17, *) { window.updateTraitsIfNeeded() }
+      window.layoutIfNeeded()
+      let traits = screen.traitCollection
+      let actual = colour(screen.backgroundColor, traits)?.map { Int(($0 * 255).rounded()) }
+      let system = colour(.systemBackground, traits)?.map { Int(($0 * 255).rounded()) }
+      let expected = grouped ? (style == .dark ? [0, 0, 0, 255] : [242, 242, 247, 255]) : system
+      check(actual == expected, "window fill \(String(describing: actual))")
+      check(host.frame == screen.safeAreaLayoutGuide.layoutFrame, "safe frame")
+      check(hit(advance), "button hit")
+    }
+    if stage == 0 {
+      sample(.light, true)
+      sample(.dark, true)
+    }
+    sample(.light, stage == 0 || stage == 4)
+    guard stage < 4 else {
+      writePaint([
+        "refusal": host.failure?.text ?? "", "failures": failures, "comparisons": comparisons,
+      ])
+      return
+    }
+    paintRevision = revision
+    stage += 1
+    advance.sendActions(for: .touchUpInside)
     DispatchQueue.main.async { self.next() }
   }
   func readWindowPaint(_ host: SessionView) {
@@ -629,6 +982,10 @@ final class AppearanceChecks {
         return
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.next() }
+      return
+    }
+    if CommandLine.arguments.contains("--paint-viewport") {
+      readViewportPaint(host)
       return
     }
     var borders: [String: [Int]] = [:]

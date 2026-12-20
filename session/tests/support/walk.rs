@@ -737,12 +737,15 @@ fn colour(name: &str, e: &Value, turns: u64, at: &str, want: &str) -> Result<(),
     .map(drop)
 }
 
-/// `exact close` ends the session: it names each host it closed, `hosts` in order, and then
-/// the engine; the session's socket and directory `dir` are gone; and a verb after it is
-/// refused by name with its fix.
+/// A session with an engine closes it after the named hosts.
 pub fn close(app: &Path, dir: &Path, hosts: &[&str]) -> Result<(), Wrong> {
-    let e = run(app, "close", &["close"])?;
     let closed: Vec<&str> = hosts.iter().copied().chain(["engine"]).collect();
+    close_only(app, dir, &closed)
+}
+
+/// Check the exact list of closed hosts, directory removal and the next refusal.
+pub fn close_only(app: &Path, dir: &Path, closed: &[&str]) -> Result<(), Wrong> {
+    let e = run(app, "close", &["close"])?;
     let r = &e["result"];
     let fine = e["verdict"] == "pass" && r["session"] == "closed" && r["closed"] == json!(closed);
     fine.then_some(())

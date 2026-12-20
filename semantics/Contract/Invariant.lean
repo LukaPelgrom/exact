@@ -514,30 +514,30 @@ theorem mapM_mem {α β ε : Type} {f : α → Except ε β} :
     · obtain ⟨x, hx, hfx⟩ := mapM_mem hbs y hy
       exact ⟨x, List.mem_cons_of_mem _ hx, hfx⟩
 
-/-- Every timer is a task's: its action, its gate and its key. -/
+/-- Each timer keeps its task’s action and input expressions. -/
 theorem startTimers_tasks {p slots timers} (h : startTimers p slots = .ok timers) :
-    ∀ tm ∈ timers, ∃ t ∈ p.tasks, tm.action = t.action ∧ tm.gate = t.gate ∧ tm.key = t.key := by
+    ∀ tm ∈ timers, ∃ t ∈ p.tasks, tm.action = t.action ∧ tm.gate = t.gate ∧ tm.key = t.key ∧
+      ∀ e ∈ tm.delay.toList, e = t.ms := by
   intro tm htm
   obtain ⟨t, ht, hf⟩ := mapM_mem h tm htm
   dsimp only at hf
+  refine ⟨t, ht, ?_⟩
   split at hf
   · simp only [Except.pure_ok_iff] at hf
-    subst hf; exact ⟨t, ht, rfl, rfl, rfl⟩
+    subst hf; simp
+  split at hf
+  · simp only [Except.pure_ok_iff] at hf
+    subst hf; simp
   · simp only [Except.bind_ok_iff, Except.pure_ok_iff] at hf
     obtain ⟨_, _, _, _, rfl⟩ := hf
-    exact ⟨t, ht, rfl, rfl, rfl⟩
+    simp
 
 /-- Every timer runs a task's action. -/
 theorem startTimers_actions {p slots timers} (h : startTimers p slots = .ok timers) :
     ∀ tm ∈ timers, tm.action ∈ p.tasks.map (·.action) := by
   intro tm htm
-  obtain ⟨t, ht, hf⟩ := mapM_mem h tm htm
-  split at hf
-  · simp only [Except.pure_ok_iff] at hf
-    subst hf; exact List.mem_map_of_mem ht
-  · simp only [Except.bind_ok_iff, Except.pure_ok_iff] at hf
-    obtain ⟨_, _, _, _, rfl⟩ := hf
-    exact List.mem_map_of_mem ht
+  obtain ⟨t, ht, ha, _⟩ := startTimers_tasks h tm htm
+  rw [ha]; exact List.mem_map_of_mem ht
 
 /-- Where a slot's value at boot comes from: a root state's initializer
 (or `()`, for a late slot before boot settlement, or the device's stored

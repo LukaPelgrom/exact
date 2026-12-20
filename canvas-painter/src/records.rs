@@ -1,6 +1,40 @@
 //! Operand readers and the framing check that runs before a list is decoded.
 use crate::translate::CanvasError;
 use exact_canvas::list::{HEADER, Op, Record};
+use exact_gpu_painter::CompositeOp;
+
+pub(crate) fn composite_op(r: Record<'_>) -> Result<CompositeOp, CanvasError> {
+    use CompositeOp::*;
+    const OPS: [CompositeOp; exact_canvas::COMPOSITE.len()] = [
+        SourceOver,
+        SourceIn,
+        SourceOut,
+        SourceAtop,
+        DestinationOver,
+        DestinationIn,
+        DestinationOut,
+        DestinationAtop,
+        Lighter,
+        Copy,
+        Xor,
+        Multiply,
+        Screen,
+        Overlay,
+        Darken,
+        Lighten,
+        ColorDodge,
+        ColorBurn,
+        HardLight,
+        SoftLight,
+        Difference,
+        Exclusion,
+        Hue,
+        Saturation,
+        Color,
+        Luminosity,
+    ];
+    Ok(OPS[choice(r, OPS.len())?])
+}
 
 pub(crate) fn malformed(op: Op, reason: &str) -> CanvasError {
     CanvasError::Malformed(format!("{}: {reason}", op.name()))
@@ -25,11 +59,9 @@ pub(crate) fn framed(bytes: &[u8]) -> Result<(), CanvasError> {
 
 pub(crate) fn choice_at(r: Record<'_>, i: usize, bound: usize) -> Result<usize, CanvasError> {
     let x = r.at(i);
-    if x >= 0. && x < bound as f64 && x.fract() == 0. {
-        Ok(x as usize)
-    } else {
-        Err(malformed(r.op, "unknown enum operand"))
-    }
+    (x >= 0. && x < bound as f64 && x.fract() == 0.)
+        .then_some(x as usize)
+        .ok_or_else(|| malformed(r.op, "unknown enum operand"))
 }
 
 pub(crate) fn choice(r: Record<'_>, bound: usize) -> Result<usize, CanvasError> {
@@ -42,20 +74,16 @@ pub(crate) fn f32_at(r: Record<'_>, i: usize) -> Result<f32, CanvasError> {
 
 pub(crate) fn finite(op: Op, x: f64) -> Result<f32, CanvasError> {
     let x = x as f32;
-    if x.is_finite() {
-        Ok(x)
-    } else {
-        Err(malformed(op, "operand exceeds the painter's finite range"))
-    }
+    x.is_finite()
+        .then_some(x)
+        .ok_or_else(|| malformed(op, "operand exceeds the painter's finite range"))
 }
 
 pub(crate) fn positive(r: Record<'_>) -> Result<f32, CanvasError> {
     let value = f32_at(r, 0)?;
-    if value > 0. {
-        Ok(value)
-    } else {
-        Err(malformed(r.op, "expected a positive length"))
-    }
+    (value > 0.)
+        .then_some(value)
+        .ok_or_else(|| malformed(r.op, "expected a positive length"))
 }
 
 pub(crate) fn color(r: Record<'_>, start: usize) -> Result<[f32; 4], CanvasError> {
@@ -73,9 +101,7 @@ pub(crate) fn color(r: Record<'_>, start: usize) -> Result<[f32; 4], CanvasError
 
 pub(crate) fn object_id(r: Record<'_>) -> Result<u32, CanvasError> {
     let id = if r.is_empty() { -1. } else { r.at(0) };
-    if id == f64::from(id as u32) {
-        Ok(id as u32)
-    } else {
-        Err(malformed(r.op, "invalid object id"))
-    }
+    (id == f64::from(id as u32))
+        .then_some(id as u32)
+        .ok_or_else(|| malformed(r.op, "invalid object id"))
 }

@@ -287,6 +287,53 @@ impl MetalFrameExecutor {
         self.last_target_ns = Some(target_ns);
         period
     }
+
+    fn wait_forecast(
+        &mut self,
+        wake: &NoticeWake,
+        deadline: Option<u64>,
+        call_ns: u64,
+        bound_ns: u64,
+    ) -> Result<Wait<MetalFrameBinding>, String> {
+        let period = self.forecast_period_ns();
+        let update_at = *self
+            .forecast_target
+            .get_or_insert_with(|| call_ns.saturating_add(period));
+        let rest_at = call_ns.saturating_add(bound_ns);
+        loop {
+            if wake.interrupted() {
+                return Ok(Wait::Wake);
+            }
+            let now = ffi::host_time_ns();
+            if deadline.is_some_and(|d| d <= now) {
+                return Ok(Wait::Deadline);
+            }
+            if update_at <= now {
+                // Keep cadence unless this update arrived a period or more late.
+                let next = update_at.saturating_add(period);
+                self.forecast_target = Some(if next > now {
+                    next
+                } else {
+                    now.saturating_add(period)
+                });
+                self.binding_live.store(true, Ordering::Release);
+                return Ok(Wait::Update {
+                    target: update_at,
+                    period,
+                    kind: TargetKind::Forecast,
+                    binding: MetalFrameBinding {
+                        pending: None,
+                        live: self.binding_live.clone(),
+                    },
+                });
+            }
+            if now >= rest_at {
+                return Ok(Wait::Rest);
+            }
+            let due = deadline.map_or(update_at.min(rest_at), |d| d.min(update_at).min(rest_at));
+            thread::park_timeout(Duration::from_nanos(due.saturating_sub(now)));
+        }
+    }
 }
 
 /// Retires callbacks already begun and the update no frame took, then pauses
@@ -358,47 +405,7 @@ impl FrameExecutor<MetalDevice> for MetalFrameExecutor {
             {
                 // Offscreen `--exact-background` probe mode uses forecast pacing cleanly
                 // without waiting on a window server display link (`LLP 1258.000` D3).
-                let period = self.forecast_period_ns();
-                let update_at = *self
-                    .forecast_target
-                    .get_or_insert_with(|| call_ns.saturating_add(period));
-                let rest_at = call_ns.saturating_add(bound_ns);
-                loop {
-                    if wake.interrupted() {
-                        return Ok(Wait::Wake);
-                    }
-                    let now = ffi::host_time_ns();
-                    if deadline.is_some_and(|d| d <= now) {
-                        return Ok(Wait::Deadline);
-                    }
-                    if update_at <= now {
-                        let next = update_at.saturating_add(period);
-                        self.forecast_target = Some(if next > now {
-                            next
-                        } else {
-                            now.saturating_add(period)
-                        });
-                        self.binding_live.store(true, Ordering::Release);
-                        return Ok(Wait::Update {
-                            target: update_at,
-                            period,
-                            kind: TargetKind::Forecast,
-                            binding: MetalFrameBinding {
-                                pending: None,
-                                live: self.binding_live.clone(),
-                            },
-                        });
-                    }
-                    if now >= rest_at {
-                        return Ok(Wait::Rest);
-                    }
-                    let due = deadline
-                        .into_iter()
-                        .chain([update_at, rest_at])
-                        .min()
-                        .unwrap();
-                    thread::park_timeout(Duration::from_nanos(due.saturating_sub(now)));
-                }
+                return self.wait_forecast(wake, deadline, call_ns, bound_ns);
             }
             let frame_thread = wake.frame_thread();
             let need_resume = {
@@ -477,60 +484,18 @@ impl FrameExecutor<MetalDevice> for MetalFrameExecutor {
                 if now >= rest_at {
                     return Ok(Wait::Rest);
                 }
-                let due = deadline.into_iter().chain(Some(rest_at)).min().unwrap();
+                let due = deadline.map_or(rest_at, |d| d.min(rest_at));
                 thread::park_timeout(Duration::from_nanos(due.saturating_sub(now)));
             }
         }
         // Forecast fallback when no display link source is bound. A deadline or
         // a notice ends the wait but keeps the target, so a poll cadence shorter
         // than the period cannot put the update off for ever.
-        let period = self.forecast_period_ns();
         #[cfg(all(test, debug_assertions))]
         if self.seed == ExecutorSeed::FreshForecastEachWait {
             self.forecast_target = None;
         }
-        let update_at = *self
-            .forecast_target
-            .get_or_insert_with(|| call_ns.saturating_add(period));
-        let rest_at = call_ns.saturating_add(bound_ns);
-        loop {
-            if wake.interrupted() {
-                return Ok(Wait::Wake);
-            }
-            let now = ffi::host_time_ns();
-            if deadline.is_some_and(|d| d <= now) {
-                return Ok(Wait::Deadline);
-            }
-            if update_at <= now {
-                // The next target keeps the cadence, unless this one came a
-                // period or more late; then it is a period from now.
-                let next = update_at.saturating_add(period);
-                self.forecast_target = Some(if next > now {
-                    next
-                } else {
-                    now.saturating_add(period)
-                });
-                self.binding_live.store(true, Ordering::Release);
-                return Ok(Wait::Update {
-                    target: update_at,
-                    period,
-                    kind: TargetKind::Forecast,
-                    binding: MetalFrameBinding {
-                        pending: None,
-                        live: self.binding_live.clone(),
-                    },
-                });
-            }
-            if now >= rest_at {
-                return Ok(Wait::Rest);
-            }
-            let due = deadline
-                .into_iter()
-                .chain([update_at, rest_at])
-                .min()
-                .unwrap();
-            thread::park_timeout(Duration::from_nanos(due.saturating_sub(now)));
-        }
+        self.wait_forecast(wake, deadline, call_ns, bound_ns)
     }
 
     fn updates(&mut self, enabled: bool) -> Result<(), String> {

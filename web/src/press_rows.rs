@@ -27,12 +27,9 @@ pub(super) fn press_rows(
         let parts = if route.notfound {
             serde_json::Value::Null
         } else {
-            let parts: Vec<_> = plan
-                .str(route.pattern)
-                .split('/')
-                .map(|part| (!part.starts_with(':')).then_some(part))
-                .collect();
-            serde_json::json!(parts)
+            serde_json::json!(crate::routes::codec::pattern_literals(
+                plan.str(route.pattern)
+            ))
         };
         let index = *addresses.entry(path).or_insert(rows.len());
         let address = if index == rows.len() {

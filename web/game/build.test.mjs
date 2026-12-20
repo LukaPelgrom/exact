@@ -12,6 +12,19 @@ import * as swarm from '../../apps/vector-swarm/web/build.mjs';
 const read = path => readFileSync(path, 'utf8');
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value));
 
+test('the declared CLI is the only source of the game publisher', () => {
+  const saved = process.env.EXACT_TEST_TOOLS;
+  try {
+    process.env.EXACT_TEST_TOOLS = JSON.stringify({ CARGO_BIN_EXE_exact: process.execPath });
+    expect(garden.resolveExactCommand()).toEqual([process.execPath]);
+    process.env.EXACT_TEST_TOOLS = '{}';
+    expect(() => swarm.resolveExactCommand()).toThrow('tool exact is not declared');
+  } finally {
+    if (saved === undefined) delete process.env.EXACT_TEST_TOOLS;
+    else process.env.EXACT_TEST_TOOLS = saved;
+  }
+});
+
 test('both app entry points select the checked Contract page and retain their CLI defaults', () => {
   for (const [entry, app, port] of [[garden, 'plant-life', 8088], [swarm, 'vector-swarm', 8089]]) {
     expect(entry.buildPlan(entry.parseBuildArgs([])).wasmCommand.slice(1))
@@ -94,6 +107,8 @@ test('a third app needs only a world declaration and an embedded page', async ()
     const build = open();
     const out = join(root, 'release');
     const config = build.parseBuildArgs(['--out', out, '--check']);
+    const example = 'export const example = "development: (topic, bytes)";';
+    const worker = 'export const sample = `data.type === "development"`;';
     const run = (cmd, { env }) => {
       if (!env) {
         expect(cmd).toContain(app);
@@ -108,10 +123,10 @@ test('a third app needs only a world declaration and an embedded page', async ()
         mkdirSync(join(world, 'assets'));
         writeFileSync(join(world, 'assets/catalogue'), 'baked');
         writeFileSync(join(world, 'assets/facts'), 'facts');
-        writeFileSync(join(world, 'host2.mjs'), 'export {};');
+        writeFileSync(join(world, 'host2.mjs'), '// development: (topic, bytes) => {}');
         writeFileSync(join(world, 'fixture.wasm'), 'wasm');
-        writeFileSync(join(world, 'host.mjs'), 'export {};');
-        writeFileSync(join(world, 'worker.mjs'), 'export {};');
+        writeFileSync(join(world, 'host.mjs'), example);
+        writeFileSync(join(world, 'worker.mjs'), worker);
         writeFileSync(join(world, 'embed.mjs'), `export function open(canvas, { onPublish }) {
           onPublish('hud_json', '{"wind":3}');
           return { send: (...args) => canvas.push(args) };
@@ -128,6 +143,8 @@ test('a third app needs only a world declaration and an embedded page', async ()
     };
     build.buildWebApp(config, { run });
     const world = join(out, 'world');
+    expect(read(join(world, 'host.mjs'))).toBe(example);
+    expect(read(join(world, 'worker.mjs'))).toBe(worker);
     const bytes = read(join(world, 'bytes.json'));
     expect(existsSync(join(world, 'check'))).toBe(false);
     mkdirSync(join(world, 'check'));
@@ -183,6 +200,7 @@ test('a third app needs only a world declaration and an embedded page', async ()
       ['bytes.json', bytes.replace('forecast', 'other'), /forecast/],
       ['bridge.json', read(join(world, 'bridge.json')).replace('string', 'number'), /hud_json/],
       ['host2.mjs', 'const h = { development: (topic, bytes) => {} };', /development hook/],
+      ['worker.mjs', 'if (data.type === "development") dispatch(data);', /development hook/],
     ]) {
       const corrupt = (cmd, opts) => {
         const result = run(cmd, opts);

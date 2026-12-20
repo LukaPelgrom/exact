@@ -111,8 +111,8 @@ fn seeded_shared_pixels_are_handed_off_once_and_retired_with_the_image() {
         rgba: vec![255, 0, 0, 128, 0, 0, 255, 255],
     });
     let other = image.clone();
-    let left = sources.for_image(&image);
-    let right = sources.for_image(&other);
+    let left = sources.for_image(&image, (0, 0));
+    let right = sources.for_image(&other, (0, 0));
     assert!(Rc::ptr_eq(&left, &right));
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 3, 1).unwrap();
     let draw = |image: &Decoded, source: &Pattern, offset| {
@@ -130,7 +130,7 @@ fn seeded_shared_pixels_are_handed_off_once_and_retired_with_the_image() {
     sources.retire();
     draw(&other, &right, 1.);
     drop(right);
-    let again = sources.for_image(&other);
+    let again = sources.for_image(&other, (0, 0));
     draw(&other, &again, 2.);
     let weak = Rc::downgrade(&again);
     drop(again);
@@ -248,6 +248,44 @@ fn seeded_equal_files_share_pixels_but_keep_their_sources() {
 }
 
 #[test]
+fn seeded_thumbnail_matches_a_single_padded_draw_across_the_filter_threshold() {
+    for (width, height, w, h) in [
+        (128, 128, 31, 32),
+        (128, 128, 32, 32),
+        (512, 512, 64, 64),
+        (513, 447, 113, 79),
+        (983, 814, 93, 150),
+        (528, 576, 132, 144),
+        (256, 1088, 1, 68),
+    ] {
+        let image = Decoded::new(api::Raster {
+            width,
+            height,
+            rgba: (0..width * height)
+                .flat_map(|i| i.wrapping_mul(2654435761).to_le_bytes())
+                .collect(),
+        });
+        let pattern = Pattern::default();
+        let mut expected = ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+        let cr = cairo::Context::new(&expected).unwrap();
+        cr.scale(
+            f64::from(w) / f64::from(width),
+            f64::from(h) / f64::from(height),
+        );
+        let source = image.paint(&cr, &pattern).unwrap();
+        drop(cr);
+        let mut reduced = image.reduce(&pattern, w, h).unwrap();
+        assert_eq!(source.extend(), cairo::Extend::Pad);
+        let expected = expected.data().unwrap();
+        let actual = reduced.data().unwrap();
+        assert!(
+            expected[..] == actual[..],
+            "{width} × {height} to {w} × {h}"
+        );
+    }
+}
+
+#[test]
 fn seeded_thumbnail_reuses_only_an_exact_reduction_of_shared_pixels() {
     thumbnail(true);
 }
@@ -266,12 +304,12 @@ fn thumbnail(shared: bool) {
             .collect(),
     });
     let mut sources = Sources::default();
-    let pattern = sources.for_image(&image);
+    let pattern = sources.for_image(&image, (0, 0));
     let size = (8, 6);
     let full = [0., 0., 8., 6.];
     let mut actual = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 6).unwrap();
     let cr = cairo::Context::new(&actual).unwrap();
-    let other = shared.then(|| sources.for_image(&image));
+    let other = shared.then(|| sources.for_image(&image, (0, 0)));
     assert!(!image.thumbnail(&pattern, &cr, size, [0., -1., 8., 8.]));
     assert!(!image.thumbnail(&pattern, &cr, (16, 6), [0., 0., 16., 6.]));
     cr.scale(2., 2.);
@@ -294,7 +332,20 @@ fn thumbnail(shared: bool) {
     };
     let before = original();
     let other = other.as_ref().unwrap_or(&pattern);
+    // The first 48 pixels leave room for 48 more.
+    assert!(!image.thumbnail(other, &cr, (9, 6), [0., 0., 9., 6.]));
+    let mut smaller = ImageSurface::create(cairo::Format::ARgb32, 6, 8).unwrap();
+    let resized = cairo::Context::new(&smaller).unwrap();
+    assert!(image.thumbnail(other, &resized, (6, 8), [0., 0., 6., 8.]));
+    let second = other.preview.take().unwrap();
+    assert_eq!((second.width(), second.height()), (6, 8));
+    let pointer = second.to_raw_none();
+    other.preview.set(Some(second));
     assert!(!image.thumbnail(other, &cr, (7, 6), [0., 0., 7., 6.]));
+    resized.set_operator(cairo::Operator::Source);
+    assert!(image.thumbnail(other, &resized, (6, 8), [0., 0., 6., 8.]));
+    drop(resized);
+    assert_eq!(other.preview.take().unwrap().to_raw_none(), pointer);
     cr.set_operator(cairo::Operator::Source);
     assert!(image.thumbnail(other, &cr, size, full));
     assert_eq!(
@@ -303,13 +354,16 @@ fn thumbnail(shared: bool) {
     );
     drop(cr);
 
-    let mut direct = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 6).unwrap();
-    let cr = cairo::Context::new(&direct).unwrap();
-    cr.scale(8. / 48., 6. / 32.);
-    image.paint(&cr, &pattern).unwrap();
-    assert_eq!(original(), before);
-    drop(cr);
-    assert_eq!(&*actual.data().unwrap(), &*direct.data().unwrap());
+    for target in [&mut actual, &mut smaller] {
+        let (w, h) = (target.width(), target.height());
+        let mut direct = ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+        let cr = cairo::Context::new(&direct).unwrap();
+        cr.scale(f64::from(w) / 48., f64::from(h) / 32.);
+        image.paint(&cr, &pattern).unwrap();
+        assert_eq!(original(), before);
+        drop(cr);
+        assert_eq!(&*target.data().unwrap(), &*direct.data().unwrap());
+    }
 }
 
 #[test]
@@ -331,7 +385,7 @@ fn seeded_installed_pixels_reach_the_window_in_native_order() {
         let path = "assets/a.png";
         inputs.files.insert(path.into(), data.clone());
         let mut cache = Cache::new(inputs, mpsc::channel().0);
-        cache.start(&(), path);
+        cache.start(&(), path, &mut None);
         let State::Ready(Asset::Pixels(image)) = &cache.current[path] else {
             panic!("missing {color:?}")
         };
@@ -348,10 +402,234 @@ fn seeded_installed_pixels_reach_the_window_in_native_order() {
         assert_eq!(&surface.data().unwrap()[..], native);
         cache.current.clear();
         data.truncate(data.len() - 12);
-        cache.inputs.files.insert(path.into(), data);
-        cache.start(&(), path);
+        cache.opening.inputs.files.insert(path.into(), data);
+        cache.start(&(), path, &mut None);
         assert!(matches!(cache.current[path], State::Failed));
     }
+}
+
+#[test]
+fn seeded_conditional_thumbnails_release_full_pixels_and_restore_each_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    for (file, blue) in [("a.png", 54), ("b.png", 190)] {
+        let mut encoder =
+            png::Encoder::new(std::fs::File::create(assets.join(file)).unwrap(), 512, 512);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        let rgb: Vec<u8> = (0..512 * 512)
+            .flat_map(|i| [i as u8, (i / 512) as u8, blue])
+            .collect();
+        writer.write_image_data(&rgb).unwrap();
+        writer.finish().unwrap();
+    }
+    let plan = contract::compile(
+        r#"component App:
+  state on = false
+  action change:
+    on = !on
+  view:
+    column:
+      button "Change" press=change testId="change"
+      if on:
+        image "assets/a.png" width=96 height=96
+        image "assets/b.png" width=80 height=80
+"#,
+    )
+    .unwrap();
+    let app = api::describe(dir.path(), &plan, false).unwrap();
+    let bundle = api::encode(&app, &plan).unwrap();
+    for scale in [1, 2] {
+        let (app, plan) = api::open_window::<false, false>(&bundle).unwrap();
+        let original = &app.images.files["assets/a.png"];
+        let rgb = &Arc::new(original.clone());
+        let truncated = &Arc::new(rgb[..rgb.len() - 12].to_vec());
+        let mut scratch = None;
+        assert!(Decoded::conditional(truncated, (96, 96), &mut scratch).is_none());
+        assert!(Decoded::conditional(rgb, (96, 80), &mut scratch).is_none());
+        assert!(Decoded::conditional(rgb, (129, 129), &mut scratch).is_none());
+        assert!(Decoded::conditional(rgb, (96, 96), &mut scratch).is_some());
+        drop(scratch);
+        let opening = Opening::prepare(app.images, &plan, scale);
+        assert!(opening.items.is_empty());
+        let mut cache = Cache::new(opening, mpsc::channel().0);
+        let mut host: crate::Host =
+            crate::Host::boot_product(plan, "/", (), (), (360, 480), api::desktop_links()).unwrap();
+        for show in [false, true, false, true] {
+            host.frame().unwrap();
+            let rows = host.engine.image_and_vector_rows().unwrap().0;
+            let (_, sizes) = cache.resolve(&(), host.snapshot(), &rows, 16.);
+            assert_eq!(sizes.len(), if show { 2 } else { 0 });
+            assert_eq!(cache.current.len(), sizes.len());
+            for (path, n) in [("assets/a.png", 96), ("assets/b.png", 80)] {
+                let file = cache
+                    .opening
+                    .conditional
+                    .get(path)
+                    .map(|(_, data)| data.as_ref())
+                    .unwrap_or_else(|| &cache.opening.inputs.files[path]);
+                if !show {
+                    continue;
+                }
+                let State::Ready(Asset::Pixels(image)) = &cache.current[path] else {
+                    panic!("expected decoded pixels");
+                };
+                assert_eq!(
+                    (image.width, image.height, image.bytes),
+                    (512, 512, 512 * 512 * 4)
+                );
+                let pattern = image.pattern((0, 0));
+                let prepared = scale == 1 && !cfg!(feature = "commands");
+                let preview = pattern.preview.take();
+                assert_eq!(preview.is_some(), prepared);
+                if let Some(surface) = preview {
+                    assert!(std::ptr::eq(image.encoded.as_deref().unwrap(), file));
+                    let reference = Decoded::new(api::png(file).unwrap());
+                    let expected = reference.reduce(&Pattern::default(), n, n).unwrap();
+                    assert_eq!(
+                        surface.take_data().unwrap().as_ref(),
+                        expected.take_data().unwrap().as_ref()
+                    );
+                }
+                let target = ImageSurface::create(Format::ARgb32, 512, 512).unwrap();
+                let cr = Context::new(&target).unwrap();
+                image.paint(&cr, &pattern).unwrap();
+                drop(cr);
+                let expected = prepare(api::png(file).unwrap().rgba);
+                target
+                    .with_data(|pixels| assert_eq!(pixels, expected))
+                    .unwrap();
+            }
+            host.press(host.find("change").unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn seeded_opening_paints_a_single_thumbnail_and_restores_the_exact_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let path = "assets/a.png";
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 512, 512);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    let rgba: Vec<u8> = (0..512 * 512)
+        .flat_map(|i| [i as u8, (i / 13) as u8, 32, (i / 37) as u8])
+        .collect();
+    writer.write_image_data(&rgba).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(assets.join("a.png"), &bytes).unwrap();
+    std::fs::write(assets.join("copy.png"), &bytes).unwrap();
+    let open = |suffix: &str| {
+        let text = format!(
+            r#"component App:
+  state on = false
+  action change:
+    on = !on
+  view:
+    column:
+      button "Change" press=change
+      image "assets/a.png" width=96 height=96{suffix}
+"#
+        );
+        let plan = contract::compile(&text).unwrap();
+        let package = api::describe(dir.path(), &plan, false).unwrap();
+        let bundle = api::encode(&package, &plan).unwrap();
+        let (package, plan) = api::open_window::<false, false>(&bundle).unwrap();
+        Opening::prepare(package.images, &plan, 1)
+    };
+    for suffix in [
+        " min-width=0 flex-shrink=1",
+        "\n      image \"assets/a.png\" width=80 height=80",
+        "\n      image \"assets/copy.png\" width=80 height=80",
+        "\n      image (on ? \"assets/copy.png\" : \"assets/a.png\") width=80 height=80",
+    ] {
+        let opening = open(suffix);
+        assert_eq!(opening.items.len(), 1, "{suffix}");
+        assert_eq!(opening.inputs.files.len(), 1, "{suffix}");
+        assert!(
+            opening.items[path].pattern((0, 0)).original.get().is_some(),
+            "{suffix}"
+        );
+    }
+    // A first frame can skip the prepared node entirely.
+    let mut late = Cache::new(open(""), mpsc::channel().0);
+    late.opening.items.clear();
+    late.opening.inputs.finish_initial();
+    late.start(&(), path, &mut None);
+    assert!(matches!(late.current[path], State::Ready(Asset::Pixels(_))));
+
+    // The compositor can shrink the row before assigning the final width.
+    // Keep the checked file untouched through both exact draws.
+    if !cfg!(feature = "commands") {
+        let first = |size| {
+            let mut cache = Cache::new(open(""), mpsc::channel().0);
+            cache.start(&(), path, &mut None);
+            let State::Ready(Asset::Pixels(image)) = &cache.current[path] else {
+                panic!("expected opening pixels");
+            };
+            (image.clone(), image.pattern(size))
+        };
+        for size in [(0, 0), (96, 96), (128, 128), (129, 1)] {
+            let (_, source) = first(size);
+            assert!(source.original.get().is_none());
+            assert!(source.small.get().is_none());
+        }
+        let (image, source) = first((67, 96));
+        assert!(source.original.get().is_none());
+        assert!(source.small.get().is_some());
+        let reference = Decoded::new(api::png(&bytes).unwrap());
+        let original = Pattern::default();
+        for w in [67, 96, 67] {
+            let mut target = ImageSurface::create(Format::ARgb32, w, 96).unwrap();
+            let cr = Context::new(&target).unwrap();
+            assert!(image.thumbnail(&source, &cr, (w, 96), [0., 0., f64::from(w), 96.]));
+            drop(cr);
+            assert!(source.original.get().is_none());
+            assert_eq!(
+                image.pixels.lock().unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+            let mut direct = ImageSurface::create(Format::ARgb32, w, 96).unwrap();
+            let cr = Context::new(&direct).unwrap();
+            cr.scale(f64::from(w) / 512., 96. / 512.);
+            reference.paint(&cr, &original).unwrap();
+            drop(cr);
+            assert_eq!(&*target.data().unwrap(), &*direct.data().unwrap());
+        }
+        let mut target = ImageSurface::create(Format::ARgb32, 512, 512).unwrap();
+        let cr = Context::new(&target).unwrap();
+        image.paint(&cr, &source).unwrap();
+        drop(cr);
+        assert_eq!(&*target.data().unwrap(), prepare(rgba.clone()));
+    }
+    let mut cache = Cache::new(open(""), mpsc::channel().0);
+    let checked = cache.opening.inputs.files[path].as_ptr();
+    cache.start(&(), path, &mut None);
+    let State::Ready(Asset::Pixels(image)) = &cache.current[path] else {
+        panic!("expected a prepared picture");
+    };
+    if !cfg!(feature = "commands") {
+        let original = image.pixels.lock().unwrap();
+        assert_eq!(original.as_ref().unwrap().as_ptr(), checked);
+        assert!(!cache.opening.inputs.files.contains_key(path));
+    }
+    let pattern = image.pattern((0, 0));
+    let target = ImageSurface::create(Format::ARgb32, 512, 512).unwrap();
+    let cr = Context::new(&target).unwrap();
+    assert!(image.thumbnail(&pattern, &cr, (96, 96), [0., 0., 96., 96.]));
+    assert_eq!(pattern.original.get().is_some(), cfg!(feature = "commands"));
+    assert_eq!(image.bytes, rgba.len());
+    cr.set_operator(cairo::Operator::Source);
+    image.paint(&cr, &pattern).unwrap();
+    drop(cr);
+    let expected = prepare(rgba);
+    target
+        .with_data(|pixels| assert_eq!(pixels, expected))
+        .unwrap();
 }
 
 #[test]
@@ -428,12 +706,12 @@ fn seeded_opening_paints_only_checked_fixed_images_at_unit_scale() {
             assert!(sizes.iter().any(|size| size.source == changing));
             for path in ["assets/a.png", "assets/b.png"] {
                 assert_eq!(
-                    cache.inputs.files.contains_key(path),
+                    cache.opening.inputs.files.contains_key(path),
                     cfg!(feature = "commands")
                 );
             }
             for path in ["assets/c.png", "assets/d.png"] {
-                assert!(cache.inputs.files.contains_key(path));
+                assert!(cache.opening.inputs.files.contains_key(path));
             }
             host.press(host.find("change").unwrap()).unwrap();
         }
@@ -444,13 +722,13 @@ fn seeded_opening_paints_only_checked_fixed_images_at_unit_scale() {
         assert_eq!(opening.items.len(), 1);
         let mut cache = Cache::new(opening, mpsc::channel().0);
         let path = "assets/a.png";
-        cache.start(&(), path);
-        assert!(cache.prepared.is_empty());
-        assert!(cache.inputs.files.contains_key(path));
+        cache.start(&(), path, &mut None);
+        assert!(cache.opening.items.is_empty());
+        assert!(cache.opening.inputs.files.contains_key(path));
         let State::Ready(Asset::Pixels(prepared)) = &cache.current[path] else {
             panic!("missing checked image");
         };
-        let source = Sources::default().for_image(prepared);
+        let source = Sources::default().for_image(prepared, (0, 0));
         let preview = source.preview.take().unwrap();
         assert_eq!((preview.width(), preview.height()), (96, 96));
         let first = preview.to_raw_none();
@@ -468,7 +746,7 @@ fn seeded_opening_paints_only_checked_fixed_images_at_unit_scale() {
             pixels
         };
         let reference = Decoded::new(api::png(&original_bytes).unwrap());
-        let original = Sources::default().for_image(&reference);
+        let original = Sources::default().for_image(&reference, (0, 0));
         for n in [size, 192] {
             assert_eq!(paint(prepared, &source, n), paint(&reference, &original, n));
         }
@@ -509,7 +787,7 @@ fn seeded_collection_files_ignore_retired_decodes_even_for_reused_handles() {
     assert_eq!(cache.serial, 1);
     assert!(cache.displayed.is_empty());
     assert!(cache.current.is_empty());
-    cache.start(&(), &url);
+    cache.start(&(), &url, &mut None);
     assert!(matches!(cache.current[&url], State::Failed));
     cache.current.insert(url.clone(), State::Pending(2));
     cache.pending += 1;

@@ -192,12 +192,6 @@ pub(crate) struct Entry(pub Player, pub String, pub EntryKind);
 pub struct Bindings {
     pub(crate) entries: Vec<Entry>,
 }
-pub(crate) fn check_target(s: &str) -> Result<(), BindingError> {
-    if s.is_empty() || s.bytes().any(|b| !b.is_ascii_graphic() || b == b'#') {
-        return Err(BindingError::InvalidTarget(s.into()));
-    }
-    Ok(())
-}
 fn parse_keys(keys: [&str; 4], loose: bool) -> Result<[u16; 4], BindingError> {
     let mut numbers = [0; 4];
     for (at, name) in keys.into_iter().enumerate() {
@@ -226,6 +220,13 @@ impl Bindings {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Checks an action or axis name even when it has no assigned controls.
+    pub fn check_target(s: &str) -> Result<(), BindingError> {
+        if s.is_empty() || s.bytes().any(|b| !b.is_ascii_graphic() || b == b'#') {
+            return Err(BindingError::InvalidTarget(s.into()));
+        }
+        Ok(())
+    }
     /// Parses bindings from text; refuses unknown controls and ambiguous pairs.
     pub fn parse(text: &str) -> Result<Self, BindingError> {
         Self::parse_inner(text, None)
@@ -252,7 +253,7 @@ impl Bindings {
             }
             let p = t[0].strip_prefix('p').and_then(|x| x.parse().ok());
             let player = Player(p.ok_or_else(|| pe(format!("bad player `{}`", t[0])))?);
-            check_target(t[2])?;
+            Self::check_target(t[2])?;
             let kind = match t[1] {
                 "action" if t.len() == 4 => EntryKind::Action(
                     Control::parse(t[3])
@@ -296,7 +297,7 @@ impl Bindings {
         check: bool,
     ) -> Result<&mut Self, BindingError> {
         if check {
-            check_target(&e.1)?;
+            Self::check_target(&e.1)?;
         }
         let at = self.entries.partition_point(|old| compare(old, &e).is_lt());
         self.entries.insert(at, e);

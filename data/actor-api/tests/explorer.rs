@@ -1,4 +1,7 @@
 //! Hostless explorer for LLP 1192 D1 stateful data-actor invariants (S1).
+#[path = "../../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
 use exact_data_actor_api::*;
 
 fn sample_grant(stream_id: u64, epoch: u64) -> PassthroughGrant {
@@ -493,4 +496,31 @@ fn seeded_sign_out_clears_ordering_cursors_and_fences_at_u64_max() {
         )
         .unwrap();
     assert_eq!(after_sign_out, DeliveryVerdict::DroppedOwnerEnded);
+}
+
+#[test]
+fn active_and_paused_deltas_reuse_the_ordering_key_at_capacity() {
+    let mut door = ActorDoor::new("acct-1", 1, 7, DecodeBudget::default());
+    door.max_ordering_cursors = 1;
+    door.register_stream(sample_grant(1, 1), 4, 4096).unwrap();
+    for life in [OwnerLife::Active, OwnerLife::HiddenPaused] {
+        door.set_owner_life(1, life).unwrap();
+        let seq = door.last_seq(1).unwrap() + 1;
+        let mut send = |seq| {
+            let d = sample_delta(1, seq, 1, b"x");
+            allocations::measure(|| {
+                door.admit_delta(d, accept_nonempty_utf8, |_| Ok(()))
+                    .unwrap()
+            })
+        };
+        send(seq);
+        let (verdict, count, _, _) = send(seq + 1);
+        assert_eq!(
+            verdict == DeliveryVerdict::HeldPaused,
+            life == OwnerLife::HiddenPaused
+        );
+        assert_eq!(count, 0);
+    }
+    assert_eq!(door.committed_count(1), Some(2));
+    assert_eq!(door.queued_count(1), Some(2));
 }

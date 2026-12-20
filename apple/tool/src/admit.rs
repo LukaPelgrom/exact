@@ -1,12 +1,14 @@
 //! Pure iOS target admission check shared with `exact check ios` (`LLP 1258.003` D4.2/D4.3).
 
-use exact_core_plan::native_tables::{
-    is_alertdialog_role, is_popover_command, is_popover_hide_action, uikit_admits_popover_close,
-    uikit_refuses_popover_root,
-};
-use exact_plan::{ArmsId, BindingKind, BindingsRow, NodesId, NodesRow, Plan};
+use crate::build::native_views::local;
+use exact_apple_stamp::classify::{touch_action_refusal, TOUCH_ACTION_HINT};
+pub use exact_apple_stamp::popovers::last_prop;
+use exact_apple_stamp::popovers::{self, all_closed_words, node_scope, single_constant_word};
+use exact_diag::Range;
+use exact_plan::{NodesId, NodesRow, Plan};
+use exact_scene::{Host, Role};
 use exact_schema::{ControlKind, NodeType, PropId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// One structured iOS target admission refusal with actionable guidance.
@@ -36,25 +38,32 @@ impl IosAdmissionRefusal {
 
 const ROTATION_HINT: &str = "On macOS, use a literal rotation around z. On iOS, use one rotate declaration with a literal angle or a Boolean choice between literal angles. If the guard reads a component prop, rotate a wrapper in the caller. Give the dataset literal keys and vary only their values. On a gesture node, rotate around the z axis. Move nonzero rotations off the transformDragFor handle and its ancestors.";
 
+const TRANSITION_HINT: &str = "Use a literal transition list or `none`. On iOS, you can choose among literal lists with the same properties and delay per property. Vary only duration and supported easing, such as `linear` or `ease-out`.";
+
 const SCALE_ORIGIN_HINT: &str = "Remove `transform-origin` from this node. For a scale pivot on iOS or macOS, put `scale` and a literal `transform-origin` on a wrapper. Keep rotation, translation, gestures and layout transitions on the child.";
+
+pub const CONTROL_SIZE_HINT: &str = "Choose small, regular or large for a plain, bordered or bordered-prominent button. With host.ios.minimumOS of 26.0 or later, you can also use glass, prominent-glass, clear-glass or prominent-clear-glass.";
 
 /// Maps well-known refused admission keys to concrete author guidance (`LLP 1258.003` D4.3).
 pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
     for (key, hint) in [
+        ("value.style.transition", TRANSITION_HINT),
         ("value.style.rotate_axis", ROTATION_HINT),
         ("value.style.rotate", ROTATION_HINT),
         ("value.style.transform_origin", SCALE_ORIGIN_HINT),
-        ("value.style.control_size", "choose among small, regular and large on a native plain, bordered, bordered-prominent, glass, prominent-glass or clear-glass button"),
+        ("value.style.control_size", CONTROL_SIZE_HINT),
         ("value.style.field_sizing", "use literal `field-sizing=\"content\"` on a textarea with `value` and an `input` handler that updates it, or use fixed sizing"),
         ("value.style.resize", "use literal `resize=\"none\"` on a textarea or omit `resize` to leave sizing to layout"),
         ("style.backdrop_filter", "use `backgroundMaterial=\"thin\"` (or `\"regular\"` / `\"thick\"` / `\"ultra-thin\"`) for a system material or its translucent fallback"),
         ("list.window-insets", "put padding and gap on the row wrapper inside the virtualized `<list>` rather than `padding`/`gap` directly on `<list>`"),
+        ("handlers.event.intersect", "For paging, put `reachend=` on a `list virtualized=true` with one direct keyed `for`. The action receives no visibility record. To read offsets, put `scroll=` on the scroller."),
         ("handlers.event.transformgeometry", r#"If you only need the release, remove `transformDragFor` and `transformgeometry`. Put `gesture="photo-transform()"` and `transformrelease=` on the moving element."#),
+        ("handlers.scrolldragstart-target", "attach `scrolldragstart=` to a `scroll` or `list`"),
         ("handlers.refresh-target", "attach `refresh=` only on `<scroll>` or `<list>` nodes"),
         ("value.prop.navigationDetent", "use ascending space-separated sheet heights such as `medium large`, `45% large`, `300 large` or `fit-content large` in every branch"),
         ("value.prop.navigationGrabber", "choose `visible`, `hidden` or `auto` in every branch"),
         ("prop.navigationDetent", "set `navigationDetent` on a dialog sheet or declare `detents` on the modal route"),
-        ("prop.navigationGrabber", "set `navigationGrabber` on a dialog sheet"),
+        ("prop.navigationGrabber", "set `navigationGrabber` on a dialog sheet or the keyed root of a sheet route"),
         ("prop.refreshing-target", "attach `refreshing=` only on `<scroll>` or `<list>` nodes"),
     ] {
         if raw.contains(key) {
@@ -93,49 +102,6 @@ pub(crate) fn paint_sites(
         .collect()
 }
 
-pub fn last_prop(plan: &Plan, node: &NodesRow, prop: PropId) -> Option<BindingsRow> {
-    node.bindings
-        .iter()
-        .map(|id| plan.binding(id))
-        .filter(|b| b.kind == BindingKind::Prop && b.id == prop as u16)
-        .last()
-}
-
-fn all_closed_words(
-    plan: &Plan,
-    binding: &BindingsRow,
-    mut pred: impl FnMut(&str) -> bool,
-) -> bool {
-    let mut saw = false;
-    let mut ok = true;
-    let closed = exact_core_plan::closed_string_words(plan, binding, |word| {
-        saw = true;
-        ok &= pred(word);
-    });
-    closed && saw && ok
-}
-
-fn single_constant_word(plan: &Plan, binding: &BindingsRow) -> Option<String> {
-    let mut first: Option<String> = None;
-    let mut unique = true;
-    let closed = exact_core_plan::closed_string_words(plan, binding, |word| {
-        if word.is_empty() {
-            unique = false;
-        } else if let Some(prev) = first.as_deref() {
-            if prev != word {
-                unique = false;
-            }
-        } else {
-            first = Some(word.to_owned());
-        }
-    });
-    if closed && unique {
-        first
-    } else {
-        None
-    }
-}
-
 fn minute_picker_supported(plan: &Plan, node: &NodesRow) -> bool {
     let bound = |id, fallback| match last_prop(plan, node, id) {
         None => Some(fallback),
@@ -150,28 +116,6 @@ fn minute_picker_supported(plan: &Plan, node: &NodesRow) -> bool {
         })
 }
 
-fn node_scope(plan: &Plan, node: NodesId) -> Option<TargetScope> {
-    let mut arms = Vec::new();
-    let mut top = node;
-    let (mut parent, mut arm) = (Some(node), None);
-    // Each step discards one node or arm. A valid chain cannot be longer than the plan.
-    for _ in 0..=plan.nodes.len() + plan.arms.len() {
-        if let Some(n) = parent.take() {
-            top = n;
-            let row = plan.node(n);
-            (parent, arm) = (row.parent, row.arm);
-            continue;
-        }
-        let Some(a) = arm.take() else {
-            return Some((top, arms));
-        };
-        arms.push(a);
-        let region = plan.region(plan.arm(a).region);
-        (parent, arm) = (region.parent, region.arm);
-    }
-    None
-}
-
 /// A site under a fixed, unselected arm cannot request a native presentation.
 /// Keep the full plan for the engine, including original diagnostic sites.
 pub fn inactive_site(plan: &Plan, node: NodesId) -> bool {
@@ -181,54 +125,16 @@ pub fn inactive_site(plan: &Plan, node: NodesId) -> bool {
     })
 }
 
-type TargetScope = (NodesId, Vec<ArmsId>);
-
-fn collect_alertdialog_popover_targets(plan: &Plan) -> Vec<(String, TargetScope)> {
-    let mut candidates = Vec::new();
-    let mut shadowed = BTreeSet::new();
-    let mut any_open_non_alert_id = false;
-    for (idx, node) in plan.nodes.iter().enumerate() {
-        let node_id = NodesId(idx as u32);
-        let id_binding = last_prop(plan, &node, PropId::Id);
-        let guaranteed_popover = last_prop(plan, &node, PropId::Popover)
-            .is_some_and(|b| all_closed_words(plan, &b, |_| true));
-        let is_alertdialog = last_prop(plan, &node, PropId::AccessibilityRole)
-            .is_some_and(|b| all_closed_words(plan, &b, is_alertdialog_role));
-        if guaranteed_popover && is_alertdialog {
-            if let (Some(id), Some(scope)) = (
-                id_binding
-                    .as_ref()
-                    .and_then(|b| single_constant_word(plan, b)),
-                node_scope(plan, node_id),
-            ) {
-                candidates.push((id, scope));
-                continue;
-            }
-        }
-        if let Some(id_b) = id_binding {
-            let closed = exact_core_plan::closed_string_words(plan, &id_b, |id| {
-                if !id.is_empty() {
-                    shadowed.insert(id.to_owned());
-                }
-            });
-            if !closed {
-                any_open_non_alert_id = true;
-            }
-        }
+pub(crate) fn product_menus(plan: &Plan) -> crate::Result<bool> {
+    let admission = popovers::inspect(plan, inactive_site);
+    if let Some(message) = admission.message() {
+        return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
     }
-    if any_open_non_alert_id {
-        candidates.clear();
-    } else {
-        candidates.retain(|(id, _)| !shadowed.contains(id));
-    }
-    candidates
+    Ok(!admission.menus.is_empty())
 }
 
-pub(crate) fn product_refusals(plan: &Plan, has_canvas: bool, has_world: bool) -> Vec<String> {
-    let mut refusals: Vec<_> = crate::selection::kind_refusals(plan, has_canvas || has_world)
-        .into_iter()
-        .map(|r| format!("{}. {}", r.description, r.guidance.trim_end_matches('.')))
-        .collect();
+pub(crate) fn canvas_refusals(plan: &Plan, has_canvas: bool) -> Vec<String> {
+    let mut refusals = Vec::new();
     if has_canvas && exact_apple_stamp::vectors::needed(plan) {
         refusals.push(
             "this Canvas 2D catalogue has no Svg companion; separate those compositions".into(),
@@ -239,24 +145,6 @@ pub(crate) fn product_refusals(plan: &Plan, has_canvas: bool, has_world: bool) -
             "plans combining Canvas and native glass/materials are not yet supported on Apple"
                 .into(),
         );
-    }
-    if has_canvas && exact_core_link::plan_uses_select(plan) {
-        refusals.push("a select control alongside a Canvas 2D drawer".into());
-    }
-    if has_canvas && crate::selection::native(plan, "Range") {
-        refusals.push("a range control alongside a Canvas 2D drawer".into());
-    }
-    if has_canvas && crate::selection::native(plan, "Switch") {
-        refusals.push("a switch control alongside a Canvas 2D drawer".into());
-    }
-    if has_canvas && crate::selection::native(plan, "Time") {
-        refusals.push("a time input alongside a Canvas 2D drawer".into());
-    }
-    if has_canvas && crate::selection::native(plan, "File") {
-        refusals.push("a file input alongside a Canvas 2D drawer".into());
-    }
-    if has_canvas && crate::selection::native(plan, "Date") {
-        refusals.push("a date input alongside a Canvas 2D drawer".into());
     }
     if has_canvas && exact_core_link::plan_uses_video(plan) {
         refusals.push("plans combining Canvas and <video> are not yet supported on Apple".into());
@@ -288,49 +176,79 @@ pub(crate) fn fresh_entry(
         .map_err(|error| format!("/start_url {error}"))
 }
 
+pub(crate) fn audio(
+    plan: &Plan,
+    manifest: &serde_json::Value,
+    standalone: bool,
+) -> Result<bool, &'static str> {
+    let Some((_, unlinked)) = exact_apple_stamp::classify::unlinked_audio(plan) else {
+        return Ok(false);
+    };
+    if !standalone {
+        return Err(unlinked);
+    }
+    if manifest["host"]["ios"]["backgroundModes"]
+        .as_array()
+        .is_some_and(|modes| modes.iter().any(|mode| mode == "audio"))
+    {
+        return Err(
+            "Remove audio from host.ios.backgroundModes. UIKit audio plays only in the foreground.",
+        );
+    }
+    if plan.nodes.iter().any(|n| {
+        exact_core_plan::native_tables::is_audio(plan, &n)
+            && !exact_core_plan::native_tables::foreground_audio(plan, &n)
+    }) {
+        return Err("Use foreground audio without controls or handlers. Bind src, paused, autoplay, loop, muted, volume or playbackRate.");
+    }
+    Ok(true)
+}
+
 /// Checks whether `plan` is admitted for native iOS without spawning Cargo or Swift.
 pub fn admit_ios_plan(
     plan: &Plan,
     app_dir: &Path,
     is_origin: bool,
 ) -> Result<(), Vec<IosAdmissionRefusal>> {
-    check_ios_plan(plan, app_dir, is_origin, true)
+    check_ios_plan(plan, app_dir, is_origin, true).map(drop)
 }
 
 /// Run UIKit presentation checks even when shared engine admission already refused the plan.
+/// Return the keys in `apple.permissions` that no selected provider writes to `Info.plist`.
 pub fn check_ios_plan(
     plan: &Plan,
     app_dir: &Path,
     is_origin: bool,
     check_links: bool,
-) -> Result<(), Vec<IosAdmissionRefusal>> {
+) -> Result<Vec<String>, Vec<IosAdmissionRefusal>> {
+    let app_error = |key, message, guidance| IosAdmissionRefusal {
+        nodes: Vec::new(),
+        binding: None,
+        key,
+        message,
+        guidance,
+    };
     let manifest = contract::Manifest::read(app_dir).map_err(|message| {
-        vec![IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: None,
+        vec![app_error(
+            None,
             message,
-            guidance: Some("repair app.json before checking iOS".into()),
-        }]
+            Some("repair app.json before checking iOS".into()),
+        )]
     })?;
     let mut refusals = Vec::new();
     if let Err(message) = fresh_entry(plan, &manifest.json) {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some("start_url".into()),
+        refusals.push(app_error(
+            Some("start_url".into()),
             message,
-            guidance: Some("use a path declared in the app's routes".into()),
-        });
+            Some("use a path declared in the app's routes".into()),
+        ));
     }
     if let Err(message) = crate::build::haptics::Patterns::for_plan(app_dir, &manifest.json, plan) {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some("apple.haptics".into()),
+        refusals.push(app_error(
+            Some("apple.haptics".into()),
             message,
-            guidance: Some("check the cue and bundle-relative resource paths in app.json".into()),
-        });
+            Some("check the cue and bundle-relative resource paths in app.json".into()),
+        ));
     }
     let tier2 = !is_origin && crate::selection::needs_tier2_text(plan);
     let has_world = manifest
@@ -339,59 +257,46 @@ pub fn check_ios_plan(
         .and_then(|v| v.as_object())
         .is_some_and(|worlds| !worlds.is_empty());
     let canvas = !has_world && crate::selection::app_drawers_requested(plan, app_dir, false);
-    if let Err(message) =
-        crate::build::clipboard::select(plan, &manifest.json, !is_origin && !canvas && !has_world)
-    {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some("command.copyText".into()),
-            message,
-            guidance: None,
-        });
+    let standalone = !is_origin && !canvas && !has_world;
+    if let Err(message) = manifest.admit_data_actor(standalone, true) {
+        refusals.push(app_error(Some("dataActor".into()), message, None));
     }
-    // An account-origin product skips the core admission that refuses `orientationlock`
-    // everywhere until a target has a consumer (LLP 1172.008.001 D3).
-    let orientation = exact_schema::PropId::Orientationlock as u16;
-    if is_origin
-        && plan
-            .bindings
-            .iter()
-            .any(|b| b.kind == exact_plan::BindingKind::Prop && b.id == orientation)
-    {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some("prop.orientationlock".into()),
-            message: "Omit `orientationlock`. This target cannot change the orientation policy for a mounted view.".into(),
-            guidance: None,
-        });
+    if let Err(message) = crate::build::clipboard::select(plan, &manifest.json, standalone) {
+        refusals.push(app_error(Some("command.copyText".into()), message, None));
     }
-    let wake = if is_origin || canvas || has_world {
-        exact_apple_stamp::classify::unlinked_wakelock(plan)
-    } else {
-        None
+    if let Some((key, message)) =
+        crate::build::delivery::check_ios(plan, || crate::build::delivery::configured(app_dir))
+    {
+        refusals.push(app_error(Some(key.into()), message, None));
+    }
+    let mut check = |refusal: Option<(&str, &str)>| {
+        if let Some((key, message)) = refusal {
+            refusals.push(app_error(Some(key.into()), message.into(), None));
+        }
     };
-    let placement = if canvas || is_origin {
-        exact_apple_stamp::classify::unlinked_list_placement(plan)
-    } else {
-        None
-    };
-    let command = crate::build::sharing::command_refusal(plan, canvas, is_origin);
-    for (key, message) in [command, placement, wake].into_iter().flatten() {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some(key.into()),
-            message: message.into(),
-            guidance: None,
-        });
+    check(crate::build::sharing::command_refusal(
+        plan, canvas, is_origin,
+    ));
+    if canvas || is_origin {
+        check(exact_apple_stamp::classify::unlinked_list_placement(plan));
+    }
+    if !standalone {
+        check(exact_apple_stamp::classify::unlinked_wakelock(plan));
+        check(exact_apple_stamp::classify::unlinked_orientationlock(plan));
+    }
+    if let Err(message) = audio(plan, &manifest.json, standalone) {
+        refusals.push(app_error(
+            Some("node.Audio".into()),
+            message.into(),
+            Some(message.into()),
+        ));
     }
     if let Some((node, message)) = crate::build::button_metrics::target_error(plan, &manifest) {
-        let binding = plan.node(node).bindings.iter().find(|&id| {
-            let b = plan.binding(id);
-            b.kind == BindingKind::Style && b.id == exact_schema::StyleId::ControlSize as u16
-        });
+        let binding = plan
+            .node(node)
+            .bindings
+            .iter()
+            .find(|&id| exact_core_plan::button_size_binding(&plan.binding(id)));
         refusals.push(IosAdmissionRefusal {
             nodes: vec![node],
             binding,
@@ -400,24 +305,15 @@ pub fn check_ios_plan(
             guidance: Some(message.into()),
         });
     }
-    if (canvas || has_world || is_origin) && crate::build::button_metrics::sized(plan) {
-        refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
-            key: Some("style.control_size".into()),
-            message: crate::build::button_metrics::UNSUPPORTED.into(),
-            guidance: Some("omit -exact-control-size or use a standalone UIKit product".into()),
-        });
+    if !standalone && crate::build::button_metrics::sized(plan) {
+        refusals.push(app_error(
+            Some("style.control_size".into()),
+            crate::build::button_metrics::UNSUPPORTED.into(),
+            Some("omit -exact-control-size or use a standalone UIKit product".into()),
+        ));
     }
-    for r in crate::selection::kind_refusals(plan, canvas || has_world) {
-        refusals.push(IosAdmissionRefusal {
-            key: Some(r.key),
-            message: format!("UIKit cannot present {}. {}", r.description, r.guidance),
-            guidance: Some(r.guidance),
-            nodes: r.nodes,
-            binding: None,
-        });
-    }
+    let scene = inspect_scene(plan, canvas, has_world);
+    refusals.extend(scene.refusals);
     if plan
         .nodes
         .iter()
@@ -437,18 +333,27 @@ pub fn check_ios_plan(
         );
     }
     for (site, name) in crate::selection::style_refusals_for_product(plan, tier2, canvas) {
+        let action = touch_action_refusal(plan, site, name);
+        let touch_binding = action.as_ref().map(|&(id, _)| id);
         refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
-            binding: None,
+            nodes: touch_binding.map(|_| NodesId(site)).into_iter().collect(),
+            binding: touch_binding,
             key: Some(format!("host.ios.node.{site}.style.{name}")),
-            message: format!("UIKit cannot present {name} on plan node {site}"),
-            guidance: Some(if name.ends_with("DragFor") {
+            message: match action {
+                Some((_, message)) => message,
+                None => format!("UIKit cannot present {name} on plan node {site}"),
+            },
+            guidance: Some(if touch_binding.is_some() {
+                TOUCH_ACTION_HINT.into()
+            } else if name.ends_with("DragFor") {
                 format!("Give {name} one literal ancestor id and bind its release action on the handle. A photo also needs transformgeometry and a clipping parent.")
             } else if canvas && matches!(name, "rotate" | "rotate_axis" | "layout_transition") {
                 let attr = if name == "layout_transition" { "-exact-layout-transition" } else { "rotate" };
                 format!("Remove {attr} from this node or use a product without a Canvas drawer.")
             } else if matches!(name, "rotate" | "rotate_axis") {
                 ROTATION_HINT.into()
+            } else if name == "transition" {
+                TRANSITION_HINT.into()
             } else if name == "transform_origin" {
                 SCALE_ORIGIN_HINT.into()
             } else {
@@ -456,46 +361,59 @@ pub fn check_ios_plan(
             }),
         });
     }
-    if is_origin {
-        return refusals.is_empty().then_some(()).ok_or(refusals);
-    }
-    if exact_core_link::plan_uses_native_views(plan)
-        || crate::build::native_views::local::has_calls(plan)
-    {
-        if let Err(errors) = crate::build::native_views::local::check(
-            plan,
-            app_dir,
-            exact_module_schema::Target::Ios,
-        ) {
-            refusals.extend(errors.into_iter().map(|error| IosAdmissionRefusal {
-                nodes: error.node.into_iter().collect(),
-                binding: None,
-                key: Some("host.ios.native-views.missing-module".into()),
-                message: error.message,
-                guidance: Some(
-                    "add the Swift provider under `modules/<slug>/ios/` or a legacy view under `modules/apple/`"
-                        .into(),
-                ),
-            }));
+    let mut omitted = manifest.json["apple"]["permissions"]
+        .as_object()
+        .map(|entries| entries.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut has_hatches = false;
+    let legacy = local::legacy_requests(plan, exact_module_schema::Target::Ios);
+    let check_packages = if is_origin {
+        !legacy.hatches.is_empty()
+    } else {
+        !legacy.uses.is_empty()
+            || !legacy.hatches.is_empty()
+            || exact_core_link::plan_uses_native_views(plan)
+            || local::has_calls(plan)
+            || local::has_views(plan)
+    };
+    if check_packages {
+        let requests = if is_origin {
+            local::LegacyRequests {
+                uses: Vec::new(),
+                hatches: legacy.hatches,
+            }
+        } else {
+            legacy
+        };
+        match local::check_with_requests(plan, app_dir, exact_module_schema::Target::Ios, requests)
+        {
+            Ok(packages) => {
+                omitted.retain(|key| !packages.purposes.contains_key(key));
+                has_hatches = packages.has_hatches();
+                if has_hatches && !standalone {
+                    refusals.push(app_error(
+                        Some("host.ios.hatches.standalone".into()),
+                        "UIKit element hatches require a standalone UIKit app".into(),
+                        Some(
+                            "remove `modules/apple/*.swift` hatches or build a standalone UIKit app"
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+            Err(errors) => refusals.extend(errors.into_iter().map(IosAdmissionRefusal::from)),
         }
+    } else if let Err(message) =
+        exact_module_schema::local::check_ios_location(&manifest.json, false)
+    {
+        refusals.push(app_error(None, message, None));
+    }
+    if is_origin {
+        return refusals.is_empty().then_some(omitted).ok_or(refusals);
     }
 
-    let select_control = crate::selection::select_control(plan, canvas, false);
-    let slider = crate::selection::slider(plan, canvas, false);
-    let switch_control = crate::selection::switch_control(plan, canvas, false);
-    let file_picker = crate::selection::file_picker(plan, canvas, false);
-    let date_picker = crate::selection::date_picker(plan, canvas, false);
-    check_uikit_nodes(
-        plan,
-        select_control,
-        slider,
-        switch_control,
-        file_picker,
-        date_picker,
-        &mut refusals,
-    );
     if !check_links {
-        return refusals.is_empty().then_some(()).ok_or(refusals);
+        return refusals.is_empty().then_some(omitted).ok_or(refusals);
     }
     let vectors = crate::selection::native(plan, "Svg");
     let images = crate::selection::native(plan, "Image") || vectors;
@@ -504,11 +422,7 @@ pub fn check_ios_plan(
         || crate::selection::colour_scopes(plan)
         || exact_core_link::plan_uses_set_scheme(plan);
     let native_hints = crate::selection::native_hints(plan)
-        || select_control
-        || slider
-        || switch_control
-        || file_picker
-        || date_picker
+        || scene.native_hints
         || plan
             .bindings
             .iter()
@@ -526,8 +440,10 @@ pub fn check_ios_plan(
         || exact_core_link::plan_uses_scroll_edge(plan)
         || exact_core_link::plan_uses_press_feedback(plan)
         || exact_core_link::plan_uses_animations(plan)
+        || exact_core_plan::native_tables::uses_audio(plan)
         || exact_core_link::plan_uses_video(plan)
         || exact_core_link::plan_uses_native_views(plan)
+        || has_hatches
         || exact_core_link::plan_uses_refresh(plan)
         || crate::selection::viewport(plan);
 
@@ -559,481 +475,50 @@ pub fn check_ios_plan(
             Some(hint) => format!("exact-core-link did not admit plan whole: {raw}; fix: {hint}"),
             None => format!("exact-core-link did not admit plan whole: {raw}"),
         };
+        refusals.push(app_error(key, message, guidance));
+    }
+
+    refusals.is_empty().then_some(omitted).ok_or(refusals)
+}
+
+struct SceneAdmission {
+    refusals: Vec<IosAdmissionRefusal>,
+    native_hints: bool,
+    bar_menus: bool,
+}
+
+fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
+    use exact_plan::EventKind::{Pan, Pancancel, Panrelease};
+
+    let mut refusals = Vec::new();
+    // Keep the more specific guidance for controls refused by the scene catalogue.
+    let mut catalogued = BTreeSet::new();
+    for r in crate::selection::kind_refusals(plan, canvas || has_world) {
+        catalogued.extend(r.nodes.iter().copied());
         refusals.push(IosAdmissionRefusal {
-            nodes: Vec::new(),
+            message: r.message(),
+            key: Some(r.key),
+            guidance: Some(r.guidance),
+            nodes: r.nodes,
             binding: None,
-            key,
-            message,
-            guidance,
         });
     }
-
-    refusals.is_empty().then_some(()).ok_or(refusals)
-}
-
-/// A native bar presents flat actions. A link can open a submenu. A repeated route
-/// can have several live instances, each with the same local menu id.
-pub(crate) fn bar_menu_nodes(plan: &Plan) -> BTreeSet<NodesId> {
-    use exact_plan::EventKind;
-    use PropId::*;
-    let mut accepted = BTreeSet::new();
-    if plan.router.is_none()
-        || !plan
-            .bindings
-            .iter()
-            .any(|b| b.kind == BindingKind::Prop && b.id == Popover as u16)
-    {
-        return accepted;
-    }
-    let word =
-        |n, prop| last_prop(plan, &plan.node(n), prop).and_then(|b| single_constant_word(plan, &b));
-    let has = |n, prop| last_prop(plan, &plan.node(n), prop).is_some();
-    let mut by_parent = vec![Vec::new(); plan.nodes.len()];
-    for (at, n) in plan.nodes.iter().enumerate() {
-        let parent = n.parent.or_else(|| {
-            exact_apple_stamp::classify::ancestor_nodes(plan, None, n.arm)
-                .first()
-                .copied()
+    let select_control = crate::selection::select_control(plan, canvas, false);
+    let slider = crate::selection::slider(plan, canvas, false);
+    let switch_control = crate::selection::switch_control(plan, canvas, false);
+    let file_picker = crate::selection::file_picker(plan, canvas, false);
+    let date_picker = crate::selection::date_picker(plan, canvas, false);
+    let bridge = exact_apple_stamp::gesture::needs_gesture_bridge(plan);
+    let popovers = popovers::inspect(plan, inactive_site);
+    if popovers.invalid_command || !popovers.refused.is_empty() {
+        refusals.push(IosAdmissionRefusal {
+            key: Some("host.ios.unpresented-popover".into()),
+            message: popovers::MESSAGE.into(),
+            guidance: Some(popovers::GUIDANCE.into()),
+            nodes: popovers.refused,
+            binding: None,
         });
-        if let Some(parent) = parent {
-            by_parent[parent.0 as usize].push(NodesId(at as u32));
-        }
     }
-    let children = |id: NodesId| by_parent[id.0 as usize].iter().copied();
-    let standalone = |id| {
-        ![Commandfor, Command, ContextPopover, Popover, Href]
-            .into_iter()
-            .any(|prop| has(id, prop))
-    };
-    let button = |id| {
-        plan.node(id).node_type == NodeType::Control as u8
-            && word(id, Type).as_deref() == Some("button")
-            && standalone(id)
-    };
-    let visible = |id| {
-        plan.node(id)
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .all(|b| {
-                use exact_schema::StyleId;
-                b.kind != BindingKind::Style
-                    || ![StyleId::Display, StyleId::Appearance]
-                        .iter()
-                        .any(|style| b.id == *style as u16)
-                    || all_closed_words(plan, &b, |s| s != "none")
-            })
-    };
-    // Each link uses the menu in its nearest navigation entry. A loop can
-    // have no links, or several links sharing one data-dependent menu.
-    let route_of = |id: NodesId| {
-        let n = plan.node(id);
-        exact_apple_stamp::classify::ancestor_nodes(plan, n.parent, n.arm)
-            .into_iter()
-            .find(|&id| has(id, NavigationKey))
-    };
-    let contextual = |id: NodesId| {
-        let n = plan.node(id);
-        n.node_type == NodeType::Pressable as u8
-            && has(id, Href)
-            && word(id, AccessibilityRole).as_deref() == Some("link")
-            && n.handlers
-                .iter()
-                .any(|h| plan.handler(h).event == EventKind::Contextmenu)
-    };
-    let contexts: Vec<_> = (0..plan.nodes.len())
-        .map(|i| NodesId(i as u32))
-        .filter(|&id| {
-            last_prop(plan, &plan.node(id), ContextPopover)
-                .is_some_and(|b| !all_closed_words(plan, &b, str::is_empty))
-        })
-        .map(|id| (id, route_of(id)))
-        .collect();
-    let menu = |id| {
-        plan.node(id).node_type == NodeType::View as u8
-            && has(id, Id)
-            && word(id, Popover).as_deref() == Some("auto")
-            && word(id, AccessibilityRole).as_deref() == Some("menu")
-    };
-    let expr = |id, prop| {
-        last_prop(plan, &plan.node(id), prop).map(|p| plan.read_code(plan.code(p.expr)).0)
-    };
-    // A forwarded binding can retain the outer expression. A reference
-    // written inside a repeat reads the same item through extra scopes.
-    // In either case, check the evaluated target again at publication.
-    let points_to = |id, prop, root| -> Option<bool> {
-        let (_, invoker) = node_scope(plan, id)?;
-        let (_, owner) = node_scope(plan, root)?;
-        if !invoker.ends_with(&owner) {
-            return Some(false);
-        }
-        let distance = (invoker.len() - owner.len()) as u64;
-        let from = expr(id, prop)?;
-        let to = expr(root, Id)?;
-        if from == to {
-            return Some(true);
-        }
-        if from.len() != to.len() {
-            return Some(false);
-        }
-        use exact_plan::bytecode::instructions;
-        for (a, b) in instructions(from).zip(instructions(to)) {
-            let mut a = a.ok()?;
-            let b = b.ok()?;
-            if a.op == exact_plan::Opcode::LoadItem {
-                a.args[0] = a.args[0].checked_sub(distance)?;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        Some(true)
-    };
-    // A menu and its header buttons may have separate "if" sites reading
-    // the same guard. They must mount on the same branch of the same visit.
-    let same_guard = |id: NodesId, root: NodesId| {
-        let a = plan.node(id).arm;
-        let b = plan.node(root).arm;
-        if a == b {
-            return true;
-        }
-        let (Some(a), Some(b)) = (a, b) else {
-            return false;
-        };
-        let left = plan.region(plan.arm(a).region);
-        let right = plan.region(plan.arm(b).region);
-        left.kind == exact_plan::RegionKind::When
-            && right.kind == left.kind
-            && left.arm == right.arm
-            && a.0 - left.arms.start == b.0 - right.arms.start
-            && plan.code(left.subject) == plan.code(right.subject)
-    };
-    let names = |id, root| same_guard(id, root) && expr(id, Popovertarget) == expr(root, Id);
-    let choice = |id, root| {
-        let mut labels = children(id);
-        let Some(label) = labels.next() else {
-            return false;
-        };
-        button(id)
-            && match word(id, AccessibilityRole).as_deref() {
-                Some("menuitemradio") => has(id, AccessibilityChecked),
-                Some("button" | "menuitem" | "menuitemcheckbox") => true,
-                _ => false,
-            }
-            && (points_to(id, Popovertarget, root) == Some(true)
-                || word(root, Id).is_some_and(|s| word(id, Popovertarget) == Some(s)))
-            && word(id, Popovertargetaction).is_some_and(|s| is_popover_hide_action(&s))
-            && plan
-                .node(id)
-                .handlers
-                .iter()
-                .any(|h| plan.handler(h).event == EventKind::Press)
-            && plan.node(label).node_type == NodeType::Text as u8
-            && plan.node(label).parent == Some(id)
-            && labels.next().is_none()
-    };
-    let group_opener = |id| {
-        let n = plan.node(id);
-        let mut labels = children(id);
-        // A pressable has no native button appearance. UIKit supplies its menu row.
-        (button(id) || (n.node_type == NodeType::Pressable as u8 && standalone(id)))
-            && n.bindings.iter().map(|b| plan.binding(b)).all(|b| {
-                b.kind != BindingKind::Style
-                    || b.id != exact_schema::StyleId::Display as u16
-                    || all_closed_words(plan, &b, |s| s != "none")
-            })
-            && word(id, AccessibilityRole).as_deref() == Some("menuitem")
-            && n.handlers.iter().next().is_none()
-            && !has(id, Popovertargetaction)
-            && labels.next().is_some_and(|label| {
-                plan.node(label).node_type == NodeType::Text as u8
-                    && plan.node(label).parent == Some(id)
-            })
-            && labels.all(|label| {
-                plan.node(label).node_type == NodeType::Text as u8
-                    && expr(label, AccessibilityElementsHidden)
-                        == Some(
-                            &[
-                                exact_plan::Opcode::Bool as u8,
-                                1,
-                                exact_plan::Opcode::Return as u8,
-                            ][..],
-                        )
-            })
-    };
-    let mut context_routes = std::collections::BTreeMap::new();
-    for node in (0..plan.nodes.len()).map(|i| NodesId(i as u32)) {
-        if menu(node) && children(node).any(menu) {
-            *context_routes.entry(route_of(node)).or_insert(0usize) += 1;
-        }
-    }
-    let context_items = |root: NodesId, inner: NodesId| -> Option<Vec<NodesId>> {
-        let mut items = vec![root, inner];
-        let mut opened = false;
-        for parent in [root, inner] {
-            let mut count = 0;
-            for id in children(parent) {
-                if id == inner {
-                    continue;
-                }
-                if !button(id)
-                    || !visible(id)
-                    || !matches!(
-                        word(id, AccessibilityRole).as_deref(),
-                        Some("button" | "menuitem" | "menuitemcheckbox")
-                    )
-                {
-                    return None;
-                }
-                let mut labels = children(id);
-                let mut label = labels.next()?;
-                if plan.node(label).node_type == NodeType::Image as u8 {
-                    if plan.node(label).parent != Some(id) {
-                        return None;
-                    }
-                    label = labels.next()?;
-                }
-                if plan.node(label).node_type != NodeType::Text as u8
-                    || plan.node(label).parent != Some(id)
-                    || labels.next().is_some()
-                {
-                    return None;
-                }
-                let n = plan.node(id);
-                if n.handlers.iter().next().is_none() {
-                    if opened
-                        || parent != root
-                        || n.parent != Some(root)
-                        || has(id, Popovertargetaction)
-                        || word(id, AccessibilityRole).as_deref() != Some("button")
-                        || !points_to(id, Popovertarget, inner)?
-                    {
-                        return None;
-                    }
-                    opened = true;
-                } else if !n
-                    .handlers
-                    .iter()
-                    .any(|h| plan.handler(h).event == EventKind::Press)
-                    || !word(id, Popovertargetaction).is_some_and(|s| is_popover_hide_action(&s))
-                    || !points_to(id, Popovertarget, parent)?
-                {
-                    return None;
-                }
-                items.push(id);
-                count += 1;
-            }
-            if count == 0 {
-                return None;
-            }
-        }
-        opened.then_some(items)
-    };
-    // Run the same placement rule as the mounted navigation bar. A button
-    // inside a header that cannot be projected has no native anchor.
-    struct Header<'a> {
-        tree: &'a [Vec<NodesId>],
-        read: &'a dyn Fn(NodesId) -> u32,
-    }
-    impl exact_schema::bars::Tree for Header<'_> {
-        type Node = NodesId;
-        fn children(&self, n: NodesId) -> Vec<NodesId> {
-            self.tree[n.0 as usize].clone()
-        }
-        fn facts(&self, n: NodesId) -> u32 {
-            (self.read)(n)
-        }
-    }
-    let read = |n| {
-        use exact_schema::bars::fact::{self, BarAttrs};
-        let node = plan.node(n);
-        fact::from_attrs(BarAttrs {
-            node_type: NodeType::from_wire(node.node_type),
-            role: word(n, AccessibilityRole).as_deref(),
-            semantic_tag: word(n, SemanticTag).as_deref(),
-            control_type: word(n, Type).as_deref(),
-            has_popover: has(n, Popover),
-            press: node
-                .handlers
-                .iter()
-                .any(|h| plan.handler(h).event == EventKind::Press),
-            opens: has(n, Popovertarget) || has(n, Commandfor),
-            ..Default::default()
-        })
-    };
-    let tree = Header {
-        tree: &by_parent,
-        read: &read,
-    };
-    for (at, node) in plan.nodes.iter().enumerate() {
-        let root = NodesId(at as u32);
-        if !has(root, Popover)
-            || inactive_site(plan, root)
-            || word(root, Popover).as_deref() != Some("auto")
-            || word(root, AccessibilityRole).as_deref() != Some("menu")
-            || node.node_type != NodeType::View as u8
-        {
-            continue;
-        }
-        if let Some(route) = route_of(root) {
-            let mut nested = children(root).filter(|&id| menu(id));
-            if let Some(inner) = nested.next() {
-                let mut local = contexts
-                    .iter()
-                    .filter(|(_, r)| *r == Some(route))
-                    .peekable();
-                if nested.next().is_none()
-                    && plan.node(inner).parent == Some(root)
-                    && local.peek().is_some()
-                    && local.all(|&(id, _)| {
-                        contextual(id) && points_to(id, ContextPopover, root) == Some(true)
-                    })
-                    && context_routes.get(&Some(route)) == Some(&1)
-                    && expr(root, Id) != expr(inner, Id)
-                {
-                    if let Some(items) = context_items(root, inner) {
-                        accepted.extend(items);
-                    }
-                }
-                continue;
-            }
-        }
-        let (Some(route), Some(id_code)) = (route_of(root), expr(root, Id)) else {
-            continue;
-        };
-        if !children(route).any(|id| id == root)
-            || last_prop(plan, &node, Id).is_some_and(|b| all_closed_words(plan, &b, str::is_empty))
-            || last_prop(plan, &plan.node(route), NavigationBar)
-                .is_some_and(|b| !all_closed_words(plan, &b, |s| s != "none"))
-            || children(route)
-                .filter(|&child| expr(child, Id) == Some(id_code))
-                .count()
-                != 1
-        {
-            continue;
-        }
-        let Some(shape) = exact_schema::bars::header_bar(&tree, route, true) else {
-            continue;
-        };
-        // The header shape above must hold for every mount. A conditional
-        // or repeated heading can change which controls have a native slot.
-        let mut header_nodes = vec![shape.header];
-        let mut fixed = true;
-        while let Some(id) = header_nodes.pop() {
-            if NodeType::from_wire(plan.node(id).node_type).is_some_and(NodeType::is_metadata) {
-                continue;
-            }
-            // A single optional search field has its own native slot. Showing it
-            // does not move the menu button or change the heading.
-            let optional_search = shape.search == Some(id)
-                && plan.node(id).arm.is_some_and(|arm| {
-                    let region = plan.region(plan.arm(arm).region);
-                    region.kind == exact_plan::RegionKind::When
-                        && region.parent == Some(shape.header)
-                        && region.arm == plan.node(route).arm
-                });
-            let guarded_button = plan.node(id).arm != plan.node(route).arm
-                && same_guard(id, root)
-                && (has(id, Popovertarget)
-                    || plan.node(id).parent.is_some_and(|p| has(p, Popovertarget)));
-            if (plan.node(id).arm != plan.node(route).arm && !optional_search && !guarded_button)
-                || !visible(id)
-                || [Type, SemanticTag, AccessibilityRole, Commandfor]
-                    .into_iter()
-                    .any(|prop| has(id, prop) && word(id, prop).is_none())
-            {
-                fixed = false;
-                break;
-            }
-            header_nodes.extend(children(id));
-        }
-        if !fixed
-            || contexts.iter().any(|&(id, owner)| {
-                (owner == Some(route) || owner.is_none() || !contextual(id))
-                    && word(id, ContextPopover)
-                        .is_none_or(|target| word(root, Id).is_none_or(|s| s == target))
-            })
-        {
-            continue;
-        }
-        let mut actions = Vec::new();
-        let mut groups = BTreeSet::new();
-        if !children(root).all(|id| {
-            actions.push(id);
-            if choice(id, root) {
-                return true;
-            }
-            if !group_opener(id) || plan.node(id).arm != node.arm {
-                return false;
-            }
-            let mut targets = children(route).filter(|&n| menu(n) && names(id, n));
-            let Some(group) = targets.next() else {
-                return false;
-            };
-            if group == root
-                || targets.next().is_some()
-                || !groups.insert(group)
-                || children(group).next().is_none()
-            {
-                return false;
-            }
-            actions.push(group);
-            children(group).all(|child| {
-                actions.push(child);
-                choice(child, root)
-            })
-        }) || actions.is_empty()
-        {
-            continue;
-        }
-        let openers = shape
-            .leading
-            .into_iter()
-            .chain(shape.trailing)
-            .filter(|&id| {
-                button(id)
-                    && word(id, AccessibilityRole).as_deref() == Some("button")
-                    && names(id, root)
-                    && !has(id, Popovertargetaction)
-                    && (!has(id, Id)
-                        || !plan.bindings.iter().any(|b| {
-                            b.kind == BindingKind::Prop
-                                && b.id == NavigationBack as u16
-                                && !all_closed_words(plan, &b, |name| {
-                                    word(id, Id).is_some_and(|s| s != name)
-                                })
-                        }))
-                    && plan.node(id).handlers.iter().next().is_none()
-            })
-            .collect::<Vec<_>>();
-        if !openers.is_empty() {
-            accepted.extend(openers);
-            accepted.extend(actions);
-            accepted.insert(root);
-        }
-    }
-    accepted
-}
-
-fn check_uikit_nodes(
-    plan: &Plan,
-    select_control: bool,
-    slider: bool,
-    switch_control: bool,
-    file_picker: bool,
-    date_picker: bool,
-    refusals: &mut Vec<IosAdmissionRefusal>,
-) {
-    // UIKit (`Host::Uikit`) does not present certain form controls, ARIA roles (`scene/tables/scene.json`),
-    // or popovers outside alert dialogs and native bar menus.
-    // Refuse them at `exact check ios` before launch (`P11`, `P13`, `P15`).
-    let menu_nodes = bar_menu_nodes(plan);
-    let mut alert_popover_targets = None;
-    // A control already identified by the scene catalogue has more specific guidance.
-    let catalogued: BTreeSet<_> = refusals
-        .iter()
-        .flat_map(|r| r.nodes.iter().copied())
-        .collect();
     for (idx, node) in plan.nodes.iter().enumerate() {
         let node_id = NodesId(idx as u32);
         let role_binding = last_prop(plan, &node, PropId::AccessibilityRole);
@@ -1041,7 +526,10 @@ fn check_uikit_nodes(
             if inactive_site(plan, node_id) {
                 return;
             }
-            if let Some(r) = refusals.iter_mut().find(|r| r.key.as_ref() == Some(&key)) {
+            if let Some(r) = refusals
+                .iter_mut()
+                .find(|r| r.key.as_ref() == Some(&key) && r.guidance.as_deref() == Some(guidance))
+            {
                 if r.nodes.last() != Some(&node_id) {
                     r.nodes.push(node_id);
                 }
@@ -1055,10 +543,26 @@ fn check_uikit_nodes(
                 });
             }
         };
+        if !bridge && !node.handlers.is_empty() {
+            let events = || node.handlers.iter().map(|id| plan.handler(id).event);
+            let layout_pan = events().any(|event| event == Pan);
+            for event in events().filter(|&event| crate::build::is_gesture_commit(event)) {
+                if layout_pan && matches!(event, Pan | Pancancel | Panrelease) {
+                    continue;
+                }
+                refuse(
+                    format!("handlers.event.{}", event.name()),
+                    format!("UIKit needs a gesture to deliver `{}`", event.name()),
+                    "Add a matching gesture to the element or remove the handler.",
+                );
+            }
+        }
         let control = node.node_type == NodeType::Control as u8;
-        let mut control_refused_here = control && catalogued.contains(&node_id);
         let mut native_role = None;
-        if control && !control_refused_here {
+        if control {
+            if catalogued.contains(&node_id) {
+                continue;
+            }
             let has_value_or_start = last_prop(plan, &node, PropId::Value).is_some()
                 || last_prop(plan, &node, PropId::Start).is_some();
             let is_switch = role_binding
@@ -1086,134 +590,192 @@ fn check_uikit_nodes(
                             exact_scene::Kind::Switch => switch_control,
                             exact_scene::Kind::File => file_picker,
                             exact_scene::Kind::Date | exact_scene::Kind::Time => date_picker,
-                            _ => return k.presented(exact_scene::Host::Uikit),
+                            _ => return k.presented(Host::Uikit),
                         };
                         native_role = Some(k.role());
                         linked
                     });
-                    if presented {
-                        true
-                    } else {
-                        if bad_type.is_none() {
-                            bad_type = Some(ty.to_owned());
-                        }
-                        false
+                    if !presented {
+                        bad_type.get_or_insert_with(|| ty.to_owned());
                     }
+                    presented
                 }),
             };
             if type_ok && has_time && !minute_picker_supported(plan, &node) {
-                control_refused_here = true;
                 refuse(
                     "host.ios.time-precision".into(),
                     "UIKit time inputs use minute precision and same-day bounds".into(),
                     "use HH:mm, omit step, and specify constant min and max in chronological order",
                 );
+                continue;
             }
             if !type_ok {
-                control_refused_here = true;
-                let kind_name = if is_switch {
-                    "Switch".to_owned()
-                } else {
-                    bad_type.unwrap_or_else(|| "checkbox".to_owned())
-                };
+                let kind_name = is_switch
+                    .then_some("Switch")
+                    .or(bad_type.as_deref())
+                    .unwrap_or("checkbox");
+                let host = if canvas { "UIKit with Canvas" } else { "UIKit" };
                 refuse(
                     format!("host.ios.unpresented-control.{kind_name}"),
-                    format!("iOS (UIKit) does not yet present native `{kind_name}` form controls"),
+                    format!("{host} cannot present a native `{kind_name}` control."),
                     "use a styled pressable toggle/control or target `macos` / `web`",
                 );
+                continue;
             }
         }
-        if !control_refused_here {
-            if let Some(ref rb) = role_binding {
-                let presented = |role: exact_scene::Role| {
-                    if matches!(
-                        role,
-                        exact_scene::Role::Combobox | exact_scene::Role::Slider
-                    ) {
-                        native_role == Some(role)
-                    } else {
-                        role.presented(exact_scene::Host::Uikit)
-                    }
-                };
-                let closed = exact_core_plan::closed_string_words(plan, rb, |raw| {
-                    match exact_scene::Role::authored(raw) {
-                        Ok(Some(role))
-                            if !presented(role)
-                                || (matches!(
-                                    role,
-                                    exact_scene::Role::Menu
-                                        | exact_scene::Role::Menuitem
-                                        | exact_scene::Role::Menuitemradio
-                                        | exact_scene::Role::Menuitemcheckbox
-                                ) && !menu_nodes.contains(&node_id)) =>
-                        {
-                            let name = role.name();
+        if let Some(ref rb) = role_binding {
+            let presented = |role| match role {
+                Role::Combobox | Role::Slider => native_role == Some(role),
+                Role::Menu | Role::Menuitem | Role::Menuitemradio | Role::Menuitemcheckbox => {
+                    role.presented(Host::Uikit) && popovers.menus.contains(&node_id)
+                }
+                _ => role.presented(Host::Uikit),
+            };
+            let closed =
+                exact_core_plan::closed_string_words(plan, rb, |raw| match Role::authored(raw) {
+                    Ok(Some(role)) if !presented(role) => {
+                        let name = role.name();
+                        let key = format!("host.ios.unpresented-role.{name}");
+                        if !rb.written && role == Role::Paragraph {
                             refuse(
-                                format!("host.ios.unpresented-role.{name}"),
-                                format!("iOS (UIKit) does not present `role=\"{name}\"` (see `scene/tables/scene.json`)"),
-                                &format!("remove `role=\"{name}\"` or use a UIKit-presented role from `scene/tables/scene.json`"),
+                                key,
+                                "UIKit cannot present the `paragraph` role implied by `p`.".into(),
+                                "Replace `p` with `text` and keep its contents.",
+                            );
+                        } else {
+                            refuse(
+                                key,
+                                format!("UIKit cannot present `role=\"{name}\"`."),
+                                &format!(
+                                    "remove `role=\"{name}\"` or use a role supported by UIKit"
+                                ),
                             );
                         }
-                        Ok(_) => {}
-                        Err(err) => refuse(
-                            "host.ios.invalid-role".into(),
-                            format!("iOS (UIKit) refuses invalid `role=\"{raw}\"`: {err}"),
-                            "use a valid UIKit-presented role from `scene/tables/scene.json`",
-                        ),
                     }
+                    Ok(_) => {}
+                    Err(err) => refuse(
+                        "host.ios.invalid-role".into(),
+                        format!("iOS (UIKit) refuses invalid `role=\"{raw}\"`: {err}"),
+                        "use a valid UIKit-presented role from `scene/tables/scene.json`",
+                    ),
                 });
-                if !closed {
-                    refuse(
-                        "host.ios.unproven-role".into(),
-                        "iOS (UIKit) requires a closed set of known `role` values at admission".into(),
-                        "use a literal or closed conditional of UIKit-presented roles from `scene/tables/scene.json`",
-                    );
-                }
-            }
-        }
-        let has_popover = last_prop(plan, &node, PropId::Popover).is_some();
-        let is_alertdialog = role_binding
-            .as_ref()
-            .is_some_and(|b| all_closed_words(plan, b, is_alertdialog_role));
-        let unpresented_popover_root = uikit_refuses_popover_root(has_popover, is_alertdialog);
-        let mut unpresented_popover_cmd = false;
-        if let Some(cmd_b) = last_prop(plan, &node, PropId::Command) {
-            let closed = exact_core_plan::closed_string_words(plan, &cmd_b, |cmd| {
-                unpresented_popover_cmd |= is_popover_command(cmd);
-            });
             if !closed {
-                unpresented_popover_cmd = true;
-            }
-        }
-        let unpresented_popover_target =
-            if let Some(pt_b) = last_prop(plan, &node, PropId::Popovertarget) {
-                let has_commandfor = last_prop(plan, &node, PropId::Commandfor).is_some();
-                let action_is_hide = last_prop(plan, &node, PropId::Popovertargetaction)
-                    .is_some_and(|b| all_closed_words(plan, &b, is_popover_hide_action));
-                let targets = alert_popover_targets
-                    .get_or_insert_with(|| collect_alertdialog_popover_targets(plan));
-                let target_ok = node_scope(plan, node_id).is_some_and(|(b_root, b_arms)| {
-                    all_closed_words(plan, &pt_b, |target| {
-                        targets.iter().any(|(id, (r_root, r_arms))| {
-                            id == target && *r_root == b_root && b_arms.ends_with(r_arms)
-                        })
-                    })
-                });
-                !uikit_admits_popover_close(has_commandfor, action_is_hide, target_ok)
-            } else {
-                false
-            };
-        if unpresented_popover_cmd
-            || (!menu_nodes.contains(&node_id)
-                && (unpresented_popover_root || unpresented_popover_target))
-        {
-            refuse(
-                    "host.ios.unpresented-popover".into(),
-                    "UIKit presents popovers only as alert dialogs or supported navigation bar and link menus".into(),
-                    "use a `<dialog>` with `command=\"show-modal\"` / `\"close\"` or a native `<select>` menu",
+                refuse(
+                    "host.ios.unproven-role".into(),
+                    "UIKit needs to know every possible `role` value at build time.".into(),
+                    "use a literal or closed conditional of UIKit-presented roles from `scene/tables/scene.json`",
                 );
+            }
         }
     }
+    SceneAdmission {
+        refusals,
+        native_hints: bridge
+            || select_control
+            || slider
+            || switch_control
+            || file_picker
+            || date_picker,
+        bar_menus: !popovers.menus.is_empty(),
+    }
+}
+
+impl From<local::ViewRefusal> for IosAdmissionRefusal {
+    fn from(error: local::ViewRefusal) -> Self {
+        use local::RefusalCause;
+        let (key, guidance) = match error.cause {
+            RefusalCause::MissingProvider => (
+                "host.ios.native-views.missing-module".into(),
+                Some("Add the Swift provider for this view under `modules/apple/`.".into()),
+            ),
+            RefusalCause::MissingPurpose(permission) => {
+                let key = format!("apple.permissions.{permission}");
+                let hint = format!(
+                    "In app.json, set `{key}` to a nonempty string explaining why the app needs access."
+                );
+                (key, Some(hint))
+            }
+            RefusalCause::Configuration => ("host.ios.native-views.configuration".into(), None),
+        };
+        Self {
+            nodes: error.node.into_iter().collect(),
+            binding: None,
+            key: Some(key),
+            message: error.message,
+            guidance,
+        }
+    }
+}
+
+pub(crate) fn ios_packages(
+    plan: &Plan,
+    app_dir: &Path,
+) -> Result<local::Packages, Vec<IosAdmissionRefusal>> {
+    local::check(plan, app_dir, exact_module_schema::Target::Ios)
+        .map_err(|errors| errors.into_iter().map(IosAdmissionRefusal::from).collect())
+}
+
+pub(crate) fn check_product(
+    (plan, map): &(Plan, contract::SourceMap),
+    app_dir: &Path,
+    canvas: bool,
+    has_world: bool,
+    other: Vec<String>,
+    fix: &[&str],
+) -> crate::Result<(bool, local::Packages)> {
+    if let Some((full, sites)) = map.unpruned() {
+        if let Err(refusals) = admit_ios_plan(full, app_dir, false) {
+            return Err(product_failure(sites, refusals, Vec::new(), fix));
+        }
+    }
+    let mut scene = inspect_scene(plan, canvas, has_world);
+    match ios_packages(plan, app_dir) {
+        Ok(packages) if scene.refusals.is_empty() && other.is_empty() => {
+            return Ok((scene.bar_menus, packages));
+        }
+        Ok(_) => {}
+        Err(errors) => scene.refusals.extend(errors),
+    }
+    Err(product_failure(map, scene.refusals, other, fix))
+}
+
+fn product_failure(
+    map: &contract::SourceMap,
+    refusals: Vec<IosAdmissionRefusal>,
+    other: Vec<String>,
+    fix: &[&str],
+) -> crate::Failure {
+    let sources: BTreeMap<_, _> = map.compiled_sources().collect();
+    let range = |(file, span): (&Path, _)| {
+        let text = sources.get(file)?;
+        let (start, end) = contract::edits::span_byte_range(text, span)?;
+        Some(Range::in_text(file.to_string_lossy(), text, start, end))
+    };
+    let failed = |message| crate::failure::check_failed(message, fix);
+    let mut findings = Vec::new();
+    for refusal in refusals {
+        let mut finding = failed(refusal.message);
+        finding.actual = refusal.key;
+        finding.expected = refusal.guidance;
+        let sites: BTreeSet<_> = refusal
+            .nodes
+            .iter()
+            .filter_map(|node| map.node(node.0 as usize))
+            .map(|(file, (span, _))| (file, span))
+            .collect();
+        for range in sites.into_iter().filter_map(range) {
+            finding = if finding.range.is_none() {
+                finding.range(range)
+            } else {
+                finding.related(range, "Another use.")
+            };
+        }
+        findings.push(finding);
+    }
+    if !other.is_empty() {
+        findings.push(failed(format!("UIKit cannot present {}", other.join(". "))));
+    }
+    crate::Failure::Admission(findings)
 }
 
 #[cfg(test)]

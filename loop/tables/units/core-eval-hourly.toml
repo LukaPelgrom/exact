@@ -1,5 +1,5 @@
 check = "cargo test -p exact-core-eval -p exact-core-route -p exact-core-regions"
 gate = false
 package = "exact-core-eval"
-paths = ["engine/core-eval", "engine/stdlib"]
+paths = ["engine/core-eval", "engine/stdlib", "layout/api/tests/support/allocations.rs"]
 reason = "Exercise the selected Contract evaluation, route value and text region libraries together."

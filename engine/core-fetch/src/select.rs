@@ -57,6 +57,7 @@ pub(crate) struct Reader<'b, P> {
     pub(crate) json: Tokens<core::iter::Copied<core::slice::Iter<'b, u8>>>,
     limit: usize,
     lexeme: String,
+    text: String,
     pub(crate) numbers: P,
     wrong_kind: u8,
     wrong_field: Option<(usize, &'static str, u8)>,
@@ -78,15 +79,12 @@ pub(crate) fn select<P: Numbers + Default>(
     select_with(body, selection, P::default())
 }
 
-pub(crate) fn select_listed<P: Numbers + Default>(
-    body: &[u8],
-    selection: &Selection<'_>,
-) -> (Option<Value>, bool) {
+pub(crate) fn select_listed(body: &[u8], selection: &Selection<'_>) -> (Option<Value>, bool) {
     let mut shifted = false;
     let (value, _) = select_with_failure(
         body,
         selection,
-        P::default(),
+        Converted,
         &mut None,
         Some(&mut shifted),
         Whole,
@@ -99,7 +97,7 @@ pub(crate) fn select_with<P: Numbers>(
     selection: &Selection<'_>,
     policy: P,
 ) -> (Option<Value>, Counts) {
-    select_with_failure(body, selection, policy, &mut None, None, Whole)
+    select_with_by(body, selection, policy, Whole)
 }
 
 pub(crate) fn select_with_by<P: Numbers>(
@@ -109,14 +107,6 @@ pub(crate) fn select_with_by<P: Numbers>(
     doc: impl Document,
 ) -> (Option<Value>, Counts) {
     select_with_failure(body, selection, policy, &mut None, None, doc)
-}
-
-pub(crate) fn select_spelled(
-    body: &[u8],
-    selection: &Selection<'_>,
-    failure: &mut Option<MappedFieldFailure>,
-) -> (Option<Value>, Counts) {
-    select_spelled_by(body, selection, failure, Whole)
 }
 
 pub(crate) fn select_spelled_by(
@@ -158,48 +148,33 @@ fn select_with_failure<P: Numbers>(
     selection: &Selection<'_>,
     policy: P,
     failure: &mut Option<MappedFieldFailure>,
-    mut shifted_out: Option<&mut bool>,
+    shifted_out: Option<&mut bool>,
     doc: impl Document,
 ) -> (Option<Value>, Counts) {
     let mut counts = Counts::default();
     // A root that is both projected and checked for errors is read twice.
     let twice = selection.errors && selection.pointer.first().is_none_or(|t| t == "errors");
+    let projected = read(body, &mut counts, policy, |reader| {
+        let selected = Selection {
+            errors: selection.errors && !twice,
+            ..*selection
+        };
+        let result = doc.read(reader, &selected);
+        if P::FLAT_FAILURE {
+            *failure = reader.failed_row;
+        }
+        if let Some(shifted) = shifted_out {
+            *shifted |= reader.shifted;
+        }
+        result
+    });
     let result = if twice {
-        let projected = read(body, &mut counts, policy, |reader| {
-            let result = doc.read(
-                reader,
-                &Selection {
-                    pointer: selection.pointer,
-                    shape: selection.shape,
-                    errors: false,
-                    held: selection.held,
-                    #[cfg(test)]
-                    repeat: false,
-                },
-            );
-            if P::FLAT_FAILURE {
-                *failure = reader.failed_row;
-            }
-            if let Some(s) = shifted_out.as_deref_mut() {
-                *s |= reader.shifted;
-            }
-            result
-        });
         let errors = read(body, &mut counts, P::Errors::default(), |reader| {
             reader.errors_only()
         });
         projected.map(|value| value.filter(|_| errors == Ok(false)))
     } else {
-        read(body, &mut counts, policy, |reader| {
-            let result = doc.read(reader, selection);
-            if P::FLAT_FAILURE {
-                *failure = reader.failed_row;
-            }
-            if let Some(s) = shifted_out.as_deref_mut() {
-                *s |= reader.shifted;
-            }
-            result
-        })
+        projected
     };
     #[cfg(test)]
     let result = if selection.repeat {
@@ -246,6 +221,7 @@ impl<'b, P: Numbers> Reader<'b, P> {
             json: Tokens::new(body.iter().copied(), limit),
             limit,
             lexeme: String::new(),
+            text: String::new(),
             numbers,
             wrong_kind: 0,
             wrong_field: None,
@@ -426,8 +402,11 @@ impl<'b, P: Numbers> Reader<'b, P> {
                 matches!(shape, Shape::Bool).then_some(Value::Bool(truth))
             }
             (Shape::String, b'"') => match self.text(held.and_then(Value::as_str))? {
-                None => held.cloned(),
-                Some(text) => Some(self.built(Value::str(&text))),
+                false => held.cloned(),
+                true => {
+                    let v = Value::str(&self.text);
+                    Some(self.built(v))
+                }
             },
             (_, b'"') => {
                 self.json.string(|_| Ok(()))?;
@@ -558,9 +537,9 @@ impl<'b, P: Numbers> Reader<'b, P> {
                 self.open(depth)?;
                 // An absent optional field still occupies one slot in the record.
                 self.numbers.charge(fields.len(), 0)?;
-                // A record of up to eight fields reads its names and values in place.
+                // A record of up to sixteen fields reads its names and values in place.
                 let mut names: Vec<&str> = Vec::new();
-                let mut short = [""; 8];
+                let mut short = [""; 16];
                 let names: &[&str] = if fields.len() <= short.len() {
                     for (slot, (name, _)) in short.iter_mut().zip(fields) {
                         *slot = name.as_str();
@@ -577,7 +556,7 @@ impl<'b, P: Numbers> Reader<'b, P> {
                 // Keep the mismatch only for a member the shape did not accept.
                 type Found = Option<Result<Value, u8>>;
                 let mut wide: Vec<Found> = Vec::new();
-                let mut slots: [Found; 8] = Default::default();
+                let mut slots: [Found; 16] = Default::default();
                 let found: &mut [Found] = if fields.len() <= slots.len() {
                     &mut slots[..fields.len()]
                 } else {
@@ -596,15 +575,14 @@ impl<'b, P: Numbers> Reader<'b, P> {
                     },
                     names,
                 )?;
-                let field = |found: &Found, shape: &Shape| match (found, shape) {
-                    (Some(Ok(v)), _) => Some(v.clone()),
-                    (None, Shape::Option(_)) => Some(Value::NONE),
-                    _ => None,
-                };
                 // Only a held record of these fields is kept, the empty record included.
                 let same = kept.is_some_and(|kept| {
                     (found.iter().zip(fields).zip(kept)).all(|((f, (_, shape)), k)| {
-                        field(f, shape).is_some_and(|v| identical(&v, k))
+                        match (f, shape) {
+                            (Some(Ok(v)), _) => identical(v, k),
+                            (None, Shape::Option(_)) => identical(&Value::NONE, k),
+                            _ => false,
+                        }
                     })
                 });
                 if same {
@@ -644,46 +622,47 @@ impl<'b, P: Numbers> Reader<'b, P> {
         Ok(value)
     }
 
-    /// The string at the cursor: `None` where it is `held`, compared part by part as it is
-    /// read and copied only from the first part that differs, with the held prefix.
-    fn text(&mut self, held: Option<&str>) -> Result<Option<String>, CoreFault> {
+    /// Compare each part to the held string. On a difference, copy the matching
+    /// prefix and the remaining text to `self.text` and return true.
+    fn text(&mut self, held: Option<&str>) -> Result<bool, CoreFault> {
         let limit = self.limit;
-        let (mut len, mut out) = (0usize, None::<String>);
+        let (mut len, mut differed) = (0usize, false);
+        self.text.clear();
         self.json.string(|part| {
             self.numbers.charge(0, part.len())?;
             if part.len() > limit - len {
                 return Err(Bad);
             }
-            let prefix = held.and_then(|h| h.get(..len));
             let same = held.and_then(|h| h.as_bytes().get(len..len + part.len()));
-            if out.is_none() && same == Some(part.as_bytes()) {
+            if !differed && same == Some(part.as_bytes()) {
                 len += part.len();
                 return Ok(());
             }
-            let o = match &mut out {
-                Some(o) => o,
-                None => {
-                    let mut o = String::new();
-                    o.try_reserve(len + part.len())?;
-                    o.push_str(prefix.unwrap_or_default());
-                    out.insert(o)
-                }
-            };
-            o.try_reserve(part.len())?;
-            o.push_str(part);
+            if !differed {
+                self.text.try_reserve(len + part.len())?;
+                self.text
+                    .push_str(held.and_then(|h| h.get(..len)).unwrap_or_default());
+                differed = true;
+            }
+            self.text.try_reserve(part.len())?;
+            self.text.push_str(part);
             len += part.len();
             Ok(())
         })?;
-        let text = match (out, held) {
-            (None, Some(h)) if h.len() == len => return Ok(None),
-            (Some(o), _) => o,
-            (None, h) => h.and_then(|h| h.get(..len)).unwrap_or_default().to_owned(),
-        };
+        if !differed {
+            if held.is_some_and(|h| h.len() == len) {
+                return Ok(false);
+            }
+            if let Some(prefix) = held.and_then(|h| h.get(..len)) {
+                self.text.try_reserve(prefix.len())?;
+                self.text.push_str(prefix);
+            }
+        }
         #[cfg(debug_assertions)]
         {
-            self.counts.copied += text.len() as u64;
+            self.counts.copied += self.text.len() as u64;
         }
-        Ok(Some(text))
+        Ok(true)
     }
 
     /// A value the reply built anew, counted.

@@ -48,6 +48,7 @@ final class Snapshot {
   var link = ExactSceneHref()
   var published = ExactSceneNode()
   var path = "/first"
+  func sideText(_ id: UInt32, _ table: Table) -> String { path }
   var covered = false
   func row(_ id: UInt32, _ table: Table) -> ExactSceneHref? { link }
   func node(_ id: UInt32) -> ExactSceneNode? { published }
@@ -56,7 +57,6 @@ final class Snapshot {
   }
   func inert(_ id: UInt32) -> Bool { covered }
 }
-func appHrefValue(_ scene: Snapshot, _ id: UInt32) -> String { scene.path }
 @MainActor
 func postAppNativeEvent(
   _ host: SessionView, _ target: ExactSceneTarget, _ kind: UInt32, _ value: String,
@@ -96,15 +96,29 @@ class SceneControlView: SceneBoxView {
   var lifts: [NSRect] = []
   func setPressed(_ value: Bool) { pressed = value }
 
-  @available(macOS 27, *)
-  override func beginDraggingSession(
-    items: [NSDraggingItem], gesture: NSGestureRecognizer, source: NSDraggingSource
-  ) -> NSDraggingSession? {
+  private func recordLift(_ items: [NSDraggingItem], _ source: NSDraggingSource) {
     precondition(!pressed && items.count == 1 && !items[0].draggingFrame.isEmpty)
     precondition(source is LinkSource)
     lifts.append(convert(items[0].draggingFrame, to: nil))
-    return nil
   }
+
+  // The event API requires a live session as its return value. Intercept
+  // the concrete link source before AppKit starts tracking the mouse.
+  func beginDraggingSession(with items: [NSDraggingItem], event: NSEvent, source: LinkSource) {
+    precondition(event.type == .leftMouseDragged && event.window === window)
+    recordLift(items, source)
+  }
+
+  // Swift 6.4 can target either AppKit 2685 (macOS 26) or 2775 (macOS 27).
+  #if canImport(AppKit, _version: 2700)
+    @available(macOS 27, *)
+    override func beginDraggingSession(
+      items: [NSDraggingItem], gesture: NSGestureRecognizer, source: NSDraggingSource
+    ) -> NSDraggingSession? {
+      recordLift(items, source)
+      return nil
+    }
+  #endif
   func resetForRecycle(newId: UInt32) { bindDragLink(self, nil, nil) }
 }
 
@@ -322,20 +336,26 @@ MainActor.assumeIsolated {
   @MainActor func press(_ recognizer: LinkDrag, at point: NSPoint) {
     // A background window can have no event server. Supply the recognition
     // callback and intercept AppKit at the start of its tracking session.
-    let down = NSEvent.mouseEvent(
-      with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
-      windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
-      pressure: 1)!
+    func mouse(_ type: NSEvent.EventType) -> NSEvent {
+      NSEvent.mouseEvent(
+        with: type, location: point, modifierFlags: [], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
+        pressure: 1)!
+    }
     link.setPressed(true)
-    recognizer.mouseDown(with: down)
+    recognizer.mouseDown(with: mouse(.leftMouseDown))
+    #if canImport(AppKit, _version: 2700)
+      if #available(macOS 27, *) { return }
+    #endif
+    NSApp.postEvent(mouse(.leftMouseDragged), atStart: true)
+    _ = NSApp.nextEvent(
+      matching: .leftMouseDragged, until: .distantPast, inMode: .default, dequeue: true)
   }
-  if #available(macOS 27, *) {
-    press(initial, at: point)
-    initial.beginLift()
-    initial.beginLift()
-    precondition(link.lifts.count == 1, "expected one AppKit drag")
-    precondition(link.lifts[0] == link.convert(link.bounds, to: nil))
-  }
+  press(initial, at: point)
+  initial.beginLift()
+  initial.beginLift()
+  precondition(link.lifts.count == 1, "expected one AppKit drag")
+  precondition(link.lifts[0] == link.convert(link.bounds, to: nil))
   let retained = initial.source(at: point)!
   precondition(retained.responds(to: #selector(NSDraggingSource.draggingSession(_:willBeginAt:))))
   precondition(
@@ -457,7 +477,7 @@ MainActor.assumeIsolated {
   precondition(link.updateSpring(3, at: held) == .enabled)
   precondition(drag().source(at: held) != nil)
   let exposed = link.convert(NSPoint(x: link.bounds.midX, y: link.bounds.midY), to: nil)
-  if #available(macOS 27, *) { press(drag(), at: exposed) }
+  press(drag(), at: exposed)
   host.finishEditing = { window.toolbar = NSToolbar(identifier: "navigation") }
   link.activateSpring(3, at: held)
   precondition(host.hitTest(host.superview!.convert(held, from: nil)) === child)
@@ -472,7 +492,7 @@ MainActor.assumeIsolated {
   precondition(!host.safeAreaRect.contains(host.convert(exposed, from: nil)))
   precondition(link.updateSpring(4, at: exposed) == .enabled)
   precondition(drag().source(at: exposed) != nil)
-  if #available(macOS 27, *) {
+  do {
     drag().beginLift()
     precondition(link.lifts.count == 2)
     let frame = link.convert(link.bounds, to: nil)
@@ -488,36 +508,41 @@ MainActor.assumeIsolated {
     let plate = frame.insetBy(dx: -12, dy: -12).intersection(window.contentLayoutRect)
     precondition(link.lifts.count == 3 && link.lifts.last == plate)
     let visible = link.convert(crop, from: nil)
-    let image = NSImage(size: visible.size, flipped: false) { r in
-      NSColor.red.setFill()
-      r.fill()
-      return true
+    func red(_ rect: NSRect) -> NSImage {
+      NSImage(size: rect.size, flipped: false) { r in
+        NSColor.red.setFill()
+        r.fill()
+        return true
+      }
     }
-    let (_, padded) = drag().source(at: exposed)!.preview(image, in: visible, on: link)
-    let bitmap = NSBitmapImageRep(data: padded.tiffRepresentation!)!
-    func alpha(_ x: Int, _ y: Int) -> CGFloat { bitmap.colorAt(x: x, y: y)!.alphaComponent }
-    let center = bitmap.pixelsHigh / 2
-    precondition(alpha(3, center) > 0.95, "missing background in the margin")
-    precondition(min(alpha(1, 1), alpha(1, bitmap.pixelsHigh - 2)) < 0.05, "square corners")
-    scene.offer?.lift_ground = 1
-    let (_, clear) = drag().source(at: exposed)!.preview(image, in: visible, on: link)
-    let clearRep = NSBitmapImageRep(data: clear.tiffRepresentation!)!
-    precondition(clearRep.colorAt(x: 3, y: center)!.alphaComponent == 0)
-    precondition(clearRep.colorAt(x: clearRep.pixelsWide / 2, y: center)!.alphaComponent == 1)
+    // The curve must cut into the red image beyond the 12-point margin.
+    // Otherwise a clear plate has transparent corners even without clipping.
+    scene.offer?.lift_radius = 50
+    for ground: UInt32 in [4, 1] {
+      scene.offer?.lift_ground = ground
+      let (_, plate) = drag().source(at: exposed)!.preview(red(visible), in: visible, on: link)
+      let bitmap = NSBitmapImageRep(data: plate.tiffRepresentation!)!
+      func alpha(_ x: Int, _ y: Int) -> CGFloat { bitmap.colorAt(x: x, y: y)!.alphaComponent }
+      let center = bitmap.pixelsHigh / 2
+      let scale = CGFloat(bitmap.pixelsWide) / plate.size.width
+      link.effectiveAppearance.performAsCurrentDrawingAppearance {
+        let margin = ground == 4 ? NSColor.underPageBackgroundColor.alphaComponent : 0
+        precondition(
+          abs(alpha(Int(6 * scale), center) - margin) < 1.0 / 255, "wrong margin opacity")
+      }
+      let edge = Int(13 * scale)
+      let opposite = bitmap.pixelsHigh - 1 - edge
+      precondition(min(alpha(edge, edge), alpha(edge, opposite)) < 0.05, "square corners")
+      precondition(alpha(bitmap.pixelsWide / 2, center) == 1)
+    }
 
     // Nested scrollers may expose only the corner outside a rounded mask.
-    scene.offer?.lift_radius = 50
     scene.offer?.lift_inset = 0
     let card = NSView(frame: NSRect(x: 50, y: 50, width: 100, height: 100))
     host.addSubview(card)
     let corner = NSRect(x: 0, y: 0, width: 8, height: 8)
     let rounded = drag().source(at: exposed)!
-    let swatch = NSImage(size: corner.size, flipped: false) { r in
-      NSColor.red.setFill()
-      r.fill()
-      return true
-    }
-    let (sliver, sample) = rounded.preview(swatch, in: corner, on: card)
+    let (sliver, sample) = rounded.preview(red(corner), in: corner, on: card)
     precondition(
       sliver == corner && window.contentLayoutRect.contains(card.convert(sliver, to: nil)))
     let cropRep = NSBitmapImageRep(data: sample.tiffRepresentation!)!

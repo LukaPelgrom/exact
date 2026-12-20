@@ -424,12 +424,12 @@ component App:
         "keyed source plan must still launch root resource: {}",
         launched_keyed.html
     );
-    for mutations in [false, true] {
+    for (keyed, mutations) in [(false, true), (false, false), (true, true), (true, false)] {
         let wired = wire_transport(
             include_str!("mutation.js"),
             true,
             Transport {
-                keyed: true,
+                keyed,
                 mutations,
                 ..Default::default()
             },
@@ -437,9 +437,9 @@ component App:
             false,
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             wired.contains("resources[e.resource]?.family??e.resource"),
-            "keyed transport must promote via declared family index"
+            keyed
         );
         assert_eq!(wired.contains("sourceNames[entry.source]"), mutations);
         assert_eq!(wired.contains("origins[entry.source]"), mutations);

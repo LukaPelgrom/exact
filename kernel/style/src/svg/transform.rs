@@ -39,20 +39,33 @@ impl TransformOrigin {
     /// percentages; one value sets x (or y for `top`/`bottom`), the other
     /// centres. Keywords may come in either order.
     pub fn parse(css: &str) -> Option<TransformOrigin> {
-        let words: Vec<&str> = css.split_whitespace().collect();
+        let mut words = [""; 3];
+        let mut wlen = 0usize;
+        for w in css.split_whitespace() {
+            if wlen == words.len() {
+                return None;
+            }
+            words[wlen] = w;
+            wlen += 1;
+        }
         let part = |w: &str| -> Option<(Dimension, Option<bool>)> {
             // (value, Some(true) = horizontal keyword, Some(false) = vertical)
-            Some(match w.to_ascii_lowercase().as_str() {
-                "left" => (Dimension::Percent(0.0), Some(true)),
-                "right" => (Dimension::Percent(100.0), Some(true)),
-                "top" => (Dimension::Percent(0.0), Some(false)),
-                "bottom" => (Dimension::Percent(100.0), Some(false)),
-                "center" => (Dimension::Percent(50.0), None),
-                _ => (super::length::Length::parse(w)?.dimension(), None),
-            })
+            if w.eq_ignore_ascii_case("left") {
+                Some((Dimension::Percent(0.0), Some(true)))
+            } else if w.eq_ignore_ascii_case("right") {
+                Some((Dimension::Percent(100.0), Some(true)))
+            } else if w.eq_ignore_ascii_case("top") {
+                Some((Dimension::Percent(0.0), Some(false)))
+            } else if w.eq_ignore_ascii_case("bottom") {
+                Some((Dimension::Percent(100.0), Some(false)))
+            } else if w.eq_ignore_ascii_case("center") {
+                Some((Dimension::Percent(50.0), None))
+            } else {
+                Some((super::length::Length::parse(w)?.dimension(), None))
+            }
         };
         let center = Dimension::Percent(50.0);
-        match words.as_slice() {
+        match &words[..wlen] {
             [a] => {
                 let (v, axis) = part(a)?;
                 Some(if axis == Some(false) {
@@ -62,10 +75,8 @@ impl TransformOrigin {
                 })
             }
             [a, b] | [a, b, _] => {
-                if let [_, _, z] = words.as_slice() {
-                    if exact_svg_parse::transform::parse_length(z)? != 0.0 {
-                        return None;
-                    }
+                if wlen == 3 && exact_svg_parse::transform::parse_length(words[2])? != 0.0 {
+                    return None;
                 }
                 let (va, aa) = part(a)?;
                 let (vb, ab) = part(b)?;
@@ -90,12 +101,21 @@ impl TransformOrigin {
 
     /// The value as CSS reads it.
     pub fn css(&self) -> String {
-        let d = |d: Dimension| match d {
-            Dimension::Percent(p) => format!("{}%", exact_num::Shortest(p as f64)),
-            Dimension::Points(v) => format!("{}px", exact_num::Shortest(v as f64)),
-            _ => "0px".into(),
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(16);
+        let write_dim = |d: &Dimension, out: &mut String| match *d {
+            Dimension::Percent(p) => {
+                let _ = write!(out, "{}%", exact_num::Shortest(p as f64));
+            }
+            Dimension::Points(v) => {
+                let _ = write!(out, "{}px", exact_num::Shortest(v as f64));
+            }
+            _ => out.push_str("0px"),
         };
-        format!("{} {}", d(self.x.clone()), d(self.y.clone()))
+        write_dim(&self.x, &mut out);
+        out.push(' ');
+        write_dim(&self.y, &mut out);
+        out
     }
 
     /// Whether both numbers are finite.

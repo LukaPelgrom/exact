@@ -1,0 +1,17 @@
+prepare = "bun install --frozen-lockfile"
+tool_build = "cargo build --locked -p exact-cli --bin exact"
+check = "bun test web/tests/texts-browser.test.mjs"
+measured_ms = 4600
+budget_ms = 9000
+
+builds = "The script publishes the fixture through the exact CLI."
+
+exclusive = ["build-directory", "browser", "bun-install"]
+
+gate = false
+
+package = "exact-static-web"
+
+paths = ["web", "apps/web-fixture/texts", "plan/src/strings.rs", "tools/browser", "cli", "package.json", "bun.lock"]
+
+reason = "Chromium checks the selected table before and after a press, a language change during a fetch and a route with a translated label."

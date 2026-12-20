@@ -60,6 +60,16 @@ impl Default for EngineConfig {
     }
 }
 
+/// The session owner changes this key before admitting turns for a new login,
+/// artifact, or runtime. Retirement never copies the previous realm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActorIdentity {
+    pub session: u64,
+    pub account_partition_epoch: u64,
+    pub bytecode_digest: [u8; 32],
+    pub runtime_generation: u64,
+}
+
 /// Which backend produced a compiled bytecode artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BytecodeFormat {

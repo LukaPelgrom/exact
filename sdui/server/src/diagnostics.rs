@@ -2,6 +2,7 @@
 //! Damerau-Levenshtein spelling repair, compact `<= 1,500 B` schema card, and headless
 //! `< 1 ms` `dry_run_widget()` verifier (`LLP 1219.000` D4, `P13`, `P15`).
 
+use crate::diagram::{layout_diagram, DiagramEdge, DiagramKind, DiagramNode, DiagramSpec};
 use crate::expr_parser::{parse_formula, ParseCtx};
 use crate::jsonl::JsonlCompiler;
 use exact_engine_wire::DecodeBudget;
@@ -12,9 +13,188 @@ use exact_sdui_wire::{
     MAX_CELLS, MAX_SERIES, MAX_STYLE_PRESETS, MAX_TABLES, SPACING_NAMES, STYLE_FIELD_NAMES,
     SURFACE_NAMES, TONE_NAMES,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::fmt;
+
+/// Zero-copy JSON value for JSONL line compilation: borrows unescaped keys and strings directly
+/// from the input line slice (`Cow::Borrowed`) and stores object entries in a flat `Vec`.
+pub(crate) enum BorrowedVal<'de> {
+    Null,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Str(Cow<'de, str>),
+    Arr(Vec<BorrowedVal<'de>>),
+    Obj(BorrowedObj<'de>),
+}
+
+pub(crate) struct BorrowedObj<'de>(Vec<(Cow<'de, str>, BorrowedVal<'de>)>);
+
+impl<'de> BorrowedObj<'de> {
+    pub(crate) fn get(&self, key: &str) -> Option<&BorrowedVal<'de>> {
+        self.0
+            .iter()
+            .find_map(|(k, v)| (k.as_ref() == key).then_some(v))
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k.as_ref() == key)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &BorrowedVal<'de>)> {
+        self.0.iter().map(|(k, v)| (k.as_ref(), v))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(k, _)| k.as_ref())
+    }
+}
+
+impl<'de> BorrowedVal<'de> {
+    pub(crate) fn as_object(&self) -> Option<&BorrowedObj<'de>> {
+        match self {
+            Self::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self, Self::Obj(_))
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[BorrowedVal<'de>]> {
+        match self {
+            Self::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(n) => Some(*n),
+            Self::I64(n) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::U64(n) => Some(*n as f64),
+            Self::I64(n) => Some(*n as f64),
+            Self::F64(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&BorrowedVal<'de>> {
+        self.as_object()?.get(key)
+    }
+}
+
+struct BorrowedStrSeed;
+
+impl<'de> DeserializeSeed<'de> for BorrowedStrSeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = Cow<'de, str>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON string")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Cow::Borrowed(v))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Cow::Owned(v))
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for BorrowedVal<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValVisitor;
+        impl<'de> Visitor<'de> for ValVisitor {
+            type Value = BorrowedVal<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::Null)
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::Bool(v))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::U64(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::I64(v))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::F64(v))
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedVal::Str(Cow::Owned(v)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16));
+                while let Some(el) = seq.next_element()? {
+                    out.push(el);
+                }
+                Ok(BorrowedVal::Arr(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out: Vec<(Cow<'de, str>, BorrowedVal<'de>)> =
+                    Vec::with_capacity(map.size_hint().unwrap_or(0).min(16));
+                while let Some(k) = map.next_key_seed(BorrowedStrSeed)? {
+                    out.push((k, map.next_value()?));
+                }
+                // Style indices and diagnostics follow key order. Stable sorting
+                // keeps the last value for each decoded key, including escapes.
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out.dedup_by(|later, earlier| {
+                    if later.0 != earlier.0 {
+                        return false;
+                    }
+                    std::mem::swap(&mut later.1, &mut earlier.1);
+                    true
+                });
+                Ok(BorrowedVal::Obj(BorrowedObj(out)))
+            }
+        }
+        deserializer.deserialize_any(ValVisitor)
+    }
+}
 
 pub const CANONICAL_OPS: &[&str] = &[
     "init", "cell", "table", "row", "calc", "series", "node", "patch", "done",
@@ -270,9 +450,8 @@ pub fn dry_run_widget(jsonl: &str) -> DryRunReport {
     let mut frames = Vec::new();
     let mut diagnostics = Vec::new();
     for line in jsonl.lines() {
-        match compiler.feed_line_checked(line) {
-            Ok(f) => frames.extend(f),
-            Err(d) => diagnostics.push(d),
+        if let Err(d) = compiler.feed_line_checked_into(line, &mut frames) {
+            diagnostics.push(d);
         }
     }
     if !diagnostics.is_empty() {
@@ -290,11 +469,11 @@ pub fn dry_run_widget(jsonl: &str) -> DryRunReport {
 
     // Find the final sealed Skeleton frame emitted by `done` or `patch`.
     let mut sealed: Option<(Vec<u8>, Frame)> = None;
-    for sf in &frames {
+    for sf in frames {
         let mut budget = DecodeBudget::sandboxed_widget().track();
         match decode_x3wd(&sf.bytes, &mut budget) {
             Ok(frame @ Frame::Skeleton { .. }) => {
-                sealed = Some((sf.bytes.clone(), frame));
+                sealed = Some((sf.bytes, frame));
             }
             Ok(_) => {}
             Err(e) => {
@@ -498,7 +677,7 @@ pub fn dry_run_widget(jsonl: &str) -> DryRunReport {
 pub(crate) fn check_forbidden_sinks(
     line_no: usize,
     op: &str,
-    obj: &Map<String, Value>,
+    obj: &BorrowedObj<'_>,
 ) -> Result<(), JsonlDiagnostic> {
     for &bad in FORBIDDEN_NON_TEXT_SINKS {
         if obj.contains_key(bad) {
@@ -533,15 +712,15 @@ pub(crate) fn check_forbidden_sinks(
 pub(crate) fn check_allowed_fields(
     line_no: usize,
     op: &str,
-    obj: &Map<String, Value>,
+    obj: &BorrowedObj<'_>,
 ) -> Result<(), JsonlDiagnostic> {
     let allowed = allowed_fields_for_op(op);
     for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !allowed.contains(&key) {
             return Err(JsonlDiagnostic::new(
                 line_no,
                 op,
-                key.as_str(),
+                key,
                 "UNKNOWN_FIELD",
                 format!("unrecognized field '{key}' on '{op}' op"),
                 format_did_you_mean(suggest_field(op, key)),
@@ -554,7 +733,7 @@ pub(crate) fn check_allowed_fields(
 pub(crate) fn parse_and_intern_style(
     line_no: usize,
     op: &str,
-    style_val: &Value,
+    style_val: &BorrowedVal<'_>,
     table: &mut StylePresetTable,
 ) -> Result<u16, JsonlDiagnostic> {
     let Some(map) = style_val.as_object() else {
@@ -568,8 +747,8 @@ pub(crate) fn parse_and_intern_style(
         ));
     };
     let mut preset = StylePreset::default();
-    for (k, v) in map {
-        if !STYLE_FIELD_NAMES.contains(&k.as_str()) {
+    for (k, v) in map.iter() {
+        if !STYLE_FIELD_NAMES.contains(&k) {
             return Err(JsonlDiagnostic::new(
                 line_no,
                 op,
@@ -589,7 +768,7 @@ pub(crate) fn parse_and_intern_style(
                 None,
             ));
         };
-        match k.as_str() {
+        match k {
             "surface" => {
                 preset.surface = StylePreset::surface_from_name(s).ok_or_else(|| {
                     JsonlDiagnostic::new(
@@ -697,10 +876,10 @@ pub(crate) fn parse_num_fmt(
 pub(crate) fn require_str<'a>(
     line_no: usize,
     op: &str,
-    obj: &'a Map<String, Value>,
+    obj: &'a BorrowedObj<'_>,
     field: &str,
 ) -> Result<&'a str, JsonlDiagnostic> {
-    obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+    obj.get(field).and_then(BorrowedVal::as_str).ok_or_else(|| {
         JsonlDiagnostic::new(
             line_no,
             op,
@@ -742,7 +921,7 @@ pub(crate) fn diag_to_wire_error(diag: JsonlDiagnostic) -> WireError {
     }
 }
 
-pub(crate) fn json_to_scalar(v: &Value) -> ScalarValue {
+pub(crate) fn json_to_scalar(v: &BorrowedVal<'_>) -> ScalarValue {
     if let Some(n) = v.as_f64() {
         ScalarValue::Number(n)
     } else if let Some(b) = v.as_bool() {
@@ -758,7 +937,7 @@ pub(crate) fn json_to_expr(
     line_no: usize,
     op: &str,
     field: &str,
-    v: Option<&Value>,
+    v: Option<&BorrowedVal<'_>>,
     ctx: &ParseCtx<'_>,
 ) -> Result<FormulaExpr, JsonlDiagnostic> {
     let Some(v) = v else {
@@ -811,4 +990,175 @@ fn suggest_formula_fix(err_msg: &str, ctx: &ParseCtx<'_>) -> Option<String> {
     }
     let all = ctx.cells.keys().chain(ctx.calcs.keys()).map(String::as_str);
     format_did_you_mean(suggest_closest(ident, all))
+}
+
+pub(crate) fn parse_diagram_attrs(
+    line_no: usize,
+    op: &str,
+    obj: &BorrowedObj<'_>,
+    attrs: &mut Vec<NodeAttr>,
+) -> Result<(), JsonlDiagnostic> {
+    let Some(dk) = obj.get("diagramKind").and_then(BorrowedVal::as_str) else {
+        return Ok(());
+    };
+    let dkind = DiagramKind::from_name(dk).ok_or_else(|| {
+        JsonlDiagnostic::new(
+            line_no,
+            op,
+            "diagramKind",
+            "UNKNOWN_KIND",
+            format!("unknown diagramKind '{dk}'"),
+            Some("use flowchart, sequence, or state".into()),
+        )
+    })?;
+    let dnodes = obj
+        .get("nodes")
+        .and_then(BorrowedVal::as_array)
+        .ok_or_else(|| {
+            JsonlDiagnostic::new(
+                line_no,
+                op,
+                "nodes",
+                "MISSING_FIELD",
+                "diagram requires 'nodes' array",
+                None,
+            )
+        })?
+        .iter()
+        .map(|item| {
+            if let Some(s) = item.as_str() {
+                return Ok(DiagramNode {
+                    id: s.to_owned(),
+                    label: s.to_owned(),
+                });
+            }
+            let id = item
+                .get("id")
+                .and_then(BorrowedVal::as_str)
+                .ok_or_else(|| {
+                    JsonlDiagnostic::new(
+                        line_no,
+                        op,
+                        "nodes.id",
+                        "MISSING_FIELD",
+                        "diagram node must be string id or {\"id\",\"label\"?}",
+                        None,
+                    )
+                })?
+                .to_owned();
+            let label = item
+                .get("label")
+                .and_then(BorrowedVal::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            Ok(DiagramNode { id, label })
+        })
+        .collect::<Result<Vec<_>, JsonlDiagnostic>>()?;
+    let dedges = obj
+        .get("edges")
+        .and_then(BorrowedVal::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    if let Some(pair) = item.as_array() {
+                        let from = pair
+                            .first()
+                            .and_then(BorrowedVal::as_str)
+                            .ok_or_else(|| {
+                                JsonlDiagnostic::new(
+                                    line_no,
+                                    op,
+                                    "edges.from",
+                                    "MISSING_FIELD",
+                                    "diagram edge tuple requires [from, to, label?]",
+                                    None,
+                                )
+                            })?
+                            .to_owned();
+                        let to = pair
+                            .get(1)
+                            .and_then(BorrowedVal::as_str)
+                            .ok_or_else(|| {
+                                JsonlDiagnostic::new(
+                                    line_no,
+                                    op,
+                                    "edges.to",
+                                    "MISSING_FIELD",
+                                    "diagram edge tuple requires [from, to, label?]",
+                                    None,
+                                )
+                            })?
+                            .to_owned();
+                        let label = pair
+                            .get(2)
+                            .and_then(BorrowedVal::as_str)
+                            .map(ToOwned::to_owned);
+                        return Ok(DiagramEdge { from, to, label });
+                    }
+                    let from = item
+                        .get("from")
+                        .and_then(BorrowedVal::as_str)
+                        .ok_or_else(|| {
+                            JsonlDiagnostic::new(
+                                line_no,
+                                op,
+                                "edges.from",
+                                "MISSING_FIELD",
+                                "diagram edge missing 'from'",
+                                None,
+                            )
+                        })?
+                        .to_owned();
+                    let to = item
+                        .get("to")
+                        .and_then(BorrowedVal::as_str)
+                        .ok_or_else(|| {
+                            JsonlDiagnostic::new(
+                                line_no,
+                                op,
+                                "edges.to",
+                                "MISSING_FIELD",
+                                "diagram edge missing 'to'",
+                                None,
+                            )
+                        })?
+                        .to_owned();
+                    let label = item
+                        .get("label")
+                        .and_then(BorrowedVal::as_str)
+                        .map(ToOwned::to_owned);
+                    Ok(DiagramEdge { from, to, label })
+                })
+                .collect::<Result<Vec<_>, JsonlDiagnostic>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let lowered = layout_diagram(&DiagramSpec {
+        kind: dkind,
+        nodes: dnodes,
+        edges: dedges,
+    })
+    .map_err(|_| {
+        JsonlDiagnostic::new(
+            line_no,
+            op,
+            "diagramKind",
+            "BUDGET_EXCEEDED",
+            "diagram exceeded node/edge layout bounds",
+            None,
+        )
+    })?;
+    let label_bytes = lowered.encode_labels_wire().map_err(|_| {
+        JsonlDiagnostic::new(
+            line_no,
+            op,
+            "diagramKind",
+            "BUDGET_EXCEEDED",
+            "diagram labels exceeded wire bounds",
+            None,
+        )
+    })?;
+    attrs.push(NodeAttr::VectorScene(lowered.wire));
+    attrs.push(NodeAttr::DiagramSpec(label_bytes));
+    Ok(())
 }

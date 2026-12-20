@@ -914,6 +914,7 @@ fn android_outside_process_assistive_tree_and_seeded_regressions() {
         "seed duplicate live event produced: {dup_err}"
     );
 
+    eprintln!();
     eprintln!("seed refused: android-outside-process-assistive-tree :: {diagnostic}");
 }
 

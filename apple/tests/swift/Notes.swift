@@ -64,11 +64,18 @@ final class NotesDrive {
           ])
           try pointPress(control, in: host.window!)
         } else if input["back"] as? Bool == true {
-          guard let nav = host.navigation.values.first else {
+          guard let nav = host.navigation.values.first, let session = host.session else {
             throw NSError(domain: "no navigation controller", code: 1)
           }
           nav.view.layoutIfNeeded()
           backSeed(host, nav)
+          host.navigationTrace.append([
+            "phase": "pressBack", "url": stringBytes { exact_session_url(session, $0) },
+          ])
+          if host.seed == "back-at-start" {
+            _ = exact_session_back(session)
+            _ = exact_session_run(session)
+          }
           try pressBack(host, nav)
         }
       } else {
@@ -128,11 +135,13 @@ final class NotesDrive {
     let a11y = external.filter { $0["node"] != nil }.map {
       ["label": $0["label"]!, "traits": $0["traits"]!]
     }
-    let expected = snapshot.order.filter { snapshot.role($0) != .none }.map {
-      [
-        "label": snapshot.name($0),
-        "traits": snapshot.role($0).traits(for: snapshot.node($0)?.kind).union(
-          snapshot.node($0)?.kind == SceneKind.field.rawValue
+    let elements = sceneObservation(snapshot)["accessibility"] as! [[String: Any]]
+    let expected = elements.map { element in
+      let id = (element["node"] as! NSNumber).uint32Value
+      return [
+        "label": element["label"]!,
+        "traits": snapshot.role(id).traits(for: snapshot.node(id)?.kind).union(
+          snapshot.node(id)?.kind == SceneKind.field.rawValue
             ? UITextField().accessibilityTraits : []
         ).rawValue,
       ] as [String: Any]
@@ -169,25 +178,6 @@ final class NotesDrive {
         .appendingPathComponent(argument("--tree") ?? "notes.json")
       try data.write(to: path, options: .atomic)
     } catch { NSLog("notes write refused: %@", String(describing: error)) }
-  }
-}
-
-extension SessionView {
-  func navigationController(
-    _ navigationController: UINavigationController, willShow viewController: UIViewController,
-    animated: Bool
-  ) {
-    if !installing, let session = session, let snapshot = snapshot,
-      let top = snapshot.entries.last, controllers[top.visit] !== viewController
-    {
-      navigationTrace.append([
-        "phase": "willShow", "url": stringBytes { exact_session_url(session, $0) },
-      ])
-      if seed == "back-at-start" {
-        _ = exact_session_back(session)
-        _ = exact_session_run(session)
-      }
-    }
   }
 }
 

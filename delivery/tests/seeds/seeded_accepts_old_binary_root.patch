@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -131,20 +131,6 @@
+@@ -138,20 +138,6 @@
          let lock = store.transaction()?;
          let boot = match record::read_boot(&store.root, owner)? {
              Some(mut boot) => {

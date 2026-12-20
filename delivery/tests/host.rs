@@ -3,13 +3,20 @@
 #[allow(dead_code)]
 mod common;
 
+#[path = "../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
 mod host_session {
     use super::common::{self, Fixture, Signed, NOW, SCHEMA};
     use exact_delivery::host::{HostSession, METADATA_JSON_LIMIT};
     use exact_delivery::{
         validate_origin_url, ActiveRelease, DeliveryBootstrap, Error, PriorTermination, ReleaseId,
     };
-    use exact_trust::{serialize_root, TrustError};
+    use exact_trust::{
+        encode_envelope, key_id, serialize_root, PublicKeyEntry, RootMetadata, SignatureEntry,
+        TrustError,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::collections::BTreeMap;
 
     const PLAN: &[u8] = b"embedded plan";
@@ -81,6 +88,17 @@ mod host_session {
 
     fn asset(session: &HostSession) -> Vec<u8> {
         session.open_asset("main.plan").unwrap()
+    }
+
+    /// A release behind one root rotation, as a static origin serves it to every installed copy.
+    fn after_rotation(fixture: &Fixture, sequence: u64, plan: &[u8]) -> serde_json::Value {
+        let mut root = fixture.root.clone();
+        root.version += 1;
+        let rotated = String::from_utf8(fixture.sign(&serialize_root(&root))).unwrap();
+        let signed = fixture.signed(sequence, &fixture.manifest(&[("main.plan", plan)]));
+        let mut value: serde_json::Value = serde_json::from_slice(&metadata(&signed)).unwrap();
+        value["root_chain"] = serde_json::json!([rotated]);
+        value
     }
 
     #[test]
@@ -272,6 +290,169 @@ mod host_session {
     }
 
     #[test]
+    fn streamed_updates_accept_a_root_rotation_the_store_already_holds() {
+        let fixture = Fixture::new();
+        let mut session = launch(&fixture);
+        let first = serde_json::to_vec(&after_rotation(&fixture, 1, b"v1")).unwrap();
+        session.stage_metadata_json(&first, NOW).unwrap();
+        drop(session);
+
+        // The transfer stopped before its blobs, so the next launch fetches the same document.
+        let mut session = launch(&fixture);
+        let (id, missing) = session
+            .stage_metadata_json(&first, NOW)
+            .expect("an interrupted update must resume past its accepted root");
+        assert_eq!(missing, vec![common::blob(b"v1")]);
+        session
+            .stage_blob_reader(id, missing[0].sha256, &b"v1"[..])
+            .unwrap();
+        session.activate(id, || Some(NOW)).unwrap();
+        drop(session);
+
+        let mut session = launch(&fixture);
+        assert_eq!(asset(&session), b"v1");
+        let next = serde_json::to_vec(&after_rotation(&fixture, 2, b"v2")).unwrap();
+        let (id, _) = session.stage_metadata_json(&next, NOW).unwrap();
+        assert_eq!(id.sequence, 2);
+    }
+
+    #[test]
+    fn bundled_updates_accept_a_root_rotation_the_store_already_holds() {
+        let fixture = Fixture::new();
+        let mut session = launch(&fixture);
+        let bundle = |sequence, plan: &[u8]| {
+            let mut value = after_rotation(&fixture, sequence, plan);
+            let digest = exact_delivery::encode_hex(common::blob(plan).sha256);
+            value["blobs"] = serde_json::json!({ digest: plan.to_vec() });
+            serde_json::to_vec(&value).unwrap()
+        };
+        session
+            .stage_and_activate_json(&bundle(1, b"v1"), NOW, || Some(NOW))
+            .unwrap();
+        let id = session
+            .stage_and_activate_json(&bundle(2, b"v2"), NOW, || Some(NOW))
+            .expect("a release after the rotation must install");
+        drop(session);
+        assert_eq!(launch(&fixture).active_release(), ActiveRelease::Staged(id));
+    }
+
+    #[test]
+    fn a_repeated_root_chain_admits_only_what_the_held_root_signed() {
+        let fixture = Fixture::new();
+        let mut session = launch(&fixture);
+        // Roots 2 to 18 as their publisher signs them. Root 3 expires five seconds from now.
+        let mut next = fixture.root.clone();
+        let roots: Vec<String> = (2..=18)
+            .map(|version| {
+                next.version = version;
+                next.expires_at = if version == 3 { NOW + 5 } else { NOW + 100 };
+                String::from_utf8(fixture.sign(&serialize_root(&next))).unwrap()
+            })
+            .collect();
+        let document = |sequence: u64, chain: &[String]| {
+            let plan = format!("v{sequence}");
+            let manifest = fixture.manifest(&[("main.plan", plan.as_bytes())]);
+            let signed = fixture.signed(sequence, &manifest);
+            let mut value: serde_json::Value = serde_json::from_slice(&metadata(&signed)).unwrap();
+            value["root_chain"] = chain.into();
+            serde_json::to_vec(&value).unwrap()
+        };
+        let intruder = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let public_key: [u8; 32] = intruder.public_key().as_ref().try_into().unwrap();
+        let intruder_signs = |root: &RootMetadata| {
+            let payload = serialize_root(root);
+            let signature = SignatureEntry {
+                key_id: key_id(&public_key),
+                signature: intruder
+                    .sign(payload.as_bytes())
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            };
+            encode_envelope(&payload, &[signature])
+        };
+        // Root 2 without the embedded root's signature.
+        let mut forged = fixture.root.clone();
+        forged.version = 2;
+        let forged = intruder_signs(&forged);
+        // A root 4 that names the intruder's key and carries that key's signature alone.
+        let mut seized = fixture.root.clone();
+        seized.version = 4;
+        seized.root.keys = vec![PublicKeyEntry {
+            key_id: key_id(&public_key),
+            public_key,
+        }];
+        let seized = intruder_signs(&seized);
+        // Root 4 cut off halfway.
+        let cut = roots[2][..roots[2].len() / 2].to_string();
+
+        // The store accepts roots 2 and 3, and the next release repeats them.
+        let history = &roots[..2];
+        session
+            .stage_metadata_json(&document(1, history), NOW)
+            .unwrap();
+        let (id, _) = session
+            .stage_metadata_json(&document(2, history), NOW)
+            .expect("a release must resume past both accepted roots");
+        assert_eq!(id.sequence, 2);
+        let held = fixture.trust();
+
+        let mut refuse = |sequence: u64, chain: Vec<String>, now: u64| {
+            let refusal = session.stage_metadata_json(&document(sequence, &chain), now);
+            let unchanged = fixture.trust() == held;
+            assert!(unchanged, "a refusal must leave trust as it was");
+            match refusal {
+                Err(Error::Trust(error)) => error,
+                Err(error) => panic!("expected a trust refusal, got {error}"),
+                Ok(_) => panic!("the chain must be refused"),
+            }
+        };
+        assert!(matches!(
+            refuse(3, [history, &[seized]].concat(), NOW),
+            TrustError::InsufficientSignatures {
+                role: "root-prev",
+                ..
+            }
+        ));
+        assert!(matches!(
+            refuse(3, [history, &[cut]].concat(), NOW),
+            TrustError::Malformed { role: "root", .. }
+        ));
+        // An older publication stops before the held root.
+        assert!(matches!(
+            refuse(3, roots[..1].to_vec(), NOW),
+            TrustError::VersionJump {
+                expected: 4,
+                got: 2
+            }
+        ));
+        // The bound counts the repeated steps too: fifteen follow the held root here.
+        assert!(matches!(
+            refuse(3, roots.clone(), NOW),
+            TrustError::ChainTooLong { steps: 17, max: 16 }
+        ));
+        // The held root has expired and the chain offers no successor.
+        assert!(matches!(
+            refuse(3, history.to_vec(), NOW + 5),
+            TrustError::RootExpired { version: 3, .. }
+        ));
+        // The first release, replayed with the chain it was published with.
+        assert!(matches!(
+            refuse(1, history.to_vec(), NOW),
+            TrustError::TimestampRollback { seq: 1, floor: 2 }
+        ));
+
+        // Root 4 is genuine, behind a root 2 the embedded root did not sign: entries before the
+        // held root are skipped unverified.
+        let behind = [forged, roots[1].clone(), roots[2].clone()];
+        let (id, _) = session
+            .stage_metadata_json(&document(3, &behind), NOW)
+            .expect("a successor the held root signed must install");
+        assert_eq!(id.sequence, 3);
+        assert!(fixture.trust() != held, "the store must save root 4");
+    }
+
+    #[test]
     fn activation_verifies_at_the_host_clock_it_samples() {
         let fixture = Fixture::new();
         let mut session = launch(&fixture);
@@ -298,6 +479,55 @@ mod host_session {
         session.activate(id, || Some(NOW)).unwrap();
         drop(session);
         assert_eq!(launch(&fixture).active_release(), ActiveRelease::Staged(id));
+    }
+
+    #[test]
+    fn session_refusal_recovers_before_first_pixel_and_quarantines_the_revision() {
+        let fixture = Fixture::new();
+        let mut session = launch(&fixture);
+        let good = stage(&mut session, &fixture, 1, b"good");
+        session.activate(good, || Some(NOW)).unwrap();
+        drop(session);
+
+        let mut session = launch(&fixture);
+        session.mark_first_pixel(1).unwrap();
+        assert!(matches!(session.reject_launch(), Err(Error::BootStage)));
+        session.mark_healthy(30_001).unwrap();
+        let bad = stage(&mut session, &fixture, 2, b"unlinked");
+        session.activate(bad, || Some(NOW)).unwrap();
+        drop(session);
+
+        let mut owner = launch(&fixture);
+        assert_eq!(asset(&owner), b"unlinked");
+        assert!(matches!(
+            launch(&fixture).reject_launch(),
+            Err(Error::StaleBoot)
+        ));
+        assert!(matches!(
+            owner.report_unhealthy("early", 1),
+            Err(Error::BootStage)
+        ));
+        let attempt = owner.boot_id().unwrap();
+        assert_eq!(owner.reject_launch().unwrap(), ActiveRelease::Staged(good));
+        assert_eq!(asset(&owner), b"good");
+        assert_ne!(owner.boot_id().unwrap(), attempt);
+        assert!(matches!(
+            owner.activate(bad, || Some(NOW)),
+            Err(Error::Quarantined)
+        ));
+
+        // A different installed binary may also refuse the last good plan.
+        assert_eq!(owner.reject_launch().unwrap(), ActiveRelease::Embedded);
+        assert_eq!(asset(&owner), PLAN);
+        assert!(!owner.crash_marker_slot().is_armed());
+        assert!(matches!(owner.reject_launch(), Err(Error::StaleBoot)));
+        drop(owner);
+        assert_eq!(asset(&launch(&fixture)), PLAN);
+        let refused = fixture.open().quarantined().unwrap();
+        assert_eq!(
+            refused.iter().map(|q| q.release).collect::<Vec<_>>(),
+            [bad, good]
+        );
     }
 
     #[test]
@@ -428,6 +658,20 @@ mod host_session {
             !slot.mark(1_500),
             "a clean exit must disarm every clone of the slot"
         );
+    }
+
+    #[test]
+    fn opening_a_staged_asset_allocates_the_payload_once() {
+        let fixture = Fixture::new();
+        let mut session = launch(&fixture);
+        let payload = vec![7; 512 * 1024];
+        let id = stage(&mut session, &fixture, 1, &payload);
+        session.activate(id, || Some(NOW)).unwrap();
+        drop(session);
+        let session = launch(&fixture);
+        let (bytes, _, allocated, _) = super::allocations::measure(|| asset(&session));
+        assert_eq!(bytes, payload);
+        assert!(allocated < 2 * payload.len(), "allocated {allocated} bytes");
     }
 
     #[test]

@@ -1158,3 +1158,70 @@ fn seed_an_undeclared_query_taken_is_refused(walk: &Walk) {
     assert!(why.starts_with("Open took an undeclared query"), "{why}");
     assert!(why.contains("/?q=blue"), "{why}");
 }
+
+#[path = "../../layout/api/tests/support/allocations.rs"]
+mod allocations;
+
+#[test]
+fn early_requests_need_one_admitting_guard_on_every_guarded_route() {
+    use exact_loader::launch::guard_safe_pre_url;
+    use exact_plan::{builder::PlanBuilder, Code, TypeKind};
+
+    let mut b = PlanBuilder::new(0, 1);
+    let string = b.primitive(TypeKind::String);
+    let source = b.source("s", &[], string);
+    let url = "https://x.example";
+    b.fetch(source, "GET", url, url, &[], &[], "", "", "");
+    let resource = b.resource("r", "s", &[], string, None);
+    let home = b.route("home", "/", None, false, false);
+    let inbox = b.route("inbox", "/inbox", None, false, false);
+    let item = b.route("item", "/item", Some(inbox), false, false);
+    let predicate = Code::default();
+    b.route_guard(inbox, predicate, home, "signedIn");
+    b.route_guard_full(inbox, predicate, home, "", &[resource.0], "", None);
+    b.route_guard(item, predicate, home, "visible");
+    let row = row_for(b.plan(), "r", vec![]);
+    assert!(!guard_safe_pre_url(b.plan(), &row));
+    b.route_guard_full(item, predicate, home, "", &[resource.0], "", None);
+    let (safe, count, _, _) = allocations::measure(|| guard_safe_pre_url(b.plan(), &row));
+    assert!(safe);
+    assert_eq!(count, 0);
+    let mut plan = b.plan().clone();
+    plan.route_guards.swap(1, 2);
+    assert!(guard_safe_pre_url(&plan, &row));
+    plan.route_guards.pop();
+    assert!(!guard_safe_pre_url(&plan, &row));
+}
+
+#[test]
+fn launch_json_orders_nested_fields_and_checks_overwritten_values() {
+    use exact_plan::launch_set::LaunchBody;
+    let plan = compared(
+        &Value::Bool(true),
+        &Value::Bool(true),
+        exact_plan::Opcode::Eq,
+    );
+    let mut row = row_for(&plan, "r", vec![]);
+    row.body = LaunchBody::Json;
+    row.args = vec![
+        ("z".into(), Launch::Literal(Value::Bool(false))),
+        (
+            "a".into(),
+            Launch::Record(vec![
+                ("z".into(), Launch::Literal(Value::str("é\u{1}\n\""))),
+                (
+                    "a".into(),
+                    Launch::OptSome(Box::new(Launch::Literal(Value::Number(2.0)))),
+                ),
+            ]),
+        ),
+        ("z".into(), Launch::Literal(Value::Bool(true))),
+    ];
+    let request = resolve(&plan, &row, "/").unwrap();
+    assert_eq!(
+        request.body,
+        r#"{"a":{"a":2,"z":"é\u0001\n\""},"z":true}"#.as_bytes()
+    );
+    row.args[0].1 = Launch::Param(u16::MAX);
+    assert!(resolve(&plan, &row, "/").is_none());
+}

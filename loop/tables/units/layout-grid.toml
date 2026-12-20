@@ -3,5 +3,6 @@ check = "cargo test -p exact-layout-grid"
 gate = false
 platform = "linux"
 package = "exact-layout-grid"
+paths = ["layout/api/tests/support/allocations.rs"]
 
 reason = "Grid placement, track sizing, intrinsic questions and bounded probe batches."

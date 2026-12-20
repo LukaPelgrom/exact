@@ -92,14 +92,30 @@ pub fn encode(manifest: &ExlsManifest) -> Result<Vec<u8>, String> {
             manifest.pre_url_rows.len()
         ));
     }
-    let mut out = Vec::new();
+    let mut cap = 17usize;
+    for row in &manifest.pre_url_rows {
+        validate_row(row, true)?;
+        cap = cap
+            .saturating_add(9 + row.method.len() + row.url.len() + row.body.len())
+            .saturating_add(
+                row.headers
+                    .iter()
+                    .map(|(k, v)| 4 + k.len() + v.len())
+                    .sum::<usize>(),
+            );
+    }
+    if cap > EXLS_MAX_BYTES {
+        return Err(format!(
+            "exls.size: {cap} bytes exceeds cap {EXLS_MAX_BYTES}"
+        ));
+    }
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(EXLS_MAGIC);
     out.extend_from_slice(&EXLS_VERSION.to_le_bytes());
     out.extend_from_slice(&manifest.flags.to_le_bytes());
     out.extend_from_slice(&manifest.plan_sha256_prefix);
     out.push(manifest.pre_url_rows.len() as u8);
     for row in &manifest.pre_url_rows {
-        validate_row(row, true)?;
         push_str(&mut out, &row.method)?;
         push_str(&mut out, &row.url)?;
         out.push(row.headers.len() as u8);
@@ -110,12 +126,6 @@ pub fn encode(manifest: &ExlsManifest) -> Result<Vec<u8>, String> {
         let blen = u32::try_from(row.body.len()).map_err(|_| "exls.body: length overflow")?;
         out.extend_from_slice(&blen.to_le_bytes());
         out.extend_from_slice(&row.body);
-    }
-    if out.len() > EXLS_MAX_BYTES {
-        return Err(format!(
-            "exls.size: {} bytes exceeds cap {EXLS_MAX_BYTES}",
-            out.len()
-        ));
     }
     Ok(out)
 }
@@ -323,8 +333,8 @@ pub(crate) fn is_allowed_url(url: &str, allow_cleartext_http: bool) -> bool {
     if allow_cleartext_http {
         return true;
     }
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
+    let trimmed = host.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -332,25 +342,27 @@ fn is_valid_port(port: &str) -> bool {
 }
 
 fn is_forbidden_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("proxy-")
-        || lower.starts_with("sec-")
-        || matches!(
-            lower.as_str(),
-            "connection"
-                | "content-length"
-                | "cookie"
-                | "host"
-                | "keep-alive"
-                | "origin"
-                | "referer"
-                | "set-cookie"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "via"
-        )
+    let b = name.as_bytes();
+    b.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"proxy-"))
+        || b.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"sec-"))
+        || [
+            "connection",
+            "content-length",
+            "cookie",
+            "host",
+            "keep-alive",
+            "origin",
+            "referer",
+            "set-cookie",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "via",
+        ]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {

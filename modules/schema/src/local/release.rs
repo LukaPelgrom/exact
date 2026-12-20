@@ -114,13 +114,19 @@ impl Release {
 /// App navigation owns cold entries. A scheme never chooses a pending
 /// provider call. Distribution-only and browser roles require separate builds.
 pub fn protocol_routes(app: &Path) -> Result<BTreeMap<String, String>, String> {
+    routes(&read_manifest(app)?)
+}
+
+pub(super) fn read_manifest(app: &Path) -> Result<Value, String> {
     let path = app.join("app.json");
     if !path.try_exists().map_err(|e| e.to_string())? {
-        return Ok(BTreeMap::new());
+        return Ok(Value::Null);
     }
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(child(app, "app.json")?).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&fs::read(child(app, "app.json")?).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
+
+fn routes(manifest: &Value) -> Result<BTreeMap<String, String>, String> {
     let mut schemes = BTreeSet::new();
     let mut routes = BTreeMap::new();
     let Some(handlers) = manifest.get("protocol_handlers") else {
@@ -229,7 +235,9 @@ pub(super) fn release_for(
     let mut implementations = BTreeMap::new();
     let mut slices = vec![];
     let mut uses_swift_sdk = false;
-    let mut protocol_routes = protocol_routes(&app)?;
+    let manifest = read_manifest(&app)?;
+    let mut protocol_routes = routes(&manifest)?;
+    let mut recording = false;
     for id in packages {
         let (unit, files) = Workspace::read_inputs(&app, id, &[target])?;
         if target.is_apple() {
@@ -245,16 +253,13 @@ pub(super) fn release_for(
         let grants = &unit.schema.slices[0].grants;
         if target == Target::Linux && !grants.is_empty() {
             linux_access(&unit.schema)?;
-            let manifest: Value = serde_json::from_slice(
-                &fs::read(child(&app, "app.json")?).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
             for grant in grants {
                 approved_capability(&manifest, id, grant)?;
             }
         }
         if target.is_apple() && !grants.is_empty() {
-            let approvals = apple_access(&app, id, target, grants)?;
+            let approvals = apple_access(&app, id, target, grants).map_err(|e| e.message)?;
+            recording |= approvals.background_modes.contains("location");
             for scheme in &approvals.schemes {
                 protocol_routes.remove(scheme);
             }
@@ -267,6 +272,9 @@ pub(super) fn release_for(
         implementations.insert(pkg.clone(), crate::digest::sha256_hex(&projection));
         slices.push((pkg, "core".to_string()));
         schemas.push(unit.schema);
+    }
+    if target == Target::Ios {
+        check_ios_location(&manifest, recording)?;
     }
     let swift_pins = if uses_swift_sdk && app.join("modules/Package.resolved").exists() {
         swift_pins(&app)?
@@ -314,8 +322,11 @@ pub fn release(
     if !plan
         .package_extensions()
         .values()
-        .any(|pkg| pkg.starts_with("local/"))
+        .any(|pkg| provider_interface(pkg).starts_with("local/"))
     {
+        if target == Target::Ios {
+            check_ios_location(&read_manifest(app)?, false)?;
+        }
         return Ok(None);
     }
     let record = inspect(app, plan, target)?;
@@ -329,13 +340,11 @@ pub fn inspect(app: &Path, plan: &exact_plan::Plan, target: Target) -> Result<Re
     let packages = plan
         .package_extensions()
         .into_values()
-        .filter(|pkg| pkg.starts_with("local/"))
+        .filter(|pkg| provider_interface(pkg).starts_with("local/"))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(child(app, "app.json")?).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let manifest = read_manifest(app)?;
     let id = manifest["app"]["id"]
         .as_str()
         .or_else(|| manifest["id"].as_str())

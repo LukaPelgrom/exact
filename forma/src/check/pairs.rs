@@ -8,6 +8,9 @@ impl Checker<'_> {
     /// once or more): each a colour token or a role, and never `t` itself
     /// (`forma-pair`). Every token is a colour today, so a token is one.
     pub(super) fn pairs(&mut self, i: usize, t: &Token) -> Vec<String> {
+        if t.meta.is_empty() {
+            return Vec::new();
+        }
         let (mut out, mut seen) = (Vec::new(), HashSet::new());
         let named: Vec<&str> = t
             .meta
@@ -56,10 +59,11 @@ impl Checker<'_> {
                 }
                 Some(j) => {
                     let name = &self.design.tokens[j].name.value;
-                    self.role_key(name).map_or(name.clone(), |(_, row)| row)
+                    self.role_key(name)
+                        .map_or_else(|| name.clone(), |(_, row)| row.to_owned())
                 }
                 None => match self.role_key(name) {
-                    Some((_, row)) => row,
+                    Some((_, row)) => row.to_owned(),
                     None => {
                         self.at(&t.name, "forma-pair", format!("`pair={name}` names no colour token or role of this design: `pair=` names what `{}` is drawn on", t.name.value));
                         continue;

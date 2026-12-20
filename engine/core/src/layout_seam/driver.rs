@@ -10,8 +10,18 @@ use alloc::boxed::Box;
 #[derive(Clone, Default)]
 pub struct ViewRegions {
     pub edges: u16,
+    /// Edges read continuously since the last mounted measurement.
+    pub measured_edges: u16,
     pub generation: u32,
     pub measured: Option<alloc::rc::Rc<[[i32; 4]; 4]>>,
+}
+
+/// A mounted measurement can wait for publication while the style changes.
+#[derive(Default)]
+pub struct ViewReport {
+    pub generation: u32,
+    pub edges: u16,
+    pub bands: Option<[[i32; 4]; 4]>,
 }
 
 impl ViewRegions {
@@ -28,22 +38,45 @@ impl ViewRegions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct OwnerBlock {
     pub size: Constraints,
     pub band: [i32; 4],
     pub cover: bool,
     /// Owner-local docked overlap, or None to inherit the document measurement.
     pub keyboard: Option<i32>,
+    /// Physical navigation widths beside this controller, independent of clearance.
+    pub bar: [i32; 2],
     /// Container edges and keyboard actually reserved during route placement.
     pub reserved: u8,
     /// Physical left and right system minimums, independent of the safe band.
     pub minimum_margins: Option<[i32; 2]>,
+    /// A local list margin lets the list consume the distance to the controller edge.
+    pub grouped_card_floor: Option<i32>,
     /// Physical regions for this allocation, in the document region order.
     pub regions: Option<[[i32; 4]; 5]>,
 }
 
 impl OwnerBlock {
+    /// Safe edges and a docked keyboard can cover the same bottom band.
+    pub fn clearance(&self) -> [i32; 4] {
+        let mut edges = core::array::from_fn(|i| {
+            if self.reserved & (1 << i) != 0 {
+                self.band[i]
+            } else {
+                0
+            }
+        });
+        if self.reserved & 16 != 0 {
+            let keys = self
+                .keyboard
+                .unwrap_or_default()
+                .min(self.size.height - edges[0]);
+            edges[2] = edges[2].max(keys);
+        }
+        edges
+    }
+
     /// A box reaching beyond the allocation observes at most the full band.
     pub fn overlap(&self, x: i64, y: i64, width: i64, height: i64) -> [i32; 4] {
         self.overlap_with(self.band, x, y, width, height)
@@ -73,11 +106,7 @@ impl OwnerBlock {
     pub fn from_points(width: f32, height: f32, edges: [f32; 4], cover: bool) -> Option<Self> {
         use super::LayoutEnv;
         let size = Constraints::from_points(width, height)?;
-        let band = LayoutEnv {
-            safe_area: edges,
-            ..Default::default()
-        }
-        .safe_area_units()?;
+        let band = LayoutEnv::edges_units(edges)?;
         if band[0] >= size.height - band[2] || band[3] >= size.width - band[1] {
             return None;
         }
@@ -85,10 +114,7 @@ impl OwnerBlock {
             size,
             band,
             cover,
-            keyboard: None,
-            reserved: 0,
-            minimum_margins: None,
-            regions: None,
+            ..Self::default()
         })
     }
 }
@@ -116,24 +142,28 @@ pub enum LayoutRefusalKey {
     ReverseScroll,
 }
 impl LayoutRefusalKey {
+    const KEYS: [(Self, &'static str); 15] = [
+        (Self::GridTrackLimit, "layout.grid-track-limit"),
+        (Self::WritingMode, "layout.writing-mode"),
+        (
+            Self::PositionedBlockAlignment,
+            "layout.positioned-block-alignment",
+        ),
+        (Self::UnlinkedFlex, "layout.solver.flex"),
+        (Self::UnlinkedGrid, "layout.solver.grid"),
+        (Self::UnlinkedInline, "layout.solver.inline"),
+        (Self::UnlinkedColumns, "layout.solver.columns"),
+        (Self::UnlinkedSolver, "layout.solver"),
+        (Self::Space, "layout.space"),
+        (Self::Fragmentation, "layout.fragmentation"),
+        (Self::Length, "layout.length"),
+        (Self::Leaf, "layout.measured-leaf"),
+        (Self::Node, "layout.node"),
+        (Self::FontRange, "layout.font-range"),
+        (Self::ReverseScroll, "layout.reverse-scroll"),
+    ];
     pub fn key(self) -> &'static str {
-        match self {
-            Self::GridTrackLimit => "layout.grid-track-limit",
-            Self::WritingMode => "layout.writing-mode",
-            Self::PositionedBlockAlignment => "layout.positioned-block-alignment",
-            Self::UnlinkedFlex => "layout.solver.flex",
-            Self::UnlinkedGrid => "layout.solver.grid",
-            Self::UnlinkedInline => "layout.solver.inline",
-            Self::UnlinkedColumns => "layout.solver.columns",
-            Self::UnlinkedSolver => "layout.solver",
-            Self::Space => "layout.space",
-            Self::Fragmentation => "layout.fragmentation",
-            Self::Length => "layout.length",
-            Self::Leaf => "layout.measured-leaf",
-            Self::Node => "layout.node",
-            Self::FontRange => "layout.font-range",
-            Self::ReverseScroll => "layout.reverse-scroll",
-        }
+        Self::KEYS[self as usize].1
     }
     /// What the author does about the refusal.
     pub fn fix(self) -> &'static str {
@@ -146,24 +176,7 @@ impl LayoutRefusalKey {
     }
     /// The refusal a key names.
     pub fn named(key: &str) -> Option<Self> {
-        const ALL: [LayoutRefusalKey; 15] = [
-            LayoutRefusalKey::GridTrackLimit,
-            LayoutRefusalKey::WritingMode,
-            LayoutRefusalKey::PositionedBlockAlignment,
-            LayoutRefusalKey::UnlinkedFlex,
-            LayoutRefusalKey::UnlinkedGrid,
-            LayoutRefusalKey::UnlinkedInline,
-            LayoutRefusalKey::UnlinkedColumns,
-            LayoutRefusalKey::UnlinkedSolver,
-            LayoutRefusalKey::Space,
-            LayoutRefusalKey::Fragmentation,
-            LayoutRefusalKey::Length,
-            LayoutRefusalKey::Leaf,
-            LayoutRefusalKey::Node,
-            LayoutRefusalKey::FontRange,
-            LayoutRefusalKey::ReverseScroll,
-        ];
-        ALL.into_iter().find(|k| k.key() == key)
+        Self::KEYS.iter().find(|&&(_, s)| s == key).map(|&(k, _)| k)
     }
 }
 
@@ -206,7 +219,24 @@ impl super::LayoutRow {
 impl super::Extended {
     /// A box without its own scroll geometry is its own port.
     pub fn scroll(&self) -> Option<ScrollBounds> {
-        (self.scroll_flags & 2 != 0).then_some(self.scroll_bounds)
+        (self.scroll_flags & 2 != 0).then_some(self.bounds)
+    }
+
+    pub(super) fn field_margin_units(&self) -> [i32; 2] {
+        if cfg!(all(exact_native, exact_android_canvas)) && self.scroll().is_none() {
+            [self.bounds.top, self.bounds.overflow_bottom]
+        } else {
+            [0; 2]
+        }
+    }
+
+    pub fn field_margins(&self) -> [f32; 2] {
+        self.field_margin_units().map(super::points)
+    }
+
+    pub fn content_insets(&self) -> Option<[f32; 4]> {
+        let edges = self.bounds.padding;
+        (self.scroll().is_none() && edges != [0; 4]).then(|| edges.map(super::points))
     }
 
     pub fn scrollbar_width(&self) -> u8 {
@@ -219,8 +249,10 @@ impl super::Extended {
 
     #[cfg(test)]
     pub(crate) fn clear_scroll(&mut self) {
-        self.scroll_flags &= !2;
-        self.scroll_bounds = ScrollBounds::default();
+        if self.scroll().is_some() {
+            self.scroll_flags &= !2;
+            self.bounds = ScrollBounds::default();
+        }
     }
 }
 
@@ -240,7 +272,6 @@ impl ScrollBounds {
 pub enum LayoutInterior {
     Scroll(ScrollBounds),
     /// Top, right, bottom and left distances from the border box to the content, in 1/64 px.
-    #[cfg(exact_native)]
     FieldInsets([i32; 4]),
 }
 
@@ -375,7 +406,7 @@ pub trait LayoutDriver: core::any::Any {
     fn view_regions(&self) -> Option<&alloc::collections::BTreeMap<SlotId, ViewRegions>> {
         None
     }
-    fn set_view_regions(&mut self, _id: SlotId, _generation: u32, _bands: Option<[[i32; 4]; 4]>) {}
+    fn set_view_regions(&mut self, _id: SlotId, _report: ViewReport) {}
     /// Settled padding and matching math inset limits, in 1/64 px.
     /// A matching source remains present while its inset is zero.
     fn scroll_padding(&self, _id: SlotId) -> ([i32; 4], [Option<i32>; 4]) {
@@ -390,11 +421,7 @@ pub trait LayoutDriver: core::any::Any {
     /// Update the complete document layout environment (`LLP 1245.000` S1).
     /// Defaults to forwarding quantized safe-area insets to [`Self::set_insets`].
     fn set_env(&mut self, env: &super::LayoutEnv) -> Result<(), CoreFault> {
-        if let Some(units) = env.safe_area_units() {
-            self.set_insets(units)
-        } else {
-            Ok(())
-        }
+        env.safe_area_units().map_or(Ok(()), |u| self.set_insets(u))
     }
     /// The physical allocation supplies insets. The pane's fixed content axes
     /// after clearance supply container lengths, including before a host report.

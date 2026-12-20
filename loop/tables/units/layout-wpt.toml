@@ -19,6 +19,7 @@ paths = [
     "layout/api",
     "layout/unit",
     "layout/block",
+    "layout/columns",
     "layout/flex",
     "layout/grid",
     "text/engine",

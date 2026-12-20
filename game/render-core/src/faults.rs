@@ -194,9 +194,6 @@ pub enum RenderFault {
     CullCurrentCellOnly,
     /// Frame geometry cleanup visits every retained scope.
     ScanGeometryScopes,
-    /// A renderer that has drawn one view tracks its geometry users, as it
-    /// would a second view's.
-    GeometryUserSet,
     /// Each frame removes and inserts its view in every geometry it draws.
     GeometryUsersRebuilt,
     /// A set of a geometry's world users left with one user is kept.

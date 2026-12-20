@@ -275,11 +275,26 @@ fn census() {
             writeln!(ledger, "refused\t{key}\t{}\t{uses}", refused_plans[key]).unwrap();
         }
     }
-    let catalogue = format!("census{}.tsv", exact_core_plan::CATALOGUE);
+    // Field and image builds have the same census as their host.
+    let catalogue = match exact_core_plan::CATALOGUE {
+        "-fields" | "-images" if cfg!(exact_native) => "-native",
+        "-images" => "",
+        name => name,
+    };
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
-        .join(catalogue);
+        .join(format!("census{catalogue}.tsv"));
     let stored = fs::read_to_string(&path).unwrap();
+    // Only the rows that differ with AppKit admission carry a host prefix.
+    let appkit = cfg!(exact_host_appkit);
+    let stored: String = stored
+        .split_inclusive('\n')
+        .filter_map(|line| match line.split_once('\t') {
+            Some(("appkit", row)) => appkit.then_some(row),
+            Some(("default", row)) => (!appkit).then_some(row),
+            _ => Some(line),
+        })
+        .collect();
     let stored = if cfg!(all(exact_native, exact_scene_admission)) {
         with_scene_metadata(&stored)
     } else {
@@ -312,6 +327,24 @@ fn app_and_declared_fixture_plans() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[cfg(feature = "desktop-audio")]
+#[test]
+fn desktop_audio_refuses_video_on_its_existing_node() {
+    use exact_core_plan::{native_tables::NativeTables, AdmissionHost, Links};
+
+    let plan = contract::compile("component App:\n  view:\n    video \"clip.mp4\"\n").unwrap();
+    let links = Links {
+        native: Some(&NativeTables::DESKTOP_AUDIO),
+        ..exact_core_link::DYNAMIC
+    };
+    let admission = links
+        .admit_on(AdmissionHost::Portable, &plan, |_, _| {})
+        .unwrap();
+    assert_eq!(admission.missing.get("node.UnsupportedVideo"), Some(&1));
+    let schema = serde_json::from_str(include_str!("../../../plan/tables/format.json")).unwrap();
+    audit::check(&plan, &plan.encode(), &admission.used, &schema);
 }
 
 #[cfg(exact_native)]

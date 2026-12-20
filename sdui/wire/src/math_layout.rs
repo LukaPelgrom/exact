@@ -699,7 +699,7 @@ impl MathTextMeasurer for ProportionalMathMeasurer {
         let mut units = 0.0f32;
         for ch in text.chars() {
             units += match ch {
-                ' ' => 0.30,
+                _ if ch.is_whitespace() => 0.30,
                 'i' | 'l' | '1' | '|' | '.' | ',' | ':' | ';' | '(' | ')' | '[' | ']' => 0.36,
                 'm' | 'w' | 'M' | 'W' | '∑' | '∫' | '±' | '×' => 0.82,
                 '+' | '-' | '−' | '=' | '<' | '>' | '≤' | '≥' | '≠' | '/' => 0.62,

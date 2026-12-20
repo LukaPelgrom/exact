@@ -36,23 +36,21 @@ impl Paging {
         let bad = || named(&decl.name, Refusal::Source);
         let source = decl.served.as_ref().ok_or_else(bad)?.source;
         let fetch = &plan.fetches[source.0 as usize];
-        let name = plan.str(plan.sources[fetch.source.0 as usize].name);
+        let source_name_id = plan.sources[fetch.source.0 as usize].name;
+        let name = plan.str(source_name_id);
         if !(1..=1000).contains(&self.max_pages)
             || plan.str(fetch.method) != "GET"
             || !plan.str(fetch.body).is_empty()
             || plan
                 .resources
                 .iter()
-                .any(|row| plan.str(row.source) == name)
-            || sends_from(plan, name)
+                .any(|row| row.source == source_name_id || plan.str(row.source) == name)
+            || sends_from(plan, source_name_id, name)
         {
             return Err(bad());
         }
         if let Some((pointer, query_param)) = self.body_cursor() {
-            let items = parse_field_pointer(plan.str(fetch.pointer)).ok_or_else(bad)?;
-            let cursor = parse_field_pointer(pointer).ok_or_else(bad)?;
-            if items.starts_with(&cursor)
-                || cursor.starts_with(&items)
+            if !pointers_disjoint(plan.str(fetch.pointer), pointer)
                 || !paging_query_param_ok(query_param)
                 || paging_query_collision(plan.str(fetch.url), query_param)
             {
@@ -68,16 +66,58 @@ impl Paging {
     }
 }
 
+/// Validate both RFC 6901 pointers and return `true` iff neither is a prefix of the other,
+/// without allocating token vectors.
+fn pointers_disjoint(a: &str, b: &str) -> bool {
+    let (Some(ra), Some(rb)) = (a.strip_prefix('/'), b.strip_prefix('/')) else {
+        return false;
+    };
+    let (mut ia, mut ib) = (ra.split('/'), rb.split('/'));
+    let (mut n, mut diverged) = (0usize, false);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ta), Some(tb)) => {
+                n += 1;
+                let (Some(ua), Some(ub)) = (unescape_pointer_token(ta), unescape_pointer_token(tb))
+                else {
+                    return false;
+                };
+                diverged |= ua != ub;
+            }
+            (Some(t), None) | (None, Some(t)) => {
+                n += 1;
+                if unescape_pointer_token(t).is_none() {
+                    return false;
+                }
+            }
+            (None, None) => return diverged,
+        }
+        if n > FIELD_POINTER_DEPTH {
+            return false;
+        }
+    }
+}
+
 // A placeholder is itself a resource row. Sends carry the source as their second operand.
-fn sends_from(plan: &Plan, source: &str) -> bool {
+fn sends_from(plan: &Plan, source_id: StrId, source: &str) -> bool {
     let mut sends = false;
+    let mut code_reader = plan.code.reader();
     plan.each_code(&mut |code| {
-        let bytes = plan.code(code);
-        let mut reader = Reader::new(bytes);
+        if sends {
+            return;
+        }
+        let Some(bytes) = code_reader.get(code) else {
+            sends = true;
+            return;
+        };
+        let mut reader = Reader::new(&bytes);
         while !sends && !reader.is_empty() {
             let at = reader.position();
             sends = instruction(&mut reader, &mut 0).is_none_or(|(op, _)| {
-                op == Opcode::Send && plan.str(StrId(word(bytes, at + 5))) == source
+                op == Opcode::Send && {
+                    let id = StrId(word(&bytes, at + 5));
+                    id == source_id || plan.str(id) == source
+                }
             });
         }
     });
@@ -110,10 +150,10 @@ impl CollectionPlan {
         plan.paging = Some(Box::new(paging.clone()));
         let mut settings = Writer::default();
         paging.write_fields(&mut settings);
-        let mut frame = Writer::default();
+        let blocks = [settings.into_vec(), served];
+        let mut frame = Writer::with_capacity(20 + blocks[0].len() + blocks[1].len());
         frame.bytes(MAGIC);
         frame.u64(SERVED_PAGED_DIGEST);
-        let blocks = [settings.into_vec(), served];
         for index in PAGED_BLOCK_ORDER {
             let part = &blocks[index];
             frame.u32(

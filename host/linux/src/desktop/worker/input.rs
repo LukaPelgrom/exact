@@ -1,15 +1,71 @@
 use super::*;
 
-#[derive(Clone, Copy, Default)]
+use exact_core_plan::lists::program::{Program, Snapshot};
+
+pub(in crate::desktop) struct Port {
+    pub extent: (i32, i32),
+    pub hide_bars: bool,
+    pub joins_press: bool,
+    pub quiet: Option<(f64, f64)>,
+    pub rows: Option<(i32, i32)>,
+    pub program: Option<Snapshot>,
+    pub snap: [scroll::Stops; 2],
+}
+
+#[derive(Default)]
 pub(super) struct Visits {
+    program: std::cell::OnceCell<Option<Program>>,
     serial: u64,
     pub(super) page: u64,
     pub(super) active: u64,
 }
 
 impl Visits {
+    // Resolve after the frame queue drains. A press from a superseded
+    // list must not follow a target into the next data set.
+    pub(super) fn validate(
+        &self,
+        engine: &exact_core_engine::CoreEngine,
+        mut action: Action,
+    ) -> Action {
+        let current = |data: &Snapshot| {
+            self.program
+                .get()?
+                .as_ref()?
+                .current(data, |name| engine.slot_by_name(name))
+        };
+        match &mut action {
+            Action::Jump(request) => {
+                request.key = current(&request.data)
+                    .and_then(|items| items.get(request.index)?.as_str())
+                    .map(str::to_owned);
+            }
+            Action::RowPress(t, data) if current(data).is_some() => return Action::Press(*t),
+            _ => {}
+        }
+        action
+    }
+
+    pub(super) fn program(
+        &self,
+        engine: &exact_core_engine::CoreEngine,
+        list: Option<exact_core_plan::ListRows>,
+        extent: i32,
+    ) -> Option<Snapshot> {
+        let list = list.filter(|list| list.end_slack == 0.)?;
+        let plan = self
+            .program
+            .get_or_init(|| Program::compile(engine.plan()))
+            .as_ref()?;
+        let snapshot = plan.snapshot(|name| engine.slot_by_name(name))?;
+        (snapshot.rows.len() == list.count
+            && list.count.checked_mul(snapshot.height as usize)? == extent as usize)
+            .then_some(snapshot)
+    }
+
     pub(super) fn change(&mut self, new_page: bool, modal: bool) {
         if new_page {
+            self.program.take();
             self.serial += 1;
             self.page = self.serial;
         }
@@ -44,7 +100,26 @@ impl Receipt {
     }
 }
 
+pub(in crate::desktop) struct Jump {
+    pub owner: Target,
+    pub positions: [Option<exact_engine_api::ScrollPosition>; 2],
+    pub data: Snapshot,
+    pub index: usize,
+    pub key: Option<String>,
+    pub completion: std::sync::Arc<std::sync::OnceLock<Option<Target>>>,
+}
+
+impl Action {
+    pub(super) fn activates(&self) -> bool {
+        matches!(
+            self,
+            Action::Press(_) | Action::Menu(..) | Action::Back(_) | Action::Jump(_)
+        )
+    }
+}
+
 pub(in crate::desktop) enum Action {
+    Jump(Box<Jump>),
     #[cfg(feature = "signed-live")]
     Live(Update),
     #[cfg(feature = "activities")]
@@ -78,7 +153,9 @@ pub(in crate::desktop) enum Action {
     CanvasSize(canvas::WindowSample),
     Back(u64),
     Scroll(Target, exact_engine_api::ScrollPosition),
+    Window(Target, [exact_engine_api::ScrollPosition; 2]),
     Press(Target),
+    RowPress(Target, Snapshot),
     #[cfg(all(feature = "commands", feature = "origin"))]
     Link(Target, origin::links::Request),
     Menu(Target, Box<layers::Command>),

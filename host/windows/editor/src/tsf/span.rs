@@ -1,60 +1,35 @@
 //! Text clients keep offsets in the live document, without retaining its contents.
 use super::*;
-use std::rc::Weak;
 
-#[derive(Clone, Copy)]
-struct Ends {
-    start: usize,
-    end: usize,
+pub type Span = Rc<TrackedSpan>;
+
+pub struct TrackedSpan {
+    ends: Cell<[usize; 2]>,
     document: bool,
 }
 
-pub struct Span(Rc<Cell<Ends>>);
-
-impl Span {
+impl TrackedSpan {
     pub fn range(&self) -> Range<usize> {
-        let ends = self.0.get();
-        ends.start..ends.end
+        let [start, end] = self.ends.get();
+        start..end
     }
 
     pub fn is_document(&self) -> bool {
-        self.0.get().document
+        self.document
     }
-}
 
-#[derive(Default)]
-pub(super) struct Spans(Vec<Weak<Cell<Ends>>>);
-
-impl Spans {
-    fn edit(&mut self, edit: &Edit) {
-        if self.0.is_empty() {
-            return;
-        }
-        let old = &edit.replaced;
-        let next = old.start + edit.inserted.encode_utf16().count();
+    fn edit(&self, old: &Range<usize>, next: usize) {
+        let [start, end] = self.ends.get();
         let shift = |p: usize| p.saturating_sub(old.end) + next;
-        self.0.retain(|weak| {
-            let Some(span) = weak.upgrade() else {
-                return false;
-            };
-            let mut ends = span.get();
-            // An insertion on either outside edge stays outside the range.
-            // A collapsed insertion point follows the inserted text.
-            if ends.document {
-                ends.end = shift(ends.end);
-            } else if ends.start == ends.end && old.contains(&ends.start) {
-                ends.start = next;
-                ends.end = next;
-            } else if ends.start >= old.end {
-                ends.start = shift(ends.start);
-                ends.end = shift(ends.end);
-            } else if ends.end > old.start {
-                ends.start = ends.start.min(old.start);
-                ends.end = shift(ends.end);
-            }
-            span.set(ends);
-            true
-        });
+        // An insertion on either outside edge stays outside the range.
+        // A collapsed insertion point follows the inserted text.
+        if self.document {
+            self.ends.set([0, shift(end)]);
+        } else if start >= old.end || (start == end && old.contains(&start)) {
+            self.ends.set([shift(start), shift(end)]);
+        } else if end > old.start {
+            self.ends.set([start.min(old.start), shift(end)]);
+        }
     }
 }
 
@@ -95,9 +70,17 @@ impl Document {
 }
 
 impl Store {
-    pub(super) fn record_edit(&self, edit: Edit) {
-        self.spans.borrow_mut().edit(&edit);
+    pub(super) fn record_edit(&self, edit: Edit, next: usize) -> TS_TEXTCHANGE {
+        let change = text_change(&edit.replaced, next);
+        self.spans.borrow_mut().retain(|weak| {
+            let Some(span) = weak.upgrade() else {
+                return false;
+            };
+            span.edit(&edit.replaced, next);
+            true
+        });
         self.edits.borrow_mut().push(edit);
+        change
     }
 
     /// The document range includes future insertions at both edges.
@@ -106,17 +89,22 @@ impl Store {
         let document = range.is_none();
         let range = range.unwrap_or(0..doc.units());
         doc.chars(&range).map_err(position)?;
-        let span = Span(Rc::new(Cell::new(Ends {
-            start: range.start,
-            end: range.end,
+        let span = Rc::new(TrackedSpan {
+            ends: Cell::new([range.start, range.end]),
             document,
-        })));
-        let spans = &mut self.spans.borrow_mut().0;
+        });
+        let mut spans = self.spans.borrow_mut();
         if spans.len() == spans.capacity() {
             spans.retain(|s| s.strong_count() != 0);
         }
-        spans.push(Rc::downgrade(&span.0));
+        spans.push(Rc::downgrade(&span));
         Ok(span)
+    }
+
+    #[cfg(feature = "markdown")]
+    pub fn markdown(&self) -> Result<Option<crate::Markdown>> {
+        let doc = self.document.try_borrow().map_err(|_| TS_E_SYNCHRONOUS)?;
+        Ok(doc.markdown())
     }
 
     pub fn span_text(&self, range: Range<usize>, max: i32) -> Result<Vec<u16>> {
@@ -126,12 +114,7 @@ impl Store {
         let end = doc
             .text
             .utf16_cu_to_char(range.start + range.len().min(max as usize));
-        Ok(doc
-            .text
-            .slice(chars.start..end)
-            .chunks()
-            .flat_map(str::encode_utf16)
-            .collect())
+        Ok(super::utf16(doc.text.slice(chars.start..end), |unit| unit))
     }
 
     /// Search UTF-16 blocks in order. The callback returns the offset of
@@ -173,27 +156,19 @@ impl Store {
     }
 
     pub fn caret_offset(&self) -> usize {
-        self.active_end(&self.selection())
+        self.anchor_and_caret(&self.selection()).1
     }
 
     pub fn select_span(&self, range: Range<usize>) -> Result<()> {
         let revision = self.document.borrow().revision();
-        self.finish_appends()?;
-        if self.lock.get() != 0
-            || self.is_composing()
-            || self.document.borrow().revision() != revision
-        {
+        self.begin_host_action()?;
+        if self.is_composing() || self.document.borrow().revision() != revision {
             return Err(TS_E_SYNCHRONOUS.into());
         }
         self.service_write(|| {
-            let before = self.selection();
-            self.document
-                .borrow_mut()
-                .select(range.clone())
-                .map_err(position)?;
-            self.stop_group();
-            self.place_caret(caret());
-            self.notify(None, before != range)
+            let moved = self.selection() != range;
+            self.set_selection(range, caret())?;
+            self.notify(None, moved)
         })
     }
 

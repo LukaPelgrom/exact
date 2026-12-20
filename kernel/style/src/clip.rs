@@ -33,8 +33,10 @@ impl ClipPath {
         if css == "none" {
             return Some(Self::default());
         }
-        if let Some(Paint::Url(id, PaintFallback::Default)) = Paint::parse(css) {
-            return Some(Self(Clip::Url(id)));
+        if css.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
+            if let Some(Paint::Url(id, PaintFallback::Default)) = Paint::parse(css) {
+                return Some(Self(Clip::Url(id)));
+            }
         }
         let Some(inner) = css.strip_prefix("path(") else {
             return CssShape::parse(css).map(|shape| match shape.geometry {
@@ -110,7 +112,8 @@ impl ClipPath {
             Clip::Path(rule, commands) => (rule, commands),
         };
         use std::fmt::Write as _;
-        let mut text = String::from("path(");
+        let mut text = String::with_capacity(18 + commands.len() * 10);
+        text.push_str("path(");
         if *rule == FillRule::Evenodd {
             text.push_str("evenodd, ");
         }

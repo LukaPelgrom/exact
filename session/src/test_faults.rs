@@ -1,7 +1,9 @@
 //! Test-only selectors and the typed replies they deliver to the session.
-use contract_syntax::{CallFailure as CallWord, FetchFailure as FetchWord, Step};
+use contract_syntax::{
+    CallFailure as CallWord, FetchAssertion, FetchCheck, FetchFailure as FetchWord, Step,
+};
 use exact_engine_api::{CallFailure, CallFailureKind, CapabilityInfo, FailureKind, Reply, Work};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
@@ -62,18 +64,18 @@ pub struct Hit {
     pub reply: Reply,
 }
 
-enum Injection {
-    Failure(Failure),
-    Response(Reply),
+#[derive(Clone, Copy)]
+pub enum Release<'a> {
+    Fetch(&'a Work<CapabilityInfo>),
+    Call(&'a str),
 }
 
 struct Armed {
     word: String,
-    line: u32,
-    injection: Injection,
+    unmet_line: Option<u32>,
+    reply: Result<Reply, Failure>,
     // None means every release; Some(0) means exhausted.
     left: Option<u32>,
-    met: bool,
 }
 
 impl Armed {
@@ -82,73 +84,78 @@ impl Armed {
     }
 
     fn unmet(&self) -> Option<String> {
-        (self.left.is_some() && !self.met)
-            .then(|| format!("line {}: `{}` matched no release", self.line, self.word))
-    }
-
-    fn met(&mut self) {
-        self.left = self.left.map(|n| n - 1);
-        self.met = true;
+        let line = self.unmet_line?;
+        Some(format!("line {line}: `{}` matched no release", self.word))
     }
 }
 
-/// Byte edges select the longest live prefix. Only terminal nodes hold response rules.
+#[derive(Default)]
+struct Filter {
+    rule: Option<Armed>,
+    releases: u64,
+    headers: BTreeMap<String, bool>,
+}
+
+/// Fixture changes leave the observations at each prefix intact.
 #[derive(Default)]
 struct Prefixes {
     edges: HashMap<(usize, u8), usize>,
-    entries: Vec<Vec<(Option<String>, Armed)>>,
+    entries: Vec<BTreeMap<Option<String>, Filter>>,
 }
 
 impl Prefixes {
-    fn insert(&mut self, prefix: &str, method: Option<String>, rule: Armed) -> Option<Armed> {
+    fn filters(&mut self, prefix: &str) -> &mut BTreeMap<Option<String>, Filter> {
         if self.entries.is_empty() {
-            self.entries.push(Vec::new());
+            self.entries.push(BTreeMap::new());
         }
         let mut node = 0;
         for byte in prefix.bytes() {
             node = *self.edges.entry((node, byte)).or_insert_with(|| {
-                self.entries.push(Vec::new());
+                self.entries.push(BTreeMap::new());
                 self.entries.len() - 1
             });
         }
-        let entries = &mut self.entries[node];
-        if let Some((_, old)) = entries.iter_mut().find(|(m, _)| *m == method) {
-            return Some(std::mem::replace(old, rule));
+        &mut self.entries[node]
+    }
+
+    fn filter(&mut self, prefix: &str, method: &Option<String>) -> &mut Filter {
+        self.filters(prefix).entry(method.clone()).or_default()
+    }
+
+    /// Every matching filter counts the release. Only the most specific live rule replies.
+    fn release(&mut self, work: &Work<CapabilityInfo>) -> Option<&mut Armed> {
+        let mut node = 0;
+        let mut best = None;
+        let header_names = || work.headers.iter().map(|(name, _)| name);
+        for byte in work.url.bytes() {
+            let Some(&next) = self.edges.get(&(node, byte)) else {
+                break;
+            };
+            node = next;
+            // The wildcard sorts before a method at the same prefix.
+            for (index, (key, filter)) in self.entries[node].iter_mut().enumerate() {
+                if key.as_ref().is_some_and(|m| m != &work.method) {
+                    continue;
+                }
+                filter.releases += 1;
+                for (name, present) in &mut filter.headers {
+                    *present = header_names().any(|key| key.eq_ignore_ascii_case(name));
+                }
+                if filter.rule.as_ref().is_some_and(Armed::live) {
+                    best = Some((node, index));
+                }
+            }
         }
-        entries.push((method, rule));
-        None
+        let (node, index) = best?;
+        self.entries[node].values_mut().nth(index)?.rule.as_mut()
     }
+}
 
-    fn path<'a>(&'a self, text: &'a str) -> impl Iterator<Item = usize> + 'a {
-        text.bytes().scan(0, |node, byte| {
-            *node = *self.edges.get(&(*node, byte))?;
-            Some(*node)
-        })
-    }
-
-    fn take(&mut self, prefix: &str) -> Vec<(Option<String>, Armed)> {
-        let node = prefix
-            .bytes()
-            .try_fold(0, |node, byte| self.edges.get(&(node, byte)).copied());
-        node.and_then(|i| self.entries.get_mut(i))
-            .map(std::mem::take)
-            .unwrap_or_default()
-    }
-
-    fn lookup(&mut self, url: &str, method: &str) -> Option<&mut Armed> {
-        let (node, index) = self
-            .path(url)
-            .filter_map(|node| {
-                self.entries[node]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (m, r))| r.live() && m.as_deref().is_none_or(|m| m == method))
-                    .max_by_key(|(_, (m, _))| m.is_some())
-                    .map(|(index, _)| (node, index))
-            })
-            .last()?;
-        Some(&mut self.entries[node][index].1)
-    }
+pub(super) fn module_calls(plan: &exact_plan::Plan) -> impl Iterator<Item = String> + '_ {
+    plan.modules
+        .iter()
+        .filter(|m| !m.live && plan.str(m.package).starts_with("local/"))
+        .map(|m| plan.str(plan.source(m.source).name).to_owned())
 }
 
 #[derive(Clone, Default)]
@@ -157,9 +164,16 @@ pub(crate) struct Faults(Arc<Mutex<Table>>);
 #[derive(Default)]
 pub(crate) struct Table {
     fetch: Prefixes,
+    /// While any response is armed, every live request needs a local reply.
+    active_answers: usize,
+    permission: Option<contract::test_permission::Permission>,
+    call_shapes: HashMap<String, Option<exact_js_value::Shape>>,
+    granted: Option<bool>,
+    modules: Vec<String>,
     calls: HashMap<String, Armed>,
     pub hits: Vec<Hit>,
     pub watch_failures: bool,
+    pub before_data: bool,
     pub carrier_asks: usize,
     pub errors: Vec<String>,
     #[cfg(test)]
@@ -167,21 +181,118 @@ pub(crate) struct Table {
 }
 
 impl Faults {
+    pub fn watching(steps: &[Step]) -> Self {
+        let mut table = Table::default();
+        for step in steps {
+            if let Step::AnswerCall { source, .. } = step {
+                table.call_shapes.insert(source.clone(), None);
+            }
+            if let Step::ExpectFetch { assertion, .. } = step {
+                let filter = table.fetch.filter(&assertion.prefix, &assertion.method);
+                if let FetchCheck::HasHeader(name) = &assertion.check {
+                    filter.headers.insert(name.clone(), false);
+                }
+            } else if matches!(
+                step,
+                Step::ExpectNoFailures { .. } | Step::ExpectRefusal { .. }
+            ) {
+                table.watch_failures = true;
+            }
+        }
+        Self(Arc::new(Mutex::new(table)))
+    }
+
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.0.lock().expect("test driver fault table")
     }
 }
 
 impl Table {
-    pub fn arm(&mut self, step: &Step) -> bool {
-        let armed = |kind, left| Armed {
-            word: step.failure_line().expect("a failure step"),
-            line: step.span().line,
-            injection: Injection::Failure(kind),
-            left,
-            met: false,
+    pub fn check_fetch(&mut self, assertion: &FetchAssertion) -> Option<String> {
+        let prefix = &assertion.prefix;
+        let filter = &self.fetch.filters(prefix)[&assertion.method];
+        let actual = filter.releases;
+        let target = || match &assertion.method {
+            Some(m) => format!("fetch {prefix:?} method {m}"),
+            None => format!("fetch {prefix:?}"),
         };
-        match step {
+        match &assertion.check {
+            FetchCheck::Times(n) if actual != u64::from(*n) => {
+                Some(format!("{} expected {n}, got {actual}", target()))
+            }
+            FetchCheck::HasHeader(_) if actual == 0 => Some(format!("no matching {}", target())),
+            FetchCheck::HasHeader(name) if !filter.headers[name] => {
+                Some(format!("last {} missing header {name:?}", target()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn prepare_calls(&mut self, plan: &exact_plan::Plan) -> Result<(), String> {
+        self.permission = contract::test_permission::permission(plan);
+        self.modules = module_calls(plan).collect();
+        for (name, shape) in &mut self.call_shapes {
+            let row = plan
+                .sources
+                .iter()
+                .find(|s| plan.str(s.name) == name)
+                .ok_or_else(|| format!("No source declared for {name}"))?;
+            *shape = Some(exact_js_value::Shape::from_plan(plan, row.ty)?);
+        }
+        Ok(())
+    }
+
+    pub fn arm(&mut self, step: &Step) -> bool {
+        if let Step::Prefer { name, value, span } = step {
+            if self.permission.as_ref().is_some_and(|p| p.name == name) {
+                self.granted = match value.as_str() {
+                    "granted" => Some(true),
+                    "denied" => Some(false),
+                    _ => {
+                        self.errors
+                            .push(format!("{span}: {name} takes granted or denied"));
+                        None
+                    }
+                };
+                return true;
+            }
+        }
+        let armed = |word, reply, left: Option<u32>| Armed {
+            word,
+            unmet_line: left.map(|_| step.span().line),
+            reply,
+            left,
+        };
+        let failure = || step.failure_line().expect("a failure step");
+        let mut retire = |prior: Option<Armed>| {
+            if let Some(rule) = prior {
+                self.active_answers -=
+                    usize::from(matches!(rule.reply, Ok(Reply::Response { .. })));
+                self.errors.extend(rule.unmet());
+            }
+        };
+        let prior = match step {
+            Step::AnswerCall { source, body, span } => {
+                let Some(Some(shape)) = self.call_shapes.get(source) else {
+                    self.errors
+                        .push(format!("{span}: no ordinary source for {source}"));
+                    return true;
+                };
+                let value = match exact_js_value::from_json_text(body, shape) {
+                    Ok(value) => value,
+                    Err(why) => {
+                        self.errors
+                            .push(format!("{span}: answer call {source:?}: {why}"));
+                        return true;
+                    }
+                };
+                let rule = armed(
+                    format!("answer call {source:?}"),
+                    Ok(Reply::Called(Ok(value.to_bytes()))),
+                    None,
+                );
+                self.calls.insert(source.clone(), rule)
+            }
             Step::AnswerFetch {
                 prefix,
                 method,
@@ -190,19 +301,13 @@ impl Table {
                 body,
                 ..
             } => {
-                let rule = Armed {
-                    word: format!("answer fetch {prefix:?}"),
-                    line: step.span().line,
-                    injection: Injection::Response(Reply::Response {
-                        status: *status,
-                        headers: headers.clone(),
-                        body: body.as_bytes().to_vec(),
-                    }),
-                    left: None,
-                    met: false,
+                let reply = Reply::Response {
+                    status: *status,
+                    headers: headers.clone(),
+                    body: body.as_bytes().to_vec(),
                 };
-                let prior = self.fetch.insert(prefix, method.clone(), rule);
-                self.errors.extend(prior.and_then(|r| r.unmet()));
+                let rule = armed(format!("answer fetch {prefix:?}"), Ok(reply), None);
+                self.fetch.filter(prefix, method).rule.replace(rule)
             }
             Step::FailFetch {
                 prefix,
@@ -217,10 +322,8 @@ impl Table {
                     Some(FetchWord::Status) => FailureKind::Status,
                     Some(FetchWord::Decode) => FailureKind::Decode,
                 };
-                let prior = self
-                    .fetch
-                    .insert(prefix, None, armed(Failure::Fetch(kind), *times));
-                self.errors.extend(prior.and_then(|prior| prior.unmet()));
+                let rule = armed(failure(), Err(Failure::Fetch(kind)), *times);
+                self.fetch.filter(prefix, &None).rule.replace(rule)
             }
             Step::FailCall {
                 source,
@@ -233,47 +336,81 @@ impl Table {
                     CallWord::BadArguments => CallFailureKind::BadArguments,
                     CallWord::Unavailable => CallFailureKind::Unavailable,
                 };
-                let prior = self
-                    .calls
-                    .insert(source.clone(), armed(Failure::Call(kind), Some(*times)));
-                self.errors.extend(prior.and_then(|prior| prior.unmet()));
+                let rule = armed(failure(), Err(Failure::Call(kind)), Some(*times));
+                self.calls.insert(source.clone(), rule)
             }
             Step::PassFetch { prefix, .. } => {
-                self.errors.extend(
-                    self.fetch
-                        .take(prefix)
-                        .into_iter()
-                        .filter_map(|(_, r)| r.unmet()),
-                );
+                for filter in self.fetch.filters(prefix).values_mut() {
+                    retire(filter.rule.take());
+                }
                 return true;
             }
             _ => return false,
-        }
+        };
+        retire(prior);
+        self.active_answers += usize::from(matches!(step, Step::AnswerFetch { .. }));
         #[cfg(test)]
         self.counts.arm();
         true
     }
 
-    /// Deliver once through the supplied door. A refusal at admission leaves the fault armed.
+    pub fn cancelled(&mut self, work: &Work<CapabilityInfo>) {
+        self.fetch.release(work);
+    }
+
+    /// A held response records its hit on delivery. A refused fault stays armed.
     pub fn deliver(
         &mut self,
-        name: &str,
-        method: Option<&str>,
-        door: impl FnOnce(Reply) -> Result<Work<CapabilityInfo>, String>,
+        release: Release<'_>,
+        door: impl FnOnce(Reply) -> Result<Option<Work<CapabilityInfo>>, String>,
     ) -> bool {
         #[cfg(test)]
         if self.counts.seed {
-            let _ = self.lookup(name, method);
+            let _ = self.lookup(release);
         }
-        let selected = self.lookup(name, method);
-        let Some(armed) = selected else { return false };
-        let reply = match &armed.injection {
-            Injection::Failure(kind) => kind.reply(name),
-            Injection::Response(reply) => reply.clone(),
+        let Some((armed, name)) = self.lookup(release) else {
+            if let Release::Call(source) = release {
+                if let Some(permission) = self.permission.as_ref().filter(|p| p.source == source) {
+                    if let Some(granted) = self.granted {
+                        let answer = if granted {
+                            Ok(exact_plan::Value::Unit.to_bytes())
+                        } else {
+                            Err(CallFailure::new(
+                                CallFailureKind::Unavailable,
+                                permission.denial,
+                            ))
+                        };
+                        if let Err(why) = door(Reply::Called(answer)) {
+                            self.errors.push(why);
+                        }
+                        return true;
+                    }
+                }
+                if self.modules.iter().any(|n| n == source) {
+                    let why =
+                        format!("No double for {source:?}. Add an answer call or fail call step.");
+                    self.errors.push(why.clone());
+                    let _ = door(Reply::Called(Err(CallFailure::new(
+                        CallFailureKind::Unavailable,
+                        why,
+                    ))));
+                    return true;
+                }
+            }
+            if let (Release::Fetch(work), true) = (release, self.active_answers > 0) {
+                let (method, url) = (&work.method, &work.url);
+                self.errors.push(format!(
+                    "No reply for {method} {url}. Add `answer fetch` or `fail fetch`."
+                ));
+            }
+            return false;
         };
+        let reply = armed.reply.clone().unwrap_or_else(|kind| kind.reply(name));
         match door(reply.clone()) {
-            Ok(work) => {
-                armed.met();
+            Ok(None) => {}
+            Ok(Some(work)) => {
+                armed.left = armed.left.map(|n| n - 1);
+                armed.unmet_line = None;
                 self.hits.push(Hit { work, reply });
             }
             Err(why) => {
@@ -284,25 +421,20 @@ impl Table {
         true
     }
 
-    fn lookup(&mut self, name: &str, method: Option<&str>) -> Option<&mut Armed> {
+    fn lookup<'a>(&mut self, release: Release<'a>) -> Option<(&mut Armed, &'a str)> {
         #[cfg(test)]
         self.counts.lookup();
-        match method {
-            Some(method) => self.fetch.lookup(name, method),
-            None => self.calls.get_mut(name).filter(|a| a.live()),
+        match release {
+            Release::Fetch(work) => Some((self.fetch.release(work)?, &work.url)),
+            Release::Call(name) => Some((self.calls.get_mut(name).filter(|a| a.live())?, name)),
         }
     }
 
     pub fn unmet(&self) -> Vec<String> {
-        let mut out: Vec<_> = self
-            .fetch
-            .entries
-            .iter()
-            .flatten()
-            .map(|(_, rule)| rule)
-            .chain(self.calls.values())
-            .filter_map(Armed::unmet)
-            .collect();
+        let filters = self.fetch.entries.iter().flat_map(BTreeMap::values);
+        let fetches = filters.filter_map(|filter| filter.rule.as_ref());
+        let rules = fetches.chain(self.calls.values());
+        let mut out: Vec<_> = rules.filter_map(Armed::unmet).collect();
         out.sort();
         out
     }

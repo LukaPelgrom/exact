@@ -227,7 +227,7 @@ fn wprops_named_portable_symbols_publish_only_their_art() {
 }
 #[test]
 fn wprops_function_choices_resolve_app_icons_and_sf_names() {
-    let temp = app_fixture(
+    let temp = icon_fixture(
         r#"fn choose(n: number) -> string = n == 25 ? "symbol:icon.day" : "symbol:sf/moon.stars.fill"
 type Viewport = { width: number, prefersReducedMotion: bool }
 component App:
@@ -241,6 +241,16 @@ component App:
       button "Grow" press=grow
 "#,
     );
+    let (temp, result) = publish(temp, false);
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+    for path in ["M2 2H22V22H2Z", "M12 2L22 22H2Z"] {
+        assert!(html.contains(path), "{path}");
+    }
+}
+
+fn icon_fixture(source: &str) -> tempfile::TempDir {
+    let temp = app_fixture(source);
     let app = temp.path().join("app");
     std::fs::write(
         app.join("app.forma"),
@@ -259,11 +269,74 @@ icons
         );
         std::fs::write(app.join(format!("assets/{name}.svg")), svg).unwrap();
     }
-    let (temp, result) = publish(temp, false);
-    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-    let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
-    for (_, path) in paths {
-        assert!(html.contains(path), "{path}");
+    temp
+}
+
+#[test]
+fn computed_icons_keep_slot_and_route_roles() {
+    let slots = r#"type Viewport = { width: number, prefersReducedMotion: bool }
+component App:
+  resource viewport = exactViewport() as shape Viewport
+  state prefix = "symbol:icon."
+  state role = "day"
+  action grow:
+    prefix = "symbol:"
+    role = "refresh"
+  view:
+    column width=viewport.width:
+      image `${prefix}${role}` alt="Status"
+      button "Grow" press=grow
+"#;
+    let route = include_str!("../../apps/web-fixture/turn/app.contract").replace(
+        "      for t in nav.tabs",
+        r#"      if top(nav).name == "search":
+        image `symbol:${top(nav).name}` alt="Search"
+      for t in nav.tabs"#,
+    );
+    for (source, key) in [(slots, "symbol:refresh"), (route.as_str(), "symbol:search")] {
+        for development in [false, true] {
+            let (temp, result) = publish(icon_fixture(source), development);
+            assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+            let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+            let table = html.split_once("const $symbols=").unwrap().1;
+            let symbols: serde_json::Value =
+                serde_json::from_str(table.split_once(";function").unwrap().0).unwrap();
+            assert!(symbols[key][1].as_str().unwrap().contains("<path"), "{key}");
+        }
+    }
+}
+
+#[test]
+fn authored_patch_text_is_not_a_second_symbol_hook() {
+    let source = r#"fn choose(n: number) -> string = n == 25 ? "symbol:icon.day" : "symbol:sf/moon.stars.fill"
+type Viewport = { width: number, prefersReducedMotion: bool }
+component App:
+  resource viewport = exactViewport() as shape Viewport
+  state n = 25
+  state role = "add"
+  action grow:
+    n = 75
+    role = "refresh"
+  view:
+    column width=viewport.width:
+      image choose(n) width=100 height=30 testId="art"
+      image `symbol:${role}` alt="symbol:trash"
+      text "else patch(node,row.children);"
+      button "Grow" press=grow
+"#;
+    for caption in ["else patch(node,row.children);", "rows.flatMap(v=>{"] {
+        let app = source.replace("else patch(node,row.children);", caption);
+        for development in [false, true] {
+            let (temp, result) = publish(icon_fixture(&app), development);
+            assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+            let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+            assert!(html.contains(&format!(r#""{caption}""#)));
+            assert!(html.contains("else if(row.attrs['data-symbol'])"));
+            assert_eq!(
+                html.contains("rows.flatMap(v=>{$work.rowVisits++;"),
+                development
+            );
+        }
     }
 }
 

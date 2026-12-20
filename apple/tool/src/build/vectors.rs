@@ -1,60 +1,6 @@
 //! Vector data is baked before linking; only a reached SVG selects either archive.
 use super::*;
-#[cfg(any(unix, test))]
-pub(super) fn archive_recipes(simulator: bool) -> Vec<Vec<String>> {
-    let target = catalogue::target(simulator);
-    let mut recipes = Vec::new();
-    for (suffix, extra) in [
-        ("", ""),
-        ("-typography", ",'--cfg','exact_typography'"),
-        (
-            "-native",
-            ",'--cfg','exact_typography','--cfg','exact_native'",
-        ),
-        (
-            "-admission",
-            ",'--cfg','exact_typography','--cfg','exact_native','--cfg','exact_scene_admission'",
-        ),
-    ] {
-        for images in [false, true] {
-            let directory = format!(
-                "target/skelios/rust-vectors{suffix}{}",
-                if images { "-images" } else { "" }
-            );
-            let combined = if images {
-                ",'--cfg','exact_vector_images'"
-            } else {
-                ""
-            };
-            let flags = format!("build.rustflags=['--cfg','exact_vectors'{extra}{combined}]");
-            for package in [
-                "exact-apple-vectors",
-                "exact-apple-image-reports",
-                "exact-apple-images-shown",
-            ] {
-                recipes.push(strings(&[
-                    "rustc",
-                    "--locked",
-                    "-p",
-                    package,
-                    "--release",
-                    "--lib",
-                    "--target",
-                    target,
-                    "--crate-type",
-                    "staticlib",
-                    "--target-dir",
-                    &directory,
-                    "--config",
-                    "toolchain/device/release.toml",
-                    "--config",
-                    &flags,
-                ]));
-            }
-        }
-    }
-    recipes
-}
+
 pub(super) fn swift(
     out: &Path,
     sdk: &str,
@@ -64,30 +10,14 @@ pub(super) fn swift(
     host: Option<&mut Vec<String>>,
 ) -> Result<PathBuf> {
     let archive = out.join("libExactVectors.a");
-    let mut args = strings(&[
-        "swiftc",
-        "-parse-as-library",
-        "-Osize",
-        "-whole-module-optimization",
-        "-swift-version",
-        "5",
-        "-module-name",
-        "ExactVectors",
-        "-sdk",
-        sdk,
-        "-target",
-        triple,
-        "-emit-library",
-        "-static",
-        "-emit-module",
-        "-emit-module-path",
-    ]);
+    let mut args = swift_link::optimized_module("ExactVectors", "5", sdk, triple);
+    args.extend(strings(&["-emit-library", "-static"]));
     if let Some(host) = host {
         let dir = native_views::reuse::sdk_directory(out, "ExactVectors", host)?;
-        args.push(dir.join("ExactVectors.swiftmodule").display().to_string());
+        swift_link::emit_module(&mut args, &dir, "ExactVectors");
         args.extend(native_views::reuse::cache_flags(cache)?);
     } else {
-        args.push(out.join("ExactVectors.swiftmodule").display().to_string());
+        swift_link::emit_module(&mut args, out, "ExactVectors");
     }
     if development {
         args.extend(strings(&["-D", "VECTOR_SEEDS"]));

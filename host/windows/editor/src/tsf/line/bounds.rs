@@ -3,6 +3,26 @@ use windows::Win32::{
     Graphics::DirectWrite::{DWRITE_FONT_METRICS1, DWRITE_GLYPH_OFFSET},
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ColorInk {
+    #[default]
+    Plain,
+    Sparse,
+    Mixed,
+    Dense,
+}
+
+// Every pass also visits offscreen runs. Extending a selection may need
+// more passes than a scroll. Keep sparse color bitmaps for Undo in both cases.
+pub(super) fn color_ink(runs: usize, colors: usize) -> ColorInk {
+    match runs.checked_div(colors) {
+        None => ColorInk::Plain,
+        Some(4096..) => ColorInk::Sparse,
+        Some(1024..) => ColorInk::Mixed,
+        _ => ColorInk::Dense,
+    }
+}
+
 pub(super) fn can_sample(runs: usize, glyphs: usize, next: usize) -> bool {
     runs < 512 && glyphs.saturating_add(next) <= 2048
 }
@@ -53,18 +73,6 @@ pub(super) fn first_change<T: PartialEq>(
     let (old, new) = (&old[head..], &new[head..]);
     let backwards = old.iter().rev().zip(new.iter().rev());
     let tail = backwards.take_while(|(a, b)| a == b).count();
-    // The newly exposed strip needs ink even if all runs match.
-    let exposed = match rise {
-        1.. => Some(RECT {
-            top: field.bottom - rise,
-            ..field
-        }),
-        ..0 => Some(RECT {
-            bottom: -rise,
-            ..field
-        }),
-        0 => None,
-    };
     let mut damage = None;
     for runs in [old, new] {
         for (_, run) in &runs[..runs.len() - tail] {
@@ -76,7 +84,14 @@ pub(super) fn first_change<T: PartialEq>(
         right: r.right.min(field.right),
         ..r
     };
-    if let Some(edge) = exposed {
+    // The newly exposed strip needs ink even if all runs match.
+    if rise != 0 {
+        let mut edge = field;
+        if rise > 0 {
+            edge.top = field.bottom - rise;
+        } else {
+            edge.bottom = -rise;
+        }
         if let Some(ink) = damage {
             // A second draw only pays for a wide gap between the two clips.
             let gap = (ink.top - edge.bottom).max(edge.top - ink.bottom);

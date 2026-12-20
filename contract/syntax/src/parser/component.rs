@@ -88,21 +88,21 @@ impl Parser<'_> {
         if !matches!(self.peek_kind(), TokenKind::Indent) {
             return self.err("syntax-empty-component", "a component needs a body");
         }
-        self.next();
-        let mut sections: Vec<(String, Span)> = Vec::new();
+        self.bump();
+        let mut sections: Vec<(&'static str, Span)> = Vec::new();
         loop {
-            match self.peek_kind().clone() {
+            match self.peek_kind() {
                 TokenKind::Dedent => {
-                    self.next();
+                    self.bump();
                     break;
                 }
                 TokenKind::Eof => break,
                 TokenKind::Newline | TokenKind::Punct(";") => {
-                    self.next();
+                    self.bump();
                 }
                 TokenKind::Punct("/-") => {
                     let sm = self.mark();
-                    self.next();
+                    self.bump();
                     let _ = self.discarding(|p| {
                         let mut dummy = c.clone();
                         if let TokenKind::Ident(w) = p.peek_kind().clone() {
@@ -116,7 +116,7 @@ impl Parser<'_> {
                                     p.parse_directional_member(&mut dummy, &w)
                                 }
                                 "props" | "inject" => {
-                                    p.next();
+                                    p.bump();
                                     let _ = p.block_or_brace(|q| {
                                         let _ = q.ident()?;
                                         q.expect_punct(":")?;
@@ -144,13 +144,18 @@ impl Parser<'_> {
                     self.finish(sm, crate::cst::SyntaxKind::SlashdashItem);
                 }
                 TokenKind::Ident(w) => {
-                    let named_slot = w == "slot" && matches!(self.peek2(), TokenKind::Ident(_));
-                    let once = !named_slot
-                        && matches!(
-                            w.as_str(),
-                            "props" | "inject" | "provide" | "slot" | "view" | "params" | "parts"
-                        );
-                    if block && (once || w == "members") {
+                    let section_kind: Option<&'static str> = match w.as_str() {
+                        "props" => Some("props"),
+                        "inject" => Some("inject"),
+                        "provide" => Some("provide"),
+                        "slot" if !matches!(self.peek2(), TokenKind::Ident(_)) => Some("slot"),
+                        "view" => Some("view"),
+                        "params" => Some("params"),
+                        "parts" => Some("parts"),
+                        _ => None,
+                    };
+                    if block && (section_kind.is_some() || w == "members") {
+                        let w = w.clone();
                         return self.err(
                             "syntax-members-section",
                             format!(
@@ -160,22 +165,23 @@ impl Parser<'_> {
                             ),
                         );
                     }
-                    if once {
+                    if let Some(sec) = section_kind {
                         let section_span = self.peek().span;
-                        if let Some((_, first)) = sections.iter().find(|(name, _)| name == &w) {
-                            return duplicate("component section", &w, section_span, *first);
+                        if let Some((_, first)) = sections.iter().find(|(name, _)| *name == sec) {
+                            return duplicate("component section", sec, section_span, *first);
                         }
-                        sections.push((w.clone(), section_span));
+                        sections.push((sec, section_span));
                     }
                     match w.as_str() {
                         "props" | "inject" => {
-                            self.next();
+                            let is_props = w == "props";
+                            self.bump();
                             let comp_name = c.name.clone();
                             let list = self.block_or_brace(|p| {
                                 let (name, span) = p.ident()?;
                                 p.expect_punct(":")?;
                                 let ty = p.type_expr()?;
-                                if w == "props" {
+                                if is_props {
                                     p.parse_optional_refinement(
                                         crate::ast::vnext::RefinementTarget::Prop {
                                             component: comp_name.clone(),
@@ -202,7 +208,7 @@ impl Parser<'_> {
                                     span,
                                 })
                             })?;
-                            if w == "props" {
+                            if is_props {
                                 c.props.extend(list);
                             } else {
                                 c.injects = list;
@@ -211,7 +217,7 @@ impl Parser<'_> {
                         // @ref LLP 1035.005.000 D9 — one binding per line; a
                         // bare name provides the in-scope value of that name.
                         "provide" => {
-                            self.next();
+                            self.bump();
                             let mut provides = Vec::new();
                             let mut names = std::collections::HashMap::new();
                             for b in self.block_or_brace(|p| {
@@ -235,7 +241,7 @@ impl Parser<'_> {
                             c.provides = provides;
                         }
                         "slot" => {
-                            self.next();
+                            self.bump();
                             if matches!(self.peek_kind(), TokenKind::Ident(_)) {
                                 let (sname, _) = self.ident()?;
                                 self.names
@@ -248,9 +254,10 @@ impl Parser<'_> {
                             self.newline()?;
                             c.slot = true;
                         }
-                        "in" | "in-out" | "event" | "out" => {
-                            self.parse_directional_member(&mut c, &w)?;
-                        }
+                        "in" => self.parse_directional_member(&mut c, "in")?,
+                        "in-out" => self.parse_directional_member(&mut c, "in-out")?,
+                        "event" => self.parse_directional_member(&mut c, "event")?,
+                        "out" => self.parse_directional_member(&mut c, "out")?,
                         "fragment" => {
                             self.parse_fragment_member(&c.name)?;
                         }
@@ -264,15 +271,16 @@ impl Parser<'_> {
                         // @ref LLP 1091.002 D1 — the loader splices the
                         // file's members in where this line stands.
                         "members" => {
-                            let span = self.next().span;
-                            let TokenKind::Str(path) = self.peek_kind().clone() else {
+                            let span = self.bump();
+                            let TokenKind::Str(path) = self.peek_kind() else {
                                 return self.err(
                                     "syntax-expected-path",
                                     "expected the members file's path in quotes, like \
                                      `members \"./composer.contract\"`",
                                 );
                             };
-                            self.next();
+                            let path = path.clone();
+                            self.bump();
                             self.newline()?;
                             let at = crate::members::Splice::after(&c);
                             c.members.lines.push(MembersLine { path, at, span });
@@ -280,7 +288,7 @@ impl Parser<'_> {
                         "params" => c.params.list = self.params_section()?,
                         "parts" => c.anatomy.parts = self.parts_section()?,
                         "view" => {
-                            self.next();
+                            self.bump();
                             if self.at_punct("{") {
                                 return self.err(
                                     "syntax-legacy-brace-block",
@@ -298,10 +306,20 @@ impl Parser<'_> {
                         "requires" => {
                             c.requires.push(self.requires_clause()?);
                         }
-                        "state" | "derive" | "resource" | "mutation" | "action" | "task"
-                        | "sequence" | "tool" => {
+                        member_kind @ ("state" | "derive" | "resource" | "mutation" | "action"
+                        | "task" | "sequence" | "tool") => {
+                            let kind: &'static str = match member_kind {
+                                "state" => "state",
+                                "derive" => "derive",
+                                "resource" => "resource",
+                                "mutation" => "mutation",
+                                "action" => "action",
+                                "task" => "task",
+                                "sequence" => "sequence",
+                                _ => "tool",
+                            };
                             let start = self.pos;
-                            if let Err(e) = self.member(&mut c, &w) {
+                            if let Err(e) = self.member(&mut c, kind) {
                                 if !self.recover {
                                     return Err(e);
                                 }
@@ -310,7 +328,7 @@ impl Parser<'_> {
                                 {
                                     self.hidden.push(Hidden {
                                         name: name.clone(),
-                                        kind: w.clone(),
+                                        kind: kind.into(),
                                         component: Some(c.name.clone()),
                                         lines: None,
                                     });
@@ -330,20 +348,20 @@ impl Parser<'_> {
                             )
                         }
                         "timer" | "interval" => {
+                            let kind = w.clone();
                             let end = self.tokens[self.pos..]
                                 .iter()
                                 .position(|t| t.kind == TokenKind::Newline)
                                 .map_or(self.tokens.len(), |n| self.pos + n);
                             return self.err(
                                 "syntax-unknown-section",
-                                names::timer_hint(&w, &self.tokens[self.pos + 1..end]),
+                                names::timer_hint(&kind, &self.tokens[self.pos + 1..end]),
                             );
                         }
                         other => {
-                            return self.err(
-                                "syntax-unknown-section",
-                                format!("unknown section `{other}`{}", names::section_hint(other)),
-                            )
+                            let msg =
+                                format!("unknown section `{other}`{}", names::section_hint(other));
+                            return self.err("syntax-unknown-section", msg);
                         }
                     }
                 }
@@ -353,9 +371,10 @@ impl Parser<'_> {
                     if matches!(self.peek2(), TokenKind::Ident(w)
                         if matches!(w.as_str(), "else" | "then" | "refreshes" | "as")) =>
                 {
-                    let TokenKind::Ident(w) = self.peek2().clone() else {
+                    let TokenKind::Ident(w) = self.peek2() else {
                         unreachable!()
                     };
+                    let w = w.clone();
                     let example = if w == "else" {
                         " (like `resource tasks = loadTasks() as shape Task[] else empty()`)"
                     } else {
@@ -370,12 +389,13 @@ impl Parser<'_> {
                     );
                 }
                 other => {
+                    let found = describe(other);
                     if let Some(e) = self.continued_expression("syntax-expected-section") {
                         return e;
                     }
                     return self.err(
                         "syntax-expected-section",
-                        format!("expected a section, found {}", describe(&other)),
+                        format!("expected a section, found {found}"),
                     );
                 }
             }
@@ -388,8 +408,8 @@ impl Parser<'_> {
     fn member(&mut self, c: &mut Component, w: &str) -> R<()> {
         match w {
             "state" | "derive" => {
-                let t = self.next();
-                let name = self.named_ident(t.span)?;
+                let span = self.bump();
+                let name = self.named_ident(span)?;
                 // @ref LLP 1116.015 D2 — `state x: T = …` declares the type.
                 let declared = if w == "state" && self.eat_punct(":") {
                     let ty = self.type_expr()?;
@@ -416,14 +436,10 @@ impl Parser<'_> {
                     });
                 }
                 let expr = match declared {
-                    Some(ty) => Expr::Typed(Box::new(expr), ty, t.span),
+                    Some(ty) => Expr::Typed(Box::new(expr), ty, span),
                     None => expr,
                 };
-                let b = Binding {
-                    name,
-                    expr,
-                    span: t.span,
-                };
+                let b = Binding { name, expr, span };
                 if w == "state" {
                     c.states.push(b)
                 } else {
@@ -431,7 +447,7 @@ impl Parser<'_> {
                 }
             }
             "resource" => c.resources.push(self.resource()?),
-            "mutation" => c.mutations.push(self.mutation()?),
+            "mutation" => c.mutations.push(self.mutation(&mut c.actions)?),
             "action" => c.actions.push(self.action(&c.name)?),
             "task" => c.tasks.push(self.task()?),
             "tool" => self.tool(c)?,
@@ -469,5 +485,6 @@ impl Parser<'_> {
             i += 1;
         }
         self.pos = i;
+        self.refresh_last_content();
     }
 }

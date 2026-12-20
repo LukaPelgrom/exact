@@ -143,7 +143,9 @@ final class SessionView: UIView {
     navigation[outlet] = nav
   }
   var navDelegate: UINavigationControllerDelegate?
-  func symbolImage(_ key: String, points: CGFloat = 17) -> UIImage? { nil }
+  func symbolImage(_ key: String, points: CGFloat = 17) -> UIImage? {
+    UIImage(systemName: key)
+  }
   func placement(_ id: UInt32) -> (UIView, CGRect)? { nil }
   var splitCounts: [UInt32: Int] = [:]
   var secondaryNavs: [(outlet: UInt32, column: UInt32, nav: UINavigationController)] = []

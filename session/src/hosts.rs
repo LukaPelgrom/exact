@@ -46,11 +46,17 @@ pub use exact_session_host::Hosts;
 #[derive(Clone, Debug, Default)]
 struct Reached(String, Vec<Work<CapabilityInfo>>);
 
+impl Reached {
+    fn matches(&self, url: &str, work: &[Work<CapabilityInfo>]) -> bool {
+        self.0 == url
+            && self.1.len() == work.len()
+            && self.1.iter().zip(work).all(|(a, b)| same_request(a, b))
+    }
+}
+
 impl PartialEq for Reached {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-            && self.1.len() == other.1.len()
-            && self.1.iter().zip(&other.1).all(|(a, b)| same_request(a, b))
+        self.matches(&other.0, &other.1)
     }
 }
 
@@ -277,18 +283,14 @@ impl Held {
             let Reopened { at, url, work } = replay.observe()?;
             self.at = at;
             self.remember(&work);
-            return Ok(Self::reached_by(url, &work));
+            return Ok(Reached(url, work));
         }
         let (url, requests) = (self.send(Record::Url), self.send(Record::Requests));
         let (Ok(Answered::Url(url)), Ok(Answered::Requests(work))) = (url.result, requests.result)
         else {
             return Err("the host did not answer its URL and requests".into());
         };
-        Ok(Self::reached_by(url, &work))
-    }
-
-    fn reached_by(url: String, work: &[Work<CapabilityInfo>]) -> Reached {
-        Reached(url, work.to_vec())
+        Ok(Reached(url, work))
     }
 
     fn reached_at(&self, point: usize) -> usize {
@@ -328,9 +330,7 @@ impl Held {
             }
             points.push((point, self.released.len()));
         }
-        let input = sent.digest_input();
-        self.points
-            .push((crate::digest(at, input.as_bytes()), reached.into()));
+        self.points.push((sent.digest(at), reached.into()));
         if sent.is_edit() {
             let serial = self.edit_serial.fetch_add(1, Ordering::Relaxed) + 1;
             let head = self.undo_head(source.as_ref());
@@ -361,12 +361,21 @@ impl Held {
         edit.id.clone()
     }
 
+    fn rewind_to(&mut self, n: usize) {
+        self.points.truncate(n + 1);
+        self.reads.retain(|r| r.0 <= n);
+        self.selection.retain(|(after, _)| *after <= n);
+        self.truncate_journal(n);
+    }
+
     fn truncate_journal(&mut self, n: usize) {
         self.edits.retain(|edit| edit.point <= n);
         self.journal.truncate(n);
         if self.first_secure_type.is_some_and(|index| index >= n) {
             self.first_secure_type = None;
         }
+        shrink!(self.journal, self.edits, self.points);
+        shrink!(self.reads, self.selection, self.released);
     }
 
     fn note_answers(&mut self) -> Result<bool, String> {
@@ -380,8 +389,7 @@ impl Held {
                 let Reopened { at, url, work } = replay.observe()?;
                 self.at = at;
                 self.remember(&work);
-                let reached = Self::reached_by(url, &work);
-                self.publish(Sent::Carrier, reached);
+                self.publish(Sent::Carrier, Reached(url, work));
                 return Ok(true);
             }
         }
@@ -533,10 +541,7 @@ impl Held {
         })?;
         self.at = reached_at;
         self.released = released;
-        self.truncate_journal(n);
-        self.points.truncate(n + 1);
-        self.reads.retain(|(point, _, _)| *point <= n);
-        self.selection.retain(|(point, _)| *point <= n);
+        self.rewind_to(n);
         Ok(wanted.0)
     }
 
@@ -612,10 +617,7 @@ impl Held {
             self.aliases = RestoredReleases::verified(&wanted.1, &reached.1);
         }
         self.released = released;
-        self.truncate_journal(n);
-        self.points.truncate(n + 1);
-        self.reads.retain(|r| r.0 <= n);
-        self.selection.retain(|(after, _)| *after <= n);
+        self.rewind_to(n);
         self.unrestored = None;
         Ok(reached.0)
     }
@@ -1070,12 +1072,10 @@ impl Running {
                     Ok(Answered::SelectionStale(stale)) => Ok(Selection::Stale(stale)),
                     Ok(other) => Err(format!("selection received {other:?}; reopen the host")),
                     Err(error) if error.id == ids::CLI_HOST_UNSUPPORTED.name => {
-                        return serde_json::to_value(Answer {
+                        return host_said(Answer {
                             at: answer.at,
                             result: Err(error),
-                        })
-                        .map(Said::Host)
-                        .map_err(|e| Refused::new(Code::Malformed, e.to_string()));
+                        });
                     }
                     Err(error) => Err(error.message),
                 }
@@ -1132,9 +1132,7 @@ impl Running {
                 Edit::Style(..) => "set-style",
                 Edit::Token(_) => "set-token",
             };
-            return serde_json::to_value(exact_session_host::superseded_edit(at, verb))
-                .map(Said::Host)
-                .map_err(|error| Refused::new(Code::Malformed, error.to_string()));
+            return host_said(exact_session_host::superseded_edit(at, verb));
         }
         match edit {
             Edit::Style(test_id, property, value) => {
@@ -1170,8 +1168,8 @@ impl Running {
         if let Record::SetToken { .. } = record {
             return self.edit_token(name, record, None);
         }
-        let app = self.app.clone();
         if let Record::SetStyle { .. } = record {
+            let app = self.app.clone();
             self.sent += 1;
             return self
                 .get(name)?
@@ -1207,14 +1205,12 @@ impl Running {
             Ok(answer)
         });
         self.sent += 1;
-        let answer = serde_json::to_value(answer.map_err(malformed)?);
-        answer.map(Said::Host).map_err(|e| malformed(e.to_string()))
+        host_said(answer.map_err(malformed)?)
     }
 
     /// Relaunch the named host and replay its journal to checkpoint `id`; refused when the
     /// replay does not reach the URL, requests and texts read there.
     pub fn reopen(&mut self, name: &str, id: &str) -> Result<Said, Refused> {
-        let app = self.app.clone();
         let message = format!("no checkpoint {id} on `{name}`'s journal");
         if !self.held.contains_key(name) {
             let carrier = name.split('#').next().unwrap_or(name);
@@ -1254,10 +1250,10 @@ impl Running {
             let end = held.reads.partition_point(|r| r.0 <= n);
             let check = ReplayCheck {
                 reached: &|url, work| {
-                    let reached = Held::reached_by(url, work);
-                    if &reached == wanted {
+                    if wanted.matches(&url, work) {
                         Ok(())
                     } else {
+                        let reached = Reached(url, work.to_vec());
                         Err(format!(
                             "the replay reaches {reached:?}, expected {wanted:?}"
                         ))
@@ -1268,14 +1264,12 @@ impl Running {
             let (point, released) = points[n];
             let Reopened { at, url, work } = replay.reopen(point, check).map_err(not)?;
             points.truncate(n + 1);
-            held.selection.retain(|(after, _)| *after <= n);
-            held.points.truncate(n + 1);
-            held.reads.truncate(end);
+            shrink!(*points);
             held.at = at;
             for capability in held.released.drain(released..) {
                 scope.releases.remove(&release_key(&capability));
             }
-            held.truncate_journal(n);
+            held.rewind_to(n);
             held.remember(&work);
             return Ok(Said::ReopenedHost {
                 url,
@@ -1284,7 +1278,7 @@ impl Running {
         }
         if matches!(held.host, Launched::InPlace(_)) {
             return held
-                .reopen_in_place(n, app.as_deref().and_then(Path::parent))
+                .reopen_in_place(n, self.app.as_deref().and_then(Path::parent))
                 .map(Said::Url)
                 .map_err(not);
         }
@@ -1293,10 +1287,10 @@ impl Running {
 
     /// Refuse unsupported observations before starting a wait; freeze its default revision.
     pub fn admit_wait(&mut self, name: &str, until: &mut Until) -> Result<(), Refused> {
-        if matches!(until, Until::TestState { .. }) {
+        if matches!(until, Until::TestData | Until::TestState { .. }) {
             return Err(Refused::new(
                 Code::Malformed,
-                "authored state waits require a hostless test",
+                "authored waits require a hostless test",
             ));
         }
         let held = self.get(name)?;
@@ -1364,8 +1358,8 @@ impl Running {
 
     fn observe_condition(held: &mut Held, until: &Until) -> Result<String, String> {
         let (record, wanted) = match until {
-            Until::TestState { .. } => {
-                return Err("authored state waits require a hostless test".into())
+            Until::TestData | Until::TestState { .. } => {
+                return Err("authored waits require a hostless test".into())
             }
             Until::State { read, .. } => {
                 let answer = match held.send(Record::State(read.clone())).result {
@@ -1466,6 +1460,12 @@ impl Running {
         self.sent += task.sent.max(1);
     }
 }
+fn host_said(answer: Answer) -> Result<Said, Refused> {
+    serde_json::to_value(answer)
+        .map(Said::Host)
+        .map_err(|e| Refused::new(Code::Malformed, e.to_string()))
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.close();

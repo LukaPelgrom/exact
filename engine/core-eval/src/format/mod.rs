@@ -5,25 +5,15 @@
 //! input), D8 (linked by use, the router's way); LLP 1116 D8 (decimal,
 //! currency and percent numbers); LLP 1116.020 D8 (a day's label)
 //!
-//! Nothing outside [`crate::RunnerLinks`] names this module: `ALL` fills
-//! `format` with [`formatting`], and the web registers it from
-//! `exact-web-capabilities` only for a plan that calls one of these, so an
-//! app that doesn't carries none of this code. `formatTime` is the core's
-//! (`stdlib.rs`), as `formatClockTime` was, in `en-US`. The strings here are
-//! `Intl`'s in `en-US`, and [`locale`]'s in the locale of the format data a
-//! plan bakes for its strings tables (LLP 1054.000.003 D6); the oracle tables
-//! are `runner/tests/it/format.rs` and `format_locales.rs`.
-//!
-//! The core's evaluator compiles this file as well and calls the `en-US` entries
-//! ([`format_date`], [`format_day`], [`format_number`], [`fixed`], [`decimal`]) from the
-//! step of the function a plan calls, so each has one body in both engines
-//! (`engine/core-eval/src/calls.rs`).
+//! [`formatting`] selects the locale from the plan's baked tables.
+//! Generated call steps use individual `en-US` helpers directly. Keeping those
+//! helpers inside the evaluator avoids exporting them alongside the steps
+//! in release products (LLP 1190 C7).
 
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use alloc::{borrow::ToOwned, format, string::String};
 mod locale;
 
+use core::fmt::Write;
 use exact_num::date::{civil, MONTHS, WEEKDAYS};
 use exact_num::push_js as push_number;
 use exact_plan::{Plan, Stdlib, Value};
@@ -64,7 +54,7 @@ fn style(args: &[Value], i: usize) -> Option<&str> {
 
 /// `formatDate(input, utcOffset, style)` in `en-US`. Each `en-US` entry is its own
 /// function, so a product that calls one links that one.
-pub fn format_date(args: &[Value]) -> Option<Value> {
+pub(super) fn format_date(args: &[Value]) -> Option<Value> {
     let style = match style(args, 2)? {
         "medium" => Style::Medium,
         "month-year" => Style::MonthYear,
@@ -79,7 +69,7 @@ pub fn format_date(args: &[Value]) -> Option<Value> {
 }
 
 /// `formatDay(then, now, utcOffset, mode)` in `en-US`.
-pub fn format_day(args: &[Value]) -> Option<Value> {
+pub(super) fn format_day(args: &[Value]) -> Option<Value> {
     let mode = match style(args, 3)? {
         "day" => DayMode::Day,
         "day-time" => DayMode::DayTime,
@@ -91,7 +81,7 @@ pub fn format_day(args: &[Value]) -> Option<Value> {
 }
 
 /// `formatNumber(n, style, code or digits)` in `en-US`.
-pub fn format_number(args: &[Value]) -> Option<Value> {
+pub(super) fn format_number(args: &[Value]) -> Option<Value> {
     Some(match (style(args, 1)?, num(args, 2)) {
         ("compact", _) => compact(num(args, 0)?),
         ("decimal", Some(d)) => decimal_digits(num(args, 0)?, digits(d, 100)? as usize),
@@ -100,12 +90,12 @@ pub fn format_number(args: &[Value]) -> Option<Value> {
 }
 
 /// `toFixed(x, digits)`.
-pub fn fixed(args: &[Value]) -> Option<Value> {
+pub(super) fn fixed(args: &[Value]) -> Option<Value> {
     Some(to_fixed(num(args, 0)?, digits(num(args, 1)?, 100)?))
 }
 
 /// `formatDecimal(units, digits)`.
-pub fn decimal(args: &[Value]) -> Option<Value> {
+pub(super) fn decimal(args: &[Value]) -> Option<Value> {
     Some(format_decimal(num(args, 0)?, digits(num(args, 1)?, 20)?))
 }
 
@@ -135,28 +125,11 @@ enum Style {
 /// date part of `toISOString`) of a wall time in range. `en-US`'s short months are the first three letters of
 /// the long ones.
 fn date(wall: f64, style: Style) -> String {
-    #[cfg(not(exact_core_no_std))]
-    let floor = |x: f64| x.floor();
-    #[cfg(exact_core_no_std)]
-    let floor = libm::floor;
-    let (year, month, day) = civil(floor(wall / 86_400_000.0) as i64);
+    let (year, month, day) = civil(day_index(wall));
     let mut out = String::with_capacity(16);
     if style == Style::Iso {
         // `wall_ms` admits years 1–9999 only (D7), so four digits always.
-        let pad = |out: &mut String, n: f64, width: usize| {
-            let mut digits = String::new();
-            push_number(n, &mut digits);
-            out.extend(core::iter::repeat_n(
-                '0',
-                width.saturating_sub(digits.len()),
-            ));
-            out.push_str(&digits);
-        };
-        pad(&mut out, year as f64, 4);
-        out.push('-');
-        pad(&mut out, f64::from(month), 2);
-        out.push('-');
-        pad(&mut out, f64::from(day), 2);
+        write!(out, "{year:04}-{month:02}-{day:02}").unwrap();
         return out;
     }
     let name = MONTHS[month as usize - 1];
@@ -208,11 +181,8 @@ fn day_label(then: f64, now: f64, offset: f64, mode: DayMode) -> Value {
     let (Some(wall), Some(today)) = (wall_ms(then, offset), wall_ms(now, offset)) else {
         return Value::str("");
     };
-    #[cfg(not(exact_core_no_std))]
-    let day = |w: f64| (w / 86_400_000.0).floor() as i64;
-    #[cfg(exact_core_no_std)]
-    let day = |w: f64| libm::floor(w / 86_400_000.0) as i64;
-    let (days, apart) = (day(wall), day(wall) - day(today));
+    let (days, today_days) = (day_index(wall), day_index(today));
+    let apart = days - today_days;
     let time = || Value::str(&exact_stdlib::time::format_time(then, offset, false));
     if mode == DayMode::Section {
         return Value::str(&match apart {
@@ -228,7 +198,7 @@ fn day_label(then: f64, now: f64, offset: f64, mode: DayMode) -> Value {
                     &MONTHS[month as usize - 1][..3]
                 );
                 push_number(f64::from(day), &mut out);
-                if !same_year(wall, today) {
+                if year != civil(today_days).0 {
                     out.push_str(", ");
                     push_number(year as f64, &mut out);
                 }
@@ -268,24 +238,104 @@ fn day_label(then: f64, now: f64, offset: f64, mode: DayMode) -> Value {
     Value::str(&out)
 }
 
-/// Whether two wall times fall in one calendar year.
-fn same_year(wall: f64, other: f64) -> bool {
-    #[cfg(not(exact_core_no_std))]
-    let year = |w: f64| civil((w / 86_400_000.0).floor() as i64).0;
-    #[cfg(exact_core_no_std)]
-    let year = |w: f64| civil(libm::floor(w / 86_400_000.0) as i64).0;
-    year(wall) == year(other)
+fn day_index(wall: f64) -> i64 {
+    crate::float::floor(wall / 86_400_000.) as i64
 }
 
-/// Rust's `{}` of a finite `x ≥ 0`, its shortest round-trip digits, never
-/// exponential, as compact numbers read them: the integer digits (none below
-/// one) and the fraction digits.
-fn js_digits_shortest(x: f64) -> (Vec<u8>, Vec<u8>) {
-    let mut text = String::new();
-    exact_num::push_text!(&mut text, "{}", exact_num::Shortest(x));
-    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
-    let int = if int == "0" { "" } else { int };
-    (int.as_bytes().to_vec(), frac.as_bytes().to_vec())
+/// One carry digit, 309 integer digits for the largest finite f64, two
+/// places for percent and up to 100 fraction digits. This also covers
+/// the smallest subnormal, whose shortest decimal ends at place 324.
+struct Decimal {
+    bytes: [u8; 412],
+    end: usize,
+    point: Option<usize>,
+}
+
+impl Write for Decimal {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'.' {
+                self.point = Some(self.end);
+            } else {
+                self.bytes[self.end] = byte;
+                self.end += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decimal {
+    const EMPTY: Self = Self {
+        bytes: [b'0'; 412],
+        end: 1,
+        point: None,
+    };
+
+    /// Compact notation truncates the shortest decimal. A value below one
+    /// has no integer digits when choosing the magnitude and precision.
+    fn shortest(&mut self, n: f64) -> (usize, &[u8]) {
+        write!(self, "{}", exact_num::Shortest(n.abs())).unwrap();
+        let start = if self.bytes[1] == b'0' { 2 } else { 1 };
+        (
+            self.point.unwrap_or(self.end) - start,
+            &self.bytes[start..self.end],
+        )
+    }
+
+    /// Keep the even shortest spelling on a tie, then round half away
+    /// from zero at the requested precision. Slot zero absorbs any carry.
+    fn rounded(&mut self, n: f64, shift: usize, min: usize, max: usize) -> (&[u8], &[u8]) {
+        let x = n.abs();
+        let mut exponent = 0i32;
+        if (1e-6..1e21).contains(&x) || x == 0. {
+            write!(self, "{}", exact_num::Shortest(x)).unwrap();
+        }
+        // As in exact_num::push_js, fewer than 16 digits cannot tie.
+        if self.end == 1 || self.end - 1 >= 16 {
+            *self = Self::EMPTY;
+            let text = exact_num::js(x);
+            if let Some((mantissa, exp)) = text.split_once('e') {
+                exponent = exp.parse().unwrap();
+                // Leave the leading fractional zeros in place for negative exponents.
+                self.end += (-exponent).max(0) as usize;
+                self.write_str(mantissa).unwrap();
+            } else {
+                self.write_str(&text).unwrap();
+            }
+        }
+        let point = self.point.unwrap_or(self.end) as i32 + exponent;
+        let point = usize::try_from(point).unwrap() + shift;
+        let cut = point + max;
+        let digits = &mut self.bytes;
+        if digits[cut] >= b'5' {
+            let i = digits[..cut].iter().rposition(|&d| d != b'9').unwrap();
+            digits[i] += 1;
+            digits[i + 1..cut].fill(b'0');
+        }
+        let first = digits[..point]
+            .iter()
+            .position(|&d| d != b'0')
+            .unwrap_or(point - 1);
+        let frac = &digits[point..cut];
+        (&digits[first..point], trim_fraction(frac, min))
+    }
+}
+
+fn trim_fraction(frac: &[u8], min: usize) -> &[u8] {
+    let kept = frac.iter().rposition(|&d| d != b'0').map_or(0, |i| i + 1);
+    &frac[..kept.max(min)]
+}
+
+fn compact_parts(digits: &[u8], cut: usize) -> (&[u8], &[u8]) {
+    let (int, frac) = digits.split_at(cut);
+    let places = match int.len() {
+        0 => frac.iter().position(|&d| d != b'0').unwrap_or(frac.len()) + 2,
+        1 => 1,
+        _ => 0,
+    };
+    let kept = trim_fraction(&frac[..places.min(frac.len())], 0);
+    (if int.is_empty() { b"0" } else { int }, kept)
 }
 
 /// `Intl.NumberFormat("en-US", { notation: "compact", roundingMode: "trunc",
@@ -305,50 +355,15 @@ fn compact(n: f64) -> Value {
     if n == 0.0 {
         return Value::str("0");
     }
-    let (int, frac) = js_digits_shortest(n.abs());
-    let (int, frac) = (
-        core::str::from_utf8(&int).unwrap_or(""),
-        core::str::from_utf8(&frac).unwrap_or(""),
-    );
-    let scale = if int.len() >= 4 {
-        ((int.len() - 1) / 3).min(4)
-    } else {
-        0
-    };
-    // The point moves 3 × scale places left.
-    let cut = int.len() - 3 * scale;
-    let (int, moved) = int.split_at(cut);
-    let frac = [moved, frac].concat();
-    let kept = match int.len() {
-        0 => {
-            // Below 1: two significant digits.
-            let first = frac.bytes().position(|b| b != b'0').unwrap_or(frac.len());
-            &frac[..(first + 2).min(frac.len())]
-        }
-        1 => &frac[..1.min(frac.len())],
-        _ => "",
-    };
-    let kept = kept.trim_end_matches('0');
-    let mut out = String::with_capacity(int.len() + frac.len() + 8);
+    let mut decimal = Decimal::EMPTY;
+    let (len, digits) = decimal.shortest(n);
+    let scale = (len.saturating_sub(1) / 3).min(4);
+    let (int, kept) = compact_parts(digits, len - 3 * scale);
+    let mut out = String::with_capacity(int.len() + kept.len() + 8);
     if n < 0.0 {
         out.push('-');
     }
-    if int.is_empty() {
-        out.push('0');
-    } else if int.len() >= 5 {
-        for (i, digit) in int.char_indices() {
-            if i > 0 && (int.len() - i) % 3 == 0 {
-                out.push(',');
-            }
-            out.push(digit);
-        }
-    } else {
-        out.push_str(int);
-    }
-    if !kept.is_empty() {
-        out.push('.');
-        out.push_str(kept);
-    }
+    grouped_number(&mut out, int, kept, 5);
     if scale > 0 {
         out.push(['K', 'M', 'B', 'T'][scale - 1]);
     }
@@ -390,7 +405,7 @@ const CURRENCIES: [(&str, &str, u32); 24] = [
 /// `formatNumber(n, "decimal" | "currency" | "percent")` (LLP 1116 D8):
 /// `Intl.NumberFormat("en-US")` with `{}`, `{ style: "currency", currency }`
 /// or `{ style: "percent" }`, from the value's shortest decimal digits as
-/// ICU reads them ([`js_digits`]: `1.005` is `$1.01`, where `toFixed` says
+/// ICU reads them ([`Decimal::rounded`]: `1.005` is `$1.01`, where `toFixed` says
 /// `1.00`):
 ///
 /// - `decimal` keeps at most three fraction digits, `currency` exactly the
@@ -414,6 +429,19 @@ fn decimal_digits(n: f64, digits: usize) -> Value {
     styled_in(n, "decimal", "", Some(digits)).expect("decimal is a style")
 }
 
+fn grouped_number(out: &mut String, int: &[u8], frac: &[u8], minimum: usize) {
+    for (i, &d) in int.iter().enumerate() {
+        if int.len() >= minimum && i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(char::from(d));
+    }
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(core::str::from_utf8(frac).unwrap());
+    }
+}
+
 fn styled_in(n: f64, style: &str, code: &str, digits: Option<usize>) -> Option<Value> {
     let (symbol, min, max, shift) = match style {
         "decimal" => match digits {
@@ -430,7 +458,8 @@ fn styled_in(n: f64, style: &str, code: &str, digits: Option<usize>) -> Option<V
     if !n.is_finite() {
         return Some(Value::str(""));
     }
-    let (int, frac) = rounded(n, shift, min, max);
+    let mut decimal = Decimal::EMPTY;
+    let (int, frac) = decimal.rounded(n, shift, min, max);
     let mut out = String::with_capacity(int.len() * 4 / 3 + frac.len() + 8);
     if n.is_sign_negative() {
         out.push('-');
@@ -439,75 +468,11 @@ fn styled_in(n: f64, style: &str, code: &str, digits: Option<usize>) -> Option<V
     if symbol.ends_with(|c: char| c.is_ascii_alphabetic()) {
         out.push('\u{a0}');
     }
-    for (i, &d) in int.iter().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(char::from(d));
-    }
-    if !frac.is_empty() {
-        out.push('.');
-        out.extend(frac.iter().map(|&d| char::from(d)));
-    }
+    grouped_number(&mut out, int, frac, 4);
     if style == "percent" {
         out.push('%');
     }
     Some(Value::str(&out))
-}
-
-/// The integer and fraction digits `Intl` shows of a finite `|n|` with its
-/// point moved `shift` places right and at least `min`, at most `max`
-/// fraction digits ([`styled`]'s rule): the integer part without leading
-/// zeros (`0` for none).
-fn rounded(n: f64, shift: usize, min: usize, max: usize) -> (Vec<u8>, Vec<u8>) {
-    let (int, mut frac) = js_digits(n.abs());
-    let cut = shift + max;
-    let up = frac.get(cut).is_some_and(|&d| d >= b'5');
-    frac.resize(frac.len().max(cut), b'0');
-    // The kept digits, the point `max` places from the end.
-    let mut digits: Vec<u8> = int.into_iter().chain(frac[..cut].iter().copied()).collect();
-    if up {
-        match digits.iter().rposition(|&d| d != b'9') {
-            Some(i) => {
-                digits[i] += 1;
-                digits[i + 1..].fill(b'0');
-            }
-            None => {
-                digits.fill(b'0');
-                digits.insert(0, b'1');
-            }
-        }
-    }
-    let (int, frac) = digits.split_at(digits.len() - max);
-    let int = &int[int.iter().position(|&d| d != b'0').unwrap_or(int.len() - 1)..];
-    let kept = frac.iter().rposition(|&d| d != b'0').map_or(0, |i| i + 1);
-    (int.to_vec(), frac[..kept.max(min)].to_vec())
-}
-
-/// The integer and fraction digits of a finite `x ≥ 0` as JavaScript's
-/// `String(x)` chooses them (the shortest that read back as `x`, of two
-/// equally near the even, as ICU's are), written out without an exponent:
-/// `1e21` is `1` and 21 zeros, `5e-324` is `0.` and 323 zeros and a `5`.
-fn js_digits(x: f64) -> (Vec<u8>, Vec<u8>) {
-    let mut text = String::new();
-    exact_num::push_js(x, &mut text);
-    let (mantissa, exponent) = match text.split_once('e') {
-        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
-        None => (text.as_str(), 0),
-    };
-    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
-    // Where the point falls in `digits`, which may be past either end.
-    let point = int.len() as i32 + exponent;
-    if point <= 0 {
-        let mut frac = vec![b'0'; point.unsigned_abs() as usize];
-        frac.append(&mut digits);
-        return (vec![b'0'], frac);
-    }
-    let point = point as usize;
-    digits.resize(digits.len().max(point), b'0');
-    let frac = digits.split_off(point);
-    (digits, frac)
 }
 
 /// A digits argument the compiler admitted (a whole-number literal up to
@@ -526,36 +491,25 @@ fn to_fixed(x: f64, digits: u32) -> Value {
     if !x.is_finite() {
         return Value::str("");
     }
-    let mut out = String::new();
     if x.abs() >= 1e21 {
-        push_number(x, &mut out);
-        return Value::str(&out);
+        return Value::str(&exact_num::js(x));
     }
-    // |x| = m × 2^e exactly.
-    let bits = x.to_bits();
-    let (exp, frac) = ((bits >> 52) & 0x7ff, bits & ((1 << 52) - 1));
-    let (m, e) = if exp == 0 {
-        (frac, -1074)
-    } else {
-        (frac | 1 << 52, exp as i32 - 1075)
-    };
-    let mut n = Big::from(m);
-    for _ in 0..digits {
-        n.mul_add(10, 0);
+    let x = if x == 0.0 { 0.0 } else { x };
+    let mut out = format!("{}", exact_num::Fixed(x, digits as usize));
+    // Fixed rounds ties to even. A normal magnitude is m × 2^(exp − 1075).
+    // After scaling by 10^digits, exactly one remaining denominator bit
+    // means a tie. Subnormals cannot tie at the supported 0 to 100 places.
+    let bits = x.abs().to_bits();
+    let exp = (bits >> 52) as u32;
+    let m = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let zeros = m.trailing_zeros();
+    // The odd numerator keeps its low two bits since 5^digits ≡ 1 mod 4.
+    // A remainder of 1 means Fixed chose the lower, even neighbour. Its
+    // final digit can increase by one without a carry.
+    if exp + zeros + digits == 1074 && (m >> zeros) % 4 == 1 {
+        let last = out.pop().unwrap();
+        out.push(char::from(last as u8 + 1));
     }
-    if e >= 0 {
-        n.shl(e as u32);
-    } else {
-        // Half an ulp of the result's last place, then the floor: ties up.
-        let mut half = Big::from(1);
-        half.shl(e.unsigned_abs() - 1);
-        n.add(&half);
-        n.shr(e.unsigned_abs());
-    }
-    if x < 0.0 {
-        out.push('-');
-    }
-    push_places(&n.decimal(), digits, &mut out);
     Value::str(&out)
 }
 
@@ -563,28 +517,16 @@ fn to_fixed(x: f64, digits: u32) -> Value {
 /// smallest unit as a decimal with `digits` places, exactly; `-0` is `0`;
 /// `""` for a count that is not an integer or not finite.
 fn format_decimal(units: f64, digits: u32) -> Value {
-    #[cfg(not(exact_core_no_std))]
-    let not_whole = !units.is_finite() || units.fract() != 0.0;
-    #[cfg(exact_core_no_std)]
-    let not_whole = !units.is_finite() || libm::trunc(units) != units;
-    if not_whole {
+    if !units.is_finite() || crate::float::trunc(units) != units {
         return Value::str("");
     }
-    let bits = units.to_bits();
-    let (exp, frac) = ((bits >> 52) & 0x7ff, bits & ((1 << 52) - 1));
-    let mut n = Big::from(if exp == 0 { frac } else { frac | 1 << 52 });
-    let e = exp as i32 - 1075;
-    // An integer's bits below its unit are zero, so the shift is exact.
-    if e >= 0 {
-        n.shl(e as u32);
-    } else if exp != 0 {
-        n.shr(e.unsigned_abs());
-    }
+    // Whole units are exact at zero places, even above the exponential notation threshold.
+    let magnitude = format!("{}", exact_num::Fixed(units.abs(), 0));
     let mut out = String::new();
     if units < 0.0 {
         out.push('-');
     }
-    push_places(&n.decimal(), digits, &mut out);
+    push_places(&magnitude, digits, &mut out);
     Value::str(&out)
 }
 
@@ -601,101 +543,5 @@ fn push_places(digits: &str, places: u32, out: &mut String) {
     if places > 0 {
         out.push('.');
         out.push_str(frac);
-    }
-}
-
-/// A natural number in base 2^32, least significant limb first: enough for
-/// `toFixed`'s `m × 10^100 / 2^1074` and `formatDecimal`'s `m × 2^971`.
-struct Big(Vec<u32>);
-
-impl Big {
-    fn from(n: u64) -> Big {
-        Big(vec![n as u32, (n >> 32) as u32])
-    }
-
-    fn mul_add(&mut self, k: u32, add: u32) {
-        let mut carry = u64::from(add);
-        for limb in &mut self.0 {
-            let t = u64::from(*limb) * u64::from(k) + carry;
-            *limb = t as u32;
-            carry = t >> 32;
-        }
-        if carry > 0 {
-            self.0.push(carry as u32);
-        }
-    }
-
-    fn add(&mut self, other: &Big) {
-        if self.0.len() < other.0.len() {
-            self.0.resize(other.0.len(), 0);
-        }
-        let mut carry = 0u64;
-        for (i, limb) in self.0.iter_mut().enumerate() {
-            let t = u64::from(*limb) + u64::from(other.0.get(i).copied().unwrap_or(0)) + carry;
-            *limb = t as u32;
-            carry = t >> 32;
-        }
-        if carry > 0 {
-            self.0.push(carry as u32);
-        }
-    }
-
-    fn shl(&mut self, bits: u32) {
-        let (words, bits) = ((bits / 32) as usize, bits % 32);
-        let mut out = vec![0u32; words];
-        let mut carry = 0u32;
-        for &limb in &self.0 {
-            out.push(if bits == 0 {
-                limb
-            } else {
-                limb << bits | carry
-            });
-            carry = if bits == 0 { 0 } else { limb >> (32 - bits) };
-        }
-        out.push(carry);
-        self.0 = out;
-    }
-
-    /// The floor of `self / 2^bits`.
-    fn shr(&mut self, bits: u32) {
-        let (words, bits) = ((bits / 32) as usize, bits % 32);
-        let src = self.0.get(words..).unwrap_or(&[]);
-        self.0 = (0..src.len())
-            .map(|i| {
-                let hi = src.get(i + 1).copied().unwrap_or(0);
-                if bits == 0 {
-                    src[i]
-                } else {
-                    src[i] >> bits | hi << (32 - bits)
-                }
-            })
-            .collect();
-    }
-
-    /// Decimal digits, no leading zeros (`"0"` for zero).
-    fn decimal(mut self) -> String {
-        let mut chunks = Vec::new();
-        while self.0.iter().any(|&l| l != 0) {
-            let mut rem = 0u64;
-            for limb in self.0.iter_mut().rev() {
-                let t = rem << 32 | u64::from(*limb);
-                *limb = (t / 1_000_000_000) as u32;
-                rem = t % 1_000_000_000;
-            }
-            chunks.push(rem as u32);
-        }
-        let mut out = String::new();
-        for (i, chunk) in chunks.iter().rev().enumerate() {
-            let mut text = String::new();
-            push_number(f64::from(*chunk), &mut text);
-            if i > 0 {
-                out.extend(core::iter::repeat_n('0', 9 - text.len()));
-            }
-            out.push_str(&text);
-        }
-        if out.is_empty() {
-            out.push('0');
-        }
-        out
     }
 }

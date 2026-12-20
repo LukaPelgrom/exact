@@ -1,4 +1,4 @@
-use std::path::Path;
+include!("preflight.rs");
 
 mod activity;
 mod build;
@@ -7,17 +7,13 @@ mod game;
 mod hybrid_verify;
 mod ledger;
 mod native_views;
-mod sdk;
 mod verify;
 mod world_table;
 
-const MIN_SDK: u32 = 31;
 use exact_toolchain_api::android_sdk::TARGET_SDK;
 const PAGE: u64 = 16384;
 const LIBRARY: &str = "lib/arm64-v8a/libhello_android.so";
 const PLAN: &str = "assets/hello.plan";
-
-pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Product {
@@ -62,19 +58,13 @@ pub use game::{
     build_game, build_game_with_key, game_signer, verify_bundles, verify_game_apk, GameSizes,
 };
 pub use hybrid_verify::{
-    parse_verify_hybrid_args, verify_hybrid_apk, HybridSizes, HybridVerifyOptions,
+    check_hybrid_entries, parse_verify_hybrid_args, verify_hybrid_apk, HybridSizes,
+    HybridVerifyOptions,
 };
 pub use native_views::stage_android_native_views;
 pub use world_table::{
-    generate_world_table, parse_app_worlds, world_stem, GeneratedWorldTable, WorldSpec,
+    generate_world_table, parse_app_worlds, world_stem, Baker, GeneratedWorldTable, WorldSpec,
 };
-
-fn workspace() -> Result<std::path::PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .map_err(|error| format!("resolve Android tool workspace: {error}"))
-}
 
 impl Sizes {
     fn parts(self) -> [(&'static str, u64); 7] {

@@ -3,9 +3,10 @@
 // records, with the seed its description states.
 import { afterAll, setDefaultTimeout, test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cargoEnv } from '../line.mjs';
+import { cargoEnv, Refusal } from '../line.mjs';
+import { prove } from '../tool.mjs';
 import { appended, placeOf, seedHeld, withPageContent } from '../place.mjs';
 import { scaffold } from '../new.mjs';
 import { copiedLock, ENGINE, scratch, scratched, scratchEngine } from './games.mjs';
@@ -15,6 +16,19 @@ setDefaultTimeout(60_000); // a watchdog for a hang, and no bound on work
 const root = scratch('place'), ENGINE_RECORD = join(root.dir, 'engine-records.json');
 afterAll(root.remove);
 writeFileSync(ENGINE_RECORD, '{"drift-nightly":{"total":1,"grow":[]}}');
+
+test('prove launches the linked Bun driver without a shell and reports its failure', async () => {
+  const dir = join(root.dir, 'external games', 'skiff'), engine = join(dir, 'engine');
+  mkdirSync(join(dir, 'examples'), { recursive: true });
+  mkdirSync(join(engine, 'game/scripts'), { recursive: true });
+  writeFileSync(join(dir, 'examples/drive.rs'), '');
+  writeFileSync(join(engine, 'game/scripts/architectures'), `#!/usr/bin/env bun
+    await Bun.write('started.json', JSON.stringify(process.argv.slice(2)));
+    process.exit(17);
+  `);
+  await assert.rejects(prove({ dir, engine, own: true, name: 'skiff' }), Refusal);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'started.json'), 'utf8')), ['--game', dir, '--histories', 'skiff', 'drive']);
+});
 
 test('a member builds in the engine\'s place, against the engine\'s records', () => {
   const place = placeOf({ own: false, dir: 'game/fixtures/bridge', looks: 'content' }, ENGINE_RECORD);

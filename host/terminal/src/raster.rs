@@ -192,54 +192,71 @@ fn blit_cells_raw(
     frame_rows: usize,
     data: &[u8],
 ) {
-    if rect.w <= 0 || rect.h <= 0 || visible.w <= 0 || visible.h <= 0 {
+    let clip = visible.intersect(grid.bounds()).intersect(rect);
+    if clip.w <= 0 || clip.h <= 0 || frame_cols == 0 {
         return;
     }
-    let draw_cols = frame_cols.min(rect.w as usize);
-    let draw_rows = frame_rows.min(rect.h as usize);
+    let left = (clip.x - rect.x) as usize;
+    let right = frame_cols.min(left + clip.w as usize);
+    if left >= right {
+        return;
+    }
+    let top = (clip.y - rect.y) as usize;
+    let bottom = frame_rows.min(top + clip.h as usize);
+    let (cells, _) = data.as_chunks::<CELL_STRIDE>();
     let mut utf8 = [0u8; 4];
-
-    for row in 0..draw_rows {
-        let cy = rect.y + row as i32;
-        if cy < visible.y || cy >= visible.y + visible.h {
+    for (y, row) in cells
+        .chunks_exact(frame_cols)
+        .enumerate()
+        .take(bottom)
+        .skip(top)
+    {
+        // A clipped lead still consumes its continuation cells.
+        let mut start = 0;
+        while start < left {
+            start += cell_glyph(&row[start]).1;
+        }
+        if start >= right {
             continue;
         }
-        let row_base = row * frame_cols * CELL_STRIDE;
-        let mut col = 0usize;
-        while col < draw_cols {
-            let cx = rect.x + col as i32;
-            let off = row_base + col * CELL_STRIDE;
-            if off + CELL_STRIDE > data.len() {
-                break;
+        let x = (rect.x + start as i32) as usize;
+        let y = (rect.y + y as i32) as usize;
+        let source = &row[start..right];
+        grid.write_row(y, x, x + source.len(), |dest| {
+            let mut col = 0;
+            while col < source.len() {
+                let cell = &source[col];
+                let (ch, width) = cell_glyph(cell);
+                if col + width > source.len() {
+                    break;
+                }
+                let flags = cell[7];
+                let rgb = |o| Rgb(cell[o], cell[o + 1], cell[o + 2]);
+                let style = Style {
+                    fg: (flags & cell_flag::HAS_FG != 0).then(|| rgb(4)),
+                    bg: (flags & cell_flag::HAS_BG != 0).then(|| rgb(8)),
+                    bold: flags & cell_flag::BOLD != 0,
+                    faint: flags & cell_flag::FAINT != 0,
+                    italic: flags & cell_flag::ITALIC != 0,
+                    underline: flags & cell_flag::UNDERLINE != 0,
+                    reverse: flags & cell_flag::REVERSE != 0,
+                    ..Style::default()
+                };
+                Grid::write_cluster(
+                    &mut dest[col..col + width],
+                    ch.encode_utf8(&mut utf8),
+                    style,
+                );
+                col += width;
             }
-            let cp = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-            let flags = data[off + 7];
-            let style = Style {
-                fg: (flags & cell_flag::HAS_FG != 0).then_some(Rgb(
-                    data[off + 4],
-                    data[off + 5],
-                    data[off + 6],
-                )),
-                bg: (flags & cell_flag::HAS_BG != 0).then_some(Rgb(
-                    data[off + 8],
-                    data[off + 9],
-                    data[off + 10],
-                )),
-                bold: flags & cell_flag::BOLD != 0,
-                faint: flags & cell_flag::FAINT != 0,
-                italic: flags & cell_flag::ITALIC != 0,
-                underline: flags & cell_flag::UNDERLINE != 0,
-                reverse: flags & cell_flag::REVERSE != 0,
-                ..Style::default()
-            };
-            let (ch, width) = sanitize_scalar(cp).unwrap_or((' ', 1));
-            let s = ch.encode_utf8(&mut utf8);
-            if cx >= visible.x && cx + (width as i32) <= visible.x + visible.w {
-                grid.put(cx, cy, s, width, style, visible);
-            }
-            col += width.max(1);
-        }
+            col
+        });
     }
+}
+
+fn cell_glyph(cell: &[u8; CELL_STRIDE]) -> (char, usize) {
+    let cp = u32::from_le_bytes(cell[..4].try_into().unwrap());
+    sanitize_scalar(cp).unwrap_or((' ', 1))
 }
 
 /// Compute `(dst_rect, src_x0, src_y0, src_w, src_h)` in source pixel space honoring

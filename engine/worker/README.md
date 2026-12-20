@@ -51,10 +51,14 @@ their own. Rearming and publication share the same short lock, so neither can cl
 the other's wake. The callback runs outside the lock; a drain can precede its invocation.
 
 The worker normally takes a revision when the queue empties. On AppKit,
-a continuous scroll can keep one more movement queued for the same view.
-The worker can take a revision through the movement it just finished when
-the only queued call could replace that movement under the scroll coalescing
-rule. The queued movement keeps its own sequence (LLP 1250.001 D2).
+a continuous scroll can keep the queue busy across many turns. A refill
+can pass compatible offsets for that view, one run of repeatable wheel
+ticks, deliveries, pointer moves, hover changes and geometry reports.
+A completed scroll can still publish its final refill past those reports
+and deliveries on acknowledgement. Each frame covers only processed
+calls. Queued input keeps its own sequences.
+Consecutive AppKit viewport reports share one slot until another call
+arrives. The latest complete report runs before that call (LLP 1250.001 D2).
 An unread revision keeps its mailbox slot even if a settlement runs before
 the host drains it. One revision handed over by the engine is in flight even while
 it is still in the mailbox. Present the revision, keep its immutable data for

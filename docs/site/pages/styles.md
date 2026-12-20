@@ -40,7 +40,15 @@ This app passes `exact check` on the web, iOS, Android, macOS and Linux.
 
 ### Choose a style from state
 
-`class=(selected ? Selected : Plain)` picks one of two styles from state, and `style=[Badge(urgent)]` passes state to a parameterized style. iOS, Android, macOS and Linux accept both. The web's static publication updates text, a control's `value` or `checked`, image sources, `aria-invalid` and supported animatable styles such as `scale` from state, so `exact check web` refuses a style that changes with state (`web.static-required`).
+Use `class=(selected ? Selected : Plain)` to choose between two styles. For more choices, nest conditions in either arm. Each arm names a style or uses `none` to leave the element unstyled. An element's own attributes still apply.
+
+```contract
+text "Label" class=(size == "sm" ? Small : size == "md" ? Medium : none)
+```
+
+A choice can have up to 16 arms, including repeated names and `none`. The compiler checks every style name, even when a literal prop determines the choice at build time. If a style sets a prop such as `buttonStyle`, set it in every possible style or on the element itself.
+
+Use `style=[Badge(urgent)]` to pass state to a parameterized style. iOS, Android, macOS and Linux accept both forms. On the web, run `exact check web` to see which rows can change with state.
 
 ## States
 
@@ -99,7 +107,7 @@ A part block styles a piece of an element that has no element of its own. Write 
 | `::backdrop` | `dialog` | `background-color`, `backdrop-filter` |
 | `::color-swatch` | `input type="color"` | `border-width`, `border-radius` |
 
-In the slider parts and `::backdrop`, `background-color` is a literal `#RRGGBB` or `#RRGGBBAA`. Widths, heights and radii are whole pixels, and `backdrop-filter` is a `blur()` from 0px to 64px. `::before` and `::after` are refused (`syntax-part`).
+Slider parts take a literal `#RRGGBB` or `#RRGGBBAA` for `background-color`. Widths, heights and radii are whole pixels. `::before` and `::after` are refused (`syntax-part`).
 
 ```contract
 component App:
@@ -121,10 +129,33 @@ This app passes `exact check` on the web, iOS, Android and macOS. Linux refuses 
 | Part | Web | iOS | macOS | Android | Linux |
 | --- | --- | --- | --- | --- | --- |
 | `::placeholder` | Yes | Yes | Yes | Yes | Yes |
-| `::selection`, `::slider-*`, `::backdrop` | Yes | Not yet | Not yet | Not yet | Refused |
+| `::selection`, `::slider-*` | Yes | Not yet | Not yet | Not yet | Refused |
+| `::backdrop` | Yes | Refused | Refused | Refused | Refused |
 | `::color-swatch` | Yes | Not yet | Refused | Not yet | Refused |
 
 "Not yet" means that `exact check` accepts the part, but the host does not draw it. macOS refuses `input type="color"` itself.
+
+### Dim the page behind a web dialog
+
+Set `background-color` in a `::backdrop` block on the dialog or in a reusable style. The same colours work as on the panel, including hex values, `light-dark()` pairs and [Forma colour tokens](forma.md). A row on the dialog overrides the same row in its style. For blur, set `backdrop-filter` to a single `blur()` from 0px to 64px.
+
+```contract
+style Editor:
+  ::backdrop:
+    background-color="light-dark(#00000066, #00000099)"
+    backdrop-filter="blur(6px)"
+
+component App:
+  action show:
+    showModal("editor")
+  view:
+    column:
+      button "Open" press=show
+      dialog id="editor" class=Editor:
+        input aria-label="Draft"
+```
+
+The backdrop follows the dialog’s colour scheme. Switching to dark changes the tint from 40% to 60% black while the field keeps focus and its draft. Set `color-scheme="dark"` on the dialog to keep the darker tint in both schemes.
 
 ## Bundled fonts
 
@@ -151,7 +182,7 @@ This app passes `exact check` on the web, iOS, Android, macOS and Linux.
 
 `exact check` refuses a path that is absolute, uses `..` or is outside `assets/` (`lower-font-path`), a file that is not TTF or OTF, such as WOFF2 (`lower-font-format`), a missing file (`lower-font-unreadable`), a family that repeats a generic or declared family (`lower-font-duplicate`), and a weight outside 1 to 1000 or a range that runs backwards (`syntax-font-weight`).
 
-The web loads each face with `@font-face` and `font-display: swap`. iOS and macOS register the files with Core Text. Keep font files in `assets/fonts/` so macOS (`ATSApplicationFontsPath`) and Android bundle them; Android takes up to 8 MiB a face and 24 MiB in all. Linux accepts the declaration, but does not load bundled font files yet.
+Declare the TTF or OTF file even if you have a WOFF2 copy. The web build encodes each face as WOFF2 and loads it with `@font-face` and `font-display: swap`. iOS and macOS register the files with Core Text. Keep font files in `assets/fonts/` so macOS (`ATSApplicationFontsPath`) and Android bundle them. Android takes up to 8 MiB a face and 24 MiB in all. Linux accepts the declaration, but does not load bundled font files yet.
 
 ## Icons and symbols
 

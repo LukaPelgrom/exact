@@ -16,7 +16,8 @@ bench = false
 
 [features]
 apps = []
-markdown = ["exact-windows-editor/markdown"]
+documents = ["markdown", "dep:tempfile", "windows/Win32_UI_Controls_Dialogs", "windows/Win32_Storage_FileSystem"]
+markdown = ["exact-windows/field-markdown"]
 gpu-fields = ["exact-windows-editor/gpu-fields", "windows/Win32_System_RemoteDesktop"]
 
 [build-dependencies]
@@ -26,6 +27,7 @@ contract = { path = "../../../contract/cli" }
 contract = { path = "../../../contract/cli" }
 
 [dependencies]
+tempfile = { version = "3", optional = true }
 exact-plan = { path = "../../../plan" }
 exact-core-plan = { path = "../../../engine/core-plan" }
 exact-core-link = { path = "../../../engine/core-link" }
@@ -33,11 +35,10 @@ display = { package = "exact-linux", path = "../../linux" }
 exact-scene = { path = "../../../scene" }
 exact-schema = { path = "../../../kernel/schema" }
 exact-windows-editor = { path = "../editor" }
-exact-windows = { path = ".." }
+exact-windows = { path = "..", features = ["fields"] }
 
 [target.'cfg(windows)'.dependencies]
 exact-windows = { path = "..", features = ["directwrite"] }
-exact-windows-password = { path = "../password" }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "UI_ViewManagement",
@@ -63,6 +64,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+exact-windows-password = { path = "../password" }
 windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_System_Com_StructuredStorage",

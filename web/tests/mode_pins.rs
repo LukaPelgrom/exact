@@ -53,13 +53,32 @@ fn build(app: &Path, out: &Path, development: bool) -> String {
 
 fn paints(html: &str, target: &str, expected: &str) -> Result<(), String> {
     let marker = format!("data-testid=\"{target}\"");
-    let declaration = format!("row-gap:{expected};");
-    let (_, tag) = html
-        .split_once(&marker)
+    let at = html
+        .find(&marker)
         .ok_or_else(|| format!("missing {target}"))?;
-    let tag = tag.split('>').next().unwrap();
-    if !tag.contains(&declaration) {
-        return Err(format!("{target} needs {declaration} in {tag}"));
+    let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
+    let attr = |name: &str| Some(tag.split_once(name)?.1.split_once('"')?.0);
+    // The emitter shares repeated styles through a class and folds equal gaps into one value.
+    let classes = attr(" class=\"")
+        .unwrap_or("")
+        .split_whitespace()
+        .filter_map(|class| {
+            let rule = html.split_once(&format!(".{class}{{"))?.1;
+            Some(rule.split_once('}')?.0)
+        });
+    let gap = attr(" style=\"")
+        .into_iter()
+        .chain(classes)
+        .flat_map(|style| style.rsplit(';'))
+        .find_map(|decl| {
+            decl.strip_prefix("gap:")
+                .or_else(|| decl.strip_prefix("row-gap:"))
+        })
+        .and_then(|value| value.split_whitespace().next());
+    if gap != Some(expected) {
+        return Err(format!(
+            "{target} needs row-gap:{expected} and has {gap:?} in {tag}"
+        ));
     }
     Ok(())
 }
@@ -110,7 +129,7 @@ fn seeded_static_mode_pin_ignored_by_the_emitter_fails_its_css_check() {
         let html = build(&app, &temp.path().join(format!("seed-{dev}")), dev);
         paints(&html, "reader", "4px").unwrap();
         let error = paints(&html, "reader", "8px").unwrap_err();
-        assert!(error.starts_with("reader needs row-gap:8px;"), "{error}");
+        assert!(error.starts_with("reader needs row-gap:8px"), "{error}");
     }
 }
 
@@ -1165,7 +1184,7 @@ fn inherited_rows_awaiting_live_pin_projection_are_named() {
         (StyleId::Fill, "fill", "ink", true),
         (StyleId::Stroke, "stroke", "ink", true),
         (StyleId::AccentColor, "accent-color", "ink", true),
-        (StyleId::TextShadow, "text-shadow", "0px 0px 1px ink", false),
+        (StyleId::TextShadow, "text-shadow", "0px 0px 1px ink", true),
         (
             StyleId::TextStrokeColor,
             "-webkit-text-stroke-color",
@@ -1183,31 +1202,30 @@ fn inherited_rows_awaiting_live_pin_projection_are_named() {
     .enumerate()
     {
         let source = format!(
-            "component App\n  state on = true\n  view\n    column {name}=\"{value}\" testId=\"owner\"\n      column {PIN} testId=\"boundary\"\n        text \"Inherited\"\n"
+            "component App\n  state on = true\n  view\n    column {name}=\"{value}\" testId=\"owner\"\n      column {PIN} testId=\"boundary\"\n        text \"Inherited\"\n        column {name}=\"{value}\" testId=\"reader\"\n"
         );
         fixture(&app, &source);
         std::fs::write(app.join("app.forma"), design).unwrap();
-        let mut engine = Interim::new(&app.join("app.contract"), 1).unwrap();
-        engine.open("/").unwrap();
-        let read = |engine: &mut Interim, target| {
-            let Answered::Node(Some(node)) =
-                engine.sync(Question::Find { test_id: target }).unwrap()
-            else {
-                panic!("missing engine node");
-            };
-            engine
-                .read_development(|snap, _, _| {
-                    let node = snap.node(node).unwrap();
-                    let mut css = String::new();
-                    exact_kernel_style::row_json::row_json(row, node.computed(row), &mut css);
-                    Ok(css)
-                })
-                .unwrap()
+        let plan = contract::compile_path(&app.join("app.contract")).unwrap();
+        let snapshot = exact_core_engine::project_static_snapshot(&plan, &[]).unwrap();
+        let read = |test_id| {
+            let target = snapshot.find_by_test_id(test_id).unwrap();
+            let node = snapshot.node(target).unwrap();
+            let mut css = String::new();
+            exact_kernel_style::row_json::row_json(row, node.computed(row), &mut css);
+            serde_json::from_str::<String>(&css).unwrap()
         };
-        let owner = read(&mut engine, "owner".into());
-        let implied = read(&mut engine, "boundary".into());
-        assert_ne!(owner, implied, "{name}: the engine re-reads the token");
-        drop(engine);
+        let inherited = read("boundary");
+        let pinned = read("reader");
+        assert_eq!(
+            inherited,
+            read("owner"),
+            "{name} inherits its owner’s value"
+        );
+        assert_ne!(
+            inherited, pinned,
+            "{name} reads the pinned token explicitly"
+        );
         for development in [false, true] {
             let out = temp.path().join(format!("{index}-{development}"));
             let result = exact_static_web::build(&exact_static_web::Build {
@@ -1220,11 +1238,15 @@ fn inherited_rows_awaiting_live_pin_projection_are_named() {
                 assert_eq!(result.exit_code, 0, "{name}: {:?}", result.findings);
                 let html = std::fs::read_to_string(out.join("index.html")).unwrap();
                 assert!(
-                    html.contains(&format!("{name}:#aabbcc")),
-                    "{name}: the cold engine row should be printed"
+                    html.contains(&format!("{name}:{inherited}")),
+                    "{name}: the cold document must match the snapshot"
                 );
                 assert!(
-                    !html.contains(&format!("\\\"{name}:#aabbcc")),
+                    html.contains(&format!("{name}:{pinned}")),
+                    "{name}: explicit token"
+                );
+                assert!(
+                    !html.contains(&format!("\\\"{name}:{pinned}")),
                     "{name}: live pin projection is awaited"
                 );
             } else {

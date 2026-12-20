@@ -116,7 +116,7 @@ export function firstCaptureTests({engine, mode, gap, beginNavigation, resume, i
       expect(await page.evaluate(`${read('kept')}.textContent`)).toBe('1');
       await page.evaluate(`${read('mark')}.focus({preventScroll:true});${read('scroller')}.scrollTop=39`);
       await frames();
-      await page.getByTestId('away').evaluate(node=>{node.target='_self';node.click();});
+      await page.getByTestId('away').evaluate(node=>{node.target='_top';node.click();});
       await abandonDeparture(page, await nativeRequest());
       const captured = (await entry(page)).state;
       expect(captured?.scope, 'first capture writes the session scope').toBe(stamped.state.scope);

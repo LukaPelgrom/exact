@@ -301,7 +301,9 @@ fn calendar(input: &Entry) -> Calendar {
 
 fn clock(input: &Entry) -> gtk4::Box {
     let choices = |count, name| {
-        let labels = (0..count).map(|n| format!("{n:02}")).collect::<Vec<_>>();
+        // A drop-down can keep its previous selection on an invalid index.
+        let mut labels = (0..count).map(|n| format!("{n:02}")).collect::<Vec<_>>();
+        labels.push("--".into());
         let list = DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
         list.update_property(&[Property::Label(name)]);
         list.set_hexpand(true);
@@ -323,8 +325,8 @@ fn clock(input: &Entry) -> gtk4::Box {
             }
             let n = exact_core_plan::clock_minutes(&input.text()).map(u32::from);
             writing.set(true);
-            h.set_selected(n.map_or(gtk4::INVALID_LIST_POSITION, |v| v / 60));
-            m.set_selected(n.map_or(gtk4::INVALID_LIST_POSITION, |v| v % 60));
+            h.set_selected(n.map_or(24, |v| v / 60));
+            m.set_selected(n.map_or(60, |v| v % 60));
             writing.set(false);
         }
     };
@@ -339,11 +341,13 @@ fn clock(input: &Entry) -> gtk4::Box {
             }
             if let (Some(input), Some(h), Some(m)) = (input.upgrade(), h.upgrade(), m.upgrade()) {
                 let (hh, mm) = (h.selected(), m.selected());
+                syncing.set(true);
                 if hh < 24 && mm < 60 {
-                    syncing.set(true);
                     input.set_text(&format!("{hh:02}:{mm:02}"));
-                    syncing.set(false);
+                } else {
+                    input.set_text("");
                 }
+                syncing.set(false);
             }
         }
     };

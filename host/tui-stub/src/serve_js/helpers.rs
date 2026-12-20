@@ -12,7 +12,7 @@ use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
 };
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub(super) fn make_err(vm: &mut Vm, msg: &str) -> JsValue {
     let proto = vm.roots.intrinsics.error_proto;
@@ -195,6 +195,14 @@ pub(super) fn extract_authority_from_origin(origin: &str) -> Option<String> {
     }
 }
 
+pub(super) fn url_host(hostname: &str) -> String {
+    if hostname.contains(':') && !hostname.starts_with('[') {
+        format!("[{hostname}]")
+    } else {
+        hostname.to_string()
+    }
+}
+
 pub(super) fn build_security_policy(
     hostname: &str,
     bound_addr: SocketAddr,
@@ -206,19 +214,26 @@ pub(super) fn build_security_policy(
     let mut allowed_hosts = HashSet::new();
     let mut allowed_origins = HashSet::new();
 
-    let local_hosts = [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-        format!("{hostname}:{port}"),
-        format!("{}:{port}", bound_addr.ip()),
-    ];
-    for h in local_hosts {
-        let hl = h.to_ascii_lowercase();
-        allowed_origins.insert(format!("http://{hl}"));
-        allowed_hosts.insert(hl);
+    let bound_host = match bound_addr.ip() {
+        // The URL Standard (§3.6) writes mapped addresses in hex. Rust uses dotted decimal.
+        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some() => {
+            let [.., hi, lo] = ip.segments();
+            format!("[::ffff:{hi:x}:{lo:x}]")
+        }
+        ip => url_host(&ip.to_string()),
+    };
+    let configured = url_host(hostname).to_ascii_lowercase();
+    for host in ["127.0.0.1", "localhost", "[::1]", &configured, &bound_host] {
+        let authority = format!("{host}:{port}");
+        allowed_origins.insert(format!("http://{authority}"));
+        allowed_hosts.insert(authority);
+        if port == 80 {
+            allowed_origins.insert(format!("http://{host}"));
+            allowed_hosts.insert(host.to_owned());
+        }
     }
-    if port == 80 || port == 443 {
+    // Preserve the existing Host exceptions on 443. HTTP origins still need the port.
+    if port == 443 {
         allowed_hosts.insert("127.0.0.1".into());
         allowed_hosts.insert("localhost".into());
         allowed_hosts.insert(hostname.to_ascii_lowercase());
@@ -244,5 +259,74 @@ pub(super) fn build_security_policy(
         allow_any_origin,
         allowed_hosts,
         allowed_origins,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(hostname: &str, bound: &str) -> SecurityPolicy {
+        build_security_policy(hostname, bound.parse().unwrap(), false, &[], &[])
+    }
+
+    fn check_http(policy: &SecurityPolicy, host: &str, allowed: bool) {
+        assert_eq!(policy.host_allowed(Some(host)), allowed, "Host {host}");
+        let origin = format!("http://{host}");
+        assert_eq!(
+            policy.ws_origin_allowed(Some(&origin)),
+            allowed,
+            "Origin {origin}"
+        );
+    }
+
+    #[test]
+    fn a_server_accepts_only_its_own_address_as_clients_write_it() {
+        let ipv6 = policy("fd00::1", "[fd00::1]:8080");
+        check_http(&ipv6, "[fd00::1]:8080", true);
+        for host in ["[fd00::1]", "[fd00::2]:8080", "localhost", "localhost:80"] {
+            check_http(&ipv6, host, false);
+        }
+    }
+
+    #[test]
+    fn mapped_ipv6_accepts_the_literal_and_the_browser_spelling() {
+        let mapped = policy("::ffff:127.0.0.1", "[::ffff:127.0.0.1]:8080");
+        check_http(&mapped, "[::ffff:127.0.0.1]:8080", true);
+        check_http(&mapped, "[::ffff:7f00:1]:8080", true);
+        check_http(&mapped, "[::ffff:7f00:2]:8080", false);
+    }
+
+    #[test]
+    fn http_accepts_an_omitted_port_on_80() {
+        let default_port = policy("video.example", "[fd00::1]:80");
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "video.example",
+            "[fd00::1]",
+            "[fd00::1]:80",
+        ] {
+            check_http(&default_port, host, true);
+            let https = format!("https://{host}");
+            assert!(!default_port.ws_origin_allowed(Some(&https)), "{https}");
+        }
+        for host in ["evil.example", "localhost:8080"] {
+            check_http(&default_port, host, false);
+        }
+    }
+
+    #[test]
+    fn port_443_keeps_host_exceptions_separate_from_http_origins() {
+        let policy = policy("video.example", "[fd00::1]:443");
+        check_http(&policy, "[fd00::1]:443", true);
+        check_http(&policy, "[fd00::1]", false);
+        check_http(&policy, "[::1]", false);
+        for host in ["localhost", "127.0.0.1", "video.example"] {
+            assert!(policy.host_allowed(Some(host)), "{host}");
+            let origin = format!("http://{host}");
+            assert!(!policy.ws_origin_allowed(Some(&origin)), "{origin}");
+        }
     }
 }

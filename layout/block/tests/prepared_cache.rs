@@ -247,3 +247,54 @@ fn default_deny_excludes_inline_boxes_floats_positioned_and_atomics_from_cache()
         "inline run with atomic inline-block must match fresh layout"
     );
 }
+
+#[test]
+fn post_burst_resize_reuses_surviving_paragraphs_and_matches_fresh_layout() {
+    let idle = || {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        for i in 0..8 {
+            let row = tree.insert(Some(root), block());
+            tree.set_text(row, format!("Row {i} stays in the tree during the burst."));
+        }
+        (session(tree), root)
+    };
+    let (mut job, root) = idle();
+    let (mut fresh, fresh_root) = idle();
+    run_counting_shapes(&mut job, root, 480, 1);
+
+    job.begin_txn();
+    let mut burst = Vec::new();
+    for i in 0..160 {
+        let row = job.txn_insert(Some(root), block());
+        job.txn_set_text(row, format!("Transient row {i}"));
+        burst.push(row);
+    }
+    while !job.commit_txn(&mut Budget::new(1)) {}
+    run_counting_shapes(&mut job, root, 480, 1);
+    assert_eq!(run_counting_shapes(&mut job, root, 320, 1).1, 0);
+
+    job.begin_txn();
+    for row in burst {
+        job.txn_remove_begin(row);
+        while !job.txn_remove_step() {}
+    }
+    while !job.commit_txn(&mut Budget::new(1)) {}
+    for width in [480, 260, 340] {
+        let (actual, batches, _) = run_counting_shapes(&mut job, root, width, 1);
+        assert_eq!(batches, 0, "surviving rows reshaped at width {width}");
+        let (expected, _, _) = run_counting_shapes(&mut fresh, fresh_root, width, 1);
+        let rows = |job: &LayoutJob, id| {
+            let f = job.arena().get(id);
+            assert_eq!(f.children.len(), 8);
+            let children = f
+                .children
+                .iter()
+                .map(|c| (c.offset, snapshot(job, c.fragment)))
+                .collect::<Vec<_>>();
+            (f.size, children)
+        };
+        assert_eq!(rows(&job, actual.root), rows(&fresh, expected.root));
+        job.drain_releases(usize::MAX);
+    }
+}

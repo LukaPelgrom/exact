@@ -4,7 +4,7 @@
 use crate::{Failure, Result};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,7 +67,7 @@ impl ValidatedOrderFile {
                 "order file {label} contains a NUL byte; supply plain UTF-8 symbol names"
             )));
         }
-        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
             Failure::Internal(format!(
                 "order file {label} is not valid UTF-8; supply UTF-8 symbol names"
             ))
@@ -108,20 +108,18 @@ impl ValidatedOrderFile {
     pub fn stage_private(&self, dir: &Path) -> Result<StagedOrderFile> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let pid = std::process::id();
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         for _ in 0..64 {
             let nonce = NEXT_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
             let candidate = dir.join(format!(".exact-order-{pid}-{nonce}.order"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
+            match opts.open(&candidate) {
                 Ok(mut file) => {
                     if let Err(e) = file.write_all(&self.bytes).and_then(|()| file.flush()) {
                         let _ = fs::remove_file(&candidate);
+                        let p = candidate.display();
                         return Err(Failure::Internal(format!(
-                            "cannot write staged order file {}: {e}",
-                            candidate.display()
+                            "cannot write staged order file {p}: {e}"
                         )));
                     }
                     return Ok(StagedOrderFile {
@@ -131,9 +129,9 @@ impl ValidatedOrderFile {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
+                    let p = candidate.display();
                     return Err(Failure::Internal(format!(
-                        "cannot create staged order file {}: {e}",
-                        candidate.display()
+                        "cannot create staged order file {p}: {e}"
                     )));
                 }
             }
@@ -170,13 +168,24 @@ impl StagedOrderFile {
 
     /// Verifies the linked binary's ld64 `-map` output against this staged order file.
     pub fn verify_link_map(&self, link_map: &Path) -> Result<()> {
-        let bytes = fs::read(link_map).map_err(|e| {
+        let err = |e| {
             Failure::Internal(format!(
                 "cannot read link map {} to verify order file: {e}",
                 link_map.display()
             ))
-        })?;
-        verify_link_map_order(&bytes, &self.symbols)
+        };
+        let mut reader =
+            BufReader::with_capacity(64 * 1024, fs::File::open(link_map).map_err(err)?);
+        let mut line = Vec::with_capacity(256);
+        let mut symbols = LiveSymbols::new(&self.symbols);
+        while symbols.remaining > 0 {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(err)? == 0 {
+                break;
+            }
+            symbols.record(&line);
+        }
+        symbols.verify()
     }
 }
 
@@ -214,20 +223,16 @@ pub fn append_link_tail(
     executable: &Path,
     args: &mut Vec<String>,
 ) -> Result<Option<StagedOrderFile>> {
-    args.extend(
+    let map = out.join("link.map");
+    args.extend(crate::build::swift_args(
+        "-Xlinker",
         [
-            "-Xlinker",
             "-dead_strip",
-            "-Xlinker",
             "-no_adhoc_codesign",
-            "-Xlinker",
             "-map",
-            "-Xlinker",
-        ]
-        .into_iter()
-        .map(str::to_owned),
-    );
-    args.push(out.join("link.map").display().to_string());
+            &map.display().to_string(),
+        ],
+    ));
     let staged = stage_if_configured(out, args)?;
     args.extend(["-o".into(), executable.display().to_string()]);
     Ok(staged)
@@ -239,58 +244,93 @@ impl Drop for StagedOrderFile {
     }
 }
 
+struct LiveSymbols<'a> {
+    expected: &'a [String],
+    addresses: HashMap<&'a str, Option<u64>>,
+    remaining: usize,
+    in_symbols: bool,
+}
+
+impl<'a> LiveSymbols<'a> {
+    fn new(expected: &'a [String]) -> Self {
+        let addresses: HashMap<_, _> = expected.iter().map(|s| (s.as_str(), None)).collect();
+        Self {
+            expected,
+            remaining: addresses.len(),
+            addresses,
+            in_symbols: false,
+        }
+    }
+
+    fn record(&mut self, line: &[u8]) {
+        if let Some(header) = line.strip_prefix(b"# ") {
+            // ld64 prints column headings immediately after the section name.
+            if !header.starts_with(b"Address\t") {
+                self.in_symbols = matches!(header, b"Symbols:\n" | b"Symbols:\r\n" | b"Symbols:");
+            }
+            return;
+        }
+        if !self.in_symbols {
+            return;
+        }
+        let mut fields = line.split(|&b| b == b'\t');
+        let (Some(address), Some(_), Some(rest)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return;
+        };
+        let Some(end) = rest.iter().position(|&b| b == b']') else {
+            return;
+        };
+        let symbol = String::from_utf8_lossy(&rest[end + 1..]);
+        let Some(slot) = self
+            .addresses
+            .get_mut(symbol.trim())
+            .filter(|slot| slot.is_none())
+        else {
+            return;
+        };
+        let address = String::from_utf8_lossy(address);
+        if let Some(hex) = address.trim().strip_prefix("0x") {
+            if let Ok(value) = u64::from_str_radix(hex, 16) {
+                *slot = Some(value);
+                self.remaining -= 1;
+            }
+        }
+    }
+
+    fn verify(self) -> Result<()> {
+        let mut prev: Option<(&str, u64)> = None;
+        for sym in self.expected {
+            let Some(addr) = self.addresses[sym.as_str()] else {
+                return Err(Failure::Internal(format!(
+                    "order file symbol `{sym}` did not resolve in the live link map; regenerate the order file for this binary"
+                )));
+            };
+            if let Some((prev_sym, prev_addr)) = prev {
+                if addr < prev_addr {
+                    return Err(Failure::Internal(format!(
+                        "order file symbol `{sym}` landed at 0x{addr:x} before `{prev_sym}` at 0x{prev_addr:x}; verify ld64 -order_file application"
+                    )));
+                }
+            }
+            prev = Some((sym.as_str(), addr));
+        }
+        Ok(())
+    }
+}
+
 /// Verifies against an ld64 link map (`-Xlinker -map`) that every requested symbol in
 /// `expected_symbols` resolved in the live `# Symbols:` section and appears in non-decreasing
 /// address order (LLP 1237.001 D3).
 pub fn verify_link_map_order(map: &[u8], expected_symbols: &[String]) -> Result<()> {
-    let text = String::from_utf8_lossy(map);
-    let mut in_symbols = false;
-    let mut addresses: HashMap<String, u64> = HashMap::new();
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix("# ") {
-            in_symbols = header == "Symbols:";
-            continue;
-        }
-        if !in_symbols || line.starts_with('#') || line.trim().is_empty() {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let Some(addr_str) = parts.next() else {
-            continue;
-        };
-        let _size = parts.next();
-        let Some(rest) = parts.next() else {
-            continue;
-        };
-        let Some((_, sym)) = rest.split_once(']') else {
-            continue;
-        };
-        let sym = sym.trim();
-        let Some(hex) = addr_str.trim().strip_prefix("0x") else {
-            continue;
-        };
-        if let Ok(addr) = u64::from_str_radix(hex, 16) {
-            addresses.entry(sym.to_owned()).or_insert(addr);
+    let mut symbols = LiveSymbols::new(expected_symbols);
+    for line in map.split_inclusive(|&b| b == b'\n') {
+        symbols.record(line);
+        if symbols.remaining == 0 {
+            break;
         }
     }
-
-    let mut prev: Option<(&str, u64)> = None;
-    for sym in expected_symbols {
-        let Some(&addr) = addresses.get(sym.as_str()) else {
-            return Err(Failure::Internal(format!(
-                "order file symbol `{sym}` did not resolve in the live link map; regenerate the order file for this binary"
-            )));
-        };
-        if let Some((prev_sym, prev_addr)) = prev {
-            if addr < prev_addr {
-                return Err(Failure::Internal(format!(
-                    "order file symbol `{sym}` landed at 0x{addr:x} before `{prev_sym}` at 0x{prev_addr:x}; verify ld64 -order_file application"
-                )));
-            }
-        }
-        prev = Some((sym.as_str(), addr));
-    }
-    Ok(())
+    symbols.verify()
 }
 
 #[cfg(test)]
@@ -299,13 +339,18 @@ mod tests {
 
     #[test]
     fn order_file_refuses_invalid_inputs_fail_closed() {
-        assert!(ValidatedOrderFile::parse_bytes(vec![], "empty").is_err());
-        assert!(
-            ValidatedOrderFile::parse_bytes(b"# only comments\n\n".to_vec(), "comments").is_err()
-        );
-        assert!(ValidatedOrderFile::parse_bytes(b"_main\0_foo\n".to_vec(), "nul").is_err());
-        assert!(ValidatedOrderFile::parse_bytes(vec![0xff, 0xfe], "utf8").is_err());
-        assert!(ValidatedOrderFile::parse_bytes(b"_bad symbol\n".to_vec(), "space").is_err());
+        for (bytes, label) in [
+            (vec![], "empty"),
+            (b"# only comments\n\n".to_vec(), "comments"),
+            (b"_main\0_foo\n".to_vec(), "nul"),
+            (vec![0xff, 0xfe], "utf8"),
+            (b"_bad symbol\n".to_vec(), "space"),
+        ] {
+            assert!(
+                ValidatedOrderFile::parse_bytes(bytes, label).is_err(),
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -318,9 +363,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.symbols(), &["_main", "_exact_session_create"]);
 
-        let path_a;
-        let path_b;
-        {
+        let (path_a, path_b) = {
             let a = parsed.stage_private(&dir).unwrap();
             let b = parsed.stage_private(&dir).unwrap();
             assert_ne!(
@@ -328,15 +371,19 @@ mod tests {
                 b.path(),
                 "concurrent invocations must get distinct private staging paths"
             );
-            path_a = a.path().to_path_buf();
-            path_b = b.path().to_path_buf();
-            assert!(path_a.exists() && path_b.exists());
-            let args = a.linker_args();
-            assert_eq!(args[0], "-Xlinker");
-            assert_eq!(args[1], "-order_file");
-            assert_eq!(args[2], "-Xlinker");
-            assert_eq!(args[3], path_a.display().to_string());
-        }
+            let (pa, pb) = (a.path().to_path_buf(), b.path().to_path_buf());
+            assert!(pa.exists() && pb.exists());
+            assert_eq!(
+                a.linker_args(),
+                [
+                    "-Xlinker",
+                    "-order_file",
+                    "-Xlinker",
+                    &pa.display().to_string()
+                ]
+            );
+            (pa, pb)
+        };
         assert!(
             !path_a.exists() && !path_b.exists(),
             "staged files must clean up on drop"
@@ -347,54 +394,63 @@ mod tests {
     #[test]
     fn link_map_verifier_enforces_resolution_and_order() {
         let map = b"# Object files:\n[  1] app.o\n# Symbols:\n0x1000\t0x10\t[  1] _main\n0x1010\t0x20\t[  1] _exact_session_create\n0x1030\t0x10\t[  1] _exact_session_open\n";
-        let ordered = vec![
-            "_main".into(),
-            "_exact_session_create".into(),
-            "_exact_session_open".into(),
-        ];
+        let ordered = ["_main", "_exact_session_create", "_exact_session_open"].map(String::from);
         assert!(verify_link_map_order(map, &ordered).is_ok());
 
         // W1 seed: out-of-order symbols refused.
-        let swapped = vec!["_exact_session_open".into(), "_main".into()];
-        assert!(verify_link_map_order(map, &swapped).is_err());
+        assert!(
+            verify_link_map_order(map, &["_exact_session_open".into(), "_main".into()]).is_err()
+        );
 
         // W1 seed: unresolved symbol refused.
-        let missing = vec!["_main".into(), "_nonexistent_symbol".into()];
-        assert!(verify_link_map_order(map, &missing).is_err());
+        assert!(
+            verify_link_map_order(map, &["_main".into(), "_nonexistent_symbol".into()]).is_err()
+        );
+    }
+
+    #[test]
+    fn link_map_keeps_the_first_live_address_and_ignores_stripped_symbols() {
+        let map = b"# Symbols:\r\n# Address\tSize    \tFile  Name\r\n\
+                    invalid\t0x10\t[  1] _first\r\n\
+                    0x1010\t0x10\t[  1] _first\r\n\
+                    0x1020\t0x10\t[  1] _second\r\n\
+                    0x1030\t0x10\t[  2] _first\r\n\
+                    # Dead Stripped Symbols:\r\n0x1040\t0x10\t[  2] _dead";
+        let symbols = ["_first", "_first", "_second", "_dead"].map(String::from);
+        verify_link_map_order(map, &symbols[..3]).unwrap();
+        let err = verify_link_map_order(map, &symbols).unwrap_err();
+        assert!(err.to_string().contains("`_dead` did not resolve"), "{err}");
+    }
+
+    #[test]
+    fn link_map_trims_whitespace_around_addresses_and_symbols() {
+        let map = "# Symbols:\n\u{a0}0x1234\t0x10\t[  1] _main\u{a0}";
+        verify_link_map_order(map.as_bytes(), &["_main".into()]).unwrap();
     }
 
     #[test]
     fn optional_order_file_adds_zero_args_when_unset_and_fails_closed_when_invalid() {
-        let dir = std::env::temp_dir().join(format!("exact-order-opt-{}", std::process::id()));
-        let mut args = vec!["swiftc".to_owned()];
-        let none = stage_optional(None, &dir, &mut args).unwrap();
-        assert!(none.is_none());
-        assert_eq!(args, ["swiftc"]);
-
-        // Empty path fails closed.
+        let (dir, mut args) = (
+            std::env::temp_dir().join(format!("exact-order-opt-{}", std::process::id())),
+            vec!["swiftc".to_owned()],
+        );
+        assert!(stage_optional(None, &dir, &mut args).unwrap().is_none());
         assert!(stage_optional(Some(Path::new("")), &dir, &mut args).is_err());
-        assert_eq!(args, ["swiftc"]);
-
-        // Missing file fails closed.
         assert!(stage_optional(Some(&dir.join("does-not-exist.order")), &dir, &mut args).is_err());
         assert_eq!(args, ["swiftc"]);
 
         // Valid file stages privately, appends 4 linker args, and verifies link.map.
         fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("launch.order");
+        let (src, map_path) = (dir.join("launch.order"), dir.join("link.map"));
         fs::write(&src, "_main\n_exact_session_create\n").unwrap();
-        let map_path = dir.join("link.map");
-        fs::write(
-            &map_path,
-            "# Symbols:\n0x1000\t0x10\t[  1] _main\n0x1010\t0x20\t[  1] _exact_session_create\n",
-        )
-        .unwrap();
+        let map_body =
+            "# Symbols:\n# Address\tSize    \tFile  Name\n0x1000\t0x10\t[  1] _main\n0x1010\t0x20\t[  1] _exact_session_create\n";
+        fs::write(&map_path, map_body).unwrap();
         let staged = stage_optional(Some(&src), &dir, &mut args)
             .unwrap()
             .expect("valid order file should stage");
         assert_eq!(args.len(), 5);
-        assert_eq!(args[1], "-Xlinker");
-        assert_eq!(args[2], "-order_file");
+        assert_eq!(&args[1..3], ["-Xlinker", "-order_file"]);
         assert!(staged.verify_link_map(&map_path).is_ok());
         drop(staged);
         let _ = fs::remove_dir_all(&dir);

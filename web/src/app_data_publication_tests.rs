@@ -526,12 +526,25 @@ fn app_sources_bundle_app_ts_without_unused_exports() {
     let temp = tempfile::tempdir().unwrap();
     let app = temp.path().join("app");
     copy_fixture(&app, RESOURCE);
+    let entry = app.join("app.contract");
+    let source = fs::read_to_string(&entry).unwrap();
+    let api = r#"api demo:
+  url "{env:TEST_API_BASE}"
+  source ping() -> string:
+    get "/ping"
+"#;
+    let source = format!("{api}{source}");
+    fs::write(&entry, &source).unwrap();
     fs::write(
         app.join("app.json"),
-        r#"{"app":{"id":"org.exact.fixture.data","name":"Letter count"},"modules":["app-sources"],"env":["TEST_COUNT_LETTER"]}"#,
+        r#"{"app":{"id":"org.exact.fixture.data","name":"Letter count"},"modules":["app-sources"],"env":["TEST_COUNT_LETTER","TEST_API_BASE"]}"#,
     )
     .unwrap();
-    fs::write(app.join(".env"), "TEST_COUNT_LETTER=a\n").unwrap();
+    fs::write(
+        app.join(".env"),
+        "TEST_COUNT_LETTER=a\nTEST_API_BASE=https://api.example",
+    )
+    .unwrap();
     fs::write(
         app.join("app.ts"),
         r#"import { count } from './count'
@@ -553,23 +566,30 @@ export const unused = () => 'UNUSED_EXPORT_MARKER'"#,
         "export const letter = () => import.meta.env.TEST_COUNT_LETTER ?? 'LAZY_CHUNK_MARKER'",
     )
     .unwrap();
-    let out = temp.path().join("out");
-    let (result, paths) = crate::DevSession::default().build_observed(&Build {
+    let options = |name: &str| Build {
         app: app.clone(),
-        out: out.clone(),
+        out: temp.path().join(name),
         development: true,
         fragment: None,
-    });
-    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
-    let app = app.canonicalize().unwrap();
+    };
+    let mut session = crate::DevSession::default();
+    let mut rebuild = |name, builds| {
+        let options = options(name);
+        let (result, paths) = session.build_observed(&options);
+        assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+        assert_eq!(session.bundle_builds(), builds);
+        let index = fs::read_to_string(options.out.join("exact-app-modules/index.mjs")).unwrap();
+        (paths, index)
+    };
+    let (paths, index) = rebuild("out", 1);
+    let root = app.canonicalize().unwrap();
     for input in ["app.ts", "count.ts", "letter.ts", ".env", ".env.local"] {
         assert!(
-            paths.contains(&app.join(input)),
+            paths.contains(&root.join(input)),
             "missing watch for {input}"
         );
     }
-    let modules = out.join("exact-app-modules");
-    let index = fs::read_to_string(modules.join("index.mjs")).unwrap();
+    let modules = temp.path().join("out/exact-app-modules");
     assert!(index.contains("countLetters") && index.contains("import("));
     let mut chunks = 0;
     for file in fs::read_dir(&modules).unwrap() {
@@ -583,6 +603,94 @@ export const unused = () => 'UNUSED_EXPORT_MARKER'"#,
         }
     }
     assert_eq!(chunks, 1);
+
+    fs::write(
+        &entry,
+        replace_one(&source, r#"h1 "Quiet page""#, r#"h1 "Home""#),
+    )
+    .unwrap();
+    let (again, reused) = rebuild("again", 1);
+    assert_eq!(again, paths);
+    assert_eq!(reused, index);
+
+    // A replacement can preserve both length and write time (LLP 1199 D4).
+    let count = app.join("count.ts");
+    let stamp = fs::metadata(&count).unwrap().modified().unwrap();
+    let replacement = temp.path().join("replacement");
+    let edited = fs::read_to_string(&count).unwrap().replace("- 1", "- 2");
+    fs::write(&replacement, edited).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    fs::rename(replacement, &count).unwrap();
+    let (_, changed) = rebuild("edited", 2);
+    assert!(index.contains("-1") && changed.contains("-2"), "{changed}");
+
+    fs::write(app.join(".env.local"), "TEST_COUNT_LETTER=b").unwrap();
+    let (_, configured) = rebuild("configured", 3);
+    assert_ne!(configured, changed, "the lazy chunk must change");
+
+    fs::write(&entry, replace_one(&source, "shape number", "shape string")).unwrap();
+    let (result, _) = session.build_observed(&options("invalid"));
+    assert_ne!(result.exit_code, 0);
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|d| d.message.contains("contract-ts-typecheck")),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn app_sources_watch_missing_packages_after_type_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    copy_fixture(&app, RESOURCE);
+    fs::write(
+        app.join("app.json"),
+        r#"{"app":{"id":"org.exact.fixture.data","name":"Letter count"},"modules":["app-sources"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("app.ts"),
+        "export { countLetters } from 'exact-fixture-letter-count'",
+    )
+    .unwrap();
+    let options = Build {
+        app: app.clone(),
+        out: temp.path().join("out"),
+        development: true,
+        fragment: None,
+    };
+    let mut session = crate::DevSession::default();
+    let (error, paths) = session.build_observed(&options);
+    assert_ne!(error.exit_code, 0);
+    assert!(
+        error
+            .findings
+            .iter()
+            .any(|d| d.message.contains("exact-fixture-letter-count")),
+        "{:?}",
+        error.findings
+    );
+    let package = app
+        .canonicalize()
+        .unwrap()
+        .join("node_modules/exact-fixture-letter-count");
+    assert!(paths.contains(&package), "missing watch for {package:?}");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("index.ts"),
+        "export function countLetters() { return 3 }",
+    )
+    .unwrap();
+    let (repaired, _) = session.build_observed(&options);
+    assert_eq!(repaired.exit_code, 0, "{:?}", repaired.findings);
 }
 
 #[test]
@@ -634,6 +742,19 @@ fn seeded_app_sources_reject_unchecked_inputs_before_publication() {
     // An explicit web entry wins even when app.ts cannot be compiled.
     let dir = app.join("modules/web");
     fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.js"), "export function pickFiles() {}").unwrap();
+    fs::copy(fixture().join("app.ts"), app.join("app.ts")).unwrap();
+    let result = publish(&app, &out, false);
+    refused(&result, "web.static-required", "modules/web", &out);
+    let fix = &result.findings[0].fixes[0].title;
+    for step in [
+        "implementation()",
+        "modules/web/index.mjs",
+        "move",
+        "app.ts",
+    ] {
+        assert!(fix.contains(step), "{fix}");
+    }
     let entry = "export function implementation() { return { countLetters() { return 1 } } }";
     fs::write(dir.join("index.mjs"), entry).unwrap();
     fs::write(app.join("app.ts"), "invalid TypeScript").unwrap();
@@ -643,4 +764,53 @@ fn seeded_app_sources_reject_unchecked_inputs_before_publication() {
         fs::read_to_string(out.join("exact-app-modules/index.mjs")).unwrap(),
         entry
     );
+}
+
+#[test]
+fn entry_grants_cover_direct_clock_and_uuid_calls_in_imported_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    copy_fixture(&app, RESOURCE);
+    let source = |grants: &str| {
+        format!(
+            r#"import {{ stamp }} from "./time"
+export const grants = "{grants}"
+export function countLetters(value: string) {{ return stamp() + value.length }}
+"#
+        )
+    };
+    let helper = "export function stamp() { return new Date(Date.now()).getTime() + crypto.randomUUID().length; }";
+    fs::write(app.join("time.ts"), helper).unwrap();
+    for grant in ["clock", "crypto.random"] {
+        fs::write(app.join("app.ts"), source(grant)).unwrap();
+        let out = temp.path().join("refused");
+        refused(
+            &publish(&app, &out, false),
+            "web.static-required",
+            SPECIALIZATION,
+            &out,
+        );
+    }
+    fs::write(app.join("app.ts"), source("clock\\ncrypto.random")).unwrap();
+    for invalid in [
+        "const c = crypto; return c.randomUUID().length",
+        "return crypto.subtle",
+        "return Date.now = () => 1",
+    ] {
+        fs::write(
+            app.join("time.ts"),
+            format!("export function stamp() {{ {invalid} }}"),
+        )
+        .unwrap();
+        let out = temp.path().join("refused");
+        refused(
+            &publish(&app, &out, false),
+            "web.static-required",
+            SPECIALIZATION,
+            &out,
+        );
+    }
+    fs::write(app.join("time.ts"), helper).unwrap();
+    let result = publish(&app, &temp.path().join("accepted"), false);
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
 }

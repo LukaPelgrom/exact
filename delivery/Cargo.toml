@@ -28,3 +28,7 @@ ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[[example]]
+name = "signer"
+path = "../tools/signer.rs"

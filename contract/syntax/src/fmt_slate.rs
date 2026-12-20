@@ -388,7 +388,7 @@ fn rewrite_declarations_and_blocks_slate(
         // Keep inline `use { ... }`, `type X = { ... }`, test JSON lines (`expect request ... { ... }`),
         // and inline `match x { ... }` (single-line or multi-line expression `match`) braced!
         let is_inline_match_expr = code_trimmed.ends_with('{')
-            && next_line_has_fat_arrow(&lines, i + 1, indent)
+            && next_line_has_fat_arrow(&lines[i + 1..])
             && scan_raw(code_trimmed)
                 .iter()
                 .any(|t| t.text(code_trimmed) == "match");
@@ -1101,20 +1101,12 @@ fn next_non_blank_indent(lines: &[&str], start: usize) -> usize {
     0
 }
 
-fn next_line_has_fat_arrow(lines: &[&str], start: usize, parent_indent: usize) -> bool {
-    for &l in &lines[start..] {
-        let t = l.trim();
-        if t.is_empty() || t.starts_with("//") {
-            continue;
-        }
-        let ind = l.len() - l.trim_start().len();
-        if ind <= parent_indent {
-            return false;
-        }
-        let (code, _) = split_line_comment(t);
-        return code.contains("=>");
-    }
-    false
+fn next_line_has_fat_arrow(lines: &[&str]) -> bool {
+    lines
+        .iter()
+        .map(|line| line.trim_start())
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .is_some_and(|line| scan_raw(line).iter().any(|t| t.text(line) == "=>"))
 }
 
 fn push_comment(out: &mut String, comment: &str) {

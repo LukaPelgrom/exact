@@ -1,7 +1,6 @@
 use crate::{config::parse_endpoint, AuthError};
-use serde::de::{Error as _, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
-use std::{fmt, time::Duration};
+use serde::Deserialize;
+use std::{borrow::Cow, time::Duration};
 use ureq::tls::{RootCerts, TlsConfig};
 use url::Url;
 
@@ -14,7 +13,9 @@ pub struct TokenResponse(pub(crate) TokenFields, pub(crate) Option<Duration>);
 pub(crate) struct TokenFields {
     pub(crate) access_token: String,
     pub(crate) refresh_token: Option<String>,
+    #[serde(default, alias = "sub")]
     pub(crate) subject: String,
+    #[serde(default, alias = "iss")]
     pub(crate) issuer: String,
     pub(crate) expires_in: Option<u64>,
     token_type: String,
@@ -22,33 +23,58 @@ pub(crate) struct TokenFields {
 
 impl TokenResponse {
     pub fn from_json(body: &[u8]) -> Result<Self, AuthError> {
-        if body.len() > BODY_LIMIT as usize {
-            return Err(AuthError::InvalidTokenResponse);
+        Self::checked(Self::bearer(body)?)
+    }
+
+    /// Read identity only from a configured provider. The host must refuse redirects.
+    pub fn with_user_info(
+        body: &[u8],
+        issuer: &str,
+        fetch: impl FnOnce(&str) -> Result<Vec<u8>, AuthError>,
+    ) -> Result<Self, AuthError> {
+        #[derive(Deserialize)]
+        struct Profile {
+            sub: String,
+            iss: Option<String>,
         }
-        let response: TokenFields =
-            serde_json::from_slice(body).map_err(|_| AuthError::InvalidTokenResponse)?;
-        let bearer = response.access_token.trim_end_matches('=');
-        if !response.token_type.eq_ignore_ascii_case("Bearer")
-            || bearer.is_empty()
-            || !bearer
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
-            || response
-                .refresh_token
-                .as_ref()
-                .is_some_and(String::is_empty)
-            || response.subject.is_empty()
-            || response.issuer.is_empty()
-            || contains_credential(
-                &response.issuer,
-                &response.subject,
-                &response.access_token,
-                response.refresh_token.as_deref(),
-            )
+        let mut reply = Self::bearer(body)?;
+        if !reply.issuer.is_empty() && reply.issuer != issuer {
+            return Err(AuthError::IssuerMismatch);
+        }
+        let profile: Profile = bounded(&fetch(&reply.access_token)?)?;
+        if profile.iss.as_deref().is_some_and(|iss| iss != issuer)
+            || !reply.subject.is_empty() && reply.subject != profile.sub
         {
             return Err(AuthError::InvalidTokenResponse);
         }
-        Ok(Self(response, None))
+        reply.subject = profile.sub;
+        reply.issuer = issuer.to_owned();
+        Self::checked(reply)
+    }
+
+    fn bearer(body: &[u8]) -> Result<TokenFields, AuthError> {
+        let reply: TokenFields = bounded(body)?;
+        let bearer = reply.access_token.trim_end_matches('=');
+        let ok = reply.token_type.eq_ignore_ascii_case("Bearer")
+            && !bearer.is_empty()
+            && bearer
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
+            && !reply.refresh_token.as_ref().is_some_and(String::is_empty);
+        ok.then_some(reply).ok_or(AuthError::InvalidTokenResponse)
+    }
+
+    fn checked(reply: TokenFields) -> Result<Self, AuthError> {
+        let ok = !reply.subject.is_empty()
+            && !reply.issuer.is_empty()
+            && !contains_credential(
+                &reply.issuer,
+                &reply.subject,
+                &reply.access_token,
+                reply.refresh_token.as_deref(),
+            );
+        ok.then_some(Self(reply, None))
+            .ok_or(AuthError::InvalidTokenResponse)
     }
 
     /// The access token's lifetime in seconds, as the provider gave it.
@@ -59,7 +85,7 @@ impl TokenResponse {
     /// This reply, whose answer arrived at `at` (since the Unix epoch) on the host's thread:
     /// the token's lifetime counts from then, not from when the controller reads it.
     pub fn received_at(self, at: Option<Duration>) -> Self {
-        Self(self.0, at)
+        Self(self.0, self.1.or(at))
     }
 
     /// The error of a token request answered `status`, with `body`: the provider's refusal
@@ -68,58 +94,46 @@ impl TokenResponse {
     /// (an array, a string, text, an object naming `error` twice) is the endpoint's, whatever
     /// it says.
     pub fn refusal(status: u16, body: &[u8]) -> AuthError {
-        let grant = body.len() <= BODY_LIMIT as usize
-            && serde_json::from_slice::<InvalidGrant>(body).is_ok();
-        match (status, grant) {
-            (400 | 401, true) => AuthError::InvalidGrant,
-            _ => AuthError::TokenHttp(status),
+        if matches!(status, 400 | 401)
+            && bounded::<Refusal>(body).is_ok_and(|r| r.error == "invalid_grant")
+        {
+            AuthError::InvalidGrant
+        } else {
+            AuthError::TokenHttp(status)
         }
     }
 }
 
-/// An OAuth error object whose one `error` member is the string `invalid_grant`; nothing
-/// else deserializes as one.
-struct InvalidGrant;
+/// Deserializes a JSON string borrowing directly from the input when unescaped.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct BorrowStr<'a>(#[serde(borrow)] pub Cow<'a, str>);
 
-impl<'de> Deserialize<'de> for InvalidGrant {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(InvalidGrant)
+impl AsRef<str> for BorrowStr<'_> {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
-impl<'de> Visitor<'de> for InvalidGrant {
-    type Value = InvalidGrant;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("an OAuth error object naming invalid_grant")
+fn bounded<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, AuthError> {
+    if body.len() > BODY_LIMIT as usize {
+        return Err(AuthError::InvalidTokenResponse);
     }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self, A::Error> {
-        let mut error = None;
-        while let Some(key) = fields.next_key::<String>()? {
-            if key != "error" {
-                fields.next_value::<serde_json::Value>()?;
-            } else if error.replace(fields.next_value::<String>()?).is_some() {
-                return Err(A::Error::custom("error named twice"));
-            }
-        }
-        match error.as_deref() {
-            Some("invalid_grant") => Ok(self),
-            _ => Err(A::Error::custom("not invalid_grant")),
-        }
-    }
+    serde_json::from_slice(body).map_err(|_| AuthError::InvalidTokenResponse)
 }
 
-pub(crate) fn contains_credential(
-    issuer: &str,
-    subject: &str,
-    access: &str,
-    refresh: Option<&str>,
-) -> bool {
-    let contains = |identity: &str| {
-        identity.contains(access) || refresh.is_some_and(|token| identity.contains(token))
-    };
-    contains(subject) || contains(issuer) || contains(&crate::account_key(issuer, subject))
+// Flattening requires an object and decodes every field. Only a well-formed
+// refusal with exactly one error may sign an account out.
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+    #[serde(flatten)]
+    _fields: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+pub(crate) fn contains_credential(iss: &str, sub: &str, acc: &str, refr: Option<&str>) -> bool {
+    let has = |id: &str| id.contains(acc) || refr.is_some_and(|t| id.contains(t));
+    has(sub) || has(iss) || has(std::str::from_utf8(&crate::account_key_hex(iss, sub)).unwrap())
 }
 
 /// A trusted transport posts a form containing the one-use code and its verifier.
@@ -160,9 +174,6 @@ impl TokenTransport for HttpsTokenTransport {
 }
 
 fn post(endpoint: &Url, form: &str, host: Option<&str>) -> Result<TokenResponse, AuthError> {
-    let tls = TlsConfig::builder()
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -170,7 +181,11 @@ fn post(endpoint: &Url, form: &str, host: Option<&str>) -> Result<TokenResponse,
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .max_response_header_size(16 * 1024)
-        .tls_config(tls)
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
         .new_agent();
     let mut request = agent

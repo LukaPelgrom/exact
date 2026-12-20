@@ -831,3 +831,17 @@ fn a_document_that_multiplies_is_refused_whatever_its_shape() {
     );
     refused(vec![("f.json".into(), json!({ "f": fam }).to_string())]);
 }
+
+#[test]
+fn borrowed_groups_and_aliases_keep_the_import_limit() {
+    use exact_forma::import::measure_work;
+    let tree = r##"{"p":{"x":{"$type":"color","$value":"#112233"},"y":{"$type":"color","$value":"{p.x}"}}}"##;
+    let files = [("t.json".into(), tree.into())];
+    let design = parse(EMPTY).unwrap();
+    let import = || dtcg::import(&files, "ds", &design);
+    let (accepted, spent) = measure_work(524, import);
+    assert_eq!(accepted.unwrap().counted.mapped, 2);
+    assert_eq!(spent, 524);
+    let refused = measure_work(523, import).0.unwrap_err();
+    assert!(refused.iter().any(|d| d.message.contains("523 steps")));
+}

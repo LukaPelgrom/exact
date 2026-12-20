@@ -1,54 +1,63 @@
-const firstHoverMount=!r._hover,hover=r._hover??={};
-if(firstHoverMount)addEventListener('pageshow',restoreHover);
+if(!r._hover)addEventListener('pageshow',restoreHover);
+const hover=r._hover??={active:new Map(),queue:new Map(),removed:[]};
 let retiredHover;
 function retireHover(node,owner){
-  if(hover.hot?.node===node)retiredHover={...hover.hot,owns:owner?.()};
+  const sample=hover.active.get(node);
+  if(sample)(retiredHover??=[]).push({...sample,owns:owner?.()});
 }
 function releaseHover(){
-  if(!retiredHover)return;
-  hover.removed=retiredHover;
-  retiredHover=hover.hot=null;
+  if(!retiredHover?.length)return;
+  /* Retirement visits parents first. Pointer leaves run inside out. */
+  for(const sample of retiredHover.reverse()){
+    hover.active.delete(sample.node);
+    hover.queue.delete(sample.node);
+    hover.removed.push(sample);
+  }
+  retiredHover=undefined;
   hoverFrame();
-}
-function hoverLive(sample){return sample&&!sample.node._retired&&r.contains(sample.node);}
-function hoverLeave(sample){
-  if(!sample.owns||sample.owns())sample.deliver({type:'pointerleave',target:sample.node,stopPropagation(){}});
 }
 function restoreHover(event){
   if(!event.persisted)return;
-  const sample=hover.removed||hover.hot;
   if(hover.pending!==undefined)cancelAnimationFrame(hover.pending);
-  hover.pending=undefined;
-  hover.latest=hover.exit=hover.removed=hover.hot=null;
-  if(sample&&r.isConnected)hoverLeave(sample);
+  flushHover(true);
 }
 function hoverFrame(){
-  if(hover.pending!==undefined)return;
-  hover.pending=requestAnimationFrame(()=>{
-    hover.pending=undefined;
-    if(!r.isConnected){hover.latest=hover.exit=hover.removed=hover.hot=null;return;}
-    const removed=hover.removed;
-    if(removed){
-      hover.removed=null;
-      hoverLeave(removed);
-    }else{
-      const last=hover.latest,exit=hover.exit;
-      hover.latest=hover.exit=null;
-      /* A parent leave or a new enter must not swallow the last hot target's leave. */
-      for(const sample of exit?.node===last?.node?[last]:[exit,last]){
-        if(!hoverLive(sample))continue;
-        const old=hover.hot;
-        hover.hot=sample.event.type==='pointerenter'?sample:null;
-        const result=sample.deliver(sample.event);
-        if(result==='CommitRefused'||result==='Dropped'||result==='OwnerGone')hover.hot=old;
+  hover.pending??=requestAnimationFrame(()=>flushHover(false));
+}
+function flushHover(reset){
+  const {active,queue,removed}=hover;
+  hover.pending=undefined;
+  if(reset||!r.isConnected){
+    queue.clear();
+    removed.push(...[...active.values()].reverse());
+    active.clear();
+  }
+  if(removed.length){
+    for(const {node,deliver,owns} of removed.splice(0)){
+      if(r.isConnected&&(!owns||owns()))deliver({type:'pointerleave',target:node,stopPropagation(){}});
+    }
+  }else{
+    const batch=[...queue.values()];
+    queue.clear();
+    for(const {node,deliver,event} of batch){
+      if(node._retired||!r.contains(node))continue;
+      const old=active.get(node);
+      if(event.type==='pointerenter')active.set(node,{node,deliver});
+      else active.delete(node);
+      const result=deliver(event);
+      if(result==='CommitRefused'||result==='Dropped'||result==='OwnerGone'){
+        if(old)active.set(node,old);
+        else active.delete(node);
       }
     }
-    if(hover.removed||hover.latest)hoverFrame();
-  });
+  }
+  if(removed.length||queue.size)hoverFrame();
 }
 function queueHover(node,deliver,event){
-  if(node._retired||!r.contains(node)||event.pointerType==='touch'&&(event.type!=='pointerleave'||hover.hot?.node!==node))return;
-  hover.latest={node,deliver,event};
-  if(event.type==='pointerleave'&&hover.hot?.node===node)hover.exit=hover.latest;
+  const {active,queue}=hover;
+  if(node._retired||!r.contains(node)||event.pointerType==='touch'&&(event.type!=='pointerleave'||!active.has(node)))return;
+  const enter=event.type==='pointerenter';
+  if(enter===active.has(node))return queue.delete(node);
+  queue.set(node,{node,deliver,event});
   hoverFrame();
 }

@@ -71,10 +71,11 @@ impl RawToken {
 /// Scan `src` completely into byte-contiguous [`RawToken`]s (`concat == src`).
 pub fn scan_raw(src: &str) -> Vec<RawToken> {
     let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 4 + 8);
+    let mut out = Vec::with_capacity(bytes.len() / 2 + 8);
     let mut pos = 0usize;
     let mut line = 1u32;
     let mut col = 1u32;
+    let mut last_sig_dot = false;
 
     if src.starts_with('\u{feff}') {
         let len = '\u{feff}'.len_utf8();
@@ -124,7 +125,11 @@ pub fn scan_raw(src: &str) -> Vec<RawToken> {
             pos += 2;
             col += 2;
             RawKind::Slashdash
-        } else if let Some(dashes) = vendor_attr_dashes(src, pos) {
+        } else if let Some(dashes) = (b == b'-'
+            && matches!(bytes.get(pos + 1), Some(b'-' | b'w' | b'a' | b'e')))
+        .then(|| vendor_attr_dashes(src, pos))
+        .flatten()
+        {
             pos += dashes;
             scan_ident_tail(bytes, &mut pos);
             col += (pos - start) as u32;
@@ -137,11 +142,7 @@ pub fn scan_raw(src: &str) -> Vec<RawToken> {
         } else if b.is_ascii_digit() {
             // A number right after `.` is a list index, digits only, so
             // `rows.1.0` is two indexes, not `rows` and the number `1.0`.
-            let index = out
-                .iter()
-                .rev()
-                .find(|t| !matches!(t.kind, RawKind::Whitespace | RawKind::Bom))
-                .is_some_and(|t| t.kind == RawKind::Punct && t.text(src) == ".");
+            let index = last_sig_dot;
             while pos < bytes.len() && bytes[pos].is_ascii_digit() {
                 pos += 1;
             }
@@ -247,6 +248,9 @@ pub fn scan_raw(src: &str) -> Vec<RawToken> {
             RawKind::Error
         };
 
+        if !matches!(kind, RawKind::Whitespace | RawKind::Bom) {
+            last_sig_dot = kind == RawKind::Punct && pos - start == 1 && bytes[start] == b'.';
+        }
         out.push(RawToken {
             kind,
             start: start as u32,
@@ -293,10 +297,7 @@ fn scan_ident_tail(bytes: &[u8], pos: &mut usize) {
     while *pos < bytes.len()
         && (bytes[*pos].is_ascii_alphanumeric()
             || bytes[*pos] == b'_'
-            || (bytes[*pos] == b'-'
-                && bytes
-                    .get(*pos + 1)
-                    .is_some_and(|n| (*n as char).is_ascii_alphabetic())))
+            || (bytes[*pos] == b'-' && bytes.get(*pos + 1).is_some_and(u8::is_ascii_alphabetic)))
     {
         *pos += 1;
     }

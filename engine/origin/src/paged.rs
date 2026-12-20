@@ -240,42 +240,10 @@ impl PageLoop {
 
 fn failure(served: &Served, reason: &str, what: &str) -> PortRefusal {
     PortRefusal {
-        code: FailureCode::Shape.name(),
+        code: Some(FailureCode::Shape.name()),
         message: format!("{}: {what}", served.source),
         reason: reason.into(),
     }
-}
-
-/// The reply's successful HTTP response, or the refusal the ordinary declared source
-/// gives any other outcome.
-fn response(served: &Served, reply: Reply) -> Result<exact_data_seam::Response, PortRefusal> {
-    let outcome = http(reply).map_err(|why| refusal(FailureCode::Error.name(), &why, ""))?;
-    match outcome {
-        Outcome::Response(response) if (200..300).contains(&response.status) => Ok(response),
-        outcome => Err(ordinary(served, outcome)),
-    }
-}
-
-/// The ordinary declared source's refusal of `outcome`: its data error, or the reply
-/// outside the declared shape.
-fn ordinary(served: &Served, outcome: Outcome) -> PortRefusal {
-    let plan = &served.decoding;
-    let fetch = &plan.fetches[served.row.0 as usize];
-    let decoded = exact_data_seam::decode_reply_of(plan, fetch, served.ty, &served.source, outcome);
-    decoded.map_or_else(
-        |why| match why {
-            exact_data_seam::DataError::Failed(code, message, reason) => PortRefusal {
-                code: code.name(),
-                message,
-                reason,
-            },
-            other => refusal(FailureCode::Error.name(), &format!("{other:?}"), ""),
-        },
-        |_| {
-            let message = format!("{}: the reply is outside the declared shape", served.source);
-            refusal(FailureCode::Shape.name(), &message, "")
-        },
-    )
 }
 
 /// One page's reply: its rows, converted, or why it is refused. The next page's place
@@ -287,7 +255,7 @@ fn page_rows(served: &mut Served, reply: Reply) -> Result<Vec<Row>, PortRefusal>
     if page.seed == PageSeed::RawFirstUrl && page.page == 1 {
         page.seen = HashSet::from([page.first.url.clone()]);
     }
-    let response = response(served, reply)?;
+    let response = served.response(reply)?;
     let slot = served.paging.as_ref().expect("a paged source");
     let (page, decode) = (slot.state(), slot.links.decode);
     let plan = &served.decoding;
@@ -314,7 +282,7 @@ fn page_rows(served: &mut Served, reply: Reply) -> Result<Vec<Row>, PortRefusal>
         Err(PageFailure::Rows(Some(why))) => return Err(served.field_refusal(why, "")),
         Err(PageFailure::Rows(None)) => {
             served.counts.reread += response.body.len() as u64;
-            return Err(ordinary(served, Outcome::Response(response)));
+            return Err(served.ordinary(Outcome::Response(response)));
         }
         Err(PageFailure::CursorShape(pointer, actual)) => {
             let what =
@@ -419,7 +387,6 @@ fn answer(
     result: Result<PageAck, PageRefused>,
     shape: (u32, &[RowField], bool),
 ) -> Result<OriginAnswer, &'static str> {
-    let value = |row: &Row| crate::row_value(shape, row);
     let page = slot.state();
     page.answered
         .set(result.as_ref().ok().map(|ack| ack.load_id));
@@ -452,7 +419,7 @@ fn answer(
             OriginAnswer::Paged {
                 head: runner_head(ack.head),
                 more: true,
-                rows: rows.iter().map(value).collect::<Result<_, _>>()?,
+                rows: row_values(shape, rows.iter())?,
             }
         }
         Ok(ack) if ack.load_id != FIRST_LOAD => OriginAnswer::Paged {
@@ -463,7 +430,7 @@ fn answer(
         Ok(ack) => OriginAnswer::Paged {
             head: runner_head(ack.head),
             more: !ack.final_page,
-            rows: rows.iter().map(value).collect::<Result<_, _>>()?,
+            rows: row_values(shape, rows.iter())?,
         },
         Err(PageRefused::Replace(ReplaceRefusal::Port(
             why @ (OriginRefusal::RecoveryRequired

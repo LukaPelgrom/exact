@@ -33,17 +33,7 @@ impl<H: OperationHost> McpSession<H> {
             Some(Value::String(hex)) => match CommitReceipt::from_hex(hex) {
                 Some(parsed) => Some(parsed),
                 None => {
-                    self.record_audit(
-                        op_name,
-                        "invoke",
-                        "invalid_receipt",
-                        false,
-                        None,
-                        0,
-                        0,
-                        0,
-                        None,
-                    );
+                    self.audit_invoke_fail(op_name, "invalid_receipt", None, 0);
                     return Ok((
                         json!({
                             "ok": false,
@@ -63,7 +53,7 @@ impl<H: OperationHost> McpSession<H> {
             }
         };
 
-        let (owned, named_args, handoff) = match self.operations.get(op_name) {
+        let (owned, handoff) = match self.operations.get(op_name) {
             None => {
                 return Ok((
                     json!({
@@ -77,26 +67,15 @@ impl<H: OperationHost> McpSession<H> {
             }
             Some(op) => match decode_args(op, op_args) {
                 Ok(v) => {
-                    let named: Vec<(String, OwnedValue)> = op
-                        .param_names
-                        .iter()
-                        .zip(&v)
-                        .map(|(n, arg)| (n.clone(), arg.to_owned_value()))
-                        .collect();
                     let url = materialize_handoff_url(op, &v);
-                    (v, named, url)
+                    (v, url)
                 }
                 Err(msg) => {
-                    self.record_audit(
+                    self.audit_invoke_fail(
                         op_name,
-                        "invoke",
                         "invalid_arguments",
-                        false,
                         receipt.map(hex_string),
                         0,
-                        0,
-                        0,
-                        None,
                     );
                     return Ok((
                         json!({
@@ -135,37 +114,42 @@ impl<H: OperationHost> McpSession<H> {
                     let read_count = eval.reads().count();
                     let mut committed_changes = Vec::new();
                     let mut verified_diffs = Vec::new();
-                    for change in eval.changes() {
-                        let key: Vec<OwnedValue> =
-                            change.key.iter().copied().map(to_owned_value).collect();
-                        let fields: Vec<(u32, OwnedValue)> = change
-                            .fields()
-                            .map(|(f, v)| (f, to_owned_value(v)))
-                            .collect();
-                        let diff_fields: Vec<VerifiedFieldDiff> = change
-                            .diffs(&snapshot)
-                            .map(|(field, before, after)| VerifiedFieldDiff {
-                                field,
-                                field_name: self
-                                    .field_names
-                                    .get(&(change.collection, field))
+                    if dry.verdict == Verdict::Changed {
+                        for change in eval.changes() {
+                            let key: Vec<OwnedValue> =
+                                change.key.iter().copied().map(to_owned_value).collect();
+                            let fields: Vec<(u32, OwnedValue)> = change
+                                .fields()
+                                .map(|(f, v)| (f, to_owned_value(v)))
+                                .collect();
+                            let diff_fields: Vec<VerifiedFieldDiff> = change
+                                .diffs(&snapshot)
+                                .map(|(field, before, after)| VerifiedFieldDiff {
+                                    field,
+                                    field_name: self
+                                        .field_names
+                                        .get(&(change.collection, field))
+                                        .cloned(),
+                                    before: before.map(to_owned_value),
+                                    after: to_owned_value(after),
+                                    redacted: self.is_redacted(change.collection, field),
+                                })
+                                .collect();
+                            verified_diffs.push(VerifiedDiff {
+                                collection: change.collection,
+                                collection_name: self
+                                    .collection_names
+                                    .get(&change.collection)
                                     .cloned(),
-                                before: before.map(to_owned_value),
-                                after: to_owned_value(after),
-                                redacted: self.is_redacted(change.collection, field),
-                            })
-                            .collect();
-                        verified_diffs.push(VerifiedDiff {
-                            collection: change.collection,
-                            collection_name: self.collection_names.get(&change.collection).cloned(),
-                            key: key.clone(),
-                            fields: diff_fields,
-                        });
-                        committed_changes.push(CommittedChange {
-                            collection: change.collection,
-                            key,
-                            fields,
-                        });
+                                key: key.clone(),
+                                fields: diff_fields,
+                            });
+                            committed_changes.push(CommittedChange {
+                                collection: change.collection,
+                                key,
+                                fields,
+                            });
+                        }
                     }
                     Ok(Ok((
                         dry,
@@ -195,17 +179,7 @@ impl<H: OperationHost> McpSession<H> {
             Ok(Err((denial, read_count))) => {
                 let op = self.operations.get(op_name);
                 let (code, detail) = denial_json(denial, op, self.commit_epoch);
-                self.record_audit(
-                    op_name,
-                    "invoke",
-                    code,
-                    false,
-                    receipt.map(hex_string),
-                    read_count,
-                    0,
-                    0,
-                    None,
-                );
+                self.audit_invoke_fail(op_name, code, receipt.map(hex_string), read_count);
                 Ok((
                     json!({
                         "ok": false,
@@ -247,6 +221,15 @@ impl<H: OperationHost> McpSession<H> {
                             ));
                         }
 
+                        let named_args: Vec<(String, OwnedValue)> = self
+                            .operations
+                            .get(op_name)
+                            .expect("checked above")
+                            .param_names
+                            .iter()
+                            .zip(&owned)
+                            .map(|(n, arg)| (n.clone(), arg.to_owned_value()))
+                            .collect();
                         let req = ApprovalRequest {
                             delegate_id: &self.delegate_id,
                             operation: op_name,
@@ -301,16 +284,11 @@ impl<H: OperationHost> McpSession<H> {
                         };
                         match post_approval {
                             Err(msg) => {
-                                self.record_audit(
+                                self.audit_invoke_fail(
                                     op_name,
-                                    "invoke",
                                     "read_error",
-                                    false,
                                     Some(hex),
                                     read_count,
-                                    0,
-                                    0,
-                                    None,
                                 );
                                 return Ok((
                                     json!({
@@ -338,17 +316,7 @@ impl<H: OperationHost> McpSession<H> {
                                     op,
                                     self.commit_epoch,
                                 );
-                                self.record_audit(
-                                    op_name,
-                                    "invoke",
-                                    code,
-                                    false,
-                                    Some(hex),
-                                    read_count,
-                                    0,
-                                    0,
-                                    None,
-                                );
+                                self.audit_invoke_fail(op_name, code, Some(hex), read_count);
                                 return Ok((
                                     json!({
                                         "ok": false,
@@ -458,17 +426,7 @@ impl<H: OperationHost> McpSession<H> {
                         Ok((Value::Object(body), false))
                     }
                     other => {
-                        self.record_audit(
-                            op_name,
-                            "invoke",
-                            verdict_str(other),
-                            false,
-                            Some(hex.clone()),
-                            read_count,
-                            0,
-                            0,
-                            None,
-                        );
+                        self.audit_invoke_fail(op_name, verdict_str(other), Some(hex), read_count);
                         Ok((
                             json!({
                                 "ok": false,
@@ -483,6 +441,18 @@ impl<H: OperationHost> McpSession<H> {
                 }
             }
         }
+    }
+
+    fn audit_invoke_fail(
+        &mut self,
+        op_name: &str,
+        outcome: &str,
+        receipt: Option<String>,
+        read_count: usize,
+    ) {
+        self.record_audit(
+            op_name, "invoke", outcome, false, receipt, read_count, 0, 0, None,
+        );
     }
 
     fn check_commit_budget(&self, changed_rows: usize, changed_fields: usize) -> Option<Value> {

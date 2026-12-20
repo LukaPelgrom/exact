@@ -1,8 +1,6 @@
 //! A refusal belongs to the recorded turn. An action keeps the evaluator's diagnostic,
 //! including the operand and byte offset when the fault came from its body.
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
+use alloc::{format, string::String};
 use exact_core_plan::{ActionError, ReadSite, Trap};
 use exact_plan::{ActionsId, Plan};
 
@@ -52,6 +50,9 @@ impl ActionRefusal {
             ActionError::Trap(trap) => trap.message(plan),
             ActionError::NonFiniteValue { name } | ActionError::NonFiniteDerive { name } => {
                 return format!("NonFiniteValue {{ name: {name:?} }}")
+            }
+            ActionError::MalformedStyle { binding } => {
+                return exact_core_plan::style_refusal(plan, *binding)
             }
             ActionError::SlotType { slot } => format!("the write to `{slot}` has the wrong type"),
             ActionError::ArgumentType { param, .. } => {
@@ -128,6 +129,7 @@ impl Reason {
                     ReadSite::Binding(_) => "binding.trap",
                 },
                 ActionError::Trap(_) => "action.trap",
+                ActionError::MalformedStyle { .. } => "binding.style",
                 ActionError::SlotType { .. } => "action.slot-type",
                 ActionError::NonFiniteValue { .. } => "action.non-finite-value",
                 ActionError::NonFiniteDerive { .. } => "action.non-finite-derive",

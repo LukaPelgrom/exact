@@ -190,7 +190,7 @@ internal fun resolveNativeBackdropPlan(
         }
         ancMatrices[i] = m.copy()
         if (p.isScrollable) {
-            m.preTranslate(-p.scrollX, -p.scrollY)
+            m.preTranslate(-p.scrollX, -scene.shownScrollY(p))
         }
     }
     val selfCol = scene.columnOf(node.id)
@@ -312,6 +312,7 @@ internal fun resolveNativeBackdropPlan(
         val a = alphas[i]
         val anc = scene.nodes[chain[i]]
         var bg = anc?.bgColor ?: 0
+        var gradient = if (EXACT_GRADIENTS_ENABLED && hasInvNode && anc != null) scene.gradients.backdrop(anc.id) else null
         var fullCoverage = true
         var leftDp = 0f
         var topDp = 0f
@@ -320,17 +321,19 @@ internal fun resolveNativeBackdropPlan(
         var radiiDp: FloatArray? = null
         var relMatrix: FloatArray? = null
 
-        if ((bg ushr 24) != 0 && anc != null) {
+        if (anc != null && ((bg ushr 24) != 0 || gradient != null)) {
             val pW = anc.shownWidth
             val pH = ancHeights[i]
             val mAnc = ancMatrices[i]
             if (pW <= 0f || pH <= 0f) {
                 bg = 0
+                gradient = null
             } else if (hasInvNode && mAnc != null) {
                 rel.setProduct(invNode, mAnc)
                 rel.mapRectBounds(0f, 0f, pW, pH, ancBounds)
                 if (ancBounds[2] <= 0f || ancBounds[0] >= nodeW || ancBounds[3] <= 0f || ancBounds[1] >= nodeH) {
                     bg = 0
+                    gradient = null
                 } else {
                     val maxR = min(pW, pH) * 0.5f
                     val rTL = anc.radiusTL.coerceIn(0f, maxR)
@@ -338,7 +341,8 @@ internal fun resolveNativeBackdropPlan(
                     val rBR = anc.radiusBR.coerceIn(0f, maxR)
                     val rBL = anc.radiusBL.coerceIn(0f, maxR)
                     val hasRadius = maxOf(rTL, rTR, rBR, rBL) > 0.01f
-                    fullCoverage = if (rel.invertTo(invRel)) {
+                    // A ramp needs the original box and matrix even when it fills the native view.
+                    fullCoverage = if (gradient == null && rel.invertTo(invRel)) {
                         var coversAll = true
                         for (cIdx in 0 until 4) {
                             val cx = if (cIdx == 1 || cIdx == 2) nodeW else 0f
@@ -367,7 +371,7 @@ internal fun resolveNativeBackdropPlan(
                     }
                     if (!fullCoverage) {
                         val axisAlignedPos = abs(rel.b) <= 1e-4f && abs(rel.c) <= 1e-4f && rel.a > 0f && rel.d > 0f
-                        if (axisAlignedPos) {
+                        if (axisAlignedPos && gradient == null) {
                             leftDp = rel.tx
                             topDp = rel.ty
                             rightDp = rel.tx + rel.a * pW
@@ -398,7 +402,7 @@ internal fun resolveNativeBackdropPlan(
         val opensGroup = rawLayers.isEmpty() || a < 0.999f
         if (!opensGroup) {
             ancGroupLayerIdx[i] = currentTranslucentGroupIdx
-            if ((bg ushr 24) != 0) {
+            if ((bg ushr 24) != 0 || gradient != null) {
                 val last = rawLayers[rawLayers.size - 1]
                 if (fullCoverage && last.fullCoverage && !last.isClear && last.groupChildren.isEmpty()) {
                     rawLayers[rawLayers.size - 1] = NativeViewProjection.BackdropLayer(
@@ -411,6 +415,7 @@ internal fun resolveNativeBackdropPlan(
                         NativeViewProjection.BackdropLayer(
                             alpha = 1f,
                             color = bg,
+                            gradient = gradient,
                             fullCoverage = fullCoverage,
                             leftDp = leftDp,
                             topDp = topDp,
@@ -429,6 +434,7 @@ internal fun resolveNativeBackdropPlan(
                 NativeViewProjection.BackdropLayer(
                     alpha = a,
                     color = bg,
+                    gradient = gradient,
                     fullCoverage = fullCoverage,
                     leftDp = leftDp,
                     topDp = topDp,
@@ -447,7 +453,7 @@ internal fun resolveNativeBackdropPlan(
             if (mAnc != null && anc.children.size > 1) {
                 val pathChildId = if (i == 0) node.id else chain[i - 1]
                 val childBase = mAnc.copy()
-                if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -anc.scrollY)
+                if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -scene.shownScrollY(anc))
                 scanSiblingsAt(
                     parentKey = anc.id,
                     siblings = anc.children,
@@ -490,7 +496,7 @@ internal fun resolveNativeBackdropPlan(
             if (anc.children.size <= 1) continue
             val pathChildId = if (i == 0) node.id else chain[i - 1]
             val childBase = ancMat.copy()
-            if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -anc.scrollY)
+            if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -scene.shownScrollY(anc))
             val cuts = finalCutouts ?: ArrayList<NativeViewProjection.BackdropLayer>(2)
             val canvasExcl = canvasPunchExclusions ?: ArrayList<NativeViewProjection.BackdropLayer>(2)
             val beforeCuts = cuts.size
@@ -522,7 +528,9 @@ internal fun resolveNativeBackdropPlan(
     var containerAlpha = 1f
     while (start < finalLayers.size) {
         val cur = finalLayers[start]
-        if ((cur.color ushr 24) == 0 && cur.groupChildren.isEmpty()) {
+        if ((cur.color ushr 24) == 0 && cur.groupChildren.isEmpty() &&
+            (!EXACT_GRADIENTS_ENABLED || cur.gradient == null)
+        ) {
             if (!cur.isClear) containerAlpha *= cur.alpha
             start++
         } else {
@@ -561,6 +569,7 @@ internal fun resolveNativeBackdropPlan(
         NativeViewProjection.BackdropLayer(
             alpha = firstAlpha,
             color = first.color,
+            gradient = if (EXACT_GRADIENTS_ENABLED) first.gradient else null,
             fullCoverage = first.fullCoverage,
             leftDp = first.leftDp,
             topDp = first.topDp,
@@ -591,7 +600,8 @@ internal fun layerHasClear(layer: NativeViewProjection.BackdropLayer): Boolean =
     layer.isClear || layer.groupChildren.any(::layerHasClear)
 
 private fun isOpaqueBackdropLayer(layer: NativeViewProjection.BackdropLayer): Boolean =
-    !layer.isClear && layer.groupChildren.isEmpty() && layer.alpha >= 0.999f && (layer.color ushr 24) == 255
+    !layer.isClear && layer.groupChildren.isEmpty() && layer.alpha >= 0.999f &&
+        ((layer.color ushr 24) == 255 || (EXACT_GRADIENTS_ENABLED && layer.gradient?.isOpaque == true))
 
 private fun layerEffectiveBounds(layer: NativeViewProjection.BackdropLayer, nodeW: Float, nodeH: Float, out: FloatArray) {
     val clip = layer.clipRectDp
@@ -745,12 +755,15 @@ private fun collectSubtreeBackdropShapes(
     val isVideoSurface = videoUnderlaysEnabled && n.kind == KIND_VIDEO
     val isLiveVideo = isVideoSurface && isVideoUnderlay(id)
     val emitClear = !opaqueOnly && (n.kind == KIND_NATIVE_VIEW || isLiveVideo)
+    val gradient = if (EXACT_GRADIENTS_ENABLED && !opaqueOnly && n.kind != KIND_NATIVE_VIEW && !isVideoSurface) {
+        scene.gradients.backdrop(id)
+    } else null
     val emitsFill = if (opaqueOnly) {
-        !isVideoSurface && bgAlpha == 255
+        !isVideoSurface && scene.hasOpaqueBackground(n, 255)
     } else {
         n.kind != KIND_NATIVE_VIEW && !isVideoSurface && bgAlpha != 0
     }
-    if ((emitClear || emitsFill) && n.shownWidth > 0f && effH > 0f) {
+    if ((emitClear || emitsFill || gradient != null) && n.shownWidth > 0f && effH > 0f) {
         val b = FloatArray(4)
         rel.mapRectBounds(0f, 0f, n.shownWidth, effH, b)
         val effL = if (clipped) max(b[0], clipL) else b[0]
@@ -765,7 +778,7 @@ private fun collectSubtreeBackdropShapes(
             val rBL = n.radiusBL.coerceIn(0f, maxR)
             val hasRadius = maxOf(rTL, rTR, rBR, rBL) > 0.01f
             val emitColor = if (opaqueOnly || emitClear) 0 else n.bgColor
-            val emitted = if (axisAlignedPos) {
+            val emitted = if (axisAlignedPos && gradient == null) {
                 val rawL = rel.tx
                 val rawT = rel.ty
                 val rawR = rel.tx + rel.a * n.shownWidth
@@ -806,6 +819,7 @@ private fun collectSubtreeBackdropShapes(
                 NativeViewProjection.BackdropLayer(
                     alpha = 1f,
                     color = emitColor,
+                    gradient = gradient,
                     fullCoverage = false,
                     leftDp = 0f,
                     topDp = 0f,
@@ -844,7 +858,7 @@ private fun collectSubtreeBackdropShapes(
             }
         }
         if (canDescend) {
-            if (n.isScrollable) mBox.preTranslate(-n.scrollX, -n.scrollY)
+            if (n.isScrollable) mBox.preTranslate(-n.scrollX, -scene.shownScrollY(n))
             for (cid in n.children) {
                 collectSubtreeBackdropShapes(
                     scene = scene,
@@ -875,7 +889,8 @@ private fun collectSubtreeBackdropShapes(
             out.addAll(target)
         } else if (target.size == 1 &&
             !target[0].isClear &&
-            target[0].groupChildren.isEmpty()
+            target[0].groupChildren.isEmpty() &&
+            (!EXACT_GRADIENTS_ENABLED || target[0].gradient == null)
         ) {
             val only = target[0]
             val modColor = modulateColorAlpha(only.color, selfAlpha)

@@ -6,6 +6,7 @@ use contract_syntax::{Attr, Expr, File, Node, Span, SyntaxError, TemplatePart};
 use css::Scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// Migrate retired syntax and scoped style values in one file.
 pub fn migrate_source(source: &str) -> Result<String, Vec<SyntaxError>> {
@@ -26,10 +27,99 @@ pub fn migrate_source(source: &str) -> Result<String, Vec<SyntaxError>> {
 }
 
 impl crate::CompileSession {
+    /// Locate child tasks that need a root timer. Resolve imports
+    /// against the proposed (path, original, migrated) edits for this walk only.
+    pub fn migration_task_warnings(
+        &mut self,
+        input: &Path,
+        edits: impl IntoIterator<Item = (PathBuf, String, String)>,
+    ) -> Vec<String> {
+        let input = crate::cx::contract_key(input);
+        let (root, selected) = if input.is_dir() {
+            (input, None)
+        } else {
+            let Ok(root) = crate::app_root(&input) else {
+                return Vec::new();
+            };
+            (root, Some(input))
+        };
+        let entry = root.join("app.contract");
+        let selected = selected.as_deref();
+        let entry = selected.filter(|_| !entry.exists()).unwrap_or(&entry);
+        self.with_cx(|cx| {
+            let mut originals = BTreeMap::new();
+            for (path, before, after) in edits {
+                let path = crate::cx::contract_key(&path);
+                if before != after {
+                    originals.insert(path.clone(), before);
+                }
+                cx.contract_overlays.insert(path, after.into());
+            }
+            let Ok(source) = crate::sources::read_entry_source(cx, &root, entry) else {
+                return Vec::new();
+            };
+            let Ok((file, sources)) = crate::sources::load_partial_in(
+                cx,
+                entry,
+                &source.text,
+                &root,
+                &mut Default::default(),
+            ) else {
+                return Vec::new();
+            };
+            let Some((app, children)) = file.components.split_first() else {
+                return Vec::new();
+            };
+            if children.iter().all(|c| c.tasks.is_empty()) {
+                return Vec::new();
+            }
+            // Use the inliner's placement decision, including regions around slot fills.
+            // Several refused uses still require just one edit per declaration.
+            let (expanded, errors) = contract_syntax::inline::expand_checked(&file, true);
+            let sites: BTreeSet<_> = errors
+                .iter()
+                .filter(|e| e.id == "syntax-child-request-place")
+                .map(|e| e.span)
+                .collect();
+            let misplaced: BTreeSet<_> = expanded
+                .instances
+                .iter()
+                .filter(|i| i.span.is_some_and(|span| sites.contains(&span)))
+                .map(|i| &i.component)
+                .collect();
+            let mut warnings = Vec::new();
+            for child in children.iter().filter(|c| misplaced.contains(&c.name)) {
+                for task in &child.tasks {
+                    let id = task.span.source_id as usize;
+                    let path = sources.path(task.span);
+                    if sources.origins[id] != crate::resolve::Origin::App
+                        || selected.is_some_and(|file| file != path)
+                    {
+                        continue;
+                    }
+                    let Ok(relative) = path.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let mut warning =
+                        task_warning(app.declared_name(), child.declared_name(), task);
+                    if let Some(before) = originals.get(path) {
+                        warning = original_location(before, &sources.texts[id], warning);
+                    }
+                    let file = relative.to_string_lossy().replace('\\', "/");
+                    warnings.push(format!(
+                        "{file}:{}: warning [{}] {}",
+                        warning.span, warning.id, warning.message
+                    ));
+                }
+            }
+            warnings
+        })
+    }
+
     /// Migrate one file in memory, resolving record shapes under this session's import policy.
     pub fn migrate_path_source(
         &mut self,
-        path: &std::path::Path,
+        path: &Path,
         source: &str,
     ) -> Result<String, Vec<SyntaxError>> {
         let mut after = migrate_source(source)?;
@@ -75,11 +165,25 @@ impl crate::CompileSession {
     }
 }
 
+fn task_warning(root: &str, child: &str, task: &contract_syntax::Task) -> SyntaxError {
+    let name = &task.name;
+    SyntaxError {
+        id: "syntax-child-request-place",
+        span: task.span,
+        message: format!(
+            "Move `task {name}`, its action and state from `{child}` to the root `{root}`. \
+             Gate it on the condition that shows `{child}` (`task {name} when visible:`). \
+             Combine visibility with any existing condition using `&&` and keep the key. \
+             Pass values and actions as props. Independent timers need separate state and a root task per instance."
+        ),
+    }
+}
+
 fn inline(migrated: &str) -> Result<Option<String>, SyntaxError> {
     let file = contract_syntax::parse_source_partial_raw(migrated, 0)
         .map_err(|mut p| p.errors.remove(0))?;
     for style in &file.styles {
-        for attr in style.attrs.iter().chain(&style.reduced_motion) {
+        for attr in style.attrs.iter().chain(&style.media) {
             if property_name(&attr.name).starts_with("--") {
                 return Err(manual(attr.span, "move the declaration from the reusable style to its owning element or app design"));
             }
@@ -131,7 +235,7 @@ fn original_location(before: &str, after: &str, mut error: SyntaxError) -> Synta
         let original = if indices.len() == 1 && candidates.clone().count() == 1 {
             candidates.next()
         } else if token.kind == RawKind::Ident
-            && spelling.starts_with("--")
+            && (spelling.starts_with("--") || spelling == "task")
             && candidates.clone().count() == indices.len()
         {
             indices

@@ -7,6 +7,6 @@ gate = true
 
 package = "exact-kernel-style"
 
-paths = ["kernel/style", "kernel/schema/build/schema_types.rs", "kernel/tables/schema.json", "kernel/tables/scale-measured.md"]
+paths = ["layout/api/tests/support/allocations.rs", "kernel/style", "kernel/schema/build/schema_types.rs", "kernel/tables/schema.json", "kernel/tables/scale-measured.md"]
 
 reason = "Taffy-free CSS style storage, value parsers, color roles/themes, metrics, base scale, and wire codecs generated from kernel/tables/schema.json."

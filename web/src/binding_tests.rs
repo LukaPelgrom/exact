@@ -158,6 +158,30 @@ for(n of [8,64]){{bindingCache.clear();regionCache.clear();covered=false;s0=0;vi
     }
 }
 #[test]
+fn viewport_rollback_leaves_list_captions_intact() {
+    let caption =
+        "const saved=snapshot();function cacheRefuse(){turn.error=error;}return verdict;}";
+    let source =
+        include_str!("../tests/route-loading/search/app.contract").replace("Pick", caption);
+    let (_temp, mut request) = crate::regressions_tests::fixture(&source);
+    for development in [false, true] {
+        request.development = development;
+        let site = crate::prepare(&request).unwrap();
+        let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+        assert!(html.contains(&format!(">{caption}<")));
+        let emitted = |code: &str| {
+            site.files
+                .values()
+                .any(|bytes| std::str::from_utf8(bytes).is_ok_and(|s| s.contains(code)))
+        };
+        assert!(emitted(&format!(r#"text:"{caption}""#)));
+        assert!(emitted("const saved=snapshot();viewportBegin();"));
+        assert!(emitted("function cacheRefuse(){viewportRollback();"));
+        assert!(emitted("turn.error=error;}viewportEnd();return verdict;}"));
+    }
+}
+
+#[test]
 fn cache_refusal_requires_one_rollback_anchor() {
     assert!(rollback("function putBack(saved){", false).is_ok());
     assert!(rollback("restore(saved);turn.error=error;", true).is_ok());
@@ -183,4 +207,159 @@ fn seeded_binding_hooks_require_each_anchor_once() {
             assert!(dom(&source.replace(from, &to), true, pins, true, placement).is_err());
         }
     }
+}
+
+#[test]
+fn scalar_handlers_check_the_division_once_before_writing() {
+    let (_dir, mut request) = crate::regressions_tests::fixture(
+        r#"component App:
+  state denom = 1
+  derive ratio = 10 / denom
+  derive label = ratio == 5 ? "five" : "other"
+  action zero:
+    denom = 0
+  view:
+    column:
+      button "Zero" press=zero
+      text label
+"#,
+    );
+    request.development = false;
+    let site = crate::prepare(&request).unwrap();
+    let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    assert_eq!(html.matches("10/v0").count(), 1, "{html}");
+}
+
+#[test]
+fn scroll_and_view_timeline_rows_print_as_css() {
+    let (_dir, mut req) = crate::regressions_tests::fixture(
+        r#"keyframes grow:
+  from scale=0.5
+  to scale=1
+
+component App:
+  view:
+    column timeline-scope="--feed":
+      scroll height=100 scroll-timeline-name="--feed":
+        view height=400 view-timeline="--card y 10% auto"
+      view animation="grow 1s linear both" animation-timeline="--feed" animation-range="0% 50%" width=10 height=10
+"#,
+    );
+    req.development = false;
+    let site = crate::prepare(&req).unwrap();
+    let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    assert!(!html.contains("<script"), "{html}");
+    for css in [
+        "timeline-scope:--feed;",
+        "scroll-timeline-name:--feed;",
+        "view-timeline-name:--card;",
+        "view-timeline-axis:y;",
+        "view-timeline-inset:10% auto;",
+        "animation-timeline:--feed;",
+        "animation-range:normal 50%;",
+    ] {
+        assert!(html.contains(css), "{css}: {html}");
+    }
+}
+
+#[test]
+fn named_clock_timelines_cannot_be_published_as_css() {
+    let (_dir, req) = crate::regressions_tests::fixture(
+        r#"timeline Pending
+component App:
+  view:
+    view animation-timeline=Pending
+"#,
+    );
+    let result = crate::build(&req);
+    assert_eq!(
+        result.verdict,
+        exact_op::Verdict::Findings,
+        "{:?}",
+        result.findings
+    );
+    let diagnostic = &result.findings[0];
+    assert_eq!(diagnostic.id, "web.static-required");
+    assert!(
+        diagnostic.message.contains("-exact-clock(Pending)"),
+        "{diagnostic:?}"
+    );
+    assert!(!req.out.exists());
+}
+
+#[test]
+fn a_scroll_timeline_range_can_change_without_changing_the_animation() {
+    let (_dir, mut req) = crate::regressions_tests::fixture(
+        r#"keyframes grow:
+  from scale=0.5
+  to scale=1
+component App:
+  state short = true
+  action toggle:
+    short = !short
+  view:
+    scroll height=100:
+      button "Toggle" press=toggle
+      view height=400 animation="grow 1s linear both" animation-timeline="scroll()" animation-range=(short ? "0% 50%" : "0% 100%")
+"#,
+    );
+    req.development = false;
+    let site = crate::prepare(&req).unwrap();
+    let html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    assert!(html.contains("animation-range:normal 50%;"), "{html}");
+    assert!(html.contains("animation-range:normal;"), "{html}");
+}
+
+#[test]
+fn a_routed_link_takes_a_live_authored_colour() {
+    let app = r##"theme:
+  ink="#771177"
+routes nav:
+  home "/"
+    about "/about"
+component App:
+  state c = "#ff0000"
+  action follow(u: string):
+    nav = go(nav, u)
+    c = "#0000ff"
+  view:
+"##;
+    let root = r#"    link navigationKey=top(nav).id.toString() navigate=follow href=path("about") color=c:
+      text "About"
+"#;
+    let nested = r#"    column color="ink" navigationKey=top(nav).id.toString() navigate=follow:
+      link href=path("about") color=c:
+        text "About"
+      link href=path("about") color=c:
+        text "About" color-scheme="dark"
+"#;
+    let html = crate::expr_tests::build(&format!("{app}{nested}")).unwrap();
+    let (snapshot, _) = html.rsplit_once("<script>").unwrap();
+    assert!(snapshot.contains("color:#ff0000ff;"), "{snapshot}");
+
+    let view = |body: &str| {
+        let compiled = contract::compile(&format!("{app}{body}")).unwrap();
+        crate::resource::children(&Plan::new(&compiled), None, None, &mut Default::default())
+            .unwrap()
+    };
+    let root = view(root);
+    let nested = view(nested);
+    let probe = format!(
+        r#"import assert from 'node:assert/strict';
+const k = '';
+const links = s0 => [({root})[0], ...({nested})[0].children];
+for (const colour of ['#ff0000', '#0000FF']) {{
+  const rows = links(colour);
+  for (const link of rows) assert(link.attrs.style.includes('color:' + colour + ';'));
+  assert(rows[2].attrs.style.includes('--exact-mode-c:initial;'));
+}}
+assert.throws(() => links('blue'), /Expected #RRGGBB/);
+"#
+    );
+    let output = crate::tests::bun::run(&probe);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

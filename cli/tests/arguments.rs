@@ -42,6 +42,78 @@ fn a_value_bearing_argument_refuses_a_declared_option_as_its_value() {
 }
 
 #[test]
+fn an_option_from_another_verb_can_be_literal_text() {
+    let args = ["type", "title", "--text", "--device=demo"].map(String::from);
+    let (_, request) =
+        exact_cli::parse::parse(&exact_cli::grammar(), &args, std::path::Path::new(".")).unwrap();
+    assert_eq!(request.string("text"), Some("--device=demo"));
+    assert_eq!(request.argv.last().unwrap(), "--device=[redacted]");
+
+    let refusal = exact(&[
+        "wait",
+        "list",
+        "--shows",
+        "Ideas",
+        "--within",
+        "--device=demo",
+        "--json",
+    ]);
+    assert_eq!(refusal["findings"][0]["id"], "cli.argument-malformed");
+    assert!(!refusal.to_string().contains("demo"));
+}
+
+#[test]
+fn signing_values_reach_the_handler_but_stay_out_of_public_output() {
+    let args = [
+        "build",
+        "ios",
+        "--device",
+        "private-phone",
+        "--sign-identity=private=identity",
+        "--provisioning-profile",
+        "private profile",
+        "--json",
+    ]
+    .map(String::from);
+    let (_, request) =
+        exact_cli::parse::parse(&exact_cli::grammar(), &args, std::path::Path::new(".")).unwrap();
+    assert_eq!(request.string("device"), Some("private-phone"));
+    assert_eq!(request.string("sign-identity"), Some("private=identity"));
+    assert_eq!(
+        request.string("provisioning-profile"),
+        Some("private profile")
+    );
+    assert!(request.flag("json"));
+    assert!(!request.input().to_string().contains("private"));
+    assert!(!request.argv.join(" ").contains("private"));
+
+    for flags in [
+        &["build", "ios", "--device", "--sign-identity=private"][..],
+        &["build", "ios", "--device=other", "--device", "private"],
+        &["version", "extra", "--device", "private"],
+    ] {
+        let mut args = flags.to_vec();
+        args.push("--json");
+        let refusal = exact(&args);
+        assert_eq!(refusal["exit_code"], 2);
+        assert!(!refusal.to_string().contains("private"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_device_value_stays_private_in_the_encoding_refusal() {
+    use std::os::unix::ffi::OsStringExt;
+    let device = std::ffi::OsString::from_vec(b"private-\xff".to_vec());
+    let args = ["build".into(), "ios".into(), "--device".into(), device];
+    let refusal = exact_cli::run_os(&args, std::path::Path::new("."));
+    assert_eq!(refusal.findings[0].id, "cli.argument-encoding");
+    assert!(!serde_json::to_string(&refusal)
+        .unwrap()
+        .contains("private-"));
+}
+
+#[test]
 fn an_integer_outside_its_range_is_refused_by_name() {
     let malformed = "cli.argument-malformed".to_string();
     let cases: &[(&[&str], &str)] = &[

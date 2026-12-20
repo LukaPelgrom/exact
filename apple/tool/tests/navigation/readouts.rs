@@ -34,6 +34,7 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
         &strings(&["--sdk", "iphonesimulator", "--show-sdk-path"]),
     )?;
     let r = root();
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let files = [
         r.join("apple/swift/ApplierApply.swift"),
         r.join("apple/swift/Chrome.swift"),
@@ -61,7 +62,6 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
         "STATUS_ANNOUNCEMENTS",
         "STATUS_OBSERVATION",
     ];
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let bin = tmp.path().join("readout_applier");
     let bin_hidden = tmp.path().join("readout_applier_hidden");
     let bin_status = tmp.path().join("readout_applier_status");
@@ -94,9 +94,9 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
             "drop-replacement-reproject",
             0,
             0,
-            "var itemRoutes = removedChromeItemRoutes.union(readoutRoutes)",
-            "var itemRoutes = removedChromeItemRoutes",
-            "in-place readout view replacement did not re-project bar item",
+            "itemRoutes.formUnion(readoutRoutes)",
+            "_ = readoutRoutes",
+            "recreated readout did not update the bar item",
         ),
         (
             "keep-readout-hidden",
@@ -142,9 +142,57 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
             "prune-skips-readout-release",
             1,
             0,
-            "if trackReadouts, !keep {",
-            "if false && trackReadouts, !keep {",
+            "if trackReadouts, item.customView != nil {",
+            "if false && trackReadouts, item.customView != nil {",
             "controller pruning must remount surviving readout into headerView at its scene frame",
+        ),
+        (
+            "notify-during-search-restore",
+            1,
+            0,
+            "if let nav, cache.restoredBars?.insert(nav) != nil { return }",
+            "",
+            "search restoration must notify once after layout",
+        ),
+        (
+            "drop-restored-bars",
+            0,
+            0,
+            "for nav in bars ?? [] { refreshChromeTitles(nil, restored: nav) }",
+            "_ = bars",
+            "search restoration must notify once after layout",
+        ),
+        (
+            "keep-stale-readout",
+            1,
+            0,
+            "chromeReadoutRoute(ui, id, scene) == row.route",
+            "true",
+            "inactive bar kept the view after a role change",
+        ),
+        (
+            "keep-retired-view",
+            1,
+            0,
+            "ui.views[id] === item.customView && ",
+            "",
+            "inactive bar kept the view after a view replacement",
+        ),
+        (
+            "leave-retired-item",
+            1,
+            0,
+            "bar.rightBarButtonItems = remaining(right)",
+            "_ = right",
+            "inactive bar kept an empty item after a role change",
+        ),
+        (
+            "share-transferred-view",
+            1,
+            0,
+            "(cache.itemsByNode[id] as? ProjectedBarButton)?.detachReadout()",
+            "",
+            "previous controller still owns the transferred view",
         ),
         (
             "hide-custom-view",
@@ -156,11 +204,11 @@ fn readout_applier_lifecycle_and_refuses_seeds() -> Result<()> {
         ),
         (
             "drop-node-removal-route",
+            1,
             0,
-            0,
-            "|| (trackReadouts && r.table == SceneTable.node.rawValue)",
-            "|| false",
-            "node-only removal left stale readout in navigation bar",
+            "r.table == SceneTable.node.rawValue || ",
+            "",
+            "node-only removal missed the readout route",
         ),
         (
             "pool-bar-readout",

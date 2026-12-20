@@ -454,8 +454,7 @@ impl ActorDoor {
         }
         if matches!(life, OwnerLife::Inactive | OwnerLife::Retired) {
             s.owner_life = life;
-            s.queued.clear();
-            s.queued_bytes = 0;
+            clear_queued(s);
             if !s.grant_cancelled {
                 s.grant_cancelled = true;
                 s.cancelled_grants
@@ -465,15 +464,13 @@ impl ActorDoor {
         }
         if matches!(life, OwnerLife::Active | OwnerLife::HiddenKept) {
             if self.retired {
-                s.queued.clear();
-                s.queued_bytes = 0;
+                clear_queued(s);
                 return Err(ActorError::RetiredCarrier {
                     carrier_generation: self.carrier_generation,
                 });
             }
             if s.grant.account_partition_epoch != self.account_partition_epoch {
-                s.queued.clear();
-                s.queued_bytes = 0;
+                clear_queued(s);
                 return Err(ActorError::StaleAccountEpoch {
                     expected: self.account_partition_epoch,
                     got: s.grant.account_partition_epoch,
@@ -560,8 +557,7 @@ impl ActorDoor {
         s.last_seq = 0;
         s.remaining_items = initial_items;
         s.remaining_bytes = initial_bytes;
-        s.queued.clear();
-        s.queued_bytes = 0;
+        clear_queued(s);
         Ok(())
     }
 
@@ -591,21 +587,19 @@ impl ActorDoor {
             return Err(ActorError::InvalidTransition("retired owner cannot revive"));
         }
         if self.retired {
-            s.queued.clear();
-            s.queued_bytes = 0;
+            clear_queued(s);
             return Err(ActorError::RetiredCarrier {
                 carrier_generation: self.carrier_generation,
             });
         }
         if s.grant.account_partition_epoch != self.account_partition_epoch {
-            s.queued.clear();
-            s.queued_bytes = 0;
+            clear_queued(s);
             return Err(ActorError::StaleAccountEpoch {
                 expected: self.account_partition_epoch,
                 got: s.grant.account_partition_epoch,
             });
         }
-        let mut delivered = Vec::new();
+        let mut delivered = Vec::with_capacity(s.queued.len());
         while let Some(front) = s.queued.front() {
             if let Err(err) = deliver(front) {
                 s.owner_life = OwnerLife::HiddenPaused;
@@ -621,6 +615,7 @@ impl ActorDoor {
             s.committed_deltas += 1;
             delivered.push(delta);
         }
+        clear_queued(s);
         s.owner_life = target_life;
         Ok(ResumeOutcome {
             delivered,
@@ -639,8 +634,7 @@ impl ActorDoor {
                 self.account_partition_epoch = next;
                 for s in self.streams.values_mut() {
                     if s.grant.account_partition_epoch != self.account_partition_epoch {
-                        s.queued.clear();
-                        s.queued_bytes = 0;
+                        clear_queued(s);
                     }
                 }
             }
@@ -648,8 +642,7 @@ impl ActorDoor {
                 // Epoch reached u64::MAX: permanently fence all existing streams and drop queued frames.
                 for s in self.streams.values_mut() {
                     s.grant_cancelled = true;
-                    s.queued.clear();
-                    s.queued_bytes = 0;
+                    clear_queued(s);
                 }
             }
         }
@@ -661,8 +654,7 @@ impl ActorDoor {
     pub fn retire_carrier(&mut self) -> Vec<u64> {
         self.retired = true;
         for s in self.streams.values_mut() {
-            s.queued.clear();
-            s.queued_bytes = 0;
+            clear_queued(s);
         }
         std::mem::take(&mut self.open_handles)
     }
@@ -774,8 +766,8 @@ impl ActorDoor {
                 remaining_bytes: stream.remaining_bytes,
             });
         }
-        if !self.ordering_cursors.contains_key(&delta.ordering_key)
-            && self.ordering_cursors.len() >= self.max_ordering_cursors
+        if self.ordering_cursors.len() >= self.max_ordering_cursors
+            && !self.ordering_cursors.contains_key(&delta.ordering_key)
         {
             return Err(ActorError::BudgetExceeded {
                 field: "max_ordering_cursors",
@@ -791,8 +783,12 @@ impl ActorDoor {
             stream.remaining_items -= 1;
             stream.remaining_bytes -= frame_bytes;
             stream.last_seq = delta.seq;
-            self.ordering_cursors
-                .insert(delta.ordering_key.clone(), delta.seq);
+            if let Some(cursor) = self.ordering_cursors.get_mut(&delta.ordering_key) {
+                *cursor = delta.seq;
+            } else {
+                self.ordering_cursors
+                    .insert(delta.ordering_key.clone(), delta.seq);
+            }
             stream.queued_bytes = stream.queued_bytes.saturating_add(frame_bytes);
             stream.queued.push_back(delta);
             return Ok(DeliveryVerdict::HeldPaused);
@@ -810,8 +806,11 @@ impl ActorDoor {
         stream.remaining_items -= 1;
         stream.remaining_bytes -= frame_bytes;
         stream.last_seq = delta.seq;
-        self.ordering_cursors
-            .insert(delta.ordering_key.clone(), delta.seq);
+        if let Some(cursor) = self.ordering_cursors.get_mut(&delta.ordering_key) {
+            *cursor = delta.seq;
+        } else {
+            self.ordering_cursors.insert(delta.ordering_key, delta.seq);
+        }
         stream.committed_deltas += 1;
         Ok(DeliveryVerdict::Accepted { lookups })
     }
@@ -840,4 +839,12 @@ impl ActorDoor {
         }
         Ok(())
     }
+}
+
+fn clear_queued(s: &mut StreamState) {
+    s.queued.clear();
+    if s.queued.capacity() > 16 {
+        s.queued.shrink_to_fit();
+    }
+    s.queued_bytes = 0;
 }

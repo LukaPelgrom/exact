@@ -91,6 +91,8 @@ pub enum Payload {
     Script(Vec<u8>),
     #[cfg(feature = "script")]
     Documents(Box<documents::Binding>, Vec<u8>),
+    #[cfg(feature = "script")]
+    DeviceScript(Vec<u8>, Vec<u8>),
     Device(Vec<u8>),
     #[cfg(feature = "account")]
     Account(Box<account::Account>),
@@ -118,6 +120,8 @@ pub enum Provider {
     TimedQueries,
     #[cfg(feature = "account")]
     Account,
+    #[cfg(all(feature = "account", feature = "script"))]
+    AccountScript,
     #[cfg(feature = "account")]
     AccountCommands,
     #[cfg(feature = "script")]
@@ -131,6 +135,8 @@ pub enum Provider {
     Commands,
     World(World),
     Origin,
+    #[cfg(feature = "script")]
+    OriginScript,
     OriginCommands,
     Motion,
     MotionWindow(MotionWindow),
@@ -171,8 +177,9 @@ fn command_control(name: &str) -> bool {
 fn interactions(plan: &Plan, drawing: bool) -> Interactions {
     use PropId::*;
     let mut motion = false;
-    let mut collection_commands = false;
-    let other_commands = exact_core_link::plan_uses_open_window(plan) || reads_page(plan);
+    let commands = presenter::commands(plan);
+    let mut collection_commands = commands.editor;
+    let other_commands = commands.open_window || reads_page(plan);
     for b in plan.bindings.iter().filter(|b| b.kind == BindingKind::Prop) {
         match PropId::from_wire(b.id) {
             Some(Dataset) => motion |= exact_core_link::literal_gesture(plan, &b).is_some(),
@@ -204,7 +211,8 @@ fn interactions(plan: &Plan, drawing: bool) -> Interactions {
     }
 }
 
-pub use presenter::{DataWindow, MotionWindow};
+use presenter::package_protocol;
+pub use presenter::{field_groups, DataWindow, MotionWindow};
 mod presenter;
 
 #[derive(Deserialize)]
@@ -282,12 +290,9 @@ fn describe_inner(
         local = Some(Binding { version, url, rows });
     }
     let mut vectors = std::collections::BTreeMap::new();
-    if plan
-        .nodes
-        .iter()
-        .any(|n| n.node_type == NodeType::Svg as u8)
-    {
-        let (records, errors) = exact_vector::lower::lower_plan(plan, None);
+    if exact_core_link::plan_uses_vectors(plan) {
+        let (records, errors) =
+            exact_vector::lower::lower_catalogue(plan, None, exact_vector::Catalogue::Desktop);
         if let Some(error) = errors.first() {
             return Err(format!(
                 "SVG site {}: {}. {}",
@@ -1350,6 +1355,8 @@ impl Binding {
 struct Header<A = App> {
     schema: Option<String>,
     protocol: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    field_groups: bool,
     app: A,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<(String, usize)>,
@@ -1358,21 +1365,13 @@ struct Header<A = App> {
     photos: Vec<(String, usize)>,
 }
 
-fn package_protocol(app: &App, plan: &Plan) -> String {
-    let provider = app.provider(plan);
-    let mut protocol = provider.protocol();
-    if provider.collection() && origin::field_actions(plan) {
-        protocol.push_str("-fields");
-    }
-    protocol
-}
-
 pub fn encode(app: &App, plan: &Plan) -> Result<Vec<u8>, String> {
     let mut body = vec![0; 32];
     serde_json::to_writer(
         &mut body,
         &Header {
             protocol: package_protocol(app, plan),
+            field_groups: field_groups(plan),
             schema: app
                 .regions
                 .map(|p| p.digest().to_string())
@@ -1418,6 +1417,8 @@ pub fn encode(app: &App, plan: &Plan) -> Result<Vec<u8>, String> {
         }
         #[cfg(feature = "queries")]
         Some(Payload::Queries(r)) => live::encode(&mut body, r, plan)?,
+        #[cfg(feature = "script")]
+        Some(Payload::DeviceScript(bytes, code)) => script::pack(&mut body, bytes, code),
         Some(Payload::Device(bytes)) => body.extend_from_slice(bytes),
         #[cfg(feature = "account")]
         Some(Payload::Account(account)) => account.encode(&mut body)?,
@@ -1486,6 +1487,7 @@ fn validate_header<const MOTION: bool, const DATA: bool>(
     p: &Plan,
 ) -> Result<App, String> {
     if header.protocol != package_protocol(&header.app, p)
+        || header.field_groups != field_groups(p)
         || header.schema != header.app.binding.as_ref().map(Binding::fingerprint)
     {
         return Err("incompatible Linux application".into());

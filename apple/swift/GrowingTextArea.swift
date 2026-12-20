@@ -1,7 +1,6 @@
 import UIKit
 
-@MainActor
-final class GrowingTextArea: SceneTextArea {
+class GrowingTextArea: SceneTextArea {
   #if TYPOGRAPHY
     private struct Line: Equatable {
       let font: UIFont
@@ -26,32 +25,24 @@ final class GrowingTextArea: SceneTextArea {
       }
       if line != next {
         line = next
-        applyLineMetrics()
-        stylePlaceholder()
+        applyEditorLineMetrics(self, font, next?.height)
+        let value = placeholderLabel.text ?? ""
+        if next == nil { placeholderLabel.attributedText = nil }
+        textInputSetPlaceholder(value, colour: placeholderLabel.textColor)
       }
     }
 
     override var text: String! {
-      didSet { if line != nil && markedTextRange == nil { applyLineMetrics() } }
+      didSet {
+        if let line, let font, markedTextRange == nil {
+          applyEditorLineMetrics(self, font, line.height)
+        }
+      }
     }
 
     override func textInputSetPlaceholder(_ value: String, colour: UIColor?) {
       super.textInputSetPlaceholder(value, colour: colour)
-      if line != nil { stylePlaceholder() }
-    }
-
-    private func applyLineMetrics() {
-      guard let font else { return }
-      applyEditorLineMetrics(self, font, line?.height)
-    }
-
-    private func stylePlaceholder() {
-      let value = placeholderLabel.text ?? ""
-      guard let line else {
-        placeholderLabel.attributedText = nil
-        placeholderLabel.text = value
-        return
-      }
+      guard let line else { return }
       placeholderLabel.attributedText = NSAttributedString(
         string: value, attributes: lineAttributes(line.font, line.height, line.alignment))
     }
@@ -61,14 +52,10 @@ final class GrowingTextArea: SceneTextArea {
     super.layoutSubviews()
     let hints: ExactSceneFieldHints? = textInputHost?.snapshot?.row(
       UInt32(clamping: tag), .fieldhints)
-    guard hints?.content_sizing == 1 else {
-      if !isScrollEnabled { isScrollEnabled = true }
-      return
-    }
-    let tolerance = 1 / max(1, traitCollection.displayScale)
     // A non-scrolling UITextView can retain its old contentSize after an assignment.
-    let fitted = sizeThatFits(CGSize(width: bounds.width, height: .greatestFiniteMagnitude))
-    let scroll = fitted.height - bounds.height > tolerance
+    let limit = CGSize(width: bounds.width, height: .greatestFiniteMagnitude)
+    let pixel = 1 / max(1, traitCollection.displayScale)
+    let scroll = hints?.content_sizing != 1 || sizeThatFits(limit).height - bounds.height > pixel
     if isScrollEnabled != scroll { isScrollEnabled = scroll }
     if !scroll && contentOffset != .zero { contentOffset = .zero }
   }

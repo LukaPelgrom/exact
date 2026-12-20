@@ -776,3 +776,78 @@ fn a_staged_refusal_pair_beside_the_journal_fails_the_layout_bound() {
     assert_eq!(size_of::<Staged>(), size_of::<Unstamped>());
     assert!(size_of::<Seeded>() > size_of::<Unstamped>());
 }
+
+#[test]
+fn window_diff_reuses_only_equal_rows_with_the_same_key() {
+    let state = admitted_over(
+        shape(8),
+        vec![row("a", "a"), row("b", "b"), row("c", "c")],
+        &[],
+    );
+    let incoming = [row("b", "b"), row("c", "edited"), row("d", "new")];
+    let diffed = state.based(head(1), &incoming);
+    assert_eq!(diffed.rows, incoming);
+    assert!(same(&diffed.rows[0], &state.base.rows[1]));
+    assert!(same(&diffed.rows[1], &incoming[1]));
+    assert!(same(&diffed.rows[2], &incoming[2]));
+
+    let numbered = |id| Value::record(vec![Value::Number(id), Value::str("title")]);
+    let state = admitted_over(shape(8), vec![numbered(1.), numbered(2.)], &[]);
+    let diffed = state.based(head(1), &[numbered(2.), numbered(3.)]);
+    assert!(same(&diffed.rows[0], &state.base.rows[1]));
+    assert_eq!(diffed.rows[1], numbered(3.));
+}
+
+#[test]
+fn refolding_reuses_the_rows_and_an_unchanged_frontier() {
+    let rows = (0..8).map(|i| row(&i.to_string(), "base")).collect();
+    let mut state = admitted_over(shape(8), rows, &[]);
+    let before = state.presented.rows.as_ptr();
+    let frontier = state.presented.end().unwrap().as_ptr();
+    state.base.rows[0] = row("0", "updated");
+    state.refold();
+    assert_eq!(state.presented.rows, state.base.rows);
+    assert_eq!(state.presented.rows.as_ptr(), before);
+    assert_eq!(state.presented.end().unwrap().as_ptr(), frontier);
+}
+
+#[test]
+fn served_pages_keep_composite_keys_in_place_as_the_index_grows() {
+    use crate::{OriginAnswer, PageLinks, WindowLinks};
+    use exact_plan::collection::{ServedPart, SERVED, SERVED_ORDER};
+    use exact_plan::{FetchesId, FieldsId};
+
+    let mut state = admitted_over(shape(64), vec![], &[])
+        .with_window_links(Some(&WindowLinks::EXTENDED))
+        .with_paging(Some(&PageLinks::PAGED));
+    state.declaration.authority = SERVED;
+    state.declaration.order = vec![SERVED_ORDER];
+    state.declaration.served = Some(ServedPart {
+        source: FetchesId(0),
+        second_key: Some(FieldsId(1)),
+        field_pointers: vec![],
+    });
+    state.apply_answer_pure(OriginAnswer::Opened(Ok(head(0))), false);
+    state.apply_answer_pure(
+        OriginAnswer::Window {
+            read: 1,
+            rows: Ok((head(0), vec![])),
+        },
+        false,
+    );
+
+    let rows = |body| {
+        (0..64)
+            .map(|i| note("feed", &i.to_string(), body))
+            .collect::<Vec<_>>()
+    };
+    let page = |seq, rows| OriginAnswer::Paged {
+        head: head(seq),
+        rows,
+        more: true,
+    };
+    state.apply_answer_pure(page(1, rows("first")), true);
+    let expected = rows("latest");
+    state.apply_answer_pure(page(2, expected.iter().rev().cloned().collect()), true);
+    assert_eq!(state.presented.rows, expected);
+}

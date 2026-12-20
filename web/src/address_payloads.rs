@@ -1,8 +1,8 @@
 //! Values supplied by the browser in addition to a handler's authored arguments.
 use super::Graph;
 use crate::{
-    bindings::containing_node,
     events::{self, Carried, Disposition},
+    mode::dom_parent,
     plan::Plan,
     projection::props,
     routes::split::literal_value,
@@ -22,7 +22,7 @@ fn parameter(plan: &exact_plan::Plan, handler: &HandlersRow, offset: usize) -> O
 fn path<'p>(plan: &'p Plan, target: NodesId) -> impl Iterator<Item = NodesId> + 'p {
     std::iter::successors(Some(target), |&site| {
         let node = plan.node(site);
-        containing_node(plan, node.parent, node.arm)
+        dom_parent(plan, node.parent, node.arm)
     })
 }
 
@@ -183,7 +183,7 @@ fn connect(
     parameter: Parameter,
 ) -> Result<(), String> {
     let node = plan.node(site);
-    let scope = graph.site_scope(plan, node.parent, node.arm);
+    let scope = graph.scope(node.arm);
     let value = graph.code(plan, code, 0, scope, None)?;
     graph.edge(value, graph.actions[parameter.0].params + parameter.1);
     Ok(())
@@ -247,7 +247,8 @@ pub(super) fn attach(graph: &mut Graph, plan: &Plan) -> Result<(), String> {
                 | Carried::Mouse
                 | Carried::Focus
                 | Carried::Toggle
-                | Carried::Message => {}
+                | Carried::Message
+                | Carried::Drag => {}
             }
         }
     }

@@ -610,6 +610,31 @@ fn door_enforces_path_url_scopes_activation_foreground_sync_main_and_ranges() {
 }
 
 #[test]
+fn lossless_retry_borrows_the_same_payloads_across_a_wrapped_batch() {
+    let mut stream = LosslessStream::new(8);
+    let mut payloads = Vec::new();
+    for i in 0..12 {
+        if i == 8 {
+            assert_eq!(stream.drain_batch(4, |_| Ok(())).unwrap(), 4);
+        }
+        let item = i.to_string();
+        payloads.push(item.as_ptr());
+        stream.push(item).unwrap();
+    }
+    for outcome in [Err(StreamRefusal::DoorSuspended), Ok(())] {
+        let expected = if outcome.is_ok() { 8 } else { 0 };
+        let drained = stream.drain_batch(8, |batch| {
+            assert!(batch
+                .iter()
+                .map(|s| s.as_ptr())
+                .eq(payloads[4..].iter().copied()));
+            outcome.clone()
+        });
+        assert_eq!(drained.unwrap(), expected);
+    }
+}
+
+#[test]
 fn three_stream_contracts_honor_idle_zero_ticks_e11_e12_and_gap_retention() {
     // 1. LatestValue headless: zero idle ticks, one-shot pending deadline.
     let mut lv = LatestValueStream::<i32>::new(HostClockMode::HeadlessSessionClock, 16);
@@ -1082,4 +1107,23 @@ fn seeded_non_user_origins_cannot_open_interactive_auth_even_with_spoofed_flags(
         .unwrap();
     door.complete_call(&mut coords, ctx.request_id, false)
         .unwrap();
+}
+
+#[test]
+fn nested_argument_errors_keep_the_full_field_path() {
+    let mut schema = door_test_schema();
+    schema.shapes.push(ShapeDecl {
+        name: "Settings".into(),
+        fields: schema.operations[0].args.clone(),
+        doc: String::new(),
+    });
+    let ty = TypeRef::Named {
+        name: "Settings".into(),
+    };
+    for value in [json!({}), json!({"rate": 0})] {
+        assert!(matches!(
+            validate_json_value(&schema, "settings", &ty, &value),
+            Err(DoorError::InvalidArgument { field, .. }) if field == "settings.rate"
+        ));
+    }
 }

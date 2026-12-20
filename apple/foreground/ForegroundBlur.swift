@@ -82,6 +82,10 @@ extension CIContext {
   func updateRadius(_ value: CGFloat, in view: ForegroundBlurSurface) {
     guard radius != value || (!view.hasBlurText && layer.contents != nil) else { return }
     radius = value
+    if value <= 0 {
+      layer.removeFromSuperlayer()
+      renderer = nil
+    }
     invalidate(view)
   }
 

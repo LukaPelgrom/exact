@@ -4,6 +4,7 @@ use crate::failure::FailureCode;
 use crate::fetch_template::{self as template, Part};
 use crate::request::{Outcome, Request, Response};
 use crate::source::DataError;
+use exact_js_value::declared::{self, Error};
 use exact_js_value::PlanShapes;
 use exact_plan::{FetchesRow, Plan, TypesId, Value};
 use serde_json::Value as Json;
@@ -33,10 +34,11 @@ pub fn decode_reply_of(
 ) -> Result<Value, DataError> {
     let body = match outcome {
         Outcome::Response(Response { status, body, .. }) if (200..300).contains(&status) => body,
-        Outcome::Response(Response { status, .. }) => {
-            return Err(failed(
+        Outcome::Response(Response { status, body, .. }) => {
+            return Err(DataError::Failed(
                 FailureCode::Error,
                 format!("{source}: HTTP {status} from {}", plan.str(row.origin)),
+                declared::http_refusal(plan, row, &body),
             ))
         }
         Outcome::Failed { kind, message } => {
@@ -44,12 +46,10 @@ pub fn decode_reply_of(
         }
         _ => return Err(failed(FailureCode::Error, format!("{source}: no response"))),
     };
-    exact_js_value::declared::project(plan, row, ty, &body).map_err(|why| match why {
-        exact_js_value::declared::Error::Shape(message) => failed(FailureCode::Shape, message),
-        exact_js_value::declared::Error::Data(message, reason) => {
-            DataError::Failed(FailureCode::Error, message, reason)
-        }
-        exact_js_value::declared::Error::Unavailable(message) => DataError::Unavailable(message),
+    declared::project(plan, row, ty, &body).map_err(|why| match why {
+        Error::Shape(message) => failed(FailureCode::Shape, message),
+        Error::Data(message, reason) => DataError::Failed(FailureCode::Error, message, reason),
+        Error::Unavailable(message) => DataError::Unavailable(message),
     })
 }
 

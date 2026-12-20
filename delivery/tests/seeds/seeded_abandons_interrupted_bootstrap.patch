@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -217,9 +217,7 @@
+@@ -224,9 +224,7 @@
          for entry in fs::read_dir(&self.root)? {
              let entry = entry?;
              let name = entry.file_name();

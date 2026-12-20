@@ -119,8 +119,8 @@ pub struct OpSpec {
     pub hosts: &'static [&'static str],
     /// The host is optional: with none, the verb acts on the session's own engine.
     pub engine: bool,
-    /// The host is optional for a non-engine verb (such as `dev`).
-    pub host_optional: bool,
+    /// For a non-engine verb with an optional host, what the verb does when the host is omitted.
+    pub without_host: Option<&'static str>,
     pub target: Option<TargetSpec>,
     pub flags: &'static [FlagSpec],
     pub args: &'static [ArgSpec],
@@ -140,31 +140,42 @@ impl OpSpec {
         !self.side_effects.is_empty()
     }
 
-    /// `exact <verb> [<host>] [<target>] [--arg <type>]... [--flag]...`
-    pub fn usage(&self) -> String {
-        let mut out = format!("exact {}", self.verb);
+    pub(crate) fn usage_into(&self, out: &mut String) {
+        out.push_str("exact ");
+        out.push_str(self.verb);
         if !self.hosts.is_empty() {
-            out.push_str([" <host>", " [host]"][(self.engine || self.host_optional) as usize]);
+            let h = [" <host>", " [host]"][(self.engine || self.without_host.is_some()) as usize];
+            out.push_str(h);
         }
-        match &self.target {
-            Some(t) if t.required => out.push_str(&format!(" <{}>", t.name)),
-            Some(t) => out.push_str(&format!(" [{}]", t.name)),
-            None => {}
+        if let Some(t) = &self.target {
+            out.push_str(if t.required { " <" } else { " [" });
+            out.push_str(t.name);
+            out.push(if t.required { '>' } else { ']' });
         }
-        for arg in self.args {
-            let text = if arg.positional {
-                format!("<{}>", arg.name)
-            } else {
-                format!("--{} <{}>", arg.name, arg.kind.word())
-            };
-            match arg.required {
-                true => out.push_str(&format!(" {text}")),
-                false => out.push_str(&format!(" [{text}]")),
+        for a in self.args {
+            out.push_str(if a.required { " " } else { " [" });
+            out.push_str(if a.positional { "<" } else { "--" });
+            out.push_str(a.name);
+            if !a.positional {
+                out.push_str(" <");
+                out.push_str(a.kind.word());
+            }
+            out.push('>');
+            if !a.required {
+                out.push(']');
             }
         }
         for flag in self.flags {
-            out.push_str(&format!(" [--{}]", flag.name));
+            out.push_str(" [--");
+            out.push_str(flag.name);
+            out.push(']');
         }
+    }
+
+    /// `exact <verb> [<host>] [<target>] [--arg <type>]... [--flag]...`
+    pub fn usage(&self) -> String {
+        let mut out = String::with_capacity(64);
+        self.usage_into(&mut out);
         out
     }
 }

@@ -9,6 +9,14 @@ export const frameOfDialogs = ({evaluate}) => evaluate(`Array.from(document.quer
 export const openDialogs = async p => (await frameOfDialogs(p)).filter(([, , open]) => open).map(([, id]) => id);
 export const byTestId = name => `[data-testid="${name}"]`;
 
+const dialogIds = 'For alternate layouts, put the conditional inside one dialog. If the dialogs can appear together, give each a distinct id.';
+export const duplicateDialog = id =>
+  `browser Command showModal target "${id}" is declared by more than one dialog in this copy. ${dialogIds}`;
+export const outsideDialog = (id, command = 'showModal') =>
+  `browser Command ${command} target "${id}" is outside the handler's dialog copy. ` +
+  "Put the button in the dialog's component, row and conditional arm. You can pass the action down to the wrapper as a prop. " +
+  'To resolve references app-wide after the turn commits, set "web_mounted_references": true in app.json.';
+
 export function registerDialogRegressions({modes, page, publish, publisher, press, pointerAt, replaceOnce}) {
   test('data selectors read mounted ids and dates use the declared offset', async () => {
     const source = String.raw`component App
@@ -197,12 +205,89 @@ export function registerDialogRegressions({modes, page, publish, publisher, pres
     });
   });
 
+  const opener = `  action open
+    showModal("d1")
+  view
+    column
+      button press=open
+        text "Open"
+`;
+  const wrapper = 'component App\n' + opener + `      Shell(name="d1")
+component Shell
+  props
+    name: string
+  action dismiss
+    close(name)
+  view
+    dialog id=name
+      button press=dismiss
+        text "Close"
+`;
+  const passed = `component App
+  action open
+    showModal("d1")
+  view
+    Shell(name="d1", open=open)
+component Shell
+  props
+    name: string
+    open: action
+  action dismiss
+    close(name)
+  view
+    column
+      button press=open
+        text "Open"
+      dialog id=name
+        button press=dismiss
+          text "Close"
+`;
+  const layout = 'component App\n  state wide = false\n';
+  const arms = `      if wide
+        dialog id="d1"
+          text "Wide"
+      else
+        dialog id="d1"
+          text "Narrow"
+`;
+  const single = `      dialog id="d1"
+        if wide
+          text "Wide"
+        else
+          text "Narrow"
+`;
+  const toggle = `  action toggle
+    wide = !wide
+  view
+    column
+      button "Toggle" press=toggle
+`;
+  const close = 'button "Close" command="close" commandfor=("d" + "1")';
+  for (const mode of modes) {
+    for (const [kind, source, message, fix] of [
+      ['wrapper', wrapper, outsideDialog('d1'), passed],
+      ['close', wrapper.replace('showModal', 'close'), outsideDialog('d1', 'close'), passed.replace('showModal', 'close')],
+      ['layout arms', layout + opener + arms, duplicateDialog('d1'), layout + opener + single],
+      ['native close', layout + toggle + arms.replace('text "Wide"', `${close}\n          text "Wide"`),
+        `id reference "d1" constant id is declared more than once at sites [3, 7]. ${dialogIds}`,
+        layout + toggle + single.replace('        if wide', `        ${close}\n        if wide`)],
+    ]) {
+      test(`${mode} the dialog diagnostic for ${kind} names a rewrite that builds`, async () => {
+        const {status, result, outputExists} = await publish(mode, source, publisher, {inspect:true});
+        expect(status).toBe(1);
+        expect(outputExists).toBe(false);
+        expect(result.findings.map(({id, message}) => ({id, message}))).toEqual([{id:'web.static-required', message}]);
+        await publish(mode, fix);
+      });
+    }
+  }
+
   const finiteDialog = readFileSync('web/tests/fixtures/dialog-finite-id.contract', 'utf8');
   // The finite target binds its observed presses before the first focus action.
   // There are no mutation writes to schedule in this fixture.
   const finiteDialogDigests = {
-    release: '15388030f68846382789d225581918f50195547471e2a8aa2fb46a96cdaf1179',
-    development: '4dc6b225e3262b4fd8952bd922b1be4c464f4c86db55ed85bd924b01961eb8c3',
+    release: '49c3450d34c4a9e2efdb741c34cf5cb231d182267014eacbfe0ec86b7811427e',
+    development: '1242d0cf57c48a5071a786979652a1fc8cec214d10c28f6e76fe3181d8308e22',
   };
 
   for (const mode of modes) {

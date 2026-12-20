@@ -102,6 +102,7 @@ fn a_press_cue_selects_feedback_only_when_a_control_can_play_it() {
 "#;
     let html = publish("press-haptic", source, false);
     assert!(html.contains("navigator.vibrate"));
+    assert!(!html.contains("hapticCue"));
     let late = r#"component App:
   state shown = false
   action show:
@@ -151,6 +152,35 @@ fn a_press_cue_selects_feedback_only_when_a_control_can_play_it() {
 }
 
 #[test]
+fn a_haptic_command_publishes_without_a_press_listener() {
+    let source = r#"component App:
+  state count = 0
+  state unknown = "impact-unknown"
+  action save:
+    haptic(count > 0 ? "error" : "success")
+    count = count + 1
+  action refuse:
+    haptic("error")
+    count = 1 / count
+  action preview:
+    haptic("selection")
+    haptic("impact")
+    haptic(unknown)
+    haptic("impact-rigid")
+    haptic("warning")
+  view:
+    column:
+      button "Save" testId="save" press=save
+      button "Refuse" testId="refuse" press=refuse
+      button "Preview" testId="preview" press=preview
+      text `${count}` testId="count"
+"#;
+    let html = publish("haptic-command", source, false);
+    assert!(html.contains("navigator.vibrate"));
+    assert!(!html.contains("data-exact-press-haptic"));
+}
+
+#[test]
 fn select_native_element_and_options_publish() {
     for development in [false, true] {
         let html = publish(
@@ -161,7 +191,42 @@ fn select_native_element_and_options_publish() {
         assert!(html.contains("<select"));
         assert!(html.contains("<option"));
         assert!(!html.contains("type=\"select\""));
+        assert!(!html.contains("combobox"));
     }
+}
+
+#[test]
+fn select_uses_its_native_role_without_changing_a_sibling_input() {
+    let html = publish(
+        "select-roles",
+        r#"routes nav:
+  home "/" render=build
+  other "/other" render=build
+
+component App:
+  state format = "text"
+  action pick(value: string):
+    format = value
+  view:
+    column:
+      select aria-label="Format" role=(format == "text" ? "combobox" : "menu") value=format change=pick:
+        option "Text" value="text"
+        option "Image" value="image"
+      select aria-label="Extension" role="combobox":
+        option ".com"
+      input role="combobox" aria-label="Search" aria-expanded=false
+      link href="/other":
+        text top(nav).url
+"#,
+        false,
+    );
+    let (markup, _) = html.split_once("<script").unwrap();
+    assert_eq!(markup.matches("<select ").count(), 2);
+    for tag in markup.split("<select ").skip(1) {
+        let (attrs, _) = tag.split_once('>').unwrap();
+        assert!(!attrs.contains("role="), "{attrs}");
+    }
+    assert!(markup.contains(r#"role="combobox""#));
 }
 
 #[test]
@@ -1153,4 +1218,46 @@ fn calendar_controls_publish_bound_values_and_labels() {
     for value in ["date", "time", "2024-02-29", "12:30", "2020-01-01", "23:59"] {
         assert!(html.contains(&format!("=\"{value}\"")), "missing {value}");
     }
+}
+
+#[test]
+fn only_the_style_runner_can_observe_a_computed_outline() {
+    let plan = contract::compile(
+        r#"component App:
+  state quiet = true
+  action toggle:
+    quiet = !quiet
+  view:
+    column:
+      input aria-label="Title" testId="title" outline-style=(quiet ? "none" : none)
+      button "Toggle" press=toggle testId="toggle"
+"#,
+    )
+    .unwrap();
+    let refusal = core_engine::from_plan(plan.clone(), 1).err().unwrap();
+    assert!(refusal.contains("value.style.outline_style"), "{refusal}");
+    let mut runner = core_engine::TestRunner::boot(plan, (), Default::default(), "/").unwrap();
+    let node = |name| {
+        let tree = runner.kernel();
+        tree.node_by_key(tree.find_first_by_test_id(name).unwrap())
+            .unwrap()
+            .id
+    };
+    let title = node("title");
+    let toggle = node("toggle");
+    let outline = |tree: &exact_kernel_style::style_tree::StyleTree| {
+        let style = tree.node(title).unwrap().style;
+        style
+            .mask
+            .has(exact_kernel_style::StyleId::OutlineStyle)
+            .then_some(style.outline_style)
+    };
+    assert_eq!(
+        outline(runner.kernel()),
+        Some(exact_kernel_style::OutlineStyle::None)
+    );
+    runner
+        .dispatch(toggle, core_engine::TestEvent::Press)
+        .unwrap();
+    assert_eq!(outline(runner.kernel()), None);
 }

@@ -7,14 +7,13 @@ use serde_json::json;
 pub fn run(request: &Request) -> Outcome {
     let target = request.target.as_deref().unwrap_or("app.contract");
     let path = request.cwd.join(target);
+    let io_error = |action, e| {
+        let message = format!("cannot {action} `{target}`: {e}");
+        Outcome::refused(vec![Diagnostic::new(ids::CLI_INTERNAL, message)])
+    };
     let src = match std::fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(e) => {
-            return Outcome::refused(vec![Diagnostic::new(
-                ids::CLI_INTERNAL,
-                format!("cannot read `{target}`: {e}"),
-            )]);
-        }
+        Err(e) => return io_error("read", e),
     };
     let canonical = request.flag("canonical");
     let formatted = contract::format_source_at(&path, &src, canonical, |_| Ok(()));
@@ -52,14 +51,10 @@ pub fn run(request: &Request) -> Outcome {
             },
         );
         if changed {
-            let cmd = if canonical {
-                format!("exact fmt --canonical {target}")
-            } else {
-                format!("exact fmt {target}")
-            };
+            let flag = if canonical { " --canonical" } else { "" };
             let diag = Diagnostic::new(
                 ids::FMT_UNFORMATTED,
-                format!("`{target}` is not formatted; run `{cmd}`"),
+                format!("`{target}` is not formatted; run `exact fmt{flag} {target}`"),
             )
             .range(Range::in_text(target, &src, 0, src.len()))
             .fix(Fix::edit(
@@ -87,10 +82,7 @@ pub fn run(request: &Request) -> Outcome {
     }
     if changed {
         if let Err(e) = write_atomic_source(&path, formatted.as_bytes()) {
-            return Outcome::refused(vec![Diagnostic::new(
-                ids::CLI_INTERNAL,
-                format!("cannot write `{target}`: {e}"),
-            )]);
+            return io_error("write", e);
         }
     }
     Outcome::new(
@@ -103,66 +95,21 @@ pub fn run(request: &Request) -> Outcome {
     )
 }
 
-fn write_atomic_source(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
+pub(super) fn write_atomic_source(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let meta = std::fs::metadata(path)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut temp_path = None;
-    let mut temp_file = None;
-    for n in 0..1000u32 {
-        let candidate =
-            path.with_file_name(format!(".{name}.exact-fmt.{}.{n}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                temp_path = Some(candidate);
-                temp_file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (Some(tmp_path), Some(mut file)) = (temp_path, temp_file) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "every temporary name beside target is taken",
-        ));
-    };
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.set_permissions(meta.permissions())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    // Replace a symlink's target, preserving both the link and the file mode.
+    let path = std::fs::canonicalize(path)?;
+    let permissions = std::fs::metadata(&path)?.permissions();
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    file.write_all(bytes)?;
+    file.as_file().set_permissions(permissions)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_atomic_source_replaces_file_and_leaves_no_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("app.contract");
-        std::fs::write(&target, "old\n").unwrap();
-        write_atomic_source(&target, b"new\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(entries.len(), 1);
-    }
-}
+#[path = "fmt_tests.rs"]
+mod tests;

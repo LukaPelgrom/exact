@@ -95,6 +95,10 @@ fn main() {
     lit.record_selections().unwrap();
     lit.add(post!(lit; builtins, AmbientOcclusion, Bloom));
     std::hint::black_box(lit.selections());
+    let mut filtered = Renderer::for_post(Default::default(), 1, 1);
+    filtered.record_selections().unwrap();
+    filtered.add(post!(lit; builtins, AmbientOcclusion, Bloom).scaled(80));
+    std::hint::black_box(filtered.selections());
     let mut scaled = Renderer::new(Default::default(), 1, 1);
     scaled.record_selections().unwrap();
     scaled.add(ScaledScene::default());

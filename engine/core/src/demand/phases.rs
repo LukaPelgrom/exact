@@ -1,8 +1,6 @@
 use super::*;
 use crate::journal::Write;
 use crate::{CoreSession, Turn};
-use alloc::string::String;
-use core::fmt::Write as _;
 
 fn scoped_port(kind: RootKind) -> Option<usize> {
     match kind {
@@ -256,14 +254,14 @@ impl CoreSession {
     fn merge_overlay(&mut self) -> Result<(), CoreFault> {
         let next = self.protocol.next_revision(self.evaluation.revision)?;
         self.end_scope(0)?;
-        let mut buffer = core::mem::take(&mut self.evaluation.overlay.0);
-        for (index, &(id, value)) in buffer.iter().enumerate() {
+        for index in 0..self.evaluation.overlay.0.len() {
+            let (id, value) = self.evaluation.overlay.0[index];
             if let Err(fault) = self.merge_source(id, value) {
-                buffer.drain(..index);
-                self.evaluation.overlay.0 = buffer;
+                self.evaluation.overlay.0.drain(..index);
                 return Err(fault);
             }
         }
+        self.evaluation.overlay.0.clear();
         self.evaluation.phase = TurnPhase::IntoView;
         self.evaluation.revision = next;
         Ok(())
@@ -337,8 +335,7 @@ impl CoreSession {
             }
         }
         self.evaluation
-            .reconcile(&mut self.demand, &mut self.scratch.journal)?;
-        Ok(())
+            .reconcile(&mut self.demand, &mut self.scratch.journal)
     }
 
     fn notify(&mut self, id: CellId, sample: Sample) -> Result<(), CoreFault> {
@@ -371,15 +368,25 @@ impl CoreSession {
             cell.state.roots[RootKind::MountedBinding as usize] != 0
                 && (changed || cell.mount_mark == self.evaluation.stamp)
         }) {
-            let mut buf = String::new();
-            buf.try_reserve(20)?;
-            match sample.value {
+            let mut buf = [0u8; 20];
+            let text = self.text(match sample.value {
                 DemandValue::Int(n) => {
-                    write!(buf, "{n}").map_err(|_| CoreFault::AllocationRefused)?
+                    let mut magnitude = n.unsigned_abs();
+                    let mut i = buf.len();
+                    while i == buf.len() || magnitude != 0 {
+                        i -= 1;
+                        buf[i] = b'0' + (magnitude % 10) as u8;
+                        magnitude /= 10;
+                    }
+                    if n < 0 {
+                        i -= 1;
+                        buf[i] = b'-';
+                    }
+                    core::str::from_utf8(&buf[i..]).unwrap()
                 }
-                DemandValue::Bool(b) => buf.push_str(if b { "true" } else { "false" }),
-            }
-            let text = self.text(&buf)?;
+                DemandValue::Bool(true) => "true",
+                DemandValue::Bool(false) => "false",
+            })?;
             self.stage(Write::Set(node, text))?;
         }
         Ok(())
@@ -395,7 +402,7 @@ impl CoreSession {
         for change in &self.evaluation.changes {
             self.demand.counters.notifications += u64::from(change.count);
         }
-        self.demand.changes = core::mem::take(&mut self.evaluation.changes);
+        core::mem::swap(&mut self.demand.changes, &mut self.evaluation.changes);
     }
 }
 
@@ -521,81 +528,5 @@ impl ViewQuery<'_, '_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn end_scope_and_reconcile_reject_incomplete_records() {
-        let mut s = CoreSession::new(1);
-        let a = s.derive(Expr::Read(CellId(20))).unwrap();
-        s.turn(|t| {
-            let s = &mut t.session;
-            s.attach(a, RootKind::IntoView)?;
-            let c = s.evaluation.candidates.first_mut().unwrap();
-            c.scoped[1] = 0;
-            c.verified = s.evaluation.revision;
-            assert_eq!(s.end_scope(0), Err(CoreFault::InvalidPlan));
-            assert_eq!(
-                s.evaluation
-                    .reconcile(&mut s.demand, &mut s.scratch.journal),
-                Err(CoreFault::InvalidPlan)
-            );
-            Err::<(), _>(CoreFault::DivByZero)
-        })
-        .unwrap_err();
-    }
-    #[test]
-    fn cell_and_allocator_rejournal_after_a_nested_watermark() {
-        let mut s = CoreSession::new(1);
-        let a = s.source(DemandValue::Int(0)).unwrap();
-        s.scratch.journal.begin(DedupStamp(1));
-        s.demand.edit(a, &mut s.scratch.journal).unwrap().source = Some(DemandValue::Int(1));
-        let outer = s.arena.allocate(&mut s.scratch.journal).unwrap();
-        for _ in 0..2 {
-            let mark = s.scratch.mark();
-            s.demand.edit(a, &mut s.scratch.journal).unwrap().source = Some(DemandValue::Int(2));
-            s.arena.recycle(outer, &mut s.scratch.journal).unwrap();
-            let next = s.arena.allocate(&mut s.scratch.journal).unwrap();
-            assert_ne!(outer, next);
-            let mut journal = core::mem::take(&mut s.scratch.journal);
-            journal.replay(mark.records, &mut s).unwrap();
-            s.scratch.journal = journal;
-            s.scratch.reset(mark);
-            assert_eq!(
-                s.demand.get(a).unwrap().state.source,
-                Some(DemandValue::Int(1))
-            );
-            assert!(s.arena.contains(outer));
-            assert!(!s.arena.contains(next));
-        }
-        let mut journal = core::mem::take(&mut s.scratch.journal);
-        journal.replay(0, &mut s).unwrap();
-        assert_eq!(
-            s.demand.get(a).unwrap().state.source,
-            Some(DemandValue::Int(0))
-        );
-        assert!(!s.arena.contains(outer));
-    }
-    #[test]
-    fn second_merge_refusal_preserves_suffix_phase_and_revision() {
-        let mut s = CoreSession::new(1);
-        let a = s.source(DemandValue::Int(0)).unwrap();
-        let b = s.source(DemandValue::Bool(false)).unwrap();
-        s.turn(|t| {
-            t.write_cell(a, DemandValue::Int(1))?;
-            let s = &mut t.session;
-            let old = s.evaluation.revision;
-            s.evaluation.overlay.0.push((b, DemandValue::Int(2)));
-            assert_eq!(s.merge_overlay(), Err(CoreFault::TypeMismatch));
-            assert_eq!(s.evaluation.phase, TurnPhase::ActionSnapshot);
-            assert_eq!(s.evaluation.revision, old);
-            assert_eq!(s.evaluation.overlay.0, [(b, DemandValue::Int(2))]);
-            s.evaluation.overlay.0[0].1 = DemandValue::Bool(true);
-            s.merge_overlay()?;
-            assert_eq!(s.check_write(a, DemandValue::Int(0))?, DemandValue::Int(1));
-            Err::<(), _>(CoreFault::DivByZero)
-        })
-        .unwrap_err();
-        assert_eq!(s.committed(a).unwrap().value, DemandValue::Int(0));
-        assert_eq!(s.committed(b).unwrap().value, DemandValue::Bool(false));
-    }
-}
+#[path = "phases_tests.rs"]
+mod tests;

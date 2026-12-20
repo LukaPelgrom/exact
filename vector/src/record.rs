@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 /// One `svg` element's drawing.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Record {
     /// `viewBox` as min-x, min-y, width, height; `None` draws user units as points.
     pub view_box: Option<[f32; 4]>,
@@ -15,8 +15,8 @@ pub struct Record {
     pub align: Align,
     /// `preserveAspectRatio`'s `slice` (otherwise `meet`).
     pub slice: bool,
-    /// The accessible name. `Some` is an image with that label; `None` is
-    /// decorative and hidden from assistive technology.
+    /// The literal accessible name, if present. Android and UIKit read bound names
+    /// from the scene so instances can share a drawing.
     pub label: Option<String>,
     /// Groups and shapes in document order.
     pub nodes: Vec<Node>,
@@ -30,6 +30,12 @@ pub enum Align {
     None,
     /// x then y, each 0 (min), 1 (mid) or 2 (max).
     Fit(u8, u8),
+}
+
+impl Default for Align {
+    fn default() -> Self {
+        Self::Fit(1, 1)
+    }
 }
 
 /// A group or a shape.
@@ -65,6 +71,25 @@ pub struct Shape {
     pub dash_offset: f32,
 }
 
+impl Shape {
+    pub(crate) fn blank(fill: Paint, width: f32) -> Self {
+        Self {
+            geometry: Geometry::Path(Vec::new()),
+            fill,
+            fill_opacity: 1.0,
+            even_odd: false,
+            stroke: Paint::None,
+            stroke_opacity: 1.0,
+            width,
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter: 4.0,
+            dashes: Vec::new(),
+            dash_offset: 0.0,
+        }
+    }
+}
+
 /// What a shape draws, in its own user units.
 ///
 /// Path data, points, `line`, `polyline` and `polygon` are segments. A
@@ -76,6 +101,24 @@ pub enum Geometry {
     Path(Vec<Seg>),
     Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
     Rect { x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32 },
+}
+
+impl Geometry {
+    pub(crate) fn wire_kind(&self) -> u8 {
+        match self {
+            Geometry::Path(_) => 1,
+            Geometry::Ellipse { .. } => 2,
+            Geometry::Rect { .. } => 3,
+        }
+    }
+
+    pub(crate) fn write(&self, o: &mut Vec<u8>) {
+        match self {
+            Geometry::Path(segs) => write_segs(o, segs.iter().copied()),
+            Geometry::Ellipse { cx, cy, rx, ry } => push_f32s(o, &[*cx, *cy, *rx, *ry]),
+            Geometry::Rect { x, y, w, h, rx, ry } => push_f32s(o, &[*x, *y, *w, *h, *rx, *ry]),
+        }
+    }
 }
 
 /// One absolute segment. Relative and shorthand commands, implicit repeats,
@@ -219,8 +262,93 @@ pub fn encode(r: &Record) -> Vec<u8> {
     try_encode(r).expect("vector record exceeds binary wire limits")
 }
 
-/// Checked binary encoding; refuses any record that exceeds the wire format's integer limits.
-pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
+fn encoded_capacity(r: &Record) -> Result<usize, String> {
+    let paint_len = |p| match p {
+        Paint::None | Paint::Current => 1,
+        Paint::Row(_) => 3,
+        Paint::Color { light, dark } if light == dark => 5,
+        Paint::Color { .. } => 9,
+    };
+    let mut cap = 6 + usize::from(r.view_box.is_some()) * 16;
+    if let Some(label) = &r.label {
+        if label.len() > u16::MAX as usize {
+            return Err(format!(
+                "accessible label is {} bytes (limit 65535); shorten the svg aria-label to at most 65,535 UTF-8 bytes",
+                label.len()
+            ));
+        }
+        cap += 2 + label.len();
+    }
+    for n in &r.nodes {
+        cap += 4 + usize::from(n.transform.is_some()) * 24 + usize::from(n.opacity != 1.0) * 4;
+        let Some(s) = &n.shape else { continue };
+        cap += paint_len(s.fill) + usize::from(s.fill_opacity != 1.0) * 4;
+        if s.stroke != Paint::None {
+            if s.dashes.len() > u8::MAX as usize {
+                return Err(format!(
+                    "stroke-dasharray has {} entries (limit 255); shorten the dash list to at most 255 entries",
+                    s.dashes.len()
+                ));
+            }
+            let dash = if s.dashes.is_empty() { 0 } else { 5 + s.dashes.len() * 4 };
+            cap += paint_len(s.stroke) + 10 + dash + usize::from(s.stroke_opacity != 1.0) * 4;
+        }
+        cap += match &s.geometry {
+            Geometry::Path(segs) => {
+                if segs.len() > u16::MAX as usize {
+                    return Err(format!(
+                        "path has {} segments (limit 65535); simplify or split the path to at most 65,535 segments",
+                        segs.len()
+                    ));
+                }
+                2 + segs.len() + segs.iter().copied().map(seg_coord_bytes).sum::<usize>()
+            }
+            Geometry::Ellipse { .. } => 16,
+            Geometry::Rect { .. } => 24,
+        };
+    }
+    Ok(cap + r.rows.iter().map(|row| 5 + usize::from(row.what.tag() >= 3) * 2).sum::<usize>())
+}
+
+#[inline]
+pub(crate) fn seg_coord_bytes(seg: Seg) -> usize {
+    match seg {
+        Seg::Move(..) | Seg::Line(..) => 8,
+        Seg::Cubic(..) => 24,
+        Seg::Close => 0,
+    }
+}
+
+#[inline]
+fn push_f32s(o: &mut Vec<u8>, vals: &[f32]) {
+    let mut chunks = vals.chunks_exact(2);
+    for p in &mut chunks {
+        o.extend_from_slice(&(u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32)).to_le_bytes());
+    }
+    if let [last] = chunks.remainder() {
+        o.extend_from_slice(&last.to_le_bytes());
+    }
+}
+
+pub(crate) fn write_segs<I: ExactSizeIterator<Item = Seg> + Clone>(o: &mut Vec<u8>, segs: I) {
+    o.extend_from_slice(&(segs.len() as u16).to_le_bytes());
+    o.extend(segs.clone().map(|seg| match seg {
+        Seg::Move(..) => 0,
+        Seg::Line(..) => 1,
+        Seg::Cubic(..) => 2,
+        Seg::Close => 3,
+    }));
+    for seg in segs {
+        match seg {
+            Seg::Move(x, y) | Seg::Line(x, y) => push_f32s(o, &[x, y]),
+            Seg::Cubic(a, b, c, d, e, g) => push_f32s(o, &[a, b, c, d, e, g]),
+            Seg::Close => {}
+        }
+    }
+}
+
+/// Checked binary encoding into an existing buffer; refuses any record that exceeds the wire format's integer limits.
+pub(crate) fn try_encode_into(r: &Record, o: &mut Vec<u8>) -> Result<(), String> {
     let node_count = u16::try_from(r.nodes.len()).map_err(|_| {
         format!("record has {} nodes (limit {}); simplify the svg to at most 65,535 nodes", r.nodes.len(), u16::MAX)
     })?;
@@ -231,28 +359,21 @@ pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
             u16::MAX
         )
     })?;
-    let mut o = Vec::new();
-    let flags = r.view_box.is_some() as u8 | (r.slice as u8) << 1 | (r.label.is_some() as u8) << 2;
-    o.push(flags);
-    o.push(match r.align {
+    let cap = encoded_capacity(r)?;
+    o.clear();
+    o.reserve(cap);
+    let align_byte = match r.align {
         Align::None => 0,
         Align::Fit(x, y) => 1 + x + 3 * y,
-    });
+    };
+    o.extend([r.view_box.is_some() as u8 | (r.slice as u8) << 1 | (r.label.is_some() as u8) << 2, align_byte]);
     o.extend(node_count.to_le_bytes());
     o.extend(row_count.to_le_bytes());
-    let f = |o: &mut Vec<u8>, v: f32| o.extend(v.to_le_bytes());
     if let Some(vb) = r.view_box {
-        vb.iter().for_each(|v| f(&mut o, *v));
+        push_f32s(o, &vb);
     }
     if let Some(label) = &r.label {
-        let len = u16::try_from(label.len()).map_err(|_| {
-            format!(
-                "accessible label is {} bytes (limit {}); shorten the svg aria-label to at most 65,535 UTF-8 bytes",
-                label.len(),
-                u16::MAX
-            )
-        })?;
-        o.extend(len.to_le_bytes());
+        o.extend((label.len() as u16).to_le_bytes());
         o.extend(label.as_bytes());
     }
     for n in &r.nodes {
@@ -263,12 +384,7 @@ pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
         }
         o.extend(n.parent.unwrap_or(u16::MAX).to_le_bytes());
         let s = n.shape.as_ref();
-        o.push(match s.map(|s| &s.geometry) {
-            None => 0,
-            Some(Geometry::Path(_)) => 1,
-            Some(Geometry::Ellipse { .. }) => 2,
-            Some(Geometry::Rect { .. }) => 3,
-        });
+        let kind = s.map_or(0, |shape| shape.geometry.wire_kind());
         let stroke = s.is_some_and(|s| s.stroke != Paint::None);
         let bits = n.transform.is_some() as u8
             | ((n.opacity != 1.0) as u8) << 1
@@ -277,69 +393,33 @@ pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
             | ((stroke && s.is_some_and(|s| !s.dashes.is_empty())) as u8) << 4
             | (s.is_some_and(|s| s.fill_opacity != 1.0) as u8) << 5
             | ((stroke && s.is_some_and(|s| s.stroke_opacity != 1.0)) as u8) << 6;
-        o.push(bits);
+        o.extend([kind, bits]);
         if let Some(t) = n.transform {
-            t.iter().for_each(|v| f(&mut o, *v));
+            push_f32s(o, &t);
         }
         if n.opacity != 1.0 {
-            f(&mut o, n.opacity);
+            push_f32s(o, &[n.opacity]);
         }
         let Some(s) = s else { continue };
-        paint(&mut o, s.fill);
+        paint(o, s.fill);
         if s.fill_opacity != 1.0 {
-            f(&mut o, s.fill_opacity);
+            push_f32s(o, &[s.fill_opacity]);
         }
         if stroke {
-            paint(&mut o, s.stroke);
-            f(&mut o, s.width);
-            o.push(s.cap as u8);
-            o.push(s.join as u8);
-            f(&mut o, s.miter);
+            paint(o, s.stroke);
+            push_f32s(o, &[s.width]);
+            o.extend([s.cap as u8, s.join as u8]);
+            push_f32s(o, &[s.miter]);
             if !s.dashes.is_empty() {
-                let dash_count = u8::try_from(s.dashes.len()).map_err(|_| {
-                    format!(
-                        "stroke-dasharray has {} entries (limit {}); shorten the dash list to at most 255 entries",
-                        s.dashes.len(),
-                        u8::MAX
-                    )
-                })?;
-                o.push(dash_count);
-                s.dashes.iter().for_each(|v| f(&mut o, *v));
-                f(&mut o, s.dash_offset);
+                o.push(s.dashes.len() as u8);
+                push_f32s(o, &s.dashes);
+                push_f32s(o, &[s.dash_offset]);
             }
             if s.stroke_opacity != 1.0 {
-                f(&mut o, s.stroke_opacity);
+                push_f32s(o, &[s.stroke_opacity]);
             }
         }
-        match &s.geometry {
-            Geometry::Path(segs) => {
-                let seg_count = u16::try_from(segs.len()).map_err(|_| {
-                    format!(
-                        "path has {} segments (limit {}); simplify or split the path to at most 65,535 segments",
-                        segs.len(),
-                        u16::MAX
-                    )
-                })?;
-                o.extend(seg_count.to_le_bytes());
-                for seg in segs {
-                    o.push(match seg {
-                        Seg::Move(..) => 0,
-                        Seg::Line(..) => 1,
-                        Seg::Cubic(..) => 2,
-                        Seg::Close => 3,
-                    });
-                }
-                for seg in segs {
-                    match *seg {
-                        Seg::Move(x, y) | Seg::Line(x, y) => [x, y].iter().for_each(|v| f(&mut o, *v)),
-                        Seg::Cubic(a, b, c, d, e, g) => [a, b, c, d, e, g].iter().for_each(|v| f(&mut o, *v)),
-                        Seg::Close => {}
-                    }
-                }
-            }
-            Geometry::Ellipse { cx, cy, rx, ry } => [cx, cy, rx, ry].iter().for_each(|v| f(&mut o, **v)),
-            Geometry::Rect { x, y, w, h, rx, ry } => [x, y, w, h, rx, ry].iter().for_each(|v| f(&mut o, **v)),
-        }
+        s.geometry.write(o);
     }
     for row in &r.rows {
         o.extend(row.site.to_le_bytes());
@@ -353,6 +433,13 @@ pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
             o.extend(node.to_le_bytes());
         }
     }
+    Ok(())
+}
+
+/// Checked binary encoding; refuses any record that exceeds the wire format's integer limits.
+pub fn try_encode(r: &Record) -> Result<Vec<u8>, String> {
+    let mut o = Vec::new();
+    try_encode_into(r, &mut o)?;
     Ok(o)
 }
 
@@ -367,319 +454,267 @@ pub const RUNTIME_MAX_COORD: f32 = 100_000.0;
 pub const RUNTIME_MAX_STROKE_WIDTH: f32 = 64.0;
 pub const RUNTIME_MAX_MITER_LIMIT: f32 = 10.0;
 
+#[inline]
+fn step_seg_len(seg: Seg, (x, y, sx, sy): &mut (f32, f32, f32, f32)) -> f32 {
+    match seg {
+        Seg::Move(nx, ny) => {
+            (*x, *y, *sx, *sy) = (nx, ny, nx, ny);
+            0.0
+        }
+        Seg::Line(nx, ny) => {
+            let d = (nx - *x).hypot(ny - *y);
+            (*x, *y) = (nx, ny);
+            d
+        }
+        Seg::Cubic(x1, y1, x2, y2, nx, ny) => {
+            let d = (x1 - *x).hypot(y1 - *y) + (x2 - x1).hypot(y2 - y1) + (nx - x2).hypot(ny - y2);
+            (*x, *y) = (nx, ny);
+            d
+        }
+        Seg::Close => {
+            let d = (*sx - *x).hypot(*sy - *y);
+            (*x, *y) = (*sx, *sy);
+            d
+        }
+    }
+}
+
 /// Conservative upper bound on a shape's perimeter/arc length for dash-budgeting.
 pub fn estimate_path_length(g: &Geometry) -> f32 {
     match g {
-        Geometry::Ellipse { rx, ry, .. } => {
-            if !rx.is_finite() || !ry.is_finite() || *rx <= 0.0 || *ry <= 0.0 {
-                return 0.0;
-            }
+        Geometry::Ellipse { rx, ry, .. } if rx.is_finite() && ry.is_finite() && *rx > 0.0 && *ry > 0.0 => {
             std::f32::consts::TAU * rx.hypot(*ry)
         }
-        Geometry::Rect { w, h, .. } => {
-            if !w.is_finite() || !h.is_finite() || *w <= 0.0 || *h <= 0.0 {
-                return 0.0;
-            }
-            2.0 * (w + h)
-        }
+        Geometry::Rect { w, h, .. } if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 => 2.0 * (w + h),
         Geometry::Path(segs) => {
-            let (mut x, mut y, mut sx, mut sy, mut total) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for seg in segs {
-                match *seg {
-                    Seg::Move(nx, ny) => {
-                        x = nx;
-                        y = ny;
-                        sx = nx;
-                        sy = ny;
-                    }
-                    Seg::Line(nx, ny) => {
-                        total += (nx - x).hypot(ny - y);
-                        x = nx;
-                        y = ny;
-                    }
-                    Seg::Cubic(x1, y1, x2, y2, nx, ny) => {
-                        total += (x1 - x).hypot(y1 - y) + (x2 - x1).hypot(y2 - y1) + (nx - x2).hypot(ny - y2);
-                        x = nx;
-                        y = ny;
-                    }
-                    Seg::Close => {
-                        total += (sx - x).hypot(sy - y);
-                        x = sx;
-                        y = sy;
-                    }
-                }
-            }
-            total
+            let mut st = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            segs.iter().map(|&seg| step_seg_len(seg, &mut st)).sum()
         }
+        _ => 0.0,
+    }
+}
+
+fn check_dash_budget_parts(len: f32, count: usize, period: f32, bad: bool) -> Result<(), &'static str> {
+    if count == 0 {
+        Ok(())
+    } else if bad {
+        Err("stroke-dasharray entry must be finite and non-negative")
+    } else if !period.is_finite() {
+        Err("stroke-dasharray period must be finite")
+    } else if period < RUNTIME_MIN_DASH_PERIOD {
+        Err("stroke-dasharray period is below minimum 0.25 user units")
+    } else if !len.is_finite() || (len / period) * (count as f32) > RUNTIME_MAX_COMPUTED_DASHES as f32 {
+        Err("stroke-dasharray exceeds maximum 1,000 computed dashes")
+    } else {
+        Ok(())
     }
 }
 
 /// Validates dash-array period and total computed dash count before 64x path expansion.
 pub fn check_dash_budget(g: &Geometry, dashes: &[f32]) -> Result<(), &'static str> {
-    if dashes.is_empty() {
-        return Ok(());
-    }
-    let mut period = 0.0f32;
-    for &d in dashes {
-        if !d.is_finite() || d < 0.0 {
-            return Err("stroke-dasharray entry must be finite and non-negative");
-        }
-        period += d;
-    }
-    if !period.is_finite() {
-        return Err("stroke-dasharray period must be finite");
-    }
-    if period < RUNTIME_MIN_DASH_PERIOD {
-        return Err("stroke-dasharray period is below minimum 0.25 user units");
-    }
-    let len = estimate_path_length(g);
-    if !len.is_finite() || (len / period) * (dashes.len() as f32) > RUNTIME_MAX_COMPUTED_DASHES as f32 {
-        return Err("stroke-dasharray exceeds maximum 1,000 computed dashes");
-    }
-    Ok(())
+    let (period, bad) = dashes.iter().fold((0.0f32, false), |(p, b), &d| (p + d, b || !d.is_finite() || d < 0.0));
+    let len = if dashes.is_empty() || bad { 0.0 } else { estimate_path_length(g) };
+    check_dash_budget_parts(len, dashes.len(), period, bad)
 }
 
 /// Validates a binary vector record against runtime security ceilings without panicking.
 pub fn validate_runtime_wire(bytes: &[u8]) -> Result<(), &'static str> {
-    decode_runtime(bytes).map(|_| ())
+    parse_runtime::<false>(bytes).map(|_| ())
 }
 
 /// Decodes and validates a binary vector record against runtime security ceilings without panicking.
 pub fn decode_runtime(bytes: &[u8]) -> Result<Record, &'static str> {
+    parse_runtime::<true>(bytes).map(|r| r.expect("record built"))
+}
+
+#[inline]
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], &'static str> {
+    let end = at.checked_add(n).filter(|&e| e <= bytes.len()).ok_or("truncated")?;
+    let slice = &bytes[*at..end];
+    *at = end;
+    Ok(slice)
+}
+
+#[inline]
+fn read_coords<const N: usize>(bytes: &[u8], at: &mut usize) -> Result<[f32; N], &'static str> {
+    let raw = take(bytes, at, N * 4)?;
+    let mut out = [0.0f32; N];
+    for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !(v.abs() <= RUNTIME_MAX_COORD) {
+            return Err(if v.is_finite() { "coordinate out of [-1e5, 1e5] range" } else { "non-finite float" });
+        }
+        *slot = v;
+    }
+    Ok(out)
+}
+
+fn parse_runtime<const BUILD: bool>(bytes: &[u8]) -> Result<Option<Record>, &'static str> {
     if bytes.len() > RUNTIME_MAX_WIRE_BYTES {
         return Err("vector wire exceeds 64 KiB budget");
     }
     let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Result<&[u8], &'static str> {
-        let end = at.checked_add(n).filter(|&e| e <= bytes.len()).ok_or("truncated")?;
-        let slice = &bytes[*at..end];
-        *at = end;
-        Ok(slice)
-    };
-    let u8r = |at: &mut usize| -> Result<u8, &'static str> { Ok(take(at, 1)?[0]) };
-    let u16r =
-        |at: &mut usize| -> Result<u16, &'static str> { Ok(u16::from_le_bytes(take(at, 2)?.try_into().unwrap())) };
-    let u32r =
-        |at: &mut usize| -> Result<u32, &'static str> { Ok(u32::from_le_bytes(take(at, 4)?.try_into().unwrap())) };
-    let f32r = |at: &mut usize| -> Result<f32, &'static str> {
-        let v = f32::from_le_bytes(take(at, 4)?.try_into().unwrap());
-        if !v.is_finite() {
-            return Err("non-finite float");
-        }
-        Ok(v)
-    };
-    let coord = |at: &mut usize| -> Result<f32, &'static str> {
-        let v = f32r(at)?;
-        if v.abs() > RUNTIME_MAX_COORD {
-            return Err("coordinate out of [-1e5, 1e5] range");
-        }
-        Ok(v)
+    let u8r = |at: &mut usize| Ok(take(bytes, at, 1)?[0]);
+    let u16r = |at: &mut usize| Ok(u16::from_le_bytes(take(bytes, at, 2)?.try_into().unwrap()));
+    let u32r = |at: &mut usize| Ok(u32::from_le_bytes(take(bytes, at, 4)?.try_into().unwrap()));
+    let f32r = |at: &mut usize| {
+        let v = f32::from_le_bytes(take(bytes, at, 4)?.try_into().unwrap());
+        v.is_finite().then_some(v).ok_or("non-finite float")
     };
     let flags = u8r(&mut at)?;
-    let align_byte = u8r(&mut at)?;
-    let align = match align_byte {
+    let align = match u8r(&mut at)? {
         0 => Align::None,
-        1..=9 => Align::Fit((align_byte - 1) % 3, (align_byte - 1) / 3),
+        b @ 1..=9 => Align::Fit((b - 1) % 3, (b - 1) / 3),
         _ => return Err("unknown alignment"),
     };
-    let count = usize::from(u16r(&mut at)?);
-    let row_count = usize::from(u16r(&mut at)?);
+    let (count, row_count) = (usize::from(u16r(&mut at)?), usize::from(u16r(&mut at)?));
     if count > RUNTIME_MAX_NODES {
         return Err("node count exceeds 256 limit");
     }
-    let view_box =
-        if flags & 1 != 0 { Some([coord(&mut at)?, coord(&mut at)?, coord(&mut at)?, coord(&mut at)?]) } else { None };
+    let view_box = if flags & 1 != 0 { Some(read_coords::<4>(bytes, &mut at)?) } else { None };
     let label = if flags & 4 != 0 {
         let n = usize::from(u16r(&mut at)?);
-        let s = take(&mut at, n)?;
-        Some(core::str::from_utf8(s).map_err(|_| "invalid utf8 label")?.to_string())
+        let s = core::str::from_utf8(take(bytes, &mut at, n)?).map_err(|_| "invalid utf8 label")?;
+        BUILD.then(|| s.to_string())
     } else {
         None
     };
-    let read_paint = |at: &mut usize| -> Result<Paint, &'static str> {
-        match u8r(at)? {
-            0 => Ok(Paint::None),
-            1 => Ok(Paint::Current),
-            2 => {
-                let c = u32r(at)?;
-                Ok(Paint::Color { light: c, dark: c })
-            }
-            3 => Ok(Paint::Color { light: u32r(at)?, dark: u32r(at)? }),
-            4 => {
-                let idx = u16r(at)?;
-                if usize::from(idx) >= row_count {
-                    return Err("paint row index out of range");
-                }
-                Ok(Paint::Row(idx))
-            }
-            _ => Err("unknown paint tag"),
-        }
+    let read_paint = |at: &mut usize| match u8r(at)? {
+        0 => Ok(Paint::None),
+        1 => Ok(Paint::Current),
+        2 => u32r(at).map(|c| Paint::Color { light: c, dark: c }),
+        3 => Ok(Paint::Color { light: u32r(at)?, dark: u32r(at)? }),
+        4 => u16r(at)
+            .and_then(|i| (usize::from(i) < row_count).then_some(Paint::Row(i)).ok_or("paint row index out of range")),
+        _ => Err("unknown paint tag"),
     };
-    let mut depths = Vec::with_capacity(count);
-    let mut nodes: Vec<Node> = Vec::with_capacity(count);
+    // Each parent needs only its depth and one high bit to mark a shape.
+    let mut meta = [0u8; RUNTIME_MAX_NODES];
+    let mut nodes: Vec<Node> = Vec::with_capacity(usize::from(BUILD) * count.min((bytes.len() - at) / 4));
     let mut total_segs = 0usize;
     for i in 0..count {
         let parent_raw = u16r(&mut at)?;
         let (parent, depth) = if parent_raw == u16::MAX {
-            (None, 0usize)
+            (None, 0u8)
         } else {
             let p = usize::from(parent_raw);
             if p >= i {
                 return Err("parent must precede child");
-            }
-            if nodes[p].shape.is_some() {
+            } else if meta[p] & 0x80 != 0 {
                 return Err("parent must be a group");
             }
-            (Some(parent_raw), depths[p] + 1)
+            (Some(parent_raw), (meta[p] & 0x7f) + 1)
         };
-        if depth > RUNTIME_MAX_DEPTH {
+        if usize::from(depth) > RUNTIME_MAX_DEPTH {
             return Err("group nesting exceeds depth 8");
         }
-        depths.push(depth);
-        let kind = u8r(&mut at)?;
-        let bits = u8r(&mut at)?;
-        let transform = if bits & 1 != 0 {
-            Some([coord(&mut at)?, coord(&mut at)?, coord(&mut at)?, coord(&mut at)?, coord(&mut at)?, coord(&mut at)?])
-        } else {
-            None
-        };
+        let (kind, bits) = (u8r(&mut at)?, u8r(&mut at)?);
+        meta[i] = depth | (u8::from(kind != 0) << 7);
+        let transform = if bits & 1 != 0 { Some(read_coords::<6>(bytes, &mut at)?) } else { None };
         let opacity = if bits & 2 != 0 { f32r(&mut at)? } else { 1.0 };
         let shape = if kind != 0 {
-            let fill = read_paint(&mut at)?;
-            let fill_opacity = if bits & 32 != 0 { f32r(&mut at)? } else { 1.0 };
-            let mut stroke = Paint::None;
-            let mut width = 0.0;
-            let mut cap = Cap::Butt;
-            let mut join = Join::Miter;
-            let mut miter = 4.0;
-            let mut dashes = Vec::new();
-            let mut dash_offset = 0.0;
-            let mut stroke_opacity = 1.0;
+            let mut s = Shape::blank(read_paint(&mut at)?, 0.0);
+            s.fill_opacity = if bits & 32 != 0 { f32r(&mut at)? } else { 1.0 };
+            s.even_odd = bits & 4 != 0;
+            let (mut dash_count, mut dash_period, mut neg_dash) = (0usize, 0.0f32, false);
             if bits & 8 != 0 {
-                stroke = read_paint(&mut at)?;
-                width = f32r(&mut at)?;
-                if !(0.0..=RUNTIME_MAX_STROKE_WIDTH).contains(&width) {
+                s.stroke = read_paint(&mut at)?;
+                s.width = f32r(&mut at)?;
+                if !(0.0..=RUNTIME_MAX_STROKE_WIDTH).contains(&s.width) {
                     return Err("stroke width exceeds 64 limit");
                 }
-                cap = match u8r(&mut at)? {
-                    1 => Cap::Round,
-                    2 => Cap::Square,
-                    _ => Cap::Butt,
-                };
-                join = match u8r(&mut at)? {
-                    1 => Join::Round,
-                    2 => Join::Bevel,
-                    _ => Join::Miter,
-                };
-                miter = f32r(&mut at)?;
-                if !(1.0..=RUNTIME_MAX_MITER_LIMIT).contains(&miter) {
+                const CAPS: [Cap; 3] = [Cap::Butt, Cap::Round, Cap::Square];
+                const JOINS: [Join; 3] = [Join::Miter, Join::Round, Join::Bevel];
+                s.cap = CAPS.get(usize::from(u8r(&mut at)?)).copied().unwrap_or(Cap::Butt);
+                s.join = JOINS.get(usize::from(u8r(&mut at)?)).copied().unwrap_or(Join::Miter);
+                s.miter = f32r(&mut at)?;
+                if !(1.0..=RUNTIME_MAX_MITER_LIMIT).contains(&s.miter) {
                     return Err("miter limit out of [1, 10]");
                 }
                 if bits & 16 != 0 {
-                    let n = usize::from(u8r(&mut at)?);
-                    dashes.reserve(n);
-                    for _ in 0..n {
-                        dashes.push(f32r(&mut at)?);
+                    dash_count = usize::from(u8r(&mut at)?);
+                    s.dashes.reserve(usize::from(BUILD) * dash_count.min((bytes.len() - at) / 4));
+                    for _ in 0..dash_count {
+                        let d = f32r(&mut at)?;
+                        neg_dash |= d < 0.0;
+                        dash_period += d;
+                        if BUILD {
+                            s.dashes.push(d);
+                        }
                     }
-                    dash_offset = f32r(&mut at)?;
+                    s.dash_offset = f32r(&mut at)?;
                 }
                 if bits & 64 != 0 {
-                    stroke_opacity = f32r(&mut at)?;
+                    s.stroke_opacity = f32r(&mut at)?;
                 }
             }
-            let geometry = match kind {
+            let (geometry, path_len) = match kind {
                 1 => {
                     let n = usize::from(u16r(&mut at)?);
                     total_segs = total_segs.saturating_add(n);
                     if total_segs > RUNTIME_MAX_SEGMENTS {
                         return Err("total segments exceed 2,048 limit");
                     }
-                    let verbs = take(&mut at, n)?.to_vec();
-                    let mut segs = Vec::with_capacity(n);
-                    for v in verbs {
-                        segs.push(match v {
-                            0 => Seg::Move(coord(&mut at)?, coord(&mut at)?),
-                            1 => Seg::Line(coord(&mut at)?, coord(&mut at)?),
-                            2 => Seg::Cubic(
-                                coord(&mut at)?,
-                                coord(&mut at)?,
-                                coord(&mut at)?,
-                                coord(&mut at)?,
-                                coord(&mut at)?,
-                                coord(&mut at)?,
-                            ),
+                    let verbs = take(bytes, &mut at, n)?;
+                    let mut segs = Vec::with_capacity(usize::from(BUILD) * n);
+                    let (mut st, mut total) = ((0.0f32, 0.0f32, 0.0f32, 0.0f32), 0.0f32);
+                    for &v in verbs {
+                        let seg = match v {
+                            0 => read_coords(bytes, &mut at).map(|[x, y]| Seg::Move(x, y))?,
+                            1 => read_coords(bytes, &mut at).map(|[x, y]| Seg::Line(x, y))?,
+                            2 => read_coords(bytes, &mut at).map(|[a, b, c, d, x, y]| Seg::Cubic(a, b, c, d, x, y))?,
                             3 => Seg::Close,
                             _ => return Err("unknown path verb"),
-                        });
+                        };
+                        if dash_count > 0 {
+                            total += step_seg_len(seg, &mut st);
+                        }
+                        if BUILD {
+                            segs.push(seg);
+                        }
                     }
-                    Geometry::Path(segs)
+                    (Geometry::Path(segs), total)
                 }
-                2 => {
-                    total_segs = total_segs.saturating_add(6);
+                2 | 3 => {
+                    total_segs = total_segs.saturating_add(if kind == 2 { 6 } else { 10 });
                     if total_segs > RUNTIME_MAX_SEGMENTS {
                         return Err("total segments exceed 2,048 limit");
                     }
-                    Geometry::Ellipse {
-                        cx: coord(&mut at)?,
-                        cy: coord(&mut at)?,
-                        rx: coord(&mut at)?,
-                        ry: coord(&mut at)?,
-                    }
-                }
-                3 => {
-                    total_segs = total_segs.saturating_add(10);
-                    if total_segs > RUNTIME_MAX_SEGMENTS {
-                        return Err("total segments exceed 2,048 limit");
-                    }
-                    Geometry::Rect {
-                        x: coord(&mut at)?,
-                        y: coord(&mut at)?,
-                        w: coord(&mut at)?,
-                        h: coord(&mut at)?,
-                        rx: coord(&mut at)?,
-                        ry: coord(&mut at)?,
-                    }
+                    let g = if kind == 2 {
+                        read_coords(bytes, &mut at).map(|[cx, cy, rx, ry]| Geometry::Ellipse { cx, cy, rx, ry })?
+                    } else {
+                        read_coords(bytes, &mut at).map(|[x, y, w, h, rx, ry]| Geometry::Rect { x, y, w, h, rx, ry })?
+                    };
+                    let len = if dash_count > 0 { estimate_path_length(&g) } else { 0.0 };
+                    (g, len)
                 }
                 _ => return Err("unknown node kind"),
             };
-            check_dash_budget(&geometry, &dashes)?;
-            Some(Shape {
-                geometry,
-                fill,
-                fill_opacity,
-                even_odd: bits & 4 != 0,
-                stroke,
-                stroke_opacity,
-                width,
-                cap,
-                join,
-                miter,
-                dashes,
-                dash_offset,
-            })
+            check_dash_budget_parts(path_len, dash_count, dash_period, neg_dash)?;
+            s.geometry = geometry;
+            BUILD.then_some(s)
         } else {
             None
         };
-        nodes.push(Node { parent, transform, opacity, shape });
+        if BUILD {
+            nodes.push(Node { parent, transform, opacity, shape });
+        }
     }
     if row_count > (bytes.len() - at) / 5 {
         return Err("truncated");
     }
-    let mut rows = Vec::with_capacity(row_count);
+    let mut rows = Vec::with_capacity(usize::from(BUILD) * row_count);
     for _ in 0..row_count {
         let site = u32r(&mut at)?;
-        let what = match u8r(&mut at)? {
-            0 => Dynamic::Fill,
-            1 => Dynamic::Stroke,
-            2 => Dynamic::Color,
-            _ => return Err("invalid runtime vector row"),
-        };
-        rows.push(Row { site, what });
+        const ROWS: [Dynamic; 3] = [Dynamic::Fill, Dynamic::Stroke, Dynamic::Color];
+        let what = ROWS.get(usize::from(u8r(&mut at)?)).copied().ok_or("invalid runtime vector row")?;
+        if BUILD {
+            rows.push(Row { site, what });
+        }
     }
-    if at != bytes.len() {
-        return Err("trailing bytes");
-    }
-    Ok(Record { view_box, align, slice: flags & 2 != 0, label, nodes, rows })
+    (at == bytes.len())
+        .then(|| BUILD.then_some(Record { view_box, align, slice: flags & 2 != 0, label, nodes, rows }))
+        .ok_or("trailing bytes")
 }
 
 fn paint(o: &mut Vec<u8>, p: Paint) {

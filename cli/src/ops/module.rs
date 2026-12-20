@@ -1,6 +1,6 @@
 //! Create the smallest callable app-local package (LLP 1172.008.003 D1).
 use exact_diag::{ids, Applicability, Diagnostic, Fix};
-use exact_module_schema::{codegen::pascal_slug, local::slug};
+use exact_module_schema::local::{install, slug};
 use exact_op::{Outcome, Request};
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
@@ -21,11 +21,14 @@ pub fn run(request: &Request) -> Outcome {
                 ))])
         });
     }
-    let result = if request.target.as_deref() == Some("new") && request.string("receipt").is_none()
-    {
-        create(&app, &package)
-    } else {
-        Err("Use module new <slug> or module inspect <host> [--receipt <file>].".into())
+    let result = match (request.target.as_deref(), request.string("receipt")) {
+        (Some("new"), None) => create(&app, &package, install::starter(name)),
+        (Some("install"), None) => {
+            install::files(name).and_then(|files| create(&app, &package, files))
+        }
+        _ => {
+            Err("Use module new <slug>, module install <provider> or module inspect <host>.".into())
+        }
     };
     match result {
         Ok(files) => Outcome::new(json!({"package":package,"files":files}), {
@@ -116,7 +119,7 @@ fn inspect(app: &Path, name: &str, request: &Request) -> Result<Outcome, String>
     ))
 }
 
-fn create(app: &Path, package: &str) -> Result<Vec<String>, String> {
+fn create(app: &Path, package: &str, files: Vec<(String, String)>) -> Result<Vec<String>, String> {
     let name = slug(package)?;
     let manifest = app.join("app.json");
     let info = manifest
@@ -160,43 +163,6 @@ fn create(app: &Path, package: &str) -> Result<Vec<String>, String> {
         return Err("Expected a modules directory inside the app.".into());
     }
     let dir = modules.join(name);
-    let class = pascal_slug(name);
-    let swift = format!(
-        r#"import ExactAppModules
-import struct ExactModules.CallContext
-
-final class {class}Module: ExactModule {{
-    func read(context: CallContext, args: Local{class}_ReadArgs) async throws -> String {{
-        "ready"
-    }}
-}}
-"#
-    );
-    let kotlin = format!(
-        r#"package {}
-
-import exact.android.ExactModule
-import exact.android.ExactModuleContext
-
-fun exactModule(context: ExactModuleContext): ExactModule = object : ExactModule(context) {{}}
-
-suspend fun read(context: ExactModuleContext): String = "ready"
-"#,
-        exact_module_schema::local::kotlin_package(name)
-    );
-    let files = [
-        (
-            "module.contract".to_string(),
-            "module:\n  async read() -> string\n",
-        ),
-        (
-            "web/index.mjs".to_string(),
-            "export async function read() { return \"ready\" }\n",
-        ),
-        (format!("ios/{class}.swift"), swift.as_str()),
-        (format!("macos/{class}.swift"), swift.as_str()),
-        (format!("android/{class}.kt"), kotlin.as_str()),
-    ];
     let mut next = tempfile::NamedTempFile::new_in(app).map_err(|e| e.to_string())?;
     next.as_file()
         .set_permissions(info.permissions())

@@ -93,14 +93,24 @@ pub fn check(s: &State, grid: &[u8], lamps: &[u8]) -> Result<(), String> {
             let mut b = [0, 16, 0, 9, slice(depth - r), slice(depth + r) + 1];
             if depth + r < ends[0] {
                 b = [0; 6];
-            } else if s.ortho || depth - r > ends[0] {
+            } else {
+                // The part of the sphere nearer than the near plane is not drawn. An
+                // orthographic cell does not depend on depth.
+                let front = (depth - r).max(ends[0]);
                 for axis in 0..2 {
                     let n = [16.0, 9.0][axis];
                     let centre = [p.x, p.y][axis];
+                    // A perspective side plane passes through the eye with the normal
+                    // (1, -span). A sphere wholly beyond one reaches no cell.
+                    let out = centre.abs() - span * depth;
+                    if !s.ortho && out > 0.0 && out * out > r * r * (1.0 + span * span) {
+                        b = [0; 6];
+                        break;
+                    }
                     let sign = if axis == 0 { 1.0 } else { -1.0 };
                     let mut values = Vec::new();
                     for edge in [centre - r, centre + r] {
-                        for depth in [depth - r, depth + r] {
+                        for depth in [front, depth + r] {
                             values.push(
                                 (edge / (if s.ortho { span } else { depth * span }) * sign * 0.5
                                     + 0.5)

@@ -17,6 +17,23 @@ pub(super) fn names(section: &str, path: &[&str]) -> bool {
     }
 }
 
+/// A closure can carry a writer inside FnOnce::call_once. Require the receiver and
+/// method on one path, even when a generic argument names the same receiver.
+pub(super) fn names_method(section: &str, receiver: &[&str], methods: &[&str]) -> bool {
+    if !section.contains(receiver.last().expect("a receiver")) {
+        return false;
+    }
+    let Some((_, symbol)) = section.split_once("_R") else {
+        return false;
+    };
+    paths(symbol).is_some_and(|paths| {
+        paths.iter().any(|path| {
+            matches!(path.as_slice(), [owner @ .., method]
+                if owner == receiver && methods.contains(&method.as_str()))
+        })
+    })
+}
+
 /// Every path a v0 symbol (after `_R`) names, as its crate and the modules and items
 /// nested in it, or `None` where the name is not read to the end of its path.
 pub(super) fn paths(symbol: &str) -> Option<Vec<Vec<String>>> {
@@ -120,10 +137,11 @@ impl Reader<'_> {
                     self.number()?;
                 }
                 let path = self.path()?;
-                self.kind()?;
-                if tag == b'X' {
-                    self.path()?;
+                if tag == b'M' {
+                    return Some(self.type_path()?.unwrap_or(path));
                 }
+                self.kind()?;
+                self.path()?;
                 Some(path)
             }
             b'Y' => {
@@ -160,6 +178,10 @@ impl Reader<'_> {
     }
     /// A type.
     fn kind(&mut self) -> Option<()> {
+        self.type_path().map(drop)
+    }
+    /// The path of a named type. A tuple or reference has no path of its own.
+    fn type_path(&mut self) -> Option<Option<Vec<String>>> {
         match self.next()? {
             b'a'..=b'z' => Some(()),
             b'A' => {
@@ -201,13 +223,14 @@ impl Reader<'_> {
                 }
                 self.lifetime()
             }
-            b'B' => self.back(Self::kind),
+            b'B' => return self.back(Self::type_path),
             b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' => {
                 self.at -= 1;
-                self.path().map(drop)
+                return self.path().map(Some);
             }
             _ => None,
-        }
+        }?;
+        Some(None)
     }
     /// A constant of a basic type, a placeholder or a back-reference to one.
     fn constant(&mut self) -> Option<()> {

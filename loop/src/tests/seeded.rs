@@ -11,7 +11,11 @@ fn seed_site(units: &Units, check: &str, package: Option<&str>) -> Option<(Strin
 fn step_site(units: &Units, step: &str, package: Option<&str>) -> Option<(String, Vec<String>)> {
     let step = step.strip_prefix("EXACT_SESSION_TEST_PREBUILT=1 ").unwrap_or(step);
     let words: Vec<&str> = step.split_whitespace().collect();
-    if words.get(..2) != Some(&["cargo", "test"][..]) || words.contains(&"--doc") {
+    // Neither doctests nor exact test names select the extra test the census appends.
+    if words.get(..2) != Some(&["cargo", "test"][..])
+        || words.contains(&"--doc")
+        || words.contains(&"--exact")
+    {
         return None;
     }
     let (mut named, mut lib, mut test, mut bin, mut filter, mut manifest) =
@@ -25,30 +29,37 @@ fn step_site(units: &Units, step: &str, package: Option<&str>) -> Option<(String
             "--test" => test = rest.next().copied(),
             "--bin" => bin = rest.next().copied(),
             "--manifest-path" => manifest = rest.next().copied(),
-            "--config" | "--features" | "--target-dir" | "-j" | "--jobs" | "--profile" => {
+            "--exclude" | "--config" | "--features" | "--target-dir" | "-j" | "--jobs"
+            | "--profile" => {
                 rest.next();
             }
             flag if flag.starts_with('-') => {}
             positional => filter = filter.or(Some(positional)),
         }
     }
-    let name = match (named, manifest) {
-        (Some(name), _) => name.to_string(),
-        (None, Some(manifest)) => {
-            let directory = manifest.trim_end_matches("/Cargo.toml");
-            units.packages.iter().find(|(_, p)| p.directory == directory)?.0.clone()
-        }
-        (None, None) => package?.to_string(),
+    let manifest = manifest.and_then(crate::hourly::artifacts::relative_manifest);
+    let game = manifest.as_deref().and_then(|file| units.game_seed_targets(file, &words));
+    let targets = if let Some(targets) = game {
+        targets
+    } else {
+        let package = match (named, manifest) {
+            (Some(name), _) => units.packages.get(name)?,
+            (None, Some(file)) => {
+                let dir = file.parent()?.to_str()?;
+                units.packages.values().find(|p| p.directory == dir)?
+            }
+            (None, None) => units.packages.get(package?)?,
+        };
+        package.targets.iter().collect()
     };
-    // A target with `test = false` compiles no harness, so nothing seeded there runs.
-    let targets: Vec<_> = units.packages.get(&name)?.targets.iter().filter(|t| t.test).collect();
+    let targets: Vec<_> = targets.into_iter().filter(|t| t.test).collect();
     let is_lib = |t: &&&units::Target| t.kind.iter().any(|k| k.ends_with("lib"));
-    let target = if let Some(test) = test {
+    let target = if lib {
+        targets.iter().find(is_lib)
+    } else if let Some(test) = test {
         targets.iter().find(|t| t.name == test && t.kind == ["test"])
     } else if let Some(bin) = bin {
         targets.iter().find(|t| t.name == bin && t.kind == ["bin"])
-    } else if lib {
-        targets.iter().find(is_lib)
     } else {
         targets
             .iter()
@@ -125,6 +136,13 @@ fn unseedable_cargo_units_require_a_named_reason() {
         "---\ncheck = 'cargo test -p app --doc'\ngate = true\nbudget_ms = 1000\npackage = 'app'\n",
     );
     let units = repo.units();
+    let exact = "cargo test -p app --lib -- --exact valid";
+    let compound = format!("{exact} && cargo test -p spare --lib tests::paint::");
+    assert_eq!(
+        seed_site(&units, &compound, None),
+        Some(("spare/src/lib.rs".into(), vec!["tests".into(), "paint".into()]))
+    );
+    assert!(seed_site(&units, exact, None).is_none());
     assert_eq!(omissions(&units, "").unwrap(), ["default:leaf", "row-000"]);
     assert!(omissions(&units, "[[exemption]]\nunit = \"default:leaf\"\nreason = \"\"\n").is_err());
     assert!(omissions(

@@ -11,6 +11,14 @@ use crate::{
 use contract_syntax::{Expr, File, Node, Span, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) fn media_viewport(file: &File) -> Option<Box<(u32, String)>> {
+    let (slot, resource) = file.media_viewport()?;
+    let TypeExpr::Named(shape, _) = &resource.shape else {
+        return None;
+    };
+    Some(Box::new((slot as u32, shape.clone())))
+}
+
 impl Shapes {
     /// Resolve `action(T1, T2, ...)` or `action()` into `Ty::Action(Some(Vec<Ty>))`.
     pub(crate) fn resolve_action_ty(&self, params: &[TypeExpr]) -> Result<Ty, TypeError> {
@@ -25,10 +33,6 @@ impl Shapes {
 /// Children are views over their props, checked standalone before the
 /// root inlines them, so an error in a child is reported in its own terms.
 pub(crate) fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
-    // A child may own `state`, `derive`, `action`, and its instance's own
-    // `resource`s and `mutation`s (LLP 1017 P4c; LLP 1172.013 E9), which
-    // inlining lifts into the root a row per use; never a `task`: only the
-    // root has a clock.
     for c in file.components.iter().skip(1) {
         let is_route_comp = types.shapes.route_components.contains(&c.name);
         let data = c
@@ -43,20 +47,12 @@ pub(crate) fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
             !contract_syntax::inline::device_fact(r) && exact_plan::host_owned_source(&r.source)
         });
         if let Some(r) = host.filter(|_| !is_route_comp) {
-            let root = crate::tasks::declared_name(&file.components[0]);
-            let child = crate::tasks::declared_name(c);
+            let root = file.components[0].declared_name();
+            let child = c.declared_name();
             sink.push(TypeError::new("type-child-resource", format!(
                     "`{}` is the host's, one answer for the app, so only the root (`{root}`) may declare a resource of it; `{}` is a child. Declare `resource {} = {}(…)` in `{root}` and pass `{}` its value as a prop",
                     r.source, child, r.name, r.source, child
                 ), r.span));
-        }
-        if let Some(task) = c.tasks.first() {
-            sink.push(TypeError::new(
-                "type-child-resource", // The rule and the root lead: a root written
-                // below its helpers reads as the child.
-                crate::tasks::child_owns(crate::tasks::declared_name(&file.components[0]), c),
-                task.span,
-            ));
         }
         if is_route_comp && data {
             let state_names: BTreeSet<&str> = c.states.iter().map(|s| s.name.as_str()).collect();

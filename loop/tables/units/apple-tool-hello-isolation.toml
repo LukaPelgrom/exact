@@ -1,0 +1,21 @@
+check = """cargo test -p exact-apple-tool -p exact-macos --test button_metrics --test images --test product_paths --test wakelock \
+    -- --ignored --exact --test-threads=1 stripped_hello_adds_zero_button_bytes stripped_hello_adds_zero_wall_clock_bytes \
+    bytes::stripped_hello_adds_zero_placement_bytes stripped_hello_has_no_display_sleep_code_or_growth"""
+
+builds = "Link stripped device Hello against the device catalogue."
+exclusive = ["target/skelios/device-hello-release"]
+prebuilt = ["cache:apple-device"]
+
+gate = false
+platform = "macos"
+package = "exact-apple-tool"
+paths = ["apple", "engine", "scene", "apps/hello", "host/macos"]
+requires = [
+    "xcrun --sdk iphoneos --show-sdk-path",
+    'test -n "$EXACT_BUTTON_HELLO_BASELINE" && test -n "$EXACT_BUTTON_HELLO_SWIFT"',
+    'test -n "$EXACT_WALL_CLOCK_HELLO_BASELINE"',
+    'test -n "$EXACT_PLACEMENT_HELLO_BASELINE"',
+    'test -f "$EXACT_HELLO_EXECUTABLE" && test -n "$EXACT_HELLO_BYTES"',
+]
+
+reason = "Compare stripped Hello with the parent byte counts. Refuse button, wall clock and list placement symbols on iOS and display sleep assertions in the supplied macOS executable."

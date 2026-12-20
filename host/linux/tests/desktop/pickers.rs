@@ -38,7 +38,7 @@ fn controls(host: &Host<(), impl Http>) -> Vec<Control> {
         &mut Vec::new(),
         &host.surface(),
         None,
-        Visits::default(),
+        &Visits::default(),
         false,
         &HashMap::new(),
         Pictures::default(),
@@ -256,9 +256,17 @@ fn seeded_picker_discards_unmapped_drafts_and_sends_the_visible_time_once() {
     entry.set_text("1:");
     apply.emit_clicked();
     assert!(dialog.is_visible());
+    assert_eq!((hours.selected(), minutes.selected()), (24, 60));
     hours.set_selected(1);
     assert!(!apply.is_sensitive());
     minutes.set_selected(59);
+    assert_eq!(entry.text(), "01:59");
+    assert!(apply.is_sensitive());
+    hours.set_selected(24);
+    assert!(entry.text().is_empty());
+    assert!(!apply.is_sensitive());
+    assert!(rx.try_recv().is_err());
+    hours.set_selected(1);
     assert_eq!(entry.text(), "01:59");
     assert!(apply.is_sensitive());
     apply.emit_clicked();

@@ -25,6 +25,8 @@
 
   private var states: [UInt32: State] = [:]
 
+  func compact(floor: Int) { compactMacDict(&states, floor: floor) }
+
   func retire(
     _ host: SessionView, _ snapshot: Snapshot, _ removed: [UInt32], _ whole: Bool,
     _ recycled: (UInt32) -> Bool
@@ -32,14 +34,14 @@
     guard !states.isEmpty else { return }
     let gone = whole ? host.views.keys.filter { snapshot.node($0) == nil } : removed
     guard !gone.isEmpty else { return }
-    let retiring = Set(gone.compactMap { host.views[$0].map(ObjectIdentifier.init) })
+    lazy var retiring = Set(gone.lazy.compactMap { host.views[$0].map(ObjectIdentifier.init) })
+    lazy var reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     for id in gone {
       guard let old = states.removeValue(forKey: id) else { continue }
       defer { old.clear() }
-      guard !old.exit.isEmpty, !recycled(id),
-        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-        let view = host.views[id], view.window != nil, !view.isHiddenOrHasHiddenAncestor,
-        let layer = old.layer, layer === view.layer
+      guard !old.exit.isEmpty, !recycled(id), !reduced, let view = host.views[id],
+        view.window != nil, !view.isHiddenOrHasHiddenAncestor, let layer = old.layer,
+        layer === view.layer
       else { continue }
       var parent = view.superview
       while let item = parent, !retiring.contains(ObjectIdentifier(item)) {
@@ -50,24 +52,21 @@
   }
 
   func apply(_ host: SessionView, _ snapshot: Snapshot, _ updates: [UInt32]) {
+    guard !states.isEmpty || snapshot.hasTable(.keyframeanim) else { return }
+    lazy var reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     for id in updates {
-      guard let view = host.views[id], let layer = view.layer,
-        let node = snapshot.node(id),
-        snapshot.row(id, .keyframeanim) as ExactSceneKeyframeAnim? != nil
+      guard snapshot.row(id, .keyframeanim) as ExactSceneKeyframeAnim? != nil,
+        let view = host.views[id], let layer = view.layer, let node = snapshot.node(id)
       else {
-        states.removeValue(forKey: id)?.clear()
+        if !states.isEmpty { states.removeValue(forKey: id)?.clear() }
         continue
       }
-      let wire = stringBytes {
-        exact_snapshot_side_text(snapshot.raw, SceneTable.keyframeanim.rawValue, UInt64(id), $0)
-      }
+      let wire = snapshot.sideText(id, .keyframeanim)
       let r: ExactSceneTransform = snapshot.row(id, .transform) ?? .init()
       let (w, h) = (Float(view.bounds.width) / 100, Float(view.bounds.height) / 100)
       let basis = Basis(
-        reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, opacity: layer.opacity,
-        w: w, h: h,
-        angle: r.axis_z < 0 ? -r.angle : r.angle,
-        x: r.tx + r.tx_pct * w, y: r.ty + r.ty_pct * h)
+        reduced: reduced, opacity: layer.opacity, w: w, h: h,
+        angle: r.axis_z < 0 ? -r.angle : r.angle, x: r.tx + r.tx_pct * w, y: r.ty + r.ty_pct * h)
       var old = states[id]
       if old?.layer !== layer || old?.generation != node.generation {
         old?.clear()
@@ -191,11 +190,8 @@
     guard visible, let parent = source.superlayer, !bounds.isEmpty else { return }
     let factor = min(scale, 2048 / max(bounds.width, bounds.height))
     guard
-      let context = CGContext(
-        data: nil, width: Int(ceil(bounds.width * factor)),
-        height: Int(ceil(bounds.height * factor)),
-        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      let context = macBitmapContext(
+        Int(ceil(bounds.width * factor)), Int(ceil(bounds.height * factor)))
     else { return }
     let ghost = CALayer()
     ghost.name = "exact.exit"

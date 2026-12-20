@@ -1,0 +1,4 @@
+{
+  "app": { "name": "Sheet", "id": "dev.exact.sheet" },
+  "grants": ["clipboard.write", "fs.write doc:/"]
+}

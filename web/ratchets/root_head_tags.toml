@@ -1,0 +1,4 @@
+# The document updater with description, image, canonical URL and robots.
+[root_head_tags]
+raw = 942
+brotli = 432

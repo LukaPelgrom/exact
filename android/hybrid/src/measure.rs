@@ -135,6 +135,7 @@ struct MeasureKey<'a> {
     family: u16,
     italic: bool,
     line_bits: u32,
+    spacing_bits: u32,
     tabular: bool,
     width_bits: u32,
     max_lines: u32,
@@ -143,7 +144,8 @@ struct MeasureKey<'a> {
 impl Hash for MeasureKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // The line limit fits 31 bits. Hash every text byte even when the length exceeds 31 bits.
-        state.write_u64(u64::from(self.size_bits) << 32 | u64::from(self.width_bits));
+        let width = self.width_bits ^ self.spacing_bits.rotate_left(16);
+        state.write_u64(u64::from(self.size_bits) << 32 | u64::from(width));
         state.write_u64(
             u64::from(self.line_bits) << 32 | u64::from(self.family) << 16 | u64::from(self.weight),
         );
@@ -190,6 +192,7 @@ impl<M: AndroidMeasure> CachedMeasure<M> {
                     runs.extend_from_slice(&style.font_family.to_le_bytes());
                     runs.push(style.font_style as u8);
                     runs.push(style.font_variant_numeric & 1);
+                    runs.extend_from_slice(&style.letter_spacing.to_le_bytes());
                 }
                 (Cow::Owned(combined), r.paragraph.strut)
             } else {
@@ -211,6 +214,7 @@ impl<M: AndroidMeasure> CachedMeasure<M> {
             family: style.font_family,
             italic: style.font_style as u8 != 0,
             line_bits: style.line_height.unwrap_or(0.0).to_bits(),
+            spacing_bits: style.letter_spacing.to_bits(),
             tabular: style.font_variant_numeric & 1 != 0,
             width_bits: max_width.to_bits(),
             max_lines,

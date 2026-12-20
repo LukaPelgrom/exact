@@ -1,12 +1,30 @@
 //! Optional sections of a pooled field record in their wire order. A section
 //! supplies its own equality and encoder, selected when its first value is set.
-use super::{Change, CoreFault, Fields};
-use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+use super::{CoreFault, Fields};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::{any::Any, fmt};
+
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+pub(crate) fn mix_u64(hash: u64, value: u64) -> u64 {
+    let h = (hash.rotate_left(13) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 31)
+}
+
+#[inline]
+pub(crate) fn mix_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(mix_u64(hash, bytes.len() as u64), |h, &b| {
+            mix_u64(h, u64::from(b))
+        })
+}
 
 pub(crate) trait Part: Any + fmt::Debug {
     fn bit(&self) -> u8;
     fn same(&self, other: &dyn Part) -> bool;
+    fn digest(&self) -> u64;
     fn bytes(&self) -> usize;
     fn encode(&self, bytes: &mut Vec<u8>);
 }
@@ -22,7 +40,7 @@ pub(crate) enum Retained {
     Plain(Fields),
     Extended {
         own: Option<Box<Fields>>,
-        parts: Vec<Rc<dyn Part>>,
+        parts: Box<[Rc<dyn Part>]>,
     },
 }
 
@@ -33,44 +51,51 @@ impl Default for Retained {
         Self::Plain(Fields::default())
     }
 }
-impl core::ops::Deref for Retained {
-    type Target = Fields;
-    fn deref(&self) -> &Fields {
-        const EMPTY: &Fields = &Fields {
-            role: None,
-            level: None,
-            strings: [const { None }; 13],
-        };
-        self.own().unwrap_or(EMPTY)
-    }
-}
-impl core::ops::DerefMut for Retained {
-    fn deref_mut(&mut self) -> &mut Fields {
-        match self {
-            Self::Plain(f) => f,
-            Self::Extended { own, .. } => own.get_or_insert_with(Box::default),
-        }
-    }
-}
+
 impl Retained {
+    #[inline]
     pub(super) fn own(&self) -> Option<&Fields> {
         match self {
             Self::Plain(f) => Some(f),
             Self::Extended { own, .. } => own.as_deref(),
         }
     }
-
+    #[inline]
+    pub(super) fn own_mut(&mut self) -> &mut Fields {
+        match self {
+            Self::Plain(f) => f,
+            Self::Extended { own, .. } => own.get_or_insert_with(Box::default),
+        }
+    }
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Plain(f) if f.is_empty())
+    }
     pub(super) fn compact(&mut self) {
         if let Self::Extended { own, .. } = self {
-            if own.as_deref() == Some(&Fields::default()) {
+            if own.as_deref().is_some_and(Fields::is_empty) {
                 *own = None;
             }
         }
     }
-
+    pub(super) fn digest(&self) -> u64 {
+        self.parts()
+            .iter()
+            .fold(self.own().map_or(FNV_OFFSET, Fields::digest), |h, part| {
+                mix_u64(mix_u64(h, u64::from(part.bit())), part.digest())
+            })
+    }
+    #[inline]
     pub(super) fn parts(&self) -> &[Rc<dyn Part>] {
         match self {
             Self::Plain(_) => &[],
+            Self::Extended { parts, .. } => parts,
+        }
+    }
+    #[inline]
+    pub(super) fn parts_mut(&mut self) -> &mut [Rc<dyn Part>] {
+        match self {
+            Self::Plain(_) => &mut [],
             Self::Extended { parts, .. } => parts,
         }
     }
@@ -78,6 +103,12 @@ impl Retained {
         self.parts()
             .iter()
             .find_map(|p| (&**p as &dyn Any).downcast_ref())
+    }
+    pub(crate) fn part_mut<T: Part>(&mut self) -> Option<&mut T> {
+        self.parts_mut().iter_mut().find_map(|p| {
+            let part: &mut dyn Any = Rc::get_mut(p)?;
+            part.downcast_mut()
+        })
     }
     pub(crate) fn replace(
         &mut self,
@@ -89,201 +120,110 @@ impl Retained {
             let mut parts = Vec::new();
             parts.try_reserve_exact(1)?;
             parts.push(value);
-            let own = (*fields != Fields::default()).then(|| Box::new(core::mem::take(fields)));
-            *self = Self::Extended { own, parts };
+            let own = (!fields.is_empty()).then(|| Box::new(core::mem::take(fields)));
+            *self = Self::Extended {
+                own,
+                parts: parts.into_boxed_slice(),
+            };
         } else if let Self::Extended { own, parts } = self {
             match (parts.binary_search_by_key(&bit, |p| p.bit()), value) {
                 (Ok(i), Some(v)) => parts[i] = v,
-                (Err(i), Some(v)) => {
-                    parts.try_reserve_exact(1)?;
-                    parts.insert(i, v);
-                }
-                (Ok(i), None) => {
-                    parts.remove(i);
-                    if parts.is_empty() {
-                        *self = Self::Plain(own.take().map(|f| *f).unwrap_or_default());
-                    }
+                (Ok(_), None) if parts.len() == 1 => {
+                    *self = Self::Plain(own.take().map(|f| *f).unwrap_or_default());
                 }
                 (Err(_), None) => {}
+                (pos, val) => *parts = super::edited(parts, pos, val)?,
             }
         }
         Ok(())
     }
-    pub(super) fn choice(&self, field: u16) -> Option<u32> {
-        let rows = &self.part::<Choices>()?.0;
+    pub(super) fn entry<V: EntryValue, const BIT: u8>(&self, field: u16) -> Option<V> {
+        let rows = &self.part::<MapPart<V, BIT>>()?.0;
         rows.binary_search_by_key(&field, |p| p.0)
             .ok()
             .map(|i| rows[i].1)
     }
-    pub(super) fn choice_pair(&self, field: u16) -> Option<[u32; 2]> {
-        let rows = &self.part::<ChoicePairs>()?.0;
-        rows.binary_search_by_key(&field, |p| p.0)
-            .ok()
-            .map(|i| rows[i].1)
+    pub(super) fn set_entry<V: EntryValue, const BIT: u8>(
+        &mut self,
+        field: u16,
+        value: Option<V>,
+    ) -> Result<(), CoreFault> {
+        let old = self.part::<MapPart<V, BIT>>().map_or(&[][..], |v| &v.0);
+        let at = old.binary_search_by_key(&field, |p| p.0);
+        match (at, value) {
+            (Ok(i), Some(v)) if old[i].1 == v => return Ok(()),
+            (Err(_), None) => return Ok(()),
+            (Ok(_), None) if old.len() == 1 => return self.replace(BIT, None),
+            (Ok(i), Some(v)) => {
+                if let Some(existing) = self.part_mut::<MapPart<V, BIT>>() {
+                    existing.0[i].1 = v;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let old = self.part::<MapPart<V, BIT>>().map_or(&[][..], |v| &v.0);
+        let boxed = super::edited(old, at, value.map(|v| (field, v)))?;
+        if let Some(existing) = self.part_mut::<MapPart<V, BIT>>() {
+            existing.0 = boxed;
+            Ok(())
+        } else {
+            self.replace(BIT, Some(Rc::new(MapPart::<V, BIT>(boxed))))
+        }
+    }
+}
+
+pub(super) trait EntryValue: Copy + Eq + fmt::Debug + 'static {
+    const ROW_BYTES: usize;
+    fn digest(self, key: u16, hash: u64) -> u64;
+    fn encode(self, bytes: &mut Vec<u8>);
+}
+
+impl EntryValue for u32 {
+    const ROW_BYTES: usize = 6;
+    fn digest(self, key: u16, hash: u64) -> u64 {
+        mix_u64(hash, (u64::from(key) << 32) | u64::from(self))
+    }
+    fn encode(self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.to_le_bytes());
+    }
+}
+
+impl EntryValue for [u32; 2] {
+    const ROW_BYTES: usize = 10;
+    fn digest(self, key: u16, hash: u64) -> u64 {
+        mix_u64(
+            mix_u64(hash, u64::from(key)),
+            (u64::from(self[0]) << 32) | u64::from(self[1]),
+        )
+    }
+    fn encode(self, bytes: &mut Vec<u8>) {
+        bytes.extend(self[0].to_le_bytes());
+        bytes.extend(self[1].to_le_bytes());
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Choices(Vec<(u16, u32)>);
+struct MapPart<V, const BIT: u8>(Box<[(u16, V)]>);
 
-impl Part for Choices {
+impl<V: EntryValue, const BIT: u8> Part for MapPart<V, BIT> {
     fn bit(&self) -> u8 {
-        1
+        BIT
     }
     fn same(&self, other: &dyn Part) -> bool {
         (other as &dyn Any).downcast_ref() == Some(self)
     }
+    fn digest(&self) -> u64 {
+        self.0.iter().fold(FNV_OFFSET, |h, &(k, v)| v.digest(k, h))
+    }
     fn bytes(&self) -> usize {
-        4 + 6 * self.0.len()
+        4 + V::ROW_BYTES * self.0.len()
     }
     fn encode(&self, bytes: &mut Vec<u8>) {
         bytes.extend((self.0.len() as u32).to_le_bytes());
-        for &(field, choice) in &self.0 {
+        for &(field, value) in &self.0 {
             bytes.extend(field.to_le_bytes());
-            bytes.extend(choice.to_le_bytes());
+            value.encode(bytes);
         }
-    }
-}
-
-pub(crate) struct Choice(pub u16, pub u32);
-impl Change for Choice {
-    fn apply(&self, record: &mut Retained) -> Result<(), CoreFault> {
-        let old = record.part::<Choices>().map_or(&[][..], |v| &v.0);
-        let at = old.binary_search_by_key(&self.0, |p| p.0);
-        if at.is_ok_and(|i| old[i].1 == self.1) {
-            return Ok(());
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(old.len() + usize::from(at.is_err()))?;
-        rows.extend_from_slice(old);
-        match at {
-            Ok(i) => rows[i].1 = self.1,
-            Err(i) => rows.insert(i, (self.0, self.1)),
-        }
-        record.replace(1, Some(Rc::new(Choices(rows))))
-    }
-    fn apply_changed(&self, record: &mut Retained) -> Result<bool, CoreFault> {
-        let old = record.part::<Choices>().map_or(&[][..], |v| &v.0);
-        let at = old.binary_search_by_key(&self.0, |p| p.0);
-        if at.is_ok_and(|i| old[i].1 == self.1) {
-            return Ok(false);
-        }
-        self.apply(record)?;
-        Ok(true)
-    }
-    fn refused(&self) -> Option<String> {
-        None
-    }
-}
-
-pub(crate) struct ClearChoice(pub u16);
-impl Change for ClearChoice {
-    fn apply(&self, record: &mut Retained) -> Result<(), CoreFault> {
-        let old = record.part::<Choices>().map_or(&[][..], |v| &v.0);
-        let Ok(i) = old.binary_search_by_key(&self.0, |p| p.0) else {
-            return Ok(());
-        };
-        if old.len() == 1 {
-            return record.replace(1, None);
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(old.len() - 1)?;
-        rows.extend_from_slice(&old[..i]);
-        rows.extend_from_slice(&old[i + 1..]);
-        record.replace(1, Some(Rc::new(Choices(rows))))
-    }
-    fn apply_changed(&self, record: &mut Retained) -> Result<bool, CoreFault> {
-        let old = record.part::<Choices>().map_or(&[][..], |v| &v.0);
-        if old.binary_search_by_key(&self.0, |p| p.0).is_err() {
-            return Ok(false);
-        }
-        self.apply(record)?;
-        Ok(true)
-    }
-    fn refused(&self) -> Option<String> {
-        None
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ChoicePairs(Vec<(u16, [u32; 2])>);
-
-impl Part for ChoicePairs {
-    fn bit(&self) -> u8 {
-        3
-    }
-    fn same(&self, other: &dyn Part) -> bool {
-        (other as &dyn Any).downcast_ref() == Some(self)
-    }
-    fn bytes(&self) -> usize {
-        4 + 10 * self.0.len()
-    }
-    fn encode(&self, bytes: &mut Vec<u8>) {
-        bytes.extend((self.0.len() as u32).to_le_bytes());
-        for &(field, pair) in &self.0 {
-            bytes.extend(field.to_le_bytes());
-            bytes.extend(pair[0].to_le_bytes());
-            bytes.extend(pair[1].to_le_bytes());
-        }
-    }
-}
-
-pub(crate) struct ChoicePair(pub u16, pub [u32; 2]);
-impl Change for ChoicePair {
-    fn apply(&self, record: &mut Retained) -> Result<(), CoreFault> {
-        let old = record.part::<ChoicePairs>().map_or(&[][..], |v| &v.0);
-        let at = old.binary_search_by_key(&self.0, |p| p.0);
-        if at.is_ok_and(|i| old[i].1 == self.1) {
-            return Ok(());
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(old.len() + usize::from(at.is_err()))?;
-        rows.extend_from_slice(old);
-        match at {
-            Ok(i) => rows[i].1 = self.1,
-            Err(i) => rows.insert(i, (self.0, self.1)),
-        }
-        record.replace(3, Some(Rc::new(ChoicePairs(rows))))
-    }
-    fn apply_changed(&self, record: &mut Retained) -> Result<bool, CoreFault> {
-        let old = record.part::<ChoicePairs>().map_or(&[][..], |v| &v.0);
-        let at = old.binary_search_by_key(&self.0, |p| p.0);
-        if at.is_ok_and(|i| old[i].1 == self.1) {
-            return Ok(false);
-        }
-        self.apply(record)?;
-        Ok(true)
-    }
-    fn refused(&self) -> Option<String> {
-        None
-    }
-}
-
-pub(crate) struct ClearChoicePair(pub u16);
-impl Change for ClearChoicePair {
-    fn apply(&self, record: &mut Retained) -> Result<(), CoreFault> {
-        let old = record.part::<ChoicePairs>().map_or(&[][..], |v| &v.0);
-        let Ok(i) = old.binary_search_by_key(&self.0, |p| p.0) else {
-            return Ok(());
-        };
-        if old.len() == 1 {
-            return record.replace(3, None);
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(old.len() - 1)?;
-        rows.extend_from_slice(&old[..i]);
-        rows.extend_from_slice(&old[i + 1..]);
-        record.replace(3, Some(Rc::new(ChoicePairs(rows))))
-    }
-    fn apply_changed(&self, record: &mut Retained) -> Result<bool, CoreFault> {
-        let old = record.part::<ChoicePairs>().map_or(&[][..], |v| &v.0);
-        if old.binary_search_by_key(&self.0, |p| p.0).is_err() {
-            return Ok(false);
-        }
-        self.apply(record)?;
-        Ok(true)
-    }
-    fn refused(&self) -> Option<String> {
-        None
     }
 }

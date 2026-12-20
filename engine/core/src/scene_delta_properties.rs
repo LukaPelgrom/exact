@@ -1,11 +1,12 @@
 //! Authored fields retained with one node. A text-only node has no field allocation.
 use super::{columns, CoreFault, Handle, Pool, Text};
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 #[path = "scene_delta_styles.rs"]
 mod styles;
-pub(crate) use styles::{Choice, ChoicePair, ClearChoice, ClearChoicePair, Part, Retained};
+pub(super) use styles::{mix_bytes, mix_u64, FNV_OFFSET};
+pub(crate) use styles::{Part, Retained};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
 pub enum StringProperty {
     TestId,
@@ -23,43 +24,118 @@ pub enum StringProperty {
     Placeholder,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+enum Strings {
+    #[default]
+    Empty,
+    One((StringProperty, Text)),
+    Many(Box<[(StringProperty, Text)]>),
+}
+
+/// Copy the two unchanged runs into their final positions. A removal
+/// reserves the smaller size so boxing the result needs no reallocation.
+pub(super) fn edited<T: Clone>(
+    rows: &[T],
+    at: Result<usize, usize>,
+    value: Option<T>,
+) -> Result<Box<[T]>, CoreFault> {
+    let (start, end) = match at {
+        Ok(i) => (i, i + 1),
+        Err(i) => (i, i),
+    };
+    let mut next = Vec::new();
+    next.try_reserve_exact(rows.len() - (end - start) + usize::from(value.is_some()))?;
+    next.extend_from_slice(&rows[..start]);
+    next.extend(value);
+    next.extend_from_slice(&rows[end..]);
+    Ok(next.into_boxed_slice())
+}
+
+impl Strings {
+    #[inline]
+    fn as_slice(&self) -> &[(StringProperty, Text)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(rows) => rows,
+        }
+    }
+    fn set(&mut self, key: StringProperty, text: Option<Text>) -> Result<(), CoreFault> {
+        let slice = self.as_slice();
+        let at = slice.binary_search_by_key(&key, |&(k, _)| k);
+        match (at, text) {
+            (Ok(i), Some(t)) if slice[i].1 == t => {}
+            (Ok(i), Some(t)) => match self {
+                Self::One(e) => e.1 = t,
+                Self::Many(rows) => rows[i].1 = t,
+                Self::Empty => unreachable!("found a string in an empty record"),
+            },
+            (Err(_), None) => {}
+            (Ok(_), None) if slice.len() == 1 => *self = Self::Empty,
+            (Err(_), Some(t)) if slice.is_empty() => *self = Self::One((key, t)),
+            (Ok(i), None) if slice.len() == 2 => *self = Self::One(slice[1 - i].clone()),
+            (pos, val) => *self = Self::Many(edited(slice, pos, val.map(|t| (key, t)))?),
+        }
+        Ok(())
+    }
+}
+
 /// A node's own fields: the record a node holds when its plan sets a property with a
 /// field of its own. It has no member for carried columns.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Fields {
     role: Option<u32>,
     level: Option<u32>,
-    strings: [Option<Text>; 13],
+    strings: Strings,
 }
 
 impl Fields {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.role.is_none() && self.level.is_none() && matches!(self.strings, Strings::Empty)
+    }
+    #[inline]
+    fn string(&self, field: StringProperty) -> Option<&Text> {
+        self.strings
+            .as_slice()
+            .iter()
+            .find_map(|(k, t)| (*k == field).then_some(t))
+    }
+    pub(super) fn digest(&self) -> u64 {
+        if self.is_empty() {
+            return FNV_OFFSET;
+        }
+        let h = mix_u64(
+            mix_u64(FNV_OFFSET, self.role.map_or(u64::MAX, u64::from)),
+            self.level.map_or(u64::MAX, u64::from),
+        );
+        self.strings.as_slice().iter().fold(h, |h, (k, text)| {
+            text.with_str(|s| mix_bytes(mix_u64(h, *k as u64), s.as_bytes()))
+        })
+    }
     #[inline]
     fn bytes(&self) -> usize {
         2 + 4 * (usize::from(self.role.is_some()) + usize::from(self.level.is_some()))
             + self
                 .strings
+                .as_slice()
                 .iter()
-                .flatten()
-                .map(|s| 4 + s.len())
+                .map(|(_, s)| 4 + s.len())
                 .sum::<usize>()
     }
     /// The mask, the role and level, then each string; `more` is the mask's other bits.
     #[inline]
     fn encode(&self, more: u16, bytes: &mut Vec<u8>) {
-        let mask = more | u16::from(self.role.is_some()) | u16::from(self.level.is_some()) << 1;
-        bytes.extend(
-            self.strings
-                .iter()
-                .enumerate()
-                .fold(mask, |bits, (i, s)| {
-                    bits | u16::from(s.is_some()) << (i + 2)
-                })
-                .to_le_bytes(),
+        let strings = self.strings.as_slice();
+        let mask = strings.iter().fold(
+            more | u16::from(self.role.is_some()) | u16::from(self.level.is_some()) << 1,
+            |bits, &(k, _)| bits | 1u16 << (k as u8 + 2),
         );
+        bytes.extend(mask.to_le_bytes());
         for value in [self.role, self.level].into_iter().flatten() {
             bytes.extend(value.to_le_bytes());
         }
-        for text in self.strings.iter().flatten() {
+        for (_, text) in strings {
             bytes.extend((text.len() as u32).to_le_bytes());
             text.0.read(|s| bytes.extend_from_slice(s.as_bytes()));
         }
@@ -69,14 +145,25 @@ impl Fields {
 #[derive(Clone, Default)]
 pub struct Properties(Option<Handle<Retained>>);
 impl Properties {
+    #[cfg(test)]
+    pub(crate) fn identical(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a.identical(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn matches_retained(&self, fields: &Retained) -> bool {
+        self.0.as_ref().is_some_and(|h| h.read(|old| old == fields))
+    }
     pub(super) fn present(&self) -> bool {
         self.0.is_some()
     }
     pub fn role(&self) -> Option<u32> {
-        self.0.as_ref()?.read(|f| f.role)
+        self.0.as_ref()?.read(|f| f.own()?.role)
     }
     pub fn heading_level(&self) -> Option<u32> {
-        self.0.as_ref()?.read(|f| f.level)
+        self.0.as_ref()?.read(|f| f.own()?.level)
     }
     pub fn navigation_mode(text: &str) -> Result<u32, CoreFault> {
         match text {
@@ -87,18 +174,40 @@ impl Properties {
         }
     }
     pub fn owned(&self, field: StringProperty) -> Result<Option<alloc::string::String>, CoreFault> {
-        self.string(field).map(|t| t.try_string()).transpose()
+        self.with_string(field, super::owned_text).transpose()
     }
     pub fn string(&self, field: StringProperty) -> Option<Text> {
-        self.0.as_ref()?.read(|f| f.strings[field as usize].clone())
+        self.0.as_ref()?.read(|f| f.own()?.string(field).cloned())
+    }
+    pub(crate) fn with_string<R>(
+        &self,
+        field: StringProperty,
+        read: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        self.0
+            .as_ref()?
+            .read(|f| f.own()?.string(field).map(|t| t.with_str(read)))
+    }
+    pub(crate) fn has_string(&self, field: StringProperty) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|h| h.read(|f| f.own().and_then(|o| o.string(field)).is_some()))
+    }
+    pub fn has_role_token(&self, token: &str) -> bool {
+        self.with_string(StringProperty::RoleTokens, |roles| {
+            roles.split_ascii_whitespace().any(|role| role == token)
+        }) == Some(true)
+    }
+    pub(crate) fn string_eq(&self, field: StringProperty, expected: &str) -> bool {
+        self.with_string(field, |s| s == expected) == Some(true)
     }
     /// Optional wire sections are reached through the pooled field record. An
     /// ordinary property reader always takes the same path to its field.
     pub fn style_choice(&self, field: u16) -> Option<u32> {
-        self.0.as_ref()?.read(|f| f.choice(field))
+        self.0.as_ref()?.read(|f| f.entry::<u32, 1>(field))
     }
     pub fn style_choice_pair(&self, field: u16) -> Option<[u32; 2]> {
-        self.0.as_ref()?.read(|f| f.choice_pair(field))
+        self.0.as_ref()?.read(|f| f.entry::<[u32; 2], 3>(field))
     }
     pub fn carried(&self) -> Option<Rc<dyn columns::Set>> {
         self.0.as_ref()?.read(columns::held)
@@ -113,7 +222,7 @@ impl Properties {
         self.0.as_ref().map_or(0, |h| {
             h.read(|f| {
                 let parts = f.parts();
-                f.bytes()
+                f.own().map_or(2, Fields::bytes)
                     + usize::from(!parts.is_empty())
                     + parts.iter().map(|p| p.bytes()).sum::<usize>()
             })
@@ -123,7 +232,11 @@ impl Properties {
         if let Some(record) = &self.0 {
             record.read(|f| {
                 let parts = f.parts();
-                f.encode(u16::from(!parts.is_empty()) << 15, bytes);
+                let more = u16::from(!parts.is_empty()) << 15;
+                match f.own() {
+                    Some(own) => own.encode(more, bytes),
+                    None => bytes.extend(more.to_le_bytes()),
+                }
                 if !parts.is_empty() {
                     bytes.push(parts.iter().fold(0, |bits, part| bits | part.bit()));
                     for part in parts {
@@ -166,116 +279,191 @@ pub(crate) enum PropertyWrite {
 /// A change to an optional wire section. Only its writer links its representation.
 pub(crate) trait Change {
     fn apply(&self, record: &mut Retained) -> Result<(), CoreFault>;
-    fn apply_changed(&self, record: &mut Retained) -> Result<bool, CoreFault> {
-        let before = record.clone();
-        self.apply(record)?;
-        Ok(*record != before)
-    }
     fn refused(&self) -> Option<alloc::string::String>;
-    fn column(&self) -> Option<(u16, Option<&columns::Value>)> {
+    fn column(&self) -> Option<(u16, Option<&columns::Value>)>;
+}
+
+struct Recent<T, const N: usize>([[Option<(u64, T)>; 2]; N]);
+impl<T, const N: usize> Default for Recent<T, N> {
+    fn default() -> Self {
+        Self([const { [None, None] }; N])
+    }
+}
+impl<T: Clone, const N: usize> Recent<T, N> {
+    fn bucket(&mut self, hash: u64) -> &mut [Option<(u64, T)>; 2] {
+        &mut self.0[((hash ^ (hash >> 32)) as usize) & (N - 1)]
+    }
+    fn get(&mut self, hash: u64, same: impl Fn(&T) -> bool) -> Option<T> {
+        let bucket = self.bucket(hash);
+        for i in 0..2 {
+            if let Some((h, cached)) = &bucket[i] {
+                if *h == hash && same(cached) {
+                    let hit = cached.clone();
+                    if i == 1 {
+                        bucket.swap(0, 1);
+                    }
+                    return Some(hit);
+                }
+            }
+        }
         None
+    }
+    fn put(&mut self, hash: u64, value: T) {
+        let bucket = self.bucket(hash);
+        bucket[1] = bucket[0].take();
+        bucket[0] = Some((hash, value));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecentProperties {
+    slots: Recent<Properties, 32>,
+    parts: Recent<Rc<dyn Part>, 32>,
+}
+impl RecentProperties {
+    fn dedup_parts(&mut self, fields: &mut Retained) {
+        for part in fields.parts_mut() {
+            let hash = mix_u64(part.digest(), u64::from(part.bit()));
+            if let Some(hit) = self
+                .parts
+                .get(hash, |c| Rc::ptr_eq(c, part) || c.same(&**part))
+            {
+                *part = hit;
+            } else {
+                self.parts.put(hash, part.clone());
+            }
+        }
+    }
+    fn dedup(&mut self, props: &mut Properties) {
+        let Some(handle) = &props.0 else { return };
+        let hash = handle.read(Retained::digest);
+        if let Some(hit) = self.slots.get(hash, |cached| *cached == *props) {
+            *props = hit;
+        } else {
+            self.slots.put(hash, props.clone());
+        }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct PropertyStorage {
-    pool: Option<Pool<Retained>>,
+    pub(super) pool: Option<Pool<Retained>>,
 }
 impl PropertyStorage {
-    pub(crate) fn update(
+    fn is_noop(current: &Properties, write: &PropertyWrite) -> bool {
+        match write {
+            PropertyWrite::Choice(field, choice) => current.style_choice(*field) == Some(*choice),
+            PropertyWrite::ClearChoice(field) => current.style_choice(*field).is_none(),
+            PropertyWrite::ChoicePair(field, pair) => {
+                current.style_choice_pair(*field) == Some(*pair)
+            }
+            PropertyWrite::ClearChoicePair(field) => current.style_choice_pair(*field).is_none(),
+            PropertyWrite::Role(role) => current.role() == *role,
+            PropertyWrite::Heading(level) => current.heading_level() == *level,
+            PropertyWrite::String(kind, text) => match &current.0 {
+                None => text.is_none(),
+                Some(h) => h.read(|f| f.own().and_then(|o| o.string(*kind)) == text.as_ref()),
+            },
+            PropertyWrite::Section(_) => false,
+        }
+    }
+
+    fn apply_one(fields: &mut Retained, write: &PropertyWrite) -> Result<(), CoreFault> {
+        use PropertyWrite::*;
+        match write {
+            String(kind, text) => {
+                if text.is_some() || fields.own().and_then(|o| o.string(*kind)).is_some() {
+                    fields.own_mut().strings.set(*kind, text.clone())?;
+                }
+            }
+            Role(role) => {
+                if fields.own().and_then(|o| o.role) != *role {
+                    fields.own_mut().role = *role;
+                }
+            }
+            Heading(level) => {
+                if fields.own().and_then(|o| o.level) != *level {
+                    fields.own_mut().level = *level;
+                }
+            }
+            Choice(field, choice) => fields.set_entry::<u32, 1>(*field, Some(*choice))?,
+            ClearChoice(field) => fields.set_entry::<u32, 1>(*field, None)?,
+            ChoicePair(field, pair) => fields.set_entry::<[u32; 2], 3>(*field, Some(*pair))?,
+            ClearChoicePair(field) => fields.set_entry::<[u32; 2], 3>(*field, None)?,
+            Section(change) => change.apply(fields)?,
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn update(
         &mut self,
         current: &Properties,
         write: &PropertyWrite,
     ) -> Result<Properties, CoreFault> {
-        match write {
-            PropertyWrite::Choice(field, choice) => {
-                if current.style_choice(*field) == Some(*choice) {
-                    return Ok(current.clone());
+        let mut next = current.clone();
+        self.update_run_in_place(&mut next, core::iter::once(write), None)?;
+        Ok(next)
+    }
+
+    pub(crate) fn update_run_in_place<'a>(
+        &mut self,
+        current: &mut Properties,
+        mut writes: impl Iterator<Item = &'a PropertyWrite>,
+        mut recent: Option<&mut RecentProperties>,
+    ) -> Result<(), CoreFault> {
+        // Skip equal assignments before copying or mutating a retained optional section.
+        let Some(first) = writes.find(|write| !Self::is_noop(current, write)) else {
+            return Ok(());
+        };
+        if let Some(handle) = current.0.as_ref().filter(|h| h.sole()) {
+            let empty = handle.write(|fields| {
+                for write in core::iter::once(first).chain(writes) {
+                    Self::apply_one(fields, write)?;
                 }
-            }
-            PropertyWrite::ClearChoice(field) => {
-                if current.style_choice(*field).is_none() {
-                    return Ok(current.clone());
+                fields.compact();
+                if let Some(cache) = recent.as_deref_mut() {
+                    cache.dedup_parts(fields);
                 }
+                Ok::<bool, CoreFault>(fields.is_empty())
+            })?;
+            if empty {
+                *current = Properties::default();
+            } else if let Some(cache) = recent.as_deref_mut() {
+                cache.dedup(current);
             }
-            PropertyWrite::ChoicePair(field, pair) => {
-                if current.style_choice_pair(*field) == Some(*pair) {
-                    return Ok(current.clone());
-                }
-            }
-            PropertyWrite::ClearChoicePair(field) => {
-                if current.style_choice_pair(*field).is_none() {
-                    return Ok(current.clone());
-                }
-            }
-            _ => {}
+            return Ok(());
         }
         let mut fields = current
             .0
             .as_ref()
             .map_or_else(Retained::default, |h| h.read(Clone::clone));
-        let unchanged = match write {
-            PropertyWrite::String(kind, text) => {
-                if fields.strings[*kind as usize] == *text {
-                    true
-                } else {
-                    fields.strings[*kind as usize] = text.clone();
-                    false
-                }
-            }
-            PropertyWrite::Role(role) => {
-                if fields.role == *role {
-                    true
-                } else {
-                    fields.role = *role;
-                    false
-                }
-            }
-            PropertyWrite::Heading(level) => {
-                if fields.level == *level {
-                    true
-                } else {
-                    fields.level = *level;
-                    false
-                }
-            }
-            PropertyWrite::Choice(field, choice) => {
-                Choice(*field, *choice).apply(&mut fields)?;
-                false
-            }
-            PropertyWrite::ClearChoice(field) => {
-                ClearChoice(*field).apply(&mut fields)?;
-                false
-            }
-            PropertyWrite::ChoicePair(field, pair) => {
-                ChoicePair(*field, *pair).apply(&mut fields)?;
-                false
-            }
-            PropertyWrite::ClearChoicePair(field) => {
-                ClearChoicePair(*field).apply(&mut fields)?;
-                false
-            }
-            PropertyWrite::Section(change) => {
-                let changed = change.apply_changed(&mut fields)?;
-                !changed
-            }
-        };
-        if unchanged {
-            return Ok(current.clone());
+        for write in core::iter::once(first).chain(writes) {
+            Self::apply_one(&mut fields, write)?;
         }
-        if matches!(
-            write,
-            PropertyWrite::String(_, None)
-                | PropertyWrite::Role(None)
-                | PropertyWrite::Heading(None)
-        ) {
-            fields.compact();
+        fields.compact();
+        if fields.is_empty() {
+            *current = Properties::default();
+            return Ok(());
         }
-        if fields == Retained::default() {
-            return Ok(Properties::default());
+        if current.matches_retained(&fields) {
+            return Ok(());
+        }
+        let hash = recent.as_ref().map(|_| fields.digest());
+        if let (Some(cache), Some(hash)) = (recent.as_deref_mut(), hash) {
+            if let Some(cached) = cache.slots.get(hash, |c| c.matches_retained(&fields)) {
+                *current = cached;
+                return Ok(());
+            }
+            cache.dedup_parts(&mut fields);
         }
         let pool = self.pool.get_or_insert_with(Pool::default);
-        Ok(Properties(Some(pool.put(fields)?)))
+        let next = Properties(Some(pool.put(fields)?));
+        if let (Some(cache), Some(hash)) = (recent, hash) {
+            cache.slots.put(hash, next.clone());
+        }
+        *current = next;
+        Ok(())
     }
 }
 
@@ -513,9 +701,8 @@ impl super::TextNode {
     pub fn display_fields(&self, text: bool, input: bool) -> Result<DisplayFields, CoreFault> {
         let props = &self.properties;
         let heading = props
-            .string(StringProperty::RoleTokens)
-            .filter(|s| *s == "heading")
-            .map(|_| {
+            .string_eq(StringProperty::RoleTokens, "heading")
+            .then(|| {
                 (
                     props.heading_level().unwrap_or(2),
                     self.layout.map_or(16., |l| l.text.size(l.font_size)),
@@ -525,9 +712,9 @@ impl super::TextNode {
                 )
             });
         let value = if text {
-            Some(self.text.clone())
+            Some(self.text.try_string()?)
         } else if input {
-            props.string(StringProperty::Value)
+            props.owned(StringProperty::Value)?
         } else {
             None
         };
@@ -540,10 +727,7 @@ impl super::TextNode {
             role: props.role(),
             heading,
             label: props.owned(StringProperty::Label)?,
-            text: value
-                .filter(|s| *s != "")
-                .map(|s| s.try_string())
-                .transpose()?,
+            text: value.filter(|s| !s.is_empty()),
         })
     }
     pub fn frame(&self) -> [f32; 4] {
@@ -667,63 +851,181 @@ pub struct Typography {
     pub face: crate::style_ir::TextFace,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seeded_optional_sections_do_not_duplicate_empty_fields() {
-        use PropertyWrite::*;
-        let mut storage = PropertyStorage::default();
-        let initial = Properties::default();
-        let mut styled = storage.update(&initial, &Choice(7, 4)).unwrap();
-        styled = storage.update(&styled, &ChoicePair(3, [2, 5])).unwrap();
-        let both = storage.update(&styled, &Role(Some(9))).unwrap();
-        assert_eq!(both.role(), Some(9));
-        assert_eq!(both.style_choice(7), Some(4));
-        let ordinary = storage.update(&both, &ClearChoice(7)).unwrap();
-        let ordinary = storage.update(&ordinary, &ClearChoicePair(3)).unwrap();
-        assert_eq!(ordinary, storage.update(&initial, &Role(Some(9))).unwrap());
-        let reversed = storage.update(&ordinary, &ChoicePair(3, [2, 5])).unwrap();
-        let reversed = storage.update(&reversed, &Choice(7, 4)).unwrap();
-        assert_eq!(reversed, both);
-        let mut bytes = Vec::new();
-        both.encode(&mut bytes);
-        assert_eq!(&bytes[..6], &[1, 128, 9, 0, 0, 0]);
-        let cleared = storage.update(&both, &Role(None)).unwrap();
-        assert_eq!(cleared, styled);
-        for record in [&styled, &cleared] {
-            let mut bytes = Vec::new();
-            record.encode(&mut bytes);
-            assert_eq!(bytes.len(), record.bytes());
-            assert_eq!(&bytes[..2], &[0, 128]);
-            assert_eq!(record.style_choice_pair(3), Some([2, 5]));
-            assert!(record.0.as_ref().unwrap().read(|r| r.own().is_none()));
+impl crate::Turn<'_> {
+    /// Collect mounted and in-turn staged split-pane sites (`NavigationKey` panes,
+    /// `navigationSplit="placeholder"` boxes, and `NavigationBack` outlets) before
+    /// `flush_layout()` so per-column width constraints apply in one layout turn
+    /// (`LLP 1212.003` D1, `P1`).
+    pub fn split_sites(&self, split_prop: u16, presentation: u16) -> crate::SplitSites {
+        use crate::{journal::Write, SlotId};
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use columns::Value as ColValue;
+        let mut keyed = BTreeMap::<SlotId, u64>::new();
+        let mut presentations = BTreeMap::new();
+        let mut placeholders = BTreeSet::<SlotId>::new();
+        let mut outlets = BTreeSet::<SlotId>::new();
+        self.session.scene.reader.for_each_node(|node| {
+            if let Some(Ok(visit)) = node
+                .properties
+                .with_string(StringProperty::NavigationKey, str::parse::<u64>)
+            {
+                keyed.insert(node.id, visit);
+            }
+            if node.properties.has_string(StringProperty::NavigationBack) {
+                outlets.insert(node.id);
+            }
+            if let Some(set) = node.properties.carried() {
+                if matches!(set.get(split_prop), Some(ColValue::Str(t)) if *t == "placeholder") {
+                    placeholders.insert(node.id);
+                }
+                if let Some(ColValue::Str(text)) = set.get(presentation) {
+                    presentations.insert(node.id, text.clone());
+                }
+            }
+            true
+        });
+        for write in &self.session.scratch.writes {
+            match write {
+                Write::Remove(id) => {
+                    keyed.remove(id);
+                    presentations.remove(id);
+                    placeholders.remove(id);
+                    outlets.remove(id);
+                }
+                Write::Property(id, PropertyWrite::String(StringProperty::NavigationKey, text)) => {
+                    match text
+                        .as_ref()
+                        .and_then(|t| t.with_str(|s| s.parse::<u64>().ok()))
+                    {
+                        Some(visit) => {
+                            keyed.insert(*id, visit);
+                        }
+                        None => {
+                            keyed.remove(id);
+                        }
+                    }
+                }
+                Write::Property(
+                    id,
+                    PropertyWrite::String(StringProperty::NavigationBack, text),
+                ) => {
+                    if text.is_some() {
+                        outlets.insert(*id);
+                    } else {
+                        outlets.remove(id);
+                    }
+                }
+                Write::Property(id, PropertyWrite::Section(change)) => {
+                    if let Some((col, value)) = change.column() {
+                        if col == presentation {
+                            if let Some(ColValue::Str(text)) = value {
+                                presentations.insert(*id, text.clone());
+                            } else {
+                                presentations.remove(id);
+                            }
+                        } else if col == split_prop {
+                            if matches!(value, Some(ColValue::Str(t)) if *t == "placeholder") {
+                                placeholders.insert(*id);
+                            } else {
+                                placeholders.remove(id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        let cleared = storage.update(&cleared, &ClearChoicePair(3)).unwrap();
-        assert_eq!(storage.update(&cleared, &ClearChoice(7)).unwrap(), initial);
+        crate::SplitSites {
+            keyed: keyed.into_iter().collect(),
+            presentations,
+            placeholders: placeholders.into_iter().collect(),
+            outlets: outlets.into_iter().collect(),
+        }
     }
 
-    /// A node that sets only a property with a field of its own holds no word for carried
-    /// columns: its record is its role, its level and its strings, and what the node
-    /// holds of a record is one pooled handle, as before a node could carry a column.
-    #[test]
-    fn a_field_record_holds_no_word_for_columns() {
-        use core::mem::size_of;
-        let own = size_of::<(Option<u32>, Option<u32>, [Option<Text>; 13])>();
-        assert_eq!(size_of::<Fields>(), own);
-        assert_eq!(size_of::<Retained>(), own);
-        assert_eq!(
-            size_of::<Properties>(),
-            size_of::<Option<Handle<Retained>>>()
-        );
-        // A session's storage is its pool alone, as before a node could carry a column,
-        // and a staged write is no larger for the column it may be.
-        assert_eq!(
-            size_of::<PropertyStorage>(),
-            size_of::<Option<Pool<Retained>>>()
-        );
-        let string = size_of::<(StringProperty, Option<Text>)>();
-        assert!(size_of::<PropertyWrite>() <= string + size_of::<u64>());
+    /// Resolve the first matching ID in document order before checking its role.
+    pub fn has_dialog_target(
+        &self,
+        target_id: &str,
+        popover_prop: u16,
+        kind: crate::DialogTarget,
+    ) -> bool {
+        use crate::{journal::Write, DialogTarget};
+        use alloc::collections::BTreeSet;
+        if target_id.is_empty() {
+            return false;
+        }
+        let reader = &self.session.scene.reader;
+        let writes = &self.session.scratch.writes;
+        let mut ids = BTreeSet::new();
+        reader.for_each_node(|node| {
+            if node.properties.string_eq(StringProperty::Id, target_id) {
+                ids.insert(node.id);
+            }
+            true
+        });
+        for write in writes {
+            match write {
+                Write::Remove(slot) => {
+                    ids.remove(slot);
+                }
+                Write::Property(slot, PropertyWrite::String(StringProperty::Id, value)) => {
+                    if value.as_ref().is_some_and(|s| *s == target_id) {
+                        ids.insert(*slot);
+                    } else {
+                        ids.remove(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(slot) = ids
+            .into_iter()
+            .min_by_key(|&id| self.document_order(id).ok())
+        else {
+            return false;
+        };
+        if matches!(kind, DialogTarget::Anchor) {
+            return true;
+        }
+        let props = reader.get(slot).map(|n| n.properties).unwrap_or_default();
+        let mut dialog = props.string_eq(StringProperty::SemanticTag, "dialog");
+        let mut alert = props.string_eq(StringProperty::RoleTokens, "alertdialog");
+        let mut popover = props
+            .carried()
+            .is_some_and(|set| set.get(popover_prop).is_some());
+        for write in writes {
+            let Write::Property(id, field) = write else {
+                continue;
+            };
+            if *id != slot {
+                continue;
+            }
+            match field {
+                PropertyWrite::String(StringProperty::SemanticTag, value) => {
+                    dialog = value.as_ref().is_some_and(|s| *s == "dialog");
+                }
+                PropertyWrite::String(StringProperty::RoleTokens, value) => {
+                    alert = value.as_ref().is_some_and(|s| *s == "alertdialog");
+                }
+                PropertyWrite::Section(change) => {
+                    if let Some((_, value)) =
+                        change.column().filter(|(col, _)| *col == popover_prop)
+                    {
+                        popover = value.is_some();
+                    }
+                }
+                _ => {}
+            }
+        }
+        match kind {
+            DialogTarget::Modal => dialog || (popover && alert),
+            DialogTarget::Popover => popover && !alert,
+            DialogTarget::Anchor => true,
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "scene_delta_properties_tests.rs"]
+mod tests;

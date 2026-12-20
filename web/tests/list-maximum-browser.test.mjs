@@ -1,3 +1,4 @@
+import { registerBackdrops } from './support/backdrop.mjs';
 import {controlAppearance} from './support/control-appearance.mjs';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -514,57 +515,7 @@ test('intrinsic widths reach ordinary views and manual tooltips', () => intrinsi
 test('keyed tooltips wrap to the authored width and open only for live content', () =>
   visit(publish('keyed-tooltip-content', tooltipFixture(), false), tooltipContent));
 
-test('modal backdrop tint and blur stay behind the dialog across Escape and reopen', async () => {
-  const source = `component App:
-  action show:
-    showModal("library")
-  view:
-    column:
-      button "Open" press=show
-      view backdrop-filter="blur(4px)" testId="preview":
-        text "Preview"
-      dialog id="library":
-        ::backdrop:
-          background-color="#33333380"
-          backdrop-filter="blur(6px)"
-        input aria-label="Search"
-`;
-  const html = publish('backdrop', source, false);
-  await visit(html, async (page, url) => {
-    await page.goto(url.href);
-    const open = page.getByRole('button');
-    const dialog = page.getByRole('dialog');
-    await page.getByTestId('preview').evaluate(n => {
-      n.style.backgroundImage = 'repeating-linear-gradient(90deg, black 0 1px, white 1px 3px)';
-      n.animate({ backgroundPositionX: ['0px', '30px'] }, { duration: 1000, iterations: Infinity });
-    });
-    const field = page.getByRole('textbox');
-    expect(await page.getByTestId('preview').evaluate(n => getComputedStyle(n).backdropFilter)).toBe('blur(4px)');
-    for (let i = 0; i < 2; i++) {
-      await open.click();
-      expect(await dialog.evaluate(n => {
-        const part = getComputedStyle(n, '::backdrop');
-        return [n.matches(':modal'), part.backgroundColor, part.backdropFilter,
-          getComputedStyle(n).filter, getComputedStyle(n).backdropFilter];
-      })).toEqual([true, 'rgba(51, 51, 51, 0.5)', 'blur(6px)', 'none', 'none']);
-      await open.evaluate(n => n.focus());
-      expect(await field.evaluate(n => document.activeElement === n)).toBe(true);
-      await page.keyboard.press('Escape');
-      await dialog.waitFor({ state: 'hidden' });
-      expect(await open.evaluate(n => document.activeElement === n)).toBe(true);
-    }
-  });
-  const invalid = [
-    source.replace('dialog id="library"', 'view id="library"'),
-    source.replace('#33333380', '#333333;opacity:0'),
-    ...['blur(-1px)', 'blur(10000px)', 'url(/filter)'].map(value => source.replace('blur(6px)', value)),
-  ];
-  for (const [i, bad] of invalid.entries()) {
-    const { result } = build('invalid-backdrop-' + i, bad, false);
-    expect(result.exitCode).toBe(1);
-    expect(result.stdout.toString()).toContain('::backdrop');
-  }
-});
+registerBackdrops(build, publish, visit);
 
 const comparisons = page => page.evaluate(() => {
   const host = [...document.querySelectorAll('*')].find(node => node.turnWork);
@@ -656,18 +607,21 @@ test('numeric styles reject unknown units and keep the last valid width', async 
   expect(result.stdout.toString() + result.stderr.toString()).toContain('grid-template-columns needs numeric slots');
   const unknown = build('bad-length-unit', source.replace('width=pct(size + delta)', 'width=\`\${size}qu\`'), false).result;
   expect(unknown.exitCode).toBe(1);
-  expect(unknown.stdout.toString()).toContain('numeric slot followed by px or %');
+  expect(unknown.stdout.toString()).toContain('numeric slot followed by px, %, em, rem or a viewport unit');
   await visit(publish('numeric-domain', source, false), async (page, url) => {
     await page.goto(url.href);
-    const widths = () => page.locator('[data-testid="box"], [data-testid="percent"], [data-testid="choice"], [data-testid="meter"]')
+    const widths = () => page.getByTestId(/^(box|percent|calc|remaining|choice|columns|slider|meter)$/)
       .evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width));
-    expect(await widths()).toEqual([25, 50, 50, 50, 100]);
-    for (const label of ['Invalid', 'Overflow', 'Invalid percentage']) {
+    const initial = [25, 50, 50, 170, 50, 70, 48, 50, 100];
+    expect(await widths()).toEqual(initial);
+    for (const label of ['Invalid', 'Overflow', 'Invalid percentage', 'Invalid gap', 'Invalid span', 'No columns']) {
       await page.getByRole('button', { name: label, exact: true }).click();
-      expect(await widths()).toEqual([25, 50, 50, 50, 100]);
+      expect(await widths(), label).toEqual(initial);
     }
+    await page.getByText('Collapse').click();
+    expect(await page.getByTestId('columns').evaluate(node => node.getBoundingClientRect().width)).toBe(5);
     await page.getByText('Recover').click();
-    expect(await widths()).toEqual([75, 150, 150, 150, 100]);
+    expect(await widths()).toEqual([75, 150, 100, 120, 150, 151.25, 148, 150, 100]);
     expect(await page.getByTestId('root').evaluate(node => node.getBoundingClientRect().height / innerHeight)).toBeCloseTo(0.75, 3);
   });
 });
@@ -763,18 +717,8 @@ test('backgrounds resolve finite theme names and validate hex colors in keyed ro
 
 const rowsOnly = readFileSync(new URL('./fixtures/list-maximum-reply.contract', import.meta.url), 'utf8');
 
-test('element geometry resolves the pressed row without a resize handler', async () => {
-  const html = publish('geometry-rows', `component App:
-  state width = 0
-  action read:
-    width = frame("pane").width
-  view:
-    column:
-      text width.toString() testId="width"
-      for item, i in range(2) key=i:
-        column id="pane" width=(i == 0 ? 80 : 160):
-          button "Read" press=read
-`, false);
+test('element geometry resolves the pressed row even when its indicator is aria-hidden', async () => {
+  const html = publish('geometry-rows', readFileSync(new URL('./fixtures/geometry-rows.contract', import.meta.url), 'utf8'), false);
   await visit(html, async (page, url) => {
     await page.goto(url.href);
     await page.getByText('Read').last().click();
@@ -791,14 +735,18 @@ test('element geometry tracks border boxes, transformed frames and natural heigh
     await settled(page, 'size', '120x40');
     await page.getByText('Read').click();
     expect(await read(page, 'bounds')).toBe('60/80');
+    expect(await page.locator('#pane:focus').count()).toBe(1);
     await page.getByText('Grow').click();
     await settled(page, 'size', '240x40');
     await page.getByText('Read').click();
     expect(await read(page, 'bounds')).toBe('120/96');
+    expect(await page.locator('#pane:focus').count()).toBe(0);
     expect(await page.locator('#pane').evaluate(n => n.offsetHeight)).toBe(40);
     await page.getByText('Hide').click();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     expect(await read(page, 'samples')).toBe('2');
+    await page.getByText('Read').click();
+    expect(await read(page, 'bounds')).toBe('0/0');
   });
 });
 
@@ -976,8 +924,12 @@ test('captured pointers stay on the pressed row and finish once', async () => {
     await row.click();
     expect(await read(page, 'counts')).toBe('2/2/1');
     await page.mouse.down();
+    await page.mouse.move(x + 12, y + 20);
+    await page.mouse.move(x + 14, y + 20);
+    expect(await node.evaluate(n => n.hasPointerCapture(1))).toBe(true);
     await node.evaluate(n => n.releasePointerCapture(1));
     await page.mouse.move(x + 18, y + 20);
+    expect(await read(page, 'counts')).toBe('3/3/1');
     await page.mouse.up();
     expect(await read(page, 'counts')).toBe('3/3/1');
     await row.press('Space');
@@ -992,6 +944,15 @@ test('captured pointers stay on the pressed row and finish once', async () => {
     expect(await node.evaluate(n => n.isConnected)).toBe(false);
     await row.click();
     expect(await read(page, 'counts')).toBe('6/5/3');
+
+    const hold = await page.getByRole('button', { name: 'Hold' }).boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    const point = { x: hold.x + 40, y: hold.y + 20 };
+    for (const [type, counts] of [['touchCancel', '7/6/3'], ['touchEnd', '8/7/4']]) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: [] });
+      expect(await read(page, 'counts')).toBe(counts);
+    }
   });
 });
 

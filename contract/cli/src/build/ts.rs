@@ -72,6 +72,7 @@ fn driver() -> Option<PathBuf> {
 pub(super) fn build(
     options: &Options<'_>,
     plan: &exact_plan::Plan,
+    map: &contract::SourceMap,
     module: &Path,
     types: &str,
 ) -> Result<BuiltTs, CompileError> {
@@ -85,6 +86,8 @@ pub(super) fn build(
     let request = json!({
         "app_dir": parent(module),
         "contract_dts": types,
+        "settings": map.app_settings().map_err(|message| error("contract-ts-public-env", message, module.to_str()))?,
+        "contract_reads": map.api_bases().keys().collect::<Vec<_>>(),
         "sources": plan.sources.iter().map(|row| plan.str(row.name)).filter(|name|
             !exact_plan::host_owned_source(name)
             && plan.module_named(name).is_none() && plan.fetch_named(name).is_none()

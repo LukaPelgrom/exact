@@ -1,10 +1,59 @@
 use super::{
-    values, BoxStyle, CalcTable, ConstraintSpace, Display, GridTrackSize, LengthValue,
-    QuestionKind, Resolved,
+    grid, values, BoxStyle, CalcTable, ConstraintSpace, Display, Document, GridLine, GridStyle,
+    GridTrackSize, LengthValue, QuestionKind, Resolved,
 };
+use crate::mutations::{ElementRef, ScriptAction};
 use exact_layout_grid::{auto_repeat_count, GridLineNames};
 
+pub(super) fn validate_placement_edits(
+    doc: &Document<'_>,
+    styles: &[Resolved],
+) -> Result<(), String> {
+    for action in &doc.actions {
+        let ScriptAction::SetStyle {
+            target: ElementRef::Index(i),
+            prop,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        let target = &styles[*i];
+        let valid = match prop.as_str() {
+            "grid-auto-flow" => grid(target.display),
+            "order" => {
+                !target.positioned
+                    && doc.elements[*i]
+                        .parent
+                        .is_some_and(|p| grid(styles[p].display))
+            }
+            _ => continue,
+        };
+        if target.hidden || !valid {
+            return Err("script".into());
+        }
+    }
+    Ok(())
+}
+
 impl Resolved {
+    pub(super) fn grid_placement(
+        &self,
+        parent: &Self,
+        tracks: &GridStyle,
+    ) -> Result<[[GridLine; 2]; 2], String> {
+        let unnamed = GridLineNames::default();
+        let resolve = |axis: usize, count| {
+            let names = parent.grid_line_names[axis].as_ref().unwrap_or(&unnamed);
+            let edges = self.grid_placement_raw[axis].each_ref().map(String::as_str);
+            names.resolve_pair(edges, count, true)
+        };
+        Ok([
+            resolve(0, tracks.columns.len())?,
+            resolve(1, tracks.rows.len())?,
+        ])
+    }
+
     pub(super) fn apply_grid_tracks(
         &mut self,
         style: &mut BoxStyle,

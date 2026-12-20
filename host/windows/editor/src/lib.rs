@@ -9,7 +9,7 @@ mod markdown;
 #[cfg(windows)]
 pub mod tsf;
 #[cfg(feature = "markdown")]
-pub use markdown::Markdown;
+pub use markdown::{Format, Markdown};
 
 /// The range is relative to a hard paragraph, in UTF-16 units.
 #[derive(Debug, PartialEq, Default)]
@@ -100,7 +100,9 @@ impl Document {
     }
 
     pub fn projection(&self, text: &str) -> Result<Self, Refused> {
-        Self::new(self.field, self.displayed, text)
+        let mut display = Self::new(self.field, self.displayed, text)?;
+        display.revision = self.revision;
+        Ok(display)
     }
 
     pub fn with_limit(mut self, units: usize) -> Self {

@@ -1,8 +1,8 @@
 /// A side table's rows by key, each with its string (the record's string range is empty).
-#[cfg(not(test))]
-pub type Rows<R> = BTreeMap<u64, (R, String)>;
-#[cfg(test)]
-pub use crate::apply_work::Rows;
+#[cfg(not(any(test, exact_chunked_rows)))]
+pub type Rows<R> = alloc::collections::BTreeMap<u64, (R, String)>;
+#[cfg(any(test, exact_chunked_rows))]
+pub use crate::rows::Rows;
 /// A value, or a refusal that names its fix.
 pub(crate) type Refused<T> = Result<T, String>;
 /// Done, or a refusal that names its fix.
@@ -29,6 +29,7 @@ pub trait Side: Copy + PartialEq + core::fmt::Debug + Default {
     const TABLE: Table;
     /// Keyed by node: removing the node removes its row.
     const BY_NODE: bool;
+    const HAS_TEXT: bool;
     fn key(&self) -> u64;
     /// Validate the constraints declared on this record.
     fn validate(&self) -> Refusal;
@@ -96,36 +97,34 @@ fn len32(n: usize) -> Refused<u32> {
 #[cfg(test)]
 fn entry_order(n: usize) -> Refused<u32> {
     let order = len32(n)?;
-    if order >= Entry::BACK_GUARDED {
-        return Err("a navigation stack order exceeds 31 bits; split the stack".into());
+    if order >= Entry::PRESENTER_LIVE {
+        return Err("a navigation stack order exceeds 30 bits; split the stack".into());
     }
     Ok(order)
 }
 
 #[cfg(test)]
 #[test]
-fn dimensions_entry_order_leaves_room_for_the_back_guard() {
-    assert_eq!(entry_order((1 << 31) - 1), Ok((1 << 31) - 1));
-    assert!(entry_order(1 << 31).is_err(), "the order consumes the guard bit");
+fn dimensions_entry_order_leaves_room_for_both_flags() {
+    assert_eq!(entry_order((1 << 30) - 1), Ok((1 << 30) - 1));
+    assert!(entry_order(1 << 30).is_err(), "the order consumes a flag bit");
 }
 
-/// Pack records and arenas: `items` and `sides` are the rows carried, `removals` the keys.
-fn encode(
+/// Pack header, roots, nodes, and initial removals without side tables.
+fn encode_nodes_only<'a>(
     header: Header,
     roots: &[u32],
-    items: &[&Item],
-    sides: &Sides,
+    items: impl ExactSizeIterator<Item = &'a Item> + Clone,
     removals: Vec<Removal>,
 ) -> Refused<Revision> {
     let mut r = Revision { header, ..Revision::default() };
     r.header.roots = len32(roots.len())?;
-    // A whole tree has one child or root reference per node. A change
-    // can also carry links to children that are already on screen.
-    if r.header.whole != 0 {
-        r.children.reserve_exact(items.len());
+    let children_len = roots.len() + items.clone().map(|item| item.children.len()).sum::<usize>();
+    if children_len > 0 {
+        r.children.reserve_exact(children_len);
+        r.children.extend_from_slice(roots);
     }
-    r.children.extend_from_slice(roots);
-    if !items.is_empty() {
+    if items.len() > 0 {
         r.header.tables |= Header::table_bit(Table::Node as u32);
         r.nodes.reserve_exact(items.len());
         for item in items {
@@ -136,12 +135,41 @@ fn encode(
             r.nodes.push(node);
         }
     }
-    let mut feed = sides::Feed(&mut r, sides, Ok(()));
-    each_side(&mut feed);
-    feed.2?;
-    r.header.tables |= removals.iter().fold(0u64, |m, r| m | Header::table_bit(r.table));
+    r.header.tables |= removals.iter().fold(0u64, |m, rem| m | Header::table_bit(rem.table));
     r.removals = removals;
     Ok(r)
+}
+
+/// Pack the rows selected by the scene producer or the engine publisher.
+/// Borrow the items so counting their children can repeat the walk without copying them.
+#[doc(hidden)]
+pub fn encode_iter<'a>(
+    header: Header,
+    roots: &[u32],
+    items: impl ExactSizeIterator<Item = &'a Item> + Clone,
+    sides: &Sides,
+    removals: Vec<Removal>,
+) -> Refused<Revision> {
+    let mut r = encode_nodes_only(header, roots, items, removals)?;
+    let mut feed = sides::Feed(&mut r, sides, Ok(()));
+    if cfg!(exact_text_root) {
+        feed.side::<Text>();
+    } else {
+        each_side(&mut feed);
+    }
+    feed.2?;
+    Ok(r)
+}
+
+/// Pack records and arenas: `items` and `sides` are the rows carried, `removals` the keys.
+fn encode(
+    header: Header,
+    roots: &[u32],
+    items: &[&Item],
+    sides: &Sides,
+    removals: Vec<Removal>,
+) -> Refused<Revision> {
+    encode_iter(header, roots, items.iter().copied(), sides, removals)
 }
 
 impl Entry {

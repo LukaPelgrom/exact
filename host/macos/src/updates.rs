@@ -1,9 +1,10 @@
 //! The delegate pins one generation for all windows, including the embedded fallback.
-pub(super) fn hooks(delivery: bool, ibex: bool) -> String {
-    let mut swift = String::new();
-    if ibex {
-        swift.push_str(
-            r#"
+
+use exact_apple_tool::swift_sources;
+
+pub(super) fn emit(swift: &mut String, delivery: bool, ibex: bool, framed: bool) {
+    swift.push_str(crate::bundle_plan::reader(delivery || framed));
+    swift_sources!(swift; ibex => [r#"
 private final class MacIbcSlot {}
 private let ibcKey = unsafeBitCast(MacIbcSlot.self, to: UnsafeRawPointer.self)
 extension ExactMacAppDelegate {
@@ -12,9 +13,7 @@ extension ExactMacAppDelegate {
     objc_setAssociatedObject(self, ibcKey, bytes as NSData, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
   }
 }
-"#,
-        );
-    }
+"#]);
     swift.push_str(
         "@MainActor func loadMacLaunchPlan(_ app: ExactMacAppDelegate, embedded: Data) -> Data {\n",
     );
@@ -24,28 +23,21 @@ extension ExactMacAppDelegate {
     DeliveryHost.attach(host, to: app)
 "#,
         );
-        swift.push_str(if ibex {
-            r#"    if let pair = DeliveryHost.loadPlanAndAsset(attachedTo: app, planName: "plan.bin", assetName: "app.ibc") {
+        swift_sources!(swift; ibex => [r#"    if let pair = DeliveryHost.loadPlanAndAsset(attachedTo: app, planName: "plan.bin", assetName: "app.ibc") {
       app.pinBytecode(pair.asset)
-      return pair.plan
+      return host.runsStaged ? pair.plan : embedded
     }
-"#
-        } else {
-            r#"    if let plan = DeliveryHost.loadPlan(attachedTo: app, name: "plan.bin") { return plan }
-"#
-        });
+"#] else r#"    if let plan = DeliveryHost.loadPlan(attachedTo: app, name: "plan.bin") {
+      return host.runsStaged ? plan : embedded
+    }
+"#);
         swift.push_str("    DeliveryHost.detach(from: app)\n  }\n");
     }
-    if ibex {
-        swift.push_str(
-            r#"  if let url = Bundle.main.url(forResource: "app", withExtension: "ibc"),
-    let bytes = try? Data(contentsOf: url) { app.pinBytecode(bytes) }
-"#,
-        );
-    }
+    swift_sources!(swift; ibex => [r#"  if let url = Bundle.main.url(forResource: "app", withExtension: "ibc"),
+    let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) { app.pinBytecode(bytes) }
+"#]);
     swift.push_str("  return embedded\n}\n");
-    swift.push_str(if delivery {
-        r#"@MainActor func macDeliveryFirstFrame() {
+    swift_sources!(swift; delivery => [r#"@MainActor func macDeliveryFirstFrame() {
   guard let app = NSApp.delegate as? ExactMacAppDelegate else { return }
   DeliveryHost.attached(to: app)?.notifyFirstPixelAndScheduleHealth()
 }
@@ -63,12 +55,8 @@ extension ExactMacAppDelegate {
     DeliveryHost.detach(from: app)
   }
 }
-"#
-    } else {
-        r#"@inline(__always) func macDeliveryFirstFrame() {}
+"#] else r#"@inline(__always) func macDeliveryFirstFrame() {}
 @inline(__always) func macDeliveryRefused() {}
 @inline(__always) func closeMacUpdates(_ app: ExactMacAppDelegate) {}
-"#
-    });
-    swift
+"#);
 }

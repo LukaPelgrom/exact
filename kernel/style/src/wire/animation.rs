@@ -6,9 +6,10 @@
 use super::codec::{Reader, Writer};
 use crate::error::DecodeError;
 use exact_motion::animation::Keyframe;
+use exact_motion::easing::MAX_LINEAR_STOPS;
 use exact_motion::{
-    Animation, Animations, Direction, FillMode, Keyframes, Property, TimingFunction, Value,
-    MAX_ANIMATIONS, MAX_KEYFRAMES, MAX_VALUES,
+    Animation, Animations, Direction, Easing, FillMode, Keyframes, Property, StepPosition,
+    TimingFunction, Value, MAX_ANIMATIONS, MAX_KEYFRAMES, MAX_VALUES,
 };
 
 impl Reader<'_> {
@@ -105,6 +106,39 @@ impl Reader<'_> {
 }
 
 impl Writer {
+    fn easing(&mut self, easing: &Easing) {
+        match easing {
+            Easing::Linear => self.u8(0),
+            Easing::Ease => self.u8(1),
+            Easing::EaseIn => self.u8(2),
+            Easing::EaseOut => self.u8(3),
+            Easing::EaseInOut => self.u8(4),
+            Easing::CubicBezier { x1, y1, x2, y2 } => {
+                self.u8(5);
+                for v in [x1, y1, x2, y2] {
+                    self.f32(*v as f32);
+                }
+            }
+            Easing::Steps { count, position } => {
+                self.u8(6);
+                self.u16(*count);
+                self.u8(StepPosition::ALL
+                    .iter()
+                    .position(|p| p == position)
+                    .unwrap_or(1) as u8);
+            }
+            Easing::PiecewiseLinear(stops) => {
+                self.u8(8);
+                debug_assert!(stops.len() <= MAX_LINEAR_STOPS);
+                self.u8(stops.len() as u8);
+                for stop in stops {
+                    self.f32(stop.input as f32);
+                    self.f32(stop.output as f32);
+                }
+            }
+        }
+    }
+
     /// Append an `animation` row.
     pub fn animations(&mut self, a: &Animations) {
         debug_assert!(a.0.len() <= MAX_ANIMATIONS);
@@ -113,7 +147,7 @@ impl Writer {
             self.string(&entry.name);
             self.f32(entry.duration as f32);
             self.f32(entry.delay as f32);
-            self.timing_function(&TimingFunction::Easing(entry.easing.clone()));
+            self.easing(&entry.easing);
             self.f32(entry.iterations as f32);
             self.u8(entry.direction as u8);
             self.u8(entry.fill as u8);
@@ -125,7 +159,7 @@ impl Writer {
                     None => self.u8(0),
                     Some(e) => {
                         self.u8(1);
-                        self.timing_function(&TimingFunction::Easing(e.clone()));
+                        self.easing(e);
                     }
                 }
                 self.u8(frame.values.len() as u8);
@@ -148,5 +182,46 @@ impl Writer {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn borrowed_animation_easings_match_the_transition_wire_format() {
+    use exact_motion::easing::LinearStop;
+    for easing in [
+        Easing::Linear,
+        Easing::Ease,
+        Easing::EaseIn,
+        Easing::EaseOut,
+        Easing::EaseInOut,
+        Easing::CubicBezier {
+            x1: 0.1,
+            y1: 0.2,
+            x2: 0.6,
+            y2: 1.0,
+        },
+        Easing::PiecewiseLinear(vec![
+            LinearStop {
+                input: 0.,
+                output: 0.,
+            },
+            LinearStop {
+                input: 0.3,
+                output: 0.7,
+            },
+            LinearStop {
+                input: 1.,
+                output: 1.,
+            },
+        ]),
+    ]
+    .into_iter()
+    .chain(StepPosition::ALL.map(|position| Easing::Steps { count: 3, position }))
+    {
+        let mut animation = Writer::new();
+        animation.easing(&easing);
+        let mut transition = Writer::new();
+        transition.timing_function(&TimingFunction::Easing(easing));
+        assert_eq!(animation.as_slice(), transition.as_slice());
     }
 }

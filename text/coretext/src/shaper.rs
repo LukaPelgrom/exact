@@ -4,16 +4,13 @@
 use crate::{
     certify::{is_safe_cjk_or_kana_slice, is_safe_space_neighbor, is_safe_thai_base, FaceSafety},
     ffi::*,
-    Fonts,
+    FastHashMap, FastHashSet, Fonts,
 };
 use exact_layout::{
     BidiLevel, FeatureSetId, FontId, FontMetrics, FontStyle, Glyph, Lang, Segmentation,
     ShapeRequest, ShapedRun, Shaper, ShaperCapabilities,
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    ops::Range,
-};
+use std::{collections::VecDeque, ops::Range};
 
 mod word_cache;
 use word_cache::{WordCache, WordCacheKey};
@@ -25,6 +22,10 @@ const MAX_FALLBACK_WINDOW_BYTES: usize = 4096;
 /// Maximum number of cached isolated single-scalar shaping results per session.
 const MAX_SINGLE_CHAR_CACHE: usize = 2048;
 
+/// High-water element capacity above which transient `ShapeScratch` vectors
+/// are released after a burst run so steady-state RAM stays bounded.
+const SCRATCH_HIGH_WATER: usize = 2048;
+
 #[derive(Default)]
 struct ShapeScratch {
     utf16: Utf16,
@@ -35,6 +36,77 @@ struct ShapeScratch {
     overhang_batch: Vec<CGGlyph>,
     clusters: Vec<(usize, usize, usize)>,
     candidates: Vec<(usize, CGGlyph)>,
+    found: Vec<(Range<usize>, FontId, usize)>,
+}
+
+impl ShapeScratch {
+    #[inline]
+    fn trim_oversized(&mut self) {
+        let caps = [
+            self.utf16.units.capacity(),
+            self.utf16.bytes.capacity(),
+            self.glyphs.capacity(),
+            self.positions.capacity(),
+            self.advances.capacity(),
+            self.indices.capacity(),
+            self.clusters.capacity(),
+            self.overhang_batch.capacity(),
+            self.candidates.capacity(),
+            self.found.capacity(),
+        ];
+        if caps.into_iter().any(|c| c > SCRATCH_HIGH_WATER) {
+            *self = Self::default();
+        }
+    }
+
+    /// The word cache can reject a displaced or oversized run before collecting its glyphs.
+    fn run_glyphs(
+        &mut self,
+        run: &CtRun,
+        add: usize,
+        sub: usize,
+        next_pen: &mut Option<f64>,
+    ) -> (bool, impl ExactSizeIterator<Item = Glyph> + '_) {
+        let width = run.width();
+        run.copy_into(
+            &mut self.glyphs,
+            &mut self.positions,
+            &mut self.advances,
+            &mut self.indices,
+        );
+        let (mut pen, lead) = run_pen(width, &self.advances, &self.positions, next_pen);
+        let glyphs = (0..self.glyphs.len()).map(move |i| {
+            let advance = self.advances[i].width + if i == 0 { lead } else { 0.0 };
+            let byte = self.utf16.byte(self.indices[i]);
+            let glyph = Glyph {
+                id: self.glyphs[i].into(),
+                advance: advance as f32,
+                x_offset: snap_x_offset(self.positions[i].x - pen),
+                y_offset: self.positions[i].y as f32,
+                cluster: (byte + add).saturating_sub(sub) as u32,
+            };
+            pen += advance;
+            glyph
+        });
+        (lead == 0., glyphs)
+    }
+
+    fn append_run(
+        &mut self,
+        run: &CtRun,
+        add: usize,
+        sub: usize,
+        next_pen: &mut Option<f64>,
+        last: bool,
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        let (clean, glyphs) = self.run_glyphs(run, add, sub, next_pen);
+        if last {
+            out.reserve_exact(glyphs.len());
+        }
+        out.extend(glyphs);
+        clean
+    }
 }
 
 struct CachedFallbackRun {
@@ -56,6 +128,7 @@ struct FallbackWindow {
     lang: Lang,
     features: FeatureSetId,
     runs: Vec<CachedFallbackRun>,
+    remaining: usize,
     cursor: usize,
 }
 
@@ -96,17 +169,17 @@ pub struct CoreTextShaper {
     /// Bounded session-local cache for isolated single-scalar shaping runs
     /// (`target == context`, 1 Unicode scalar), exact on all faces including
     /// AAT and emoji because no neighbor context exists.
-    single_char_cache: HashMap<(FontId, Lang, BidiLevel, FeatureSetId, char), ShapedRun>,
-    /// Bounded session-local cache of OpenType-certified space-delimited words.
+    single_char_cache: FastHashMap<(FontId, Lang, BidiLevel, FeatureSetId, char), ShapedRun>,
+    /// Exact isolated runs and words certified for assembly across spaces.
     word_cache: WordCache,
     /// Cached Core Text typesetter option dictionaries: `[None, Some(0), Some(1)]`.
     typesetter_opts: [Option<CfDictionary>; 3],
     /// Cached options for rare forced embedding levels `>= 2`.
-    extra_opts: HashMap<u8, CfDictionary>,
+    extra_opts: FastHashMap<u8, CfDictionary>,
     /// Cached empty `CFString` used to release paragraph text from reused tokenizers.
     empty_cf: Option<CfString>,
     /// Reused per-language `CFStringTokenizer` handles avoiding dictionary reloads.
-    tokenizers: HashMap<Lang, Option<CfTokenizer>>,
+    tokenizers: FastHashMap<Lang, Option<CfTokenizer>>,
     /// Reusable extraction buffers avoiding per-call heap allocations.
     scratch: ShapeScratch,
     /// Bounded transient buffer of recent `fallback()` `CTLine` runs reused by
@@ -114,10 +187,10 @@ pub struct CoreTextShaper {
     fallback_windows: VecDeque<FallbackWindow>,
     /// Session-local `(requested_font, lang)` -> exact `char -> FontId` cascade map
     /// learned directly from Core Text `fallback()` runs for space-separated scripts.
-    cascade_chars: HashMap<(FontId, Lang), HashMap<char, FontId>>,
+    cascade_chars: FastHashMap<(FontId, Lang), FastHashMap<char, FontId>>,
     /// Session-local `(requested_font, lang, CoalesceScript)` -> unique learned
     /// fallback `FontId` (`None` if conflicting faces were ever observed).
-    cascade_scripts: HashMap<(FontId, Lang, CoalesceScript), Option<FontId>>,
+    cascade_scripts: FastHashMap<(FontId, Lang, CoalesceScript), Option<FontId>>,
 }
 
 /// `text` in one font and language, as an attributed string.
@@ -210,29 +283,75 @@ fn is_safe_fallback_neighbor(ch: char, run_rtl: bool) -> bool {
         || !run_rtl && matches!(ch as u32, 0x0964..=0x0965 | 0x104A..=0x104B | 0x17D4..=0x17DA)
 }
 
+#[inline]
+fn is_safe_pair(
+    cert: &crate::certify::FaceCert,
+    prev_ch: char,
+    prev_gid: CGGlyph,
+    cur_ch: char,
+    cur_gid: CGGlyph,
+) -> bool {
+    if cur_ch == ' ' {
+        cert.is_space_pair_safe(prev_gid, cur_gid, true) && is_safe_space_neighbor(prev_ch)
+    } else if prev_ch == ' ' {
+        cert.is_space_pair_safe(prev_gid, cur_gid, false) && is_safe_space_neighbor(cur_ch)
+    } else if is_safe_cjk_or_kana_slice(prev_ch) && is_safe_cjk_or_kana_slice(cur_ch) {
+        cert.is_glyph_untouched(prev_gid) && cert.is_glyph_untouched(cur_gid)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn single_scalar(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
 impl CoreTextShaper {
+    fn finish_run(
+        &mut self,
+        font: FontId,
+        req: &ShapeRequest<'_>,
+        glyphs: Vec<Glyph>,
+        certify: bool,
+    ) -> ShapedRun {
+        let safety_bits = if certify && glyphs.len() > 1 {
+            self.certify_ltr_boundaries(font, req.paragraph, &req.target, &glyphs)
+        } else {
+            None
+        };
+        ShapedRun {
+            glyphs: glyphs.into(),
+            font,
+            unsafe_to_break: safety_bits.clone(),
+            unsafe_to_concat: safety_bits,
+        }
+    }
+
     /// Clears session-local shaping, word, fallback, and font caches after a
     /// host environment change (Dynamic Type, Bold Text, locale, or registered
     /// font change) so subsequent layouts re-shape with fresh system faces (`P12`).
     pub fn reset_session_caches(&mut self) {
-        self.single_char_cache.clear();
-        self.word_cache.clear();
-        self.fallback_windows.clear();
-        self.cascade_chars.clear();
-        self.cascade_scripts.clear();
-        self.tokenizers.clear();
+        self.single_char_cache = FastHashMap::default();
+        self.word_cache = WordCache::default();
+        self.fallback_windows = VecDeque::new();
+        self.cascade_chars = FastHashMap::default();
+        self.cascade_scripts = FastHashMap::default();
+        self.tokenizers = FastHashMap::default();
+        self.extra_opts = FastHashMap::default();
+        self.scratch = ShapeScratch::default();
         self.fonts.clear_environment_caches();
     }
 
     fn options_for(&mut self, level: Option<u8>) -> &CfDictionary {
         match level {
             None => self.typesetter_opts[0].get_or_insert_with(|| CtTypesetter::options(None)),
-            Some(0) => {
-                self.typesetter_opts[1].get_or_insert_with(|| CtTypesetter::options(Some(0)))
-            }
-            Some(1) => {
-                self.typesetter_opts[2].get_or_insert_with(|| CtTypesetter::options(Some(1)))
-            }
+            Some(l @ 0..=1) => self.typesetter_opts[l as usize + 1]
+                .get_or_insert_with(|| CtTypesetter::options(Some(l))),
             Some(lvl) => self
                 .extra_opts
                 .entry(lvl)
@@ -269,17 +388,11 @@ impl CoreTextShaper {
                         g.cluster += target_start;
                     }
                     win.cursor = (r_idx + 1) % n;
-                    let safety_bits = if single_clean && glyphs.len() > 1 {
-                        self.certify_ltr_boundaries(req.font, req.paragraph, &req.target, &glyphs)
-                    } else {
-                        None
-                    };
-                    return Some(ShapedRun {
-                        glyphs: glyphs.into(),
-                        font: req.font,
-                        unsafe_to_break: safety_bits.clone(),
-                        unsafe_to_concat: safety_bits,
-                    });
+                    win.remaining -= 1;
+                    if win.remaining == 0 {
+                        self.fallback_windows.remove(w_idx);
+                    }
+                    return Some(self.finish_run(req.font, req, glyphs, single_clean));
                 }
             }
         }
@@ -303,21 +416,11 @@ impl CoreTextShaper {
                     continue;
                 }
                 let run_text = &win.text[run.bytes.clone()];
-                let local_start = if run.sub_cursor + slice.len() <= run_text.len()
-                    && run_text[run.sub_cursor..].starts_with(slice)
-                {
-                    Some(run.sub_cursor)
-                } else if run.sub_cursor < run_text.len() {
-                    run_text[run.sub_cursor..]
-                        .find(slice)
-                        .map(|off| run.sub_cursor + off)
-                } else {
-                    None
-                };
-                let Some(local_start) = local_start else {
+                let Some(off) = run_text.get(run.sub_cursor..).and_then(|s| s.find(slice)) else {
                     continue;
                 };
-                let local_end = local_start + slice.len();
+                let (local_start, local_end) =
+                    (run.sub_cursor + off, run.sub_cursor + off + slice.len());
                 let g_start = run_glyphs.partition_point(|g| (g.cluster as usize) < local_start);
                 let g_end = run_glyphs.partition_point(|g| (g.cluster as usize) < local_end);
                 if g_start < g_end {
@@ -332,49 +435,32 @@ impl CoreTextShaper {
             w_idx,
             r_idx,
             req.font,
-            local_start,
-            local_end,
-            g_start,
-            g_end,
+            local_start..local_end,
+            g_start..g_end,
         );
         self.fallback_windows[w_idx].runs[r_idx].sub_cursor = local_end;
         if !certified {
             return None;
         }
-        let run = &self.fallback_windows[w_idx].runs[r_idx];
-        let run_glyphs = run.glyphs.as_deref()?;
-        let mut glyphs = Vec::with_capacity(g_end - g_start);
-        for g in &run_glyphs[g_start..g_end] {
-            let mut copy = *g;
-            copy.cluster = copy.cluster - local_start as u32 + target_start;
-            glyphs.push(copy);
-        }
-        let safety_bits = if glyphs.len() > 1 {
-            self.certify_ltr_boundaries(req.font, req.paragraph, &req.target, &glyphs)
-        } else {
-            None
-        };
-        Some(ShapedRun {
-            glyphs: glyphs.into(),
-            font: req.font,
-            unsafe_to_break: safety_bits.clone(),
-            unsafe_to_concat: safety_bits,
-        })
+        let glyphs = self.fallback_windows[w_idx].runs[r_idx].glyphs.as_deref()?[g_start..g_end]
+            .iter()
+            .map(|&g| Glyph {
+                cluster: g.cluster - local_start as u32 + target_start,
+                ..g
+            })
+            .collect();
+        Some(self.finish_run(req.font, req, glyphs, true))
     }
 
-    /// Fail-closed check proving both interior cut edges of `local_start..local_end`
-    /// inside a cached LTR single-clean `CTRun` have zero table interaction and zero
-    /// left overhang on the right-hand glyph.
-    #[allow(clippy::too_many_arguments)]
+    // Both interior cuts need independent glyphs on either side. Check
+    // overhang at the new start and where the adjacent text will resume.
     fn certify_fallback_subslice(
         &mut self,
         w_idx: usize,
         r_idx: usize,
         font_id: FontId,
-        local_start: usize,
-        local_end: usize,
-        g_start: usize,
-        g_end: usize,
+        local: Range<usize>,
+        g_range: Range<usize>,
     ) -> bool {
         let win = &self.fallback_windows[w_idx];
         let run = &win.runs[r_idx];
@@ -382,94 +468,62 @@ impl CoreTextShaper {
         let Some(glyphs) = run.glyphs.as_deref() else {
             return false;
         };
-
-        // Collect the up to 2 interior cuts `(is_start_cut, prev_ch, prev_gid, cur_ch, cur_gid)`.
-        let mut cuts = [(false, char::default(), 0u16, char::default(), 0u16); 2];
-        let mut n_cuts = 0usize;
-
-        let check_cut = |is_start: bool,
-                         cut_byte: usize,
-                         g_idx: usize|
-         -> Option<(bool, char, u16, char, u16)> {
+        let (mut cuts, mut n_cuts) = ([(false, '\0', 0u16, '\0', 0u16); 2], 0usize);
+        for (cond, is_start, cut_byte, g_idx) in [
+            (local.start > 0, true, local.start, g_range.start),
+            (local.end < run_text.len(), false, local.end, g_range.end),
+        ] {
+            if !cond {
+                continue;
+            }
             if g_idx == 0 || g_idx >= glyphs.len() {
-                return None;
+                return false;
             }
-            let prev_g = glyphs[g_idx - 1];
-            let cur_g = glyphs[g_idx];
-            if cur_g.cluster as usize != cut_byte {
-                return None;
+            let (prev_g, cur_g) = (glyphs[g_idx - 1], glyphs[g_idx]);
+            if cur_g.cluster as usize != cut_byte
+                || (g_idx >= 2 && glyphs[g_idx - 2].cluster == prev_g.cluster)
+                || (g_idx + 1 < glyphs.len() && glyphs[g_idx + 1].cluster == cur_g.cluster)
+                || (if is_start {
+                    cur_g.x_offset
+                } else {
+                    prev_g.x_offset
+                }) != 0.0
+            {
+                return false;
             }
-            // Require single-glyph clusters on both sides of the cut.
-            if g_idx >= 2 && glyphs[g_idx - 2].cluster == prev_g.cluster {
-                return None;
-            }
-            if g_idx + 1 < glyphs.len() && glyphs[g_idx + 1].cluster == cur_g.cluster {
-                return None;
-            }
-            let prev_ch = run_text[..cut_byte].chars().next_back()?;
-            let cur_ch = run_text[cut_byte..].chars().next()?;
+            let (Some(prev_ch), Some(cur_ch), Ok(prev_gid), Ok(cur_gid)) = (
+                run_text[..cut_byte].chars().next_back(),
+                run_text[cut_byte..].chars().next(),
+                CGGlyph::try_from(prev_g.id),
+                CGGlyph::try_from(cur_g.id),
+            ) else {
+                return false;
+            };
             if prev_g.cluster as usize != cut_byte - prev_ch.len_utf8() {
-                return None;
-            }
-            let prev_gid = CGGlyph::try_from(prev_g.id).ok()?;
-            let cur_gid = CGGlyph::try_from(cur_g.id).ok()?;
-            if is_start && cur_g.x_offset != 0.0 {
-                return None;
-            }
-            if !is_start && prev_g.x_offset != 0.0 {
-                return None;
-            }
-            Some((is_start, prev_ch, prev_gid, cur_ch, cur_gid))
-        };
-
-        if local_start > 0 {
-            let Some(cut) = check_cut(true, local_start, g_start) else {
                 return false;
-            };
-            cuts[n_cuts] = cut;
+            }
+            cuts[n_cuts] = (is_start, prev_ch, prev_gid, cur_ch, cur_gid);
             n_cuts += 1;
         }
-        if local_end < run_text.len() {
-            let Some(cut) = check_cut(false, local_end, g_end) else {
-                return false;
-            };
-            cuts[n_cuts] = cut;
-            n_cuts += 1;
-        }
-
         let (cert, ct_font) = self.fonts.face_cert(font_id);
         if matches!(cert.safety, FaceSafety::Unsafe) {
             return false;
         }
-        for &(is_start, prev_ch, prev_gid, cur_ch, cur_gid) in &cuts[..n_cuts] {
-            let table_safe = if cur_ch == ' ' {
-                cert.is_space_pair_safe(prev_gid, cur_gid, true) && is_safe_space_neighbor(prev_ch)
-            } else if prev_ch == ' ' {
-                cert.is_space_pair_safe(prev_gid, cur_gid, false) && is_safe_space_neighbor(cur_ch)
-            } else if is_safe_cjk_or_kana_slice(prev_ch) && is_safe_cjk_or_kana_slice(cur_ch) {
-                cert.is_glyph_untouched(prev_gid) && cert.is_glyph_untouched(cur_gid)
-            } else if is_start && is_cjk_punct_outside(prev_ch) && is_safe_cjk_or_kana_slice(cur_ch)
-            {
-                cert.is_glyph_untouched(cur_gid)
-            } else if !is_start
-                && is_safe_cjk_or_kana_slice(prev_ch)
-                && is_cjk_punct_outside(cur_ch)
-            {
-                cert.is_glyph_untouched(prev_gid)
-            } else {
-                false
-            };
-            if !table_safe || (is_start && !cert.has_zero_left_overhang(ct_font, cur_gid)) {
-                return false;
-            }
-            if !is_start
-                && !is_cjk_punct_outside(cur_ch)
-                && !cert.has_zero_left_overhang(ct_font, cur_gid)
-            {
-                return false;
-            }
-        }
-        true
+        cuts[..n_cuts]
+            .iter()
+            .all(|&(is_start, prev_ch, prev_gid, cur_ch, cur_gid)| {
+                let safe = is_safe_pair(cert, prev_ch, prev_gid, cur_ch, cur_gid)
+                    || (is_start
+                        && is_cjk_punct_outside(prev_ch)
+                        && is_safe_cjk_or_kana_slice(cur_ch)
+                        && cert.is_glyph_untouched(cur_gid))
+                    || (!is_start
+                        && is_safe_cjk_or_kana_slice(prev_ch)
+                        && is_cjk_punct_outside(cur_ch)
+                        && cert.is_glyph_untouched(prev_gid));
+                safe && ((!is_start && is_cjk_punct_outside(cur_ch))
+                    || cert.has_zero_left_overhang(ct_font, cur_gid))
+            })
     }
 }
 
@@ -485,16 +539,9 @@ impl Shaper for CoreTextShaper {
             return empty(req.font);
         }
         let is_isolated = req.target == req.context;
-        let single_char = if is_isolated && req.target.len() <= 4 {
-            let s = &req.paragraph[req.target.clone()];
-            let mut chars = s.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) => Some(ch),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let single_char = (is_isolated && req.target.len() <= 4)
+            .then(|| single_scalar(&req.paragraph[req.target.clone()]))
+            .flatten();
         if let Some(ch) = single_char {
             let key = (req.font, req.lang, req.level, req.features, ch);
             if let Some(cached) = self.single_char_cache.get(&key) {
@@ -508,11 +555,12 @@ impl Shaper for CoreTextShaper {
         let rtl = req.level.0 & 1 == 1;
         if is_isolated && single_char != Some(' ') {
             if let Some(reused) = self.try_reuse_fallback(req, rtl) {
+                self.scratch.trim_oversized();
                 return reused;
             }
         }
         if is_isolated && single_char.is_none() {
-            if let Some(cached) = self.try_shape_single_word(req) {
+            if let Some(cached) = self.try_shape_isolated_run(req) {
                 return cached;
             }
             if !rtl {
@@ -545,93 +593,34 @@ impl Shaper for CoreTextShaper {
         };
 
         let glyph_runs = line.glyph_runs();
-        let mut glyphs;
+        let mut glyphs = Vec::new();
         let mut font = None;
-        let single_clean_run;
-
-        if glyph_runs.len() == 1 {
-            let run = &glyph_runs[0];
-            if let Some(ct_font) = run.font() {
-                font = Some(self.fonts.intern(&ct_font));
-                let width = run.width();
-                run.copy_into(
-                    &mut self.scratch.glyphs,
-                    &mut self.scratch.positions,
-                    &mut self.scratch.advances,
-                    &mut self.scratch.indices,
-                );
-                let advances_sum: f64 = self.scratch.advances.iter().map(|a| a.width).sum();
-                let diff = width - advances_sum;
-                let lead = if diff.abs() > 1e-3 { diff } else { 0.0 };
-                single_clean_run = !rtl && diff.abs() <= 1e-3;
-                let first_nz = self
-                    .scratch
-                    .advances
-                    .iter()
-                    .position(|a| a.width != 0.0)
-                    .unwrap_or(0);
-                let mut pen = self
-                    .scratch
-                    .positions
-                    .get(first_nz)
-                    .map_or(0.0, |pos| pos.x - lead);
-                let n = self.scratch.glyphs.len();
-                glyphs = Vec::with_capacity(n);
-                for i in 0..n {
-                    let advance = self.scratch.advances[i].width + if i == 0 { lead } else { 0.0 };
-                    glyphs.push(Glyph {
-                        id: self.scratch.glyphs[i].into(),
-                        advance: advance as f32,
-                        x_offset: snap_x_offset(self.scratch.positions[i].x - pen),
-                        y_offset: self.scratch.positions[i].y as f32,
-                        cluster: (req.context.start
-                            + self.scratch.utf16.byte(self.scratch.indices[i]))
-                            as u32,
-                    });
-                    pen += advance;
-                }
-            } else {
-                glyphs = vec![];
-                single_clean_run = false;
-            }
-        } else {
-            let runs = line.runs();
-            single_clean_run = !rtl && runs.len() == 1 && {
-                let advances: f64 = runs[0].advances.iter().map(|a| a.width).sum();
-                (runs[0].width - advances).abs() <= 1e-3
-            };
-            glyphs = Vec::new();
-            for (run, pens) in runs.iter().zip(pens(&runs)) {
-                // The first run's face is the reply's; a second face means the
-                // engine's fallback ranges and Core Text's disagree, and the
-                // engine asks again in the face reported.
-                font.get_or_insert_with(|| self.fonts.intern(&run.font));
-                for (i, (pen, advance)) in pens.into_iter().enumerate() {
-                    glyphs.push(Glyph {
-                        id: run.glyphs[i].into(),
-                        advance: advance as f32,
-                        x_offset: snap_x_offset(run.positions[i].x - pen),
-                        y_offset: run.positions[i].y as f32,
-                        cluster: (req.context.start + self.scratch.utf16.byte(run.indices[i]))
-                            as u32,
-                    });
-                }
-            }
+        let mut next_pen = None;
+        let mut single_clean_run = false;
+        for (r_idx, run) in glyph_runs.iter().enumerate() {
+            let Some(ct_font) = run.font() else { continue };
+            // The engine retries in the first reported face if fallback disagrees.
+            let first = font.is_none();
+            font.get_or_insert_with(|| self.fonts.intern(&ct_font));
+            let clean = self.scratch.append_run(
+                run,
+                req.context.start,
+                0,
+                &mut next_pen,
+                r_idx + 1 == glyph_runs.len(),
+                &mut glyphs,
+            );
+            single_clean_run = first && !rtl && clean;
         }
 
         monotone(&mut glyphs, rtl, |glyph| &mut glyph.cluster);
         let resolved_font = font.unwrap_or(req.font);
-        let safety_bits = if single_clean_run && resolved_font == req.font && glyphs.len() > 1 {
-            self.certify_ltr_boundaries(resolved_font, req.paragraph, &req.target, &glyphs)
-        } else {
-            None
-        };
-        let shaped = ShapedRun {
-            glyphs: glyphs.into(),
-            font: resolved_font,
-            unsafe_to_break: safety_bits.clone(),
-            unsafe_to_concat: safety_bits,
-        };
+        let shaped = self.finish_run(
+            resolved_font,
+            req,
+            glyphs,
+            single_clean_run && resolved_font == req.font,
+        );
         if let Some(ch) = single_char {
             if self.single_char_cache.len() >= MAX_SINGLE_CHAR_CACHE {
                 self.single_char_cache.clear();
@@ -644,6 +633,7 @@ impl Shaper for CoreTextShaper {
                 .insert((req.font, req.lang, req.level, req.features, ch), template);
         } else if is_isolated && resolved_font == req.font {
             let slice = &req.paragraph[req.target.clone()];
+            let mut harvested = false;
             if !rtl && single_clean_run && slice.as_bytes().contains(&b' ') {
                 let sp_gid = self
                     .fonts
@@ -651,13 +641,8 @@ impl Shaper for CoreTextShaper {
                     .0
                     .opentype_safe_space_gid();
                 if let Some(sp_gid) = sp_gid {
-                    let key = WordCacheKey {
-                        font: resolved_font,
-                        lang: req.lang,
-                        level: req.level,
-                        features: req.features,
-                    };
-                    self.harvest_ltr_words_from_run(
+                    let key = WordCacheKey::from_req(req);
+                    harvested = self.harvest_ltr_words_from_run(
                         key,
                         sp_gid,
                         slice,
@@ -666,10 +651,12 @@ impl Shaper for CoreTextShaper {
                         shaped.unsafe_to_break.as_deref(),
                     );
                 }
-            } else if !slice.as_bytes().contains(&b' ') {
-                self.insert_isolated_word(req, &shaped);
+            }
+            if !harvested {
+                self.insert_isolated_run(req, &shaped);
             }
         }
+        self.scratch.trim_oversized();
         shaped
     }
     fn metrics(&mut self, font: FontId) -> FontMetrics {
@@ -687,20 +674,22 @@ impl Shaper for CoreTextShaper {
         let requested = self
             .fonts
             .resolve_font(style.font, style.size, style.weight);
-        if text.is_ascii() && self.fonts.covers_printable_ascii(requested, text) {
-            return vec![(0..text.len(), requested)];
-        }
         if let Some(mask) = self.fonts.ascii_cmap_mask(requested) {
-            let all_covered_western = text.chars().all(|ch| {
-                if ch.is_ascii() {
-                    let b = ch as u8;
-                    (0x20..=0x7E).contains(&b)
-                        && (mask[(b as usize) >> 6] & (1u64 << ((b as usize) & 63))) != 0
-                } else {
-                    is_western_typography_punct(ch) && self.fonts.covers_char(requested, ch)
-                }
-            });
-            if all_covered_western {
+            let covered = |b: u8| {
+                matches!(b, b'\n' | b'\r' | b'\t')
+                    || ((0x20..=0x7E).contains(&b)
+                        && mask[usize::from(b >> 6)] & (1u64 << (b & 63)) != 0)
+            };
+            let ok = if text.is_ascii() {
+                text.bytes().all(covered)
+            } else {
+                text.chars().all(|ch| {
+                    (ch.is_ascii() && covered(ch as u8))
+                        || (is_western_typography_punct(ch)
+                            && self.fonts.covers_char(requested, ch))
+                })
+            };
+            if ok {
                 return vec![(0..text.len(), requested)];
             }
         }
@@ -716,23 +705,25 @@ impl Shaper for CoreTextShaper {
         };
         let line = CtLine::from_attributed(&string);
         let glyph_runs = line.glyph_runs();
-        let mut found: Vec<(Range<usize>, FontId, usize)> = Vec::with_capacity(glyph_runs.len());
+        self.scratch.found.clear();
         for (idx, run) in glyph_runs.iter().enumerate() {
-            let range = run.range();
-            let Some(ct_font) = run.font() else {
-                continue;
-            };
-            let start = self.scratch.utf16.byte(range.location);
-            let end = self.scratch.utf16.byte(range.location + range.length);
-            found.push((start..end, self.fonts.intern(&ct_font), idx));
+            let Some(ct_font) = run.font() else { continue };
+            let r = run.range();
+            let (s, e) = (
+                self.scratch.utf16.byte(r.location),
+                self.scratch.utf16.byte(r.location + r.length),
+            );
+            self.scratch
+                .found
+                .push((s..e, self.fonts.intern(&ct_font), idx));
         }
+        let found = &mut self.scratch.found;
         found.sort_by_key(|f| (f.0.start, f.0.end));
-        // A scalar with no glyph (a control, a line separator) stays with the
-        // face before it, so the ranges cover the text.
+        // A scalar with no glyph stays with the previous face.
         let mut out: Vec<(Range<usize>, FontId)> = Vec::with_capacity(found.len());
         for (i, (range, font, _)) in found.iter().enumerate() {
             let start = if i == 0 { 0 } else { range.start };
-            let end = found.get(i + 1).map_or(text.len(), |next| next.0.start);
+            let end = found.get(i + 1).map_or(text.len(), |n| n.0.start);
             match out.last_mut() {
                 Some(last) if last.1 == *font => last.0.end = end,
                 _ if start < end => out.push((start..end, *font)),
@@ -740,22 +731,28 @@ impl Shaper for CoreTextShaper {
             }
         }
         if out.is_empty() {
-            out.push((0..text.len(), requested));
-            return out;
+            self.scratch.trim_oversized();
+            return vec![(0..text.len(), requested)];
         }
 
-        // Capture eligible contiguous CTRun groups from this CTLine so the
-        // immediately following isolated `shape()` calls skip a redundant Core Text pass.
+        let edge_ok = |outside: Option<char>, inside: Option<char>, rtl: bool| {
+            let ok = outside.is_some_and(|ch| {
+                is_safe_fallback_neighbor(ch, rtl)
+                    || (!rtl && inside == Some(' ') && is_safe_ltr_space_edge_neighbor(ch))
+            });
+            ok && !inside.is_some_and(is_cjk_compressible_edge)
+        };
         if text.len() <= MAX_FALLBACK_WINDOW_BYTES {
             let mut cached_runs = Vec::new();
             let mut f_pos = 0usize;
+            let scratch = &mut self.scratch;
             for (out_range, out_font) in &out {
                 let (os, oe) = (out_range.start, out_range.end);
-                while f_pos < found.len() && found[f_pos].0.end <= os {
+                while f_pos < scratch.found.len() && scratch.found[f_pos].0.end <= os {
                     f_pos += 1;
                 }
                 let g_start = f_pos;
-                while f_pos < found.len() && found[f_pos].0.start < oe {
+                while f_pos < scratch.found.len() && scratch.found[f_pos].0.start < oe {
                     f_pos += 1;
                 }
                 let g_end = f_pos;
@@ -766,114 +763,50 @@ impl Shaper for CoreTextShaper {
                 if oe - os == 1 && text.as_bytes()[os] == b' ' {
                     continue;
                 }
-                // Require every raw CTRun in this group to stay inside `os..oe`,
-                // share `out_font`, and form a contiguous visual slice in `glyph_runs`.
-                let mut min_r = usize::MAX;
-                let mut max_r = 0usize;
-                let mut group_ok = true;
-                for item in &found[g_start..g_end] {
-                    if item.1 != *out_font || item.0.start < os || item.0.end > oe {
-                        group_ok = false;
-                        break;
-                    }
-                    min_r = min_r.min(item.2);
-                    max_r = max_r.max(item.2);
-                }
-                if !group_ok || max_r - min_r + 1 != g_end - g_start {
-                    continue;
-                }
-                // For a single CTRun, require its range to match `os..oe` exactly
-                // so unmapped/absorbed controls at the edges fail closed.
-                let group_len = g_end - g_start;
-                if group_len == 1 && (found[g_start].0.start != os || found[g_start].0.end != oe) {
+                // Cache only a contiguous visual slice with one face and direction.
+                // A lone run must cover the whole slice, including any controls.
+                let (mut min_r, mut max_r) = (usize::MAX, 0usize);
+                let items = &scratch.found[g_start..g_end];
+                let n = items.len();
+                if !items.iter().all(|it| {
+                    min_r = min_r.min(it.2);
+                    max_r = max_r.max(it.2);
+                    it.1 == *out_font && it.0.start >= os && it.0.end <= oe
+                }) || max_r - min_r + 1 != n
+                    || (n == 1 && (items[0].0.start != os || items[0].0.end != oe))
+                {
                     continue;
                 }
                 let first_rtl = glyph_runs[min_r].rtl();
-                if (min_r + 1..=max_r).any(|idx| glyph_runs[idx].rtl() != first_rtl) {
-                    continue;
-                }
-                // Fail closed on RTL runs containing ASCII punctuation/digits
-                // where auto bidi (`None`) and forced embedding (`Some(lvl)`) can differ.
-                if first_rtl && !text[os..oe].bytes().all(|b| b == b' ' || !b.is_ascii()) {
-                    continue;
-                }
-                // Fail closed if adjacent characters outside this run could affect
-                // joining, mark attachment, or line-edge CJK punctuation compression.
                 let run_slice = &text[os..oe];
-                let first_in = run_slice.chars().next();
-                let last_in = run_slice.chars().next_back();
-                if os > 0 {
-                    let prev_ok = text[..os].chars().next_back().is_some_and(|ch| {
-                        is_safe_fallback_neighbor(ch, first_rtl)
-                            || (!first_rtl
-                                && first_in == Some(' ')
-                                && is_safe_ltr_space_edge_neighbor(ch))
-                    });
-                    if !prev_ok || first_in.is_some_and(is_cjk_compressible_edge) {
-                        continue;
-                    }
+                if (min_r + 1..=max_r).any(|idx| glyph_runs[idx].rtl() != first_rtl)
+                    || (first_rtl && !run_slice.bytes().all(|b| b == b' ' || !b.is_ascii()))
+                    || (os > 0
+                        && !edge_ok(
+                            text[..os].chars().next_back(),
+                            run_slice.chars().next(),
+                            first_rtl,
+                        ))
+                    || (oe < text.len()
+                        && !edge_ok(
+                            text[oe..].chars().next(),
+                            run_slice.chars().next_back(),
+                            first_rtl,
+                        ))
+                {
+                    continue;
                 }
-                if oe < text.len() {
-                    let next_ok = text[oe..].chars().next().is_some_and(|ch| {
-                        is_safe_fallback_neighbor(ch, first_rtl)
-                            || (!first_rtl
-                                && last_in == Some(' ')
-                                && is_safe_ltr_space_edge_neighbor(ch))
-                    });
-                    if !next_ok || last_in.is_some_and(is_cjk_compressible_edge) {
-                        continue;
-                    }
-                }
-                let mut gs = Vec::new();
-                let mut group_start_pen: Option<f64> = None;
-                let mut single_clean = false;
+                let (mut gs, mut group_start_pen, mut single_clean) = (Vec::new(), None, false);
                 for r_idx in min_r..=max_r {
-                    let run = &glyph_runs[r_idx];
-                    let width = run.width();
-                    run.copy_into(
-                        &mut self.scratch.glyphs,
-                        &mut self.scratch.positions,
-                        &mut self.scratch.advances,
-                        &mut self.scratch.indices,
+                    let clean = scratch.append_run(
+                        &glyph_runs[r_idx],
+                        0,
+                        os,
+                        &mut group_start_pen,
+                        r_idx == max_r,
+                        &mut gs,
                     );
-                    let advances_sum: f64 = self.scratch.advances.iter().map(|a| a.width).sum();
-                    let diff = width - advances_sum;
-                    let lead = if diff.abs() > 1e-3 { diff } else { 0.0 };
-                    if group_len == 1 {
-                        single_clean = !first_rtl && diff.abs() <= 1e-3;
-                    }
-                    let start_x = match group_start_pen {
-                        Some(s) => s,
-                        None => {
-                            let first_nz = self
-                                .scratch
-                                .advances
-                                .iter()
-                                .position(|a| a.width != 0.0)
-                                .unwrap_or(0);
-                            self.scratch
-                                .positions
-                                .get(first_nz)
-                                .map_or(0.0, |pos| pos.x - lead)
-                        }
-                    };
-                    let mut pen = start_x;
-                    let n = self.scratch.glyphs.len();
-                    gs.reserve(n);
-                    for g_i in 0..n {
-                        let advance =
-                            self.scratch.advances[g_i].width + if g_i == 0 { lead } else { 0.0 };
-                        let byte = self.scratch.utf16.byte(self.scratch.indices[g_i]);
-                        gs.push(Glyph {
-                            id: self.scratch.glyphs[g_i].into(),
-                            advance: advance as f32,
-                            x_offset: snap_x_offset(self.scratch.positions[g_i].x - pen),
-                            y_offset: self.scratch.positions[g_i].y as f32,
-                            cluster: byte.saturating_sub(os) as u32,
-                        });
-                        pen += advance;
-                    }
-                    group_start_pen = Some(start_x + width);
+                    single_clean = n == 1 && !first_rtl && clean;
                 }
                 monotone(&mut gs, first_rtl, |g| &mut g.cluster);
                 cached_runs.push(CachedFallbackRun {
@@ -893,6 +826,7 @@ impl Shaper for CoreTextShaper {
                     text: text.to_owned(),
                     lang,
                     features: style.features,
+                    remaining: cached_runs.len(),
                     runs: cached_runs,
                     cursor: 0,
                 });
@@ -911,7 +845,7 @@ impl Shaper for CoreTextShaper {
                     continue;
                 }
                 for ch in text[range.clone()].chars() {
-                    if is_coalescable_script_char(ch) {
+                    if is_coalescable_script_char(ch) && map.len() < 1024 {
                         map.entry(ch).or_insert(*font);
                     }
                     if let Some(sg) = coalesce_script_core(ch) {
@@ -927,25 +861,35 @@ impl Shaper for CoreTextShaper {
                 }
             }
         }
+        self.scratch.trim_oversized();
         out
     }
     fn word_boundaries(&mut self, text: &str, lang: Lang) -> Option<Segmentation> {
-        self.scratch.utf16.fill(text);
-        let cf_str = CfString::new(&self.scratch.utf16.units);
         let empty = self.empty_cf.get_or_insert_with(|| CfString::new(&[]));
         let tokenizer = self.tokenizers.entry(lang).or_insert_with(|| {
             let locale = self.fonts.lang_tag(lang).and_then(CfLocale::new);
             CfTokenizer::new(empty, locale.as_ref())
         });
         let tokenizer = tokenizer.as_mut()?;
+        self.scratch.utf16.fill(text);
+        let cf_str = CfString::new(&self.scratch.utf16.units);
         let tokens = tokenizer.words(&cf_str, empty);
-        let mut boundaries = Vec::with_capacity(tokens.len() * 2);
-        for token in tokens {
-            boundaries.push(self.scratch.utf16.byte(token.location));
-            boundaries.push(self.scratch.utf16.byte(token.location + token.length));
+        let mut boundaries = Vec::with_capacity(tokens.len() + 1);
+        for t in tokens {
+            for b in [
+                self.scratch.utf16.byte(t.location),
+                self.scratch.utf16.byte(t.location + t.length),
+            ] {
+                if boundaries.last() != Some(&b) {
+                    boundaries.push(b);
+                }
+            }
         }
-        boundaries.sort_unstable();
-        boundaries.dedup();
+        if !boundaries.is_sorted() {
+            boundaries.sort_unstable();
+            boundaries.dedup();
+        }
+        self.scratch.trim_oversized();
         Some(Segmentation {
             boundaries,
             provider: "CFStringTokenizer".into(),
@@ -1001,65 +945,45 @@ impl CoreTextShaper {
             let (prev_byte, prev_g0, prev_g1) = self.scratch.clusters[i - 1];
             let (cur_byte, cur_g0, cur_g1) = self.scratch.clusters[i];
             let next_byte = self.scratch.clusters.get(i + 1).map_or(target.end, |c| c.0);
-            // Require a single-glyph, single-scalar cluster on the right of the cut.
-            if cur_g1 - cur_g0 != 1 {
+            if cur_g1 - cur_g0 != 1
+                || prev_byte < target.start
+                || cur_byte <= prev_byte
+                || next_byte > target.end
+            {
                 continue;
             }
-            if prev_byte < target.start || cur_byte <= prev_byte || next_byte > target.end {
-                continue;
-            }
-            let Some(prev_slice) = paragraph.get(prev_byte..cur_byte) else {
-                continue;
-            };
-            let Some(cur_slice) = paragraph.get(cur_byte..next_byte) else {
+            let (Some(prev_slice), Some(cur_slice)) = (
+                paragraph.get(prev_byte..cur_byte),
+                paragraph.get(cur_byte..next_byte),
+            ) else {
                 continue;
             };
-            let mut cur_chars = cur_slice.chars();
-            let (Some(cur_ch), None) = (cur_chars.next(), cur_chars.next()) else {
-                continue;
-            };
-            let Ok(cur_gid) = CGGlyph::try_from(glyphs[cur_g0].id) else {
+            let (Some(cur_ch), Ok(cur_gid)) = (
+                single_scalar(cur_slice),
+                CGGlyph::try_from(glyphs[cur_g0].id),
+            ) else {
                 continue;
             };
             let table_safe = if is_safe_thai_base(cur_ch) {
-                // Clean OpenType base-barrier proof: no multi-glyph lookup can
-                // cross a cut immediately before `cur_gid`, even when `prev`
-                // carries Thai combining marks. Exclude leading Thai vowels
-                // (`0x0E40..=0x0E44`) and negative-advance glyphs on `prev`.
-                let prev_ok = prev_slice.chars().all(|c| {
-                    matches!(
-                        c as u32,
-                        0x0E01..=0x0E3A | 0x0E45..=0x0E4E
-                    )
-                }) && glyphs[prev_g0..prev_g1].iter().all(|g| g.advance >= 0.0);
-                prev_ok && cert.is_clean_base_barrier(cur_gid)
+                // A clean Thai base blocks lookups even after combining marks.
+                // Leading vowels and negative advances cannot use that proof.
+                prev_slice
+                    .chars()
+                    .all(|c| matches!(c as u32, 0x0E01..=0x0E3A | 0x0E45..=0x0E4E))
+                    && glyphs[prev_g0..prev_g1].iter().all(|g| g.advance >= 0.0)
+                    && cert.is_clean_base_barrier(cur_gid)
             } else if prev_g1 - prev_g0 == 1 {
-                let mut prev_chars = prev_slice.chars();
-                match (prev_chars.next(), prev_chars.next()) {
-                    (Some(prev_ch), None) => match CGGlyph::try_from(glyphs[prev_g0].id) {
-                        Ok(prev_gid) => {
-                            if cur_ch == ' ' {
-                                cert.is_space_pair_safe(prev_gid, cur_gid, true)
-                                    && is_safe_space_neighbor(prev_ch)
-                            } else if prev_ch == ' ' {
-                                cert.is_space_pair_safe(prev_gid, cur_gid, false)
-                                    && is_safe_space_neighbor(cur_ch)
-                            } else if prev_ch == '-'
-                                && cur_ch != '-'
+                match (
+                    single_scalar(prev_slice),
+                    CGGlyph::try_from(glyphs[prev_g0].id),
+                ) {
+                    (Some(prev_ch), Ok(prev_gid)) => {
+                        is_safe_pair(cert, prev_ch, prev_gid, cur_ch, cur_gid)
+                            || (prev_ch == '-'
+                                && !matches!(cur_ch, '-' | ' ')
                                 && is_safe_space_neighbor(cur_ch)
-                            {
-                                cert.is_hyphen_right_safe(prev_gid, cur_gid)
-                            } else if is_safe_cjk_or_kana_slice(prev_ch)
-                                && is_safe_cjk_or_kana_slice(cur_ch)
-                            {
-                                cert.is_glyph_untouched(prev_gid)
-                                    && cert.is_glyph_untouched(cur_gid)
-                            } else {
-                                false
-                            }
-                        }
-                        Err(_) => false,
-                    },
+                                && cert.is_hyphen_right_safe(prev_gid, cur_gid))
+                    }
                     _ => false,
                 }
             } else {
@@ -1081,52 +1005,34 @@ impl CoreTextShaper {
             self.scratch.overhang_batch.dedup();
             cert.ensure_left_overhangs(ct_font, &self.scratch.overhang_batch);
         }
-        // Fail closed: every cluster defaults to unsafe (`true`).
         let mut unsafe_bits = vec![true; n_clusters];
         let mut any_safe = false;
         for &(i, cur_gid) in &self.scratch.candidates {
             if cert.cached_zero_left_overhang(cur_gid) == Some(true) {
-                unsafe_bits[i] = false;
-                any_safe = true;
+                (unsafe_bits[i], any_safe) = (false, true);
             }
         }
         any_safe.then_some(unsafe_bits)
     }
 }
 
-/// Each glyph's pen and advance, run by run, over a line's runs in visual
-/// order. The pen enters the first run where its first glyph that moves the
-/// pen stands (Core Text sets the white space that ends a right-to-left line
-/// before the line's start), and leaves each run its width on. What a run's
-/// width holds beyond its glyphs' advances is what the face displaces its
-/// first glyphs by; the first glyph carries it, so that the advances sum to
-/// the width.
-pub(crate) fn pens(runs: &[Run<'_>]) -> Vec<Vec<(f64, f64)>> {
-    let lead = |run: &Run<'_>| {
-        let advances: f64 = run.advances.iter().map(|a| a.width).sum();
-        Some(run.width - advances)
-            .filter(|lead| lead.abs() > 1e-3)
-            .unwrap_or(0.)
-    };
-    let enters = |run: &Run<'_>| {
-        let first = run.advances.iter().position(|a| a.width != 0.);
-        let at = run.positions.get(first.unwrap_or(0));
-        at.map_or(0., |position| position.x - lead(run))
-    };
-    let mut start = runs.first().map_or(0., enters);
-    let mut out = Vec::with_capacity(runs.len());
-    for run in runs {
-        let mut pen = start;
-        let mut glyphs = Vec::with_capacity(run.advances.len());
-        for (i, advance) in run.advances.iter().enumerate() {
-            let advance = advance.width + if i == 0 { lead(run) } else { 0. };
-            glyphs.push((pen, advance));
-            pen += advance;
-        }
-        out.push(glyphs);
-        start += run.width;
-    }
-    out
+// Core Text sets trailing RTL whitespace before the start of the line.
+/// Runs follow one another in visual order. The first glyph carries any
+/// difference between the run width and the sum of its glyph advances.
+pub(crate) fn run_pen(
+    width: f64,
+    advances: &[CGSize],
+    positions: &[CGPoint],
+    next: &mut Option<f64>,
+) -> (f64, f64) {
+    let diff = width - advances.iter().map(|a| a.width).sum::<f64>();
+    let lead = if diff.abs() <= 1e-3 { 0. } else { diff };
+    let start = next.unwrap_or_else(|| {
+        let first = advances.iter().position(|a| a.width != 0.).unwrap_or(0);
+        positions.get(first).map_or(0., |p| p.x - lead)
+    });
+    *next = Some(start + width);
+    (start, lead)
 }
 
 /// Core Text reports a reordered cluster's glyphs with their own string

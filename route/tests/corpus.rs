@@ -523,6 +523,15 @@ fn empty_values_and_id_exhaustion_refuse_without_partial_changes() {
         assert_eq!(after, empty);
         assert_eq!(reason.unwrap().message, "no route matches /absent");
     }
+    let pending = Router {
+        tab: "pending".into(),
+        next: (1u64 << 53) - 2,
+        ..Router::default()
+    };
+    let (after, reason) = open(table, pending.clone(), "/t/5/details");
+    assert_eq!(reason.unwrap().message, "router entry ids exhausted");
+    assert_eq!(after, pending);
+
     let mut exhausted = success(Router::launch(table, "/"));
     exhausted.next = (1u64 << 53) - 1;
     for verb in ["push", "open", "go"] {

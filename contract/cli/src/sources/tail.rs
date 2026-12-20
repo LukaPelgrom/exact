@@ -52,7 +52,7 @@ pub struct GraphBase {
     /// The loaded sources, the root first.
     pub(super) base: Vec<Source>,
     /// Literal bundled SVG images, present or not.
-    pub(super) images: Vec<PathBuf>,
+    pub(crate) images: Vec<PathBuf>,
     /// The Contract components' params, before scoping.
     pub(super) params: Vec<contract_lower::params::ParamToken>,
     /// The components' identities before scoping (the compile load's), and after.

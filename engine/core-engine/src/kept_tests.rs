@@ -9,6 +9,7 @@ use crate::failure_tests::{Host, Op};
 use exact_scene::{Side, Tables};
 use std::collections::BTreeMap;
 
+#[path = "kept_tests/generated_tests.rs"]
 mod generated;
 
 /// A scene as lines two engines of the same state agree on: nodes numbered in preorder,
@@ -771,15 +772,7 @@ fn seeded_rebuilt_rows_move_the_label_and_clear_only_the_scratch_node() {
         .insert(7, (PaintOrder::new(7, 4, 0, 0), String::new()));
     let mut rows = Sides::default();
     let mut removed = Vec::new();
-    let compared = crate::carried::diff_node_sides(
-        7,
-        true,
-        &Sides::default(),
-        &mut now,
-        true,
-        &mut rows,
-        &mut removed,
-    );
+    let compared = Sides::default().diff_node(7, true, &mut now, true, &mut rows, &mut removed);
     assert_eq!(compared, 1);
     assert_eq!(rows.labels[&7].1, "renamed");
     assert_eq!(rows.labels[&7].1.as_ptr(), buffer);
@@ -800,15 +793,7 @@ fn a_label_update_keeps_the_verified_rank() {
     for keep in [true, false] {
         let mut rows = Sides::default();
         let mut removed = Vec::new();
-        let count = crate::carried::diff_node_sides(
-            7,
-            keep,
-            &held,
-            &mut fresh,
-            false,
-            &mut rows,
-            &mut removed,
-        );
+        let count = held.diff_node(7, keep, &mut fresh, false, &mut rows, &mut removed);
         assert_eq!(rows.labels, fresh.labels);
         assert!(rows.stacking.is_empty());
         assert_eq!(removed.len(), usize::from(!keep));

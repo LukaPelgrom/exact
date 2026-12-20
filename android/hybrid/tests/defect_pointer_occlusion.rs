@@ -220,5 +220,6 @@ fn android_pointer_occlusion_blocks_covered_targets_and_refuses_seeds() {
     assert!(no_hit(exposed, route).unwrap_err().contains(route));
     assert!(!routed.press(exposed.unwrap(), 2));
     assert_eq!(routed.text("home-count"), "Home: 0");
+    eprintln!();
     eprintln!("seed refused: android-pointer-occlusion-bypass :: {diagnostic}");
 }

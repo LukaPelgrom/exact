@@ -21,6 +21,7 @@ internal class PlanTextMeasurer(density: Float, fonts: ExactFontRegistry?, shape
         fontFamily: Int,
         italic: Boolean,
         lineHeight: Float,
+        spacingDp: Float,
         tabularNums: Boolean,
         maxWidth: Float,
         maxLines: Int,
@@ -28,10 +29,10 @@ internal class PlanTextMeasurer(density: Float, fonts: ExactFontRegistry?, shape
         runs: ByteArray?,
     ) {
         if (runs == null || text.isEmpty()) {
-            measure(text, fontSize, fontWeight, fontFamily, italic, lineHeight, tabularNums, maxWidth, maxLines, out)
+            measure(text, fontSize, fontWeight, fontFamily, italic, lineHeight, spacingDp, tabularNums, maxWidth, maxLines, out)
             return
         }
-        val paint = paintFor(fontSize, fontWeight, fontFamily, italic, tabularNums)
+        val paint = paintFor(fontSize, fontWeight, fontFamily, italic, tabularNums, spacingDp)
         val width = if (maxWidth.isFinite()) ceil(maxWidth * density).toInt() else Int.MAX_VALUE
         measureLines(styledText(text, runs), paint, width, lineHeight, maxLines, out)
     }
@@ -45,7 +46,9 @@ internal class PlanTextMeasurer(density: Float, fonts: ExactFontRegistry?, shape
             val size = buf.float
             val weight = buf.short.toInt() and 0xFFFF
             val family = buf.short.toInt() and 0xFFFF
-            val paint = paintFor(size, weight, family, buf.get().toInt() != 0, buf.get().toInt() != 0)
+            val italic = buf.get().toInt() != 0
+            val tabular = buf.get().toInt() != 0
+            val paint = paintFor(size, weight, family, italic, tabular, buf.float)
             if (end > start) result.setSpan(InlineStyle(paint), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             start = end
         }
@@ -56,6 +59,7 @@ internal class PlanTextMeasurer(density: Float, fonts: ExactFontRegistry?, shape
 internal class InlineStyle(private val style: TextPaint, private val decoration: Int = 0) : MetricAffectingSpan() {
     override fun updateMeasureState(paint: TextPaint) {
         paint.textSize = style.textSize
+        paint.letterSpacing = style.letterSpacing
         paint.typeface = style.typeface
         paint.fontFeatureSettings = style.fontFeatureSettings
     }
@@ -89,10 +93,7 @@ internal fun CanvasPrimitives.drawParagraph(canvas: Canvas, scene: SceneState, n
     obtainLayout(node, width, color) {
         val text = SpannableStringBuilder()
         scene.textRuns(node, accessible = false) { run ->
-            val paint = measurer.drawPaintFor(
-                run.fontSize, run.fontWeight, run.fontFamily, run.italic, run.tabularNums,
-                run.paragraphInk(color),
-            )
+            val paint = measurer.drawPaintFor(run, run.paragraphInk(color))
             text.append(node.layoutText(run.text), InlineStyle(paint, (run.textFlags shr 2) and 3), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         text

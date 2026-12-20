@@ -1,9 +1,9 @@
 check = "cargo test -p exact-data-seam"
 measured_ms = 250
-budget_ms = 600
+budget_ms = 500
 readings_ms = [240, 245, 250, 248, 242]
 
 gate = true
 
 package = "exact-data-seam"
-paths = ["grants/tests/fixtures/grants.json"]
+paths = ["layout/api/tests/support/allocations.rs", "grants/tests/fixtures/grants.json"]

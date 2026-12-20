@@ -238,6 +238,99 @@ fn keyed_modal_without_an_inspector_is_an_ordinary_sheet() {
 }
 
 #[test]
+fn keyed_modal_follows_the_selected_tab_until_cancel() {
+    let source = r#"
+routes nav:
+  tab home "/":
+    rename "/rename"
+  tab other "/other"
+
+component App:
+  action open:
+    nav = push(nav, "/rename")
+  action pick(name: string):
+    nav = select(nav, name)
+  action back:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" viewport-fit="cover":
+      column position="relative" flex=1:
+        for t in nav.tabs key=t.name:
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0:
+            for e in t.stack key=e.id:
+              if e.name == "home":
+                column navigationKey=`${e.id}` position="absolute" inset=0:
+                  button "Open modal" press=open testId="rename"
+              elif e.name == "rename":
+                column navigationKey=`${e.id}` navigationBar="none" navigationPresentation="modal" position="absolute" inset=0 testId="sheet":
+                  button "Cancel" press=back testId="cancel"
+              else:
+                column navigationKey=`${e.id}` position="absolute" inset=0:
+                  text "Other"
+      row role="tablist":
+        button "Home" role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home") testId="home"
+        button "Other" role="tab" aria-controls="panel-other" aria-selected=(nav.tab == "other") press=pick("other")
+"#;
+    let plan = compile(source);
+    let mut engine = CoreEngine::new(&plan, 1, host(sample_at(402., 874.).viewport())).unwrap();
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let press = |engine: &mut CoreEngine, scene: &mut Snapshot, id: &str| {
+        let node = node_id(engine, id);
+        assert_eq!(
+            engine.post(exact_engine_api::Event::Press { node }),
+            Verdict::Queued
+        );
+        assert_eq!(engine.run(), Verdict::Accepted);
+        sync_snapshot(engine, scene);
+    };
+    press(&mut engine, &mut scene, "rename");
+    assert_eq!(engine.url(), "/rename");
+    let sheet = node_id(&mut engine, "sheet");
+    let entry = |scene: &Snapshot| {
+        scene
+            .entries()
+            .into_iter()
+            .find(|(e, _)| e.node == sheet)
+            .unwrap()
+            .0
+    };
+    let modal = entry(&scene);
+    assert_eq!(modal.presentation, exact_scene::Presentation::Sheet as u32);
+    assert_eq!(modal.modal_group, modal.visit as u32 + 1);
+    assert_eq!(
+        engine.set_modal_container_bounds(modal.modal_group, 360., 420.),
+        Verdict::Accepted
+    );
+    sync_snapshot(&mut engine, &mut scene);
+    assert_eq!(
+        node_frame(&mut engine, &scene, "sheet"),
+        (0., 0., 360., 420.)
+    );
+
+    #[cfg(exact_native)]
+    {
+        assert_ne!(modal.presented_stack, 0);
+        assert!(scene.inert(node_id(&mut engine, "rename")));
+        engine.open("/other").unwrap();
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(entry(&scene).presented_stack, 0);
+        assert!(scene.inert(sheet));
+        press(&mut engine, &mut scene, "home");
+        assert_eq!(engine.url(), "/rename");
+        assert_eq!(entry(&scene).modal_group, modal.modal_group);
+        assert_eq!(entry(&scene).presented_stack, modal.presented_stack);
+    }
+    assert!(!scene.inert(node_id(&mut engine, "cancel")));
+    press(&mut engine, &mut scene, "cancel");
+    assert_eq!(engine.url(), "/");
+    assert!(scene.entries().iter().all(|(e, _)| e.modal_group == 0));
+    #[cfg(exact_native)]
+    assert!(!scene.inert(node_id(&mut engine, "rename")));
+}
+
+#[test]
 fn keyed_info_requires_a_keyed_sheet_and_unique_valid_routes() {
     for src in [
         SOURCE.replace("navigationPresentation=\"modal\"", ""),
@@ -759,5 +852,143 @@ fn compact_host_keeps_the_full_detail_without_overriding_authored_breakpoints() 
             assert_eq!(node_frame(&mut engine, &scene, "detail").2, width);
             assert_eq!(engine.resize_with_sample(sample), Verdict::Idle);
         }
+    }
+}
+
+#[test]
+fn undimmed_requires_the_live_root_and_an_authored_limit() {
+    for limit in ["", r#" undimmed="300""#] {
+        let plan = compile(&SOURCE.replace("navigationInspector=true", "").replace(
+            r#"info "/info""#,
+            &format!(r#"info "/info" modal detents="300 large"{limit}"#),
+        ));
+        let mut engine = CoreEngine::new(&plan, 1, host(sample_at(390., 810.).viewport())).unwrap();
+        engine.open("/info").unwrap();
+        let mut scene = Snapshot::default();
+        sync_snapshot(&mut engine, &mut scene);
+        let root = node_id(&mut engine, "info");
+        let base = node_id(&mut engine, "sidebar");
+        let owner = ContentOwnerId {
+            node: root,
+            generation: scene.item(root).unwrap().node.generation,
+        };
+        let visit = scene
+            .entries()
+            .into_iter()
+            .find(|(r, _)| r.node == root)
+            .unwrap()
+            .0
+            .visit;
+        assert!(scene.inert(base));
+        assert_eq!(
+            engine.set_sheet_interaction(visit + 1, owner, true),
+            Verdict::Idle
+        );
+        assert_eq!(
+            engine.set_sheet_interaction(
+                visit,
+                ContentOwnerId {
+                    generation: owner.generation + 1,
+                    ..owner
+                },
+                true
+            ),
+            Verdict::Idle
+        );
+        if limit.is_empty() {
+            assert_eq!(
+                engine.set_sheet_interaction(visit, owner, true),
+                Verdict::Idle
+            );
+            continue;
+        }
+        assert_eq!(
+            engine.set_sheet_interaction(visit, owner, true),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert!(!scene.inert(base) && !scene.inert(root));
+        assert_eq!(
+            engine.set_sheet_interaction(visit, owner, true),
+            Verdict::Idle
+        );
+        assert_eq!(
+            engine.resize_with_sample(sample_at(430., 860.)),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert!(!scene.inert(base));
+        assert_eq!(
+            engine.set_sheet_interaction(visit, owner, false),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        assert!(scene.inert(base) && !scene.inert(root));
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn requested_sheet_stop_is_scoped_to_the_declared_route_and_survives_edits() {
+    let source = r#"
+routes nav:
+  home "/":
+    detail "/detail" modal detents="large 300"
+component App:
+  state stop = "300"
+  state serial = 0
+  state count = 0
+  action choose(value: string):
+    stop = value
+    serial = serial + 1
+  action bump:
+    count = count + 1
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}`:
+            text "Presenter"
+        if e.name == "detail":
+          column navigationKey=`${e.id}` navigationSelectedDetent=stop navigationDetentRequest=serial navigationGrabber=(count == 0 ? "visible" : "hidden") navigationBar="none" position="absolute" inset=0 testId="detail":
+            text `Count ${count}`
+            button "Grow" press=choose("large") testId="grow"
+            button "Shrink" press=choose("300") testId="shrink"
+            button "Clear" press=choose("") testId="clear"
+            button "Other" press=choose("medium") testId="other"
+            button "Bump" press=bump testId="bump"
+"#;
+    let plan = compile(source);
+    let mut engine = grouped::uikit(&plan, host(sample_at(390., 810.).viewport()));
+    engine.open("/detail").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let root = node_id(&mut engine, "detail");
+    let mut grabber = 1;
+    for (id, expected, request) in [
+        ("", 2, 0),
+        ("grow", 1, 1),
+        ("bump", 1, 1),
+        ("grow", 1, 2),
+        ("other", 0, 0),
+        ("shrink", 2, 4),
+        ("clear", 1, 5),
+    ] {
+        if !id.is_empty() {
+            let node = node_id(&mut engine, id);
+            assert_eq!(
+                engine.post(exact_engine_api::Event::Press { node }),
+                Verdict::Queued
+            );
+            assert_eq!(engine.run(), Verdict::Accepted);
+            sync_snapshot(&mut engine, &mut scene);
+        }
+        let (chrome, _) = scene.row::<exact_scene::Chrome>(root).unwrap();
+        assert_eq!(chrome.selected_detent, expected, "{id}");
+        assert_eq!(chrome.detent_request, request, "{id}");
+        if id == "bump" {
+            grabber = 2;
+        }
+        assert_eq!(chrome.sheet_grabber, grabber, "{id}");
     }
 }

@@ -4,6 +4,8 @@ use exact_engine_api::{Measurement, Metrics, StyledPlatform};
 use exact_scene::{MeasureParagraph, MeasureRun};
 use exact_schema::{AxisOffer, Paragraph, TextRun, TextStyle};
 use std::{borrow::Cow, slice};
+#[path = "../../layout/api/tests/support/allocations.rs"]
+mod allocations;
 unsafe extern "C" fn capture(
     runs: *const MeasureRun,
     count: usize,
@@ -145,4 +147,138 @@ fn only_a_single_line_editor_requests_field_height() {
     assert_eq!(platform.measure(&request).height, 0.);
     assert_eq!(platform.measure_single_line_field(&request).height, 1.);
     assert_eq!(platform.measure_field(&request).height, 0.);
+}
+
+#[test]
+fn with_styled_measurement_matches_reference_across_inline_and_overflow_paths() {
+    use exact_apple_session::{styled_measurement, with_styled_measurement};
+    use exact_schema::text::{FontFeatures, FontVariations};
+
+    let base = TextStyle::initial();
+    let long_utf8 = "hello-é-🚀-".repeat(160);
+    assert!(long_utf8.len() > 2048);
+
+    let mut styled_var = base;
+    styled_var.font_size = 21.;
+    styled_var.font_weight = 600;
+    styled_var.font_variations =
+        FontVariations::from_axes(&[(u32::from_be_bytes(*b"wght"), 625.0)]);
+    styled_var.font_features = FontFeatures::parse("\"tnum\" 1, \"ss01\" 1").unwrap();
+
+    let cases: Vec<(Vec<TextRun<'_>>, Paragraph, AxisOffer)> = vec![
+        // Empty runs (inline stack path)
+        (vec![], Paragraph::initial(base), AxisOffer::MinContent),
+        // Single short run (inline stack path)
+        (
+            vec![TextRun::new("short label", base)],
+            Paragraph::initial(base),
+            AxisOffer::Definite(120.),
+        ),
+        // Short runs
+        (
+            vec![
+                TextRun::new("a", base),
+                TextRun::new("bb", base),
+                TextRun::new("ccc", base),
+                TextRun::new("dddd", base),
+            ],
+            Paragraph::initial(base),
+            AxisOffer::MaxContent,
+        ),
+        // >2048 bytes UTF-8 run (heap fallback)
+        (
+            vec![TextRun::new(long_utf8.as_str(), base)],
+            Paragraph::initial(base),
+            AxisOffer::Definite(320.),
+        ),
+        // >16 runs (heap fallback)
+        (
+            (0..17)
+                .map(|i| {
+                    TextRun::new(
+                        Cow::Owned(format!("run-{i}")),
+                        TextStyle {
+                            font_size: 12. + i as f32,
+                            ..base
+                        },
+                    )
+                })
+                .collect(),
+            Paragraph::initial(base),
+            AxisOffer::Definite(240.),
+        ),
+        // Non-empty font_variations and font_features on run + strut (heap fallback)
+        (
+            vec![TextRun::new("123.45", styled_var)],
+            Paragraph::initial(styled_var),
+            AxisOffer::MinContent,
+        ),
+    ];
+
+    for (runs, paragraph, width) in &cases {
+        let req = Measurement {
+            runs,
+            paragraph: *paragraph,
+            width: *width,
+            height: AxisOffer::MaxContent,
+            exclusions: &[],
+            atoms: Default::default(),
+        };
+        for single_line in [false, true] {
+            let (exp_runs, exp_para, exp_arena, exp_width) = styled_measurement(&req, single_line);
+            with_styled_measurement(&req, single_line, |got_runs, got_para, got_arena, got_w| {
+                assert_eq!(got_runs, exp_runs.as_slice());
+                assert_eq!(*got_para, exp_para);
+                assert_eq!(got_arena, exp_arena.as_slice());
+                assert_eq!(got_w.to_bits(), exp_width.to_bits());
+            });
+        }
+    }
+}
+
+#[test]
+fn inline_limit_counts_utf8_bytes_and_both_styles() {
+    let base = TextStyle::initial();
+    for count in [1, 16] {
+        let inline = "é".repeat((2048 - 12 * (count + 1)) / 2);
+        for text in [inline.clone(), inline + "a"] {
+            let mut runs = vec![TextRun::new("", base); count];
+            runs[0] = TextRun::new(text.as_str(), base);
+            let request = Measurement {
+                runs: &runs,
+                paragraph: Paragraph::initial(base),
+                width: AxisOffer::MaxContent,
+                height: AxisOffer::MaxContent,
+                exclusions: &[],
+                atoms: Default::default(),
+            };
+            let (expected, paragraph, arena, _) =
+                exact_apple_session::styled_measurement(&request, false);
+            assert_eq!(expected[0].text_count as usize, text.len());
+            assert_eq!(
+                paragraph.strut.variations_offset as usize,
+                text.len() + 12 * count
+            );
+            assert_eq!(&arena[..text.len()], text.as_bytes());
+            assert_eq!(&arena[text.len()..], b"normalnormal".repeat(count + 1));
+            let (_, allocs, bytes, _) = allocations::measure(|| {
+                exact_apple_session::with_styled_measurement(
+                    &request,
+                    false,
+                    |runs, para, bytes, _| {
+                        assert_eq!(runs, expected);
+                        assert_eq!(*para, paragraph);
+                        assert_eq!(bytes, arena);
+                    },
+                );
+            });
+            println!(
+                "{count} runs in {} bytes took {allocs} allocations and {bytes} bytes",
+                arena.len()
+            );
+            if arena.len() == 2048 {
+                assert_eq!(allocs, 0);
+            }
+        }
+    }
 }

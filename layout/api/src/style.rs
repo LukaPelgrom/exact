@@ -5,7 +5,7 @@ use crate::no_std_prelude::*;
 use crate::{
     shaper::{FeatureSetId, FontId, Lang},
     types::*,
-    AspectRatio, AuthoredPercentage, LayoutRefusal, SizeKeyword,
+    AspectRatio, AuthoredPercentage, LayoutRefusal, SizeKeyword, Solver,
 };
 use exact_layout_unit::*;
 
@@ -15,7 +15,9 @@ mod state;
 mod tree;
 mod undo;
 pub use resolve::*;
-pub(crate) use undo::{AncestorUndo, NodeFieldsSnapshot, RemovedNode, StyleChangeKind};
+pub(crate) use undo::{
+    AncestorUndo, NodeFieldsSnapshot, RemovedNode, StyleChangeKind, TextFieldUndo,
+};
 
 macro_rules! keywords {
     ($($name:ident { $first:ident $(, $rest:ident)* });+ $(;)?) => {
@@ -48,13 +50,13 @@ keywords! {
     OverflowWrap { Normal, BreakWord, Anywhere };
     TextWrap { Wrap, Nowrap, Balance };
     TextAlign { Start, End, Left, Right, Center, Justify };
+    TextOrientation { Mixed, Sideways };
     UnicodeBidi { Normal, Embed, Isolate, BidiOverride, IsolateOverride, Plaintext }
 }
 impl Display {
     /// Route a child after its parent has checked eligibility for the layout path.
     #[inline]
-    pub fn child_solver(self) -> crate::Solver {
-        use crate::Solver;
+    pub fn child_solver(self) -> Solver {
         match self {
             Self::Flex | Self::InlineFlex => Solver::Flex,
             d if d.is_grid_like() => Solver::Grid,
@@ -75,6 +77,10 @@ impl Display {
             self,
             Self::Grid | Self::InlineGrid | Self::GridLanes | Self::InlineGridLanes
         )
+    }
+
+    pub fn is_flex_or_grid(self) -> bool {
+        matches!(self.child_solver(), Solver::Flex | Solver::Grid)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -320,6 +326,9 @@ pub struct GridContainerStyle {
     pub justify_items: GridAlignment,
     pub align_items: GridAlignment,
     pub flow_tolerance: GridFlowTolerance,
+    /// Both axes share parent tracks. The parent places the projected
+    /// children directly and takes its baselines from them.
+    pub projected_subgrid: bool,
     /// Optional per-container track limit override (e.g. HTML tables laid out as
     /// grids, which allow up to `i16::MAX` rows). `None` uses `MAX_GRID_TRACKS`.
     pub track_limit: Option<u32>,
@@ -384,10 +393,28 @@ pub struct FlexOutset {
     pub fixed: LayoutUnit,
 }
 
+/// Intrinsic inner sizes of a size-contained block in logical axes.
+/// An absent override sizes the axis as if empty, which can still
+/// leave room for the block's own columns (CSS Sizing 4 §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeContainment {
+    pub inline: Option<LayoutUnit>,
+    pub block: Option<LayoutUnit>,
+}
+
+/// Columns, breaks and size containment share one optional allocation.
+/// Any of them disqualifies a box from the simple layout paths.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockStyle {
+    pub columns: ColumnStyle,
+    pub size_containment: Option<SizeContainment>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoxStyle {
     pub display: Display,
     pub writing: Writing,
+    pub text_orientation: TextOrientation,
     pub box_sizing: BoxSizing,
     pub leaf_sizing: crate::LeafSizing,
     pub position: Position,
@@ -396,6 +423,9 @@ pub struct BoxStyle {
     /// inline content, placed in a line (CSS 2.2 §10.3.7). False for every
     /// other box.
     pub hypothetical_inline: bool,
+    /// The first in-flow block of a fieldset, placed over its block-start
+    /// border. The caller supplies a blockified legend with zero block margins.
+    pub rendered_legend: bool,
     pub size: [LengthValue; 2],
     pub min_size: [LengthValue; 2],
     pub max_size: [LengthValue; 2],
@@ -423,9 +453,7 @@ pub struct BoxStyle {
     pub align_self: AlignSelf,
     pub align_content: AlignContent,
     pub gap: [LengthValue; 2],
-    /// Multi-column and break properties: none for a box that declares
-    /// none, so a tree without columns holds one empty pointer a box.
-    pub columns: Option<Box<ColumnStyle>>,
+    pub block: Option<Box<BlockStyle>>,
     pub order: i32,
     pub aspect_ratio: Option<AspectRatio>,
     /// The authored ratio with `auto` relates content-box dimensions.
@@ -448,10 +476,12 @@ impl Default for BoxStyle {
         Self {
             display: Display::default(),
             writing: Writing::default(),
+            text_orientation: TextOrientation::default(),
             box_sizing: BoxSizing::default(),
             leaf_sizing: Default::default(),
             position: Position::default(),
             hypothetical_inline: false,
+            rendered_legend: false,
             size: [LengthValue::Auto; 2],
             min_size: [LengthValue::Auto; 2],
             max_size: [LengthValue::Auto; 2],
@@ -476,7 +506,7 @@ impl Default for BoxStyle {
             align_self: AlignSelf::Auto,
             align_content: AlignContent::Normal,
             gap: [LengthValue::Px(0.); 2],
-            columns: None,
+            block: None,
             order: 0,
             aspect_ratio: None,
             aspect_ratio_content_box: false,
@@ -533,18 +563,32 @@ impl Default for ColumnStyle {
 }
 
 impl BoxStyle {
+    fn block_style_mut(&mut self) -> &mut BlockStyle {
+        self.block.get_or_insert_with(Default::default)
+    }
+    pub fn size_containment(&self) -> Option<&SizeContainment> {
+        self.block.as_deref()?.size_containment.as_ref()
+    }
+    /// Enable size containment, initially with both overrides absent.
+    pub fn size_containment_mut(&mut self) -> &mut SizeContainment {
+        self.block_style_mut()
+            .size_containment
+            .get_or_insert_default()
+    }
     /// The box's column and break properties, initial where it declares none.
     pub fn column_style(&self) -> &ColumnStyle {
-        self.columns.as_deref().unwrap_or(&ColumnStyle::INITIAL)
+        self.block
+            .as_deref()
+            .map_or(&ColumnStyle::INITIAL, |b| &b.columns)
     }
     /// The box's column and break properties to write.
     pub fn column_style_mut(&mut self) -> &mut ColumnStyle {
-        self.columns.get_or_insert_with(Default::default)
+        &mut self.block_style_mut().columns
     }
     pub fn establishes_columns(&self) -> bool {
-        self.columns
+        self.block
             .as_deref()
-            .is_some_and(|c| c.count.is_some() || c.width.is_some())
+            .is_some_and(|b| b.columns.count.is_some() || b.columns.width.is_some())
             && matches!(
                 self.display,
                 Display::Block | Display::FlowRoot | Display::InlineBlock
@@ -565,10 +609,9 @@ impl BoxStyle {
         #[cfg(test)]
         calc.box_scans.set(calc.box_scans.get() + 1);
         let mut deps = self.resolved_deps;
-        let mut read = |axis, length| read_length_deps(&mut deps, calc, axis, length);
         for axis in 0..2 {
             for pair in [self.size, self.min_size, self.max_size, self.gap] {
-                read(axis, pair[axis]);
+                read_maybe_dep(&mut deps, calc, axis, pair[axis]);
             }
         }
         // Insets are physical top, right, bottom, left. Percentage keys are logical.
@@ -579,23 +622,37 @@ impl BoxStyle {
             } else {
                 !physical_y
             };
-            read(usize::from(block), inset);
+            read_maybe_dep(&mut deps, calc, usize::from(block), inset);
         }
         for side in self.margin.into_iter().chain(self.padding) {
-            read(0, side)
+            read_maybe_dep(&mut deps, calc, 0, side);
         }
-        read(
+        read_maybe_dep(
+            &mut deps,
+            calc,
             usize::from(matches!(
                 self.flex_direction,
                 FlexDirection::Column | FlexDirection::ColumnReverse
             )),
             self.flex_basis,
         );
+        if let GridFlowTolerance::Length(l) = self.grid_container.flow_tolerance {
+            let row_lanes = self.grid.columns.is_empty()
+                && self.grid_container.auto_repeat[0].is_none()
+                && (!self.grid.rows.is_empty() || self.grid_container.auto_repeat[1].is_some());
+            read_maybe_dep(&mut deps, calc, usize::from(!row_lanes), l);
+        }
         for (axis, tracks) in [&self.grid.columns, &self.grid.rows]
             .into_iter()
             .enumerate()
         {
-            let mut stack: Vec<_> = tracks
+            if tracks.is_empty()
+                && self.grid_container.auto_tracks[axis].is_empty()
+                && self.grid_container.auto_repeat[axis].is_none()
+            {
+                continue;
+            }
+            for track in tracks
                 .iter()
                 .chain(&self.grid_container.auto_tracks[axis])
                 .chain(
@@ -603,32 +660,52 @@ impl BoxStyle {
                         .iter()
                         .flat_map(|r| &r.tracks),
                 )
-                .collect();
-            while let Some(track) = stack.pop() {
-                match track {
-                    GridTrackSize::Length(l) | GridTrackSize::FitContent(l) => read(axis, *l),
-                    GridTrackSize::MinLength(values) => {
-                        for &value in values {
-                            read(axis, value);
-                        }
-                    }
-                    GridTrackSize::MinMax(pair) => {
-                        stack.push(&pair.0);
-                        stack.push(&pair.1)
-                    }
-                    _ => {}
-                }
+            {
+                read_track_deps(&mut deps, calc, axis, track);
             }
         }
-        if let GridFlowTolerance::Length(l) = self.grid_container.flow_tolerance {
-            let row_lanes = self.grid.columns.is_empty()
-                && self.grid_container.auto_repeat[0].is_none()
-                && (!self.grid.rows.is_empty() || self.grid_container.auto_repeat[1].is_some());
-            read(usize::from(!row_lanes), l);
-        }
-        deps.available_block += u32::from(deps.percentage[1] + deps.calc[1] > 0);
+        // An inline percentage or stretch in vertical writing can read the
+        // initial containing block even when no block percentage is present.
+        deps.viewport += u32::from(self.writing.mode.is_vertical() && deps.reads_basis(0, false));
+        deps.available_block += u32::from(deps.reads_basis(1, false));
         deps.clearance += u32::from(self.clear != ClearSide::None);
         deps
+    }
+}
+#[inline]
+fn read_maybe_dep(deps: &mut SubtreeDeps, calc: &CalcTable, axis: usize, l: LengthValue) {
+    if l != LengthValue::Auto && !l.is_nonneg_finite_px() {
+        read_length_deps(deps, calc, axis, l);
+    }
+}
+fn read_track_deps(
+    deps: &mut SubtreeDeps,
+    calc: &CalcTable,
+    axis: usize,
+    mut track: &GridTrackSize,
+) {
+    let (mut pending, mut overflow) = (None, Vec::new());
+    loop {
+        match track {
+            GridTrackSize::Length(l) | GridTrackSize::FitContent(l) => {
+                read_maybe_dep(deps, calc, axis, *l);
+            }
+            GridTrackSize::MinLength(v) => {
+                v.iter().for_each(|&l| read_maybe_dep(deps, calc, axis, l));
+            }
+            GridTrackSize::MinMax(pair) => {
+                if let Some(prev) = pending.replace(&pair.1) {
+                    overflow.push(prev);
+                }
+                track = &pair.0;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(next) = pending.take().or_else(|| overflow.pop()) else {
+            return;
+        };
+        track = next;
     }
 }
 // A style checks the same length forms in every field and grid track.
@@ -937,12 +1014,13 @@ fn computed(style: impl Into<alloc::rc::Rc<BoxStyle>>) -> alloc::rc::Rc<BoxStyle
     style
 }
 mod admission;
-pub(crate) use admission::RefusalWalk;
-use admission::{KeywordUses, RefusingChildren, StoredText};
+use admission::{KeywordUses, RefusingChildren};
+pub(crate) use admission::{RefusalWalk, StoredText};
 fn anonymous_style(style: &BoxStyle) -> Box<BoxStyle> {
     Box::new(BoxStyle {
         display: Display::Block,
         writing: style.writing,
+        text_orientation: style.text_orientation,
         ..BoxStyle::default()
     })
 }
@@ -964,11 +1042,16 @@ pub struct SimpleTree {
     /// A node is held apart from the table, whose spare room is then a pointer wide.
     slots: Vec<(u32, Option<Box<TreeNode>>)>,
     free: Vec<u32>,
+    /// A regrown slot starts beyond every key removed from the trimmed tail.
+    min_generation: u32,
+    trim_cursor: u32,
     pub(crate) removed: Option<Vec<NodeKey>>,
     turn: Epoch,
     natural_gen: u64,
     text_identity: core::cell::OnceCell<TextSourceId>,
     pub calc: CalcTable,
+    /// Box-local summaries only. A weak key cannot alias a later style at the same address.
+    shared_deps: Vec<undo::SharedStyleMeta>,
     /// The text style of a node that sets none.
     plain_text: alloc::rc::Rc<TextStyle>,
 }
@@ -1172,252 +1255,31 @@ impl SimpleTree {
 
 impl SimpleTree {
     pub fn insert(&mut self, parent: Option<NodeKey>, style: BoxStyle) -> NodeKey {
-        if let Some(p) = parent {
-            self.node(p);
-        }
-        let style = computed(style);
-        let deps = style.dependencies(&self.calc);
-        let mut hints = Self::style_hints(&style, &self.calc, &deps);
-        hints.node_flags = Self::compute_node_flags(&style, &self.plain_text, &self.calc, &deps);
-        let refusal = style.admission(&self.plain_text, None);
-        let unsupported_boxes = u32::from(refusal.is_some());
-        let n = TreeNode {
-            unsupported_boxes,
-            refusal: refusal.map(Box::new),
-            refusing_children: Default::default(),
-            keyword_children: KeywordUses::default(),
-            parent,
-            children: vec![],
-            ordinal: Default::default(),
-            anonymous: core::cell::OnceCell::new(),
-            style,
-            text_style: self.plain_text.clone(),
-            text: None,
-            paragraph_limit: None,
-            epoch: self.turn,
-            style_epoch: self.turn,
-            deps,
-            hints,
-            has_leaf: false,
-        };
-        let index = self.free.pop().unwrap_or_else(|| {
-            let i = self.slots.len().try_into().expect("node table exhausted");
-            self.slots.push((0, None));
-            i
-        });
-        let slot = &mut self.slots[index as usize];
-        slot.1 = Some(Box::new(n));
-        let key = NodeKey {
-            index,
-            generation: slot.0,
-        };
-        if let Some(p) = parent {
-            self.append_child(p, key);
-            self.adjust_unsupported(Some(p), 0, unsupported_boxes);
-            self.adjust_keywords(
-                Some(p),
-                KeywordUses::default(),
-                self.node(key).keyword_uses(),
-            );
-            self.adjust(
-                Some(p),
-                SubtreeDeps::default(),
-                deps,
-                SubtreeHints::default(),
-                hints,
-            );
-            self.touch(p);
-        }
-        self.bump_natural_gen();
-        key
+        self.insert_box(parent, alloc::rc::Rc::new(style), None::<&mut fn(NodeKey)>)
     }
     pub fn set_style(&mut self, k: NodeKey, style: BoxStyle) {
-        let style = computed(style);
-        let old = self.previous_box_deps(k);
-        let new = style.dependencies(&self.calc);
-        if old == new {
-            if let Some(p) = self.parent(k) {
-                let old_s = self.style(k);
-                let ps = self.style(p);
-                let placement_only = !self.has_measured_leaf(k)
-                    && old_s.leaf_sizing != crate::LeafSizing::Button
-                    && matches!(
-                        old_s.display,
-                        Display::Block | Display::Flex | Display::Grid | Display::GridLanes
-                    )
-                    && old_s.position == style.position
-                    && matches!(
-                        ps.display,
-                        Display::Block | Display::Flex | Display::Grid | Display::GridLanes
-                    )
-                    && match old_s.position {
-                        Position::Relative => true,
-                        Position::Absolute => {
-                            ps.position != Position::Static
-                                && old_s.aspect_ratio.is_none()
-                                && old_s.size[0].is_nonneg_finite_px()
-                                && old_s.size[1].is_nonneg_finite_px()
-                        }
-                        _ => false,
-                    }
-                    && {
-                        let mut probe = old_s.clone();
-                        probe.inset = style.inset;
-                        probe == *style
-                    };
-                if placement_only {
-                    let turn = self.turn;
-                    let node = self.node_mut(k);
-                    node.style = style;
-                    node.style_epoch = turn;
-                    self.touch(p);
-                    self.bump_natural_gen();
-                    return;
-                }
-            }
-        }
-        let old_h = Self::style_hints(self.style(k), &self.calc, &old);
-        let new_h = Self::style_hints(&style, &self.calc, &new);
-        let visible = self.unsupported_boxes(k);
-        let keywords = self.node(k).keyword_uses();
-        let turn = self.turn;
-        let node = self.node_mut(k);
-        let refusal = style.admission(&node.text_style, node.text_class());
-        let (before, after) = node.replace_refusal(refusal);
-        node.unsupported_boxes = node.unsupported_boxes - before + after;
-        node.anonymous = core::cell::OnceCell::new();
-        node.style = style;
-        node.style_epoch = turn;
-        let new_visible = self.unsupported_boxes(k);
-        self.adjust_child_refusal(k, visible, new_visible);
-        self.adjust_keywords(self.parent(k), keywords, self.node(k).keyword_uses());
-        self.adjust(Some(k), old, new, old_h, new_h);
-        self.refresh_node_flags(k, Some(new));
-        self.touch(k);
-        self.bump_natural_gen();
+        self.set_shared_style_inner(k, alloc::rc::Rc::new(style), None, None::<&mut fn(NodeKey)>);
     }
     /// Limit this node's paragraph to its first lines. Descendants do not inherit it.
     pub fn set_paragraph_limit(&mut self, key: NodeKey, limit: Option<core::num::NonZeroU32>) {
-        let node = self.node_mut(key);
-        if node.paragraph_limit != limit {
-            node.paragraph_limit = limit;
-            self.touch(key);
-            self.bump_natural_gen();
-        }
+        self.set_paragraph_limit_inner(key, limit, false);
     }
     pub fn set_text(&mut self, k: NodeKey, text: String) {
-        let was_nonempty = !self.text(k).is_empty();
-        let now_nonempty = !text.is_empty();
-        self.replace_text(k, text);
-        if was_nonempty != now_nonempty {
-            let th = |on: bool| SubtreeHints {
-                unproven_natural_height: u32::from(on),
-                ..Default::default()
-            };
-            self.adjust(
-                Some(k),
-                SubtreeDeps::default(),
-                SubtreeDeps::default(),
-                th(was_nonempty),
-                th(now_nonempty),
-            );
-        }
-        let n = self.node_mut(k);
-        let (old, new) = n.replace_refusal(n.style.admission(&n.text_style, n.text_class()));
-        self.adjust_unsupported(Some(k), old, new);
-        self.touch(k);
-        self.bump_natural_gen();
+        self.set_text_inner(k, text, None::<&mut fn(NodeKey)>);
     }
     pub fn set_text_style(&mut self, k: NodeKey, mut style: TextStyle) {
         style.font.font = style.font.font.at_size(style.font.size);
-        let old = self.text_style(k).dependencies(&self.calc);
-        let old_h = self.own_hints(k);
-        let new = style.dependencies(&self.calc);
-        // A measurement taken against the old text style describes nothing now:
-        // the leaf awaits a post for the new one.
-        let restyled = *self.text_style(k) != style;
-        if let Some(table) = self.leaves.as_mut().filter(|_| restyled) {
-            if matches!(table.get(k), Some(Some(_))) {
-                table.set(k, Some(None));
-            }
-        }
-        let visible = self.unsupported_boxes(k);
-        let n = self.node_mut(k);
-        let (before, after) = n.replace_refusal(n.style.admission(&style, n.text_class()));
-        n.unsupported_boxes = n.unsupported_boxes - before + after;
-        n.text_style = alloc::rc::Rc::new(style);
-        let new_visible = self.unsupported_boxes(k);
-        self.adjust_child_refusal(k, visible, new_visible);
-        let new_h = self.own_hints(k);
-        self.adjust(Some(k), old, new, old_h, new_h);
-        self.refresh_node_flags(k, None);
-        self.touch(k);
-        self.bump_natural_gen();
-    }
-    fn detach(&mut self, k: NodeKey) {
-        if let Some(p) = self.parent(k) {
-            self.detach_at(p, k, None);
-            self.adjust_unsupported(Some(p), self.unsupported_boxes(k), 0);
-            self.adjust_keywords(Some(p), self.node(k).keyword_uses(), KeywordUses::default());
-            self.adjust(
-                Some(p),
-                *self.deps(k),
-                SubtreeDeps::default(),
-                self.node(k).hints,
-                SubtreeHints::default(),
-            );
-            self.touch(p);
-            self.node_mut(k).parent = None;
-        }
+        self.set_text_style_inner(k, style, None::<&mut fn(NodeKey)>);
     }
     /// Index in the destination after removing the child from its old parent.
     pub fn reparent(&mut self, k: NodeKey, p: NodeKey, index: usize) {
-        let mut ancestor = Some(p);
-        while let Some(a) = ancestor {
-            assert_ne!(a, k, "cycle in layout tree");
-            ancestor = self.parent(a)
-        }
-        let same_parent = self.parent(k) == Some(p);
-        assert!(index <= self.children(p).len() - usize::from(same_parent));
-        if same_parent {
-            self.move_at(p, k, index, None);
-            self.touch(p);
-            self.bump_natural_gen();
-            return;
-        }
-        self.detach(k);
-        self.node_mut(k).parent = Some(p);
-        self.insert_at(p, index, k, None);
-        self.adjust_unsupported(Some(p), 0, self.unsupported_boxes(k));
-        self.adjust_keywords(Some(p), KeywordUses::default(), self.node(k).keyword_uses());
-        self.adjust(
-            Some(p),
-            SubtreeDeps::default(),
-            *self.deps(k),
-            SubtreeHints::default(),
-            self.node(k).hints,
-        );
-        self.touch(p);
-        self.bump_natural_gen();
+        self.reparent_inner(k, p, index, None::<&mut fn(NodeKey)>);
     }
     pub fn remove(&mut self, k: NodeKey) {
-        self.detach(k);
+        self.detach_parent(k, None::<&mut fn(NodeKey)>);
         let mut pending = vec![k];
         while let Some(key) = pending.pop() {
-            if let Some(table) = &mut self.leaves {
-                table.set(key, None);
-            }
-            let slot = &mut self.slots[key.index as usize];
-            pending.extend(slot.1.take().unwrap().children);
-            slot.0 += 1;
-            assert!(
-                slot.0 < NodeKey::ANONYMOUS_TEXT,
-                "node generation exhausted"
-            );
-            self.free.push(key.index);
-            if let Some(removed) = &mut self.removed {
-                removed.push(key)
-            }
+            pending.extend(self.retire_node_slot(key).children);
         }
         self.bump_natural_gen();
     }

@@ -5,6 +5,7 @@
 //! use it from `runner/src/vm/list_call.rs`. The estimate adds charges along
 //! a path, takes the larger bound at a branch, and multiplies each callback's
 //! entry and body charges by the subject length.
+use crate::sharing::FnvBuildHasher;
 use code::{Cached, Evaluation, Frame, Scope};
 use exact_plan::{
     ActionsId, ArmsId, BindingsRange, DerivesId, DerivesRow, HandlersId, MutationsId, NodesId,
@@ -236,9 +237,9 @@ struct RenderScope {
 struct Pass<'a> {
     plan: &'a Plan,
     graph: Graph,
-    text_sizes: HashMap<StrId, Quantity>,
+    text_sizes: HashMap<StrId, Quantity, FnvBuildHasher>,
     values: Vec<Value>,
-    code_cache: HashMap<(u32, u32), Cached>,
+    code_cache: HashMap<(u32, u32), Cached, FnvBuildHasher>,
     slots: Vec<Slot>,
     owned_slots: Vec<Vec<SlotsId>>,
     collecting_writer_shapes: bool,
@@ -259,9 +260,9 @@ impl<'a> Pass<'a> {
         let mut pass = Self {
             plan,
             graph: Graph::new(),
-            text_sizes: HashMap::new(),
+            text_sizes: HashMap::with_hasher(FnvBuildHasher),
             values: Vec::new(),
-            code_cache: HashMap::new(),
+            code_cache: HashMap::with_hasher(FnvBuildHasher),
             slots: Vec::new(),
             owned_slots: vec![Vec::new(); plan.regions.len()],
             collecting_writer_shapes: false,
@@ -749,8 +750,13 @@ impl<'a> Pass<'a> {
 
     fn clocks(&mut self) {
         let plan = self.plan;
+        let mut delays = plan.timer_delays.iter().peekable();
         for (i, row) in plan.timers.iter().enumerate() {
-            let steps = self.clock_steps(Kind::Timer, i, [row.gate, row.key]);
+            let mut steps = self.clock_steps(Kind::Timer, i, [row.gate, row.key]);
+            if let Some(delay) = delays.next_if(|d| d.timer.0 as usize == i) {
+                let bound = self.clock_steps(Kind::Delay, i, [delay.delay]);
+                steps = self.graph.pair(Op::Maximum, steps, bound);
+            }
             self.sites
                 .push((Site::Timer(TimersId(i as u32)), steps, ONE));
         }

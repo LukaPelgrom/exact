@@ -1,17 +1,24 @@
 component App:
   state taps = 0
   state holds = 0
+  state swipes = 0
   state result = "Ready"
   action readTotals:
-    result = `Taps ${taps}, holds ${holds}`
+    result = `Taps ${taps}, holds ${holds}, swipes ${swipes}`
   action tap:
     taps = taps + 1
   action hold:
     holds = holds + 1
+  action swipe:
+    swipes = swipes + 1
   view:
     column gap=20 padding=20:
-      text result
+      text result testId="totals"
       button "Direct" press=tap gesture="long-press(duration=0.5)" longpress=hold
       row gesture="long-press(duration=0.5)" longpress=hold:
         button "Nested" press=tap
+      column gesture="swipe(left, knee=64, commit=0)" swipeleft=swipe:
+        button "Swipe left" press=tap
+      column gesture="swipe(right, knee=64, commit=110)" swiperight=swipe:
+        button "Swipe right" press=tap
       button "Read totals" press=readTotals

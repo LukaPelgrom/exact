@@ -146,13 +146,13 @@ edit(
     "ApplierTake.swift",
     [
         (
-            "      #else\n        autofocus = try apply(revision)",
+            "      #else\n        autofocus = try withHatchApply(self) { try apply(revision) }",
             "      #else\n"
             "        if rowRecycleChecks?.interceptRevision(self, revision) == true {\n"
             "          take()\n"
             "          return\n"
             "        }\n"
-            "        autofocus = try apply(revision)",
+            "        autofocus = try withHatchApply(self) { try apply(revision) }",
         )
     ],
 )
@@ -164,9 +164,9 @@ reports_edits = [
         "    rowRecycleChecks?.recordAfterScrollReset(scroll)",
     ),
     (
-        "    let (header, offset) = (snapshot.header, mainAxis(scroll).offset)",
-        "    rowRecycleChecks?.recordScrollOffset(scroll, id, CGFloat(mainAxis(scroll).offset))\n"
-        "    let (header, offset) = (snapshot.header, mainAxis(scroll).offset)",
+        "    let (header, axis) = (snapshot.header, mainAxis(scroll))",
+        "    let (header, axis) = (snapshot.header, mainAxis(scroll))\n"
+        "    rowRecycleChecks?.recordScrollOffset(scroll, id, CGFloat(axis.offset))",
     ),
 ]
 if seed == "scroll":
@@ -227,9 +227,9 @@ if "ImageView.swift" in original:
             "  func resetRecycledImage() {",
         ),
         (
-            "      loader.loadAsset(source, pixels: size, done: finish)",
+            "      assetInterest = loader.loadAsset(source, pixels: size, priority: loadPriority, done: finish)",
             "      recycleProbeRequests.append(\"\\(Int(size.width))x\\(Int(size.height))\")\n"
-            "      loader.loadAsset(source, pixels: size) { [weak self] result in\n"
+            "      assetInterest = loader.loadAsset(source, pixels: size, priority: loadPriority) { [weak self] result in\n"
             "        if let self, let checks = findRowRecycleChecks(from: self),\n"
             "          checks.holdImageCompletion(self, result, finish: finish)\n"
             "        {\n"
@@ -261,12 +261,9 @@ if "ImageView.swift" in original:
             )
         )
     edit("ImageView.swift", image_edits)
+    queue_size = "      self.queueImageSize(session, revision, id, n.generation, source, size)"
     host_edits = [
-        (
-            "      self.pendingImageSizes[id] = (r, source)",
-            "      self.rowRecycleChecks?.recordImageSize(id)\n"
-            "      self.pendingImageSizes[id] = (r, source)",
-        )
+        (queue_size, "      self.rowRecycleChecks?.recordImageSize(id)\n" + queue_size)
     ]
     if seed == "image-asks":
         host_edits.append(

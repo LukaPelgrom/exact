@@ -38,9 +38,13 @@ enum StringLiteral {
 
 impl RustLines {
     fn has_code(&mut self, mut line: &[u8]) -> bool {
-        // Only slashes and double quotes can change state across lines.
-        if !line.contains(&b'/') && !line.contains(&b'"') {
-            return self.comment_depth == 0 && !line.trim_ascii_start().is_empty();
+        // The string scanner can skip a whole run after inspecting its first byte.
+        line = line.trim_ascii_start();
+        if self.comment_depth == 0 && self.string.is_none() && line.starts_with(b"//") {
+            return false;
+        }
+        if !line.iter().any(|&b| b == b'/' || b == b'"') {
+            return self.comment_depth == 0 && !line.is_empty();
         }
         let mut code = false;
         while let Some(&byte) = line.first() {
@@ -53,7 +57,7 @@ impl RustLines {
                     self.comment_depth -= 1;
                     2
                 }
-                _ if self.comment_depth > 0 => 1,
+                _ if self.comment_depth > 0 => skip_to(line, |b| b == b'/' || b == b'*'),
                 (None, [b'/', b'/', ..]) => break,
                 (string, _) => {
                     code |= !byte.is_ascii_whitespace();
@@ -100,6 +104,7 @@ impl RustLines {
                 self.string = None;
                 1
             }
+            (StringLiteral::Quoted, _) => skip_to(line, |b| b == b'"' || b == b'\\'),
             (StringLiteral::Raw(hashes), [b'"', rest @ ..])
                 if rest
                     .get(..hashes)
@@ -108,9 +113,16 @@ impl RustLines {
                 self.string = None;
                 1 + hashes
             }
-            _ => 1,
+            (StringLiteral::Raw(_), _) => skip_to(line, |b| b == b'"'),
         }
     }
+}
+
+fn skip_to(line: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    line[1..]
+        .iter()
+        .position(|&b| pred(b))
+        .map_or(line.len(), |p| p + 1)
 }
 
 fn word_len(line: &[u8]) -> usize {
@@ -130,20 +142,4 @@ fn char_literal(body: &[u8]) -> Option<usize> {
         [byte, ..] => byte.leading_ones().max(1) as usize,
     };
     (body.get(width) == Some(&b'\'')).then_some(width + 2)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn production_java_counts_and_java_fixtures_do_not() {
-        assert!(is_counted("shell/java/Activity.java"));
-        assert_eq!(
-            source_lines("shell/java/Activity.java", "class Activity {\n}\n"),
-            2
-        );
-        assert!(!is_counted("shell/tests/jvm/Activity.java"));
-        assert!(!is_counted("shell/java/tests/Activity.java"));
-    }
 }

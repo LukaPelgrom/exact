@@ -1,0 +1,4 @@
+component App:
+  resource time = exactTime()
+  view:
+    text `${time.epochAtZero} | ${time.locale} | ${time.resolvedLocale}` testId="reading"

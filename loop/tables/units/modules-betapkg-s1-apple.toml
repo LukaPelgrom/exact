@@ -10,4 +10,4 @@ package = "exact-module-registry"
 paths = ["modules/apple-runtime", "modules/packages", "modules/registry"]
 requires = ["xcrun --sdk iphonesimulator --show-sdk-path"]
 
-reason = "Check adapter conformance, keyboard overlap and the shared clipboard vectors. Reject an incomplete adapter at compilation."
+reason = "Check adapter conformance, background authentication callbacks, keyboard overlap and the shared clipboard vectors. Reject an incomplete adapter at compilation."

@@ -1,4 +1,4 @@
-//! Loopback HTTP dev server with run-unique generations, `routes.json` resolution,
+//! Local HTTP dev server with run-unique generations, `routes.json` resolution,
 //! and response-only reload injection so `exact-static-web` stays untouched (LLP 1199 D4).
 
 use exact_op::Verdict;
@@ -6,7 +6,7 @@ use rustix::event::{poll, PollFd, PollFlags};
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -25,7 +25,7 @@ use std::net::{TcpStream as Stop, TcpStream as Wake};
 // shutdown still works when the process can't open another descriptor.
 #[cfg(windows)]
 fn shutdown_pair() -> std::io::Result<(Stop, Wake)> {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let wake = TcpStream::connect(listener.local_addr()?)?;
     let (stop, peer) = listener.accept()?;
     if peer != wake.local_addr()? {
@@ -52,16 +52,16 @@ pub struct RouteRow {
     pub redirect: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct ActiveState {
     revision: String,
-    dir: Option<PathBuf>,
-    routes: Arc<[RouteRow]>,
-    error_html: Option<Arc<str>>,
+    retained: Vec<PathBuf>,
+    routes: Vec<RouteRow>,
+    error_html: Option<String>,
 }
 
 struct Publication {
-    active: Mutex<ActiveState>,
+    active: Mutex<Arc<ActiveState>>,
     changed: Condvar,
 }
 
@@ -77,25 +77,28 @@ pub struct DevServer {
     app: PathBuf,
     run_id: String,
     run_root: PathBuf,
-    port: u16,
+    bound: SocketAddr,
     generation: u64,
-    retained: Vec<PathBuf>,
     session: exact_static_web::DevSession,
     state: Arc<Publication>,
     worker: Option<(Wake, JoinHandle<()>)>,
 }
 
 impl DevServer {
-    pub fn bind(app: PathBuf, requested_port: Option<u16>) -> Result<Self, String> {
-        let listener = match requested_port {
-            Some(port) => TcpListener::bind(("127.0.0.1", port))
-                .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?,
-            None => bind_range(8765, 8864)?,
+    pub fn bind(app: PathBuf, requested_port: Option<u16>, lan: bool) -> Result<Self, String> {
+        let address = if lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
         };
-        let port = listener
+        let listener = match requested_port {
+            Some(port) => TcpListener::bind((address, port))
+                .map_err(|e| format!("cannot bind {address}:{port}: {e}"))?,
+            None => bind_range(address, 8765, 8864)?,
+        };
+        let bound = listener
             .local_addr()
-            .map_err(|e| format!("read bound port: {e}"))?
-            .port();
+            .map_err(|e| format!("read bound address: {e}"))?;
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("configure listener: {e}"))?;
@@ -113,21 +116,20 @@ impl DevServer {
 
         let state = Arc::new(Publication {
             changed: Condvar::new(),
-            active: Mutex::new(ActiveState {
+            active: Mutex::new(Arc::new(ActiveState {
                 revision: format!("{run_id}-0"),
                 ..ActiveState::default()
-            }),
+            })),
         });
         let worker_state = Arc::clone(&state);
-        let worker = thread::spawn(move || serve_loop(listener, port, worker_state, stop));
+        let worker = thread::spawn(move || serve_loop(listener, bound, worker_state, stop));
 
         Ok(Self {
             app,
             run_id,
             run_root,
-            port,
+            bound,
             generation: 0,
-            retained: Vec::new(),
             session: Default::default(),
             state,
             worker: Some((wake, worker)),
@@ -135,12 +137,12 @@ impl DevServer {
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+        format!("http://127.0.0.1:{}/", self.bound.port())
     }
 
     #[cfg(test)]
     pub fn port(&self) -> u16 {
-        self.port
+        self.bound.port()
     }
 
     pub fn rebuilds(&self) -> u64 {
@@ -163,24 +165,25 @@ impl DevServer {
         let mut summary = envelope.text;
         let mut next = ActiveState {
             revision: revision.clone(),
+            retained: self.state.active.lock().unwrap().retained.clone(),
             ..ActiveState::default()
         };
         if passed {
-            next.routes = read_routes(&out).into();
-            next.dir = Some(out.clone());
-            self.retained.push(out);
+            next.routes = read_routes(&out);
+            next.retained.push(out);
         } else {
             let _ = fs::remove_dir_all(&out);
             if !warnings.is_empty() {
                 summary = warnings.join("\n\n");
                 warnings.clear();
             }
-            next.error_html = Some(render_error_page(&summary).into());
+            next.error_html = Some(render_error_page(&summary));
         }
-        *self.state.active.lock().unwrap() = next;
+        let expired = (next.retained.len() > 2).then(|| next.retained.remove(0));
+        *self.state.active.lock().unwrap() = Arc::new(next);
         self.state.changed.notify_all();
-        while self.retained.len() > 2 {
-            let _ = fs::remove_dir_all(self.retained.remove(0));
+        if let Some(dir) = expired {
+            let _ = fs::remove_dir_all(dir);
         }
         BuildOutcome {
             source_paths,
@@ -206,16 +209,16 @@ impl Drop for DevServer {
     }
 }
 
-fn bind_range(from: u16, to: u16) -> Result<TcpListener, String> {
+fn bind_range(address: Ipv4Addr, from: u16, to: u16) -> Result<TcpListener, String> {
     let mut last = None;
     for port in from..=to {
-        match TcpListener::bind(("127.0.0.1", port)) {
+        match TcpListener::bind((address, port)) {
             Ok(listener) => return Ok(listener),
             Err(err) => last = Some(err),
         }
     }
     Err(format!(
-        "no free loopback port in {from}..={to}: {}",
+        "no free port on {address} in {from}..={to}: {}",
         last.map_or_else(|| "unavailable".into(), |e| e.to_string())
     ))
 }
@@ -306,7 +309,7 @@ fn try_acquire_slot(active: &Arc<AtomicUsize>) -> Option<ConnectionGuard> {
     Some(ConnectionGuard(Arc::clone(active)))
 }
 
-fn serve_loop(listener: TcpListener, port: u16, state: Arc<Publication>, stop: Stop) {
+fn serve_loop(listener: TcpListener, bound: SocketAddr, state: Arc<Publication>, stop: Stop) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut fds = [
         PollFd::new(&listener, PollFlags::IN),
@@ -317,7 +320,10 @@ fn serve_loop(listener: TcpListener, port: u16, state: Arc<Publication>, stop: S
             break;
         }
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((mut stream, peer)) => {
+                if !accepts_peer(bound, peer.ip()) {
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
                 let Some(guard) = try_acquire_slot(&active) else {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
@@ -335,7 +341,7 @@ fn serve_loop(listener: TcpListener, port: u16, state: Arc<Publication>, stop: S
                 let state = Arc::clone(&state);
                 let _ = thread::Builder::new().spawn(move || {
                     let _guard = guard;
-                    handle_connection(stream, port, &state);
+                    handle_connection(stream, bound, &state);
                 });
             }
             Err(_) => thread::sleep(Duration::from_millis(20)),
@@ -343,30 +349,33 @@ fn serve_loop(listener: TcpListener, port: u16, state: Arc<Publication>, stop: S
     }
 }
 
-fn allowed_host(port: u16, host: &str) -> bool {
-    let allowed = [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ];
-    if allowed.iter().any(|ok| host.eq_ignore_ascii_case(ok)) {
-        return true;
-    }
-    port == 80
-        && ["127.0.0.1", "localhost", "[::1]"]
-            .iter()
-            .any(|ok| host.eq_ignore_ascii_case(ok))
+fn lan_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local())
 }
 
-fn allowed_origin(port: u16, origin: &str) -> bool {
-    let Some(rest) = origin
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("http://"))
-        .map(|_| &origin[7..])
-    else {
-        return false;
-    };
-    allowed_host(port, rest)
+fn accepts_peer(bound: SocketAddr, peer: IpAddr) -> bool {
+    bound.ip().is_loopback() || peer.is_loopback() || lan_ip(peer)
+}
+
+// Keep the loopback aliases interchangeable. A LAN origin must name the same IP as Host.
+fn dev_host(bound: SocketAddr, authority: &str) -> Option<IpAddr> {
+    let port = bound.port();
+    let host = authority
+        .strip_suffix(&format!(":{port}"))
+        .or_else(|| (port == 80).then_some(authority))?;
+    if host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]") {
+        return Some(Ipv4Addr::LOCALHOST.into());
+    }
+    let ip = host.parse().ok()?;
+    (bound.ip().is_unspecified() && lan_ip(ip)).then_some(ip)
+}
+
+fn origin_host(bound: SocketAddr, origin: &str) -> Option<IpAddr> {
+    let (scheme, authority) = origin.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    dev_host(bound, authority)
 }
 
 fn is_header_token(b: u8) -> bool {
@@ -429,7 +438,7 @@ fn read_bounded_line(
 
 fn parse_request(
     stream: &TcpStream,
-    port: u16,
+    bound: SocketAddr,
     deadline: Instant,
 ) -> Result<(String, String), (u16, &'static str)> {
     let mut reader = BufReader::new(stream);
@@ -503,13 +512,11 @@ fn parse_request(
     let Some(host) = host else {
         return Err((400, "missing Host header"));
     };
-    if !allowed_host(port, &host) {
-        return Err((403, "Host must name this loopback dev server"));
-    }
-    if let Some(origin_val) = origin.as_deref() {
-        if !allowed_origin(port, origin_val) {
-            return Err((403, "Origin must match this loopback dev server"));
-        }
+    let Some(host) = dev_host(bound, &host) else {
+        return Err((403, "Host must name this dev server"));
+    };
+    if origin.is_some_and(|value| origin_host(bound, &value) != Some(host)) {
+        return Err((403, "Origin must match this dev server"));
     }
     if let Some(site_val) = fetch_site.as_deref() {
         let ok =
@@ -521,11 +528,11 @@ fn parse_request(
     Ok((method.to_string(), target.to_string()))
 }
 
-fn handle_connection(mut stream: TcpStream, port: u16, state: &Publication) {
+fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publication) {
     let deadline = Instant::now() + IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let (method, raw_target) = match parse_request(&stream, port, deadline) {
+    let (method, raw_target) = match parse_request(&stream, bound, deadline) {
         Ok(parsed) => parsed,
         Err((status, msg)) => {
             write_response(
@@ -578,33 +585,7 @@ fn handle_connection(mut stream: TcpStream, port: u16, state: &Publication) {
         );
         return;
     }
-    if let Some(ref error_html) = state.error_html {
-        let body = inject_reload(error_html.as_bytes(), &state.revision);
-        write_response(
-            &mut stream,
-            500,
-            "Internal Server Error",
-            "text/html; charset=utf-8",
-            &body,
-            None,
-            method == "HEAD",
-        );
-        return;
-    }
-    let Some(ref dir) = state.dir else {
-        write_response(
-            &mut stream,
-            503,
-            "Service Unavailable",
-            "text/plain; charset=utf-8",
-            b"Building...",
-            None,
-            method == "HEAD",
-        );
-        return;
-    };
-
-    match resolve_request(dir, &state.routes, &raw_target) {
+    match resolve_request(&state, &raw_target) {
         Resolved::Redirect { status, location } => {
             if location.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 write_response(
@@ -663,8 +644,43 @@ enum Resolved {
     },
 }
 
-fn resolve_request(dir: &Path, routes: &[RouteRow], raw_target: &str) -> Resolved {
+fn resolve_request(state: &ActiveState, raw_target: &str) -> Resolved {
     let raw_path = raw_target.split('?').next().unwrap_or("/");
+    // A document can reach its inspector script after a rebuild. Only immutable
+    // scripts named by their own digest can come from a previous publication.
+    let retained_script = |dirs: &[PathBuf]| {
+        let hash = raw_path.strip_prefix("/regions/")?.strip_suffix(".js")?;
+        if hash.len() != 43
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        dirs.iter().rev().find_map(|dir| {
+            let (path, body) = read_confined_file(dir, &raw_path[1..])?;
+            (exact_static_web::chunk_api::digest(&body) == hash).then(|| Resolved::File {
+                status: 200,
+                content_type: content_type_for(&path),
+                body,
+            })
+        })
+    };
+    if let Some(html) = &state.error_html {
+        return retained_script(&state.retained).unwrap_or_else(|| Resolved::File {
+            status: 500,
+            content_type: "text/html; charset=utf-8",
+            body: html.as_bytes().to_vec(),
+        });
+    }
+    let Some((dir, previous)) = state.retained.split_last() else {
+        return Resolved::File {
+            status: 503,
+            content_type: "text/plain; charset=utf-8",
+            body: b"Building...".to_vec(),
+        };
+    };
+    let routes = &state.routes;
     let file = |name: &str, status| {
         read_confined_file(dir, name).map(|(path, body)| Resolved::File {
             status,
@@ -672,32 +688,37 @@ fn resolve_request(dir: &Path, routes: &[RouteRow], raw_target: &str) -> Resolve
             body,
         })
     };
-    if let Some(row) = match_route(routes, raw_path) {
-        if let Some(target) = &row.redirect {
-            if let Some(location) = row.location(raw_target, target) {
-                return Resolved::Redirect {
-                    status: row.status.unwrap_or(308),
-                    location,
-                };
-            }
-        } else if let Some(response) = row
-            .document
-            .as_ref()
-            .and_then(|doc| file(doc, row.status.unwrap_or(200)))
-        {
-            return response;
-        }
+    let serve = |row: &RouteRow| match &row.redirect {
+        Some(target) => Some(Resolved::Redirect {
+            status: row.status.unwrap_or(308),
+            location: row.location(raw_target, target)?,
+        }),
+        None => file(row.document.as_deref()?, row.status.unwrap_or(200)),
+    };
+    let exact = routes.iter().find(|r| r.pattern == raw_path);
+    if let Some(response) = exact.and_then(serve) {
+        return response;
     }
-    let path = raw_path.trim_start_matches('/');
-    let rel = if path.is_empty() { "index.html" } else { path };
-    file(rel, 200)
-        .or_else(|| file(&format!("{}/index.html", rel.trim_end_matches('/')), 200))
-        .or_else(|| file("404.html", 404))
-        .unwrap_or_else(|| Resolved::File {
-            status: 404,
-            content_type: "text/html; charset=utf-8",
-            body: b"<!doctype html><html><body><h1>404 Not Found</h1></body></html>".to_vec(),
-        })
+
+    let path = exact_location::decode_url(raw_path.trim_start_matches('/'), false);
+    let rel = if path.is_empty() { "index.html" } else { &path };
+    let ext = Path::new(rel).extension().unwrap_or_default();
+    let html = ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm");
+    let direct = || file(rel, 200).or_else(|| retained_script(previous));
+    let pattern = || match_pattern(routes, raw_path).and_then(serve);
+    // As in static publication, an escaped slash belongs to the parameter.
+    if html || raw_path.contains("%2F") || raw_path.contains("%2f") {
+        pattern().or_else(direct)
+    } else {
+        direct().or_else(pattern)
+    }
+    .or_else(|| file(&format!("{}/index.html", rel.trim_end_matches('/')), 200))
+    .or_else(|| file("404.html", 404))
+    .unwrap_or_else(|| Resolved::File {
+        status: 404,
+        content_type: "text/html; charset=utf-8",
+        body: b"<!doctype html><html><body><h1>404 Not Found</h1></body></html>".to_vec(),
+    })
 }
 
 impl RouteRow {
@@ -723,11 +744,7 @@ impl RouteRow {
     }
 }
 
-pub fn match_route<'a>(routes: &'a [RouteRow], path: &str) -> Option<&'a RouteRow> {
-    // Exact pattern match before parametric match.
-    if let Some(exact) = routes.iter().find(|r| r.pattern == path) {
-        return Some(exact);
-    }
+fn match_pattern<'a>(routes: &'a [RouteRow], path: &str) -> Option<&'a RouteRow> {
     fn parts(path: &str) -> impl Iterator<Item = &str> {
         path.split('/').filter(|s| !s.is_empty())
     }
@@ -890,3 +907,7 @@ fn write_response(
     }
     let _ = stream.flush();
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

@@ -25,6 +25,11 @@ tempfile = "3"
 contract = { path = "../../contract/cli" }
 exact-plan = { path = "../../plan" }
 
+# Each release fixture hashes both native tools for its manifest. Use the
+# hardware backend for the corpus without changing app build dependencies.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [[bin]]
 name = "exact-ts-build"
 path = "src/main.rs"

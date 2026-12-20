@@ -1,0 +1,62 @@
+routes nav:
+  tab home "/":
+    detail "/detail"
+  tab other "/other"
+  notfound
+type SaveReply = { ok: bool }
+source storeDraft(value: string) -> SaveReply:
+  url "https://draft.example/save"
+  method "POST"
+  body json
+component App:
+  mutation reply as shape SaveReply
+  state divisor = 0
+  state blurred = 0
+  state focused = 0
+  action pushDetail:
+    nav = push(nav, "/detail")
+  action previous:
+    nav = back(nav)
+  action pick(tab: string):
+    nav = select(nav, tab)
+  action refuseBlur:
+    blurred = 1 / divisor
+  action redirect:
+    blurred = blurred + 1
+    nav = select(nav, "other")
+    send reply = storeDraft("redirect")
+    showModal("notice")
+  action receive:
+    focused = focused + 1
+  view:
+    main navigationKey=`${top(nav).id}`:
+      input blur=refuseBlur aria-label="Refuse" testId="refuse-blur"
+      input blur=redirect aria-label="Redirect" testId="modal-blur"
+      text top(nav).url testId="route"
+      text `${blurred}` testId="blurred"
+      text `${focused}` testId="focused"
+      button press=pushDetail testId="push":
+        text "Detail"
+      button press=previous testId="back":
+        text "Back"
+      button press=pick("home") testId="list":
+        text "Home"
+      button press=pick("other") testId="other":
+        text "Other"
+      dialog id="notice" testId="notice":
+        input focus=receive autofocus=true aria-label="First field" testId="dialog-field"
+      for t in nav.tabs key=t.name:
+        for e in t.stack key=e.id:
+          column navigationKey=`${e.id}`:
+            if e.name == "home":
+              for id in [0, 1] key=id:
+                Editor(id=id)
+            text e.name
+component Editor:
+  props:
+    id: number
+  state draft = ""
+  action edit(value: string):
+    draft = value
+  view:
+    input value=draft input=edit testId=`draft-${id}` aria-label="Draft"

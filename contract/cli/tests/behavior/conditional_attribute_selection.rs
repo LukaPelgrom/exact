@@ -320,7 +320,7 @@ fn component_copies_report_the_guard_in_the_declaring_file() {
 fn mapped_class_conditions_keep_the_authored_guard() {
     let tmp = Scratch::new("mapped-class-guard");
     let path = tmp.0.join("app.contract");
-    let source = "style A:\n  gap=3\nstyle B:\n  gap=4\ncomponent App:\n  state flag = true\n  view:\n    column class=(!(flag) ? A : B)\n";
+    let source = "style A:\n  gap=3\nstyle B:\n  gap=4\ncomponent App:\n  state flag = true\n  view:\n    column class=(!(flag) ? A : (flag) ? B : none)\n";
     fs::write(&path, source).unwrap();
     let (plan, map) = contract::compile_path_mapped(&path).unwrap();
     assert_eq!(
@@ -333,10 +333,14 @@ fn mapped_class_conditions_keep_the_authored_guard() {
     let rows = payload["rows"].as_object().unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows.values() {
-        let range = &row["inputs"][0]["range"];
-        let start = range["start"].as_u64().unwrap() as usize;
-        let end = range["end"].as_u64().unwrap() as usize;
-        assert_eq!(&source[start..end], "!(flag)");
+        let inputs = row["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        for (input, condition) in inputs.iter().zip(["!(flag)", "(flag)"]) {
+            let range = &input["range"];
+            let start = range["start"].as_u64().unwrap() as usize;
+            let end = range["end"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], condition);
+        }
     }
 }
 

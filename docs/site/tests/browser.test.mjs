@@ -18,6 +18,7 @@ import { registerScrollbarLayoutTests } from './scrollbar-layout.mjs';
 import { registerDocsRouteTests } from './docs-routes.mjs';
 import { registerVersioningTests } from './versioning.mjs';
 import { registerWebMcpTests } from './webmcp.mjs';
+import { registerLandingArtTests } from './landing-art.mjs';
 
 const STATE_PREFIX = 'dev.exact.docs:';
 const dist = resolve(import.meta.dir, '../dist');
@@ -82,6 +83,7 @@ async function visit(page, path, interactive = true) {
 async function withPage(options, run) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ...options });
   context.setDefaultTimeout(15000);
+  await context.route('https://api.github.com/repos/expo/exact', route => route.fulfill({ json: { stargazers_count: 1234 } }));
   try { await run(await context.newPage()); } finally { await context.close(); }
 }
 
@@ -1123,19 +1125,35 @@ for (const [from, label, path, title] of [
   }));
 }
 
-test('landing page links thicken their underline without changing colour on hover', () => withPage({}, async page => {
+registerLandingArtTests({ visit, withPage });
+
+test('landing page links and copy control have no underline at rest or hover and show a keyboard focus ring', () => withPage({ reducedMotion: 'reduce' }, async page => {
   await visit(page, '/');
-  const links = page.locator('#landing-header a[href], #landing-actions a[href]');
-  expect(await links.evaluateAll(items => items.map(a => a.pathname))).toEqual(['/docs', '/docs/agents', '/docs']);
-  const appearance = link => link.evaluate(a => {
-    const style = getComputedStyle(a);
-    return [style.color, style.textDecorationLine, style.textDecorationThickness];
-  });
-  for (const link of await links.all()) {
-    const [colour, line, thickness] = await appearance(link);
-    expect([line, thickness]).toEqual(['underline', '1px']);
+  const controls = page.locator('#landing-header a[href], #landing-actions a[href], #landing-actions button');
+  expect(await controls.evaluateAll(items => items.map(item => item.getAttribute('href') ?? item.innerText))).toEqual([
+    'https://github.com/expo/exact', '/docs', 'https://github.com/expo/exact/stargazers', '/docs', 'Try it',
+  ]);
+  for (const link of await controls.all()) {
+    const label = await link.innerText();
+    const read = () => link.evaluate(async a => {
+      await Promise.all(a.getAnimations().map(animation => animation.finished));
+      const style = getComputedStyle(a);
+      return {
+        decoration: style.textDecorationLine,
+        focusVisible: a.matches(':focus-visible'),
+        outline: style.outlineStyle === 'none' ? null : [style.outline, style.outlineOffset],
+      };
+    });
+    const rest = await read();
+    expect(rest, label).toMatchObject({ decoration: 'none', outline: null });
     await link.hover();
-    expect(await appearance(link)).toEqual([colour, 'underline', '2px']);
+    expect(await read(), label).toEqual(rest);
+    await page.mouse.move(0, 0);
+    await link.press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    expect(await read(), label).toEqual({
+      ...rest, focusVisible: true, outline: ['2px solid rgb(120, 131, 144)', '4px'],
+    });
   }
 }));
 

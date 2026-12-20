@@ -439,13 +439,13 @@ pub fn append_cli_telemetry(
                 all.remove(0);
             }
         }
-        let mut out = String::new();
+        let mut out = Vec::with_capacity(all.len().saturating_mul(160));
         for item in &all {
-            out.push_str(&serde_json::to_string(item).map_err(|e| e.to_string())?);
-            out.push('\n');
+            serde_json::to_writer(&mut out, item).map_err(|e| e.to_string())?;
+            out.push(b'\n');
         }
         write_atomic(&seq_path, next_seq.to_string().as_bytes())?;
-        write_atomic(&path, out.as_bytes())
+        write_atomic(&path, &out)
     })
 }
 
@@ -457,13 +457,18 @@ pub fn append_note(
     let dir = session_dir(project_dir, sid);
     with_file_lock(&dir.join(".notes.lock"), || {
         let path = dir.join("notes.jsonl");
-        let existing = read_jsonl::<FeedbackNote>(&path);
-        let max_existing = existing
-            .iter()
-            .filter_map(|n| parse_seq_id(&n.id, "n-"))
-            .max()
-            .unwrap_or(0);
-        note.id = format!("n-{:03}", max_existing.max(existing.len() as u64) + 1);
+        let (count, max_id) = fs::read_to_string(&path).ok().map_or((0, 0), |t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<FeedbackNote>(l).ok())
+                .fold((0u64, 0u64), |(c, m), n| {
+                    (c + 1, m.max(parse_seq_id(&n.id, "n-").unwrap_or(0)))
+                })
+        });
+        let next = max_id
+            .max(count)
+            .checked_add(1)
+            .ok_or("feedback note sequence exhausted")?;
+        note.id = format!("n-{next:03}");
         append_single_jsonl(&path, &note)?;
         Ok(note)
     })
@@ -476,6 +481,10 @@ pub fn append_ack(project_dir: &Path, sid: &str, ack: &ReceiptAck) -> Result<(),
     })
 }
 
+/// The project's files without its feedback records. Git prints paths from the
+/// repository root but reads a pathspec from the working directory.
+const PROJECT_FILES: [&str; 3] = ["--", ".", ":(exclude).exact3"];
+
 fn parse_git_status_porcelain_z(stdout: &[u8]) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     let mut iter = stdout.split(|&b| b == 0);
@@ -485,10 +494,7 @@ fn parse_git_status_porcelain_z(stdout: &[u8]) -> BTreeSet<String> {
         }
         let x = entry[0];
         let y = entry[1];
-        let path = String::from_utf8_lossy(&entry[3..]);
-        if !path.is_empty() && !path.starts_with(".exact3/") {
-            files.insert(path.into_owned());
-        }
+        files.insert(String::from_utf8_lossy(&entry[3..]).into_owned());
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             let _ = iter.next();
         }
@@ -501,7 +507,8 @@ fn local_git_changed_file_count(project_dir: &Path, base_head: Option<&str>) -> 
         return 0;
     }
     let mut files = Command::new("git")
-        .args(["status", "--porcelain=v1", "-z", "--", "."])
+        .args(["status", "--porcelain=v1", "-z"])
+        .args(PROJECT_FILES)
         .current_dir(project_dir)
         .output()
         .ok()
@@ -510,7 +517,8 @@ fn local_git_changed_file_count(project_dir: &Path, base_head: Option<&str>) -> 
         .unwrap_or_default();
     if let Some(base) = base_head {
         if let Ok(out) = Command::new("git")
-            .args(["diff", "--name-only", "-z", base, "HEAD", "--", "."])
+            .args(["diff", "--name-only", "-z", base, "HEAD"])
+            .args(PROJECT_FILES)
             .current_dir(project_dir)
             .output()
         {
@@ -519,10 +527,7 @@ fn local_git_changed_file_count(project_dir: &Path, base_head: Option<&str>) -> 
                     if entry.is_empty() {
                         continue;
                     }
-                    let path = String::from_utf8_lossy(entry);
-                    if !path.starts_with(".exact3/") {
-                        files.insert(path.into_owned());
-                    }
+                    files.insert(String::from_utf8_lossy(entry).into_owned());
                 }
             }
         }
@@ -540,42 +545,42 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
     let notes = read_jsonl::<FeedbackNote>(&dir.join("notes.jsonl"));
     let acks = read_jsonl::<ReceiptAck>(&dir.join("acks.jsonl"));
 
-    let explained_refs: BTreeSet<String> =
-        notes.iter().filter_map(|n| n.receipt_ref.clone()).collect();
-    let acked_refs: BTreeSet<String> = acks.iter().map(|a| a.receipt_id.clone()).collect();
+    let explained_refs: BTreeSet<&str> = notes
+        .iter()
+        .filter_map(|n| n.receipt_ref.as_deref())
+        .collect();
+    let acked_refs: BTreeSet<&str> = acks.iter().map(|a| a.receipt_id.as_str()).collect();
 
     let mut receipts = Vec::new();
     let mut telemetry_events = Vec::new();
     let mut cli_failures = 0usize;
     let mut uncoded_cli_failures = 0usize;
-    let mut open_streak: BTreeMap<
-        (String, Option<String>),
-        (usize, u64, u64, BTreeSet<String>, String),
-    > = BTreeMap::new();
+    let mut open_streak: BTreeMap<(&str, Option<&str>), (usize, u64, u64, BTreeSet<&str>, &str)> =
+        BTreeMap::new();
 
     for line in &cli_lines {
-        let key = (line.verb.clone(), line.target.clone());
+        let key = (line.verb.as_str(), line.target.as_deref());
         if line.exit != 0 {
             cli_failures += 1;
-            if line.error_codes.iter().any(|c| c == "UNCODED") || line.error_codes.is_empty() {
+            if line.error_codes.is_empty() || line.error_codes.iter().any(|c| c == "UNCODED") {
                 uncoded_cli_failures += 1;
             }
             let entry = open_streak
                 .entry(key)
-                .or_insert_with(|| (0, line.epoch, line.epoch, BTreeSet::new(), line.id.clone()));
+                .or_insert_with(|| (0, line.epoch, line.epoch, BTreeSet::new(), line.id.as_str()));
             entry.0 += 1;
             entry.2 = line.epoch;
             for c in &line.error_codes {
-                entry.3.insert(c.clone());
+                entry.3.insert(c.as_str());
             }
         } else if let Some((count, first_ep, _, codes, first_id)) = open_streak.remove(&key) {
             if count >= 2 {
                 let span_ms = line.epoch.saturating_sub(first_ep).saturating_mul(1000);
-                let codes_str = codes.iter().cloned().collect::<Vec<_>>().join(", ");
-                let explained = explained_refs.contains(&first_id);
-                let acked = !explained && acked_refs.contains(&first_id);
+                let codes_str = codes.iter().copied().collect::<Vec<_>>().join(", ");
+                let explained = explained_refs.contains(first_id);
+                let acked = !explained && acked_refs.contains(first_id);
                 receipts.push(BlockingReceipt {
-                    id: first_id,
+                    id: first_id.to_owned(),
                     kind: "retry_streak".to_owned(),
                     description: format!(
                         "exact `{}` failed {count}x ({codes_str}) before passing ({}s)",
@@ -589,9 +594,9 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
                     component: "exact3".to_owned(),
                     source: "cli".to_owned(),
                     event_type: "retry_streak".to_owned(),
-                    verb: Some(key.0),
-                    target: key.1,
-                    code_or_topic: codes.into_iter().next(),
+                    verb: Some(key.0.to_owned()),
+                    target: key.1.map(str::to_owned),
+                    code_or_topic: codes.into_iter().next().map(str::to_owned),
                     count: count as u64,
                     span_ms: Some(span_ms),
                     recovered: Some(true),
@@ -602,11 +607,11 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
 
     for ((verb, target), (count, first_ep, last_ep, codes, first_id)) in open_streak {
         let span_ms = last_ep.saturating_sub(first_ep).saturating_mul(1000);
-        let codes_str = codes.iter().cloned().collect::<Vec<_>>().join(", ");
-        let explained = explained_refs.contains(&first_id);
-        let acked = !explained && acked_refs.contains(&first_id);
+        let codes_str = codes.iter().copied().collect::<Vec<_>>().join(", ");
+        let explained = explained_refs.contains(first_id);
+        let acked = !explained && acked_refs.contains(first_id);
         receipts.push(BlockingReceipt {
-            id: first_id,
+            id: first_id.to_owned(),
             kind: "unrecovered_failure".to_owned(),
             description: format!(
                 "exact `{verb}` exited non-zero {count}x ({codes_str}) — not yet passed"
@@ -623,9 +628,9 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
                 "error_code"
             }
             .to_owned(),
-            verb: Some(verb),
-            target,
-            code_or_topic: codes.into_iter().next(),
+            verb: Some(verb.to_owned()),
+            target: target.map(str::to_owned),
+            code_or_topic: codes.into_iter().next().map(str::to_owned),
             count: count as u64,
             span_ms: if count >= 2 { Some(span_ms) } else { None },
             recovered: Some(false),
@@ -637,12 +642,11 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
     let win_count = notes.iter().filter(|n| n.kind == "win").count();
     let changed_files = local_git_changed_file_count(project_dir, meta.base_git_head.as_deref());
     if changed_files > 0 {
-        let rid = "diff-check".to_owned();
-        let explained =
-            (workaround_count + need_count + win_count > 0) || explained_refs.contains(&rid);
-        let acked = !explained && acked_refs.contains(&rid);
+        let explained = (workaround_count + need_count + win_count > 0)
+            || explained_refs.contains("diff-check");
+        let acked = !explained && acked_refs.contains("diff-check");
         receipts.push(BlockingReceipt {
-            id: rid,
+            id: "diff-check".to_owned(),
             kind: "diff_check".to_owned(),
             description: format!(
                 "local diff ({changed_files} file(s) changed, local only — never uploaded): did you hand-roll any helper, shim, or Contract workaround even though tests pass?"
@@ -679,3 +683,7 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
         acks,
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

@@ -186,6 +186,24 @@ fn committed_parity(s: &CoreSession, model: &Oracle, id: CellId) {
 }
 
 #[test]
+fn mounted_text_formats_every_scalar_at_its_limits() {
+    let mut s = CoreSession::new(1);
+    for (value, expected) in [
+        (Int(i64::MIN), "-9223372036854775808"),
+        (Int(0), "0"),
+        (Int(i64::MAX), "9223372036854775807"),
+        (Bool(false), "false"),
+        (Bool(true), "true"),
+    ] {
+        let input = s.source(value).unwrap();
+        let node = s.turn(|t| t.create_text("")).unwrap();
+        let binding = s.text_binding(input, node).unwrap();
+        s.turn(|t| t.retain(binding, MountedBinding)).unwrap();
+        assert_eq!(s.reader().get(node).unwrap().text, expected);
+    }
+}
+
+#[test]
 fn hosted_diamond_and_phase_parity() {
     let mut s = CoreSession::new(2);
     let mut before = Oracle::default();

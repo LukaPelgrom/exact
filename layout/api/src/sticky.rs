@@ -25,6 +25,7 @@ pub struct StickyConstraint {
 }
 
 impl StickyConstraint {
+    #[inline]
     pub fn offset(&self, scroll: LayoutPoint) -> LayoutPoint {
         let axis = |i: usize, scroll, start: Option<U>, end: Option<U>, reversed| {
             let [lo, hi] = [self.natural[i], self.natural[i + 2]];
@@ -72,27 +73,29 @@ impl<T: LayoutTree> LayoutJob<T> {
         viewport: LayoutSize,
         root_origin: LayoutPoint,
     ) -> Result<HashMap<NodeKey, StickyConstraint>, LayoutRefusal> {
-        self.project_sticky(viewport, root_origin, |id| self.arena().get(id))
+        self.project_sticky(viewport, root_origin, |id, f| self.arena().with(id, f))
     }
 
     fn project_sticky(
         &self,
         viewport: LayoutSize,
         root_origin: LayoutPoint,
-        mut read: impl FnMut(FragmentId) -> alloc::rc::Rc<Fragment>,
+        mut with_frag: impl FnMut(FragmentId, &mut dyn FnMut(&Fragment)),
     ) -> Result<HashMap<NodeKey, StickyConstraint>, LayoutRefusal> {
         finished!(self, "sticky_constraints", "batch of writes", "layout");
         let root = self
             .accepted_root()
             .ok_or(LayoutRefusal::UnsupportedSpace)?;
         let tree = self.tree();
-        let accepted = read(root);
-        if !tree.contains(accepted.node) || accepted.key.1 != tree.epoch(accepted.node) {
+        let mut head = None;
+        with_frag(root, &mut |f| head = Some((f.node, f.key.1)));
+        let (accepted_node, accepted_epoch) = head.unwrap();
+        if !tree.contains(accepted_node) || accepted_epoch != tree.epoch(accepted_node) {
             return Err(LayoutRefusal::UnsupportedSpace);
         }
         let viewport = [ZERO, ZERO, viewport.width, viewport.height];
         let initial = Context {
-            writing: tree.style(accepted.node).writing,
+            writing: tree.style(accepted_node).writing,
             scroller: None,
             port: viewport,
             limits: viewport,
@@ -100,15 +103,46 @@ impl<T: LayoutTree> LayoutJob<T> {
             excluded: None,
         };
         let mut records = HashMap::new();
-        let mut stack = vec![(root, root_origin, initial)];
-        while let Some((id, mut origin, mut context)) = stack.pop() {
-            let f = read(id);
-            let style = tree.style(f.node);
+        let mut stack: Vec<(ChildList, usize, LayoutPoint, Context)> = Vec::new();
+        let mut next = Some((root, root_origin, initial));
+        while let Some((id, mut origin, mut context)) = next.take().or_else(|| {
+            while let Some((children, i, base, ctx)) = stack.last_mut() {
+                if *i == 0 {
+                    stack.pop();
+                } else {
+                    *i -= 1;
+                    let c = *children.get(*i).unwrap();
+                    return Some((
+                        self.published_child(c.fragment),
+                        LayoutPoint {
+                            x: base.x + c.offset.x,
+                            y: base.y + c.offset.y,
+                        },
+                        *ctx,
+                    ));
+                }
+            }
+            None
+        }) {
+            let mut snap = None;
+            with_frag(id, &mut |f| {
+                let kids = (!f.children.is_empty()).then(|| {
+                    (
+                        f.padding,
+                        f.border,
+                        f.scroll.as_deref().copied(),
+                        f.children.clone(),
+                    )
+                });
+                snap = Some((f.node, f.size, f.key.0, kids));
+            });
+            let (node, size, space_id, non_leaf) = snap.unwrap();
+            let style = tree.style(node);
             let natural = [
                 origin.x,
                 origin.y,
-                origin.x + f.size.width,
-                origin.y + f.size.height,
+                origin.x + size.width,
+                origin.y + size.height,
             ];
             if matches!(
                 style.display,
@@ -122,7 +156,7 @@ impl<T: LayoutTree> LayoutJob<T> {
                 }
                 if context.nested_sticky
                     || style.display == Display::Inline
-                    || records.contains_key(&f.node)
+                    || records.contains_key(&node)
                 {
                     return Err(LayoutRefusal::UnlinkedSolver("sticky-nested-or-inline"));
                 }
@@ -133,14 +167,14 @@ impl<T: LayoutTree> LayoutJob<T> {
                     tree.calc_table(),
                 )?;
                 let [x, y, right, bottom] = context.limits;
-                let basis = self.arena().space(f.key.0).percent_basis[0];
+                let basis = self.arena().space(space_id).percent_basis[0];
                 let [t, r, b, l] = resolve_lengths(style.margin, [basis; 4], tree.calc_table())?
                     .map(Option::unwrap_or_default);
                 records.insert(
-                    f.node,
+                    node,
                     StickyConstraint {
-                        root: accepted.node,
-                        epoch: accepted.key.1,
+                        root: accepted_node,
+                        epoch: accepted_epoch,
                         scroller: context.scroller,
                         natural,
                         limits: [x + l, y + t, right - r, bottom - b],
@@ -151,48 +185,38 @@ impl<T: LayoutTree> LayoutJob<T> {
                 );
                 context.nested_sticky = true;
             }
+            let Some((padding, border, scroll_geom, children)) = non_leaf else {
+                continue;
+            };
             context.writing = style.writing;
             if style.establishes_columns() {
                 context.excluded = Some("sticky-columns");
             }
-            let p = f.padding;
-            if let Some(scroll) = f.scroll.as_deref() {
+            let inset = |x, y, w, h| {
+                [
+                    x + padding.left,
+                    y + padding.top,
+                    x + w - padding.right,
+                    y + h - padding.bottom,
+                ]
+            };
+            if let Some(scroll) = scroll_geom {
                 origin = LayoutPoint::default();
-                let port = scroll.port;
-                context.port = [
-                    port.x + p.left,
-                    port.y + p.top,
-                    port.x + port.width - p.right,
-                    port.y + port.height - p.bottom,
-                ];
-                let area = scroll.overflow;
-                context.limits = [
-                    port.x + area.x + p.left,
-                    port.y + area.y + p.top,
-                    port.x + area.x + area.width - p.right,
-                    port.y + area.y + area.height - p.bottom,
-                ];
-                context.scroller = Some(f.node);
+                let (port, area) = (scroll.port, scroll.overflow);
+                context.port = inset(port.x, port.y, port.width, port.height);
+                context.limits = inset(port.x + area.x, port.y + area.y, area.width, area.height);
+                context.scroller = Some(node);
                 context.nested_sticky = false;
             } else {
-                let b = f.border;
                 context.limits = [
-                    origin.x + b.left + p.left,
-                    origin.y + b.top + p.top,
-                    natural[2] - b.right - p.right,
-                    natural[3] - b.bottom - p.bottom,
+                    origin.x + border.left + padding.left,
+                    origin.y + border.top + padding.top,
+                    natural[2] - border.right - padding.right,
+                    natural[3] - border.bottom - padding.bottom,
                 ];
             }
-            stack.extend(f.children.iter().map(|child| {
-                (
-                    self.published_child(child.fragment),
-                    LayoutPoint {
-                        x: origin.x + child.offset.x,
-                        y: origin.y + child.offset.y,
-                    },
-                    context,
-                )
-            }));
+            let len = children.len();
+            stack.push((children, len, origin, context));
         }
         Ok(records)
     }
@@ -274,11 +298,11 @@ pub(crate) mod tests {
                     job.arena().get(id)
                 };
                 let records = job
-                    .project_sticky(Default::default(), Default::default(), |id| {
+                    .project_sticky(Default::default(), Default::default(), |id, f| {
                         if seeded {
                             core::hint::black_box(read(id));
                         }
-                        read(id)
+                        f(&read(id))
                     })
                     .unwrap();
                 assert_eq!(records.len(), n);

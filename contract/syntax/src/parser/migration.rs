@@ -29,6 +29,7 @@ impl<'src> Parser<'src> {
             expression_work: 0,
             tokens,
             pos: 0,
+            last_content_span: None,
             names: NameSpans::default(),
             margin_ranges: Vec::new(),
             expression_ranges: Vec::new(),

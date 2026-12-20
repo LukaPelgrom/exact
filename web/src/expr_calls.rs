@@ -1,8 +1,9 @@
 //! Refusal effects of the runner's standard calls, over admitted arguments
 //! and linked capabilities. The plan roster supplies the exhaustive domain.
 
+use exact_core_eval::{Scope, Step, Trap};
 use exact_plan::bytecode::{stdlib_checks_string_extent, stdlib_list_stepped};
-use exact_plan::Stdlib;
+use exact_plan::{SlotsId, Stdlib, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallCheck {
@@ -46,32 +47,32 @@ pub(crate) fn can_refuse(function: Stdlib) -> bool {
     check(function) != CallCheck::Total
 }
 
+pub(super) struct CallScope<'a> {
+    pub(super) params: &'a [Value],
+}
+impl Scope for CallScope<'_> {
+    fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
+        Err(Trap::Malformed { pc })
+    }
+    fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
+        None
+    }
+    fn cut(&self, _: Option<u32>) -> Option<u16> {
+        Some(0)
+    }
+    fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
+        self.params
+            .get(index as usize)
+            .cloned()
+            .ok_or(Trap::BadParam { pc, index })
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn runner_refusals_are_ordered_standard_calls() {
-    use exact_core_eval::{lower, run, Scope, Step, Trap};
-    use exact_plan::{asm::Asm, builder::PlanBuilder, SlotsId, Value};
-
-    struct CallScope<'a> {
-        params: &'a [Value],
-    }
-    impl Scope for CallScope<'_> {
-        fn slot(&mut self, _: SlotsId, pc: usize) -> Result<Value, Trap> {
-            Err(Trap::Malformed { pc })
-        }
-        fn executable(&self, _: u32) -> Option<std::rc::Rc<[Step]>> {
-            None
-        }
-        fn cut(&self, _: Option<u32>) -> Option<u16> {
-            Some(0)
-        }
-        fn param(&self, index: u16, pc: usize) -> Result<Value, Trap> {
-            self.params
-                .get(index as usize)
-                .cloned()
-                .ok_or(Trap::BadParam { pc, index })
-        }
-    }
+    use exact_core_eval::{lower, run};
+    use exact_plan::{asm::Asm, builder::PlanBuilder};
 
     let mut builder = PlanBuilder::new(exact_kernel_style::SCHEMA_DIGEST, 1);
     let programs = Stdlib::ALL.map(|function| {

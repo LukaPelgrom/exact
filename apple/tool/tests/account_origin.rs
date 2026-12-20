@@ -20,10 +20,15 @@ use std::path::Path;
 
 /// Builds the app of `contract`, with `manifest` as its app.json when given, for the
 /// Simulator under `name`.
-fn product(name: &str, contract: &str, manifest: Option<&Path>) -> build::Product {
+fn product(
+    name: &str,
+    contract: &str,
+    manifest: Option<&Path>,
+    development: bool,
+) -> build::Product {
     let options = build::Options {
         simulator: true,
-        development: false,
+        development,
         reference: false,
     };
     let app = tempfile::tempdir().unwrap();
@@ -39,13 +44,12 @@ fn product(name: &str, contract: &str, manifest: Option<&Path>) -> build::Produc
 #[ignore = "builds two Simulator apps; the hourly unit runs it"]
 fn an_account_app_links_one_origin_archive_and_hello_links_none_of_it() {
     let fixture = root().join("contract/tests/fixtures/account");
-    // An origin product qualifies only with styled text, so its rows' titles take a weight.
-    // It takes a field the session's own entries carry: a value with one `input` handler.
+    // Exercise styled rows and a field whose edits go through the account view.
     let contract = std::fs::read_to_string(fixture.join("app.contract")).unwrap();
     let edits = [
         ("text note.title\n", "text note.title font-weight=500\n"),
-        ("component Notebook\n", "component Notebook\n  state draft = \"\"\n"),
-        ("  action signIn\n", "  action typeTitle(v: string)\n    draft = v\n  action signIn\n"),
+        ("component Notebook:\n", "component Notebook:\n  state draft = \"\"\n"),
+        ("  action signIn:\n", "  action typeTitle(v: string):\n    draft = v\n  action signIn:\n"),
         (
             "      button \"Sign in\" press=signIn\n",
             "      input value=draft input=typeTitle aria-label=\"Title\"\n      button \"Sign in\" press=signIn\n",
@@ -55,7 +59,12 @@ fn an_account_app_links_one_origin_archive_and_hello_links_none_of_it() {
         assert_eq!(contract.matches(from).count(), 1, "{from}");
         contract.replacen(from, to, 1)
     });
-    let account = product("account-origin", &styled, Some(&fixture.join("app.json")));
+    let account = product(
+        "account-origin",
+        &styled,
+        Some(&fixture.join("app.json")),
+        false,
+    );
     let held = account_link(&link_map(&account)).unwrap();
     for entry in [
         "exact_account_origin_begin",
@@ -72,8 +81,35 @@ fn an_account_app_links_one_origin_archive_and_hello_links_none_of_it() {
         );
     }
     let hello = std::fs::read_to_string(root().join("apps/hello/app.contract")).unwrap();
-    let hello = product("account-origin-hello", &hello, None);
+    let hello = product("account-origin-hello", &hello, None, false);
     link::no_account_code(&link_map(&hello)).unwrap_or_else(|e| panic!("Hello: {e}"));
+}
+
+#[test]
+#[ignore = "links the development app with the iOS Simulator SDK"]
+fn account_development_build_publishes_the_bundle_with_its_view_entry() {
+    let fixture = root().join("contract/tests/fixtures/account");
+    let source = std::fs::read_to_string(fixture.join("app.contract")).unwrap();
+    assert!(source.contains("order (id)"));
+    let account = product(
+        "account-origin-dev",
+        &source.replace("order (id)", "order (title)"),
+        Some(&fixture.join("app.json")),
+        true,
+    );
+    let map = link_map(&account);
+    let held = account_link(&map).unwrap();
+    assert!(held
+        .iter()
+        .any(|s| s == "_exact_account_view_development_sites"));
+    for entry in [
+        "exact_session_next_scroll_sample",
+        "exact_session_update_scroll_geometry",
+    ] {
+        assert!(link::live(&map, entry).is_empty(), "{entry}");
+    }
+    assert!(account.bundle.join("Info.plist").is_file());
+    assert!(account.bundle.join("hello.sites").is_file());
 }
 
 /// A link map of the linker's shape, its objects taken from `archives`, with `live` symbols.

@@ -187,11 +187,17 @@ pub(crate) fn checksum(parts: &[&[u8]]) -> u32 {
     checksum.finish()
 }
 
-pub(crate) fn header(kind: u8) -> Vec<u8> {
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend([1, 0, kind, if kind == 2 { 12 } else { 0 }]);
-    bytes.extend(checksum(&[&bytes]).to_le_bytes());
+pub(crate) fn header_bytes(kind: u8) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(MAGIC);
+    bytes[8..12].copy_from_slice(&[1, 0, kind, if kind == 2 { 12 } else { 0 }]);
+    let sum = checksum(&[&bytes[..12]]).to_le_bytes();
+    bytes[12..16].copy_from_slice(&sum);
     bytes
+}
+
+pub(crate) fn header(kind: u8) -> Vec<u8> {
+    header_bytes(kind).to_vec()
 }
 
 pub(crate) fn kind(bytes: &[u8]) -> Result<u8, Refusal> {

@@ -1,48 +1,5 @@
 //! Out-of-flow native modal dialog containing blocks (`HostBlock { width: Is(W), height: Fit(H) }`).
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
-
-/// `driver_flex_without_inline` for a plan no flex container of which is a column: it
-/// links nothing that lays a column out again from the layout it kept.
-pub fn driver_rows_without_inline() -> Box<dyn LayoutDriver> {
-    let mut reg = SolverRegistry::new(exact_layout_block::block_factory_with_measured_leaves);
-    reg.flex = exact_layout_flex::measured_row_factory;
-    reg.register_measured_leaves();
-    Box::new(CoreLayoutDriver::new(reg, None))
-}
-
-/// `driver_flex_buttons_without_inline` for a plan no flex container of which is a column.
-pub fn driver_rows_buttons_without_inline() -> Box<dyn LayoutDriver> {
-    rows_with_buttons(false)
-}
-
-/// `driver_grid_flex_without_inline` for a plan no flex container of which is a column.
-pub fn driver_grid_rows_without_inline() -> Box<dyn LayoutDriver> {
-    let mut reg = SolverRegistry::new(exact_layout_block::block_factory_with_measured_leaves);
-    reg.flex = exact_layout_flex::measured_row_factory;
-    table::register_grid_and_table(&mut reg);
-    reg.register_measured_leaves();
-    Box::new(CoreLayoutDriver::new(reg, None))
-}
-
-/// `driver_all_without_inline` for a plan no flex container of which is a column.
-pub fn driver_grid_rows_buttons_without_inline() -> Box<dyn LayoutDriver> {
-    rows_with_buttons(true)
-}
-
-#[inline(always)]
-fn rows_with_buttons(grid: bool) -> Box<dyn LayoutDriver> {
-    let buttons: ButtonMap = Rc::new(RefCell::new(HashMap::new()));
-    let reg = with_buttons(
-        exact_layout_block::block_factory_with_measured_leaves,
-        Some(exact_layout_flex::measured_row_factory),
-        grid,
-        buttons.clone(),
-    );
-    Box::new(CoreLayoutDriver::new(reg, Some(buttons)))
-}
 
 /// The box a root is laid out in: its viewport, positioned so that it is the containing
 /// block of a box with no positioned box above it.
@@ -74,6 +31,18 @@ impl CoreLayoutDriver {
             out.position = Position::Absolute;
         } else if out.position == Position::Static {
             out.position = Position::Relative;
+        }
+        // Pin both edges so an absolute Android sheet fills its viewport before
+        // measuring its children. The solver still applies margins and max-width.
+        #[cfg(exact_dialogs)]
+        if dialog
+            && out.position == Position::Absolute
+            && out.size[0] == LengthValue::Auto
+            && out.inset[1] == LengthValue::Auto
+            && out.inset[3] == LengthValue::Auto
+        {
+            out.inset[1] = LengthValue::Px(0.);
+            out.inset[3] = LengthValue::Px(0.);
         }
         let resolve = |value, basis, fallback| match value {
             LengthValue::Px(n) => n,
@@ -114,38 +83,22 @@ impl CoreLayoutDriver {
         kind: LayoutKind,
         style: &ComputedStyle,
     ) -> Result<(Rc<ComputedStyle>, Rc<BoxStyle>), CoreFault> {
-        let space = if kind.is_top_layer() {
-            self.nodes
-                .find(&slot_key(id))
-                .and_then(|m| m.root_space())
-                .unwrap_or_default()
-        } else {
-            Constraints::default()
-        };
+        let space = kind
+            .is_top_layer()
+            .then(|| self.nodes.find(&slot_key(id)).and_then(|m| m.root_space()))
+            .flatten()
+            .unwrap_or_default();
         self.styled(id, kind, style, space)
     }
 
     pub(crate) fn apply_covered(&mut self, id: SlotId, covered: bool) -> Result<(), CoreFault> {
-        let present = self.covered.contains(&id);
-        if present == covered {
+        if !set_member(&mut self.covered, id, covered) {
             return Ok(());
         }
-        if self.txn_active && self.covered_before.is_none() {
-            self.covered_before = Some(self.covered.clone());
+        if self.txn_active {
+            self.undo.push(DriverUndo::Covered(id, !covered));
         }
-        if covered {
-            self.covered.insert(id);
-        } else {
-            self.covered.remove(&id);
-        }
-        let Some(meta) = self.nodes.find(&slot_key(id)) else {
-            return Ok(());
-        };
-        let (Some(key), kind, style) = (meta.key, meta.kind, meta.style.clone()) else {
-            return Ok(());
-        };
-        let (_, box_style) = self.styled_for(id, kind, &style)?;
-        self.job.txn_set_shared_style(key, box_style);
+        self.restyle_slot(id)?;
         Ok(())
     }
 
@@ -167,6 +120,19 @@ impl CoreLayoutDriver {
         }
     }
 
+    // The document size stays available for a fit-content height and for withdrawal.
+    pub(super) fn dialog_viewport(&mut self, id: SlotId, space: Constraints) -> Rc<BoxStyle> {
+        let inner = self
+            .observations
+            .as_ref()
+            .and_then(|s| s.containers.get(&id));
+        let size = inner.map_or(space, |&(width, height)| Constraints {
+            width,
+            height: height.unwrap_or(space.height),
+        });
+        self.viewport_box_style(size)
+    }
+
     /// The document and its top-layer boxes each have a solver viewport.
     pub(crate) fn resize_root(&mut self, id: SlotId, space: Constraints) -> Result<(), CoreFault> {
         self.save_meta(id);
@@ -175,15 +141,17 @@ impl CoreLayoutDriver {
             .find_mut(&slot_key(id))
             .ok_or(CoreFault::StaleSlot)?;
         meta.root_mut().space = Some(space);
+        let is_top = meta.kind.is_top_layer();
         if let Some(viewport) = meta.viewport() {
-            self.job.txn_set_style(viewport, viewport_style(space));
+            let vp = if meta.kind == LayoutKind::Dialog {
+                self.dialog_viewport(id, space)
+            } else {
+                self.viewport_box_style(space)
+            };
+            self.job.txn_set_shared_style(viewport, vp);
         }
-        if meta.kind.is_top_layer() {
-            if let Some(key) = meta.key {
-                let (kind, style) = (meta.kind, meta.style.clone());
-                let (_, solved) = self.styled(id, kind, &style, space)?;
-                self.job.txn_set_shared_style(key, solved);
-            }
+        if is_top {
+            self.restyle_slot(id)?;
         }
         Ok(())
     }
@@ -204,7 +172,8 @@ impl CoreLayoutDriver {
         };
         if !old_kind.is_top_layer() && new_kind.is_top_layer() {
             let space = self.document(parent).ok_or(CoreFault::StaleSlot)?.1;
-            let viewport = self.job.txn_insert(None, viewport_style(space));
+            let vp = self.viewport_box_style(space);
+            let viewport = self.job.txn_insert_shared(None, vp);
             self.job.txn_reparent(key, viewport, 0);
             let meta = self.nodes.find_mut(&slot_key(id)).unwrap();
             meta.root = NodeMeta::root(Some(space), Some(viewport));
@@ -235,18 +204,25 @@ impl CoreLayoutDriver {
         Ok(())
     }
 
-    pub(super) fn dom_offset(&self, meta: &NodeMeta) -> LayoutPoint {
+    pub(super) fn dom_offset(&self, slot: SlotId, meta: &NodeMeta) -> LayoutPoint {
         let Some(parent) = meta.parent else {
             return meta.placed_offset;
         };
         if meta.viewport().is_some() {
+            if let Some(owner) = self.observations.as_ref().and_then(|s| s.owners.get(&slot)) {
+                let [top, _, _, left] = owner.clearance();
+                return LayoutPoint {
+                    x: meta.placed_offset.x + LayoutUnit::from_raw(left),
+                    y: meta.placed_offset.y + LayoutUnit::from_raw(top),
+                };
+            }
             let mut origin = LayoutPoint::default();
             let mut cur = Some(parent);
             while let Some(p) = cur {
                 let Some(pm) = self.nodes.find(&slot_key(p)) else {
                     break;
                 };
-                let step = self.dom_offset(pm);
+                let step = self.dom_offset(p, pm);
                 origin = LayoutPoint {
                     x: origin.x + step.x,
                     y: origin.y + step.y,
@@ -262,7 +238,14 @@ impl CoreLayoutDriver {
             };
         }
         let dom_parent_key = self.key_of(parent);
-        if meta.placed_parent == dom_parent_key {
+        // A mounted controller already places the pane. Subtracting intervening
+        // static boxes again moves its content outside the controller.
+        if meta.placed_parent == dom_parent_key
+            || self
+                .observations
+                .as_ref()
+                .is_some_and(|s| s.owners.contains_key(&slot))
+        {
             return meta.placed_offset;
         }
         if let Some(anon) = self.table_anon_offset(meta.placed_parent, parent) {
@@ -282,7 +265,7 @@ impl CoreLayoutDriver {
                 break;
             }
             let at = if p_meta.parent.is_none() || p_meta.viewport().is_some() {
-                self.dom_offset(p_meta)
+                self.dom_offset(p_slot, p_meta)
             } else {
                 p_meta.placed_offset
             };
@@ -338,8 +321,17 @@ impl CoreLayoutDriver {
                 meta.participates = true;
                 meta.size = geometry.size;
                 meta.baseline = geometry.baselines.first.unwrap_or(geometry.size.height);
-                meta.interior = box_interior(geometry, meta.kind).map(Rc::new);
-                meta.first_baseline = meta.first_line.as_ref().map_or(0, |c| c.get());
+                let next_interior = box_interior(geometry, meta.kind);
+                if meta.interior.as_deref().copied() != next_interior {
+                    meta.interior = next_interior.map(Rc::new);
+                }
+                meta.first_baseline = if Self::is_measured_leaf(meta.kind) {
+                    meta.key
+                        .and_then(|key| self.job.tree().measured_leaf(key))
+                        .map_or(0, |leaf| leaf.first_line())
+                } else {
+                    0
+                };
             }
             if let Some((parent, offset)) = placement {
                 let placed = parent.map(|(key, _)| key);
@@ -356,13 +348,11 @@ impl CoreLayoutDriver {
     }
 }
 
-fn box_interior(geometry: &Geometry, _kind: LayoutKind) -> Option<LayoutInterior> {
+fn box_interior(geometry: &Geometry, kind: LayoutKind) -> Option<LayoutInterior> {
     let p = geometry.padding;
-    #[cfg(exact_native)]
-    if matches!(
-        _kind,
-        LayoutKind::Text | LayoutKind::AbsentText | LayoutKind::Field | LayoutKind::TextArea
-    ) || (cfg!(exact_select_control) && _kind == LayoutKind::Select)
+    if matches!(kind, LayoutKind::Text | LayoutKind::AbsentText)
+        || cfg!(exact_native) && matches!(kind, LayoutKind::Field | LayoutKind::TextArea)
+        || cfg!(all(exact_native, exact_select_control)) && kind == LayoutKind::Select
     {
         let b = geometry.border;
         let edges = [

@@ -1,12 +1,10 @@
 //! Release-build hints for long page-scrolled lists whose rows declare a
 //! literal pixel height or min-height without `content-visibility`.
+use crate::plan::{first_style, style_literal};
 use crate::{bindings::constant_value, plan::Plan, projection::styles};
 use exact_kernel_style::{Dimension, NodeType, RowValue, StyleId, StyleProps, StyleValue};
 use exact_plan::bytecode::{instructions, MAX_LIST_STEPS};
-use exact_plan::{
-    ArmsId, BindingKind, BindingsRow, Code, NodesId, NodesRow, Opcode, RegionKind, RegionsId,
-    Stdlib, StrId, TypeKind, TypesId, Value,
-};
+use exact_plan::{Code, NodesRow, Opcode, RegionKind, RegionsId, Stdlib, TypeKind, TypesId, Value};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,15 +58,10 @@ pub(crate) fn collect_cached(
             if has_scroll_ancestor(plan, region_id) {
                 continue;
             }
-            let Some((row_id, row)) = single_row(plan, region_id) else {
+            let Some((_, row_id, row)) = crate::list_window::single_row(plan, &region) else {
                 continue;
             };
-            if binding(
-                plan,
-                &row,
-                BindingKind::Style,
-                StyleId::ContentVisibility as u16,
-            )
+            if first_style(plan, &row, StyleId::ContentVisibility)
             .is_some()
             {
                 continue;
@@ -105,36 +98,20 @@ fn location(map: &contract::SourceMap, app: &Path, region: RegionsId, row: usize
 }
 
 fn reachable_on_route(plan: &Plan, region_id: RegionsId, selected: &Plan) -> bool {
-    let mut parent = plan.region(region_id).parent;
-    let mut arm = plan.region(region_id).arm;
-    loop {
-        if let Some(arm_id) = arm {
-            let enclosing_id = plan.arm(arm_id).region;
-            let enclosing = plan.region(enclosing_id);
-            if enclosing.kind == RegionKind::When {
-                let arm_index = enclosing.arms.iter().position(|id| id == arm_id);
-                if let Some(chosen) = selected.route_arm(enclosing_id.0) {
-                    if arm_index != Some(chosen) {
-                        return false;
-                    }
-                } else {
-                    if let Some(Value::Bool(yes)) = constant_value(plan, enclosing.subject) {
-                        if arm_index != Some(usize::from(!yes)) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            parent = enclosing.parent;
-            arm = enclosing.arm;
-        } else if let Some(node_id) = parent {
-            let node = plan.node(node_id);
-            parent = node.parent;
-            arm = node.arm;
-        } else {
+    plan.arm_path(plan.region(region_id).arm).all(|(arm, id)| {
+        let region = plan.region(id);
+        if region.kind != RegionKind::When {
             return true;
         }
-    }
+        let chosen =
+            selected
+                .route_arm(id.0)
+                .or_else(|| match constant_value(plan, region.subject) {
+                    Some(Value::Bool(yes)) => Some(usize::from(!yes)),
+                    _ => None,
+                });
+        chosen.is_none_or(|index| region.arms.iter().position(|a| a == arm) == Some(index))
+    })
 }
 
 /// True only when the repeat's collection is a literal list or `range(<literal>)`
@@ -251,6 +228,10 @@ fn reads_any_resource(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) -> b
 }
 
 pub(crate) fn literal_range_count(plan: &Plan, code: Code) -> Option<usize> {
+    literal_range(plan, code).map(|n| n.max(0.0) as usize)
+}
+
+pub(crate) fn literal_range(plan: &Plan, code: Code) -> Option<f64> {
     let mut ops = instructions(plan.code(code));
     let (count, range, end) = (ops.next()?.ok()?, ops.next()?.ok()?, ops.next()?.ok()?);
     if count.op != Opcode::Number
@@ -262,16 +243,7 @@ pub(crate) fn literal_range_count(plan: &Plan, code: Code) -> Option<usize> {
         return None;
     }
     let n = count.number;
-    if !n.is_finite() || n.fract() != 0.0 {
-        return None;
-    }
-    if n <= 0.0 {
-        Some(0)
-    } else if n <= f64::from(MAX_LIST_STEPS) {
-        Some(n as usize)
-    } else {
-        None
-    }
+    (n.is_finite() && n.fract() == 0.0 && n <= f64::from(MAX_LIST_STEPS)).then_some(n)
 }
 
 fn literal_list_count(plan: &Plan, code: Code) -> Option<usize> {
@@ -291,38 +263,17 @@ fn literal_list_count(plan: &Plan, code: Code) -> Option<usize> {
     (list_op.op == Opcode::List).then_some(list_op.args[0] as usize)
 }
 
-fn dom_parent(
-    plan: &Plan,
-    mut parent: Option<NodesId>,
-    mut arm: Option<ArmsId>,
-) -> Option<NodesId> {
-    while parent.is_none() {
-        let region = plan.region(plan.arm(arm?).region);
-        (parent, arm) = (region.parent, region.arm);
-    }
-    parent
-}
-
 fn has_scroll_ancestor(plan: &Plan, region_id: RegionsId) -> bool {
     let region = plan.region(region_id);
-    let mut parent = region.parent;
-    let mut arm = region.arm;
-    while let Some(node_id) = dom_parent(plan, parent, arm) {
-        let node = plan.node(node_id);
-        if is_scroll_container(plan, &node) {
-            return true;
-        }
-        parent = node.parent;
-        arm = node.arm;
-    }
-    false
+    let parent = crate::mode::dom_parent(plan, region.parent, region.arm);
+    crate::mode::ancestry(plan, parent).any(|id| is_scroll_container(plan, &plan.node(id)))
 }
 
 fn is_scroll_container(plan: &Plan, node: &NodesRow) -> bool {
     let overflow = |id: StyleId| -> Option<Option<String>> {
-        let b = binding(plan, node, BindingKind::Style, id as u16)?;
+        let b = first_style(plan, node, id)?;
         Some(
-            literal_value(plan, b.expr)
+            style_literal(plan, b.expr)
                 .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase())),
         )
     };
@@ -341,42 +292,10 @@ fn is_scroll_container(plan: &Plan, node: &NodesRow) -> bool {
     ) && oy.is_none()
 }
 
-fn single_row(plan: &Plan, region_id: RegionsId) -> Option<(usize, NodesRow)> {
-    let mut arms = plan.region(region_id).arms.iter();
-    let arm = arms.next()?;
-    if arms.next().is_some() {
-        return None;
-    }
-    let mut rows = plan.nodes_at(None, Some(arm));
-    let first = rows.next()?;
-    rows.next().is_none().then_some(first)
-}
-
-fn binding(plan: &Plan, node: &NodesRow, kind: BindingKind, id: u16) -> Option<BindingsRow> {
-    node.bindings
-        .iter()
-        .map(|id| plan.binding(id))
-        .find(|b| b.kind == kind && b.id == id)
-}
-
-fn literal_value(plan: &Plan, code: Code) -> Option<Value> {
-    let mut ops = instructions(plan.code(code));
-    let value = ops.next()?.ok()?;
-    if ops.next()?.ok()?.op != Opcode::Return || ops.next().is_some() {
-        return None;
-    }
-    Some(match value.op {
-        Opcode::Number => Value::Number(value.number),
-        Opcode::Str => Value::str(plan.str(StrId(value.args[0] as u32))),
-        _ => return None,
-    })
-}
-
 fn declared_row_length(plan: &Plan, row: &NodesRow) -> Option<String> {
     for id in [StyleId::Height, StyleId::MinHeight] {
         // A height the compiler added is not one the author declared.
-        let Some(b) = binding(plan, row, BindingKind::Style, id as u16).filter(|b| b.written)
-        else {
+        let Some(b) = first_style(plan, row, id).filter(|b| b.written) else {
             continue;
         };
         if let Some(len) = literal_length(plan, b.expr, id) {
@@ -387,7 +306,7 @@ fn declared_row_length(plan: &Plan, row: &NodesRow) -> Option<String> {
 }
 
 fn literal_length(plan: &Plan, code: Code, id: StyleId) -> Option<String> {
-    let value = literal_value(plan, code)?;
+    let value = style_literal(plan, code)?;
     let sv = match &value {
         Value::Number(n) if n.is_finite() && *n >= 0.0 => StyleValue::Number(*n),
         other if other.as_str().is_some() => {

@@ -55,6 +55,10 @@ mod trace {
     }
 }
 
+#[derive(Default)]
+struct Belt {
+    spare: Option<(ReadbackId, Vec<u8>)>,
+}
 struct Flight {
     id: SubmissionId,
 }
@@ -84,7 +88,7 @@ struct GraphicsQueue<M: Mode> {
     objects: (),
     shaders: (),
     passes: (),
-    belt: (),
+    belt: Belt,
     present_drawer: Option<()>,
     timestamps: Option<Timestamps>,
     launch: Launch,
@@ -124,7 +128,7 @@ impl<M: Mode> GraphicsQueue<M> {
             objects: (),
             shaders: (),
             passes: (),
-            belt: (),
+            belt: Belt::default(),
             present_drawer: None,
             timestamps: None,
             launch: Launch,

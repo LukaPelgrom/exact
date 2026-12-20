@@ -15,6 +15,31 @@ use windows_sys::{
     },
 };
 
+#[cfg(feature = "shortcut-menu")]
+#[path = "../../src/win32/menu.rs"]
+mod menu;
+
+#[cfg(feature = "shortcut-menu")]
+#[test]
+fn seeded_native_menu_preserves_literal_names_and_disabled_commands() {
+    let rows = [("A & B".to_owned(), false), ("お茶".to_owned(), true)];
+    let menu = menu::Popup::build(&rows).unwrap();
+    unsafe {
+        let raw = menu.0;
+        assert_eq!(GetMenuItemCount(raw), 2);
+        assert_eq!(GetMenuItemID(raw, 0), 1);
+        assert_ne!(GetMenuState(raw, 0, MF_BYPOSITION) & MF_GRAYED, 0);
+        assert_eq!(GetMenuState(raw, 1, MF_BYPOSITION) & MF_GRAYED, 0);
+        for (index, expected) in ["A && B", "お茶"].iter().enumerate() {
+            let mut buf = [0u16; 32];
+            let len = GetMenuStringW(raw, index as u32, buf.as_mut_ptr(), 32, MF_BYPOSITION);
+            assert_eq!(&String::from_utf16(&buf[..len as usize]).unwrap(), expected);
+        }
+        drop(menu);
+        assert_eq!(IsMenu(raw), 0);
+    }
+}
+
 struct App {
     process: Child,
     plan: PathBuf,
@@ -294,6 +319,16 @@ fn run(source: &str, drive: Drive) {
         );
         find_window(app.process.id())
     });
+    let caption = |expected: &str| {
+        until(expected, || {
+            let mut text = [0; 64];
+            let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+            (String::from_utf16_lossy(&text[..len as usize]) == expected).then_some(())
+        })
+    };
+    if matches!(drive, Drive::Posted) {
+        caption("来場者 0");
+    }
     unsafe {
         assert_ne!(
             SetWindowPos(
@@ -399,6 +434,9 @@ fn run(source: &str, drive: Drive) {
             post(WM_LBUTTONUP, 0, point);
         }
         expect(hwnd, rect, added, &changed, "after activation");
+        if matches!(drive, Drive::Posted) {
+            caption("来場者 1");
+        }
         unsafe {
             let mut info = GUITHREADINFO {
                 cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -428,6 +466,9 @@ fn run(source: &str, drive: Drive) {
             }
         }
         expect(hwnd, rect, &initial, &changed, "return to initial state");
+        if matches!(drive, Drive::Posted) {
+            caption("来場者 0");
+        }
     }
     post(WM_CLOSE, 0, 0);
     let status = until("clean shutdown", || app.process.try_wait().unwrap());
@@ -446,7 +487,7 @@ fn presented_hello_and_tally() {
         include_str!("../../../../apps/hello/app.contract"),
         Drive::Hello,
     );
-    run(include_str!("../tally.contract"), Drive::Posted);
+    run(&super::tally_with(super::TITLE), Drive::Posted);
     run(
         r##"component App:
   state on = false

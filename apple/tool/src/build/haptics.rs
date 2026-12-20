@@ -57,17 +57,16 @@ impl Patterns {
             .as_object()
             .ok_or("apple.haptics must map cues to AHAP paths")?
         {
-            let key = format!("apple.haptics.{kind}");
             if !exact_plan::HAPTIC_KINDS.contains(&kind.as_str()) {
                 return Err(format!(
-                    "{key}: choose a cue from {}",
+                    "apple.haptics.{kind}: choose a cue from {}",
                     exact_plan::HAPTIC_KINDS.join(", ")
                 ));
             }
             let file = path
                 .as_str()
                 .filter(|p| p.ends_with(".ahap"))
-                .ok_or_else(|| format!("{key}: use a .ahap file under haptics/"))?;
+                .ok_or_else(|| format!("apple.haptics.{kind}: use a .ahap file under haptics/"))?;
             let cue = if kind == "impact" {
                 "impact-medium"
             } else {
@@ -79,13 +78,13 @@ impl Patterns {
                         .into(),
                 );
             }
-            let bytes = resource(app, file).map_err(|e| format!("{key}: {e}"))?;
-            let validated =
-                super::ahap::validate(&bytes).map_err(|e| format!("{key} ({file}): {e}"))?;
+            let bytes = resource(app, file).map_err(|e| format!("apple.haptics.{kind}: {e}"))?;
+            let validated = super::ahap::validate(&bytes)
+                .map_err(|e| format!("apple.haptics.{kind} ({file}): {e}"))?;
             patterns.audio |= validated.audio;
             for audio in validated.waveforms {
                 let data = resource(app, &audio)
-                    .map_err(|e| format!("{key} ({file}) EventWaveformPath: {e}"))?;
+                    .map_err(|e| format!("apple.haptics.{kind} ({file}) EventWaveformPath: {e}"))?;
                 patterns.files.insert(audio, data);
             }
             patterns.files.insert(file.into(), bytes);
@@ -163,7 +162,9 @@ impl Patterns {
         }
         swift.push_str("enum HapticCue: UInt8 {\n");
         for kind in exact_plan::HAPTIC_KINDS {
-            writeln!(swift, "  case {}", swift_name(kind)).unwrap();
+            swift.push_str("  case ");
+            write_swift_name(swift, kind);
+            swift.push('\n');
         }
         swift.push_str("}\n@MainActor struct LinkedHapticPatterns {\n");
         if self.cues.is_empty() {
@@ -185,16 +186,13 @@ impl Patterns {
 "#,
         );
         for (kind, file) in &self.cues {
-            let cases = if kind == "impact-medium" {
-                "impact, .impactMedium".into()
+            swift.push_str("    case .");
+            if kind == "impact-medium" {
+                swift.push_str("impact, .impactMedium");
             } else {
-                swift_name(kind)
-            };
-            writeln!(
-                swift,
-                "    case .{cases}: player.play({file:?}, fallback: fallback)"
-            )
-            .unwrap();
+                write_swift_name(swift, kind);
+            }
+            writeln!(swift, ": player.play({file:?}, fallback: fallback)").unwrap();
         }
         if self.cues.len() + 1 < exact_plan::HAPTIC_KINDS.len() {
             swift.push_str("    default: player.play(nil, fallback: fallback)\n");
@@ -203,14 +201,17 @@ impl Patterns {
     }
 }
 
-fn swift_name(kind: &str) -> String {
+fn write_swift_name(out: &mut String, kind: &str) {
     let mut parts = kind.split('-');
-    let mut name = parts.next().unwrap().to_owned();
-    for part in parts {
-        name.push_str(&part[..1].to_ascii_uppercase());
-        name.push_str(&part[1..]);
+    if let Some(first) = parts.next() {
+        out.push_str(first);
     }
-    name
+    for part in parts {
+        if let Some(&head) = part.as_bytes().first() {
+            out.push(head.to_ascii_uppercase() as char);
+            out.push_str(&part[1..]);
+        }
+    }
 }
 
 #[cfg(test)]

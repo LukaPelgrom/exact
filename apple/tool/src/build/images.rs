@@ -1,4 +1,40 @@
 use super::*;
+use contract_types::url::RASTER_DATA_IMAGE_PREFIXES;
+
+/// A release plan has to supply the raster header. The payload may arrive at runtime.
+pub fn uses_image_data(plan: &exact_plan::Plan) -> bool {
+    let raster = |s: &str| {
+        let s = s.trim_start_matches(' ');
+        RASTER_DATA_IMAGE_PREFIXES.iter().any(|prefix| {
+            s.get(..prefix.len())
+                .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+        })
+    };
+    let mut open = false;
+    for b in plan.bindings.iter().filter(|b| {
+        b.kind == exact_plan::BindingKind::Prop && b.id == exact_schema::PropId::ImageSource as u16
+    }) {
+        let mut found = false;
+        open |= !exact_core_plan::closed_string_words(plan, &b, |s| found |= raster(s));
+        if found {
+            return true;
+        }
+    }
+    // A helper or template may supply the header separately from a live payload.
+    open && plan.strings.iter().any(|s| raster(s))
+}
+
+/// Generate both Apple loaders from the same headers as Contract admission.
+pub fn image_data_swift(enabled: bool) -> String {
+    if !enabled {
+        return "import ImageIO\n@inline(__always) func imageDataURL(_: String, limit: Int) throws -> CGImageSource? { nil }\n".into();
+    }
+    format!(
+        "extension ImagePixels {{\n  static let dataHeaders = {RASTER_DATA_IMAGE_PREFIXES:?}\n  static let headerLimit = {}\n}}\n{}",
+        RASTER_DATA_IMAGE_PREFIXES.iter().map(|h| h.len()).max().unwrap(),
+        include_str!("../../../image-pipeline/ImageData.swift")
+    )
+}
 
 pub(super) const IMAGE_EDGES: &str = include_str!("../../../image-pipeline/ImageEdges.swift");
 
@@ -109,13 +145,22 @@ const IMAGE_FAILED: &str = "\
 @MainActor @inline(__always) func notifyImageFailedHook(_ view: SessionView, _ id: UInt32, _ generation: UInt32, _ kind: UInt32, _ source: String, _ imageView: UIView?) { ImageLoadHost.notify(view, id: id, generation: generation, kind: kind, source: source, view: imageView, event: .imageerror) }
 ";
 
-pub(super) fn refresh_assets(bundle: &Path, app_dir: &Path, copy: bool) -> Result<()> {
+pub(super) fn refresh_assets(
+    bundle: &Path,
+    app_dir: &Path,
+    map: &contract::SourceMap,
+    copy: bool,
+) -> Result<()> {
     let assets = bundle.join("assets");
-    if assets.is_dir() {
-        fs::remove_dir_all(&assets).map_err(|e| e.to_string())?;
+    for dir in [&assets, &bundle.join("ExactImages")] {
+        if dir.is_dir() {
+            fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
     }
     if copy && app_dir.join("assets").is_dir() {
         copy_assets(&app_dir.join("assets"), &assets)?;
+        exact_apple_stamp::stamp::bake_svg_images(bundle, map)
+            .map_err(|e| Failure::check(e.to_string()))?;
     }
     Ok(())
 }
@@ -256,6 +301,49 @@ mod tests {
                         .shown
                 );
             }
+        }
+    }
+
+    #[test]
+    fn image_data_decoder_follows_the_image_source() {
+        use crate::build::swift_hooks::SwiftHooks;
+        for (expression, selected) in [
+            (r#""assets/card.png""#, false),
+            (r#""https://cdn.example/photo""#, false),
+            (r#""symbol:star""#, false),
+            (r#""data:image/png,raw""#, false),
+            (r#""data:image/svg+xml;base64,AA==""#, false),
+            (r#""data:image/png;base64,AA==""#, true),
+            (r#"" DATA:IMAGE/GIF;BASE64,AA== ""#, true),
+            (r#"`https://cdn.example/${body}`"#, false),
+            (r#"`data:image/webp;base64,${body}`"#, true),
+            (
+                r#"body == "" ? "assets/photo.jpg" : "data:image/jpeg;base64,AA==""#,
+                true,
+            ),
+        ] {
+            let source = format!(
+                r#"component App:
+  state body = ""
+  view:
+    column:
+      text body
+      image ({expression})
+"#
+            );
+            let plan = contract::compile(&source).unwrap();
+            let mut links = String::new();
+            SwiftHooks {
+                images: true,
+                image_data: uses_image_data(&plan),
+                ..Default::default()
+            }
+            .emit(&mut links);
+            assert_eq!(
+                links.contains("Data(base64Encoded:"),
+                selected,
+                "{expression}"
+            );
         }
     }
 }

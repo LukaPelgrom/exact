@@ -154,9 +154,7 @@ fn stretch_sizes_and_limits_use_the_final_offer_at_both_budgets() {
     }
 }
 
-fn assert_same_geometry(a: &FragmentArena, aid: FragmentId, b: &FragmentArena, bid: FragmentId) {
-    let fa = a.get(aid);
-    let fb = b.get(bid);
+fn assert_same_box(fa: &Fragment, fb: &Fragment) {
     assert_eq!(fa.node, fb.node);
     assert_eq!(fa.size, fb.size, "size mismatch on {:?}", fa.node);
     assert_eq!(
@@ -177,6 +175,12 @@ fn assert_same_geometry(a: &FragmentArena, aid: FragmentId, b: &FragmentArena, b
     assert_eq!(fa.end_margin_strut, fb.end_margin_strut);
     assert_eq!(fa.proof, fb.proof);
     assert_eq!(fa.children.len(), fb.children.len());
+}
+
+fn assert_same_geometry(a: &FragmentArena, aid: FragmentId, b: &FragmentArena, bid: FragmentId) {
+    let fa = a.get(aid);
+    let fb = b.get(bid);
+    assert_same_box(&fa, &fb);
     for i in 0..fa.children.len() {
         let ca = fa.children.get(i).unwrap();
         let cb = fb.children.get(i).unwrap();
@@ -230,6 +234,200 @@ fn txn_run(job: &mut LayoutJob, root: NodeKey, w: i32, solver: Solver) -> (Fragm
     }
     let id = job.accepted_root().expect("accepted root");
     (id, spent)
+}
+
+#[test]
+fn editing_size_containment_resizes_an_empty_item_and_its_parent() {
+    for (display, solver) in [
+        (Display::Block, Solver::Block),
+        (Display::Flex, Solver::Flex),
+        (Display::Grid, Solver::Grid),
+    ] {
+        let mut tree = SimpleTree::default();
+        let parent = tree.insert(None, BoxStyle { display, ..block() });
+        let item = |width, height| {
+            let mut style = block();
+            *style.size_containment_mut() = SizeContainment {
+                inline: Some(u(width)),
+                block: Some(u(height)),
+            };
+            style
+        };
+        let child = tree.insert(Some(parent), item(37, 21));
+        let mut job = common::session(tree);
+        let check = |job: &LayoutJob, root, width, height| {
+            let parent = job.arena().get(root);
+            let f = job.arena().get(parent.children.get(0).unwrap().fragment);
+            assert_eq!(parent.size.height, u(height), "{display:?}");
+            let used = if display == Display::Flex { width } else { 200 };
+            assert_eq!(
+                [f.size.width, f.size.height],
+                [u(used), u(height)],
+                "{display:?}"
+            );
+        };
+        job.start(parent, space(200), solver).unwrap();
+        let first = finish(&mut job, 1).root;
+        check(&job, first, 37, 21);
+        job.begin_txn();
+        job.txn_set_style(child, item(83, 42));
+        let (edited, _) = txn_run(&mut job, parent, 200, solver);
+        while !job.commit_txn(&mut Budget::new(1)) {}
+        check(&job, edited, 83, 42);
+    }
+}
+
+#[test]
+fn a_contained_item_keeps_its_automatic_track_minimum_only_in_grid() {
+    for (display, flex_direction, solver, expected) in [
+        (Display::Flex, FlexDirection::Row, Solver::Flex, 8),
+        (Display::Flex, FlexDirection::Column, Solver::Flex, 8),
+        (Display::Grid, FlexDirection::Row, Solver::Grid, 35),
+    ] {
+        let mut tree = SimpleTree::default();
+        let parent = tree.insert(
+            None,
+            BoxStyle {
+                display,
+                flex_direction,
+                ..common::sized(8., 8.)
+            },
+        );
+        let mut style = block();
+        *style.size_containment_mut() = SizeContainment {
+            inline: Some(u(35)),
+            block: Some(u(35)),
+        };
+        let item = tree.insert(Some(parent), style);
+        tree.insert(Some(item), common::sized(60., 60.));
+        let mut job = common::session(tree);
+        job.start(parent, space(8), solver).unwrap();
+        let root = finish(&mut job, 1).root;
+        let parent = job.arena().get(root);
+        let child = job.arena().get(parent.children.get(0).unwrap().fragment);
+        assert_eq!(
+            [child.size.width, child.size.height],
+            [u(expected); 2],
+            "{display:?} {flex_direction:?}"
+        );
+    }
+}
+
+#[test]
+fn an_edited_table_cell_changes_the_intrinsic_width_of_its_parent() {
+    let leaf = |width| Rc::new(LeafMetrics::fixed([u(width), u(10)]));
+    for (display, solver) in [
+        (Display::Block, Solver::Block),
+        (Display::Flex, Solver::Flex),
+        (Display::Grid, Solver::Grid),
+    ] {
+        let build = |width| {
+            let mut tree = SimpleTree::default();
+            let root = tree.insert(
+                None,
+                BoxStyle {
+                    display,
+                    size: [
+                        LengthValue::Keyword(SizeKeyword::MaxContent),
+                        LengthValue::Auto,
+                    ],
+                    ..block()
+                },
+            );
+            let mut table = BoxStyle {
+                display: Display::Table,
+                size: [lpx(40.), LengthValue::Auto],
+                ..block()
+            };
+            table.grid.columns.push(GridTrackSize::Auto);
+            let table = tree.insert(Some(root), table);
+            let cell = tree.insert(Some(table), block());
+            tree.set_measured_leaf(cell, tree.epoch(cell), Some(leaf(width)))
+                .unwrap();
+            (new_session(tree), root, cell)
+        };
+        let (mut job, root, cell) = build(10);
+        let (initial, _) = run_solver(&mut job, root, 200, solver);
+        assert_eq!(job.arena().get(initial).size.width, u(40));
+        for (width, expected) in [(110, 110), (15, 40)] {
+            job.begin_txn();
+            job.txn_set_leaf(cell, Some(leaf(width)));
+            let (id, _) = txn_run(&mut job, root, 200, solver);
+            while !job.commit_txn(&mut Budget::new(1)) {}
+            assert_eq!(job.arena().get(id).size.width, u(expected), "{display:?}");
+            let (mut fresh, root, _) = build(width);
+            fresh.start(root, space(200), solver).unwrap();
+            let other = finish(&mut fresh, 1).root;
+            assert_same_geometry(job.arena(), id, fresh.arena(), other);
+        }
+    }
+}
+
+#[test]
+fn the_fieldset_repositions_its_legend_when_only_text_alignment_changes() {
+    let mut tree = SimpleTree::default();
+    let root = tree.insert(None, block());
+    let legend = tree.insert(
+        Some(root),
+        BoxStyle {
+            rendered_legend: true,
+            ..common::sized(30., 10.)
+        },
+    );
+    let mut job = new_session(tree);
+    for (text_align, x) in [
+        (TextAlign::Start, 0),
+        (TextAlign::Center, 35),
+        (TextAlign::Right, 70),
+    ] {
+        job.begin_txn();
+        job.txn_set_text_style(
+            legend,
+            TextStyle {
+                text_align,
+                ..TextStyle::default()
+            },
+        );
+        let (id, _) = txn_run(&mut job, root, 100, Solver::Block);
+        assert_eq!(job.arena().get(id).children.get(0).unwrap().offset.x, u(x));
+        while !job.commit_txn(&mut Budget::new(1)) {}
+    }
+}
+
+#[test]
+fn a_fieldset_patch_never_exports_baselines_from_an_unchanged_legend() {
+    let build = |height| {
+        let mut tree = SimpleTree::default();
+        let root = tree.insert(None, block());
+        let legend = tree.insert(
+            Some(root),
+            BoxStyle {
+                rendered_legend: true,
+                padding: [lpx(2.); 4],
+                ..common::sized(40., 30.)
+            },
+        );
+        tree.set_text(legend, "a".into());
+        // Sixteen siblings allow a patch to reuse the unchanged prefix.
+        let children: [_; 16] = std::array::from_fn(|i| {
+            let h = if i == 4 { height } else { 10. };
+            tree.insert(Some(root), common::sized(40., h))
+        });
+        (new_session(tree), root, children[4])
+    };
+    for budget in [1, u32::MAX] {
+        let (mut job, root, target) = build(10.);
+        let first = run(&mut job, root, 100, budget).root;
+        assert_eq!(job.arena().get(first).baselines, Baselines::default());
+        assert_eq!(
+            job.write(move |tree| tree.set_style(target, common::sized(40., 20.))),
+            WriteDisposition::Applied
+        );
+        let edited = run(&mut job, root, 100, budget).root;
+        let (mut fresh, root, _) = build(20.);
+        let cold = run(&mut fresh, root, 100, budget).root;
+        assert_same_geometry(job.arena(), edited, fresh.arena(), cold);
+    }
 }
 
 /// Wave 8A: Fixed-width resize firewall preserves the exact `FragmentId` of a
@@ -839,7 +1037,12 @@ fn absolute_inset_reaches_the_containing_block_across_static_wrappers() {
 
 #[test]
 fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
-    fn build(relative: bool, chars: usize) -> (LayoutSession, NodeKey, NodeKey) {
+    check_scroll_rows(LengthValue::Auto);
+    check_scroll_rows(lpct(1.));
+}
+
+fn check_scroll_rows(port_height: LengthValue) {
+    let build = |relative: bool, chars: usize| {
         let mut tree = SimpleTree::default();
         let root = tree.insert(
             None,
@@ -853,6 +1056,7 @@ fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
             Some(root),
             BoxStyle {
                 overflow: [Overflow::Auto; 2],
+                size: [LengthValue::Auto, port_height],
                 flex_grow: 1.,
                 flex_shrink: 1.,
                 flex_basis: lpx(0.),
@@ -883,6 +1087,11 @@ fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
             tree.insert(
                 Some(port),
                 BoxStyle {
+                    position: if i == 80 {
+                        Position::Relative
+                    } else {
+                        Position::Static
+                    },
                     size: [LengthValue::Auto, height],
                     margin: [lpx(1.), lpx(0.), lpx(2.), lpx(0.)],
                     ..block()
@@ -890,7 +1099,7 @@ fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
             );
         }
         (new_session(tree), root, leaf)
-    }
+    };
     fn at(job: &mut LayoutJob, root: NodeKey, h: i32, units: u32) -> (FragmentId, u64) {
         let mut sp = space(320);
         sp.fixed = [Some((u(320), Definite(true))), Some((u(h), Definite(true)))];
@@ -1002,6 +1211,71 @@ fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
         }
     }
 
+    // A sidebar can trade space with the opposite edge as the title moves.
+    // Reuse only the rows whose available width is unchanged.
+    let (mut job, root, _) = build(false, 20);
+    let port = job.tree().children(root)[0];
+    let (_, full) = at(&mut job, root, 440, 256);
+    for (left, right, top, reuse, rollback) in [
+        (0., 84., 106., false, false),
+        (84., 0., 106., true, false),
+        (42., 42., 98., true, false),
+        (0., 84., 98., true, false),
+        (42.25, 41.75, 47., true, false),
+        (84., 0., 106., true, true),
+        // The discarded epoch cannot supply the next layout.
+        (42., 42., 98., false, false),
+        (84., 84., 47., false, false),
+        (168., 0., 47., true, false),
+        (0., 168.015625, 47., false, false),
+        (168., 0.015625, 47., true, false),
+    ] {
+        let mut style = job.tree().style(port).clone();
+        style.padding = [lpx(top), lpx(right), lpx(34.), lpx(left)];
+        job.begin_txn();
+        job.txn_set_style(port, style.clone());
+        let (got, cost) = at(&mut job, root, 440, 7);
+        let (mut fresh, other, _) = build(false, 20);
+        fresh.begin_txn();
+        fresh.txn_set_style(port, style);
+        let (expected, _) = at(&mut fresh, other, 440, u32::MAX);
+        assert_same_geometry(job.arena(), got, fresh.arena(), expected);
+        if reuse {
+            assert!(
+                cost * 4 < full,
+                "left {left} right {right} cost {cost}, initial {full}"
+            );
+        }
+        if rollback {
+            while job.rollback_txn(&mut Budget::new(1)).is_none() {}
+        } else {
+            while !job.commit_txn(&mut Budget::new(1)) {}
+        }
+    }
+
+    // A relative row shifted beyond the content box can extend the scroll range.
+    // Adding the offset must retire the proof even when the next port is as wide.
+    let row = job.tree().children(port)[81];
+    let mut shifted = job.tree().style(row).clone();
+    shifted.inset[3] = lpx(40.);
+    for (left, right) in [(0., 84.), (84., 0.)] {
+        let mut style = job.tree().style(port).clone();
+        style.padding = [lpx(106.), lpx(right), lpx(34.), lpx(left)];
+        job.begin_txn();
+        if left == 0. {
+            job.txn_set_style(row, shifted.clone());
+        }
+        job.txn_set_style(port, style.clone());
+        let (got, _) = at(&mut job, root, 440, 7);
+        let (mut fresh, other, _) = build(false, 20);
+        fresh.begin_txn();
+        fresh.txn_set_style(row, shifted.clone());
+        fresh.txn_set_style(port, style);
+        let (expected, _) = at(&mut fresh, other, 440, u32::MAX);
+        assert_same_geometry(job.arena(), got, fresh.arena(), expected);
+        while !job.commit_txn(&mut Budget::new(1)) {}
+    }
+
     // A simultaneous width or content edit must invalidate the old placements.
     for edit_text in [false, true] {
         let (mut job, root, leaf) = build(false, 20);
@@ -1047,5 +1321,16 @@ fn scrolling_block_reuses_fixed_rows_and_rebuilds_the_native_range() {
     let (got, _) = at(&mut job, root, 450, 7);
     let (mut fresh, other, _) = build(true, 20);
     let (expected, _) = at(&mut fresh, other, 450, u32::MAX);
-    assert_same_geometry(job.arena(), got, fresh.arena(), expected);
+    // A port can keep its place in the root and publish new contents independently.
+    let page = job.arena().get(got);
+    let other_page = fresh.arena().get(expected);
+    assert_same_box(&page, &other_page);
+    let placement = other_page.children.get(0).unwrap();
+    assert_eq!(page.children.get(0).unwrap().offset, placement.offset);
+    assert_same_geometry(
+        job.arena(),
+        job.accepted_fragment(port).unwrap(),
+        fresh.arena(),
+        placement.fragment,
+    );
 }

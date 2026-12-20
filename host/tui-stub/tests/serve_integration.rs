@@ -6,7 +6,8 @@
 //! 3. Default `Host` and WebSocket `Origin` rejection (`403 Forbidden`) + `allowedOrigins` pass.
 //! 4. Deferred `101` activation: calling `upgradeWebSocket(req)` then returning `403` never leaks.
 //! 5. Live WebSocket text echo + `ingressPolicy: "latest-binary"` binary delivery into `SurfaceStore`.
-//! 6. Clean `server.stop()` releasing the port immediately.
+//! 6. Peer Close replies and bounded 1009 handshakes for text and binary messages.
+//! 7. Listener release when the worker stops.
 
 #![cfg(feature = "net")]
 
@@ -23,7 +24,7 @@ fn raw_http_exchange(port: u16, req_raw: &str) -> String {
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     s.write_all(req_raw.as_bytes()).unwrap();
     let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
+    s.read_to_end(&mut buf).expect("complete HTTP response");
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -57,6 +58,31 @@ fn read_unmasked_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).unwrap();
     (opcode, payload)
+}
+
+fn open_ws(port: u16, path: &str, headers: &str) -> TcpStream {
+    let mut ws = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n{headers}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(req.as_bytes()).unwrap();
+    let mut hdr_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !hdr_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).unwrap();
+        hdr_buf.push(byte[0]);
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr_buf);
+    assert!(
+        hdr_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {hdr_str}"
+    );
+    assert!(
+        hdr_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "bad RFC 6455 Sec-WebSocket-Accept: {hdr_str}"
+    );
+    ws
 }
 
 #[test]
@@ -97,6 +123,7 @@ const srv = tui.serve(
   {
     hostname: "127.0.0.1",
     port: 0,
+    maxBufferedBytes: 16,
     allowedOrigins: ["https://allowed.example:8443"],
     onListen(info) {
       boundPort = info.port;
@@ -108,6 +135,9 @@ const srv = tui.serve(
     if (url.pathname === "/ping") {
       return new Response("pong", { headers: { "x-ok": "yes" } });
     }
+    if (url.pathname === "/headers") {
+      return new Response(req.headers.get("x-tag") + "|" + req.headers.get("cookie"));
+    }
     if (url.pathname === "/echo" && req.method === "POST") {
       const body = await req.text();
       return new Response("echo:" + body, { status: 201 });
@@ -117,6 +147,9 @@ const srv = tui.serve(
       const { response } = tui.upgradeWebSocket(req);
       void response;
       return new Response("denied", { status: 403 });
+    }
+    if (url.pathname === "/credit") {
+      return tui.upgradeWebSocket(req).response;
     }
     if (url.pathname === "/ws") {
       const { socket, response } = tui.upgradeWebSocket(req, {
@@ -213,6 +246,18 @@ export function getInfo() {
     );
     assert!(resp.ends_with("pong"), "unexpected GET body: {resp}");
 
+    // A repeated field is one list (RFC 9110 §5.3), and cookie pairs stay separated by "; ".
+    let resp = raw_http_exchange(
+        port,
+        &format!(
+            "GET /headers HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Tag: a\r\nCookie: c=1\r\nX-Tag: b\r\nCookie: d=2\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        resp.ends_with("\r\n\r\na, b|c=1; d=2"),
+        "unexpected repeated headers: {resp}"
+    );
+
     // 2. Async POST /echo
     let resp_post = raw_http_exchange(
         port,
@@ -243,7 +288,7 @@ export function getInfo() {
     let resp_evil_origin = raw_http_exchange(
         port,
         &format!(
-            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         ),
     );
     assert!(
@@ -265,26 +310,10 @@ export function getInfo() {
     assert!(resp_abort.ends_with("denied"));
 
     // 6. Valid WebSocket upgrade with allowedOrigins + text + binary round-trip!
-    let mut ws = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
-    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let req = format!(
-        "GET /ws HTTP/1.1\r\nHost: allowed.example:8443\r\nOrigin: https://allowed.example:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    );
-    ws.write_all(req.as_bytes()).unwrap();
-    let mut hdr_buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while !hdr_buf.ends_with(b"\r\n\r\n") {
-        ws.read_exact(&mut byte).unwrap();
-        hdr_buf.push(byte[0]);
-    }
-    let hdr_str = String::from_utf8_lossy(&hdr_buf);
-    assert!(
-        hdr_str.starts_with("HTTP/1.1 101"),
-        "expected 101 Switching Protocols, got: {hdr_str}"
-    );
-    assert!(
-        hdr_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
-        "bad RFC 6455 Sec-WebSocket-Accept: {hdr_str}"
+    let mut ws = open_ws(
+        port,
+        "/ws",
+        "Host: allowed.example:8443\r\nOrigin: https://allowed.example:8443",
     );
 
     // Server sends "welcome" in onopen
@@ -304,7 +333,26 @@ export function getInfo() {
     assert_eq!(op2, 2);
     assert_eq!(p2, vec![42]);
 
-    drop(ws);
+    // A non-default status and reason distinguish a reply from a generic Close.
+    let mut close = 4123u16.to_be_bytes().to_vec();
+    close.extend_from_slice(b"finished");
+    send_masked_ws_frame(&mut ws, 8, &close);
+    assert_eq!(read_unmasked_ws_frame(&mut ws), (8, close));
+    assert_eq!(ws.read(&mut [0]).unwrap(), 0);
+
+    // 7. Credit mode refuses both kinds of data over the 16-byte limit.
+    for opcode in [1, 2] {
+        let mut ws = open_ws(port, "/credit", &format!("Host: 127.0.0.1:{port}"));
+        send_masked_ws_frame(&mut ws, opcode, b"over buffer limit");
+        let mut refusal = 1009u16.to_be_bytes().to_vec();
+        refusal.extend_from_slice(b"buffer limit");
+        assert_eq!(read_unmasked_ws_frame(&mut ws), (8, refusal));
+        // Withhold the binary client's reply. The server must still end the connection.
+        if opcode == 1 {
+            send_masked_ws_frame(&mut ws, 8, &1009u16.to_be_bytes());
+        }
+        assert_eq!(ws.read(&mut [0]).unwrap(), 0);
+    }
 
     // Settle UI and verify JS observed the text + binary messages
     wait_for_async_settle(&mut host, Duration::from_secs(2)).expect("final settle");
@@ -315,9 +363,8 @@ export function getInfo() {
         "expected updated counters in UI:\n{final_screen}"
     );
 
-    // Dropping host shuts down worker & releases listener port cleanly!
+    // Dropping the host joins the worker.
     drop(host);
-    std::thread::sleep(Duration::from_millis(80));
     assert!(
         std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
         "expected port {port} to be released cleanly after shutdown"

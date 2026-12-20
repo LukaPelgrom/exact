@@ -139,8 +139,12 @@ impl<C> State<C> {
         self.cache.get_or_insert_with(|| Box::new(Cache::new(cap)))
     }
 
-    fn remove_index_if_owner(&mut self, key: &CanonicalKey, wire_id: u64) {
-        if let Some(index) = self.wire_index.as_mut() {
+    fn remove_index_if_owner(
+        index: Option<&mut BTreeMap<CanonicalKey, u64>>,
+        key: &CanonicalKey,
+        wire_id: u64,
+    ) {
+        if let Some(index) = index {
             if index.get(key) == Some(&wire_id) {
                 index.remove(key);
             }
@@ -178,7 +182,6 @@ impl<C> State<C> {
         if !matches!(group.phase, GroupPhase::InFlight) {
             return Verdict::Consumed;
         }
-        let key_to_unindex = group.key.clone();
         let wire_id = group.wire_id;
 
         if let Reply::Response {
@@ -241,7 +244,7 @@ impl<C> State<C> {
             at: now,
             remembered: false,
         };
-        self.remove_index_if_owner(&key_to_unindex, wire_id);
+        Self::remove_index_if_owner(self.wire_index.as_deref_mut(), &group.key, wire_id);
         self.ready.push_back(x.id);
         #[cfg(any(debug_assertions, test))]
         self.assert_invariants();
@@ -471,7 +474,11 @@ impl<C: Clone + rust_core::fmt::Debug> State<C> {
                     };
                     if abort_wire {
                         let g = self.groups.remove(&wire_id).unwrap();
-                        self.remove_index_if_owner(&g.key, wire_id);
+                        Self::remove_index_if_owner(
+                            self.wire_index.as_deref_mut(),
+                            &g.key,
+                            wire_id,
+                        );
                         self.remember(&g);
                         g.wire_exchange.life.borrow_mut().verdict = Verdict::Cancelled;
                         #[cfg(test)]
@@ -523,7 +530,7 @@ impl<C: Clone + rust_core::fmt::Debug> State<C> {
                     }
                     progressed = !cancelled.is_empty();
                 } else if let Some(g) = self.groups.remove(&id) {
-                    self.remove_index_if_owner(&g.key, id);
+                    Self::remove_index_if_owner(self.wire_index.as_deref_mut(), &g.key, id);
                     #[cfg(test)]
                     if self.seed == Some(Seed::StoreOnlyDelivered) {
                         let GroupPhase::Ready { reply, .. } = &g.phase else {

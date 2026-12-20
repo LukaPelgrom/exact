@@ -10,7 +10,14 @@ description = "Opt-in Apple account-origin link unit: the account door over the 
 # The crate has no doc tests; its checks are its unit and integration tests.
 doctest = false
 
+[features]
+app-sources = ["dep:exact-js-ibex"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(exact_canvas_images)"] }
+
 [dependencies]
+exact-js-ibex = { path = "../../js/ibex", optional = true }
 exact-apple-auth = { path = "../auth" }
 exact-apple-session = { path = ".." }
 exact-auth-door = { path = "../../auth/door" }
@@ -25,6 +32,7 @@ getrandom = "0.4"
 url = "2"
 
 [dev-dependencies]
+exact-js-ibex-compile = { path = "../../js/ibex-compile" }
 contract = { path = "../../contract/cli" }
 exact-auth-test-idp = { path = "../../auth/test-idp" }
 # The Swift harness reads the generated scene header the session header includes.

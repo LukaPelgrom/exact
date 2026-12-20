@@ -1342,3 +1342,35 @@ fn served_position_synthesizes_reply_index_and_refuses_duplicate_composite_keys(
         })
     );
 }
+
+#[test]
+fn positions_and_puts_allocate_only_their_encoded_bytes() {
+    let collections = [Collection {
+        fields: &[field(19, Scalar::Text, false)],
+        order: &[Projection {
+            field: 19,
+            descending: true,
+        }],
+        ..QUESTION
+    }];
+    let schema = one_source(&collections);
+    let collection = &collections[0];
+    for (key, fits) in [("a\0b", true), (&"\0".repeat(256), false)] {
+        let row = row(vec![Value::Text(key.into())]);
+        let at = collection.position(&row).unwrap();
+        let delta = Delta {
+            collection: collection.id,
+            edit: DeltaEdit::Put(row),
+        };
+        let (position, key_cost) = measured(|| collection.position_key(&at));
+        let (packet, wire_cost) = measured(|| encode(&schema, &delta));
+        for (bytes, cost) in [(position, key_cost), (packet, wire_cost)] {
+            if !fits {
+                assert_eq!(bytes, Err(Invalid::Length));
+                assert_eq!(cost.bytes, 0);
+            } else {
+                assert_eq!((cost.allocations, cost.bytes), (1, bytes.unwrap().len()));
+            }
+        }
+    }
+}

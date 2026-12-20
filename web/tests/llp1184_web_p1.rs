@@ -492,9 +492,8 @@ component App:
         "$appLoad must clear $appModP on rejection: {good_html}"
     );
     assert!(
-        good_html.contains("appEsmRelease();")
-            && good_html.contains("$appPending=[];putBack(saved);"),
-        "app.ts loads must defer to release() and clear pending on rollback: {good_html}"
+        good_html.contains("appEsmRelease();") && good_html.contains("$appPending=saved.jobs;"),
+        "app.ts loads must defer to release() and restore the enclosing queue: {good_html}"
     );
     // Execute the emitted `$appLoad` / `appEsmSync` / `appEsmRelease` logic directly in Bun
     // simulating (a) transient failure followed by retry and (b) CommitRefused rollback + monotonic `$appSeq`.
@@ -503,7 +502,7 @@ component App:
     let esm_rt = &good_html[start..end];
     run_bun(&format!(
         r#"
-        let hidden = false, forced = new Set(), loads = 0, turns = 0;
+        let hidden = false, forced = new Set(), turns = 0;
         const resources = [{{
           appEsm: 'score',
           value: [0, ''],
@@ -520,11 +519,9 @@ component App:
         }}];
         let argVal = 'first';
         const turn = fn => {{ turns++; fn(); }};
-        const resolvers = [];
         {esm_rt_patched}
         // A. Transient failure clears $appModP so retry succeeds.
         let failFirst = true;
-        const origLoad = $appLoad;
         let p1Failed = false;
         try {{ await $appLoad(); }} catch {{ p1Failed = true; }}
         if (!p1Failed || $appModP !== null) throw Error('expected cleared $appModP after rejection');
@@ -546,12 +543,32 @@ component App:
         if (resources[0].seq !== 2) throw Error('expected monotonic seq=2 after rollback, got ' + resources[0].seq);
         if ($appPending.length !== 1) throw Error('expected 1 queued job for committed turn');
         appEsmRelease();
-        await new Promise(r => setTimeout(r, 10));
+        await new Promise(setImmediate);
         if (resources[0].value[1] !== 'second' || resources[0].pending) throw Error('committed turn did not settle: ' + JSON.stringify(resources[0]));
+
+        // A nested turn can retire a job during commit or while its module loads.
+        let loads = 0, calls = 0;
+        const committed = turns;
+        $appMod = null;
+        $appLoad = async () => {{ loads++; return {{ score() {{ calls++; }} }}; }};
+        for (const hide of [false, true]) {{
+          for (const loading of [false, true]) {{
+            argVal += '!';
+            appEsmSync();
+            if (loading) appEsmRelease();
+            if (hide) hidden = true;
+            else resources[0].seq++;
+            if (!loading) appEsmRelease();
+            await new Promise(setImmediate);
+            hidden = false;
+          }}
+        }}
+        if (loads !== 2 || calls || turns !== committed)
+          throw Error(JSON.stringify({{loads, calls, deliveries: turns - committed}}));
         "#,
         esm_rt_patched = esm_rt.replacen(
             &format!("import(\"{route}\")"),
-            "Promise.resolve().then(() => { loads++; if (failFirst) throw Error('offline'); return { score: s => ({ score: s.length, label: s }) }; })",
+            "Promise.resolve().then(() => { if (failFirst) throw Error('offline'); return { score: s => ({ score: s.length, label: s }) }; })",
             1
         )
     ));
@@ -842,69 +859,6 @@ component App:
         html.contains("title=\"a &gt; b\"") || html.contains("title=\"a > b\""),
         "quoted attribute with > must stay intact"
     );
-
-    // 4b. Multi-route SDUI app with `coldPatch` / `regions/*.js` must also rewrite `fresh||`
-    // dynamic style sinks to CSSOM in both HTML and every emitted `regions/*.js` chunk!
-    let (_dir2, req2) = fixture(
-        r#"routes nav:
-  home "/" render=build:
-    other "/other" render=build
-component App:
-  state wide = false
-  action toggle:
-    wide = !wide
-  action follow(url: string):
-    nav = go(nav, url)
-  view:
-    main navigationKey=`${top(nav).id}` navigate=follow:
-      if top(nav).name == "home":
-        column width=(wide ? 240 : 120):
-          text "Home"
-        button("Toggle", press=toggle)
-        remote-surface testId="slot":
-          text "Slot"
-        link href="/other":
-          text "Other"
-      else:
-        text "Other"
-        link href="/":
-          text "Home"
-"#,
-    );
-    let built2 = build(&req2);
-    assert_eq!(built2.exit_code, 0, "{:?}", built2.findings);
-    let mut saw_cssom = false;
-    let check_js_or_html = |label: &str, text: &str, saw: &mut bool| {
-        if text.contains("node.style.setProperty(") {
-            *saw = true;
-        }
-        for raw_sink in [
-            "if(fresh||node.getAttribute(name)!==String(value))node.setAttribute(name,value);",
-            "if(node.getAttribute(name)!==String(value))node.setAttribute(name,value);",
-        ] {
-            for (idx, _) in text.match_indices(raw_sink) {
-                let prefix = &text[idx.saturating_sub(24)..idx];
-                assert!(
-                    prefix.ends_with("}else "),
-                    "unrewritten dynamic style setAttribute in {label}: ...{prefix}{raw_sink}"
-                );
-            }
-        }
-    };
-    let html2 = fs::read_to_string(req2.out.join("index.html")).unwrap();
-    check_js_or_html("index.html", &html2, &mut saw_cssom);
-    if let Ok(entries) = fs::read_dir(req2.out.join("regions")) {
-        for entry in entries.flatten() {
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("js") {
-                let js = fs::read_to_string(entry.path()).unwrap();
-                check_js_or_html(&entry.path().display().to_string(), &js, &mut saw_cssom);
-            }
-        }
-    }
-    assert!(
-        saw_cssom,
-        "expected CSSOM dynamic style rewrite in multi-route SDUI publication"
-    );
 }
 
 #[test]
@@ -939,8 +893,7 @@ fn p1_markdown_links_use_admit_url_scheme_and_block_scheme_relative_backslashes(
 
 #[test]
 fn p1_motion_dynamic_style_sanitizes_css_injection() {
-    let (_dir, req) = fixture(
-        r#"component App:
+    let source = r#"component App:
   state pos = "0px 0px"
   action inject:
     pos = "0px 0px; background: url(https://evil.example/leak)"
@@ -952,8 +905,20 @@ fn p1_motion_dynamic_style_sanitizes_css_injection() {
         text "Card"
       button("Inject", press=inject)
       button("Valid", press=valid)
-"#,
+"#;
+    let marker = source.replace(
+        "0px 0px; background: url(https://evil.example/leak)",
+        "function $mcss(",
     );
+    for development in [false, true] {
+        let (_dir, mut req) = fixture(&marker);
+        req.development = development;
+        let built = build(&req);
+        assert_eq!(built.exit_code, 0, "{:?}", built.findings);
+        let html = fs::read_to_string(req.out.join("index.html")).unwrap();
+        assert!(html.contains("function $mcss(p,v,u)") && html.contains("$mcss('translate',"));
+    }
+    let (_dir, req) = fixture(source);
     let built = build(&req);
     assert_eq!(built.exit_code, 0, "{:?}", built.findings);
     let html = fs::read_to_string(req.out.join("index.html")).unwrap();

@@ -11,12 +11,16 @@ use exact_plan::{Plan, ResourcesRow};
 
 /// Style rows admitted only on terminal sessions.
 pub(crate) fn style(key: &str) -> Option<Lower> {
-    match key {
-        "style.white_space" => Some(Lower::Style(P::WHITE_SPACE)),
-        "style.text_overflow" => Some(Lower::Style(P::TEXT_OVERFLOW)),
-        "style.text_decoration_line" => Some(Lower::Style(P::TEXT_DECORATION_LINE)),
-        "style.opacity" => Some(Lower::Style(P::OPACITY)),
-        "style.overflow_wrap" => Some(Lower::Metadata),
+    style_name(key.strip_prefix("style.")?)
+}
+
+pub(crate) fn style_name(name: &str) -> Option<Lower> {
+    match name {
+        "white_space" => Some(Lower::Style(P::WHITE_SPACE)),
+        "text_overflow" => Some(Lower::Style(P::TEXT_OVERFLOW)),
+        "text_decoration_line" => Some(Lower::Style(P::TEXT_DECORATION_LINE)),
+        "opacity" => Some(Lower::Style(P::OPACITY)),
+        "overflow_wrap" => Some(Lower::Metadata),
         _ => None,
     }
 }

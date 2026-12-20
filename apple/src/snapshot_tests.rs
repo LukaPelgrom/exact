@@ -816,3 +816,278 @@ fn session_snapshot_visit_reorders_syncs_empty_and_populated_scenes() {
         exact_snapshot_free(snap);
     }
 }
+
+#[test]
+fn a_reused_node_keeps_the_new_generations_modal_role() {
+    use exact_scene::*;
+    let mut producer = Producer::new(1, 1).unwrap();
+    let mut held = Held::default();
+    for (generation, modal) in [(1, true), (2, true), (2, false)] {
+        let mut tables = Tables::default();
+        tables.roots.push(1);
+        tables.items.push(Item {
+            node: Node {
+                node: 1,
+                generation,
+                ..Default::default()
+            },
+            children: vec![],
+        });
+        if modal {
+            let role = Authored {
+                node: 1,
+                role: Role::Alertdialog as u32,
+                ..Default::default()
+            };
+            tables.sides.roles.insert(1, (role, String::new()));
+        }
+        let mut change = producer.next(tables).unwrap().unwrap();
+        if !modal {
+            change.header.tables = 0;
+        }
+        let raw = ptr::from_mut(&mut held).cast();
+        unsafe {
+            assert!(exact_snapshot_apply(raw, ptr::from_ref(&change).cast()));
+            assert_eq!(
+                exact_snapshot_has_modal(raw),
+                modal,
+                "generation {generation}"
+            );
+        }
+        producer
+            .acknowledge(&Acknowledgement::new(1, change.header.revision, 1))
+            .unwrap();
+    }
+}
+
+#[test]
+fn snapshot_delta_entries_dfs_all_and_post_burst_trim_hold() {
+    use exact_scene::*;
+
+    fn make_tables(branch_count: u32, entry_count: u32, name_bytes: usize, bump_y: f32) -> Tables {
+        let mut tables = Tables {
+            roots: vec![1],
+            ..Tables::default()
+        };
+        let mut top_children = Vec::with_capacity(branch_count as usize);
+        let mut next_id = 2u32;
+        for _ in 0..branch_count {
+            let group = next_id;
+            let leaf = next_id + 1;
+            next_id += 2;
+            top_children.push(group);
+            tables.items.push(Item {
+                node: Node {
+                    node: group,
+                    generation: 1,
+                    y: bump_y,
+                    width: 300.,
+                    height: 20.,
+                    ..Node::default()
+                },
+                children: vec![leaf],
+            });
+            tables.items.push(Item {
+                node: Node {
+                    node: leaf,
+                    generation: 1,
+                    kind: Kind::Text as u32,
+                    width: 200.,
+                    height: 16.,
+                    ..Node::default()
+                },
+                children: vec![],
+            });
+            if leaf == 3 && name_bytes > 0 {
+                tables
+                    .sides
+                    .texts
+                    .insert(u64::from(leaf), (Text::new(leaf), "N".repeat(name_bytes)));
+            }
+        }
+        tables.items.insert(
+            0,
+            Item {
+                node: Node {
+                    node: 1,
+                    generation: 1,
+                    width: 390.,
+                    height: 844.,
+                    ..Node::default()
+                },
+                children: top_children,
+            },
+        );
+        for e in 0..entry_count {
+            tables.sides.entries.insert(
+                u64::from(e + 1),
+                (
+                    Entry {
+                        visit: u64::from(e + 1),
+                        node: 3,
+                        ..Entry::default()
+                    },
+                    String::new(),
+                ),
+            );
+        }
+        tables
+    }
+
+    let mut producer = Producer::new(11, 1).unwrap();
+    unsafe {
+        let snap = exact_snapshot_create();
+
+        // 1. Burst whole revision: 301 nodes, 90 entries, 1024-byte accessible name.
+        let burst = producer
+            .next(make_tables(150, 90, 1024, 0.))
+            .unwrap()
+            .unwrap();
+        assert_eq!(burst.header.whole, 1);
+        assert!(exact_snapshot_apply(snap, ptr::from_ref(&burst).cast()));
+        producer
+            .acknowledge(&Acknowledgement::new(11, burst.header.revision, 1))
+            .unwrap();
+
+        let mut all_len = 0usize;
+        let all_ptr = exact_snapshot_all(snap, &mut all_len);
+        let burst_all = core::slice::from_raw_parts(all_ptr, all_len).to_vec();
+        assert_eq!(burst_all.len(), 301);
+        // Pre-order DFS: root 1 followed by each (group, leaf) pair in order.
+        assert_eq!(&burst_all[..5], &[1, 2, 3, 4, 5]);
+        assert_eq!(&burst_all[299..], &[300, 301]);
+
+        let mut ord_len = 0usize;
+        let _ = exact_snapshot_order(snap, &mut ord_len);
+        assert_eq!(ord_len, 301);
+        let mut name_len = 0usize;
+        let _ = exact_snapshot_name(snap, 3, &mut name_len);
+        assert_eq!(name_len, 1024);
+        let mut ent_len = 0usize;
+        let ent_ptr = exact_snapshot_entries(snap, &mut ent_len);
+        let burst_entries = core::slice::from_raw_parts(ent_ptr, ent_len).to_vec();
+        assert_eq!(burst_entries.len(), 90);
+
+        // 2. Delta without Entry additions or removals keeps entries identical.
+        let delta_no_entries = producer
+            .next(make_tables(150, 90, 1024, 4.))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta_no_entries.header.whole, 0);
+        assert!(delta_no_entries.entries.is_empty());
+        assert!(exact_snapshot_apply(
+            snap,
+            ptr::from_ref(&delta_no_entries).cast()
+        ));
+        producer
+            .acknowledge(&Acknowledgement::new(
+                11,
+                delta_no_entries.header.revision,
+                1,
+            ))
+            .unwrap();
+        let ent_ptr2 = exact_snapshot_entries(snap, &mut ent_len);
+        let delta_entries = core::slice::from_raw_parts(ent_ptr2, ent_len);
+        assert_eq!(delta_entries, burst_entries.as_slice());
+
+        // 3. Delta removing entries updates cached entries immediately.
+        let mut delta_fewer_entries = producer
+            .next(make_tables(150, 2, 1024, 8.))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta_fewer_entries.header.whole, 0);
+        // The scene accepts removals with an incomplete table hint.
+        delta_fewer_entries.header.tables = 0;
+        assert!(exact_snapshot_apply(
+            snap,
+            ptr::from_ref(&delta_fewer_entries).cast()
+        ));
+        producer
+            .acknowledge(&Acknowledgement::new(
+                11,
+                delta_fewer_entries.header.revision,
+                1,
+            ))
+            .unwrap();
+        let _ = exact_snapshot_entries(snap, &mut ent_len);
+        assert_eq!(ent_len, 2);
+
+        // A shrinking delta releases the traversal buffers before the next read.
+        let shrink = producer.next(make_tables(2, 1, 8, 0.)).unwrap().unwrap();
+        assert_eq!(shrink.header.whole, 0);
+        assert!(exact_snapshot_apply(snap, ptr::from_ref(&shrink).cast()));
+        (*snap.cast::<Held>()).assert_compact();
+
+        // Refill the buffers before checking a whole reset.
+        producer.refused();
+        let refill = producer
+            .next(make_tables(150, 90, 1024, 0.))
+            .unwrap()
+            .unwrap();
+        assert!(exact_snapshot_apply(snap, ptr::from_ref(&refill).cast()));
+        exact_snapshot_all(snap, &mut all_len);
+        exact_snapshot_order(snap, &mut ord_len);
+        assert_eq!((all_len, ord_len), (301, 301));
+        producer.refused();
+        let small = producer.next(make_tables(2, 1, 8, 0.)).unwrap().unwrap();
+        assert_eq!(small.header.whole, 1);
+        assert!(exact_snapshot_apply(snap, ptr::from_ref(&small).cast()));
+        // Check before the next read can replace an oversized buffer.
+        (*snap.cast::<Held>()).assert_compact();
+        let _ = exact_snapshot_all(snap, &mut all_len);
+        assert_eq!(all_len, 5);
+        let _ = exact_snapshot_order(snap, &mut ord_len);
+        assert_eq!(ord_len, 5);
+        let _ = exact_snapshot_name(snap, 3, &mut name_len);
+        assert_eq!(name_len, 8);
+        let _ = exact_snapshot_entries(snap, &mut ent_len);
+        assert_eq!(ent_len, 1);
+
+        exact_snapshot_free(snap);
+    }
+}
+
+#[test]
+fn structural_order_handles_a_deep_scene_on_a_small_stack() {
+    use exact_scene::*;
+    let depth = 32_768;
+    let revision = Revision {
+        header: Header {
+            session: 1,
+            generation: 1,
+            revision: 1,
+            schema: SCHEMA,
+            whole: 1,
+            roots: 1,
+            tables: 1,
+            ..Header::default()
+        },
+        nodes: (1..=depth)
+            .map(|node| Node {
+                node,
+                generation: 1,
+                children_offset: node,
+                children_count: u32::from(node < depth),
+                ..Node::default()
+            })
+            .collect(),
+        children: (1..=depth).collect(),
+        ..Revision::default()
+    };
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || unsafe {
+            let snap = exact_snapshot_create();
+            assert!(exact_snapshot_apply(snap, ptr::from_ref(&revision).cast()));
+            let mut count = 0;
+            let ids = exact_snapshot_all(snap, &mut count);
+            assert!(core::slice::from_raw_parts(ids, count)
+                .iter()
+                .copied()
+                .eq(1..=depth));
+            exact_snapshot_free(snap);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

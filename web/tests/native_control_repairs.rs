@@ -284,6 +284,7 @@ fn range_endpoint_publications() {
         (0.0000000001, 2.0, 1.0, 1.0),
         (-2.0, -0.0000000001, 1.0, -1.0),
         (0.0000000001, 0.0000000004, 0.0000000001, 0.0000000002),
+        (0.8, 1.4, 0.05, 1.0),
     ];
     let mut oracle = vec![];
     for (i, (min, max, step, value)) in cases.into_iter().enumerate() {
@@ -347,7 +348,24 @@ fn numeric_reader_oracle() {
             ]));
         }
     }
-    assert_eq!(rows.len(), 49);
+    // Check both sides of the step boundary independently of the kernel.
+    for (min, max, step, expected) in [
+        ("0", 0.3, "0.1", 0.3),
+        ("0.8", 1.4, "0.05", 1.4),
+        ("0", 2.999999999999999, "1", 2.0),
+        ("1e-15", 2.0, "1", 1.0),
+        ("0", 2.0, "1.0000000000000002", 1.0),
+        ("-100000000", 0.99999999, "1", 0.0),
+    ] {
+        rows.push(serde_json::json!([
+            max,
+            step,
+            min,
+            max.to_string(),
+            expected
+        ]));
+    }
+    assert_eq!(rows.len(), 55);
     let rows = serde_json::to_string(&rows).unwrap();
     write_fixture("numeric-oracle.json", &rows);
     let disagreements = |helper: &str| {
@@ -385,7 +403,7 @@ fn numeric_reader_oracle() {
             seeded.contains(&serde_json::json!([35, -11, -1])),
             "{seeded:?}"
         );
-        println!("RANGE_ORACLE development={development}: 49 match, clamp seed rejected at row 35");
+        println!("RANGE_ORACLE development={development}: 55 match, clamp seed rejected at row 35");
     }
 }
 
@@ -539,8 +557,8 @@ component App:
 "#;
     publish("retire-dynamic", routed);
     let scalar = routed
-        .replace("  action toggle\n", "  state count = 0\n  action bump\n    count = count + 1\n  action toggle\n")
-        .replace("        button press=toggle\n          text \"Toggle model\"", "        button press=bump testId=\"bump\"\n          text \"Count\"\n        text `${count}` testId=\"count\"")
-        .replace("      else\n", "      else\n        button press=toggle\n          text \"Toggle model\"\n");
+        .replace("  action toggle:\n", "  state count = 0\n  action bump:\n    count = count + 1\n  action toggle:\n")
+        .replace("        button press=toggle:\n          text \"Toggle model\"", "        button press=bump testId=\"bump\":\n          text \"Count\"\n        text `${count}` testId=\"count\"")
+        .replace("      else:\n", "      else:\n        button press=toggle:\n          text \"Toggle model\"\n");
     publish("retire-scalar", &scalar);
 }

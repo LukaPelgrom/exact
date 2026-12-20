@@ -1,6 +1,5 @@
 use super::{ActionError, CoreFault, CoreVerdict, MountedState, Plan, SlotId, State, Turn, Value};
-#[cfg(exact_core_no_std)]
-use crate::vocab::no_std_prelude::*;
+use alloc::{format, string::String, vec::Vec};
 use exact_core::style_ir::BodyFont;
 
 pub(super) fn readers<const SELECT: u32>(

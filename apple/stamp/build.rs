@@ -4,8 +4,8 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
 
@@ -41,49 +41,36 @@ fn main() {
         }
     }
 
-    let top = read_impacts(top_props, "root");
-    let app = read_impacts(
-        top_props["app"]["properties"]
-            .as_object()
-            .expect("app.properties"),
-        "app",
-    );
-    let host_platforms = read_impacts(
-        top_props["host"]["properties"]
-            .as_object()
-            .expect("host.properties"),
-        "host",
-    );
-    let host_ios = read_impacts(
-        top_props["host"]["properties"]["ios"]["properties"]
-            .as_object()
-            .expect("host.ios.properties"),
-        "host.ios",
-    );
-
     let admission_bytes =
         fs::read(&admission_path).expect("read engine/core-plan/tables/admission.in");
     let admission_digest = format!("{:x}", Sha256::digest(&admission_bytes));
 
-    let mut out = String::new();
-    out.push_str(&format!(
-        "pub const CORE_ADMISSION_DIGEST: &str = {admission_digest:?};\n\n"
-    ));
-    emit_table(&mut out, "TOP_LEVEL_IMPACT", &top);
-    emit_table(&mut out, "APP_KEY_IMPACT", &app);
-    emit_table(&mut out, "HOST_PLATFORM_IMPACT", &host_platforms);
-    emit_table(&mut out, "HOST_IOS_KEY_IMPACT", &host_ios);
+    let mut out = format!("pub const CORE_ADMISSION_DIGEST: &str = {admission_digest:?};\n\n");
+    for (name, scope, schema) in [
+        ("TOP_LEVEL_IMPACT", "root", &app_schema),
+        ("APP_KEY_IMPACT", "app", &top_props["app"]),
+        ("HOST_PLATFORM_IMPACT", "host", &top_props["host"]),
+        (
+            "HOST_IOS_KEY_IMPACT",
+            "host.ios",
+            &top_props["host"]["properties"]["ios"],
+        ),
+    ] {
+        let props = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{scope}.properties"));
+        emit_table(&mut out, name, scope, props);
+    }
 
     let dest = PathBuf::from(env::var("OUT_DIR").unwrap()).join("manifest_impact.rs");
     fs::write(dest, out).expect("write generated manifest_impact.rs");
 }
 
-fn read_impacts(
-    props: &serde_json::Map<String, Value>,
-    scope: &str,
-) -> BTreeMap<String, &'static str> {
-    let mut table = BTreeMap::new();
-    for (key, node) in props {
+fn emit_table(out: &mut String, name: &str, scope: &str, props: &serde_json::Map<String, Value>) {
+    writeln!(out, "pub const {name}: &[(&str, ManifestImpact)] = &[").unwrap();
+    let mut entries: Vec<_> = props.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    for (key, node) in entries {
         let raw = node
             .get("x-ios-impact")
             .and_then(Value::as_str)
@@ -103,17 +90,7 @@ fn read_impacts(
                 "tools/browser/app.schema.json property `{scope}.{key}` has invalid `x-ios-impact`: {other:?}"
             ),
         };
-        table.insert(key.clone(), variant);
-    }
-    table
-}
-
-fn emit_table(out: &mut String, name: &str, entries: &BTreeMap<String, &'static str>) {
-    out.push_str(&format!(
-        "pub const {name}: &[(&str, ManifestImpact)] = &[\n"
-    ));
-    for (k, v) in entries {
-        out.push_str(&format!("    ({k:?}, {v}),\n"));
+        writeln!(out, "    ({key:?}, {variant}),").unwrap();
     }
     out.push_str("];\n\n");
 }

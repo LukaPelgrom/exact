@@ -104,6 +104,7 @@ private final class SearchEvents: NSObject, UISearchBarDelegate, UISearchControl
       bind(next, host, scene)
       applySearchGate(next, scene, node)
       host.fieldFace(id)
+      hatchFace(host, id, replacing: editor)
     }
     return host
   }
@@ -296,16 +297,26 @@ func preserveSidebarEdit(_ primary: UINavigationController) {
         field.offset(from: field.beginningOfDocument, to: range.end)
       )
     } : nil
-  DispatchQueue.main.async { [weak primary, weak search, weak host, weak window] in
+  DispatchQueue.main.async {
+    [weak primary, weak search, weak host, weak window, weak prior = field] in
     guard let window, window.isKeyWindow, !window.isHidden,
       window.windowScene?.activationState != .background,
       let search, search.isActive,
       primary?.topViewController?.navigationItem.searchController === search,
       let host, search.events.current(search.searchBar) === host, let field = search.events.editor,
-      field.window === window, !field.isFirstResponder, field.text == text,
-      host.textInputPermitsEdit(field), KeyboardHost.firstResponder(in: window) == nil,
-      field.becomeFirstResponder()
+      field.window === window, field.text == text, host.textInputPermitsEdit(field)
     else { return }
+    // On expansion UIKit can focus a replacement with the caret at the end.
+    // Leave a surviving field or a new selection alone.
+    if field.isFirstResponder {
+      guard field !== prior, let caret = field.selectedTextRange, caret.isEmpty,
+        field.compare(caret.start, to: field.endOfDocument) == .orderedSame
+      else { return }
+    } else {
+      guard KeyboardHost.firstResponder(in: window) == nil, field.becomeFirstResponder() else {
+        return
+      }
+    }
     if let (start, end) = selection, field.markedTextRange == nil, field.text == text,
       let from = field.position(from: field.beginningOfDocument, offset: start),
       let to = field.position(from: field.beginningOfDocument, offset: end),
@@ -330,11 +341,9 @@ func prepareHeaderSearch(
   _ touched: inout Set<UInt32>, _ gates: inout Set<UInt32>, _ geometry: inout [UInt32]
 ) {
   guard
-    changed || revision.header.whole != 0 || !revision.chrome_items.isEmpty
-      || !revision.chrome.isEmpty || replacedSearchRoot(host, scene)
-      || revision.removals.contains(where: {
-        $0.table == SceneTable.chromeitem.rawValue || $0.table == SceneTable.chrome.rawValue
-      })
+    changed || revision.header.whole != 0 || !revision.chrome.isEmpty
+      || replacedSearchRoot(host, scene)
+      || revision.removals.contains(where: { $0.table == SceneTable.chrome.rawValue })
   else { return }
   defer { bindSearchPanes(host, scene, &geometry) }
   for entry in scene.entries {
@@ -418,4 +427,24 @@ func prepareHeaderSearch(
     touched.insert(id)
     gates.insert(id)
   }
+}
+
+@inline(__always) private func hatchFace<T: UIView>(_: T, _: UInt32, replacing _: UIView? = nil) {}
+
+@MainActor
+func restoreSearchEditorAfterHatchEnd(
+  _ host: SessionView, _ id: UInt32, _ editor: UISearchTextField
+) {
+  guard let scene = host.snapshot, let node = scene.node(id), host.views[id] === editor else {
+    return
+  }
+  editor.accessibilityLabel = scene.name(id)
+  editor.accessibilityIdentifier = host.testIdentifier(id)
+  applySearchGate(editor, scene, node)
+  #if ACCESSIBILITY
+    if host.accessPathHidden(id, in: scene, covered: nil) {
+      editor.accessibilityElementsHidden = true
+    }
+  #endif
+  host.fieldFace(id)
 }

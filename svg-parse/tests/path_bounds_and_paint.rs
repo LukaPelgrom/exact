@@ -92,3 +92,37 @@ fn repeated_url_svg_paint_does_not_recurse() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn parse_hex_and_parse_color_value_wide_gamut_and_light_dark_parity() {
+    use exact_svg_parse::{parse_color_value, parse_hex, ParsedColor};
+
+    assert_eq!(parse_hex("#abc"), Some(0xaabb_ccff));
+    assert_eq!(parse_hex("#abcd"), Some(0xaabb_ccdd));
+    assert_eq!(parse_hex("#123456"), Some(0x1234_56ff));
+    assert_eq!(parse_hex("#12345678"), Some(0x1234_5678));
+    assert_eq!(parse_hex("#12345"), None);
+    assert_eq!(parse_hex("#12345g"), None);
+
+    assert!(matches!(
+        parse_color_value("oklch(0.65 0.18 240)"),
+        Some(ParsedColor::Unsupported(_))
+    ));
+    assert!(matches!(
+        parse_color_value("color(display-p3 1 0.5 0)"),
+        Some(ParsedColor::Unsupported(_))
+    ));
+    assert_eq!(
+        parse_color_value("light-dark(#112233, #ddeeff)"),
+        Some(ParsedColor::LightDark(0x1122_33ff, 0xddee_ffff))
+    );
+    assert!(matches!(
+        parse_color_value("light-dark(oklch(0.7 0.2 150), #222)"),
+        Some(ParsedColor::Unsupported(_))
+    ));
+    assert_eq!(parse_color_value("light-dark(#112233)"), None);
+    assert_eq!(
+        parse_color_value("light-dark(#112233, #445566, #778899)"),
+        None
+    );
+}

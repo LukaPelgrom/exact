@@ -3,7 +3,7 @@
 use super::super::paint::{press_opacity_active, press_scale_active, PaintField, PaintOp};
 use exact_kernel_style::svg::filter::{FilterFn, FilterList};
 use exact_kernel_style::{ColorValue, Dimension, RowValue, StyleId, StyleProps};
-use exact_plan::{BindingsId, BindingsRow, Plan, Value};
+use exact_plan::{BindingKind, BindingsId, BindingsRow, Opcode, Plan, Value};
 
 const _: () = {
     assert!(exact_motion::MAX_ANIMATIONS == exact_scene::motion::MAX_ANIMS);
@@ -67,7 +67,7 @@ pub(super) fn gradient(
 
 pub fn plan_uses_foreground_blur(plan: &Plan) -> bool {
     plan.bindings.iter().any(|b| {
-        b.kind == exact_plan::BindingKind::Style
+        b.kind == BindingKind::Style
             && b.id == StyleId::Filter as u16
             && super::super::binding_closed_values(plan, &b, |value| {
                 let filters = FilterList::parse(value.as_str()?)?;
@@ -77,72 +77,56 @@ pub fn plan_uses_foreground_blur(plan: &Plan) -> bool {
     })
 }
 
-/// Whether `p` declares any `box-shadow` binding whose value is not statically `"none"`.
+pub(crate) fn literal_none(p: &Plan, b: &BindingsRow) -> bool {
+    p.code_at(b.expr) == [Opcode::None as u8, Opcode::Return as u8]
+}
+
+pub(crate) fn active_text(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && !t.eq_ignore_ascii_case("none")
+        && !t.eq_ignore_ascii_case("unset")
+        && !t.eq_ignore_ascii_case("initial")
+}
+
+pub(crate) const TRANSLATIONS: &[StyleId] = &[
+    StyleId::Translate,
+    StyleId::TranslatePercent,
+    StyleId::TranslateZ,
+];
+
+pub(crate) fn has_style_value(p: &Plan, b: &BindingsRow, styles: &[StyleId]) -> bool {
+    b.kind == BindingKind::Style
+        && styles.iter().any(|&id| b.id == id as u16)
+        && !literal_none(p, b)
+}
+
+// A dynamic expression can start producing a nonempty value after launch.
+fn active_bindings<'a>(
+    p: &'a Plan,
+    styles: &'a [StyleId],
+) -> impl Iterator<Item = BindingsId> + 'a {
+    p.bindings.iter().enumerate().filter_map(move |(index, b)| {
+        let active = has_style_value(p, &b, styles)
+            && crate::literal_value(p, &b).is_none_or(|v| v.as_str().is_some_and(active_text));
+        active.then_some(BindingsId(index as u32))
+    })
+}
+
+/// Whether a box shadow can draw a layer, including after a binding changes.
 pub fn plan_uses_box_shadow(p: &Plan) -> bool {
-    uses_layers(p, StyleId::BoxShadow)
+    active_bindings(p, &[StyleId::BoxShadow]).next().is_some()
 }
 
 pub fn plan_uses_gradient(p: &Plan) -> bool {
-    uses_layers(p, StyleId::BackgroundImage)
+    active_bindings(p, &[StyleId::BackgroundImage])
+        .next()
+        .is_some()
 }
 
-fn uses_layers(p: &Plan, style: StyleId) -> bool {
-    p.bindings.iter().any(|b| {
-        if b.kind != exact_plan::BindingKind::Style || b.id != style as u16 {
-            return false;
-        }
-        if p.code(b.expr)
-            == [
-                exact_plan::Opcode::None as u8,
-                exact_plan::Opcode::Return as u8,
-            ]
-        {
-            return false;
-        }
-        if let Some(val) = super::super::literal_value(p, &b) {
-            return val.as_str().is_some_and(|text| {
-                let t = text.trim();
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("none")
-                    && !t.eq_ignore_ascii_case("unset")
-                    && !t.eq_ignore_ascii_case("initial")
-            });
-        }
-        true
-    })
-}
-
-/// Whether `p` declares any `translate` (`Translate`, `TranslatePercent`, `TranslateZ`)
-/// binding whose value is not statically `"none"`.
+/// Check all three translation styles, including translations owned by a gesture.
 pub fn plan_uses_translate(p: &Plan) -> bool {
-    let tx = StyleId::Translate as u16;
-    let tx_pct = StyleId::TranslatePercent as u16;
-    let tx_z = StyleId::TranslateZ as u16;
-    p.bindings.iter().any(|b| {
-        if b.kind != exact_plan::BindingKind::Style
-            || (b.id != tx && b.id != tx_pct && b.id != tx_z)
-        {
-            return false;
-        }
-        if p.code(b.expr)
-            == [
-                exact_plan::Opcode::None as u8,
-                exact_plan::Opcode::Return as u8,
-            ]
-        {
-            return false;
-        }
-        if let Some(val) = super::super::literal_value(p, &b) {
-            return val.as_str().is_some_and(|text| {
-                let t = text.trim();
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("none")
-                    && !t.eq_ignore_ascii_case("unset")
-                    && !t.eq_ignore_ascii_case("initial")
-            });
-        }
-        true
-    })
+    active_bindings(p, TRANSLATIONS).next().is_some()
 }
 
 /// Whether `p` declares any tactile press-feedback style binding (`press_opacity`,
@@ -152,95 +136,51 @@ pub fn plan_uses_press_feedback(p: &Plan) -> bool {
 }
 
 pub fn press_feedback_bindings(p: &Plan) -> impl Iterator<Item = BindingsId> + '_ {
-    let op = StyleId::PressOpacity as u16;
-    let op_to = StyleId::PressOpacityTo as u16;
-    let sc = StyleId::PressScale as u16;
-    let bg = StyleId::PressBackgroundColor as u16;
-    let bindings = p.bindings.iter().enumerate();
-    let active = bindings.filter(move |(_, b)| {
-        if b.kind != exact_plan::BindingKind::Style
-            || (b.id != op && b.id != op_to && b.id != sc && b.id != bg)
-        {
+    use StyleId::{PressBackgroundColor, PressOpacity, PressOpacityTo, PressScale};
+    let styles = [
+        PressOpacity,
+        PressOpacityTo,
+        PressScale,
+        PressBackgroundColor,
+    ];
+    let active = p.bindings.iter().enumerate().filter(move |(_, b)| {
+        if !has_style_value(p, b, &styles) {
             return false;
         }
-        if p.code(b.expr)
-            == [
-                exact_plan::Opcode::None as u8,
-                exact_plan::Opcode::Return as u8,
-            ]
-        {
-            return false;
-        }
-        if let Some(val) = super::super::literal_value(p, b) {
-            if b.id == op || b.id == sc || b.id == op_to {
-                let numeric = match &val {
-                    Value::Number(n) => Some(*n),
-                    _ => val.as_str().and_then(|s| s.trim().parse::<f64>().ok()),
-                };
-                if let Some(n) = numeric {
-                    if !n.is_finite() {
-                        return false;
-                    }
-                    let v = n as f32;
-                    if !v.is_finite() {
-                        return false;
-                    }
-                    if b.id == op {
-                        return press_opacity_active(v);
-                    }
-                    if b.id == sc {
-                        return press_scale_active(v);
-                    }
-                    return true;
+        let Some(val) = crate::literal_value(p, b) else {
+            return true;
+        };
+        if b.id != PressBackgroundColor as u16 {
+            let numeric = match &val {
+                Value::Number(n) => Some(*n),
+                _ => val.as_str().and_then(|s| s.trim().parse::<f64>().ok()),
+            };
+            if let Some(n) = numeric {
+                let v = n as f32;
+                if !v.is_finite() {
+                    return false;
                 }
-            }
-            if let Some(text) = val.as_str() {
-                let t = text.trim();
-                return !t.is_empty()
-                    && !t.eq_ignore_ascii_case("none")
-                    && !t.eq_ignore_ascii_case("unset")
-                    && !t.eq_ignore_ascii_case("initial");
+                if b.id == PressOpacity as u16 {
+                    return press_opacity_active(v);
+                }
+                if b.id == PressScale as u16 {
+                    return press_scale_active(v);
+                }
+                return true;
             }
         }
-        true
+        val.as_str().is_none_or(active_text)
     });
     active.map(|(index, _)| BindingsId(index as u32))
 }
 
-/// Whether `p` declares any `animation` or `-exact-exit-animation` binding whose value is not
-/// statically `"none"`.
+/// Check both entry and exit animations for a potentially active binding.
 pub fn plan_uses_animations(p: &Plan) -> bool {
     animation_bindings(p).next().is_some()
 }
 
 pub fn animation_bindings(p: &Plan) -> impl Iterator<Item = BindingsId> + '_ {
-    let enter = StyleId::Animation as u16;
-    let exit = StyleId::ExitAnimation as u16;
-    let bindings = p.bindings.iter().enumerate();
-    let active = bindings.filter(move |(_, b)| {
-        if b.kind != exact_plan::BindingKind::Style || (b.id != enter && b.id != exit) {
-            return false;
-        }
-        if p.code(b.expr)
-            == [
-                exact_plan::Opcode::None as u8,
-                exact_plan::Opcode::Return as u8,
-            ]
-        {
-            return false;
-        }
-        if let Some(val) = super::super::literal_value(p, b) {
-            return val.as_str().is_some_and(|text| {
-                let t = text.trim();
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("none")
-                    && !t.eq_ignore_ascii_case("unset")
-                    && !t.eq_ignore_ascii_case("initial")
-            });
-        }
-        true
-    });
-    active.map(|(index, _)| BindingsId(index as u32))
+    active_bindings(p, &[StyleId::Animation, StyleId::ExitAnimation])
 }
 
 fn convert_easing(e: &exact_motion::Easing) -> Option<super::super::paint::AnimEasing> {
@@ -278,11 +218,7 @@ pub(super) fn parse_keyframe_anim(
         return Some(Declaration::EmptyAnim(is_exit));
     }
     let text = value.as_str()?.trim();
-    if text.is_empty()
-        || text.eq_ignore_ascii_case("none")
-        || text.eq_ignore_ascii_case("unset")
-        || text.eq_ignore_ascii_case("initial")
-    {
+    if !active_text(text) {
         return Some(Declaration::EmptyAnim(is_exit));
     }
     let parsed = Animations::parse(text).ok()?;
@@ -672,27 +608,6 @@ pub(super) fn parse(
             .is_finite()
             .then(|| PaintOp::press_scale(patch.press_scale.to_bits()));
     }
-    if f == PaintField::PressBackgroundColor {
-        let pair = match patch.press_background_color {
-            ColorValue::Fixed(c) => [c.0; 2],
-            ColorValue::LightDark(l, d) => [l.0, d.0],
-            ColorValue::Role(role) => super::resolve_role_pair(p, role)?,
-            ColorValue::Platform(pid) => {
-                match exact_kernel_style::style::roles::platform(pid)?.fallback {
-                    ColorValue::Fixed(c) => [c.0; 2],
-                    ColorValue::LightDark(l, d) => [l.0, d.0],
-                    _ => return None,
-                }
-            }
-            ColorValue::Wide(_) => match patch.press_background_color.fallback() {
-                ColorValue::Fixed(c) => [c.0; 2],
-                ColorValue::LightDark(l, d) => [l.0, d.0],
-                _ => return None,
-            },
-            _ => return None,
-        };
-        return Some(PaintOp::press_background_color(pair));
-    }
     match (f, patch.get(k)) {
         (PaintField::ForegroundBlur, RowValue::Filter(filters)) => {
             let radius = foreground_blur_radius(filters)?;
@@ -725,46 +640,52 @@ pub(super) fn parse(
         }
         (PaintField::Border(i), RowValue::Enum("currentcolor")) => Some(PaintOp::border_current(i)),
         (field, RowValue::ColorValue(colour)) => {
-            if let ColorValue::Role(role) = colour {
-                if allow_roles && matches!(field, PaintField::Background | PaintField::Border(_)) {
-                    return Some(PaintOp::role(field, role + 1));
+            let supports_roles = matches!(field, PaintField::Background | PaintField::Border(_));
+            let colour = match colour {
+                ColorValue::Platform(pid) if !allow_roles || !supports_roles => {
+                    exact_kernel_style::style::roles::platform(pid)?.fallback
                 }
-                if !matches!(field, PaintField::Background | PaintField::Border(_)) {
-                    return None;
-                }
-                let pair = super::resolve_role_pair(p, role)?;
-                return match field {
-                    PaintField::Background => Some(PaintOp::background(pair)),
-                    PaintField::Border(i) => Some(PaintOp::border(i, pair)),
-                    _ => None,
-                };
-            }
-            if let ColorValue::Platform(pid) = colour {
-                if allow_roles || !matches!(field, PaintField::Background | PaintField::Border(_)) {
-                    return None;
-                }
-                let pair = match exact_kernel_style::style::roles::platform(pid)?.fallback {
-                    ColorValue::Fixed(c) => [c.0; 2],
-                    ColorValue::LightDark(a, b) => [a.0, b.0],
-                    _ => return None,
-                };
-                return match field {
-                    PaintField::Background => Some(PaintOp::background(pair)),
-                    PaintField::Border(i) => Some(PaintOp::border(i, pair)),
-                    _ => None,
-                };
-            }
+                ColorValue::Wide(_) => colour.fallback(),
+                other => other,
+            };
             let pair = match colour {
+                ColorValue::Role(role) if allow_roles && supports_roles => {
+                    return Some(PaintOp::role(field, role + 1))
+                }
+                ColorValue::Role(role) => {
+                    let pair = super::resolve_role_pair(p, role)?;
+                    if supports_roles
+                        && exact_kernel_style::style::roles::follows_accent(role, false)
+                        && presents(p)
+                    {
+                        return match field {
+                            PaintField::Background => Some(PaintOp::accent_background(pair)),
+                            PaintField::Border(i) => Some(PaintOp::accent_border(i, pair)),
+                            _ => None,
+                        };
+                    }
+                    pair
+                }
                 ColorValue::Fixed(c) => [c.0; 2],
                 ColorValue::LightDark(a, b) => [a.0, b.0],
                 _ => return None,
             };
             match field {
                 PaintField::Background => Some(PaintOp::background(pair)),
+                PaintField::PressBackgroundColor => Some(PaintOp::press_background_color(pair)),
                 PaintField::Border(i) => Some(PaintOp::border(i, pair)),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+fn presents(p: &Plan) -> bool {
+    use exact_plan::RoutePresentation::{ModalOnCompact, Sheet};
+    exact_core_plan::dialog_commands_required(p)
+        || exact_core_plan::needs_dialogs(p)
+        || p.routes
+            .iter()
+            .any(|r| matches!(r.presentation, Sheet | ModalOnCompact))
 }

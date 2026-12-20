@@ -2,6 +2,7 @@ use exact_engine_api::*;
 use exact_model::{Answer, Completion, State};
 use exact_plan::Value;
 use exact_scene::{Snapshot, Text};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// The capabilities used after fixture construction.
@@ -65,7 +66,7 @@ impl<E: Boundary> Host<E> {
             turn: 0,
             effects: Effects::default(),
         };
-        host.present();
+        host.present(false);
         host
     }
 
@@ -82,11 +83,11 @@ impl<E: Boundary> Host<E> {
     }
 
     pub(crate) fn action(&mut self, action: u16, refuse: bool, second: bool) -> Option<Verdict> {
-        let id = match (action, refuse, second) {
-            (0, false, false) => "Ask".into(),
-            (0, false, true) => "Ask again".into(),
-            (0, true, true) => "ask-again-refusing".into(),
-            _ => format!("a{action}-{refuse}"),
+        let id: Cow<'static, str> = match (action, refuse, second) {
+            (0, false, false) => Cow::Borrowed("Ask"),
+            (0, false, true) => Cow::Borrowed("Ask again"),
+            (0, true, true) => Cow::Borrowed("ask-again-refusing"),
+            _ => Cow::Owned(format!("a{action}-{refuse}")),
         };
         self.post(&id, None)
     }
@@ -105,13 +106,13 @@ impl<E: Boundary> Host<E> {
         if verdict == Verdict::Accepted {
             self.activity = activity;
         }
-        self.present();
+        self.present(false);
         verdict
     }
 
     pub(crate) fn run(&mut self) -> Verdict {
         let verdict = self.engine.run();
-        self.present();
+        self.present(false);
         verdict
     }
 
@@ -119,7 +120,7 @@ impl<E: Boundary> Host<E> {
         self.engine.sync(Question::Find {
             test_id: "ask".into(),
         })?;
-        Ok(self.present())
+        Ok(self.present(true))
     }
 
     #[cfg(test)]
@@ -200,14 +201,21 @@ impl<E: Boundary> Host<E> {
                 ]);
                 let reply = Reply::Called(Ok(answer.to_bytes()));
                 let verdict = self.engine.deliver(&call.capability, reply);
-                self.present();
+                self.present(false);
                 verdict
             }
             Work::Clock { arm, .. } => {
                 let mut captured = *arm;
                 if self.activity == SessionActivity::Running && current && self.holds_timer(work) {
+                    const IDS: [&str; 4] = [
+                        "timer-false-false",
+                        "timer-false-true",
+                        "timer-true-false",
+                        "timer-true-true",
+                    ];
+                    let id = IDS[usize::from(failed) * 2 + usize::from(refuse)];
                     let posted = self
-                        .post(&format!("timer-{failed}-{refuse}"), Some(value.to_string()))
+                        .post(id, Some(value.to_string()))
                         .expect("authored payload control");
                     let configured = self.run_if_posted(posted);
                     if configured != Verdict::Accepted {
@@ -223,43 +231,55 @@ impl<E: Boundary> Host<E> {
     }
 
     pub(crate) fn state(&self) -> State {
-        let values = self.content.split('/').take(3).map(|text| {
-            let value: f64 = text.parse().expect("fixture renders numeric slots");
-            assert!(value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value));
-            value as i64
-        });
-        (0..).zip(values).collect()
+        (0..)
+            .zip(
+                self.content
+                    .split('/')
+                    .take(3)
+                    .map(|t| parse_slot(t).expect("fixture renders numeric slots")),
+            )
+            .collect()
     }
 
-    fn present(&mut self) -> Vec<TurnOutcome> {
+    fn present(&mut self, collect: bool) -> Vec<TurnOutcome> {
         let turns = self.engine.turns(self.turn);
         self.turn += turns.len() as u64;
-        let mut outcomes = Vec::with_capacity(turns.len());
-        let mut slots = self
-            .content
-            .is_empty()
-            .then(State::new)
-            .unwrap_or_else(|| self.state());
-        for turn in turns {
-            let before = slots.clone();
-            let mut slot_writes = Vec::new();
-            for write in turn.writes {
-                if let Some(Ok(key)) = write.slot.strip_prefix('p').map(str::parse::<u16>)
-                    && let Ok(value) = write.value.parse::<f64>()
-                    && value.fract() == 0.0
-                    && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value)
-                {
-                    slot_writes.push((key, value as i64));
-                    slots.insert(key, value as i64);
+        let mut outcomes = Vec::with_capacity(if collect { turns.len() } else { 0 });
+        if !turns.is_empty() {
+            let mut slots = [None; 3];
+            if !self.content.is_empty() {
+                for (dst, text) in slots.iter_mut().zip(self.content.split('/').take(3)) {
+                    *dst = Some(parse_slot(text).expect("fixture renders numeric slots"));
                 }
-                let writes = &mut self.effects.writes;
-                writes.entry(write.slot).or_default().push(write.value);
             }
-            self.effects.changes += u64::from(slots != before);
-            outcomes.push(TurnOutcome {
-                verdict: turn.verdict,
-                writes: slot_writes,
-            });
+            for turn in turns {
+                let before = slots;
+                let mut slot_writes = Vec::new();
+                for write in turn.writes {
+                    if let Some(Ok(key)) = write.slot.strip_prefix('p').map(str::parse::<u16>)
+                        && let Some(value) = parse_slot(&write.value)
+                    {
+                        if collect {
+                            slot_writes.push((key, value));
+                        }
+                        if let Some(slot) = slots.get_mut(usize::from(key)) {
+                            *slot = Some(value);
+                        }
+                    }
+                    self.effects
+                        .writes
+                        .entry(write.slot)
+                        .or_default()
+                        .push(write.value);
+                }
+                self.effects.changes += u64::from(slots != before);
+                if collect {
+                    outcomes.push(TurnOutcome {
+                        verdict: turn.verdict,
+                        writes: slot_writes,
+                    });
+                }
+            }
         }
         if let Some(revision) = self.engine.take_revision().expect("take fixture revision") {
             let header = revision.header;
@@ -284,4 +304,10 @@ impl<E: Boundary> Host<E> {
         }
         outcomes
     }
+}
+
+fn parse_slot(text: &str) -> Option<i64> {
+    let value: f64 = text.parse().ok()?;
+    (value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value))
+        .then_some(value as i64)
 }

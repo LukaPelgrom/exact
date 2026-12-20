@@ -472,7 +472,7 @@ fn seeded_tracking_that_ignores_a_plain_frames_record_is_refused() {
 /// two passes each; and over the second's detach and the first's frames after it.
 /// Last, the sets still live.
 #[cfg(debug_assertions)]
-fn geometry_user_work(fault: Option<RenderFault>, frames: u64) -> ([(u64, u64); 3], u64) {
+fn geometry_user_work(seed: fn(&mut Renderer), frames: u64) -> ([(u64, u64); 3], u64) {
     let mut sim = Sim::new::<Views>(true, 1, Identity::default()).unwrap();
     let (mut a, mut b) = (view_of(0, 64, 64), view_of(1, 64, 64));
     let mut r = Renderer::new(Capabilities::default(), 1, 1);
@@ -484,7 +484,6 @@ fn geometry_user_work(fault: Option<RenderFault>, frames: u64) -> ([(u64, u64); 
         poses: None,
         pass: "color",
     });
-    inject(&mut r, fault);
     let work = |r: &Renderer| {
         let counters = r.counters();
         (
@@ -498,6 +497,7 @@ fn geometry_user_work(fault: Option<RenderFault>, frames: u64) -> ([(u64, u64); 
     };
     advance(&mut r, &mut sim, &mut [&mut a], 0);
     let start = work(&r);
+    seed(&mut r);
     for _ in 0..frames {
         r.frame(&sim, &a, 1.0, target(0, 1));
     }
@@ -528,10 +528,10 @@ fn geometry_user_work(fault: Option<RenderFault>, frames: u64) -> ([(u64, u64); 
 /// operations, whatever the frames, and compare at most one membership per
 /// distinct geometry per frame, old and new. A detach leaves no set behind.
 #[cfg(debug_assertions)]
-fn geometry_user_law(fault: Option<RenderFault>) -> Check {
+fn geometry_user_law(seed: fn(&mut Renderer)) -> Check {
     for frames in [8, 64] {
         let start = std::time::Instant::now();
-        let ([one, two, after], sets) = geometry_user_work(fault, frames);
+        let ([one, two, after], sets) = geometry_user_work(seed, frames);
         eprintln!(
             "{frames} frames: one view {one:?}, two views {two:?}, after a detach {after:?} \
              (set operations, visits), {sets} sets live, {:?}",
@@ -561,14 +561,14 @@ fn geometry_user_law(fault: Option<RenderFault>) -> Check {
 #[cfg(debug_assertions)]
 #[test]
 fn a_geometry_one_view_draws_keeps_no_users_and_two_views_keep_them_once() {
-    geometry_user_law(None).unwrap();
+    geometry_user_law(|_| {}).unwrap();
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn seeded_a_single_view_tracking_geometry_users_is_refused() {
     refused(
-        geometry_user_law(Some(RenderFault::GeometryUserSet)),
+        geometry_user_law(Renderer::track_view_geometry),
         "one view made",
     );
 }
@@ -577,7 +577,7 @@ fn seeded_a_single_view_tracking_geometry_users_is_refused() {
 #[test]
 fn seeded_geometry_users_rebuilt_each_frame_are_refused() {
     refused(
-        geometry_user_law(Some(RenderFault::GeometryUsersRebuilt)),
+        geometry_user_law(|r| r.inject(RenderFault::GeometryUsersRebuilt)),
         "two views made",
     );
 }
@@ -586,7 +586,7 @@ fn seeded_geometry_users_rebuilt_each_frame_are_refused() {
 #[test]
 fn seeded_a_set_left_with_one_user_is_refused() {
     refused(
-        geometry_user_law(Some(RenderFault::GeometryUserSetKept)),
+        geometry_user_law(|r| r.inject(RenderFault::GeometryUserSetKept)),
         "outlived the detach",
     );
 }

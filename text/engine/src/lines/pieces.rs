@@ -31,6 +31,7 @@ struct Run {
     style: usize,
 }
 
+#[derive(Default)]
 struct Piece {
     box_index: usize,
     first: usize,
@@ -68,6 +69,7 @@ impl Piece {
 
 #[derive(Default)]
 pub(super) struct Pieces {
+    keys: [usize; 8],
     indices: HashMap<usize, usize>,
     members: Vec<Piece>,
     /// Where the next published rectangle comes from: a piece and, for a
@@ -76,6 +78,25 @@ pub(super) struct Pieces {
 }
 
 impl Pieces {
+    fn find(&self, index: usize) -> Option<usize> {
+        if self.indices.is_empty() {
+            self.keys[..self.members.len()]
+                .iter()
+                .position(|&k| k == index)
+        } else {
+            self.indices.get(&index).copied()
+        }
+    }
+
+    fn piece(&self, index: usize) -> &Piece {
+        &self.members[self.find(index).unwrap()]
+    }
+
+    fn piece_mut(&mut self, index: usize) -> &mut Piece {
+        let i = self.find(index).unwrap();
+        &mut self.members[i]
+    }
+
     pub(super) fn retire(&mut self, arena: &exact_layout::FragmentArena) {
         arena.retire_list(core::mem::take(&mut self.members));
     }
@@ -93,7 +114,7 @@ impl Pieces {
         // A space trimmed from a whole box leaves its empty rectangle.
         let only_space = bx.cells.len() == 1 && p.settings.applies(PlaceRule::CollapsedBox);
         let removed = !has_content && p.flow.cells[cell].ch() == ' ' && !only_space;
-        if let Some(&i) = self.indices.get(&index) {
+        if let Some(i) = self.find(index) {
             let piece = &mut self.members[i];
             piece.removed &= removed;
             if has_content {
@@ -121,7 +142,16 @@ impl Pieces {
                 InlineEdge::default()
             }
         });
-        self.indices.insert(index, self.members.len());
+        let pos = self.members.len();
+        if let Some(key) = self.keys.get_mut(pos) {
+            *key = index;
+        } else {
+            if pos == self.keys.len() {
+                self.indices
+                    .extend(self.keys.iter().copied().enumerate().map(|(i, k)| (k, i)));
+            }
+            self.indices.insert(index, pos);
+        }
         self.members.push(Piece {
             box_index: index,
             first: cell,
@@ -130,15 +160,8 @@ impl Pieces {
             removed,
             present,
             edges,
-            left: 0.,
-            right: 0.,
-            baseline: LayoutUnit::ZERO,
-            fragments: Vec::new(),
-            fragment: None,
-            next_visual: 0,
-            runs: Vec::new(),
-            descendant_fragments: HashSet::new(),
             last_visual: usize::MAX,
+            ..Piece::default()
         });
     }
 
@@ -150,7 +173,7 @@ impl Pieces {
     /// Whether the cell sets the box's piece baseline: one alignment lookup
     /// a piece.
     pub(super) fn sets_baseline(&self, index: usize, cell: usize) -> bool {
-        self.members[self.indices[&index]].first == cell
+        self.piece(index).first == cell
     }
 
     /// A descendant's margin lies inside its ancestor's piece.
@@ -161,7 +184,7 @@ impl Pieces {
         baseline: Option<LayoutUnit>,
         interval: &mut [f64; 2],
     ) {
-        let piece = &mut self.members[self.indices[&index]];
+        let piece = self.piece_mut(index);
         if piece.first == cell {
             piece.left = interval[0] - piece.edges[0].decoration.to_f64();
             piece.baseline = baseline.unwrap_or_default();
@@ -183,19 +206,17 @@ impl Pieces {
         [before, after]: [bool; 2],
         interval: [f64; 2],
     ) {
-        let piece = &mut self.members[self.indices[&index]];
-        let [left, right] = [
-            if cell == piece.first {
-                piece.left
-            } else {
-                interval[0]
-            },
-            if cell == piece.last {
-                piece.right
-            } else {
-                interval[1]
-            },
-        ];
+        let piece = self.piece_mut(index);
+        let left = if cell == piece.first {
+            piece.left
+        } else {
+            interval[0]
+        };
+        let right = if cell == piece.last {
+            piece.right
+        } else {
+            interval[1]
+        };
         if visual == piece.next_visual && !before {
             piece.fragment.as_mut().unwrap()[1] = right;
         } else if let Some(previous) = piece.fragment.replace([left, right]) {
@@ -205,7 +226,7 @@ impl Pieces {
     }
 
     pub(super) fn descendant(&self, index: usize) -> Leaf {
-        Leaf::Box(index, self.members[self.indices[&index]].fragments.len())
+        Leaf::Box(index, self.piece(index).fragments.len())
     }
 
     /// One cell of a culled box, at visual position `visual`: it extends
@@ -224,7 +245,7 @@ impl Pieces {
         baseline: LayoutUnit,
         style: usize,
     ) {
-        let piece = &mut self.members[self.indices[&index]];
+        let piece = self.piece_mut(index);
         let adjacent = piece.last_visual.wrapping_add(1) == visual;
         piece.last_visual = visual;
         let Some(leaf) = leaf else { return };
@@ -277,26 +298,22 @@ impl Pieces {
         atomics: &[PlacedAtomic],
     ) -> Option<PlacedInline> {
         let (i, run) = self.cursor;
-        if run == 0 && i < self.members.len() {
+        if run == 0 && self.members.get(i)?.runs.len() > 1 {
             // Visit source text and child boxes in order. Each contributes its
             // own visual fragments from left to right.
-            let left = |r: &Run, members: &[Piece], indices: &HashMap<usize, usize>| match r.leaf {
-                Leaf::Box(k, part) => members[indices[&k]].interval(part)[0],
+            let mut runs = core::mem::take(&mut self.members[i].runs);
+            let left = |r: &Run| match r.leaf {
+                Leaf::Box(k, part) => self.piece(k).interval(part)[0],
                 _ => r.left,
             };
-            let mut runs = core::mem::take(&mut self.members[i].runs);
             runs.sort_by(|a, b| {
                 let item = |r: &Run| match r.leaf {
                     Leaf::Box(k, _) => boxes[k].cells.start,
                     _ => r.item,
                 };
-                item(a).cmp(&item(b)).then_with(|| {
-                    left(a, &self.members, &self.indices).total_cmp(&left(
-                        b,
-                        &self.members,
-                        &self.indices,
-                    ))
-                })
+                item(a)
+                    .cmp(&item(b))
+                    .then_with(|| left(a).total_cmp(&left(b)))
             });
             self.members[i].runs = runs;
         }
@@ -342,7 +359,7 @@ impl Pieces {
                 ..text(boxes[piece.box_index].style)
             },
             Leaf::Box(k, part) => {
-                let child = self.own(boxes, &self.members[self.indices[&k]], part);
+                let child = self.own(boxes, self.piece(k), part);
                 PlacedInline {
                     node,
                     extent_of: Some(child.node),

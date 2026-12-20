@@ -1,18 +1,18 @@
 use super::{
     change::Body,
-    run::{end, Held, Rows},
+    run::{end, Held, KeyBytes, Rows},
     Lease,
 };
 use crate::{
     coverage::{at_encoded, cut_prefix, split_version, SpanKeys},
     storage::{
-        decode_cut, marker, order_prefix, primary_from_position, primary_key, read_row,
-        visit_order, PrimaryRecord,
+        decode_cut, marker, order_bytes, primary_from_position, primary_key, range, read_row,
+        span_range, visit_order, PrimaryRecord,
     },
     store_refusal, Engine,
 };
 use exact_collection_api::*;
-use exact_store_api::{Bound, Range, Store};
+use exact_store_api::{Bound, Store};
 use std::sync::Arc;
 
 pub(super) struct Reader<'a, 'schema, S> {
@@ -25,12 +25,12 @@ pub(super) struct Reader<'a, 'schema, S> {
 }
 
 pub(super) struct Side {
-    pub positions: Vec<(Vec<u8>, u64)>,
+    pub positions: Vec<(KeyBytes, u64)>,
     pub stop: Option<Edge>,
     pub target: Option<usize>,
 }
 
-type LocatedRow = (Vec<u8>, Arc<Held>);
+type LocatedRow = (KeyBytes, Arc<Held>);
 
 impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
     pub fn new(engine: &'a Engine<'schema, S>, demand: &'a Demand) -> Result<Self, Refusal> {
@@ -68,11 +68,9 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
         if !record.position.order.starts_with(self.prefix) || record.identity != at.identity {
             return Ok(None);
         }
-        let position = self.position(&record.position)?;
-        Ok(Some((
-            position,
-            Arc::new(Held::new(key, record, &mut Vec::new())?),
-        )))
+        let position = Arc::from(self.position(&record.position)?.as_slice());
+        let row = Held::new(Arc::from(key.as_slice()), &position, record)?;
+        Ok(Some((position, Arc::new(row))))
     }
 
     pub fn position(&self, position: &Position) -> Result<Vec<u8>, Refusal> {
@@ -89,6 +87,7 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             &self.keys.lo
         };
         let mut stop = Some(end(forward));
+        let family_len = ORDER_KEY_OVERHEAD + self.keys.prefix.len();
         while &at != boundary {
             let cover = at_encoded(
                 &self.engine.store,
@@ -104,22 +103,14 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             }
             let next = self.next_cut(&at, boundary, forward)?;
             let (lo, hi) = if forward { (&at, &next) } else { (&next, &at) };
-            let family = order_prefix(self.collection.id, &self.keys.prefix, cover.generation);
-            let lo = [family.as_slice(), lo].concat();
-            let hi = [family.as_slice(), hi].concat();
-            visit_order(
-                &self.engine.store,
-                Range {
-                    lo: Bound::Included(&lo),
-                    hi: Bound::Excluded(&hi),
-                    reverse: !forward,
-                    limit: limit - positions.len(),
-                },
-                |key| {
-                    positions.push((key[family.len()..].to_vec(), cover.generation));
-                    Ok(())
-                },
-            )?;
+            let [lo_key, hi_key] = [lo, hi].map(|cut| {
+                order_bytes(self.collection.id, &self.keys.prefix, cover.generation, cut)
+            });
+            let r = span_range(&lo_key, &hi_key, limit - positions.len(), !forward);
+            visit_order(&self.engine.store, r, |key| {
+                positions.push((Arc::from(&key[family_len..]), cover.generation));
+                Ok(())
+            })?;
             if positions.len() == limit {
                 stop = None;
                 break;
@@ -154,26 +145,23 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
                 }
             }
         }
-        let (lo, hi) = if forward {
-            (at, next.as_slice())
+        let (lo, hi, tail) = if forward {
+            (at, next.as_slice(), &u64::MAX.to_be_bytes()[..])
         } else {
-            (next.as_slice(), at)
+            (next.as_slice(), at, &[][..])
         };
-        let mut lo = [self.cut_family.as_slice(), lo].concat();
-        if forward {
-            lo.extend(u64::MAX.to_be_bytes());
-        }
-        let hi = [self.cut_family.as_slice(), hi].concat();
+        let lo_key = [self.cut_family.as_slice(), lo, tail].concat();
+        let hi_key = [self.cut_family.as_slice(), hi].concat();
         let mut point = Ok(None);
         self.engine
             .store
             .range(
-                Range {
-                    lo: Bound::Excluded(&lo),
-                    hi: Bound::Excluded(&hi),
-                    reverse: !forward,
-                    limit: 1,
-                },
+                range(
+                    Bound::Excluded(&lo_key),
+                    Bound::Excluded(&hi_key),
+                    1,
+                    !forward,
+                ),
                 &mut |key, _| {
                     point = split_version(&key[self.cut_family.len()..])
                         .map(|(cut, _)| Some(cut.to_vec()));
@@ -187,12 +175,13 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
     fn gap(&self, at: &[u8], forward: bool) -> Result<Edge, Refusal> {
         let tickets = self.engine.tickets.borrow();
         let loading = tickets.covers(self.collection.id, &self.keys.prefix, at, forward);
+        let state = if loading {
+            EdgeState::Loading
+        } else {
+            EdgeState::Hole
+        };
         Ok(Edge {
-            state: if loading {
-                EdgeState::Loading
-            } else {
-                EdgeState::Hole
-            },
+            state,
             cut: decode_cut(self.collection, self.prefix, at)?,
         })
     }
@@ -203,13 +192,13 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             return Ok(held);
         }
         for (key, _) in lease.points.iter() {
-            if let Some(position) = lease.view.keys.get(key) {
-                held.remove(position);
+            if let Some(row) = lease.view.keys.get(key.as_slice()) {
+                held.remove(&*row.position);
             }
         }
         // Each point's completion is computed once; a row that needs a field read is gathered.
         let mut missing = Vec::new();
-        let mut ready = Vec::new();
+        let mut ready = Vec::with_capacity(lease.points.len());
         for (key, point) in lease.points.iter() {
             let record = match &point.body {
                 Body::Ready(bytes, fields) => self.complete(lease, key, bytes, fields)?,
@@ -223,7 +212,6 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
         let mut fetched = self.read_rows(&missing)?.into_iter();
         let low = self.cut(&lease.view.low.cut)?;
         let high = self.cut(&lease.view.high.cut)?;
-        let mut buffer = Vec::new();
         for ((key, point), ready) in lease.points.iter().zip(ready) {
             if matches!(point.body, Body::Deleted) {
                 continue;
@@ -237,10 +225,9 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             if record.position.order.starts_with(self.prefix) {
                 let position = self.position(&record.position)?;
                 if low < position && position < high {
-                    held.insert(
-                        position,
-                        Arc::new(Held::new(key.clone(), record, &mut buffer)?),
-                    );
+                    let position = Arc::from(position.as_slice());
+                    let row = Held::new(Arc::from(key.as_slice()), &position, record)?;
+                    held.insert(position, Arc::new(row));
                 }
             }
         }
@@ -256,17 +243,16 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
         bytes: &[u8],
         fields: &[Option<Vec<u8>>],
     ) -> Result<Option<PrimaryRecord>, Refusal> {
-        let mut record = PrimaryRecord::decode(bytes, marker(self.collection))
-            .map_err(|_| Refusal::DamagedStore)?;
-        let Some(mark) = marker(self.collection) else {
+        let mark = marker(self.collection);
+        let mut record = PrimaryRecord::decode(bytes, mark).map_err(|_| Refusal::DamagedStore)?;
+        let Some(mark) = mark else {
             return Ok(Some(record));
         };
         let held = lease
             .view
             .keys
             .get(key)
-            .map(|position| &lease.view.rows[position]);
-        let held = held.map(|held| (&held.value.row, &held.apart[..]));
+            .map(|row| (&row.value.row, &row.apart[..]));
         match (mark.complete)(
             self.collection,
             &mut record.body,
@@ -274,11 +260,10 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             fields,
             held,
         ) {
-            None => return Err(Refusal::DamagedStore),
-            Some(false) => return Ok(None),
-            Some(true) => {}
+            None => Err(Refusal::DamagedStore),
+            Some(false) => Ok(None),
+            Some(true) => Ok(Some(record)),
         }
-        Ok(Some(record))
     }
 
     /// Whole rows in one `get_many`, in `row_keys` order: today's key list with no field apart.
@@ -303,35 +288,35 @@ impl<'a, 'schema, S: Store> Reader<'a, 'schema, S> {
             .map_err(|_| Refusal::WrongKey)
     }
 
-    pub fn gather(
+    pub fn gather<'b>(
         &self,
-        staged: impl Iterator<Item = (Vec<u8>, u64)>,
+        staged: impl Iterator<Item = &'b (KeyBytes, u64)>,
         mut rows: Rows,
     ) -> Result<Rows, Refusal> {
         let mut missing = Vec::new();
         for (position, generation) in staged {
             if rows
-                .get(&position)
-                .is_some_and(|row| row.generation == generation)
+                .get(&**position)
+                .is_some_and(|row| row.generation == *generation)
             {
                 continue;
             }
-            let key = primary_from_position(self.collection, &position)?;
-            missing.push((position, generation, key));
+            let key = primary_from_position(self.collection, position)?;
+            missing.push((position, *generation, key));
         }
         if missing.is_empty() {
             return Ok(rows);
         }
         let keys: Vec<_> = missing.iter().map(|(_, _, key)| key.as_slice()).collect();
         let mut values = self.read_rows(&keys)?.into_iter();
-        let mut buffer = Vec::new();
         for (position, generation, key) in missing {
             let record =
                 read_row(self.collection, &key, &mut values)?.ok_or(Refusal::DamagedStore)?;
-            if record.generation != generation || self.position(&record.position)? != position {
+            if record.generation != generation || self.position(&record.position)? != **position {
                 return Err(Refusal::DamagedStore);
             }
-            rows.insert(position, Arc::new(Held::new(key, record, &mut buffer)?));
+            let row = Held::new(Arc::from(key.as_slice()), position, record)?;
+            rows.insert(position.clone(), Arc::new(row));
         }
         Ok(rows)
     }

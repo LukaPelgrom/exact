@@ -18,13 +18,14 @@ fn before(op: Opcode) -> &'static [u8] {
         | PendingMutation | FailedResource | NativeProps | LoadIndex | Filter | FailureResource
         | FailedMutation | FailureMutation | CurrentResource | HasMoreResource | CappedResource
         | PendingMoreResource | FailedMoreResource | FailureMoreResource | MoreResource
-        | RetryResource => &[],
+        | RetryResource | CallActionProp => &[],
     }
 }
 
 fn table(p: &Plan, operand: Operand) -> Option<usize> {
     Some(match operand {
         Operand::Str => p.strings.len(),
+        Operand::Idx("actions") => p.actions.len(),
         Operand::Idx("slots") => p.slots.len(),
         Operand::Idx("derives") => p.derives.len(),
         Operand::Idx("types") => p.types.len(),
@@ -123,7 +124,7 @@ fn every_table_operand_traps_as_malformed_at_its_position() {
     let (failures, trapped) = failures(lower);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // Three invalid values per indexed operand.
-    assert_eq!(trapped, 24 * 3);
+    assert_eq!(trapped, 25 * 3);
 }
 
 /// The accessor this check replaced indexed the strings table directly.

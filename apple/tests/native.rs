@@ -144,3 +144,124 @@ fn a_switch_presents_on_uikit_and_a_toggle_reaches_its_change_handler() {
     held.apply(&next).unwrap();
     assert!(checked(&held));
 }
+
+// The UIKit boundary reports the fitted frame in points before the session opens.
+#[cfg(exact_switch_control)]
+#[no_mangle]
+extern "C" fn exact_uikit_switch_metrics(out: &mut Metrics) {
+    out.width = 51.;
+    out.height = 31.;
+}
+
+#[test]
+fn switch_first_layout_reserves_the_fitted_frame_before_flex_distribution() {
+    let plan = contract::compile(
+        r#"component Sample:
+  view:
+    column padding=24 gap=16:
+      row padding="20px 16px" gap=12 align-items="flex-start":
+        column flex=1:
+          text "16px inset"
+        input type="checkbox" switch aria-label="Switch"
+      row padding="20px 16px" gap=12 align-items="flex-start":
+        column flex=1:
+          text "16px inset, explicit width"
+        input type="checkbox" switch width=63 aria-label="Control"
+"#,
+    )
+    .unwrap();
+    let mut session =
+        Session::boot::<true>(&plan.encode(), 1, 390., 844., 17., Box::new(Measure)).unwrap();
+    let first = session.engine().unwrap().take_revision().unwrap().unwrap();
+    first.presentable(exact_scene::Host::Uikit).unwrap();
+    let mut scene = exact_scene::Snapshot::default();
+    scene.apply(&first).unwrap();
+    let (width, height) = if cfg!(exact_switch_control) {
+        (51., 31.)
+    } else {
+        (38., 22.)
+    };
+    let rows = &scene.item(scene.roots()[0]).unwrap().children;
+    assert_eq!(rows.len(), 2);
+    for (&id, expected) in rows.iter().zip([width, 63.]) {
+        let row = scene.item(id).unwrap();
+        let label = scene.item(row.children[0]).unwrap().node;
+        let control = scene.item(row.children[1]).unwrap().node;
+        assert_eq!(control.kind, exact_scene::Kind::Switch as u32);
+        assert_eq!((control.width, control.height), (expected, height));
+        assert_eq!(row.node.width - control.x - control.width, 16.);
+        assert_eq!(control.x - label.x - label.width, 12.);
+        assert_eq!((control.y, row.node.height), (20., height + 40.));
+    }
+}
+
+#[cfg(exact_apple_markdown)]
+#[test]
+fn markdown_label_publishes_the_lines_and_faces_measured_for_uikit() {
+    use exact_apple_session::{
+        exact_snapshot_apply, exact_snapshot_side_text, exact_snapshot_text, Held,
+    };
+    use exact_scene::{Revision, Table};
+    const TEXT: &str = "bold and code\n\n• item one\n• item two";
+    struct Label;
+    impl exact_engine_api::StyledPlatform for Label {
+        fn measure(&self, request: &exact_scene::text::Measurement<'_>) -> Metrics {
+            let text: String = request.runs.iter().map(|run| run.text.as_ref()).collect();
+            assert_eq!(text, TEXT);
+            assert_eq!(
+                request.paragraph.white_space,
+                exact_schema::WhiteSpace::PreWrap
+            );
+            let face = |word: &str| {
+                request
+                    .runs
+                    .iter()
+                    .find(|r| r.text == word)
+                    .unwrap_or_else(|| panic!("missing separate run for {word}"))
+                    .style
+            };
+            assert_eq!(face("bold").font_weight, 700);
+            assert_eq!(face("code").font_family, 6);
+            Metrics::new(150., 80., 16.)
+        }
+    }
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column padding=40 padding-top=120:
+      text "**bold** and `code`\n- item one\n- item two" markup="markdown"
+"#,
+    )
+    .unwrap();
+    let mut session =
+        Session::boot_styled::<true>(&plan.encode(), 1, 390., 844., 17., Box::new(Label)).unwrap();
+    let revision = session.take().unwrap();
+    let node = revision
+        .nodes
+        .iter()
+        .find(|n| n.kind == exact_scene::Kind::Text as u32)
+        .unwrap();
+    assert_eq!(node.height, 80.);
+    let mut held = Held::default();
+    let raw = std::ptr::from_mut(&mut held).cast();
+    unsafe {
+        assert!(exact_snapshot_apply(
+            raw,
+            (&revision as *const Revision).cast()
+        ));
+        let mut count = 0;
+        let displayed = exact_snapshot_text(raw, node.node, &mut count);
+        assert!(!displayed.is_null());
+        assert_eq!(
+            std::slice::from_raw_parts(displayed, count),
+            TEXT.as_bytes()
+        );
+        let wire = exact_snapshot_side_text(
+            raw,
+            Table::MarkdownRuns as u32,
+            node.node.into(),
+            &mut count,
+        );
+        assert!(!wire.is_null() && count > 0);
+    }
+}

@@ -26,6 +26,7 @@ budget_ms = 1500
 measured_ms = 716
 # Processor readings_ms = [716, 598, 599, 603, 597]
 package = "exact-markdown"
+paths = ["layout/api/tests/support/allocations.rs"]
 warm_wall_seconds = 0.694
 warm_check = "cargo test -p exact-markdown --no-fail-fast"
 warm_exit_status = 0

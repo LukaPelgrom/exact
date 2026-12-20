@@ -1,0 +1,46 @@
+type Auth = { ok: bool }
+source sessionCheck() -> Auth:
+  url "https://session.example/check"
+routes nav pending=Waiting:
+  home "/" Home:
+    detail "/detail" Detail:
+      when allowed else redirect login
+  login "/login" Login
+  notfound NotFound
+component App:
+  resource auth = sessionCheck() as shape Auth else empty()
+  state blocked = false
+  derive allowed = auth.ok && !blocked
+  action signOut:
+    nav = reset(nav, "/detail")
+  action visit:
+    nav = push(nav, "/detail")
+  action leave:
+    nav = push(nav, "/detail")
+    blocked = true
+  view:
+    main navigationKey=`${top(nav).id}`:
+      input blur=signOut aria-label="Sign out" testId="sign-out"
+      button press=visit testId="visit":
+        text "Visit"
+      button press=leave testId="leave":
+        text "Leave"
+      text `${allowed}` testId="allowed"
+      outlet
+component Waiting:
+  view:
+    text "Waiting" testId="waiting"
+component Home:
+  view:
+    text "Home" testId="home"
+component Detail:
+  view:
+    text "Detail" testId="detail"
+component Login:
+  view:
+    text "Login" testId="login"
+component NotFound:
+  props:
+    url: string
+  view:
+    text url

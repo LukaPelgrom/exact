@@ -123,26 +123,36 @@ impl Half {
 
     /// The 8-bit sRGB clip, as a fallback.
     pub fn clip(self) -> String {
+        hex(self.clipped())
+    }
+
+    pub(crate) fn clipped(self) -> Rgba8 {
         match self {
-            Half::Legacy(c, _) => hex(c),
-            // Of the colour the kernel reads back, which clamps what an
-            // unclamped relative colour carries (a negative chroma).
+            Half::Legacy(c, _) => c,
+            // Reading CSS back clamps a relative colour's negative chroma.
             Half::Wide(w) => match exact_color::parse(&w.css()) {
-                Some(Parsed::Wide(read)) => hex(read.srgb8()),
-                _ => hex(w.srgb8()),
+                Some(Parsed::Wide(read)) => read.srgb8(),
+                _ => w.srgb8(),
             },
         }
     }
 }
 
 fn hex(c: Rgba8) -> String {
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        c.r,
-        c.g,
-        c.b,
-        (c.a * 255.0).round() as u8
-    )
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let a = (c.a * 255.0).round() as u8;
+    let buf = [
+        b'#',
+        HEX[(c.r >> 4) as usize],
+        HEX[(c.r & 0x0f) as usize],
+        HEX[(c.g >> 4) as usize],
+        HEX[(c.g & 0x0f) as usize],
+        HEX[(c.b >> 4) as usize],
+        HEX[(c.b & 0x0f) as usize],
+        HEX[(a >> 4) as usize],
+        HEX[(a & 0x0f) as usize],
+    ];
+    String::from_utf8(buf.to_vec()).expect("ASCII hex")
 }
 
 impl Folded {
@@ -178,28 +188,46 @@ pub(crate) fn per_side(
     what: &str,
     mut f: impl FnMut(&[Half]) -> Result<Half, FoldError>,
 ) -> Result<Folded, FoldError> {
-    let mut sides = [Vec::new(), Vec::new()];
-    for (dark, side) in sides.iter_mut().enumerate() {
-        for input in inputs {
-            match input.side(dark == 1) {
-                Ok(h) => side.push(h),
-                Err(host) => {
-                    return fail(
-                        "forma-residual",
-                        format!(
-                            "`{what}` over the host value `{}` does not fold at build, and a device evaluates none until LLP 1095 D10's mixes are built",
-                            host.text()
-                        ),
-                    )
-                }
-            }
-        }
+    let err_host = |host: &Host| {
+        FoldError {
+        id: "forma-residual",
+        message: format!(
+            "`{what}` over the host value `{}` does not fold at build, and a device evaluates none until LLP 1095 D10's mixes are built",
+            host.text()
+        ),
     }
-    let light = f(&sides[0])?;
-    if inputs.iter().all(|i| matches!(i, Folded::One(_))) {
+    };
+    let all_one = inputs.iter().all(|i| matches!(i, Folded::One(_)));
+    if inputs.len() <= 4 {
+        let dummy = Half::legacy(Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0.0,
+        });
+        let mut light_buf = [dummy; 4];
+        let mut dark_buf = [dummy; 4];
+        for (idx, input) in inputs.iter().enumerate() {
+            light_buf[idx] = input.side(false).map_err(err_host)?;
+            dark_buf[idx] = input.side(true).map_err(err_host)?;
+        }
+        let light = f(&light_buf[..inputs.len()])?;
+        if all_one {
+            return Ok(Folded::One(light));
+        }
+        return Ok(Folded::Pair(light, f(&dark_buf[..inputs.len()])?));
+    }
+    let mut light_side = Vec::with_capacity(inputs.len());
+    let mut dark_side = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        light_side.push(input.side(false).map_err(err_host)?);
+        dark_side.push(input.side(true).map_err(err_host)?);
+    }
+    let light = f(&light_side)?;
+    if all_one {
         return Ok(Folded::One(light));
     }
-    Ok(Folded::Pair(light, f(&sides[1])?))
+    Ok(Folded::Pair(light, f(&dark_side)?))
 }
 
 /// Fold a whole value as a colour.
@@ -228,10 +256,21 @@ pub(crate) fn not_color_kind<T>() -> Result<T, FoldError> {
 
 pub(crate) fn color_item(item: &Item, names: &mut dyn Names) -> Result<Folded, FoldError> {
     match item {
-        Item::Hash(h) => match exact_color::parse(&format!("#{h}")) {
-            Some(Parsed::Legacy(c, _)) => Ok(Folded::One(Half::legacy(c))),
-            _ => fail("forma-kind", format!("`#{h}` is not a colour")),
-        },
+        Item::Hash(h) => {
+            let parsed = if h.len() <= 15 && h.is_ascii() {
+                let mut buf = [0u8; 16];
+                buf[0] = b'#';
+                buf[1..1 + h.len()].copy_from_slice(h.as_bytes());
+                let s = std::str::from_utf8(&buf[..1 + h.len()]).expect("ASCII");
+                exact_color::parse(s)
+            } else {
+                exact_color::parse(&format!("#{h}"))
+            };
+            match parsed {
+                Some(Parsed::Legacy(c, _)) => Ok(Folded::One(Half::legacy(c))),
+                _ => fail("forma-kind", format!("`#{h}` is not a colour")),
+            }
+        }
         Item::Ident(name) => ident(name, names),
         Item::Func(name, args, text) => func(name, args, text, names),
         Item::Number(_) | Item::Percent(_) | Item::Dim(..) | Item::Str(_) => not_color_kind(),

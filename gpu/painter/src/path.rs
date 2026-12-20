@@ -72,11 +72,17 @@ impl Transform {
         add(self.vector(p), [self.0[4], self.0[5]])
     }
     /// Map to device space, clipped to the ±2²⁰ coordinate box.
-    pub fn clip_to_device(self, points: Vec<Point>) -> Vec<Point> {
+    pub fn clip_to_device(self, mut points: Vec<Point>) -> Vec<Point> {
         const LIMIT: f64 = 1048576.;
-        let mapped: Vec<_> = points.iter().map(|&p| self.map_point(p)).collect();
-        if mapped.iter().flatten().all(|v| v.abs() <= LIMIT as f32) {
-            return mapped;
+        let limit_f32 = LIMIT as f32;
+        if points.iter().all(|&p| {
+            let [x, y] = self.map_point(p);
+            x.abs() <= limit_f32 && y.abs() <= limit_f32
+        }) {
+            for p in &mut points {
+                *p = self.map_point(*p);
+            }
+            return points;
         }
         let [a, b, c, d, e, f] = self.0.map(f64::from);
         let mut polygon: Vec<_> = points

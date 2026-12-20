@@ -2,6 +2,18 @@
 #![cfg(target_vendor = "apple")]
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
+macro_rules! is_seeded {
+    ($device:expr, $seed:ident) => {{
+        #[cfg(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions))]
+        {
+            $device.seed == crate::tests::Seed::$seed
+        }
+        #[cfg(not(all(test, any(target_os = "macos", target_env = "sim"), debug_assertions)))]
+        {
+            false
+        }
+    }};
+}
 mod archive;
 mod compute;
 mod feedback;
@@ -174,6 +186,7 @@ pub struct MetalDevice {
     detached_layers: VecDeque<(u64, ffi::Layer)>,
     retired: VecDeque<(u64, Object)>,
     belt: transfer::Belt,
+    transfers_pool: Vec<Transfers>,
     indirect: indirect::IndirectClamp,
     timestamps: Option<timestamps::Timestamps>,
     lost: bool,
@@ -189,7 +202,8 @@ pub struct MetalDevice {
     /// Texture subresources `(texture_handle_index, mip_level)` whose contents a
     /// discarding store left undefined; each is zeroed before anything reads it,
     /// matching Vulkan `hazards.rs` and the reference executor.
-    discarded: std::collections::BTreeSet<(u32, u32)>,
+    discarded: Vec<(u32, u32)>,
+    discarded_scratch: Vec<(u32, u32)>,
     max_buffer: u64,
     max_dimension: u32,
     max_threads_per_threadgroup: [u32; 3],
@@ -220,14 +234,7 @@ pub struct MetalDevice {
 impl MetalDevice {
     pub fn supported_capabilities() -> Result<Capabilities, String> {
         ffi::native("probe capabilities", || {
-            if !objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0, ..) {
-                return Err("Metal executor requires macOS 13, iOS 16 or tvOS 16".into());
-            }
-            let raw = MTLCreateSystemDefaultDevice().ok_or("no default Metal device")?;
-            if !raw.supportsTextureSampleCount(4) {
-                return Err("Metal device lacks baseline four-sample textures".into());
-            }
-            Ok(probe_capabilities(&raw))
+            Ok(probe_capabilities(&*open_metal_device(None)?))
         })?
     }
     pub fn new(requested: Capabilities) -> Result<Self, String> {
@@ -241,15 +248,7 @@ impl MetalDevice {
         ffi::native("create device", || {
             // Every symbol the executor calls is in these releases but
             // CAMetalDisplayLink, which pacing checks for itself.
-            if !objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0, ..) {
-                return Err("Metal executor requires macOS 13, iOS 16 or tvOS 16".into());
-            }
-            let raw = device
-                .or_else(|| MTLCreateSystemDefaultDevice())
-                .ok_or("no default Metal device")?;
-            if !raw.supportsTextureSampleCount(4) {
-                return Err("Metal device lacks baseline four-sample textures".into());
-            }
+            let raw = open_metal_device(device)?;
             let base =
                 raw.supportsFamily(MTLGPUFamily::Apple3) || raw.supportsFamily(MTLGPUFamily::Mac2);
             let supported = probe_capabilities(&raw);
@@ -305,6 +304,7 @@ impl MetalDevice {
                 detached_layers: VecDeque::new(),
                 retired: VecDeque::new(),
                 belt: Default::default(),
+                transfers_pool: Vec::new(),
                 indirect: Default::default(),
                 timestamps,
                 lost: false,
@@ -312,7 +312,8 @@ impl MetalDevice {
                 replies: vec![],
                 next_poll: std::cell::Cell::new(None),
                 count: MetalCounters::default(),
-                discarded: Default::default(),
+                discarded: Vec::new(),
+                discarded_scratch: Vec::new(),
                 #[cfg(debug_assertions)]
                 frame_record: Default::default(),
                 #[cfg(debug_assertions)]
@@ -537,8 +538,10 @@ impl MetalDevice {
         }
         self.resources.clear();
         self.discarded.clear();
+        self.discarded_scratch.clear();
         self.retired.clear();
         self.belt = Default::default();
+        self.transfers_pool.clear();
         self.indirect.clear();
         if let Some(ts) = &mut self.timestamps {
             ts.clear();
@@ -629,8 +632,13 @@ impl MetalDevice {
         .with_compute_limits(self.max_threads_per_threadgroup, self.max_total_threads)
     }
     fn preflight(&self, frame: &Frame) -> Result<FrameScan, Refusal> {
-        let mut presented = std::collections::BTreeSet::new();
-        let mut textures = BTreeMap::new();
+        let refuse = |i: usize, reason: &str| Refusal {
+            command_index: i as u32,
+            reason: reason.into(),
+        };
+        let mut presented_first = None;
+        let mut presented_more = Vec::new();
+        let mut textures = Vec::new();
         let capabilities = self.capabilities();
         let mut scan = FrameScan::default();
         for (i, c) in frame.commands.iter().enumerate() {
@@ -650,24 +658,19 @@ impl MetalDevice {
             match c {
                 Command::CreateBuffer(_, d) => {
                     if d.size > self.max_buffer {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason: "Metal buffer limit exceeded; fix: reduce size".into(),
-                        });
+                        return Err(refuse(i, "Metal buffer limit exceeded; fix: reduce size"));
                     }
                     scan.has_create = true;
                 }
                 Command::CreateTexture(h, d) | Command::CreateMipTexture(h, d, _) => {
                     if d.size.width.max(d.size.height) > self.max_dimension || d.layers > 2048 {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason:
-                                "Metal texture limit exceeded; fix: reduce dimensions or layers"
-                                    .into(),
-                        });
+                        return Err(refuse(
+                            i,
+                            "Metal texture limit exceeded; fix: reduce dimensions or layers",
+                        ));
                     }
                     if !self.layers.is_empty() {
-                        textures.insert(h.index, d);
+                        textures.push((h.index, d));
                     }
                     scan.has_create = true;
                     if !d.usage.contains(TextureUsage::TRANSIENT) {
@@ -686,46 +689,40 @@ impl MetalDevice {
                     if entries.iter().any(|entry| {
                         matches!(entry.resource, BindingResource::Buffer(_, offset, _) if offset % 256 != 0)
                     }) {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason: "Metal buffer binding offset alignment; fix: align offset to 256 bytes"
-                                .into(),
-                        });
+                        return Err(refuse(
+                            i,
+                            "Metal buffer binding offset alignment; fix: align offset to 256 bytes",
+                        ));
                     }
                     scan.has_create = true;
                 }
                 Command::CreateRenderPipeline(_, d) => {
                     if d.targets.len() > 8 {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason: "Metal pipeline target limit exceeded; fix: use at most eight targets"
-                                .into(),
-                        });
+                        return Err(refuse(
+                            i,
+                            "Metal pipeline target limit exceeded; fix: use at most eight targets",
+                        ));
                     }
                     scan.has_create = true;
                     scan.has_pipeline = true;
                 }
                 Command::CreateShaderModule(..) => {
-                    return Err(Refusal {
-                        command_index: i as u32,
-                        reason: SOURCE_SHADER_REFUSAL.into(),
-                    });
+                    return Err(refuse(i, SOURCE_SHADER_REFUSAL));
                 }
                 Command::Draw(_, s) | Command::DrawIndexed(_, _, s)
                     if s.start > 0 && !capabilities.contains(Capabilities::BASE_INSTANCE) =>
                 {
-                    return Err(Refusal {
-                        command_index: i as u32,
-                        reason: "ungranted BaseInstance; fix: use first instance zero".into(),
-                    });
+                    return Err(refuse(
+                        i,
+                        "ungranted BaseInstance; fix: use first instance zero",
+                    ));
                 }
                 Command::BeginRenderPass(p) => {
                     if p.colors.len() > 8 || (p.colors.is_empty() && p.depth.is_none()) {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason: "Metal pass attachment count; fix: attach depth or up to eight colors"
-                                .into(),
-                        });
+                        return Err(refuse(
+                            i,
+                            "Metal pass attachment count; fix: attach depth or up to eight colors",
+                        ));
                     }
                     scan.has_gpu_work = true;
                     scan.push_pass(p.pass);
@@ -738,12 +735,10 @@ impl MetalDevice {
                 }
                 Command::ReadBuffer { size, .. } => {
                     if *size > self.max_buffer {
-                        return Err(Refusal {
-                            command_index: i as u32,
-                            reason:
-                                "Metal readback buffer limit exceeded; fix: reduce readback size"
-                                    .into(),
-                        });
+                        return Err(refuse(
+                            i,
+                            "Metal readback buffer limit exceeded; fix: reduce readback size",
+                        ));
                     }
                     scan.has_gpu_work = true;
                 }
@@ -760,12 +755,16 @@ impl MetalDevice {
                 }
                 Command::Present { target } => {
                     if let PresentTarget::Surface { surface, texture } = target {
-                        if !presented.insert(surface) {
-                            return Err(Refusal {
-                                command_index: i as u32,
-                                reason: "surface presented twice; fix: present once per frame"
-                                    .into(),
-                            });
+                        if presented_first == Some(*surface) || presented_more.contains(surface) {
+                            return Err(refuse(
+                                i,
+                                "surface presented twice; fix: present once per frame",
+                            ));
+                        }
+                        if presented_first.is_none() {
+                            presented_first = Some(*surface);
+                        } else {
+                            presented_more.push(*surface);
                         }
                         self.check_present_texture(*surface, *texture, &textures)
                             .map_err(|reason| Refusal {
@@ -838,13 +837,9 @@ impl MetalDevice {
                         break;
                     }
                     if std::time::Instant::now() >= limit {
-                        self.reply(
+                        self.fault(
                             oldest.submission,
-                            ReplyBody::Fault {
-                                command_index: None,
-                                reason: "Metal completion timed out; fix: recover the device"
-                                    .into(),
-                            },
+                            "Metal completion timed out; fix: recover the device".into(),
                         );
                         self.lose_device();
                         break;
@@ -869,7 +864,7 @@ impl MetalDevice {
                 .commandBuffer()
                 .ok_or_else(|| fail("Metal command buffer allocation failed".into()))?;
             self.count.command_buffers_created(1);
-            let mut transfers = Transfers::default();
+            let mut transfers = self.transfers_pool.pop().unwrap_or_default();
             let pass_total = scan.pass_count + scan.extra_passes.len();
             if pass_total > 0
                 && let Some(ts) = &mut self.timestamps
@@ -932,10 +927,11 @@ impl MetalDevice {
             }
         }
         if self.timestamps.is_none() {
-            for &pass in &scan.passes[..scan.pass_count] {
-                self.reply(id, ReplyBody::PassTime { pass, nanos: None });
-            }
-            for pass in scan.extra_passes {
+            for pass in scan.passes[..scan.pass_count]
+                .iter()
+                .copied()
+                .chain(scan.extra_passes)
+            {
                 self.reply(id, ReplyBody::PassTime { pass, nanos: None });
             }
         }
@@ -982,12 +978,9 @@ impl MetalDevice {
     ) {
         if let Some(encoder) = failed {
             self.failed_encoding = Some(encoder);
-            self.reply(
+            self.fault(
                 id,
-                ReplyBody::Fault {
-                    command_index: None,
-                    reason: "Metal encoder could not close; fix: recover the device".into(),
-                },
+                "Metal encoder could not close; fix: recover the device".into(),
             );
             self.lose_device();
         } else if let Err(r) = outcome {
@@ -1006,28 +999,21 @@ impl MetalDevice {
         );
         let completed = self.event.signaledValue();
         #[cfg(debug_assertions)]
-        let completed = {
-            #[cfg(all(test, any(target_os = "macos", target_env = "sim")))]
-            let hold = if self.seed == tests::Seed::ReuseBeforeCompletion {
-                None
-            } else {
-                self.hold
-            };
-            #[cfg(not(all(test, any(target_os = "macos", target_env = "sim"))))]
-            let hold = self.hold;
-            completed.min(hold.unwrap_or(u64::MAX))
-        };
+        let completed = completed.min(if is_seeded!(self, ReuseBeforeCompletion) {
+            u64::MAX
+        } else {
+            self.hold.unwrap_or(u64::MAX)
+        });
         while let Some(f) = self.flight.front() {
             let id = f.submission;
             *inspection = Some(id);
             #[cfg(debug_assertions)]
-            let forced_background = std::mem::take(&mut self.fail_background_commit);
+            let (forced_background, forced) = (
+                std::mem::take(&mut self.fail_background_commit),
+                std::mem::take(&mut self.fail_commit),
+            );
             #[cfg(not(debug_assertions))]
-            let forced_background = false;
-            #[cfg(debug_assertions)]
-            let forced = std::mem::take(&mut self.fail_commit);
-            #[cfg(not(debug_assertions))]
-            let forced = false;
+            let (forced_background, forced) = (false, false);
             if forced_background || forced || f.cmd.status() == MTLCommandBufferStatus::Error {
                 // A seeded background refusal is the error Metal gives, read by the same classifier.
                 let failure = ffi::native("describe command buffer failure", || {
@@ -1046,10 +1032,7 @@ impl MetalDevice {
                             ),
                         );
                     }
-                    Ok(ffi::CommandBufferFailure::Other(reason)) => {
-                        self.fault(id, format!("Metal command buffer failed: {reason}"));
-                    }
-                    Err(reason) => {
+                    Ok(ffi::CommandBufferFailure::Other(reason)) | Err(reason) => {
                         self.fault(id, format!("Metal command buffer failed: {reason}"));
                     }
                 }
@@ -1059,52 +1042,56 @@ impl MetalDevice {
             if f.serial > completed {
                 break;
             }
-            let reads = f
-                .transfers
-                .reads
-                .iter()
-                .map(|read| read.finish())
-                .collect::<Result<Vec<_>, _>>()?;
+            let base = self.replies.len();
+            let generation = self.table.generation;
+            for read in &f.transfers.reads {
+                match read.finish() {
+                    Ok(body) => self.replies.push(Reply {
+                        submission: id,
+                        generation,
+                        body,
+                    }),
+                    Err(err) => {
+                        self.replies.truncate(base);
+                        return Err(err);
+                    }
+                }
+            }
             #[cfg(exact_world_snapshot)]
             for snap in &f.transfers.present_snapshots {
                 snap.finish();
             }
-            let flight = self.flight.pop_front().unwrap();
-            for read in reads {
-                self.reply(id, read);
+            let mut flight = self.flight.pop_front().unwrap();
+            if let (Some(ts), Some(sub)) =
+                (&mut self.timestamps, flight.transfers.timestamps.take())
+            {
+                let drop_ts = is_seeded!(self, DropTimestamps);
+                let generation = self.table.generation;
+                let replies = &mut self.replies;
+                ts.finish_into(&self.raw, sub, |pass, nanos| {
+                    let nanos = nanos.filter(|_| !drop_ts);
+                    replies.push(Reply {
+                        submission: id,
+                        generation,
+                        body: ReplyBody::PassTime { pass, nanos },
+                    });
+                });
             }
-            if let (Some(ts), Some(sub)) = (&mut self.timestamps, flight.transfers.timestamps) {
-                for body in ts.finish(&self.raw, sub) {
-                    #[cfg(all(
-                        test,
-                        any(target_os = "macos", target_env = "sim"),
-                        debug_assertions
-                    ))]
-                    let body = match body {
-                        ReplyBody::PassTime { pass, .. }
-                            if self.seed == tests::Seed::DropTimestamps =>
-                        {
-                            ReplyBody::PassTime { pass, nanos: None }
-                        }
-                        other => other,
-                    };
-                    self.reply(id, body);
-                }
+            self.belt.recycle(&mut flight.transfers.chunks);
+            self.indirect
+                .recycle(&mut flight.transfers.indirect_scratch);
+            flight.transfers.reset();
+            if self.transfers_pool.len() < 3 {
+                self.transfers_pool.push(flight.transfers);
             }
-            self.belt.recycle(flight.transfers.chunks);
-            self.indirect.recycle(flight.transfers.indirect_scratch);
         }
         *inspection = None;
-        while self
-            .detached_layers
-            .front()
-            .is_some_and(|(s, _)| *s <= completed)
-        {
-            self.detached_layers.pop_front();
-        }
-        while self.retired.front().is_some_and(|(s, _)| *s <= completed) {
-            self.retired.pop_front();
-            self.count.objects_retired(1);
+        drain_retired(&mut self.detached_layers, completed);
+        let retired = drain_retired(&mut self.retired, completed);
+        self.count.objects_retired(retired);
+        if self.resources.capacity() > 256 && self.resources.capacity() > self.resources.len() * 4 {
+            self.resources
+                .shrink_to(self.resources.len().saturating_mul(2).max(64));
         }
         Ok(())
     }
@@ -1169,6 +1156,31 @@ impl Device for MetalDevice {
         std::mem::take(&mut self.replies)
     }
 }
+fn drain_retired<T>(queue: &mut VecDeque<(u64, T)>, completed: u64) -> u64 {
+    let mut n = 0;
+    while queue.front().is_some_and(|(s, _)| *s <= completed) {
+        queue.pop_front();
+        n += 1;
+    }
+    if queue.is_empty() && queue.capacity() > 64 {
+        queue.shrink_to(0);
+    }
+    n
+}
+
+fn open_metal_device(device: Option<Obj<dyn MTLDevice>>) -> Result<Obj<dyn MTLDevice>, String> {
+    if !objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0, ..) {
+        return Err("Metal executor requires macOS 13, iOS 16 or tvOS 16".into());
+    }
+    let raw = device
+        .or_else(|| MTLCreateSystemDefaultDevice())
+        .ok_or("no default Metal device")?;
+    if !raw.supportsTextureSampleCount(4) {
+        return Err("Metal device lacks baseline four-sample textures".into());
+    }
+    Ok(raw)
+}
+
 fn probe_capabilities(raw: &ProtocolObject<dyn MTLDevice>) -> Capabilities {
     let apple = raw.supportsFamily(MTLGPUFamily::Apple1);
     let base = raw.supportsFamily(MTLGPUFamily::Apple3) || raw.supportsFamily(MTLGPUFamily::Mac2);

@@ -19,12 +19,11 @@
 //! Every entry here is inline, generic or a constant, and reaches the kept rows through their
 //! entries ([`rows::FNS`]) and the region's forest through its public entries, so a product
 //! without the link holds none of its code and compiles the rest as without it.
+use crate::sites::{node_bindings, BindingKey};
 use crate::state::rows::{self, Failure, Patch, Program, Rows};
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::vocab::no_std_prelude::*;
 use crate::vocab::PropId;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{borrow::ToOwned, boxed::Box, string::String, vec, vec::Vec};
 use core::any::Any;
 use core::cell::RefCell;
 use exact_core::keyed::instances::{Context, Instances, LocalWrites};
@@ -33,7 +32,7 @@ use exact_core::scene_delta::{Field, StringProperty};
 use exact_core::{SlotId, Turn};
 use exact_core_eval::{Scope, Step, Trap};
 use exact_core_regions::template::gated::{self, Gate, Stand};
-use exact_core_regions::template::{Forest, Hook, Keyed, Rendered, Sole, SoleSite};
+use exact_core_regions::template::{address, Forest, Hook, Keyed, Rendered, Sole, SoleSite};
 use exact_plan::{BindingKind, NodesId, Opcode, Plan, StrId, Value};
 
 /// The region link with the tab panels: the plan's program wrapped with its panels, its
@@ -105,7 +104,7 @@ const FNS: rows::Fns = rows::Fns {
             (rows::FNS.describe)(t.rows.as_ref(), out);
             let waiting: Vec<&String> = t.facts.values().flat_map(|f| &f.waiting).collect();
             let passes = t.passes;
-            out.push_str(&format!(
+            out.push_str(&alloc::format!(
                 "panels waiting {waiting:?} whole in {passes} passes\n"
             ));
         }
@@ -131,34 +130,17 @@ pub(crate) fn forest(program: &dyn Any) -> Result<&Forest, Trap> {
 /// binds the back action too.
 #[inline]
 pub(crate) fn panel_sites(p: &Plan) -> Vec<u32> {
-    let bound = |n: NodesId, prop: PropId| {
-        (p.node(n).bindings.iter())
-            .map(|id| p.binding(id))
-            .filter(move |b| b.kind == BindingKind::Prop && b.id == prop as u16)
-    };
-    let enclosing = |n: NodesId| {
-        let node = p.node(n);
-        if node.parent.is_some() {
-            return node.parent;
-        }
-        let mut arm = node.arm;
-        while let Some(a) = arm {
-            let region = p.region(p.arm(a).region);
-            if region.parent.is_some() {
-                return region.parent;
-            }
-            arm = region.arm;
-        }
-        None
-    };
+    let bound =
+        |n: NodesId, prop: PropId| node_bindings(p, &p.node(n)).filter(move |b| b.is_prop(prop));
+    let enclosing = |n| crate::sites::enclosing(p, n);
     let panel = |n: NodesId| {
         let role = bound(n, PropId::AccessibilityRole).last();
         let role = role.and_then(|b| {
-            let code = p.code(b.expr);
-            crate::direct(code, Opcode::Str).or_else(|| {
-                let id = crate::direct(code, Opcode::LoadDerive)?;
+            let code = p.code_at(b.expr);
+            crate::direct(&code, Opcode::Str).or_else(|| {
+                let id = crate::direct(&code, Opcode::LoadDerive)?;
                 let derive = p.derives.get(id as usize)?;
-                crate::direct(p.code(derive.body), Opcode::Str)
+                crate::direct(&p.code_at(derive.body), Opcode::Str)
             })
         });
         if role.map(|id| p.str(StrId(id))) != Some("tabpanel") {
@@ -196,16 +178,15 @@ pub fn tab_panels(p: &Plan) -> usize {
 pub(crate) fn unwrapped_panels(p: &Plan) -> usize {
     let unwrapped = |n: u32| {
         let at = Some(NodesId(n));
-        let listed = (p.node(NodesId(n)).bindings.iter())
-            .map(|id| p.binding(id))
-            .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::Virtualized as u16)
+        let listed = node_bindings(p, &p.node(NodesId(n)))
+            .filter(|b| b.is_prop(PropId::Virtualized))
             .any(|b| crate::literal_value(p, &b) != Some(Value::Bool(false)));
         let nodes = p.nodes.iter().filter(|c| c.parent == at).count();
         let mut regions = p.regions.iter().filter(|r| r.parent == at);
         let arm = match (nodes, regions.next(), regions.next()) {
             (0, None, _) => true,
             (0, Some(r), None) => {
-                let subject = crate::code::Scan::default().literal(p.code(r.subject));
+                let subject = crate::code::Scan::default().literal(&p.code_at(r.subject));
                 r.kind == exact_plan::RegionKind::When
                     && matches!(subject, Ok(crate::code::Value::Bool(true)))
             }
@@ -315,12 +296,6 @@ impl<'a> Blocks<'a> {
     }
 }
 
-/// The address of the occurrence `identity` of the region at `path`.
-#[inline]
-fn address(path: &str, identity: &str) -> String {
-    format!("{path}:{}:{identity}", identity.len())
-}
-
 /// Passes each keyed region an occurrence's render keeps to the rows' own hook, and records
 /// its site.
 struct Holes<'a, 'h> {
@@ -337,6 +312,13 @@ impl Sole for Holes<'_, '_> {
 
     fn tracks_owned(&self) -> bool {
         self.keep.tracks_owned()
+    }
+
+    fn row_style(
+        &mut self,
+        region: u32,
+    ) -> Option<&mut Option<exact_core_regions::template::RowStyle>> {
+        self.keep.row_style(region)
     }
 
     fn entered_fill(&self) {
@@ -439,10 +421,10 @@ fn lower<const ROWS: u32, const WINDOWS: bool>(
             continue;
         }
         let mut reads = Vec::new();
-        for b in n.bindings.iter().map(|id| p.binding(id)) {
+        for b in node_bindings(p, &n) {
             let read = READ.iter().position(|prop| *prop as u16 == b.id);
             if let (BindingKind::Prop, Some(read)) = (b.kind, read) {
-                reads.push((read, body(p.code(b.expr))?));
+                reads.push((read, body(&p.code_at(b.expr))?));
             }
         }
         mounted.push(Mounted {
@@ -466,27 +448,46 @@ fn lower<const ROWS: u32, const WINDOWS: bool>(
         kids.sort_unstable_by_key(|&c| mounted[c].order);
         mounted[i].kids = kids;
     }
+    let windows: Vec<u32> = if WINDOWS {
+        (0..p.nodes.len() as u32)
+            .filter(|&n| crate::lists::enabled(p, NodesId(n)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let window_link = (WINDOWS
+        && !windows.is_empty()
+        && (root
+            || windows.binary_search(&span.parent.0).is_ok()
+            || forest(program.as_ref())
+                .map_err(|_| "regions.container")?
+                .any_binding_under(p, &windows, |id| informs_tabs(p, id))))
+    .then_some(WindowLink(window_selection));
     Ok(Box::new(Tabbed {
         forest: program,
         panels,
-        windows: if WINDOWS {
-            (0..p.nodes.len() as u32)
-                .filter(|&n| crate::lists::enabled(p, NodesId(n)))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        window_link: if WINDOWS {
-            Some(WindowLink(window_selection))
-        } else {
-            None
-        },
+        windows,
+        window_link,
         mounted,
         parent: span.parent,
         first: span.first,
         root,
         seen: RefCell::default(),
     }))
+}
+
+// An id affects selection only on a panel. A dynamic role can become a panel on any turn.
+fn informs_tabs(p: &Plan, id: exact_plan::BindingsId) -> bool {
+    let b = p.binding(id);
+    if b.kind != BindingKind::Prop {
+        return false;
+    }
+    match READ.iter().position(|r| *r as u16 == b.id) {
+        Some(ROLE) => crate::direct(&p.code_at(b.expr), Opcode::Str)
+            .is_none_or(|s| matches!(p.str(StrId(s)), "tab" | "tablist" | "tabpanel")),
+        Some(ID) | None => false,
+        Some(_) => true,
+    }
 }
 
 /// Holds an unmade panel's children back; a panel made or asked for at its site is made.
@@ -1020,24 +1021,19 @@ fn facts_of(
         let kept = hole.is_some();
         // A contextual host can keep a declared virtual list as eager keyed rows.
         let window = !kept && tabbed.windows.binary_search(&n.declaration).is_ok();
-        let below = match read || kept || window {
-            true => {
-                out.push(Fact {
-                    up,
-                    direct,
-                    strings: entry.strings,
-                    selected: entry.selected,
-                    site: panel.then(|| n.row.key.clone()),
-                    contents: if window {
-                        Some(n.row.key.clone())
-                    } else {
-                        hole
-                    },
-                    window,
-                });
-                (Some(out.len() as u32 - 1), true)
-            }
-            false => (up, false),
+        let below = if read || kept || window {
+            out.push(Fact {
+                up,
+                direct,
+                strings: entry.strings,
+                selected: entry.selected,
+                site: panel.then(|| n.row.key.clone()),
+                contents: window.then(|| n.row.key.clone()).or(hole),
+                window,
+            });
+            (Some(out.len() as u32 - 1), true)
+        } else {
+            (up, false)
         };
         if !kept {
             stack.extend(n.children.iter().rev().map(|c| (c, below.0, below.1)));

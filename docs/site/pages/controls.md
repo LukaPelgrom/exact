@@ -11,13 +11,13 @@ Write a control in Contract with its HTML name, such as `button`, `select` or `i
 | Text area (`textarea`) | Yes | Yes | Yes | Yes | Yes |
 | Switch (`input type="checkbox" switch`) | Yes | Yes | Yes | Not yet | Yes |
 | Checkbox (`input type="checkbox"`) | Yes | Refused | Yes | Not yet | Yes |
-| Radio button (`input type="radio"`) | Refused | Refused | Not yet | Not yet | Refused |
+| Radio button (`input type="radio"`) | Refused | Refused | Refused | Not yet | Refused |
 | Picker (`select`) | Yes | Yes | Yes | Not yet | Yes |
 | Slider (`input type="range"`) | Yes | Yes | Yes | Not yet | Yes |
 | Date or time (`input type="date"`, `type="time"`) | Yes | Yes | Yes | Not yet | Yes |
-| Date and time (`input type="datetime-local"`) | Yes | Refused | Not yet | Not yet | Refused |
+| Date and time (`input type="datetime-local"`) | Yes | Refused | Refused | Not yet | Refused |
 | Colour (`input type="color"`) | Yes | Not yet | Refused | Not yet | Not yet |
-| File (`input type="file"`) | Refused | Yes | Not yet | Refused | Yes |
+| File (`input type="file"`) | Refused | Yes | Refused | Refused | Yes |
 | Progress bar (`progress value=…`) | Yes | Yes | Yes | Not yet | Yes |
 | Spinner (`progress`) | Yes | Yes | Yes | Not yet | Yes |
 
@@ -58,7 +58,7 @@ This app passes `exact check` on the web, iOS, Android, macOS and Linux. "Add on
 
 ## Switches, pickers and radio buttons
 
-Use a switch for a setting that is on or off: iOS refuses a plain checkbox. For one choice among several, use a `select`. The web, iOS and Linux refuse `input type="radio"`, and macOS and Android do not draw it yet.
+Use a switch for a setting that is on or off. iOS refuses a plain checkbox. For one choice among several, use a `select`. The web, iOS, macOS and Linux refuse `input type="radio"`. Android accepts it but does not draw it yet.
 
 ```contract
 component App:

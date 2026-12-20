@@ -36,14 +36,14 @@ pub fn extract_applier_departing_methods(applier_swift: &str) -> String {
 #[allow(dead_code)]
 pub fn extract_scene_content(app_swift: &str) -> String {
     let start = app_swift
-        .find("  final class SceneContent: UIView {")
+        .find("  final class SceneContent: SceneContentBase {")
         .expect("SceneContent in App.swift");
     let rest = &app_swift[start..];
     let end = rest
         .find("\n#endif")
         .expect("closing #endif for SceneContent");
     format!(
-        "import UIKit\nfunc bindLinkDestination(_: SessionView, _: UIView) {{}}\n{}\n",
+        "import UIKit\ntypealias SceneContentBase = UIView\nfunc bindLinkDestination(_: SessionView, _: UIView) {{}}\n{}\n",
         &rest[..end]
     )
 }

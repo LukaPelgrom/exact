@@ -3,6 +3,7 @@ import {existsSync, mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {extname, join, resolve} from 'node:path';
 import {cdpBrowser} from '../../tools/browser/launch.mjs';
+import {fixtureReady} from './support/browser.mjs';
 
 const root = resolve(import.meta.dir, '../..');
 
@@ -92,10 +93,10 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
     expect(homeBoot.src.includes('regionHashes='), '/ boot module embeds Merkle-chained chunk hashes').toBe(true);
     expect(cateringBoot.src.includes('regionHashes='), '/catering boot module embeds Merkle-chained chunk hashes').toBe(true);
 
-    // `/order` (reactive Each + tabs) stays eager 0-RTT inline with fast
-    // cold-boot scopeRetire, flat each loop, and zero-JSON.parse nested keys.
+    // `/order` has reactive rows and tabs but no local state to retire.
     expect(extractBootModule(orderHtml, dir), '/order keeps multi-entry importmap (eager 0-RTT inline)').toBeNull();
-    expect(orderJs.includes('function addAll(s)'), '/order specializes scopeRetire cold-boot fast path').toBe(true);
+    expect(orderJs.includes('function scopeRetire(old,next){const entries='), '/order retires cache entries').toBe(true);
+    expect(orderJs.includes('scopeRefs'), '/order omits local reference counts').toBe(false);
     expect(orderJs.includes('JSON.parse(parentKey'), '/order eliminates JSON.parse in nested each keys').toBe(false);
 
     for (const [label, html, js] of [
@@ -190,7 +191,7 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
     }
 
     // 2A. In-memory lazy 0-RTT cold activation check on `/order`:
-    // zero work on cold load, then synchronous 0-fetch single-pass coldPatch with 0 data-k writes on first gesture.
+    // On the first gesture, only repeated rows need full keys for focus and scroll restoration.
     {
       regionRequests = [];
       const {targetId, evaluate} = await openPage('/order');
@@ -223,12 +224,13 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
 
         const woke = await evaluate(`(() => {
           const tx = window.__TX;
-          let dataKMuts = 0;
           const mo = new MutationObserver(() => {});
           mo.observe(document.body, {attributes: true, attributeFilter: ['data-k'], subtree: true});
           document.querySelector('button').dispatchEvent(new Event('pointerdown', {bubbles: true}));
-          dataKMuts = mo.takeRecords().length;
+          const writes = mo.takeRecords().map(record => record.target);
           mo.disconnect();
+          const repeated = Array.from(document.body.querySelectorAll('*')).filter(n => n._k?.includes('['));
+          const written = new Set(writes);
           const postButtons = Array.from(document.querySelectorAll('button'));
           const postArticles = Array.from(document.querySelectorAll('article'));
           return {
@@ -236,7 +238,9 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
             viewCalls: tx.viewCalls,
             patchFresh: tx.patchFresh,
             attrLoops: tx.attrLoops,
-            dataKMuts,
+            dataKMuts: writes.length,
+            repeated: repeated.length,
+            fullKeys: repeated.every(n => written.has(n) && n.dataset.k === n._k),
             buttonsSame: tx.preButtons.length === postButtons.length && tx.preButtons.every((b, i) => b === postButtons[i]),
             articlesSame: tx.preArticles.length === postArticles.length && tx.preArticles.every((a, i) => a === postArticles[i]),
           };
@@ -247,7 +251,9 @@ test('Waves 0-2 & Cold-Dormant Wake-Up, fast /order hydration, zero SSR destruct
         expect(woke.coldHits).toBeGreaterThan(0);
         expect(woke.patchFresh).toBe(0);
         expect(woke.attrLoops).toBe(0);
-        expect(woke.dataKMuts, 'coldPatch uses in-memory _k with 0 data-k DOM writes').toBe(0);
+        expect(woke.repeated).toBeGreaterThan(0);
+        expect(woke.dataKMuts, 'coldPatch writes each repeated key once and leaves static keys alone').toBe(woke.repeated);
+        expect(woke.fullKeys).toBe(true);
         expect(woke.buttonsSame).toBe(true);
         expect(woke.articlesSame).toBe(true);
       } finally {
@@ -510,7 +516,11 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
         });
       }
       await call('Page.navigate', {url: server.url.origin + route});
-      await new Promise((res) => setTimeout(res, 200));
+      if (mockShopApi) {
+        await fixtureReady({evaluate}, 'Shop cart', `document.querySelector('[data-testid="cart-badge"]')?.textContent === 'Bag (2)'`);
+      } else {
+        await fixtureReady({evaluate}, route, `location.pathname === '${route}' && document.readyState === 'complete'`);
+      }
       return {targetId, evaluate};
     }
 
@@ -563,6 +573,44 @@ test('Request/resource tx_split (control-free Home -> PDP + live resource + muta
           path: '/products/item-1',
           title: 'Jacket 1',
         });
+      } finally {
+        await browser.cdp.send('Target.closeTarget', {targetId});
+      }
+    }
+
+    // Exercise both the writer that starts without a symbol and the one that adopts it.
+    for (const route of ['/', '/catalog']) {
+      const {targetId, evaluate} = await openPage(route, true);
+      try {
+        const checkCatalog = async () => {
+          await fixtureReady({evaluate}, 'Catalog', `location.pathname === '/catalog' && !!document.querySelector('[data-testid="sort-btn"]')`);
+          const icon = await evaluate(`(() => {
+            const svg = document.querySelector('[aria-label="Refresh"]');
+            const path = svg?.querySelector('path');
+            return {svg: svg instanceof SVGSVGElement, artwork: path instanceof SVGPathElement && path.getTotalLength() > 0};
+          })()`);
+          expect(icon, route).toEqual({svg: true, artwork: true});
+        };
+        const checkHome = async () => {
+          await fixtureReady({evaluate}, 'Home', `location.pathname === '/' && !!document.querySelector('[data-testid="home-heading"]')`);
+          expect(await evaluate("document.querySelector('[aria-label=Refresh]')")).toBeNull();
+        };
+        await evaluate('window.initialDocument = document; true');
+        if (route === '/catalog') {
+          await checkCatalog();
+          await evaluate(`document.querySelector('[data-testid="nav-home"]').click()`);
+          await checkHome();
+        }
+        await evaluate(`document.querySelector('[data-testid="nav-catalog"]').click()`);
+        await checkCatalog();
+        await evaluate('history.back()');
+        await checkHome();
+        await evaluate('history.forward()');
+        await checkCatalog();
+        expect(await evaluate('window.initialDocument === document')).toBe(true);
+        await evaluate('location.reload()');
+        await fixtureReady({evaluate}, 'reloaded cart', `!window.initialDocument && document.querySelector('[data-testid="cart-badge"]')?.textContent === 'Bag (2)'`);
+        await checkCatalog();
       } finally {
         await browser.cdp.send('Target.closeTarget', {targetId});
       }

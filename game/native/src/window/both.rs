@@ -95,6 +95,10 @@ impl<G: Game<Args: Send>> ApplicationHandler<Note> for Both<G> {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         chosen!(self, app => app.about_to_wait(el))
     }
+
+    fn exiting(&mut self, el: &ActiveEventLoop) {
+        chosen!(self, app => app.exiting(el))
+    }
 }
 
 /// Opens the window, chooses its screen, runs until the window is closed (or

@@ -13,7 +13,7 @@ pub(super) fn owned(hwnd: HWND) -> Result<Option<RECT>> {
     Ok((info.hwndCaret == hwnd).then_some(info.rcCaret))
 }
 
-pub(super) fn clear(hwnd: HWND) -> Result<()> {
+pub fn clear(hwnd: HWND) -> Result<()> {
     if owned(hwnd)?.is_some() {
         unsafe { DestroyCaret()? };
     }

@@ -19,8 +19,12 @@ impl Tree {
     fn new() -> Self {
         // Windows can still be deleting a previous fixture when the next one starts.
         let dir = tempfile::Builder::new().rand_bytes(12).tempdir().unwrap();
-        lookup::stage(&dir.path().join("input").join(core_entry()));
         Self(dir)
+    }
+    fn with_core() -> Self {
+        let tree = Self::new();
+        lookup::stage(&tree.path().join("input").join(core_entry()));
+        tree
     }
     fn path(&self) -> &std::path::Path {
         self.0.path()
@@ -38,7 +42,7 @@ impl Tree {
             hash: hash.into(),
             origin,
             cache: self.path().join("cache"),
-            target: self.pack().target,
+            target: TARGET.into(),
         }
     }
 }
@@ -167,8 +171,7 @@ fn serve_delayed(
     });
     (url, thread)
 }
-fn refused(bytes: Vec<u8>, expected: &str) {
-    let tree = Tree::new();
+fn refused(tree: &Tree, bytes: Vec<u8>, expected: &str) {
     let hash = digest(&bytes);
     let (url, server) = serve(bytes, hash.clone());
     let e = install(&tree.fetch(&hash, url)).unwrap_err();
@@ -179,7 +182,7 @@ fn refused(bytes: Vec<u8>, expected: &str) {
 }
 #[test]
 fn reproducible_pack_and_two_apps_share_one_fetch() {
-    let tree = Tree::new();
+    let tree = Tree::with_core();
     let first = pack(&tree.pack()).unwrap();
     let second = pack(&tree.pack()).unwrap();
     assert_eq!(first.hash, second.hash);
@@ -221,19 +224,23 @@ fn seeded_wrong_hash() {
 }
 #[test]
 fn seeded_truncated_archive() {
+    let tree = Tree::new();
     let mut bytes = archive(&manifest(), &[(core_entry(), b"ok", b'0')]);
     bytes.truncate(bytes.len() - 5);
-    refused(bytes, "toolchain.archive-truncated");
+    refused(&tree, bytes, "toolchain.archive-truncated");
 }
 #[test]
 fn seeded_manifest_file_mismatch() {
+    let tree = Tree::new();
     refused(
+        &tree,
         archive(&manifest(), &[(core_entry(), b"NO", b'0')]),
         "toolchain.manifest-mismatch",
     );
 }
 #[test]
 fn seeded_escape_and_links() {
+    let tree = Tree::new();
     for (path, kind) in [
         ("../escape", b'0'),
         ("/escape", b'0'),
@@ -241,6 +248,7 @@ fn seeded_escape_and_links() {
         ("bin/hard", b'1'),
     ] {
         refused(
+            &tree,
             archive(&manifest(), &[(path, b"ok", kind)]),
             "toolchain.unsafe-path",
         );
@@ -248,6 +256,7 @@ fn seeded_escape_and_links() {
 }
 #[test]
 fn seeded_manifest_fields() {
+    let tree = Tree::new();
     let good = manifest();
     // Exhaustive destructuring makes a newly added field demand a mutation here.
     let Manifest {
@@ -301,15 +310,18 @@ fn seeded_manifest_fields() {
     seeds.push(m);
     for m in seeds {
         refused(
+            &tree,
             archive(&m, &[(core_entry(), b"ok", b'0')]),
             "toolchain.manifest-mismatch",
         );
     }
     refused(
+        &tree,
         archive(&good, &[(core_entry(), b"ok", b'0'), ("extra", b"x", b'0')]),
         "toolchain.manifest-mismatch",
     );
     refused(
+        &tree,
         archive(
             &good,
             &[(core_entry(), b"ok", b'0'), (core_entry(), b"ok", b'0')],
@@ -319,13 +331,7 @@ fn seeded_manifest_fields() {
 }
 #[test]
 fn seeded_cache_tamper_is_refused_without_execution() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    let installed = install(&fetch).unwrap();
-    server.join().unwrap();
+    let (_tree, fetch, installed) = installed_core();
     std::fs::write(installed.directory.join(core_entry()), "changed").unwrap();
     assert_eq!(
         install(&fetch).unwrap_err().code,
@@ -356,7 +362,7 @@ fn seeded_pin_shape_and_missing_pin() {
 
 #[test]
 fn seeded_pack_link_and_missing_executable() {
-    let tree = Tree::new();
+    let tree = Tree::with_core();
     let input = tree.path().join("input");
     #[cfg(unix)]
     std::os::unix::fs::symlink("bin", input.join("link")).unwrap();
@@ -379,7 +385,7 @@ fn seeded_pack_link_and_missing_executable() {
 
 #[test]
 fn archive_contains_exactly_one_exact_executable() {
-    let tree = Tree::new();
+    let tree = Tree::with_core();
     let good = pack(&tree.pack()).unwrap();
     assert_eq!(
         good.files
@@ -400,13 +406,7 @@ fn archive_contains_exactly_one_exact_executable() {
 
 #[test]
 fn seeded_incomplete_install_has_no_completion_marker() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    let installed = install(&fetch).unwrap();
-    server.join().unwrap();
+    let (_tree, fetch, installed) = installed_core();
     let _ = std::fs::remove_file(installed.directory.join(".complete.json"));
     assert_eq!(
         install(&fetch).unwrap_err().code,
@@ -774,13 +774,7 @@ fn seeded_part_fields_refuse_wrong_hash_and_size() {
 
 #[test]
 fn seeded_same_size_edit_is_refused_by_full_verification() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    let installed = install(&fetch).unwrap();
-    server.join().unwrap();
+    let (_tree, fetch, installed) = installed_core();
     let file = installed.directory.join(core_entry());
     let old = std::fs::metadata(&file).unwrap().modified().unwrap();
     let n = std::fs::metadata(&file).unwrap().len() as usize;
@@ -799,13 +793,7 @@ fn seeded_same_size_edit_is_refused_by_full_verification() {
 
 #[test]
 fn seeded_unlisted_session_executable_is_refused() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    let installed = install(&fetch).unwrap();
-    server.join().unwrap();
+    let (_tree, fetch, installed) = installed_core();
     let alias = installed.directory.join("bin/exact-session");
     assert!(!alias.exists());
     verify(&fetch).unwrap();
@@ -817,21 +805,8 @@ fn seeded_unlisted_session_executable_is_refused() {
 }
 
 #[test]
-fn warm_install_trusts_a_complete_entry_without_reading_the_archive() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    install(&fetch).unwrap();
-    server.join().unwrap();
-    std::fs::remove_file(fetch.cache.join(format!("{}.tar.gz", p.hash))).unwrap();
-    assert_eq!(install(&fetch).unwrap().fetched_bytes, 0);
-}
-
-#[test]
 fn warm_install_is_taken_on_its_app_record_and_on_no_other() {
-    let tree = Tree::new();
+    let tree = Tree::with_core();
     let p = pack(&tree.pack()).unwrap();
     let origin = tree.pack().origin;
     let fetch = tree.fetch(&p.hash, origin.to_str().unwrap().into());
@@ -845,7 +820,7 @@ fn warm_install_is_taken_on_its_app_record_and_on_no_other() {
 
 #[test]
 fn seeded_cache_under_its_origin_is_refused_whatever_entry_it_holds() {
-    let tree = Tree::new();
+    let tree = Tree::with_core();
     let p = pack(&tree.pack()).unwrap();
     let origin = tree.pack().origin;
     let fetch = tree.fetch(&p.hash, origin.to_str().unwrap().into());
@@ -861,20 +836,13 @@ fn seeded_cache_under_its_origin_is_refused_whatever_entry_it_holds() {
 }
 
 #[test]
-fn explicit_verification_rehashes_the_archive() {
-    let tree = Tree::new();
-    let p = pack(&tree.pack()).unwrap();
-    let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    let fetch = tree.fetch(&p.hash, url);
-    install(&fetch).unwrap();
-    server.join().unwrap();
+fn only_explicit_verification_needs_the_retained_archive() {
+    let (_tree, fetch, _) = installed_core();
     verify(&fetch).unwrap();
-    std::fs::write(
-        fetch.cache.join(format!("{}.tar.gz", p.hash)),
-        b"changed archive",
-    )
-    .unwrap();
+    let archive = fetch.cache.join(format!("{}.tar.gz", fetch.hash));
+    std::fs::remove_file(&archive).unwrap();
+    assert_eq!(install(&fetch).unwrap().fetched_bytes, 0);
+    std::fs::write(archive, b"changed archive").unwrap();
     assert_eq!(install(&fetch).unwrap().fetched_bytes, 0);
     assert_eq!(verify(&fetch).unwrap_err().code, "toolchain.hash-mismatch");
 }
@@ -893,6 +861,7 @@ fn hourly_origin_retains_complete_records_and_shared_parts() {
 
 #[test]
 fn seeded_missing_or_unknown_manifest_fields_are_refused() {
+    let tree = Tree::new();
     let mut base = serde_json::to_value(manifest()).unwrap();
     base["parts"] = serde_json::json!({"javascript":{"sha256":"a".repeat(64),"archive_bytes":1}});
     let core_file = format!("/files/{}", core_entry().replace('/', "~1"));
@@ -913,6 +882,7 @@ fn seeded_missing_or_unknown_manifest_fields_are_refused() {
                 .unwrap()
                 .remove(&key);
             refused(
+                &tree,
                 archive(&seed, &[(core_entry(), b"ok", b'0')]),
                 "toolchain.manifest-mismatch",
             );
@@ -924,6 +894,7 @@ fn seeded_missing_or_unknown_manifest_fields_are_refused() {
             .unwrap()
             .insert("unknown".into(), serde_json::json!(true));
         refused(
+            &tree,
             archive(&seed, &[(core_entry(), b"ok", b'0')]),
             "toolchain.manifest-mismatch",
         );
@@ -981,11 +952,22 @@ fn held(bytes: Vec<u8>, expected: String) -> Held {
         server,
     }
 }
-fn packed_runnable(tree: &Tree) -> (Packed, Vec<u8>) {
+fn packed_runnable() -> (Tree, Packed, Vec<u8>) {
+    let tree = Tree::with_core();
     let p = pack(&tree.pack()).unwrap();
     let bytes = std::fs::read(tree.pack().origin.join(format!("{}.tar.gz", p.hash))).unwrap();
-    (p, bytes)
+    (tree, p, bytes)
 }
+
+fn installed_core() -> (Tree, Fetch, Installed) {
+    let (tree, p, bytes) = packed_runnable();
+    let (url, server) = serve(bytes, p.hash.clone());
+    let fetch = tree.fetch(&p.hash, url);
+    let installed = install(&fetch).unwrap();
+    server.join().unwrap();
+    (tree, fetch, installed)
+}
+
 /// Two installers of one pin both succeed with one complete directory and leave no stage.
 fn assert_one_installed(fetch: &Fetch, a: &Installed, b: &Installed) {
     assert_eq!(a.directory, b.directory);
@@ -1000,8 +982,7 @@ fn assert_one_installed(fetch: &Fetch, a: &Installed, b: &Installed) {
 }
 #[test]
 fn two_threads_install_one_pin_at_once() {
-    let tree = Tree::new();
-    let (p, bytes) = packed_runnable(&tree);
+    let (tree, p, bytes) = packed_runnable();
     let origin = held(bytes, p.hash.clone());
     let fetch = tree.fetch(&p.hash, origin.url.clone());
     let first = {
@@ -1018,8 +999,7 @@ fn two_threads_install_one_pin_at_once() {
 }
 #[test]
 fn two_processes_install_one_pin_at_once() {
-    let tree = Tree::new();
-    let (p, bytes) = packed_runnable(&tree);
+    let (tree, p, bytes) = packed_runnable();
     let origin = held(bytes, p.hash.clone());
     let app = tree.path().join("app");
     std::fs::create_dir(&app).unwrap();
@@ -1057,14 +1037,13 @@ fn two_processes_install_one_pin_at_once() {
     };
     assert_one_installed(&fetch, &installed, &installed);
 }
-/// A live attempt's stage, under the name this process would choose first, is not this
-/// attempt's: a second installer in this process takes a fresh name and leaves it alone.
 #[test]
-fn a_live_stage_of_this_process_is_left_alone() {
-    let tree = Tree::new();
-    let (p, bytes) = packed_runnable(&tree);
-    let fetch = tree.fetch(&p.hash, String::new());
+fn install_sweeps_old_stages_and_leaves_live_attempts_alone() {
+    let (tree, p, bytes) = packed_runnable();
+    let (url, server) = serve(bytes, p.hash.clone());
+    let fetch = tree.fetch(&p.hash, url);
     std::fs::create_dir_all(&fetch.cache).unwrap();
+    // A second installer in this process must skip its first choice of name.
     let live: Vec<_> = [
         format!(".{}-{}", p.hash, std::process::id()),
         format!(".{}.{}.0.stage", p.hash, std::process::id()),
@@ -1075,25 +1054,6 @@ fn a_live_stage_of_this_process_is_left_alone() {
     for stage in &live {
         std::fs::create_dir(stage).unwrap();
     }
-    let (url, server) = serve(bytes, p.hash.clone());
-    let installed = install(&Fetch {
-        origin: url,
-        ..fetch.clone()
-    })
-    .unwrap();
-    server.join().unwrap();
-    assert!(installed.fetched_bytes > 0);
-    for stage in &live {
-        assert!(stage.is_dir(), "{} was removed", stage.display());
-    }
-}
-/// A crash between staging and publishing leaves a stage; the next fetching install sweeps a
-/// stage older than an hour and keeps a younger one, which may still be writing.
-#[test]
-fn a_crashed_attempts_stage_is_swept_by_age() {
-    let tree = Tree::new();
-    let (p, bytes) = packed_runnable(&tree);
-    let fetch = tree.fetch(&p.hash, String::new());
     let stale = fetch.cache.join(format!(".{}.1.0.stage", "b".repeat(64)));
     let young = fetch.cache.join(format!(".{}.1.0.stage", "c".repeat(64)));
     for stage in [&stale, &young] {
@@ -1102,18 +1062,17 @@ fn a_crashed_attempts_stage_is_swept_by_age() {
     }
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
     std::fs::set_times(&stale, std::fs::FileTimes::new().set_modified(old)).unwrap();
-    let (url, server) = serve(bytes, p.hash.clone());
-    install(&Fetch {
-        origin: url,
-        ..fetch.clone()
-    })
-    .unwrap();
+    let installed = install(&fetch).unwrap();
     server.join().unwrap();
+    assert!(installed.fetched_bytes > 0);
+    for stage in &live {
+        assert!(stage.is_dir(), "{} was removed", stage.display());
+    }
     assert!(!stale.exists(), "a stale stage survived the next install");
     assert!(young.join(core_entry()).is_file());
 }
 #[test]
-fn two_trees_created_at_once_are_distinct() {
+fn concurrent_fixture_names_stay_distinct_across_batches() {
     let mut names = std::collections::BTreeSet::new();
     for _ in 0..2 {
         let start = std::sync::Arc::new(std::sync::Barrier::new(16));

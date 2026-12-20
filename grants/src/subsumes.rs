@@ -13,11 +13,13 @@ pub(crate) fn host_has_empty_label(host: &str) -> bool {
 
 /// True when `host` is a strict subdomain of `suffix` (at least one label before `.suffix`).
 pub(crate) fn host_strictly_under(host: &str, suffix: &str) -> bool {
-    if host_has_empty_label(host) || host_has_empty_label(suffix) {
+    let Some(head) = host.strip_suffix(suffix) else {
         return false;
-    }
-    host.strip_suffix(suffix)
-        .is_some_and(|head| head.len() > 1 && head.ends_with('.'))
+    };
+    head.len() > 1
+        && head.ends_with('.')
+        && !host_has_empty_label(host)
+        && !host_has_empty_label(suffix)
 }
 
 fn is_local_domain_suffix(host: &str) -> bool {
@@ -28,99 +30,111 @@ fn is_local_domain_suffix(host: &str) -> bool {
     trimmed == "local" || trimmed.ends_with(".local")
 }
 
-/// True when every origin admitted by `narrower` is admitted by `wider` for HTTP fetch.
-pub fn fetch_target_subsumes(wider: &FetchTarget, narrower: &FetchTarget) -> bool {
+/// Borrowed view of a [`FetchTarget`] for allocation-free subsumption checks.
+#[derive(Clone, Copy)]
+enum FetchTargetRef<'a> {
+    Origin(&'a Origin),
+    Subdomains(&'a Origin),
+    Scheme(&'a str),
+    LocalNetwork { loopback: bool },
+}
+
+impl<'a> From<&'a FetchTarget> for FetchTargetRef<'a> {
+    fn from(target: &'a FetchTarget) -> Self {
+        match target {
+            FetchTarget::Origin(o) => Self::Origin(o),
+            FetchTarget::Subdomains(o) => Self::Subdomains(o),
+            FetchTarget::Scheme(s) => Self::Scheme(s.as_str()),
+            FetchTarget::LocalNetwork { loopback } => Self::LocalNetwork {
+                loopback: *loopback,
+            },
+        }
+    }
+}
+
+const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
+
+fn target_subsumes(
+    wider: FetchTargetRef<'_>,
+    narrower: FetchTargetRef<'_>,
+    local_schemes: [&str; 2],
+) -> bool {
     match (wider, narrower) {
-        (FetchTarget::Origin(w), FetchTarget::Origin(n)) => w == n,
-        (FetchTarget::Subdomains(w), FetchTarget::Origin(n)) => {
+        (FetchTargetRef::Origin(w), FetchTargetRef::Origin(n)) => w == n,
+        (FetchTargetRef::Subdomains(w), FetchTargetRef::Origin(n)) => {
             n.scheme == w.scheme && n.port == w.port && host_strictly_under(&n.host, &w.host)
         }
-        (FetchTarget::Subdomains(w), FetchTarget::Subdomains(n)) => {
+        (FetchTargetRef::Subdomains(w), FetchTargetRef::Subdomains(n)) => {
             n.scheme == w.scheme
                 && n.port == w.port
                 && (n.host == w.host || host_strictly_under(&n.host, &w.host))
         }
-        (FetchTarget::Scheme(ws), FetchTarget::Origin(n)) => n.scheme == *ws,
-        (FetchTarget::Scheme(ws), FetchTarget::Subdomains(n)) => n.scheme == *ws,
-        (FetchTarget::Scheme(ws), FetchTarget::Scheme(ns)) => ws == ns,
-        // `LocalNetwork` spans both `http` and `https`; a single scheme cannot cover it alone.
-        (FetchTarget::Scheme(_), FetchTarget::LocalNetwork { .. }) => false,
-        (FetchTarget::LocalNetwork { loopback: w }, FetchTarget::Origin(n)) => {
-            matches!(n.scheme.as_str(), "http" | "https") && is_local_network(&n.host, *w)
+        (FetchTargetRef::Scheme(ws), FetchTargetRef::Origin(n)) => n.scheme == ws,
+        (FetchTargetRef::Scheme(ws), FetchTargetRef::Subdomains(n)) => n.scheme == ws,
+        (FetchTargetRef::Scheme(ws), FetchTargetRef::Scheme(ns)) => ws == ns,
+        // A local network grant covers both schemes in its family.
+        (FetchTargetRef::Scheme(_), FetchTargetRef::LocalNetwork { .. }) => false,
+        (FetchTargetRef::LocalNetwork { loopback: w }, FetchTargetRef::Origin(n)) => {
+            local_schemes.contains(&n.scheme.as_str()) && is_local_network(&n.host, w)
         }
-        (FetchTarget::LocalNetwork { .. }, FetchTarget::Subdomains(n)) => {
-            matches!(n.scheme.as_str(), "http" | "https") && is_local_domain_suffix(&n.host)
+        (FetchTargetRef::LocalNetwork { .. }, FetchTargetRef::Subdomains(n)) => {
+            local_schemes.contains(&n.scheme.as_str()) && is_local_domain_suffix(&n.host)
         }
-        (FetchTarget::LocalNetwork { loopback: w }, FetchTarget::LocalNetwork { loopback: n }) => {
-            *w || !*n
-        }
+        (
+            FetchTargetRef::LocalNetwork { loopback: w },
+            FetchTargetRef::LocalNetwork { loopback: n },
+        ) => w || !n,
         _ => false,
     }
 }
 
-fn ws_target_of(grant: &Grant) -> Option<FetchTarget> {
+/// True when every origin admitted by `narrower` is admitted by `wider` for HTTP fetch.
+pub fn fetch_target_subsumes(wider: &FetchTarget, narrower: &FetchTarget) -> bool {
+    target_subsumes(wider.into(), narrower.into(), HTTP_SCHEMES)
+}
+
+fn ws_target_of(grant: &Grant) -> Option<FetchTargetRef<'_>> {
     match grant {
-        Grant::WebSocket(o) => Some(FetchTarget::Origin(o.clone())),
-        Grant::WebSocketSubdomains(o) => Some(FetchTarget::Subdomains(o.clone())),
-        Grant::WebSocketScheme(s) => Some(FetchTarget::Scheme(s.clone())),
-        Grant::WebSocketLocalNetwork { loopback } => Some(FetchTarget::LocalNetwork {
+        Grant::WebSocket(o) => Some(FetchTargetRef::Origin(o)),
+        Grant::WebSocketSubdomains(o) => Some(FetchTargetRef::Subdomains(o)),
+        Grant::WebSocketScheme(s) => Some(FetchTargetRef::Scheme(s.as_str())),
+        Grant::WebSocketLocalNetwork { loopback } => Some(FetchTargetRef::LocalNetwork {
             loopback: *loopback,
         }),
         _ => None,
     }
 }
 
-fn ws_target_subsumes(wider: &FetchTarget, narrower: &FetchTarget) -> bool {
-    match (wider, narrower) {
-        (FetchTarget::Origin(w), FetchTarget::Origin(n)) => w == n,
-        (FetchTarget::Subdomains(w), FetchTarget::Origin(n)) => {
-            n.scheme == w.scheme && n.port == w.port && host_strictly_under(&n.host, &w.host)
-        }
-        (FetchTarget::Subdomains(w), FetchTarget::Subdomains(n)) => {
-            n.scheme == w.scheme
-                && n.port == w.port
-                && (n.host == w.host || host_strictly_under(&n.host, &w.host))
-        }
-        (FetchTarget::Scheme(ws), FetchTarget::Origin(n)) => n.scheme == *ws,
-        (FetchTarget::Scheme(ws), FetchTarget::Subdomains(n)) => n.scheme == *ws,
-        (FetchTarget::Scheme(ws), FetchTarget::Scheme(ns)) => ws == ns,
-        (FetchTarget::Scheme(_), FetchTarget::LocalNetwork { .. }) => false,
-        (FetchTarget::LocalNetwork { loopback: w }, FetchTarget::Origin(n)) => {
-            matches!(n.scheme.as_str(), "ws" | "wss") && is_local_network(&n.host, *w)
-        }
-        (FetchTarget::LocalNetwork { .. }, FetchTarget::Subdomains(n)) => {
-            matches!(n.scheme.as_str(), "ws" | "wss") && is_local_domain_suffix(&n.host)
-        }
-        (FetchTarget::LocalNetwork { loopback: w }, FetchTarget::LocalNetwork { loopback: n }) => {
-            *w || !*n
-        }
-        _ => false,
-    }
-}
-
 fn fetch_parts(
     grant: &Grant,
-) -> Option<(FetchTarget, Option<&std::collections::BTreeSet<HttpMethod>>)> {
+) -> Option<(
+    FetchTargetRef<'_>,
+    Option<&std::collections::BTreeSet<HttpMethod>>,
+)> {
     match grant {
-        Grant::Fetch(o) => Some((FetchTarget::Origin(o.clone()), None)),
-        Grant::FetchSubdomains(o) => Some((FetchTarget::Subdomains(o.clone()), None)),
-        Grant::FetchScheme(s) => Some((FetchTarget::Scheme(s.clone()), None)),
+        Grant::Fetch(o) => Some((FetchTargetRef::Origin(o), None)),
+        Grant::FetchSubdomains(o) => Some((FetchTargetRef::Subdomains(o), None)),
+        Grant::FetchScheme(s) => Some((FetchTargetRef::Scheme(s.as_str()), None)),
         Grant::FetchLocalNetwork { loopback } => Some((
-            FetchTarget::LocalNetwork {
+            FetchTargetRef::LocalNetwork {
                 loopback: *loopback,
             },
             None,
         )),
-        Grant::FetchMethods { target, methods } => Some((target.clone(), Some(methods))),
+        Grant::FetchMethods { target, methods } => Some((target.into(), Some(methods))),
         _ => None,
     }
 }
 
-fn grant_covers_fetch_method(wider: &Grant, target: &FetchTarget, method: HttpMethod) -> bool {
+fn grant_covers_fetch_method(
+    wider: &Grant,
+    target: FetchTargetRef<'_>,
+    method: HttpMethod,
+) -> bool {
     let Some((wt, wm)) = fetch_parts(wider) else {
         return false;
     };
-    if !fetch_target_subsumes(&wt, target) {
+    if !target_subsumes(wt, target, HTTP_SCHEMES) {
         return false;
     }
     match wm {
@@ -129,7 +143,11 @@ fn grant_covers_fetch_method(wider: &Grant, target: &FetchTarget, method: HttpMe
     }
 }
 
-fn set_covers_fetch_method(wider: &GrantSet, target: &FetchTarget, method: HttpMethod) -> bool {
+fn set_covers_fetch_method(
+    wider: &GrantSet,
+    target: FetchTargetRef<'_>,
+    method: HttpMethod,
+) -> bool {
     if wider
         .iter()
         .any(|g| grant_covers_fetch_method(g, target, method))
@@ -138,15 +156,15 @@ fn set_covers_fetch_method(wider: &GrantSet, target: &FetchTarget, method: HttpM
     }
     // `LocalNetwork` spans `http` and `https`; two scheme grants covering both schemes for `method`
     // subsume `LocalNetwork` for `method`.
-    if matches!(target, FetchTarget::LocalNetwork { .. }) {
-        let http = FetchTarget::Scheme("http".into());
-        let https = FetchTarget::Scheme("https".into());
+    if matches!(target, FetchTargetRef::LocalNetwork { .. }) {
+        let http = FetchTargetRef::Scheme("http");
+        let https = FetchTargetRef::Scheme("https");
         let covers_http = wider
             .iter()
-            .any(|g| grant_covers_fetch_method(g, &http, method));
+            .any(|g| grant_covers_fetch_method(g, http, method));
         let covers_https = wider
             .iter()
-            .any(|g| grant_covers_fetch_method(g, &https, method));
+            .any(|g| grant_covers_fetch_method(g, https, method));
         return covers_http && covers_https;
     }
     false
@@ -155,7 +173,7 @@ fn set_covers_fetch_method(wider: &GrantSet, target: &FetchTarget, method: HttpM
 /// True when single grant `wider` admits every operation admitted by single grant `narrower`.
 pub fn grant_subsumes(wider: &Grant, narrower: &Grant) -> bool {
     if let (Some((wt, wm)), Some((nt, nm))) = (fetch_parts(wider), fetch_parts(narrower)) {
-        if !fetch_target_subsumes(&wt, &nt) {
+        if !target_subsumes(wt, nt, HTTP_SCHEMES) {
             return false;
         }
         return match (wm, nm) {
@@ -167,7 +185,7 @@ pub fn grant_subsumes(wider: &Grant, narrower: &Grant) -> bool {
         };
     }
     if let (Some(wt), Some(nt)) = (ws_target_of(wider), ws_target_of(narrower)) {
-        return ws_target_subsumes(&wt, &nt);
+        return target_subsumes(wt, nt, ["ws", "wss"]);
     }
     match (wider, narrower) {
         (Grant::FsRead(w), Grant::FsRead(n))
@@ -208,7 +226,7 @@ pub fn grant_set_subsumes(wider: &GrantSet, narrower: &GrantSet) -> bool {
 
 /// True when `wider` as a set semantically covers single grant `narrower`.
 pub fn set_subsumes_grant(wider: &GrantSet, narrower: &Grant) -> bool {
-    if wider.iter().any(|w| grant_subsumes(w, narrower)) {
+    if wider.grants.contains(narrower) || wider.iter().any(|w| grant_subsumes(w, narrower)) {
         return true;
     }
     // Decompose finite disjunctions cleanly:
@@ -216,12 +234,12 @@ pub fn set_subsumes_grant(wider: &GrantSet, narrower: &Grant) -> bool {
         return match nm {
             Some(methods) => methods
                 .iter()
-                .all(|&m| set_covers_fetch_method(wider, &nt, m)),
+                .all(|&m| set_covers_fetch_method(wider, nt, m)),
             // Unconstrained `Grant::Fetch*` admits methodless `Operation::Fetch`, which
             // method-restricted grants refuse; only unconstrained `Grant::Fetch*` (or a
             // scheme pair covering `LocalNetwork`) can subsume it.
             None => {
-                matches!(nt, FetchTarget::LocalNetwork { .. }) && {
+                matches!(nt, FetchTargetRef::LocalNetwork { .. }) && {
                     let covers_http = wider
                         .iter()
                         .any(|g| matches!(g, Grant::FetchScheme(s) if s == "http"));

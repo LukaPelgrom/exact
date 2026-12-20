@@ -957,3 +957,142 @@ fn counter_arithmetic_overflow_returns_app_refused() {
     assert_eq!(refused.observation.state, before.state);
     assert_eq!(refused.observation.revision, before.revision);
 }
+
+#[test]
+fn checkpoint_and_trace_text_roundtrip_all_variants() {
+    let intent = Intent {
+        owner: 0,
+        kind: Kind::Durable(Recovery::Idempotent),
+        handler: 7,
+        ordering: Ordering::Send(3),
+        source: Source {
+            file: 1,
+            start: 2,
+            end: 9,
+        },
+    };
+    let checkpoint = DurableState {
+        session: 5,
+        state: State::from([(1, 10), (2, -20)]),
+        capabilities: vec![
+            CapabilityView {
+                work: Work {
+                    identity: CapabilityInfo {
+                        ticket: 1,
+                        session: 4,
+                        generation: 1,
+                        owner: 0,
+                        kind: Kind::Durable(Recovery::Idempotent),
+                    },
+                    intent: intent.clone(),
+                    operation: 1,
+                },
+                status: Status::Pending { next: 2 },
+                transport_pending: true,
+            },
+            CapabilityView {
+                work: Work {
+                    identity: CapabilityInfo {
+                        ticket: 2,
+                        session: 5,
+                        generation: 1,
+                        owner: 0,
+                        kind: Kind::Durable(Recovery::Idempotent),
+                    },
+                    intent: intent.clone(),
+                    operation: 2,
+                },
+                status: Status::Consumed,
+                transport_pending: false,
+            },
+        ],
+        requests: vec![
+            RequestRecord {
+                operation: 1,
+                issued_turn: 1,
+                tickets: vec![1],
+                accepted: vec![],
+                outcome: Outcome::Pending,
+                source: intent.source,
+            },
+            RequestRecord {
+                operation: 2,
+                issued_turn: 2,
+                tickets: vec![2],
+                accepted: vec![Completion {
+                    sequence: 1,
+                    answer: Answer::Value(42),
+                }],
+                outcome: Outcome::Landed(Answer::Value(42)),
+                source: intent.source,
+            },
+            RequestRecord {
+                operation: 3,
+                issued_turn: 3,
+                tickets: vec![],
+                accepted: vec![],
+                outcome: Outcome::Refused(Verdict::AppRefused),
+                source: intent.source,
+            },
+        ],
+        held: vec![HeldWork {
+            operation: 1,
+            intent,
+        }],
+        next_ticket: 3,
+        next_operation: 4,
+    };
+    let encoded = checkpoint.to_text();
+    let decoded = DurableState::from_text(&encoded).expect("checkpoint decodes");
+    assert_eq!(decoded, checkpoint);
+    assert_eq!(decoded.to_text(), encoded);
+
+    let child = Record {
+        index: 0,
+        input: Command::Drain,
+        reads: State::from([(1, 10)]),
+        proposal: Proposal::default(),
+        verdict: Verdict::Idle,
+        released: vec![],
+        waited: vec![],
+        cancelled: vec![],
+    };
+    let trace = vec![Record {
+        index: 0,
+        input: Command::ForeignDelivery {
+            session: 9,
+            ticket: 4,
+            completion: Completion {
+                sequence: 2,
+                answer: Answer::Failed(503),
+            },
+        },
+        reads: State::from([(1, 10), (2, -20)]),
+        proposal: Proposal {
+            writes: vec![Write {
+                key: 1,
+                value: 11,
+                source: Source {
+                    file: 0,
+                    start: 1,
+                    end: 4,
+                },
+            }],
+            effects: vec![],
+        },
+        verdict: Verdict::Accepted,
+        released: vec![1, 2],
+        waited: vec![child],
+        cancelled: vec![3],
+    }];
+    let text = trace_text(&trace);
+    assert_eq!(parse_trace(&text).expect("trace decodes"), trace);
+}
+
+#[test]
+fn truncated_proposals_refuse_impossible_write_and_effect_counts() {
+    for proposal in [usize::MAX.to_string(), format!("0 {}", usize::MAX)] {
+        let trace = format!("exact-trace 2\n0\tdrain\t\t{proposal}\tIdle\t0\t-\t0\n");
+        assert!(parse_trace(&trace).is_err());
+    }
+}

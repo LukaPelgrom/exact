@@ -300,19 +300,25 @@ fn poll_fds(
         };
         (unsafe { BorrowedFd::borrow_raw(raw) }, flags)
     });
-    let mut fds = Vec::with_capacity(3);
-    fds.push(PollFd::new(&in_fd, PollFlags::IN));
+    let mut fds = [
+        PollFd::new(&in_fd, PollFlags::IN),
+        PollFd::new(&in_fd, PollFlags::empty()),
+        PollFd::new(&in_fd, PollFlags::empty()),
+    ];
+    let mut len = 1usize;
     let wake_idx = wfd.as_ref().map(|fd| {
-        let idx = fds.len();
-        fds.push(PollFd::new(fd, PollFlags::IN));
+        let idx = len;
+        fds[idx] = PollFd::new(fd, PollFlags::IN);
+        len += 1;
         idx
     });
     let extra_idx = efd.as_ref().map(|(fd, flags)| {
-        let idx = fds.len();
-        fds.push(PollFd::new(fd, *flags));
+        let idx = len;
+        fds[idx] = PollFd::new(fd, *flags);
+        len += 1;
         idx
     });
-    match poll(&mut fds, timeout) {
+    match poll(&mut fds[..len], timeout) {
         Ok(n) if n > 0 => {
             let stdin_ready = fds[0].revents().intersects(readable);
             let (wake_ready, wake_closed) = wake_idx.map_or((false, false), |idx| {
@@ -422,13 +428,14 @@ where
     let mut shown: Option<Grid> = None;
     let mut last_fullscreen: Option<(u64, u64, u64, usize, usize)> = None;
     let mut inline = (host.mode == Mode::Inline).then(|| Inline::new(host.image_protocol));
+    let mut inline_out = String::new();
     let mut stdin = io::stdin();
     let mut buf = [0u8; 4096];
     let mut wake_broken = false;
     let mut next_tick =
         Instant::now() + Duration::from_millis(host.calls().poll_interval_ms().clamp(8, 250));
 
-    loop {
+    'session: loop {
         if terminate.load(Ordering::SeqCst) || host.calls().should_quit() {
             break;
         }
@@ -473,18 +480,18 @@ where
         let overlay_opt = driver.overlay(cols, rows, host.mode);
 
         if let Some(writer) = inline.as_mut() {
-            let mut out_str = String::new();
+            inline_out.clear();
             let (ov_grid, ov_gen) = match &overlay_opt {
                 Some((g, gen)) => (Some(g), *gen),
                 None => (None, 0),
             };
             if let Some((staged, surface_update)) =
-                writer.frame_with_overlay(host, ov_grid, ov_gen, &mut out_str)
+                writer.frame_with_overlay(host, ov_grid, ov_gen, &mut inline_out)
             {
                 let t0 = Instant::now();
-                if !out_str.is_empty() {
+                if !inline_out.is_empty() {
                     let mut out = io::stdout().lock();
-                    out.write_all(out_str.as_bytes())?;
+                    out.write_all(inline_out.as_bytes())?;
                     out.flush()?;
                 }
                 let flush_ms = t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
@@ -515,7 +522,7 @@ where
                         out.write_all(b"\x1b[?2026l")?;
                         out.flush()?;
                     }
-                    shown = Some(staged.grid.clone());
+                    Grid::store_into(&mut shown, &staged.grid);
                 }
                 let flush_ms = t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
                 host.commit_presented(staged);
@@ -640,14 +647,7 @@ where
                 }
             };
             if after == After::Quit {
-                if let Some(writer) = inline.as_ref() {
-                    let mut tail = String::new();
-                    writer.finish(&mut tail);
-                    let mut out = io::stdout().lock();
-                    let _ = out.write_all(tail.as_bytes());
-                    let _ = out.flush();
-                }
-                return Ok(());
+                break 'session;
             }
         }
     }

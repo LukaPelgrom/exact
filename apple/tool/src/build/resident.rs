@@ -94,7 +94,7 @@ impl Resident {
             fs::remove_dir_all(source.parent().unwrap()).map_err(|e| e.to_string())?;
         }
         copy(app, source.parent().unwrap())?;
-        prebuilt::stamp_with(session, || Ok(output), &source, app, stage, None, None)
+        prebuilt::stamp_with(session, || Ok(output), &source, app, stage, None)
     }
 }
 pub(super) fn copy(from: &Path, to: &Path) -> Result<()> {
@@ -248,10 +248,27 @@ fn inspect(
             message
         }
     };
+    if let Err(error) = crate::admit::product_menus(plan) {
+        let message = error.to_string();
+        admission.push(error, message);
+    }
+    for refusal in crate::selection::kind_refusals(plan, true) {
+        let message = refusal.message();
+        for node in refusal.nodes {
+            let error = Failure::finding(&message, &["exact", "check", "ios"]);
+            admission.push(error, located(node.0 as usize, &message));
+        }
+    }
     let command = sharing::command_refusal(plan, !canvas.drawers.is_empty(), false);
     let placement = exact_apple_stamp::classify::unlinked_list_placement(plan);
     let wake = exact_apple_stamp::classify::unlinked_wakelock(plan);
-    for (_, message) in [command, placement, wake].into_iter().flatten() {
+    let audio = exact_apple_stamp::classify::unlinked_audio(plan);
+    let orientation = exact_apple_stamp::classify::unlinked_orientationlock(plan);
+    let delivery = exact_apple_stamp::classify::unlinked_delivery(plan);
+    for (_, message) in [command, placement, wake, orientation, audio, delivery]
+        .into_iter()
+        .flatten()
+    {
         admission.push(message.into(), message.into());
     }
     if button_metrics::sized(plan) {

@@ -13,10 +13,30 @@ fn resolving_a_reused_slot_leaves_the_text_pool_alone() {
     let current = session.reader();
     let new = current.number(next).unwrap();
     let scratch = session.texts.put(String::new()).unwrap();
+    let frame = current.get(next).unwrap().frame();
+    session.take_revision().unwrap();
     scratch.write(|_| {
+        assert_eq!(session.reader_frame(next), Some(frame));
+        assert_eq!(session.reader_frame(first), None);
+        assert!(session.scene.visible(next));
+        assert!(!session.scene.visible(first));
         assert_eq!(held.resolve(old), Some(first));
         assert_eq!(current.resolve(old), None);
         assert_eq!(current.resolve(new), Some(next));
+        assert_eq!(held.with_resolved(old, |row| row.id), Some(first));
+        assert_eq!(
+            current.with_resolved(old, |_| panic!("retired mount")),
+            None::<()>
+        );
+        assert_eq!(current.with_resolved(0, |_| ()), None);
+        #[cfg(debug_assertions)]
+        let before = current.nodes.row_reads.get();
+        assert_eq!(
+            current.with_resolved(new, |row| (row.id, row.number)),
+            Some((next, new))
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(current.nodes.row_reads.get() - before, 1);
     });
 }
 
@@ -58,6 +78,9 @@ fn changing_one_sparse_page_keeps_ranks_in_its_siblings() {
         assert_eq!((t.len(), t.rank(4095), t.select(5)), (6, 4, Some(65535)));
         assert_eq!((t.get(255), t.select(2)), (None, Some(22)));
     }
+    let mut cursor = removed.iter();
+    let walked: Vec<_> = core::iter::from_fn(|| cursor.next_mapped(|&slot| slot)).collect();
+    assert_eq!(walked, [0, 15, 22, 256, 4095, 65535]);
     assert_eq!((held.get(255), held.select(2)), (Some(255), Some(16)));
 }
 
@@ -251,4 +274,419 @@ fn a_bulk_revision_releases_scratch_and_a_sparse_edit_reuses_its_page() {
     assert!(session.staged_text.rows.get(last.slot).is_some());
     session.staged_text.rows.refuse_page = true;
     session.turn(|turn| turn.set_text(last, "again")).unwrap();
+}
+
+#[test]
+fn replacing_a_refused_revision_keeps_both_removal_batches_in_quarantine() {
+    let mut session = crate::CoreSession::new(1);
+    let [first, second, third] = session
+        .turn(|t| {
+            Ok([
+                t.create_text("a")?,
+                t.create_text("b")?,
+                t.create_text("c")?,
+            ])
+        })
+        .unwrap();
+    let initial = session.freeze_reader(None).unwrap();
+    session.acknowledge(initial).unwrap();
+    session.turn(|t| t.remove(first)).unwrap();
+    let refused = session.freeze_reader(None).unwrap();
+    session
+        .turn(|t| {
+            t.remove(third)?;
+            t.remove(second)
+        })
+        .unwrap();
+    let replacement = session.republish_whole(refused).unwrap();
+    assert_eq!(session.acknowledge(refused), Err(CoreFault::StaleBase));
+    assert_eq!(session.turn(|t| t.create_text("pending")).unwrap().slot, 3);
+    session.acknowledge(replacement).unwrap();
+    for old in [first, second, third] {
+        let new = session.turn(|t| t.create_text("reused")).unwrap();
+        assert_eq!(new.slot, old.slot);
+        assert_eq!(new.generation, old.generation + 1);
+    }
+}
+
+#[test]
+fn cursor_encoding_coalesced_splices_and_property_dedup_match_semantics() {
+    use crate::layout_seam::{Constraints, LayoutKind};
+    use crate::scene_delta::{NodeEdit, PendingItem, StringProperty};
+    use crate::style_ir::{StyleIr, StyleOperand, StylePropId, StyleRule, StyleSite, StyleValue};
+
+    let mut session = crate::CoreSession::new(71);
+    session.set_layout_driver(Some(alloc::boxed::Box::new(
+        crate::layout_seam::tests::MockDriver::default(),
+    )));
+    let bordered = StyleSite::new(
+        StyleIr::compile(&[
+            StyleRule {
+                selector: Default::default(),
+                specificity: 1,
+                order: 0,
+                property: StylePropId::BORDER_WIDTH_TOP,
+                operand: StyleOperand::Value(StyleValue::Factor(1.0f32.to_bits())),
+            },
+            StyleRule {
+                selector: Default::default(),
+                specificity: 1,
+                order: 1,
+                property: StylePropId::BORDER_STYLE_TOP,
+                operand: StyleOperand::Value(StyleValue::Keyword(1)),
+            },
+        ])
+        .unwrap(),
+    );
+
+    let (root, cards, leaves) = session
+        .turn(|t| {
+            let root = t.layout_node(
+                "",
+                None,
+                LayoutKind::Container,
+                Constraints::new(640 * 64, 480 * 64),
+                Default::default(),
+            )?;
+            let mut cards = Vec::new();
+            let mut leaves = Vec::new();
+            for i in 0..8usize {
+                let card = t.layout_node(
+                    "",
+                    Some(root),
+                    LayoutKind::Container,
+                    Constraints::default(),
+                    bordered.clone(),
+                )?;
+                t.set_string_property(card, StringProperty::SemanticTag, "article")?;
+                t.set_style_choice(card, 1, 2)?;
+                t.set_style_choice(card, 3, 4)?;
+                let a = t.layout_node(
+                    "shared",
+                    Some(card),
+                    LayoutKind::Text,
+                    Constraints::default(),
+                    Default::default(),
+                )?;
+                t.set_role(a, Some(1))?;
+                let b = t.layout_node(
+                    if i == 3 { "dialog-leaf" } else { "shared" },
+                    Some(card),
+                    LayoutKind::Text,
+                    Constraints::default(),
+                    Default::default(),
+                )?;
+                if i == 3 {
+                    t.set_string_property(b, StringProperty::Id, "modal-1")?;
+                    t.set_string_property(b, StringProperty::SemanticTag, "dialog")?;
+                }
+                cards.push(card);
+                leaves.push((a, b));
+            }
+            t.set_string_property(cards[0], StringProperty::NavigationKey, "42")?;
+            t.set_string_property(cards[1], StringProperty::NavigationBack, "back")?;
+            Ok((root, cards, leaves))
+        })
+        .unwrap();
+
+    // Coalesced parent order preserves exact ascending insertion order.
+    let order = session.reader().child_order(root);
+    assert_eq!(order.len() as usize, cards.len());
+    for (i, &card) in cards.iter().enumerate() {
+        assert_eq!(order.get(i as u32), Some(card));
+    }
+
+    // Deduplicated cards share properties without aliasing subsequent mutations or rollbacks.
+    let p2 = session.reader().get(cards[2]).unwrap().properties;
+    let p3 = session.reader().get(cards[3]).unwrap().properties;
+    assert_eq!(p2, p3);
+    assert!(p2.identical(&p3));
+
+    let rev = session.take_revision().unwrap();
+    let expected = core::iter::once(root).chain(
+        cards
+            .iter()
+            .zip(&leaves)
+            .flat_map(|(&card, &(a, b))| [card, a, b]),
+    );
+    assert!(rev
+        .delta
+        .records()
+        .map(|(edit, _)| edit.id())
+        .eq(expected.clone()));
+    assert!(session
+        .reader()
+        .preorder(&[root])
+        .map(|r| r.unwrap().0.id)
+        .eq(expected));
+    assert_eq!(rev.delta.child_splices().count(), 1 + cards.len());
+    assert!(!rev.delta.encode().unwrap().is_empty());
+
+    let ep = rev.epoch;
+    drop(rev);
+    session.acknowledge(ep).unwrap();
+
+    // Mutating one deduplicated card leaves its peer intact; refusal rolls back cleanly.
+    let refused = session.turn(|t| {
+        t.set_style_choice(cards[2], 1, 9)?;
+        assert!(t.has_dialog_target("modal-1", 99, crate::DialogTarget::Modal));
+        t.remove(leaves[3].1)?;
+        assert!(!t.has_dialog_target("modal-1", 99, crate::DialogTarget::Modal));
+        let sites = t.split_sites(98, 99);
+        assert_eq!(sites.keyed, alloc::vec![(cards[0], 42)]);
+        assert_eq!(sites.outlets, alloc::vec![cards[1]]);
+        let stale = SlotId {
+            generation: cards[2].generation + 1,
+            ..cards[2]
+        };
+        t.set_style_choice(stale, 1, 7)
+    });
+    assert_eq!(
+        refused,
+        Err(crate::CoreVerdict::Refused(crate::RefusalCause::Fault(
+            CoreFault::StaleSlot
+        )))
+    );
+    assert!(session.take_revision().is_none());
+    let choice = |session: &crate::CoreSession, id| {
+        session.reader().get(id).unwrap().properties.style_choice(1)
+    };
+    for &id in &cards[2..4] {
+        assert_eq!(choice(&session, id), Some(2));
+    }
+
+    session
+        .turn(|t| {
+            t.set_style_choice(cards[2], 1, 9)?;
+            t.set_text(leaves[0].0, "edited")
+        })
+        .unwrap();
+    assert_eq!(choice(&session, cards[2]), Some(9));
+    assert_eq!(choice(&session, cards[3]), Some(2));
+    let mut visited = Vec::new();
+    assert_eq!(
+        session.visit_pending(|item| {
+            if let PendingItem::Updated(n) = item {
+                visited.push(n.id);
+            }
+            true
+        }),
+        Some(true)
+    );
+    let edit_ids: Vec<_> = session.pending_edit_ids().collect();
+    assert_eq!(visited, edit_ids);
+    let rev2 = session.take_revision().unwrap();
+    let rec2: Vec<_> = rev2.delta.records().collect();
+    assert!(rec2
+        .iter()
+        .any(|(e, _)| matches!(e, NodeEdit::Updated(n) if n.id == cards[2])));
+    assert!(rec2
+        .iter()
+        .any(|(e, _)| matches!(e, NodeEdit::Updated(n) if n.id == leaves[0].0)));
+    assert!(!rev2.delta.encode().unwrap().is_empty());
+}
+
+#[test]
+fn dialog_targets_use_the_first_matching_id_before_testing_its_role() {
+    use crate::DialogTarget::{Anchor, Modal, Popover};
+    use columns::{link, Kind};
+    static LINK: columns::Link = link(|_, _| unreachable!());
+    let mut session = crate::CoreSession::new(73);
+    let first = session
+        .turn(|t| {
+            let first = t.create_text("first")?;
+            let second = t.create_text("second")?;
+            for id in [first, second] {
+                t.set_string_property(id, StringProperty::Id, "target")?;
+            }
+            t.set_string_property(second, StringProperty::SemanticTag, "dialog")?;
+            Ok(first)
+        })
+        .unwrap();
+    session
+        .turn(|t| {
+            assert!(!t.has_dialog_target("target", 99, Modal));
+            assert!(t.has_dialog_target("target", 99, Anchor));
+            t.set_column(&LINK, first, 99, Kind::Bool, Some(Operand::Bool(true)))?;
+            assert!(t.has_dialog_target("target", 99, Popover));
+            t.set_string_property(first, StringProperty::RoleTokens, "alertdialog")?;
+            assert!(!t.has_dialog_target("target", 99, Popover));
+            assert!(t.has_dialog_target("target", 99, Modal));
+            t.clear_string_property(first, StringProperty::RoleTokens)?;
+            t.set_string_property(first, StringProperty::Id, "")?;
+            assert!(!t.has_dialog_target("", 99, Anchor));
+            assert!(t.has_dialog_target("target", 99, Modal));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn text_query_keeps_its_snapshot_while_the_session_advances() {
+    let mut session = crate::CoreSession::new(74);
+    let id = session.turn(|t| t.create_text("held")).unwrap();
+    let held = session.reader();
+    let texts = held
+        .texts(Some(id), |slot| {
+            session.turn(|t| t.set_text(slot, "new")).unwrap();
+            true
+        })
+        .unwrap();
+    assert_eq!(texts, ["held"]);
+    assert!(session.reader().get(id).unwrap().text == "new");
+}
+
+#[test]
+fn an_update_visitor_can_release_the_previous_revision() {
+    let mut session = crate::CoreSession::new(1);
+    let [kept, a, b] = session
+        .turn(|t| {
+            Ok([
+                t.create_text("before")?,
+                t.create_text("a")?,
+                t.create_text("b")?,
+            ])
+        })
+        .unwrap();
+    let mut held = session.take_revision();
+    let epoch = held.as_ref().unwrap().epoch;
+    let removed = [a, b].map(|id| session.reader().get(id).unwrap().text);
+    session
+        .turn(|t| {
+            t.set_text(kept, "after")?;
+            t.remove(a)?;
+            t.remove(b)
+        })
+        .unwrap();
+
+    let result = session.visit_pending(|item| {
+        let PendingItem::Updated(row) = item else {
+            panic!("expected the update first");
+        };
+        drop(held.take().unwrap());
+        assert!(removed.iter().all(|text| !text.0.sole()));
+        assert_eq!(row.id, kept);
+        assert_eq!(row.text, "after");
+        false
+    });
+    assert_eq!(result, Some(false));
+    assert!(removed.iter().all(|text| text.0.sole()));
+    session.acknowledge(epoch).unwrap();
+    let next = session.take_revision().unwrap();
+    assert_eq!(next.base, epoch);
+    assert!(next
+        .delta
+        .records()
+        .map(|(edit, _)| edit.id())
+        .eq([kept, a, b]));
+}
+
+#[test]
+fn a_removal_visitor_can_release_the_previous_revision() {
+    use crate::layout_seam::{Constraints, LayoutKind};
+    let mut session = crate::CoreSession::new(75);
+    session.set_layout_driver(Some(alloc::boxed::Box::new(
+        crate::layout_seam::tests::MockDriver::default(),
+    )));
+    let child = session
+        .turn(|t| {
+            let space = Constraints::new(6400, 6400);
+            let root = t.layout_node("", None, LayoutKind::Container, space, Default::default())?;
+            t.layout_node(
+                "child",
+                Some(root),
+                LayoutKind::Text,
+                space,
+                Default::default(),
+            )
+        })
+        .unwrap();
+    let mut held = session.take_revision();
+    session.turn(|t| t.remove(child)).unwrap();
+    assert_eq!(
+        session.visit_pending(|item| {
+            assert!(matches!(item, PendingItem::Removed(id) if id == child));
+            drop(held.take().unwrap());
+            false
+        }),
+        Some(false)
+    );
+}
+
+#[test]
+fn bulk_release_preserves_a_borrowed_text() {
+    let mut session = crate::CoreSession::new(1);
+    let last = session
+        .turn(|turn| {
+            for _ in 0..256 {
+                turn.create_text("row")?;
+            }
+            turn.create_text("last")
+        })
+        .unwrap();
+    let text = session.reader().get(last).unwrap().text;
+    let epoch = session.take_revision().unwrap().epoch;
+    assert!(session.staged_text.rows.get(last.slot).is_some());
+    text.with_str(|value| {
+        session.release_records();
+        assert_eq!(value, "last");
+    });
+    assert!(session.staged_text.rows.get(last.slot).is_none());
+    session.acknowledge(epoch).unwrap();
+}
+
+#[test]
+fn display_text_and_roles_follow_the_published_row() {
+    use StringProperty::{Label, RoleTokens, Value};
+    let mut session = crate::CoreSession::new(1);
+    let id = session
+        .turn(|t| {
+            let id = t.create_text("Résumé")?;
+            t.set_string_property(id, RoleTokens, "heading")?;
+            t.set_heading_level(id, 3)?;
+            t.set_string_property(id, Label, "Title")?;
+            t.set_string_property(id, Value, "draft")?;
+            Ok(id)
+        })
+        .unwrap();
+    let held = session.reader();
+    session
+        .turn(|t| {
+            t.set_string_property(id, RoleTokens, "heading\tlog")?;
+            t.set_string_property(id, Value, "")?;
+            t.clear_string_property(id, Label)
+        })
+        .unwrap();
+    let current = session.reader().get(id).unwrap();
+    let fields = current.display_fields(false, true).unwrap();
+    assert!(fields.heading.is_none() && fields.text.is_none() && fields.label.is_none());
+    assert!(current.properties.has_role_token("log"));
+    assert!(!current.properties.has_role_token("LOG"));
+    let old = held.get(id).unwrap();
+    assert!(!old.properties.has_role_token("log"));
+    let title = old.display_fields(true, true).unwrap();
+    assert_eq!(title.heading.unwrap().0, 3);
+    assert_eq!(title.text.as_deref(), Some("Résumé"));
+    assert_eq!(title.label.as_deref(), Some("Title"));
+    let input = old.display_fields(false, true).unwrap();
+    assert_eq!(input.text.as_deref(), Some("draft"));
+    assert!(old.display_fields(false, false).unwrap().text.is_none());
+}
+
+#[test]
+fn removal_checks_only_its_own_pages_after_acknowledgement() {
+    let mut session = crate::CoreSession::new(1);
+    let id = session.turn(|t| t.create_text("row")).unwrap();
+    let epoch = session.take_revision().unwrap().epoch;
+    session.acknowledge(epoch).unwrap();
+    session.release_records();
+    // An unrelated empty page makes a scan outside the removal set observable.
+    let other = crate::slot::SLOT_LIMIT - 1;
+    session.nodes.rows.ensure(other).unwrap();
+    session.turn(|t| t.remove(id)).unwrap();
+    let epoch = session.take_revision().unwrap().epoch;
+    session.acknowledge(epoch).unwrap();
+    session.release_records();
+    assert!(session.nodes.rows.get(id.slot).is_none());
+    assert!(session.nodes.rows.get(other).is_some());
 }

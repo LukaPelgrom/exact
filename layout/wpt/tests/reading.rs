@@ -11,11 +11,13 @@
 use crate::{
     css,
     document::{Child, Document, AHEM},
+    mutations::{flex::Edit, ScriptAction},
 };
-use std::fmt::Write;
+use exact_layout::LayoutUnit;
+use std::{collections::BTreeMap, fmt::Write};
 
 pub const BEFORE_CLASS: &str = "exact-before-";
-const VOID: [&str; 5] = ["br", "img", "input", "link", "meta"];
+const VOID: [&str; 6] = ["br", "hr", "img", "input", "link", "meta"];
 
 /// The URL path the reading of `path` is served at, beside the original so
 /// that relative references resolve the same.
@@ -42,9 +44,55 @@ fn escape(text: &str, attribute: bool) -> String {
 pub struct Styles {
     pub elements: Vec<String>,
     pub before: Vec<Option<String>>,
+    pub first: BTreeMap<usize, LineStyle>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct LineStyle {
+    pub line: Option<LayoutUnit>,
+    pub letter: Option<LayoutUnit>,
 }
 
 impl Styles {
+    // Select by child position so the reading adds no class that a
+    // checker could observe. An appended harness log leaves these paths intact.
+    fn line_rules(&self, doc: &Document<'_>, css: &mut String) {
+        if self.first.is_empty() {
+            return;
+        }
+        let mut positions = vec![0; doc.elements.len()];
+        for node in &doc.elements {
+            let mut n = 0;
+            for child in &node.children {
+                if let Child::Element(i) = child {
+                    n += 1;
+                    positions[*i] = n;
+                }
+            }
+        }
+        for (&index, style) in &self.first {
+            let mut path = vec![index];
+            path.extend(
+                doc.ancestors(index)
+                    .take_while(|&i| doc.elements[i].name != "body"),
+            );
+            let mut selector = String::from("body");
+            for i in path.into_iter().rev() {
+                write!(selector, ">:nth-child({})", positions[i]).unwrap();
+            }
+            for (pseudo, value) in [("first-line", style.line), ("first-letter", style.letter)] {
+                if let Some(height) = value {
+                    write!(
+                        css,
+                        "{selector}::{pseudo}{{line-height:{}px}}",
+                        height.to_f64()
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
     // Only the target's font-size is rewritten by the script. Any other
     // changed declaration (including a resolved calc) would stay frozen
     // at its initial value in the browser reading.
@@ -62,8 +110,9 @@ impl Styles {
 }
 
 pub fn html(doc: &Document<'_>, styles: &Styles) -> String {
-    let mut out = String::from("<!DOCTYPE html>");
+    let mut out = String::from(if doc.quirks { "" } else { "<!DOCTYPE html>" });
     let mut extra_style = String::new();
+    styles.line_rules(doc, &mut extra_style);
     for (idx, bs) in styles.before.iter().enumerate() {
         if let Some(css) = bs {
             write!(
@@ -71,6 +120,24 @@ pub fn html(doc: &Document<'_>, styles: &Styles) -> String {
                 ".{BEFORE_CLASS}{idx}::before{{content:'';{css}}}"
             )
             .unwrap();
+        }
+    }
+    for action in &doc.actions {
+        // The reading freezes initial sizes inline. Only the class change
+        // overrides them, on the elements checked by both cascades.
+        match action {
+            ScriptAction::WidthClass {
+                index,
+                class,
+                width,
+            } => {
+                let id = &doc.elements[*index].attrs["id"];
+                write!(extra_style, "#{id}.{class}{{width:{width}!important}}").unwrap();
+            }
+            ScriptAction::Flex(Edit::AutoHeight { class, query, .. }) => {
+                write!(extra_style, "body.{class}>{query}{{height:auto!important}}").unwrap();
+            }
+            _ => (),
         }
     }
     element(doc, styles, &extra_style, 0, &mut out);

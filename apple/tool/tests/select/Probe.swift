@@ -66,8 +66,25 @@ struct Probe {
     precondition(button.titleLabel!.frame.minX > button.bounds.midX)
     precondition(button.titleLabel!.textAlignment == .right)
     let initialX = button.titleLabel!.frame.maxX
+    var handlerCalls = 0
+    var observedDirection: UIUserInterfaceLayoutDirection?
+    var observedInsets: NSDirectionalEdgeInsets?
+    button.configurationUpdateHandler = { current in
+      let face = current.configuration
+      precondition(face != nil)
+      observedDirection = current.effectiveUserInterfaceLayoutDirection
+      observedInsets = face?.contentInsets
+      handlerCalls += 1
+    }
+    button.setNeedsUpdateConfiguration()
+    button.layoutIfNeeded()
+    handlerCalls = 0
     scene.insets = ExactSceneFieldInsets(node: 1, top: 3, right: 7, bottom: 5, left: 19)
     sync()
+    precondition(
+      handlerCalls > 0
+        && observedInsets == NSDirectionalEdgeInsets(top: 3, leading: 19, bottom: 5, trailing: 7),
+      "inset reset must preserve and rerun configurationUpdateHandler")
     precondition(abs(initialX - button.titleLabel!.frame.maxX - 7) <= 1)
     precondition(
       button.configuration?.contentInsets
@@ -76,13 +93,36 @@ struct Probe {
     button.semanticContentAttribute = .forceRightToLeft
     scene.select.flags = SceneFlag.layoutRtl
     scene.style.alignment = SceneKernelTextAlign.left.rawValue + 1
+    handlerCalls = 0
     sync()
+    precondition(
+      handlerCalls > 0 && observedDirection == .rightToLeft
+        && observedInsets == NSDirectionalEdgeInsets(top: 3, leading: 7, bottom: 5, trailing: 19),
+      "direction reset must preserve and rerun configurationUpdateHandler")
     precondition(button.effectiveUserInterfaceLayoutDirection == .rightToLeft)
     precondition(button.titleLabel!.frame.maxX < button.bounds.midX)
     precondition(button.titleLabel!.textAlignment == .left)
     precondition(
       button.configuration?.contentInsets
         == NSDirectionalEdgeInsets(top: 3, leading: 7, bottom: 5, trailing: 19))
+    // Flip direction with equal horizontal insets so only faceDirection triggers the reset.
+    let symmetric = NSDirectionalEdgeInsets(top: 3, leading: 11, bottom: 5, trailing: 11)
+    scene.insets = ExactSceneFieldInsets(node: 1, top: 3, right: 11, bottom: 5, left: 11)
+    scene.style.alignment = 0
+    sync()
+    precondition(button.configuration?.contentInsets == symmetric)
+    precondition(button.titleLabel!.frame.minX > button.bounds.midX)
+    scene.select.flags = 0
+    handlerCalls = 0
+    observedDirection = nil
+    observedInsets = nil
+    sync()
+    precondition(
+      handlerCalls > 0 && observedDirection == .leftToRight && observedInsets == symmetric,
+      "direction-only reset must preserve and rerun configurationUpdateHandler")
+    precondition(button.effectiveUserInterfaceLayoutDirection == .leftToRight)
+    precondition(button.titleLabel!.frame.maxX < button.bounds.midX)
+    precondition(button.configuration?.contentInsets == symmetric)
     scene.insets = nil
     scene.select.flags = SceneFlag.disabled
     scene.style.alignment = SceneKernelTextAlign.center.rawValue + 1
@@ -131,10 +171,13 @@ struct Probe {
     button.sendAction(items[1])
     precondition(host.choices == ["p"], "ignore callbacks from the replaced menu")
     let retained = button.menu!.children.first as! UIAction
+    precondition(button.configurationUpdateHandler != nil)
     host.resetRecycledSelect(button)
     button.sendAction(retained)
     precondition(button.menu == nil && !button.changesSelectionAsPrimaryAction)
-    precondition(button.configuration == nil && button.currentTitle == nil)
+    precondition(
+      button.configuration == nil && button.configurationUpdateHandler == nil
+        && button.currentTitle == nil)
     precondition(host.choices == ["p"])
   }
 }

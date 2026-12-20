@@ -9,7 +9,7 @@ pub use handles::*;
 mod record;
 use exact_engine_api::{
     Acknowledgement, Answered, CapabilityInfo, Event, Question, Reply as Completion, Revision,
-    Ticket, Turn, Verdict, Viewport, Work,
+    TestClock, Ticket, Turn, Verdict, Viewport, Work,
 };
 pub use record::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -63,6 +63,27 @@ pub enum DragFormat {
     File(String, String),
 }
 
+/// A square test viewport has no long axis. Turn its split with the safe edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOrientation {
+    Portrait = 0,
+    #[default]
+    LandscapeLeft = 1,
+    PortraitUpsideDown = 2,
+    LandscapeRight = 3,
+}
+
+impl TestOrientation {
+    pub fn landscape(self) -> bool {
+        matches!(self, Self::LandscapeLeft | Self::LandscapeRight)
+    }
+
+    pub fn columns(self, size: Viewport) -> bool {
+        size.width > size.height || (size.width == size.height && self.landscape())
+    }
+}
+
 /// The engine's methods (LLP 1172.005), one each, then what the session adds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,8 +113,14 @@ pub enum Op {
     State(exact_session_host::StateRead),
     /// Only available in an authored test session.
     TestValue(String),
+    TestPreference {
+        name: String,
+        value: String,
+    },
     /// Read the next deadline without advancing the authored test's clock.
     TestDeadline,
+    /// Advance through the next release or the end of the authored interval.
+    TestClock(TestClock),
     /// Match one committed value without exporting its contents.
     TestMatches {
         path: String,
@@ -102,11 +129,14 @@ pub enum Op {
     /// Take failed resource and send deliveries since the preceding authored assertion read.
     TestFailures,
     Screen,
+    /// Mounted image nodes for a verifier replay. The core revision carries them as boxes.
+    ImageNodes,
     /// Read the requested test IDs and dimensions from one settled hostless scene.
     Layout(Vec<(String, String)>),
     /// The controls with this accessible name that a person could press in the settled
     /// hostless scene, in reading order.
     Named(String),
+    TestName(String),
     TestFocus(String),
     DragOffer(String),
     Show(Option<String>),
@@ -124,6 +154,16 @@ pub enum Op {
     TakeCancelled,
     TakeRevision,
     Resize(Viewport),
+    /// Set the authored size and optional top, right, bottom and left insets.
+    /// A fold may supply the hinge start and gap along the long axis.
+    /// Older calls without orientation split square windows into columns.
+    TestViewport(
+        Viewport,
+        Option<[f32; 4]>,
+        #[serde(default)] bool,
+        #[serde(default)] Option<[f32; 2]>,
+        #[serde(default)] TestOrientation,
+    ),
     Acknowledge(Acknowledgement),
     Refuse(Acknowledgement),
     Open(String),
@@ -139,14 +179,17 @@ pub enum Op {
     /// Walk the session's app from launch with no host (LLP 1172.025 A8), to `depth` inputs
     /// after each open and `states` states (the walk's own bound where none), on a worker of
     /// its own: a handle at once, whose verdict is the receipt.
-    StartVerify {
-        depth: Option<u32>,
-        states: Option<u64>,
-        #[serde(default)]
-        merge: Option<String>,
-    },
+    StartVerify(VerifyRequest),
     Url,
     Turns(u64),
+    /// Read the engine position without transferring turn records.
+    Progress,
+    /// Report the effects of turns from this index. The delivery report already
+    /// accounts for a refused commit on the named reply.
+    Effects {
+        from: u64,
+        reply: Option<Ticket>,
+    },
     /// Post one input and run it, before the session takes another request: the posted
     /// verdict when it is not `Queued`, else the turn's.
     Input(Event),
@@ -249,6 +292,8 @@ pub enum Until {
         names: Vec<String>,
         read: exact_session_host::StateRead,
     },
+    /// Release startup replies and wait for all app calls without advancing time.
+    TestData,
     /// Compare a committed leaf in an authored hostless test.
     TestState { path: String, expected: TestValue },
     /// The last produced revision at admission, or a named revision.
@@ -275,6 +320,23 @@ pub struct DeliveryReport {
     pub refusal: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Progress {
+    /// Selections can advance a checkpoint without advancing this index.
+    pub next_turn: u64,
+    pub now_ms: f64,
+    /// The clamped position if the last turn scrolled.
+    pub position: Option<exact_engine_api::ScrollPosition>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Effects {
+    pub progress: Progress,
+    pub url: String,
+    pub released: Vec<Work<CapabilityInfo>>,
+    pub cancelled: Vec<Ticket>,
+}
+
 /// One answer per op; a sync's refusal and a posted verdict are both `Verdict`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,11 +350,14 @@ pub enum Answer {
     State(Result<Vec<String>, String>),
     TestValue(Result<TestValue, String>),
     TestDeadline(Result<Option<exact_engine_api::Deadline>, String>),
+    TestClock(Result<Option<TestClock>, String>),
     TestMatches(Result<(), String>),
     TestFailures(Result<Vec<TestFailure>, String>),
     Screen(Result<Vec<String>, String>),
+    ImageNodes(Vec<u32>),
     Layout(Result<Vec<f64>, String>),
     Named(Result<Vec<u32>, String>),
+    TestName(Result<String, String>),
     TestFocus(Result<bool, String>),
     DragOffer(Result<Vec<DragFormat>, String>),
     Shown(Result<Option<(Vec<String>, selection::Selection)>, String>),
@@ -315,6 +380,8 @@ pub enum Answer {
         text_verified: bool,
     },
     Turns(Vec<Turn>),
+    Progress(Progress),
+    Effects(Result<Effects, (u64, Verdict, Commit)>),
     /// What satisfied a wait: the texts shown, or how the work settled.
     Held(String),
     /// A host's answer to `Op::Host`, as `exact-session-host` writes it.
@@ -461,6 +528,8 @@ pub enum Code {
     NoHost,
     /// A host is opening, or the handle does not belong to this session.
     Busy,
+    /// The hostless engine could not start for this operation.
+    Engine,
     /// A checked edit could not identify its declaration.
     EditRefused,
 }

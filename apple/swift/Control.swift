@@ -20,11 +20,15 @@ class ControlLabel: UILabel {
 }
 extension SessionView {
   func packedControlColour(_ light: UInt32, _ dark: UInt32) -> UIColor {
-    UIColor { traits in
-      let n = traits.userInterfaceStyle == .dark ? dark : light
-      return UIColor(
-        red: CGFloat(n >> 24 & 255) / 255, green: CGFloat(n >> 16 & 255) / 255,
-        blue: CGFloat(n >> 8 & 255) / 255, alpha: CGFloat(n & 255) / 255)
-    }
+    controlColour(light, dark)
+  }
+}
+
+func controlColour(_ light: UInt32, _ dark: UInt32) -> UIColor {
+  UIColor { traits in
+    let n = traits.userInterfaceStyle == .dark ? dark : light
+    return UIColor(
+      red: CGFloat(n >> 24 & 255) / 255, green: CGFloat(n >> 16 & 255) / 255,
+      blue: CGFloat(n >> 8 & 255) / 255, alpha: CGFloat(n & 255) / 255)
   }
 }

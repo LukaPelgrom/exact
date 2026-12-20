@@ -75,7 +75,7 @@ fn request_json_into(json: &Json, out: &mut String, #[cfg(test)] visits: &mut us
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(key).expect("a JSON key"));
+                crate::encoding::push_json_str(key, out);
                 out.push(':');
                 request_json_into(
                     value,
@@ -86,7 +86,9 @@ fn request_json_into(json: &Json, out: &mut String, #[cfg(test)] visits: &mut us
             }
             out.push('}');
         }
-        _ => out.push_str(&json.to_string()),
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::String(s) => crate::encoding::push_json_str(s, out),
     }
 }
 
@@ -132,6 +134,10 @@ mod tests {
 
     #[test]
     fn request_json_visits_each_input_node_once_and_refuses_repeated_work() {
+        let mixed = serde_json::json!({"é\n":[null,true,false,"\"\\\u{8}\u{c}"]});
+        let mut body = String::new();
+        request_json(&mixed, &mut body);
+        assert_eq!(body, mixed.to_string());
         for n in [8, 64] {
             let input = serde_json::json!({"alpha":24.0,"items":vec![24.5;n]});
             let bound = n + 3; // object, scalar, array, then N array elements

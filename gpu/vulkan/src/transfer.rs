@@ -13,6 +13,8 @@ const CHUNK: usize = 1 << 20;
 #[derive(Default)]
 pub(super) struct Belt {
     pub readback: bool,
+    #[cfg(any(test, feature = "readback-reuse"))]
+    pub spare: Option<(ReadbackId, Vec<u8>)>,
     idle: BTreeMap<u64, Vec<ffi::Buffer>>,
     pub quota: BTreeMap<u64, usize>,
 }
@@ -74,35 +76,41 @@ impl Belt {
         }
     }
 
+    fn picture(&mut self, _id: ReadbackId, src: &[u8]) -> Vec<u8> {
+        #[cfg(any(test, feature = "readback-reuse"))]
+        if let Some((_, mut bytes)) = self.spare.take_if(|(id, _)| *id == _id)
+            && bytes.capacity() >= src.len()
+        {
+            bytes.clear();
+            bytes.extend_from_slice(src);
+            return bytes;
+        }
+        src.to_vec()
+    }
+
     pub fn finish(&mut self, mut transfers: Transfers) -> Vec<ReplyBody> {
         let replies = transfers
             .reads
             .drain(..)
-            .map(|r| match r {
-                Read::Texture {
-                    slice,
-                    id,
-                    size,
-                    format,
-                } => {
-                    let bytes = transfers.chunks[slice.chunk]
-                        .buffer
-                        .read(slice.offset, slice.len)
-                        .to_vec();
-                    ReplyBody::Readback {
+            .map(|read| {
+                let slice = read.slice();
+                let src = transfers.chunks[slice.chunk]
+                    .buffer
+                    .read(slice.offset, slice.len);
+                match read {
+                    Read::Texture {
+                        id, size, format, ..
+                    } => ReplyBody::Readback {
                         id,
                         width: size.width,
                         height: size.height,
                         format,
-                        bytes,
-                    }
-                }
-                Read::Buffer { slice, id } => {
-                    let bytes = transfers.chunks[slice.chunk]
-                        .buffer
-                        .read(slice.offset, slice.len)
-                        .to_vec();
-                    ReplyBody::BufferReadback { id, bytes }
+                        bytes: self.picture(id, src),
+                    },
+                    Read::Buffer { id, .. } => ReplyBody::BufferReadback {
+                        id,
+                        bytes: src.to_vec(),
+                    },
                 }
             })
             .collect();

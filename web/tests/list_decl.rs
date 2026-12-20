@@ -23,13 +23,13 @@ fn build_app(app: &Path, development: bool) -> (serde_json::Value, String, Strin
 
 fn build_source(source: &str, development: bool) -> (serde_json::Value, String, String) {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("app.json"),
-        fs::read(fixture_dir().join("app.json")).unwrap(),
-    )
-    .unwrap();
-    fs::write(dir.path().join("app.contract"), source).unwrap();
-    build_app(dir.path(), development)
+    // The publisher includes the app directory name in source locations.
+    let fixture = fixture_dir();
+    let app = dir.path().join(fixture.file_name().unwrap());
+    fs::create_dir(&app).unwrap();
+    fs::copy(fixture.join("app.json"), app.join("app.json")).unwrap();
+    fs::write(app.join("app.contract"), source).unwrap();
+    build_app(&app, development)
 }
 
 fn extract_script(html: &str) -> &str {
@@ -79,17 +79,7 @@ fn check_one_hint(result: &serde_json::Value, expected_len: &str) -> Result<(), 
     Ok(())
 }
 
-const ADDED_STYLE_BYTES: &str =
-    "+\"content-visibility:auto;\"+\"contain-intrinsic-height:auto 36px;\"";
-
-fn expected_declared_script(control_script: &str) -> Result<String, String> {
-    let anchor = "style:\"color:unset;\"+\"height:36px;\"";
-    let count = control_script.matches(anchor).count();
-    if count != 1 {
-        return Err(format!("expected 1 occurrence of {anchor}, got {count}"));
-    }
-    Ok(control_script.replacen(anchor, &format!("{anchor}{ADDED_STYLE_BYTES}"), 1))
-}
+const ROW_DECLARATIONS: &str = "content-visibility:auto;contain-intrinsic-height:auto 36px;";
 
 #[test]
 fn long_list_fixture_writes_both_declarations_and_zero_extra_script_logic() {
@@ -107,10 +97,16 @@ fn long_list_fixture_writes_both_declarations_and_zero_extra_script_logic() {
     assert!(!html_ctrl.contains("content-visibility"));
     assert!(!html_ctrl.contains("contain-intrinsic-height"));
 
-    // Script equals control's with the two authored CSS declaration literals added
-    // to the row's style text and nothing else (zero renumbered binding ids).
-    let expected = expected_declared_script(extract_script(&html_ctrl)).unwrap();
-    assert_eq!(extract_script(&html_with), expected);
+    let script = extract_script(&html_with);
+    let (_, row) = script
+        .split_once("style:\"height:36px;")
+        .expect("the list row has a fixed height");
+    let (style, _) = row.split_once('"').unwrap();
+    assert!(style.ends_with(ROW_DECLARATIONS));
+    assert_eq!(
+        script.replacen(ROW_DECLARATIONS, "", 1),
+        extract_script(&html_ctrl)
+    );
 
     // Release build hints: absent when declared, one exact entry when omitted.
     assert!(res_with.get("long_list_hints").is_none(), "{res_with}");
@@ -156,13 +152,16 @@ fn static_long_list_emits_declarations_and_zero_script() {
     let (res_without, _, html_without) = build_source(&without_decl, false);
     assert!(!html_with.contains("<script"));
     assert!(!html_without.contains("<script"));
-    assert_eq!(html_with.matches("content-visibility:auto;").count(), 250);
-    assert_eq!(
-        html_with
-            .matches("contain-intrinsic-height:auto 36px;")
-            .count(),
-        250
-    );
+    let rule = format!("{{height:36px;{ROW_DECLARATIONS}}}");
+    let (selector, _) = html_with.split_once(&rule).expect("shared list row style");
+    let (_, class) = selector.rsplit_once('.').unwrap();
+    let attribute = format!(" class=\"{class}\"");
+    let row = format!("{attribute}><div>Row ");
+    assert_eq!(html_with.matches(&row).count(), 250);
+    assert_eq!(html_with.replacen(ROW_DECLARATIONS, "", 1), html_without);
+
+    let missing = html_with.replacen(&attribute, "", 1);
+    assert_eq!(missing.matches(&row).count(), 249);
     assert!(res_with.get("long_list_hints").is_none());
     check_one_hint(&res_without, "36px").unwrap();
 }
@@ -203,6 +202,103 @@ fn defaults_write_nothing_and_bound_choices_emit_only_non_defaults() {
     assert!(html_bound.contains("contain-intrinsic-height:auto 36px;"));
     assert!(!html_bound.contains("content-visibility:visible;"));
     assert!(!html_bound.contains("contain-intrinsic-height:none;"));
+}
+
+#[test]
+fn a_flat_list_omits_virtualization_styles() {
+    let flat = r#"component App:
+  state selected = false
+  action toggle:
+    selected = !selected
+  view:
+    column:
+      button press=toggle:
+        text "Toggle"
+      list virtualized=false listStyle="none" height="64px":
+        for row in [0, 1] key=row:
+          box width=(selected ? "60px" : "30px") height=32 min-height=24
+"#;
+    let viewport = flat
+        .replace(
+            "component App:",
+            "type Window = { width: number }\ncomponent App:\n  resource viewport = exactViewport() as shape Window",
+        )
+        .replace("      button", "      text `${viewport.width}`\n      button");
+    for development in [false, true] {
+        for enabled in [false, true] {
+            for (fixture, retained) in [(flat, false), (viewport.as_str(), true)] {
+                let source =
+                    fixture.replace("virtualized=false", &format!("virtualized={enabled}"));
+                let (_, _, html) = build_source(&source, development);
+                let script = extract_script(&html);
+                let case = format!(
+                    "virtualized={enabled}, viewport={retained}, development={development}"
+                );
+                assert_eq!(
+                    script.contains("contain-intrinsic-size:auto "),
+                    enabled,
+                    "row styles for {case}"
+                );
+                assert_eq!(
+                    script.contains("function viewportStyleRows("),
+                    retained && enabled,
+                    "style helper for {case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tab_panel_list_styles_its_navigation_rows_alongside_a_flat_list() {
+    let app = r#"routes nav:
+  tab home "/"
+  tab other "/other"
+  notfound
+
+type Window = { width: number }
+component App:
+  resource viewport = exactViewport() as shape Window
+  action pick(tab: string):
+    nav = select(nav, tab)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back":
+      row role="tablist":
+        button role="tab" aria-controls="panel-home" press=pick("home") testId="home":
+          text "Home"
+        button role="tab" aria-controls="panel-other" press=pick("other") testId="other":
+          text "Other"
+      text top(nav).url testId="route"
+      for tab in nav.tabs key=tab.name:
+        list virtualized=true height="96px" listStyle="none" role="tabpanel" id=`panel-${tab.name}`:
+          for visit in tab.stack key=visit.id:
+            column navigationKey=`${visit.id}` height=32:
+              text visit.name testId=`visit-${tab.name}`
+      list virtualized=false height="64px" listStyle="none":
+        for row in [0, 1] key=row:
+          box width=(viewport.width > 350 ? "60px" : "30px") height=32 min-height=24
+"#;
+    for development in [false, true] {
+        let (_, _, html) = build_source(app, development);
+        let script = extract_script(&html);
+        let (_, body) = html.split_once("<main ").unwrap();
+        let (initial, _) = body.split_once("</main>").unwrap();
+        assert_eq!(initial.matches("role=\"tabpanel\"").count(), 2);
+        assert!(
+            !initial.contains("data-k=\"window-rail\""),
+            "a tab panel must adopt the visit itself, dev={development}"
+        );
+        for tab in ["home", "other"] {
+            assert!(initial.contains(&format!("id=\"panel-{tab}\"")));
+        }
+        assert_eq!(
+            initial.matches("data-testid=\"visit-home\">home<").count(),
+            1,
+            "initial home visit, dev={development}"
+        );
+        assert!(script.contains("viewportStyleRows(children,"));
+        assert!(script.contains("function viewportStyleRows("));
+    }
 }
 
 #[test]

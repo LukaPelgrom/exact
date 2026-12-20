@@ -40,6 +40,7 @@ impl Parser<'_> {
             if word == "at" {
                 // `at N` follows the bytes in `expect midi`.
                 self.pos -= 1;
+                self.refresh_last_content();
                 break;
             }
             let byte = (word.len() == 2)

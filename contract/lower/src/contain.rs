@@ -66,7 +66,7 @@ pub(crate) fn positioned(
     in_svg: bool,
     span: contract_syntax::Span,
     host_transform: bool,
-    holds_nothing: bool,
+    holds_nothing: impl FnOnce() -> bool,
 ) -> Result<Option<Vec<contract_syntax::Attr>>, crate::LowerError> {
     use contract_syntax::Expr;
     let literal =
@@ -110,8 +110,7 @@ pub(crate) fn positioned(
         // absolute can be under it (`Lowerer::may_hold_absolute`): it is the
         // containing block of nothing, and a positioned box costs a host a
         // layer to paint and hit-test (10,000 grid rows' clipping cells: a 25 ms hit test a pointer event).
-        None if holds_nothing
-            && !host_transform
+        None if !host_transform
             && !tag.node_type.scrolls_by_default()
             && tag.node_type != NodeType::Canvas
             && !attrs.iter().any(|a| {
@@ -129,7 +128,8 @@ pub(crate) fn positioned(
                             | "bottom"
                             | "left"
                     )
-            }) =>
+            })
+            && holds_nothing() =>
         {
             Ok(None)
         }

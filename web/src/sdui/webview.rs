@@ -15,7 +15,6 @@ pub fn webview_bridge_brotli_bytes() -> usize {
 mod tests {
     use super::*;
     use crate::sdui::emit_module_js;
-    use std::process::Command;
 
     #[test]
     fn seeded_webview_bridge_fits_410b_brotli_and_blocks_spoof_same_origin_and_resize_loops() {
@@ -112,17 +111,6 @@ onMsg({ source: iframe.contentWindow, data: { t: "r", h: 250 } });
 if (iframe.style.height !== "250px") throw new Error("Debounced resize after 120ms failed");
 console.log("OK");
 "#;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let out = Command::new("node")
-            .args(["--input-type=module", "-e", script])
-            .current_dir(&root)
-            .output()
-            .expect("node must run webview bridge verification");
-        assert!(
-            out.status.success(),
-            "Webview bridge test failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        crate::sdui::tests::run(script);
     }
 }

@@ -99,7 +99,7 @@ pub(super) fn compute(
                             continue;
                         }
                         let entries = groups[b.group as usize].expect("validated compute group");
-                        let bound = find_binding(entries, b.binding);
+                        let bound = render::find_binding(entries, b.binding);
                         let slot = b
                             .buffer
                             .or(b.texture)
@@ -117,11 +117,9 @@ pub(super) fn compute(
                     if let Some(slot) = s.sizes_buffer_slot
                         && sizes_changed
                     {
-                        ffi::compute_sizes(
-                            &enc,
-                            slot,
-                            &s.pack_sizes_buffer(|s| lengths[s as usize]),
-                        );
+                        render::with_packed_sizes(s, &lengths, |words| {
+                            ffi::compute_sizes(&enc, slot, words);
+                        });
                         count.size_uploads(1);
                         sizes_valid = true;
                     }
@@ -149,14 +147,4 @@ pub(super) fn compute(
     }
     enc.end();
     Ok(())
-}
-
-#[inline]
-fn find_binding(entries: &[(u32, Bound)], binding: u32) -> &Bound {
-    for (id, bound) in entries {
-        if *id == binding {
-            return bound;
-        }
-    }
-    unreachable!("validated compute binding")
 }

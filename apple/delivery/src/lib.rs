@@ -11,10 +11,10 @@ pub use exact_delivery::host::{
     BootstrapTrust, CrashMarkerSlot, HostConfig, HostSession, SignedUpdateBundle,
     SignedUpdateMetadata,
 };
-use exact_delivery::{decode_hex, PriorTermination, ReleaseId};
+use exact_delivery::{decode_hex, host::prior_from_boot_id, PriorTermination, ReleaseId};
 use std::ffi::c_void;
+use std::fmt::{Display, Write};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::slice;
 
@@ -46,18 +46,14 @@ unsafe fn borrowed_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, &'stat
     std::str::from_utf8(bytes).map_err(|_| "input must be valid UTF-8")
 }
 
-fn prior_from_boot_id(prior_os_boot_id: u64) -> PriorTermination {
-    exact_delivery::host::prior_from_boot_id(prior_os_boot_id)
-}
-
-fn clear_out(out_ptr: *mut *const u8, out_len: *mut usize) {
+/// # Safety
+/// Each non-null output must be writable.
+unsafe fn clear_out(out_ptr: *mut *const u8, out_len: *mut usize) {
     if !out_ptr.is_null() {
-        // SAFETY: Caller supplies a writable pointer when non-null.
-        unsafe { *out_ptr = std::ptr::null() };
+        *out_ptr = std::ptr::null();
     }
     if !out_len.is_null() {
-        // SAFETY: Caller supplies a writable pointer when non-null.
-        unsafe { *out_len = 0 };
+        *out_len = 0;
     }
 }
 
@@ -110,33 +106,63 @@ impl AppleDeliveryHost {
         self.session.as_mut()
     }
 
-    fn set_reply(&mut self, bytes: Vec<u8>, out_ptr: *mut *const u8, out_len: *mut usize) -> bool {
-        if out_ptr.is_null() || out_len.is_null() {
-            return self.fail("output pointers must be non-null", None, None);
+    fn perform<T, E: Display>(
+        &mut self,
+        apply: impl FnOnce(&mut HostSession) -> Result<T, E>,
+    ) -> Option<T> {
+        match apply(self.session.as_mut()?) {
+            Ok(value) => {
+                self.error.clear();
+                Some(value)
+            }
+            Err(err) => {
+                self.fail(err);
+                None
+            }
         }
-        self.reply = bytes;
-        self.error.clear();
-        // SAFETY: Caller supplied non-null writable output pointers.
-        unsafe {
-            *out_ptr = self.reply.as_ptr();
-            *out_len = self.reply.len();
-        }
-        true
     }
 
-    fn fail(
-        &mut self,
-        msg: impl Into<String>,
-        out_ptr: Option<*mut *const u8>,
-        out_len: Option<*mut usize>,
-    ) -> bool {
-        self.error = msg.into();
-        clear_out(
-            out_ptr.unwrap_or(std::ptr::null_mut()),
-            out_len.unwrap_or(std::ptr::null_mut()),
-        );
+    fn fail(&mut self, msg: impl Display) -> bool {
+        // Input errors must preserve a failed open's diagnostic and its borrowed pointer.
+        if self.session.is_some() {
+            self.error.clear();
+            write!(self.error, "{msg}").expect("write delivery error to string");
+        }
         false
     }
+}
+
+/// # Safety
+/// `raw` is live and exclusive or null. Non-null outputs must be writable.
+unsafe fn write_reply<T>(
+    raw: *mut c_void,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+    input: Result<T, &'static str>,
+    read: impl FnOnce(&mut HostSession, T) -> exact_delivery::Result<Vec<u8>>,
+) -> bool {
+    let Some(holder) = raw.cast::<AppleDeliveryHost>().as_mut() else {
+        clear_out(out_ptr, out_len);
+        return false;
+    };
+    let input = match input {
+        Ok(value) => value,
+        Err(msg) => {
+            clear_out(out_ptr, out_len);
+            return holder.fail(msg);
+        }
+    };
+    let Some(bytes) = holder.perform(|session| read(session, input)) else {
+        clear_out(out_ptr, out_len);
+        return false;
+    };
+    if out_ptr.is_null() || out_len.is_null() {
+        return holder.fail("output pointers must be non-null");
+    }
+    holder.reply = bytes;
+    *out_ptr = holder.reply.as_ptr();
+    *out_len = holder.reply.len();
+    true
 }
 
 fn boxed_handle(result: Result<AppleDeliveryHost, String>) -> *mut c_void {
@@ -190,17 +216,16 @@ pub unsafe extern "C" fn exact_delivery_open_bootstrap(
     prior_os_boot_id: u64,
 ) -> *mut c_void {
     let result = (|| -> Result<AppleDeliveryHost, String> {
-        let bs = borrowed_slice(bootstrap, bootstrap_len).map_err(str::to_string)?;
+        let bs = borrowed_slice(bootstrap, bootstrap_len)?;
         if bs.is_empty() {
             return Err("delivery.json must be non-empty".into());
         }
-        let store = borrowed_str(store_root, store_root_len).map_err(str::to_string)?;
-        let emb = borrowed_str(embedded_dir, embedded_dir_len).map_err(str::to_string)?;
+        let store = borrowed_str(store_root, store_root_len)?;
+        let emb = borrowed_str(embedded_dir, embedded_dir_len)?;
         if store.is_empty() || emb.is_empty() {
             return Err("store_root and embedded_dir must be non-empty".into());
         }
-        let assets =
-            borrowed_slice(embedded_assets, embedded_assets_len).map_err(str::to_string)?;
+        let assets = borrowed_slice(embedded_assets, embedded_assets_len)?;
         AppleDeliveryHost::open_bootstrap_json(
             bs,
             PathBuf::from(store),
@@ -220,21 +245,14 @@ pub unsafe extern "C" fn exact_delivery_status(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    if raw.is_null() {
-        clear_out(out_ptr, out_len);
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_ref() else {
-        let msg = holder.error.clone();
-        return holder.fail(msg, Some(out_ptr), Some(out_len));
-    };
-    let bytes = session.status_json().into_bytes();
-    holder.set_reply(bytes, out_ptr, out_len)
+    write_reply(raw, out_ptr, out_len, Ok(()), |session, ()| {
+        Ok(session.status_json().into_bytes())
+    })
 }
 
 /// # Safety
-/// `raw` is live and exclusive (or null); `name` is readable for `name_len` when non-zero.
+/// `raw` is live and exclusive or null. Non-null outputs must be writable.
+/// `name` is readable for `name_len` bytes when the length is nonzero.
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_open_asset(
     raw: *mut c_void,
@@ -243,103 +261,70 @@ pub unsafe extern "C" fn exact_delivery_open_asset(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    if raw.is_null() {
-        clear_out(out_ptr, out_len);
+    let name = borrowed_str(name, name_len);
+    write_reply(raw, out_ptr, out_len, name, |session, name| {
+        session.open_asset(name)
+    })
+}
+
+enum Reply {
+    Keep,
+    Release,
+}
+
+/// # Safety
+/// `raw` is live and exclusive or null.
+unsafe fn change_session<T, E: Display>(
+    raw: *mut c_void,
+    reply: Reply,
+    change: impl FnOnce(&mut HostSession) -> Result<T, E>,
+) -> bool {
+    let Some(holder) = raw.cast::<AppleDeliveryHost>().as_mut() else {
         return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let asset_name = match borrowed_str(name, name_len) {
-        Ok(s) => s,
-        Err(msg) => return holder.fail(msg, Some(out_ptr), Some(out_len)),
     };
-    let Some(session) = holder.session.as_ref() else {
-        let msg = holder.error.clone();
-        return holder.fail(msg, Some(out_ptr), Some(out_len));
-    };
-    match session.open_asset(asset_name) {
-        Ok(bytes) => holder.set_reply(bytes, out_ptr, out_len),
-        Err(err) => holder.fail(err.to_string(), Some(out_ptr), Some(out_len)),
+    // Swift copies the launch assets before reporting first pixel or leaving the session.
+    if let Reply::Release = reply {
+        holder.reply = Vec::new();
     }
+    holder.perform(change).is_some()
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_mark_first_pixel(raw: *mut c_void, now_ms: u64) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.mark_first_pixel(now_ms) {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Release, |session| {
+        session.mark_first_pixel(now_ms)
+    })
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_mark_healthy(raw: *mut c_void, now_ms: u64) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.mark_healthy(now_ms) {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Keep, |session| session.mark_healthy(now_ms))
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_mark_abnormal_exit(raw: *mut c_void, now_ms: u64) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.mark_abnormal_exit(now_ms) {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Keep, |session| {
+        session.mark_abnormal_exit(now_ms)
+    })
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_mark_clean_exit(raw: *mut c_void) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.mark_clean_exit() {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Keep, HostSession::mark_clean_exit)
+}
+
+/// # Safety
+/// A non-null handle must remain live without mutation for the borrow.
+unsafe fn pinned_session<'a>(raw: *const c_void) -> Option<&'a HostSession> {
+    raw.cast::<AppleDeliveryHost>().as_ref()?.session()
 }
 
 /// Returns a crash-marker handle sharing this session's marker slot, or null. The handle never
@@ -350,11 +335,7 @@ pub unsafe extern "C" fn exact_delivery_mark_clean_exit(raw: *mut c_void) -> boo
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_crash_marker_retain(raw: *mut c_void) -> *mut c_void {
-    if raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let holder = &*raw.cast::<AppleDeliveryHost>();
-    match holder.session.as_ref() {
+    match pinned_session(raw) {
         Some(session) => Box::into_raw(Box::new(session.crash_marker_slot())).cast(),
         None => std::ptr::null_mut(),
     }
@@ -389,71 +370,65 @@ pub unsafe extern "C" fn exact_delivery_crash_marker_release(marker: *mut c_void
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_suspend(raw: *mut c_void) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.suspend() {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Release, HostSession::suspend)
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_resume(raw: *mut c_void) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.resume() {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    change_session(raw, Reply::Keep, HostSession::resume)
+}
+
+/// # Safety
+/// `raw` is live and exclusive (or null).
+#[no_mangle]
+pub unsafe extern "C" fn exact_delivery_reject_launch(raw: *mut c_void) -> bool {
+    change_session(raw, Reply::Keep, HostSession::reject_launch)
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null).
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_abandon(raw: *mut c_void) -> bool {
-    if raw.is_null() {
-        return false;
+    change_session(raw, Reply::Release, |session| {
+        session.abandon();
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// The pinned launch stays fixed when activation selects a successor.
+///
+/// # Safety
+/// `raw` is null or a live host with no concurrent mutation.
+#[no_mangle]
+pub unsafe extern "C" fn exact_delivery_launch_sequence(raw: *const c_void) -> u64 {
+    match pinned_session(raw).map(HostSession::active_release) {
+        Some(exact_delivery::ActiveRelease::Staged(release)) => release.sequence,
+        _ => 0,
     }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    session.abandon();
-    holder.error.clear();
-    true
+}
+
+/// Another launch can own the boot attempt for the staged release.
+///
+/// # Safety
+/// `raw` is null or a live host with no concurrent mutation.
+#[no_mangle]
+pub unsafe extern "C" fn exact_delivery_is_staged(raw: *const c_void) -> bool {
+    pinned_session(raw)
+        .is_some_and(|s| matches!(s.active_release(), exact_delivery::ActiveRelease::Staged(_)))
 }
 
 /// # Safety
 /// `raw` is null or a live host with no concurrent mutation.
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_has_boot_attempt(raw: *const c_void) -> bool {
-    raw.cast::<AppleDeliveryHost>()
-        .as_ref()
-        .and_then(AppleDeliveryHost::session)
-        .and_then(HostSession::boot_id)
-        .is_some()
+    pinned_session(raw).and_then(HostSession::boot_id).is_some()
 }
 
 /// # Safety
-/// `raw` is live and exclusive (or null); `reason` is readable for `reason_len` when non-zero.
+/// `raw` is live and exclusive or null. Non-null outputs must be writable.
+/// `reason` is readable for `reason_len` bytes when the length is nonzero.
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_report_unhealthy(
     raw: *mut c_void,
@@ -463,32 +438,18 @@ pub unsafe extern "C" fn exact_delivery_report_unhealthy(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    if raw.is_null() {
-        clear_out(out_ptr, out_len);
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let reason_str = match borrowed_str(reason, reason_len) {
-        Ok(s) => s,
-        Err(msg) => return holder.fail(msg, Some(out_ptr), Some(out_len)),
-    };
-    let Some(session) = holder.session.as_mut() else {
-        let msg = holder.error.clone();
-        return holder.fail(msg, Some(out_ptr), Some(out_len));
-    };
-    match session.report_unhealthy(reason_str, now_ms) {
-        Ok(next) => {
-            let text = HostSession::active_release_json(next);
-            holder.set_reply(text.into_bytes(), out_ptr, out_len)
-        }
-        Err(err) => holder.fail(err.to_string(), Some(out_ptr), Some(out_len)),
-    }
+    let reason = borrowed_str(reason, reason_len);
+    write_reply(raw, out_ptr, out_len, reason, |session, reason| {
+        let next = session.report_unhealthy(reason, now_ms)?;
+        Ok(HostSession::active_release_json(next).into_bytes())
+    })
 }
 
 /// Phase 1 of streaming updates: verifies bounded signed metadata and returns missing blob descriptors as JSON.
 ///
 /// # Safety
-/// `raw` is live and exclusive (or null); `metadata` is readable for `metadata_len` when non-zero.
+/// `raw` is live and exclusive or null. Non-null outputs must be writable.
+/// `metadata` is readable for `metadata_len` bytes when the length is nonzero.
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_stage_metadata(
     raw: *mut c_void,
@@ -498,30 +459,22 @@ pub unsafe extern "C" fn exact_delivery_stage_metadata(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    if raw.is_null() {
-        clear_out(out_ptr, out_len);
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let bytes = match borrowed_slice(metadata, metadata_len) {
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => {
-            return holder.fail(
-                "metadata JSON must be non-empty",
-                Some(out_ptr),
-                Some(out_len),
-            )
-        }
-        Err(msg) => return holder.fail(msg, Some(out_ptr), Some(out_len)),
+    let metadata = match borrowed_slice(metadata, metadata_len) {
+        Ok([]) => Err("metadata JSON must be non-empty"),
+        other => other,
     };
-    let Some(session) = holder.session.as_mut() else {
-        let msg = holder.error.clone();
-        return holder.fail(msg, Some(out_ptr), Some(out_len));
-    };
-    match session.stage_metadata_reply_json(bytes, now_unix_secs) {
-        Ok(reply) => holder.set_reply(reply.into_bytes(), out_ptr, out_len),
-        Err(err) => holder.fail(err.to_string(), Some(out_ptr), Some(out_len)),
-    }
+    write_reply(raw, out_ptr, out_len, metadata, |session, bytes| {
+        session
+            .stage_metadata_reply_json(bytes, now_unix_secs)
+            .map(String::into_bytes)
+    })
+}
+
+fn release_id(sequence: u64, hex: &str) -> Result<ReleaseId, &'static str> {
+    Ok(ReleaseId {
+        sequence,
+        manifest_sha256: decode_hex(hex).ok_or("invalid manifest_sha256 hex")?,
+    })
 }
 
 /// Phase 2 of streaming updates: streams one declared missing blob from the file at `path`,
@@ -540,13 +493,8 @@ pub unsafe extern "C" fn exact_delivery_stage_blob_file(
     path: *const u8,
     path_len: usize,
 ) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let staged = (|| -> Result<(), String> {
-        let manifest_sha256 = decode_hex(borrowed_str(manifest_hex, manifest_len)?)
-            .ok_or("invalid manifest_sha256 hex")?;
+    change_session(raw, Reply::Keep, |session| -> Result<(), String> {
+        let id = release_id(sequence, borrowed_str(manifest_hex, manifest_len)?)?;
         let digest =
             decode_hex(borrowed_str(digest_hex, digest_len)?).ok_or("invalid blob digest hex")?;
         let path = borrowed_str(path, path_len)?;
@@ -554,25 +502,10 @@ pub unsafe extern "C" fn exact_delivery_stage_blob_file(
             return Err("blob file path must be non-empty".into());
         }
         let file = File::open(path).map_err(|e| format!("open staged blob {path}: {e}"))?;
-        let session = holder
-            .session
-            .as_mut()
-            .ok_or("delivery host failed to open")?;
-        let id = ReleaseId {
-            sequence,
-            manifest_sha256,
-        };
         session
-            .stage_blob_reader(id, digest, BufReader::new(file))
+            .stage_blob_reader(id, digest, file)
             .map_err(|e| e.to_string())
-    })();
-    match staged {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err, None, None),
-    }
+    })
 }
 
 /// The device's wall clock. Activation reads it after verifying the candidate and its
@@ -612,31 +545,17 @@ pub unsafe fn activate_with_clock(
     manifest_len: usize,
     now: impl FnOnce() -> Option<u64>,
 ) -> bool {
-    if raw.is_null() {
-        return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
-    let m_hex = match borrowed_str(manifest_hex, manifest_len) {
-        Ok(s) => s,
-        Err(msg) => return holder.fail(msg, None, None),
-    };
-    let Some(manifest_sha256) = decode_hex(m_hex) else {
-        return holder.fail("invalid manifest_sha256 hex", None, None);
-    };
-    let Some(session) = holder.session.as_mut() else {
+    let Some(holder) = raw.cast::<AppleDeliveryHost>().as_mut() else {
         return false;
     };
-    let id = ReleaseId {
-        sequence,
-        manifest_sha256,
+    let manifest = borrowed_str(manifest_hex, manifest_len);
+    let id = match manifest.and_then(|hex| release_id(sequence, hex)) {
+        Ok(id) => id,
+        Err(msg) => return holder.fail(msg),
     };
-    match session.activate(id, now) {
-        Ok(()) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    holder
+        .perform(|session| session.activate(id, now))
+        .is_some()
 }
 
 /// Verifies and stages `bundle` at `now_unix_secs`, then activates it against the host clock.
@@ -665,42 +584,31 @@ pub unsafe fn apply_update_with_clock(
     now_unix_secs: u64,
     now: impl FnOnce() -> Option<u64>,
 ) -> bool {
-    if raw.is_null() {
+    let Some(holder) = raw.cast::<AppleDeliveryHost>().as_mut() else {
         return false;
-    }
-    let holder = &mut *raw.cast::<AppleDeliveryHost>();
+    };
     let bytes = match borrowed_slice(bundle, bundle_len) {
         Ok(b) if !b.is_empty() => b,
-        Ok(_) => return holder.fail("update bundle JSON must be non-empty", None, None),
-        Err(msg) => return holder.fail(msg, None, None),
+        Ok(_) => return holder.fail("update bundle JSON must be non-empty"),
+        Err(msg) => return holder.fail(msg),
     };
-    let Some(session) = holder.session.as_mut() else {
-        return false;
-    };
-    match session.stage_and_activate_json(bytes, now_unix_secs, now) {
-        Ok(_) => {
-            holder.error.clear();
-            true
-        }
-        Err(err) => holder.fail(err.to_string(), None, None),
-    }
+    holder
+        .perform(|session| session.stage_and_activate_json(bytes, now_unix_secs, now))
+        .is_some()
 }
 
 /// # Safety
 /// `raw` is live and exclusive (or null); `len` is writable when non-null.
 #[no_mangle]
 pub unsafe extern "C" fn exact_delivery_error(raw: *mut c_void, len: *mut usize) -> *const u8 {
-    if raw.is_null() {
-        if !len.is_null() {
-            *len = 0;
-        }
-        return std::ptr::null();
+    let error = raw
+        .cast::<AppleDeliveryHost>()
+        .as_ref()
+        .map(|host| &host.error);
+    if let Some(len) = len.as_mut() {
+        *len = error.map_or(0, String::len);
     }
-    let holder = &*raw.cast::<AppleDeliveryHost>();
-    if !len.is_null() {
-        *len = holder.error.len();
-    }
-    holder.error.as_ptr()
+    error.map_or(std::ptr::null(), |message| message.as_ptr())
 }
 
 /// # Safety
@@ -711,3 +619,6 @@ pub unsafe extern "C" fn exact_delivery_close(raw: *mut c_void) {
         drop(Box::from_raw(raw.cast::<AppleDeliveryHost>()));
     }
 }
+
+#[cfg(test)]
+mod tests;

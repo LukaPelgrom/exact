@@ -208,3 +208,137 @@ fn intrinsic_text_controls_the_natural_width_of_a_flex_column() {
     );
     assert_eq!(sizes, [(40., 200.), (40., 48.)]);
 }
+
+#[cfg(exact_native)]
+#[test]
+fn dialog_sheet_uses_its_own_safe_rectangle_and_preserves_authored_sizes() {
+    for fixed in [false, true] {
+        let source = r#"component App:
+  view:
+    column:
+      button "Open" command="show-modal" commandfor="sheet" testId="open"
+      dialog id="sheet" navigationDetent="medium large" width="100%" height="100%" testId="sheet":
+        column width="100%" height=40 testId="row"
+        column height="var(--exact-safe-area-inset-top, 0px)" testId="local"
+        column height="env(safe-area-inset-top)" testId="window"
+"#;
+        let plan = compile(&if fixed {
+            source.replace("width=\"100%\" height=\"100%\"", "width=230 height=160")
+        } else {
+            source.to_owned()
+        });
+        let mut engine = grouped::uikit(&plan, host(sample_at(820., 1000.).viewport()));
+        engine.open("/").unwrap();
+        let mut scene = Snapshot::default();
+        let mut document = sample_at(820., 1000.);
+        document.safe_area.top = 47.;
+        engine.resize_with_sample(document);
+        sync_snapshot(&mut engine, &mut scene);
+        let owner = mounted(&mut engine, &scene, "sheet");
+        let mut sample = OwnerSample {
+            width: 420.,
+            height: 360.,
+            cover: 0,
+            safe_area: SafeAreaInsets {
+                top: 16.,
+                left: 20.,
+                right: 30.,
+                bottom: 34.,
+            },
+        };
+        let stale = ContentOwnerId {
+            generation: owner.generation + 1,
+            ..owner
+        };
+        assert_eq!(
+            engine.update_controller(stale, sample, None, [16., 16.]),
+            Verdict::AppRefused
+        );
+        for (index, (width, height)) in [(420., 360.), (352., 610.), (400., 300.)]
+            .into_iter()
+            .enumerate()
+        {
+            sample.width = width;
+            sample.height = height;
+            assert_eq!(
+                engine.update_controller(owner, sample, None, [16., 16.]),
+                if fixed && index > 0 {
+                    Verdict::Idle
+                } else {
+                    Verdict::Accepted
+                },
+                "fixed={fixed}, width={width}"
+            );
+            sync_snapshot(&mut engine, &mut scene);
+            let w = if fixed { 230. } else { width - 50. };
+            let h = if fixed { 160. } else { height - 50. };
+            assert_eq!(node_frame(&mut engine, &scene, "sheet"), (20., 16., w, h));
+            assert_eq!(node_frame(&mut engine, &scene, "row"), (0., 0., w, 40.));
+            assert_eq!(node_frame(&mut engine, &scene, "local").3, 0.);
+            assert_eq!(node_frame(&mut engine, &scene, "window").3, 47.);
+            assert_eq!(
+                engine.update_controller(owner, sample, None, [16., 16.]),
+                Verdict::Idle
+            );
+            assert!(engine.take_revision().unwrap().is_none());
+        }
+        // A move with unchanged available size must still update the sheet origin.
+        sample.safe_area.left = 30.;
+        sample.safe_area.right = 20.;
+        assert_eq!(
+            engine.update_controller(owner, sample, None, [16., 16.]),
+            Verdict::Accepted
+        );
+        sync_snapshot(&mut engine, &mut scene);
+        let frame = node_frame(&mut engine, &scene, "sheet");
+        assert_eq!(frame.0, 30.);
+        let mut resized = sample_at(680., 800.);
+        resized.safe_area.top = 47.;
+        engine.resize_with_sample(resized);
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(node_frame(&mut engine, &scene, "sheet"), frame);
+        assert_eq!(engine.update_owner(owner, None), Verdict::Accepted);
+        sync_snapshot(&mut engine, &mut scene);
+        let original = node_frame(&mut engine, &scene, "sheet");
+        assert_eq!(original.0, 0.);
+        assert_eq!(original.1, 0.);
+        assert_eq!(original.2, if fixed { 230. } else { 680. });
+    }
+}
+
+#[cfg(exact_native)]
+#[test]
+fn dialog_sheet_uses_intrinsic_height_even_when_the_old_detent_is_shorter() {
+    let plan = compile(
+        r#"component App:
+  view:
+    column:
+      button "Open" command="show-modal" commandfor="sheet"
+      dialog id="sheet" width="100%" testId="sheet":
+        column height=220
+"#,
+    );
+    let mut engine = grouped::uikit(&plan, host(sample_at(820., 1000.).viewport()));
+    engine.open("/").unwrap();
+    let mut scene = Snapshot::default();
+    sync_snapshot(&mut engine, &mut scene);
+    let owner = mounted(&mut engine, &scene, "sheet");
+    for height in [120., 254., 520.] {
+        let sample = OwnerSample {
+            width: 360.,
+            height,
+            cover: 0,
+            safe_area: SafeAreaInsets {
+                bottom: 34.,
+                ..Default::default()
+            },
+        };
+        let verdict = engine.update_controller(owner, sample, None, [16., 16.]);
+        assert!(matches!(verdict, Verdict::Accepted | Verdict::Idle));
+        sync_snapshot(&mut engine, &mut scene);
+        assert_eq!(
+            node_frame(&mut engine, &scene, "sheet"),
+            (0., 0., 360., 220.)
+        );
+    }
+}

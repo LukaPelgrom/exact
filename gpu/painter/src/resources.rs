@@ -119,22 +119,14 @@ pub(crate) fn blur_uniform_offset(flight_slot: u32, tile_idx: u32, vertical: boo
     u64::from(idx) * u64::from(BLUR_UNIFORM_STRIDE)
 }
 
+/// Canonical pipeline index for each fixed-function blend entry (indices 5 and 13 reuse 2).
+const PIPELINE_FOR_BLEND: [u32; BLENDS.len()] = [0, 1, 2, 3, 4, 2, 6, 7, 8, 9, 10, 11, 12, 2];
+
 /// The pipeline that draws blend `i`: the first with the same blend; a
 /// destination-reading, glyph, or blur entry's is its own.
+#[inline]
 pub(crate) fn pipeline(i: u32) -> u32 {
-    if i >= BLENDS.len() as u32 {
-        return i;
-    }
-    let same = |j: &usize| {
-        let (a, b) = (BLENDS[*j], BLENDS[i as usize]);
-        let key = |(c, a): (Part, Part)| {
-            [
-                c.0 as u32, c.1 as u32, c.2 as u32, a.0 as u32, a.1 as u32, a.2 as u32,
-            ]
-        };
-        key(a) == key(b)
-    };
-    (0..BLENDS.len()).find(same).expect("blend i itself") as u32
+    PIPELINE_FOR_BLEND.get(i as usize).copied().unwrap_or(i)
 }
 
 #[derive(Clone, Copy)]
@@ -152,30 +144,42 @@ impl Resources {
         Handle::new(index, self.generation)
     }
 
-    pub fn setup(self, frame: &mut Frame, key: ShaderKey, dim: u32) {
-        #[cfg(all(target_arch = "wasm32", not(exact_baked_shaders)))]
-        let source = append(frame, crate::PAINTER_WGSL.as_bytes());
-        let cmds = &mut frame.commands;
+    fn push_shader(self, frame: &mut Frame, offset: u32, key: ShaderKey) {
         #[cfg(all(target_arch = "wasm32", not(exact_baked_shaders)))]
         {
             let _ = key;
-            cmds.push(Command::CreateShaderModule(
-                self.h(0),
+            let wgsl = match offset {
+                0 => crate::PAINTER_WGSL,
+                SCRATCH_SHADER => crate::DESTINATION_WGSL,
+                GLYPH_SHADER => crate::GLYPH_WGSL,
+                BLUR_SHADER => crate::BLUR_WGSL,
+                _ => unreachable!("unknown painter shader"),
+            };
+            let source = append(frame, wgsl.as_bytes());
+            frame.commands.push(Command::CreateShaderModule(
+                self.h(offset),
                 source,
                 Capabilities::default(),
             ));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        cmds.push(Command::CreateBakedShaderModule(
-            self.h(0),
-            key,
-            Capabilities::default(),
-        ));
+        {
+            frame.commands.push(Command::CreateBakedShaderModule(
+                self.h(offset),
+                key,
+                Capabilities::default(),
+            ));
+        }
         #[cfg(all(target_arch = "wasm32", exact_baked_shaders))]
         {
-            let _ = key;
+            let _ = (frame, offset, key);
             unreachable!("wasm32 requires WGSL source shaders");
         }
+    }
+
+    pub fn setup(self, frame: &mut Frame, key: ShaderKey, dim: u32) {
+        self.push_shader(frame, 0, key);
+        let cmds = &mut frame.commands;
         for (offset, size, format, usage) in [
             (
                 0,
@@ -187,16 +191,7 @@ impl Resources {
         ] {
             cmds.push(Command::CreateTexture(
                 self.h(offset),
-                TextureDesc {
-                    size: Size {
-                        width: size,
-                        height: size,
-                    },
-                    format,
-                    usage,
-                    samples: SampleCount::One,
-                    layers: 0,
-                },
+                plain_texture(size, size, format, usage),
             ));
         }
         cmds.push(Command::CreateTextureView(self.h(0), self.h(0)));
@@ -217,16 +212,8 @@ impl Resources {
         cmds.push(Command::CreateBindGroupLayout(
             self.h(0),
             vec![
-                BindingLayout {
-                    binding: 0,
-                    visibility: Stages::Vertex,
-                    kind: BindingKind::Uniform,
-                },
-                BindingLayout {
-                    binding: 1,
-                    visibility: Stages::Fragment,
-                    kind: BindingKind::Texture,
-                },
+                layout_entry(0, Stages::Vertex, BindingKind::Uniform),
+                layout_entry(1, Stages::Fragment, BindingKind::Texture),
             ],
         ));
         for slot in 0..2 {
@@ -234,14 +221,11 @@ impl Resources {
                 self.h(slot),
                 self.h(0),
                 vec![
-                    Binding {
-                        binding: 0,
-                        resource: BindingResource::Buffer(self.h(1), u64::from(slot) * 256, 16),
-                    },
-                    Binding {
-                        binding: 1,
-                        resource: BindingResource::Texture(self.h(0)),
-                    },
+                    bind_entry(
+                        0,
+                        BindingResource::Buffer(self.h(1), u64::from(slot) * 256, 16),
+                    ),
+                    bind_entry(1, BindingResource::Texture(self.h(0))),
                 ],
             ));
         }
@@ -252,57 +236,29 @@ impl Resources {
     /// its entries, a 256 x 256 canvas-format texture, its view, the bind
     /// group layout and group of group 1 and the pipeline layout of both.
     pub fn create_scratch(self, frame: &mut Frame, key: ShaderKey, target_format: Format) {
-        #[cfg(all(target_arch = "wasm32", not(exact_baked_shaders)))]
-        {
-            let _ = key;
-            let source = append(frame, crate::DESTINATION_WGSL.as_bytes());
-            frame.commands.push(Command::CreateShaderModule(
-                self.h(SCRATCH_SHADER),
-                source,
-                Capabilities::default(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        frame.commands.push(Command::CreateBakedShaderModule(
-            self.h(SCRATCH_SHADER),
-            key,
-            Capabilities::default(),
-        ));
-        #[cfg(all(target_arch = "wasm32", exact_baked_shaders))]
-        {
-            let _ = key;
-            unreachable!("wasm32 requires WGSL source shaders");
-        }
+        self.push_shader(frame, SCRATCH_SHADER, key);
         frame.commands.extend([
             Command::CreateTexture(
                 self.h(SCRATCH_TEXTURE),
-                TextureDesc {
-                    size: Size {
-                        width: SCRATCH,
-                        height: SCRATCH,
-                    },
-                    format: target_format,
-                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-                    samples: SampleCount::One,
-                    layers: 0,
-                },
+                plain_texture(
+                    SCRATCH,
+                    SCRATCH,
+                    target_format,
+                    TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                ),
             ),
             Command::CreateTextureView(self.h(SCRATCH_VIEW), self.h(SCRATCH_TEXTURE)),
             Command::CreateBindGroupLayout(
                 self.h(SCRATCH_BGL),
-                vec![BindingLayout {
-                    binding: 0,
-                    visibility: Stages::Fragment,
-                    kind: BindingKind::Texture,
-                }],
+                vec![layout_entry(0, Stages::Fragment, BindingKind::Texture)],
             ),
             Command::CreateBindGroup(
                 self.h(SCRATCH_GROUP),
                 self.h(SCRATCH_BGL),
-                vec![Binding {
-                    binding: 0,
-                    resource: BindingResource::Texture(self.h(SCRATCH_VIEW)),
-                }],
+                vec![bind_entry(
+                    0,
+                    BindingResource::Texture(self.h(SCRATCH_VIEW)),
+                )],
             ),
             Command::CreatePipelineLayout(self.h(SCRATCH_PL), vec![self.h(0), self.h(SCRATCH_BGL)]),
         ]);
@@ -311,74 +267,25 @@ impl Resources {
     /// Create dual-atlas glyph resources (opt-in): glyph shader module, R8 alpha atlas,
     /// RGBA8 color atlas, views, bind group layout, per-slot bind groups, and pipeline layout.
     pub fn create_glyph_resources(self, frame: &mut Frame, key: ShaderKey, dim: u32) {
-        #[cfg(all(target_arch = "wasm32", not(exact_baked_shaders)))]
-        {
-            let _ = key;
-            let source = append(frame, crate::GLYPH_WGSL.as_bytes());
-            frame.commands.push(Command::CreateShaderModule(
-                self.h(GLYPH_SHADER),
-                source,
-                Capabilities::default(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        frame.commands.push(Command::CreateBakedShaderModule(
-            self.h(GLYPH_SHADER),
-            key,
-            Capabilities::default(),
-        ));
-        #[cfg(all(target_arch = "wasm32", exact_baked_shaders))]
-        {
-            let _ = key;
-            unreachable!("wasm32 requires WGSL source shaders");
-        }
+        self.push_shader(frame, GLYPH_SHADER, key);
+        let usage = TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST;
         frame.commands.extend([
             Command::CreateTexture(
                 self.h(GLYPH_ALPHA_TEXTURE),
-                TextureDesc {
-                    size: Size {
-                        width: dim,
-                        height: dim,
-                    },
-                    format: Format::R8Unorm,
-                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-                    samples: SampleCount::One,
-                    layers: 0,
-                },
+                plain_texture(dim, dim, Format::R8Unorm, usage),
             ),
             Command::CreateTexture(
                 self.h(GLYPH_COLOR_TEXTURE),
-                TextureDesc {
-                    size: Size {
-                        width: dim,
-                        height: dim,
-                    },
-                    format: Format::Rgba8Unorm,
-                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-                    samples: SampleCount::One,
-                    layers: 0,
-                },
+                plain_texture(dim, dim, Format::Rgba8Unorm, usage),
             ),
             Command::CreateTextureView(self.h(GLYPH_ALPHA_VIEW), self.h(GLYPH_ALPHA_TEXTURE)),
             Command::CreateTextureView(self.h(GLYPH_COLOR_VIEW), self.h(GLYPH_COLOR_TEXTURE)),
             Command::CreateBindGroupLayout(
                 self.h(GLYPH_BGL),
                 vec![
-                    BindingLayout {
-                        binding: 0,
-                        visibility: Stages::Vertex,
-                        kind: BindingKind::Uniform,
-                    },
-                    BindingLayout {
-                        binding: 1,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
-                    BindingLayout {
-                        binding: 2,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
+                    layout_entry(0, Stages::Vertex, BindingKind::Uniform),
+                    layout_entry(1, Stages::Fragment, BindingKind::Texture),
+                    layout_entry(2, Stages::Fragment, BindingKind::Texture),
                 ],
             ),
         ]);
@@ -387,18 +294,12 @@ impl Resources {
                 self.h(GLYPH_GROUP_BASE + slot),
                 self.h(GLYPH_BGL),
                 vec![
-                    Binding {
-                        binding: 0,
-                        resource: BindingResource::Buffer(self.h(1), u64::from(slot) * 256, 16),
-                    },
-                    Binding {
-                        binding: 1,
-                        resource: BindingResource::Texture(self.h(GLYPH_ALPHA_VIEW)),
-                    },
-                    Binding {
-                        binding: 2,
-                        resource: BindingResource::Texture(self.h(GLYPH_COLOR_VIEW)),
-                    },
+                    bind_entry(
+                        0,
+                        BindingResource::Buffer(self.h(1), u64::from(slot) * 256, 16),
+                    ),
+                    bind_entry(1, BindingResource::Texture(self.h(GLYPH_ALPHA_VIEW))),
+                    bind_entry(2, BindingResource::Texture(self.h(GLYPH_COLOR_VIEW))),
                 ],
             ));
         }
@@ -412,27 +313,7 @@ impl Resources {
     /// two ping-pong `128 × 128` textures in `target_format`, views, 16 KiB uniform buffer,
     /// bind group layout, persistent per-slot/per-tile bind groups, and pipeline layout.
     pub fn create_blur_resources(self, frame: &mut Frame, key: ShaderKey, target_format: Format) {
-        #[cfg(all(target_arch = "wasm32", not(exact_baked_shaders)))]
-        {
-            let _ = key;
-            let source = append(frame, crate::BLUR_WGSL.as_bytes());
-            frame.commands.push(Command::CreateShaderModule(
-                self.h(BLUR_SHADER),
-                source,
-                Capabilities::default(),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        frame.commands.push(Command::CreateBakedShaderModule(
-            self.h(BLUR_SHADER),
-            key,
-            Capabilities::default(),
-        ));
-        #[cfg(all(target_arch = "wasm32", exact_baked_shaders))]
-        {
-            let _ = key;
-            unreachable!("wasm32 requires WGSL source shaders");
-        }
+        self.push_shader(frame, BLUR_SHADER, key);
         let usage_a = TextureUsage::TEXTURE_BINDING
             | TextureUsage::RENDER_ATTACHMENT
             | TextureUsage::COPY_DST
@@ -441,56 +322,32 @@ impl Resources {
             | TextureUsage::RENDER_ATTACHMENT
             | TextureUsage::COPY_DST;
         let usage_halo = TextureUsage::COPY_SRC | TextureUsage::COPY_DST;
-        let desc_a = TextureDesc {
-            size: Size {
-                width: BLUR_TILE_DIM,
-                height: BLUR_TILE_DIM,
-            },
-            format: target_format,
-            usage: usage_a,
-            samples: SampleCount::One,
-            layers: 0,
-        };
-        let desc_b = TextureDesc {
-            usage: usage_b,
-            ..desc_a.clone()
-        };
-        let desc_row_halo = TextureDesc {
-            size: Size {
-                width: BLUR_ROW_HALO_W,
-                height: BLUR_ROW_HALO_H,
-            },
-            format: target_format,
-            usage: usage_halo,
-            samples: SampleCount::One,
-            layers: 0,
-        };
-        let desc_col_halo = TextureDesc {
-            size: Size {
-                width: BLUR_COL_HALO_W,
-                height: BLUR_COL_HALO_H,
-            },
-            format: target_format,
-            usage: usage_halo,
-            samples: SampleCount::One,
-            layers: 0,
-        };
-        let desc_stripe_halo = TextureDesc {
-            size: Size {
-                width: BLUR_STRIPE_HALO_W,
-                height: BLUR_STRIPE_HALO_H,
-            },
-            format: target_format,
-            usage: usage_halo,
-            samples: SampleCount::One,
-            layers: 0,
-        };
         frame.commands.extend([
-            Command::CreateTexture(self.h(BLUR_TEX_A), desc_a),
-            Command::CreateTexture(self.h(BLUR_TEX_B), desc_b),
-            Command::CreateTexture(self.h(BLUR_ROW_HALO), desc_row_halo),
-            Command::CreateTexture(self.h(BLUR_COL_HALO), desc_col_halo),
-            Command::CreateTexture(self.h(BLUR_STRIPE_HALO), desc_stripe_halo),
+            Command::CreateTexture(
+                self.h(BLUR_TEX_A),
+                plain_texture(BLUR_TILE_DIM, BLUR_TILE_DIM, target_format, usage_a),
+            ),
+            Command::CreateTexture(
+                self.h(BLUR_TEX_B),
+                plain_texture(BLUR_TILE_DIM, BLUR_TILE_DIM, target_format, usage_b),
+            ),
+            Command::CreateTexture(
+                self.h(BLUR_ROW_HALO),
+                plain_texture(BLUR_ROW_HALO_W, BLUR_ROW_HALO_H, target_format, usage_halo),
+            ),
+            Command::CreateTexture(
+                self.h(BLUR_COL_HALO),
+                plain_texture(BLUR_COL_HALO_W, BLUR_COL_HALO_H, target_format, usage_halo),
+            ),
+            Command::CreateTexture(
+                self.h(BLUR_STRIPE_HALO),
+                plain_texture(
+                    BLUR_STRIPE_HALO_W,
+                    BLUR_STRIPE_HALO_H,
+                    target_format,
+                    usage_halo,
+                ),
+            ),
             Command::CreateTextureView(self.h(BLUR_VIEW_A), self.h(BLUR_TEX_A)),
             Command::CreateTextureView(self.h(BLUR_VIEW_B), self.h(BLUR_TEX_B)),
             Command::CreateBuffer(
@@ -503,41 +360,17 @@ impl Resources {
             Command::CreateBindGroupLayout(
                 self.h(BLUR_BGL),
                 vec![
-                    BindingLayout {
-                        binding: 0,
-                        visibility: Stages::VertexFragment,
-                        kind: BindingKind::Uniform,
-                    },
-                    BindingLayout {
-                        binding: 1,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
+                    layout_entry(0, Stages::VertexFragment, BindingKind::Uniform),
+                    layout_entry(1, Stages::Fragment, BindingKind::Texture),
                 ],
             ),
             Command::CreateBindGroupLayout(
                 self.h(BLUR_MASKED_BGL),
                 vec![
-                    BindingLayout {
-                        binding: 0,
-                        visibility: Stages::VertexFragment,
-                        kind: BindingKind::Uniform,
-                    },
-                    BindingLayout {
-                        binding: 1,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
-                    BindingLayout {
-                        binding: 2,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
-                    BindingLayout {
-                        binding: 3,
-                        visibility: Stages::Fragment,
-                        kind: BindingKind::Texture,
-                    },
+                    layout_entry(0, Stages::VertexFragment, BindingKind::Uniform),
+                    layout_entry(1, Stages::Fragment, BindingKind::Texture),
+                    layout_entry(2, Stages::Fragment, BindingKind::Texture),
+                    layout_entry(3, Stages::Fragment, BindingKind::Texture),
                 ],
             ),
             Command::CreatePipelineLayout(self.h(BLUR_PL), vec![self.h(BLUR_BGL)]),
@@ -545,48 +378,29 @@ impl Resources {
         ]);
         for flight in 0..2 {
             for tile in 0..BLUR_MAX_TILES_PER_SUBMISSION as u32 {
+                let uniform = |vertical| {
+                    BindingResource::Buffer(
+                        self.h(BLUR_UNIFORM_BUFFER),
+                        blur_uniform_offset(flight, tile, vertical),
+                        u64::from(BLUR_UNIFORM_STRIDE),
+                    )
+                };
                 frame.commands.push(Command::CreateBindGroup(
                     self.h(blur_group_offset(flight, tile, false)),
                     self.h(BLUR_BGL),
                     vec![
-                        Binding {
-                            binding: 0,
-                            resource: BindingResource::Buffer(
-                                self.h(BLUR_UNIFORM_BUFFER),
-                                blur_uniform_offset(flight, tile, false),
-                                u64::from(BLUR_UNIFORM_STRIDE),
-                            ),
-                        },
-                        Binding {
-                            binding: 1,
-                            resource: BindingResource::Texture(self.h(BLUR_VIEW_A)),
-                        },
+                        bind_entry(0, uniform(false)),
+                        bind_entry(1, BindingResource::Texture(self.h(BLUR_VIEW_A))),
                     ],
                 ));
                 frame.commands.push(Command::CreateBindGroup(
                     self.h(blur_group_offset(flight, tile, true)),
                     self.h(BLUR_MASKED_BGL),
                     vec![
-                        Binding {
-                            binding: 0,
-                            resource: BindingResource::Buffer(
-                                self.h(BLUR_UNIFORM_BUFFER),
-                                blur_uniform_offset(flight, tile, true),
-                                u64::from(BLUR_UNIFORM_STRIDE),
-                            ),
-                        },
-                        Binding {
-                            binding: 1,
-                            resource: BindingResource::Texture(self.h(BLUR_VIEW_B)),
-                        },
-                        Binding {
-                            binding: 2,
-                            resource: BindingResource::Texture(self.h(BLUR_VIEW_A)),
-                        },
-                        Binding {
-                            binding: 3,
-                            resource: BindingResource::Texture(self.h(0)),
-                        },
+                        bind_entry(0, uniform(true)),
+                        bind_entry(1, BindingResource::Texture(self.h(BLUR_VIEW_B))),
+                        bind_entry(2, BindingResource::Texture(self.h(BLUR_VIEW_A))),
+                        bind_entry(3, BindingResource::Texture(self.h(0))),
                     ],
                 ));
             }
@@ -595,109 +409,66 @@ impl Resources {
 
     /// Make pipeline `i` for `target_format`.
     pub fn create_pipeline(self, frame: &mut Frame, i: u32, target_format: Format) {
-        let component = |src, dst, operation| BlendComponent {
+        let component = |(src, dst, operation): Part| BlendComponent {
             src,
             dst,
             operation,
         };
-        if i == GLYPH_ALPHA_PIPELINE || i == GLYPH_COLOR_PIPELINE {
-            let vertex = append(frame, b"vs_glyph");
-            let entry = if i == GLYPH_ALPHA_PIPELINE {
-                "fs_glyph_alpha"
-            } else {
-                "fs_glyph_color"
-            };
-            let fragment = append(frame, entry.as_bytes());
-            frame.commands.push(Command::CreateRenderPipeline(
-                self.h(i),
-                PipelineDesc {
-                    layout: self.h(GLYPH_PL),
-                    shader: self.h(GLYPH_SHADER),
-                    vertex_entry: vertex,
-                    fragment_entry: Some(fragment),
-                    vertices: vec![vertex_layout()],
-                    targets: vec![ColorTarget {
-                        format: target_format,
-                        blend: Some(BlendState {
-                            color: component(One, OneMinusSrcAlpha, Add),
-                            alpha: component(One, OneMinusSrcAlpha, Add),
-                        }),
-                        write_mask: 15,
-                    }],
-                    depth: None,
-                    topology: Topology::TriangleList,
-                    strip_index: None,
-                    samples: SampleCount::One,
-                    cull: Cull::None,
-                    front: FrontFace::Ccw,
-                },
-            ));
-            return;
-        }
-        if i == BLUR_H_PIPELINE || i == BLUR_V_PIPELINE || i == BLUR_V_MASKED_PIPELINE {
-            let vertex = append(frame, b"vs_blur");
-            let (entry, layout) = if i == BLUR_H_PIPELINE {
-                ("fs_blur_h", BLUR_PL)
-            } else if i == BLUR_V_PIPELINE {
-                ("fs_blur_v", BLUR_MASKED_PL)
-            } else {
-                ("fs_blur_v_masked", BLUR_MASKED_PL)
-            };
-            let fragment = append(frame, entry.as_bytes());
-            frame.commands.push(Command::CreateRenderPipeline(
-                self.h(i),
-                PipelineDesc {
-                    layout: self.h(layout),
-                    shader: self.h(BLUR_SHADER),
-                    vertex_entry: vertex,
-                    fragment_entry: Some(fragment),
-                    vertices: vec![],
-                    targets: vec![ColorTarget {
-                        format: target_format,
-                        blend: None,
-                        write_mask: 15,
-                    }],
-                    depth: None,
-                    topology: Topology::TriangleList,
-                    strip_index: None,
-                    samples: SampleCount::One,
-                    cull: Cull::None,
-                    front: FrontFace::Ccw,
-                },
-            ));
-            return;
-        }
-
-        let vertex = append(frame, b"vs_main");
-        // A destination-reading entry's module and layout are the scratch's.
-        let (entry, layout, blend) = match i.checked_sub(BLENDS.len() as u32) {
-            None => ("fs_main", 0, BLENDS[i as usize]),
-            Some(e) if e < 14 => (
-                ENTRIES[e as usize],
-                SCRATCH_PL,
-                ((One, Zero, Add), (One, Zero, Add)),
-            ),
-            Some(e) => (
-                ENTRIES[e as usize],
-                SCRATCH_PL,
-                ((One, One, Add), (One, One, Add)),
-            ),
+        let glyph = |entry| {
+            let over = (One, OneMinusSrcAlpha, Add);
+            (
+                "vs_glyph",
+                entry,
+                GLYPH_PL,
+                GLYPH_SHADER,
+                true,
+                Some((over, over)),
+            )
         };
-        let fragment = append(frame, entry.as_bytes());
-        let ((cs, cd, co), (as_, ad, ao)) = blend;
+        let blur = |entry, layout| ("vs_blur", entry, layout, BLUR_SHADER, false, None);
+        let (vs, fs, layout, shader, has_vertices, blend) = match i {
+            GLYPH_ALPHA_PIPELINE => glyph("fs_glyph_alpha"),
+            GLYPH_COLOR_PIPELINE => glyph("fs_glyph_color"),
+            BLUR_H_PIPELINE => blur("fs_blur_h", BLUR_PL),
+            BLUR_V_PIPELINE => blur("fs_blur_v", BLUR_MASKED_PL),
+            BLUR_V_MASKED_PIPELINE => blur("fs_blur_v_masked", BLUR_MASKED_PL),
+            _ => {
+                // A destination-reading entry's module and layout are the scratch's.
+                let (entry, layout, blend) = match i.checked_sub(BLENDS.len() as u32) {
+                    None => ("fs_main", 0, BLENDS[i as usize]),
+                    Some(e) if e < 14 => (
+                        ENTRIES[e as usize],
+                        SCRATCH_PL,
+                        ((One, Zero, Add), (One, Zero, Add)),
+                    ),
+                    Some(e) => (
+                        ENTRIES[e as usize],
+                        SCRATCH_PL,
+                        ((One, One, Add), (One, One, Add)),
+                    ),
+                };
+                ("vs_main", entry, layout, layout, true, Some(blend))
+            }
+        };
+        let vertex_entry = append(frame, vs.as_bytes());
+        let fragment_entry = Some(append(frame, fs.as_bytes()));
         frame.commands.push(Command::CreateRenderPipeline(
             self.h(i),
             PipelineDesc {
                 layout: self.h(layout),
-                shader: self.h(layout),
-                vertex_entry: vertex,
-                fragment_entry: Some(fragment),
-                vertices: vec![vertex_layout()],
+                shader: self.h(shader),
+                vertex_entry,
+                fragment_entry,
+                vertices: if has_vertices {
+                    vec![vertex_layout()]
+                } else {
+                    vec![]
+                },
                 targets: vec![ColorTarget {
                     format: target_format,
-                    blend: Some(BlendState {
-                        color: component(cs, cd, co),
-                        alpha: component(as_, ad, ao),
+                    blend: blend.map(|(c, a)| BlendState {
+                        color: component(c),
+                        alpha: component(a),
                     }),
                     write_mask: 15,
                 }],
@@ -790,6 +561,28 @@ impl Resources {
             commands,
             bytes: vec![],
         }
+    }
+}
+
+fn layout_entry(binding: u32, visibility: Stages, kind: BindingKind) -> BindingLayout {
+    BindingLayout {
+        binding,
+        visibility,
+        kind,
+    }
+}
+
+fn bind_entry(binding: u32, resource: BindingResource) -> Binding {
+    Binding { binding, resource }
+}
+
+fn plain_texture(width: u32, height: u32, format: Format, usage: TextureUsage) -> TextureDesc {
+    TextureDesc {
+        size: Size { width, height },
+        format,
+        usage,
+        samples: SampleCount::One,
+        layers: 0,
     }
 }
 

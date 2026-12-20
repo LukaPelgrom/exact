@@ -148,24 +148,33 @@ pub fn catalogue_replays() -> Result<Vec<(String, HostPolicy, Schedule, Schedule
 /// Breadth-first histories from the explorer's own alphabet, without stopping at a finding.
 pub fn schedules(prepared: &Prepared, bound: usize) -> Vec<Schedule> {
     let app = prepared.app;
-    let mut histories = vec![app.setup()];
+    let setup = app.setup();
+    let mut init = Model::new(app, 100, PressMode::Posted);
+    for command in &setup {
+        init.step(command.clone());
+    }
+    let mut histories = vec![(setup, init)];
     let mut out = vec![];
-    for _ in 0..bound {
+    for depth in 0..bound {
+        let expand = depth + 1 < bound;
         let mut next = vec![];
-        for commands in histories {
-            let mut model = Model::new(app, 100, PressMode::Posted);
-            for command in &commands {
-                model.step(command.clone());
-            }
-            for command in exact_explore::alphabet(&model.observe(), app) {
-                let mut commands = commands.clone();
-                commands.push(command);
+        for (commands, model) in histories {
+            let alphabet = exact_explore::alphabet(&model.observe(), app);
+            out.reserve(alphabet.len());
+            for command in alphabet {
+                let mut extended = Vec::with_capacity(commands.len() + 1);
+                extended.extend_from_slice(&commands);
+                extended.push(command);
+                if expand {
+                    let mut next_model = model.clone();
+                    next_model.step(extended.last().expect("pushed").clone());
+                    next.push((extended.clone(), next_model));
+                }
                 out.push(Schedule {
                     scenario: app as u16,
                     seed: 0,
-                    commands: commands.clone(),
+                    commands: extended,
                 });
-                next.push(commands);
             }
         }
         histories = next;

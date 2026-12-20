@@ -12,8 +12,8 @@ pub use parse::{
     serialize_targets, serialize_timestamp, Envelope, SignatureEntry,
 };
 pub use verify::{
-    verify_release, verify_root_chain, verify_root_self_signature, verify_update, UpdateError,
-    VerificationCounts, VerifiedOutcome, VerifiedRoot, VerifierPolicy,
+    verify_embedded_root, verify_release, verify_root_chain, verify_root_self_signature,
+    verify_update, UpdateError, VerificationCounts, VerifiedOutcome, VerifiedRoot, VerifierPolicy,
 };
 
 use sha2::{Digest, Sha256};
@@ -64,13 +64,33 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256_bytes(data))
 }
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+#[inline]
+fn encode_hex_into(bytes: &[u8], dst: &mut [u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    for (&b, pair) in bytes.iter().zip(dst.chunks_exact_mut(2)) {
+        pair[0] = HEX[(b >> 4) as usize];
+        pair[1] = HEX[(b & 0x0f) as usize];
     }
+}
+
+pub(crate) fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    encode_hex_into(bytes, &mut out);
+    out
+}
+
+pub(crate) fn write_hex(out: &mut String, bytes: &[u8]) {
+    let mut buf = [0u8; 128];
+    for chunk in bytes.chunks(64) {
+        let len = chunk.len() * 2;
+        encode_hex_into(chunk, &mut buf[..len]);
+        out.push_str(std::str::from_utf8(&buf[..len]).expect("hex digits are ASCII"));
+    }
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    write_hex(&mut out, bytes);
     out
 }
 

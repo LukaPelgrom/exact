@@ -1253,6 +1253,49 @@
         {"name": "next_expr", "codec": "code"},
         {"name": "max_pages", "codec": "u32"}
       ]
+    },
+    {
+      "name": "mutation_failures", "format_extension": true, "failure_extension": true,
+      "_comment": "LLP 1172.013 E11. In mutation order, one action taking Failure for each on failed(e) arm.",
+      "fields": [
+        {"name": "mutation", "codec": "idx:mutations"},
+        {"name": "action", "codec": "idx:actions"}
+      ]
+    },
+    {
+      "name": "timer_delays", "format_extension": true, "timer_extension": true,
+      "_comment": "LLP 1172.013 E11. In timer order, one delay expression for each gated or keyed after with interval_ms zero.",
+      "fields": [
+        {"name": "timer", "codec": "idx:timers"},
+        {"name": "delay", "codec": "code"}
+      ]
+    },
+    {
+      "name": "route_sheet_sizes", "format_extension": true, "component_extension": true,
+      "_comment": "LLP 1212 D3. Explicit form or page sizing on a sheet. An absent row leaves the choice to the host.",
+      "fields": [
+        {"name": "route", "codec": "idx:routes"},
+        {"name": "form", "codec": "bool"}
+      ]
+    },
+    {
+      "name": "route_sheet_options", "format_extension": true, "component_extension": true,
+      "_comment": "LLP 1212 D3. Largest undimmed stop, edge attachment and sheet preferences. Each preference is 0 for the system default, 1 for false or 2 for true.",
+      "fields": [
+        {"name": "route", "codec": "idx:routes"},
+        {"name": "undimmed", "codec": "str"},
+        {"name": "edge_attached", "codec": "bool"},
+        {"name": "scroll_expands", "codec": "u8"},
+        {"name": "width_follows", "codec": "u8"}
+      ]
+    },
+    {
+      "name": "refusals", "format_extension": true, "refusal_extension": true,
+      "_comment": "LLP 1172.000 E16. One fallback JSON member per opted-in HTTP source, in source order.",
+      "fields": [
+        {"name": "source", "codec": "idx:sources"},
+        {"name": "field", "codec": "str"}
+      ]
     }
   ],
   "_enums": "Wire ordinal is the 0-based index. An unknown ordinal is a typed decode rejection.",
@@ -1687,7 +1730,8 @@
     { "name": "CappedResource", "operands": ["idx:resources"], "format_extension": "resource_pages" },
     { "name": "PendingMoreResource", "operands": ["idx:resources"], "format_extension": "resource_pages" },
     { "name": "FailedMoreResource", "operands": ["idx:resources"], "format_extension": "resource_pages" },
-    { "name": "FailureMoreResource", "operands": ["idx:resources"], "format_extension": "resource_pages" }
+    { "name": "FailureMoreResource", "operands": ["idx:resources"], "format_extension": "resource_pages" },
+    { "name": "CallActionProp", "operands": ["idx:actions", "u16"], "format_extension": "component_use_actions", "_comment": "Call the action prop placeholder with the given argument count in the current turn (LLP 1243.002 D1)." }
   ],
   "_stdlib": "The enumerated roster (LLP 1004 D2/D4): every callable an expression may name, with its parameter types and return type (`any` = one of number, string, bool, list). The compiler checks calls against this table; the runner's VM implements each entry once; entries are added by fixture, never by speculation. LLP 1038 D3: Router and Entry name reserved record shapes; list<Router>, list<Entry>, and list<string> are typed lists.",
   "stdlib": [

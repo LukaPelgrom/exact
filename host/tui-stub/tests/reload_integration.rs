@@ -138,17 +138,29 @@ export function getData() {
         "v1 screen:\n{s1}"
     );
 
-    // Stage & commit v2: migrates `extra`, runs `onCommit` only on commit, disposes gen 0!
     let ts_v2 = r#"
 const st = tui.hot.state(
   "app",
   () => ({ count: 0, extra: "wrong", disposed: 0, committed: 0, ticks: 0 }),
   (prev) => { prev.extra = "migrated"; return prev; },
 );
+let changed = false;
+tui.onCapabilitiesChange(() => {
+  st.count += 1;
+  changed = true;
+});
+const timer = setInterval(() => {
+  if (changed) {
+    clearInterval(timer);
+    tui.invalidate("getData");
+  }
+}, 10);
 tui.hot.onCommit(() => {
   st.committed += 10;
+  st.extra += ` gen=${tui.hot.generation}`;
 });
 tui.hot.dispose(() => {
+  clearInterval(timer);
   st.disposed += 100;
 });
 export function getData() {
@@ -162,17 +174,43 @@ export function getData() {
 }
 "#;
 
+    let ibc_v2 = compile_ts(ts_v2, "v2.ts");
     host.calls()
-        .stage_ts_reload(1, plan_v1.clone(), compile_ts(ts_v2, "v2.ts"));
+        .stage_ts_reload(1, plan_v1.clone(), ibc_v2.clone());
     wait_for_stage_result(host.calls(), 1, Duration::from_secs(3)).expect("stage v2 ok");
     host.calls_mut().commit_reload(1, plan_v1.clone());
     wait_for_async_settle(&mut host, Duration::from_secs(3)).unwrap();
     vt.render(&mut host);
     let s2 = vt.text_since(0);
     assert!(
-        s2.contains("banner=V2 count=42 extra=migrated disp=1 comm=11"),
+        s2.contains("banner=V2 count=42 extra=migrated gen=1 disp=1 comm=11"),
         "v2 screen:\n{s2}"
     );
+
+    // Rollback runs v2 a second time with the same public generation.
+    host.calls_mut().commit_reload(2, plan_v1.clone());
+    host.calls().stage_ts_reload(1, plan_v1.clone(), ibc_v2);
+    wait_for_stage_result(host.calls(), 1, Duration::from_secs(3)).expect("stage rollback ok");
+    host.calls_mut().commit_reload(1, plan_v1);
+    wait_for_async_settle(&mut host, Duration::from_secs(3)).unwrap();
+    vt.render(&mut host);
+    let s3 = vt.text_since(0);
+    assert!(
+        s3.contains("banner=V2 count=42 extra=migrated gen=1 disp=101 comm=21"),
+        "rolled back screen:\n{s3}"
+    );
+
+    // Only the restored listener should count the event. Its timer refreshes the view.
+    host.calls_mut().on_capabilities_changed(Default::default());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !host.calls().has_engine_work() {
+        assert!(Instant::now() < deadline, "no refresh after rollback");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    wait_for_async_settle(&mut host, Duration::from_secs(3)).unwrap();
+    vt.render(&mut host);
+    let s4 = vt.text_since(0);
+    assert!(s4.contains("banner=V2 count=43 "), "listener output:\n{s4}");
 }
 
 #[test]

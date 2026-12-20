@@ -5,7 +5,12 @@
 use crate::no_std_prelude::*;
 #[cfg(test)]
 use crate::sides::decode;
-use crate::sides::{decode_for_apply, Pass};
+use crate::sides::{decode_nodes, validate_sides, GoneSet, Pass};
+#[path = "compact_map.rs"]
+mod compact_map;
+use compact_map::CompactMap;
+#[path = "snapshot_fast.rs"]
+mod fast;
 #[path = "pixel_grid.rs"]
 pub mod pixel_grid;
 use crate::*;
@@ -55,14 +60,156 @@ pub(crate) struct NavigationChanges {
     keep_empty_top: bool,
 }
 
+/// Dense node storage indexed by node id, avoiding sparse `Item`-sized hash buckets.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ItemStore {
+    dense: Vec<Item>,
+    index: CompactMap,
+}
+
+impl ItemStore {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.dense.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dense.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: &u32) -> Option<&Item> {
+        self.index.get(id).map(|&idx| &self.dense[idx as usize])
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get_mut(&mut self, id: &u32) -> Option<&mut Item> {
+        self.index.get(id).map(|&idx| &mut self.dense[idx as usize])
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, id: &u32) -> bool {
+        self.index.contains_key(id)
+    }
+
+    pub(crate) fn insert(&mut self, id: u32, item: Item) -> Option<Item> {
+        if let Some(&idx) = self.index.get(&id) {
+            return Some(core::mem::replace(&mut self.dense[idx as usize], item));
+        }
+        let idx = self.dense.len() as u32;
+        self.dense.push(item);
+        self.index.insert(id, idx);
+        None
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.dense.reserve(additional);
+        self.index.reserve(additional);
+    }
+
+    pub(crate) fn remove(&mut self, id: &u32) -> Option<Item> {
+        let idx = self.index.remove(id)? as usize;
+        let removed = self.dense.swap_remove(idx);
+        if let Some(moved) = self.dense.get(idx) {
+            self.index.insert(moved.node.node, idx as u32);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn remove_many(&mut self, gone: &GoneSet) -> u32 {
+        let mut inert = 0u32;
+        if gone.len().saturating_mul(2) >= self.dense.len() && self.dense.len() > 32 {
+            self.dense.retain(|item| {
+                if gone.contains(item.node.node) {
+                    inert += u32::from(item.node.flags & flag::AUTHOREDINERT != 0);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.index.clear();
+            for (idx, item) in self.dense.iter().enumerate() {
+                self.index.insert(item.node.node, idx as u32);
+            }
+            return inert;
+        }
+        for &g in gone.iter() {
+            if let Some(removed) = self.remove(&g) {
+                inert += u32::from(removed.node.flags & flag::AUTHOREDINERT != 0);
+            }
+        }
+        inert
+    }
+
+    pub(crate) fn replace_whole(&mut self, items: Vec<Item>) {
+        self.index.reset_for_whole(items.len(), items.iter().map(|i| i.node.node));
+        for (idx, item) in items.iter().enumerate() {
+            self.index.insert(item.node.node, idx as u32);
+        }
+        self.dense = items;
+    }
+
+    pub(crate) fn maybe_shrink(&mut self) {
+        if self.dense.is_empty() {
+            if self.dense.capacity() > 0 {
+                self.dense.shrink_to(0);
+            }
+        } else if self.dense.capacity() > 32
+            && self.dense.len().saturating_mul(2).saturating_add(16) < self.dense.capacity()
+        {
+            self.dense.shrink_to(self.dense.len().saturating_add(self.dense.len() >> 2).max(16));
+        }
+        self.index.maybe_shrink();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &u32> + '_ {
+        self.dense.iter().map(|item| &item.node.node)
+    }
+}
+
+impl core::ops::Index<&u32> for ItemStore {
+    type Output = Item;
+
+    #[inline]
+    fn index(&self, id: &u32) -> &Self::Output {
+        self.get(id).expect("no item found for node")
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for ItemStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.dense.len() == other.dense.len()
+            && self.dense.iter().all(|item| other.get(&item.node.node) == Some(item))
+    }
+}
+
+#[inline]
+pub(super) fn shrink_id_map<K: Eq + core::hash::Hash, V>(map: &mut IdMap<K, V>) {
+    #[cfg(not(exact_core_no_std))]
+    if map.is_empty() {
+        if map.capacity() > 0 {
+            map.shrink_to(0);
+        }
+    } else if map.capacity() > 32 && map.len().saturating_mul(2).saturating_add(16) < map.capacity()
+    {
+        map.shrink_to(map.len().saturating_add(map.len() >> 2).max(16));
+    }
+    #[cfg(exact_core_no_std)]
+    let _ = map;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     /// The last applied revision's header; revision 0 before the first.
     pub header: Header,
     pub(crate) roots: Vec<u32>,
-    pub(crate) items: IdMap<u32, Item>,
+    pub(crate) items: ItemStore,
     /// Each non-root node's parent.
-    pub(crate) parents: IdMap<u32, u32>,
+    pub(crate) parents: CompactMap,
     pub(crate) sides: Sides,
     /// The content nodes of entries covered by a later entry in their outlet: inert.
     pub(crate) covered: Ids,
@@ -130,9 +277,31 @@ impl Snapshot {
             self.header = *h;
             return Ok(());
         }
-        let (roots, items, entries) = decode_for_apply(r)?;
-        let gone = self.removed(&r.removals)?;
-        self.generations(&items, &gone, whole)?;
+        if cfg!(exact_text_root) && !r.removals.is_empty() {
+            return Err("a fixed text revision cannot remove rows".into());
+        }
+        let no_node_removals =
+            cfg!(exact_text_root) || removal_mask & Header::table_bit(Table::Node as u32) == 0;
+        let can_reuse = !whole
+            && no_node_removals
+            && h.roots as usize == self.roots.len()
+            && r.children.starts_with(&self.roots);
+        #[cfg(test)]
+        let can_reuse = can_reuse && seed != ApplySeed::WalkUnchangedParents;
+        let in_place = if can_reuse { self.in_place_indices(r) } else { None };
+        let (roots, items) = if in_place.is_some() {
+            (None, Vec::new())
+        } else {
+            let (roots, items) = decode_nodes(r)?;
+            (Some(roots), items)
+        };
+        let (present_mask, entries, utf8_str) = validate_sides(r)?;
+        let gone = if no_node_removals {
+            GoneSet::from_sorted(Vec::new())
+        } else {
+            self.removed_nodes(&r.removals)?
+        };
+        let insertions = self.generations_check(&items, |n| gone.contains(n), whole)?;
         // A whole snapshot is checked and installed against an empty scene; a refusal puts the
         // held one back.
         let held = whole.then(|| core::mem::take(self));
@@ -143,7 +312,7 @@ impl Snapshot {
         }
         let result = self.change(
             r,
-            (roots, items, entries),
+            (roots, items, present_mask, entries, utf8_str, insertions),
             &gone,
             removal_mask,
             #[cfg(test)]
@@ -152,7 +321,11 @@ impl Snapshot {
         if let (Err(_), Some(held)) = (&result, held) {
             *self = held;
         }
-        result
+        result?;
+        if let Some(indices) = in_place {
+            self.update_nodes(&r.nodes, &indices);
+        }
+        Ok(())
     }
 
     /// Check a decoded revision against what is held, then commit it: nothing held changes
@@ -160,8 +333,15 @@ impl Snapshot {
     fn change(
         &mut self,
         r: &Revision,
-        (roots, items, entries): (Vec<u32>, Vec<Item>, Rows<Entry>),
-        gone: &Ids,
+        (new_roots, items, present_mask, entries, utf8_str, insertions): (
+            Option<Vec<u32>>,
+            Vec<Item>,
+            u64,
+            Rows<Entry>,
+            Option<&str>,
+            usize,
+        ),
+        gone: &GoneSet,
         removal_mask: u64,
         #[cfg(test)] seed: ApplySeed,
     ) -> Refusal {
@@ -170,23 +350,38 @@ impl Snapshot {
         let walk_all = seed == ApplySeed::WalkUnchangedParents;
         #[cfg(not(test))]
         let walk_all = false;
+        let roots = new_roots.as_deref().unwrap_or(&self.roots);
+        let active_mask = present_mask | removal_mask;
+        let whole_tree =
+            if !walk_all && self.items.is_empty() && gone.is_empty() && !items.is_empty() {
+                fast::validate_whole_tree(roots, &items)
+            } else {
+                None
+            };
         let mut upserts = Upserts::default();
-        #[cfg(not(exact_core_no_std))]
-        upserts.reserve(items.len());
-        for i in &items {
-            let path = if i.children.is_empty() { Ancestry::Leaf } else { Ancestry::Branch };
-            if upserts.insert(i.node.node, path).is_some() {
-                return Err(format!("node {} has two records in one revision", i.node.node));
+        let parents = if whole_tree.is_some() {
+            IdMap::default()
+        } else {
+            #[cfg(not(exact_core_no_std))]
+            if !items.is_empty() {
+                upserts.reserve(items.len());
             }
-        }
-        let mut check = |walk| tree(self, &roots, &items, &mut upserts, gone, walk);
-        let parents = match check(walk_all) {
-            Ok(parents) => parents,
-            // A refusal names what a walk of every listed node names.
-            Err(e) => return Err(check(true).err().unwrap_or(e)),
+            for i in &items {
+                let path = if i.children.is_empty() { Ancestry::Leaf } else { Ancestry::Branch };
+                if upserts.insert(i.node.node, path).is_some() {
+                    return Err(format!("node {} has two records in one revision", i.node.node));
+                }
+            }
+            let mut check = |walk| tree(self, roots, &items, &mut upserts, gone, walk);
+            match check(walk_all) {
+                Ok(parents) => parents,
+                // A refusal names what a walk of every listed node names.
+                Err(e) => return Err(check(true).err().unwrap_or(e)),
+            }
         };
-        let after = |n: u32| {
-            upserts.contains_key(&n) || (self.items.contains_key(&n) && !gone.contains(&n))
+        let after = |n: u32| match &whole_tree {
+            Some((index, _)) => index.contains_key(&n),
+            None => upserts.contains_key(&n) || (self.items.contains_key(&n) && !gone.contains(n)),
         };
         #[cfg(any(test, exact_canvas_measure))]
         let mut touched = 0usize;
@@ -198,11 +393,16 @@ impl Snapshot {
             |held: &mut Sides,
              commit: bool,
              #[cfg(any(test, exact_canvas_measure))] touched: &mut usize| {
+                if active_mask == 0 {
+                    return Ok(());
+                }
                 let mut pass = Pass {
                     held,
                     revision: r,
+                    utf8_str,
                     removals: &r.removals,
                     removal_mask,
+                    active_mask,
                     gone,
                     after: &after,
                     commit,
@@ -239,7 +439,7 @@ impl Snapshot {
         #[cfg(test)]
         let entry_changes =
             NavigationChanges { keep_empty_top: seed == ApplySeed::KeepEmptyTop, ..entry_changes };
-        let _removed_reads = self.sides.remove_nodes(gone);
+        let _removed_reads = if cfg!(exact_text_root) { 0 } else { self.sides.remove_gone(gone) };
         #[cfg(any(test, exact_canvas_measure))]
         {
             touched += _removed_reads;
@@ -250,19 +450,46 @@ impl Snapshot {
             #[cfg(any(test, exact_canvas_measure))]
             &mut touched,
         )?;
-        self.update_navigation(entry_changes);
+        if !cfg!(exact_text_root) {
+            self.update_navigation(entry_changes);
+        }
         // A new generation may reuse the same parent link. Retire its old record in full.
-        for g in gone {
-            self.remove_item(g);
-            if !upserts.contains_key(g) {
-                self.parents.remove(g);
+        if !gone.is_empty() {
+            self.authored_inert -= self.items.remove_many(gone);
+            if gone.len().saturating_mul(2) >= self.parents.len() && self.parents.len() > 32 {
+                self.parents.retain(|k| !gone.contains(*k) || upserts.contains_key(k));
+            } else {
+                for &g in gone.iter() {
+                    if !upserts.contains_key(&g) {
+                        self.parents.remove(&g);
+                    }
+                }
             }
         }
-        for item in items {
-            self.put_item(item);
+        if self.items.is_empty() && !items.is_empty() {
+            self.authored_inert =
+                items.iter().filter(|item| item.node.flags & flag::AUTHOREDINERT != 0).count()
+                    as u32;
+            if let Some((index, parent_indices)) = whole_tree {
+                self.install_parents(&items, &parent_indices, h.roots as usize, &index);
+                self.items = ItemStore { dense: items, index };
+            } else {
+                self.items.replace_whole(items);
+            }
+        } else {
+            if insertions > 16 {
+                self.items.reserve(insertions);
+            }
+            for item in items {
+                self.put_item(item);
+            }
         }
         #[cfg(test)]
         self.work.count(|work| work.parent_writes += parents.len());
+        #[cfg(not(exact_core_no_std))]
+        if insertions > 16 {
+            self.parents.reserve(parents.len().min(insertions));
+        }
         for (node, parent) in parents {
             if let Some(parent) = parent {
                 self.parents.insert(node, parent);
@@ -270,7 +497,14 @@ impl Snapshot {
                 self.parents.remove(&node);
             }
         }
-        (self.roots, self.header) = (roots, *h);
+        if !gone.is_empty() {
+            self.items.maybe_shrink();
+            self.parents.maybe_shrink();
+        }
+        if let Some(roots) = new_roots {
+            self.roots = roots;
+        }
+        self.header = *h;
         #[cfg(test)]
         if seed == ApplySeed::RebuildCoverage {
             self.cover_reference();
@@ -292,7 +526,7 @@ impl Snapshot {
         new_entries: &Rows<Entry>,
         removals: &[Removal],
         removal_mask: u64,
-        gone: &Ids,
+        gone: &GoneSet,
         ids: &Upserts,
         after: &dyn Fn(u32) -> bool,
         #[cfg(any(test, exact_canvas_measure))] touched: &mut usize,
@@ -367,13 +601,18 @@ impl Snapshot {
     /// The core iOS / no_std catalogue keeps no entry index, so it finds a held entry that names a
     /// removed node, and is neither removed nor sent again, by reading every held entry.
     #[cfg(any(test, exact_core_no_std, all(target_os = "ios", not(exact_native))))]
-    fn held_unbound(&self, gone: &Ids, ids: &Upserts, kept: impl Fn(&u64) -> bool) -> Option<u64> {
+    fn held_unbound(
+        &self,
+        gone: &GoneSet,
+        ids: &Upserts,
+        kept: impl Fn(&u64) -> bool,
+    ) -> Option<u64> {
         let (&visit, _) = self.sides.entries.iter().find(|&(visit, (entry, _))| {
             #[cfg(test)]
             self.work.count(|work| work.entry_reads += 1);
             [entry.node, entry.outlet]
                 .iter()
-                .any(|n| *n != 0 && gone.contains(n) && !ids.contains_key(n))
+                .any(|n| *n != 0 && gone.contains(*n) && !ids.contains_key(n))
                 && kept(visit)
         })?;
         Some(visit)
@@ -449,6 +688,7 @@ impl Snapshot {
         self.authored_inert = self.authored_inert - u32::from(was_inert) + u32::from(inert);
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_item(&mut self, id: &u32) -> Option<Item> {
         let previous = self.items.remove(id);
         self.authored_inert -= u32::from(
@@ -479,6 +719,33 @@ impl Snapshot {
     }
 
     /// The nodes a change removes, each held at the generation it names.
+    fn removed_nodes(&self, removals: &[Removal]) -> Refused<GoneSet> {
+        let mut nodes = Vec::with_capacity(removals.len());
+        let mut seen: Option<IdMap<u32, ()>> = None;
+        for r in removals.iter().filter(|r| r.table == Table::Node as u32) {
+            let (node, generation) = (r.key as u32, (r.key >> 32) as u32);
+            // Preserve wire order for the first refusal. Only an out-of-order
+            // removal needs an index to detect nonadjacent duplicates.
+            if seen.is_none() && nodes.last().is_some_and(|&last| node < last) {
+                seen = Some(nodes.iter().map(|&id| (id, ())).collect());
+            }
+            let duplicate = match &mut seen {
+                Some(set) => set.insert(node, ()).is_some(),
+                None => nodes.last() == Some(&node),
+            };
+            let held = self.items.get(&node).is_some_and(|i| i.node.generation == generation);
+            if !held || duplicate {
+                return Err(format!("removes node {node} generation {generation}, which is not held; republish whole"));
+            }
+            nodes.push(node);
+        }
+        if seen.is_some() {
+            nodes.sort_unstable();
+        }
+        Ok(GoneSet::from_sorted(nodes))
+    }
+
+    #[cfg(test)]
     fn removed(&self, removals: &[Removal]) -> Refused<Ids> {
         let mut gone = Ids::new();
         for r in removals.iter().filter(|r| r.table == Table::Node as u32) {
@@ -493,10 +760,20 @@ impl Snapshot {
 
     /// A node's generation never goes back. A greater one replaces the held node: a whole
     /// snapshot replaces everything, and a change removes the old node in the same revision.
-    fn generations(&self, items: &[Item], gone: &Ids, whole: bool) -> Refusal {
-        let holds = |n: &Node| Some((*n, self.items.get(&n.node)?.node.generation));
-        for (n, held) in items.iter().filter_map(|i| holds(&i.node)) {
-            let (at, removed) = (n.generation, gone.contains(&n.node));
+    fn generations_check(
+        &self,
+        items: &[Item],
+        is_gone: impl Fn(u32) -> bool,
+        whole: bool,
+    ) -> Refused<usize> {
+        let mut insertions = items.len();
+        for item in items {
+            let n = &item.node;
+            let Some(held) = self.items.get(&n.node).map(|i| i.node.generation) else {
+                continue;
+            };
+            let (at, removed) = (n.generation, is_gone(n.node));
+            insertions -= usize::from(!removed);
             if at < held || (removed && at == held) {
                 return Err(format!("node {} generation {at} is stale against the held {held}; publish from the settled kernel", n.node));
             }
@@ -504,7 +781,12 @@ impl Snapshot {
                 return Err(format!("node {} generation {at} replaces the held {held} without removing it; remove the old node in the same change", n.node));
             }
         }
-        Ok(())
+        Ok(insertions)
+    }
+
+    #[cfg(test)]
+    fn generations(&self, items: &[Item], gone: &Ids, whole: bool) -> Refusal {
+        self.generations_check(items, |n| gone.contains(&n), whole).map(|_| ())
     }
 
     /// Covered content roots for a proposed set of retained entries. Predictive Back
@@ -547,7 +829,7 @@ impl Snapshot {
     #[cfg(any(test, exact_core_no_std, all(target_os = "ios", not(exact_native))))]
     fn collect_coverage<const COUNT: bool>(&mut self, track_sheets: bool) {
         self.covered.clear();
-        let (mut top, mut outlet_col) = (BTreeMap::new(), (0u32, 0u32));
+        let (mut top, mut outlet_col) = (alloc::collections::BTreeMap::new(), (0u32, 0u32));
         let mut modal_top = None::<(u32, u32)>;
         #[cfg(exact_native)]
         let tabbed = self.sides.entries.values().any(|(entry, _)| {
@@ -575,7 +857,7 @@ impl Snapshot {
                 pending = e.outlet == 0;
             }
             let order = e.stack_order();
-            if e.modal_group != 0 {
+            if e.modal_group != 0 && !e.presenter_live() {
                 let candidate = (e.modal_group, order);
                 if modal_top.is_none_or(|top| candidate > top) {
                     modal_top = Some(candidate);
@@ -593,10 +875,12 @@ impl Snapshot {
                 continue;
             }
             let order = entry.stack_order();
-            let covered = if let Some((top_group, top_order)) = modal_top {
+            let covered = if let Some((top_group, top_order)) =
+                modal_top.filter(|(group, _)| entry.modal_group <= *group)
+            {
                 !(entry.modal_group == top_group && order == top_order)
             } else {
-                top.get(&(entry.outlet, entry.column & 3)) != Some(&order)
+                top.get(&entry_partition(entry)) != Some(&order)
             };
             #[cfg(exact_native)]
             let covered = covered || pending || (tabbed && entry.stack().is_none());
@@ -619,7 +903,7 @@ fn tree(
     roots: &[u32],
     items: &[Item],
     upserts: &mut Upserts,
-    gone: &Ids,
+    gone: &GoneSet,
     walk_all: bool,
 ) -> Refused<IdMap<u32, Option<u32>>> {
     let (held_items, held_parents, held_roots) = (&scene.items, &scene.parents, &scene.roots);
@@ -665,7 +949,7 @@ fn tree(
     for &c in roots {
         links.entry(c).or_default().after.add(None);
     }
-    for &p in gone {
+    for &p in gone.iter() {
         links.entry(p).or_default().removed = true;
         if !upserts.contains_key(&p) {
             for &c in &held_items[&p].children {
@@ -698,6 +982,10 @@ fn tree(
     #[cfg(test)]
     scene.work.count(|sample| sample.listings += links.len());
     let mut parents = IdMap::default();
+    #[cfg(not(exact_core_no_std))]
+    if walk_all || held_items.is_empty() || items.len() > 16 {
+        parents.reserve(items.len());
+    }
     let mut starts = Vec::new();
     let mut reparented = walk_all;
     let mut first = None;
@@ -817,7 +1105,7 @@ fn navigation_changes(
 }
 
 /// Fields that affect entry references or coverage. URL, route and Back guard can change alone.
-fn entry_shape(entry: Entry) -> (u32, u32, u32, u32, u32, bool, bool) {
+fn entry_shape(entry: Entry) -> (u32, u32, u32, u32, u32, bool, bool, bool) {
     #[cfg(exact_native)]
     let selected = entry.stack().is_some();
     #[cfg(not(exact_native))]
@@ -829,14 +1117,24 @@ fn entry_shape(entry: Entry) -> (u32, u32, u32, u32, u32, bool, bool) {
         entry.column & 3,
         entry.modal_group,
         entry.presentation == Presentation::Sheet as u32,
+        entry.presenter_live(),
         selected,
     )
 }
 
-#[allow(dead_code, reason = "only used by the reference and no_std coverage path")]
+#[cfg(any(test, exact_core_no_std, all(target_os = "ios", not(exact_native))))]
+fn entry_partition(entry: &Entry) -> (u32, u32) {
+    if entry.presenter_live() {
+        (entry.modal_group, u32::MAX)
+    } else {
+        (entry.outlet, entry.column & 3)
+    }
+}
+
+#[cfg(any(test, exact_core_no_std, all(target_os = "ios", not(exact_native))))]
 fn coverage_partition(previous: (u32, u32), entry: &Entry) -> (u32, u32) {
     if entry.node != 0 || cfg!(exact_native) {
-        (entry.outlet, entry.column & 3)
+        entry_partition(entry)
     } else {
         previous
     }

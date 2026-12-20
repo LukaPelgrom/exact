@@ -86,10 +86,15 @@ fn trim_strips_the_script_whitespace_and_no_other() {
     assert_eq!(trim("\u{180e}a"), "\u{180e}a");
     assert_eq!(trim(""), "");
     assert_eq!((length(""), length("aß"), length("😀")), (0, 2, 2));
+    assert_eq!(length("aß水😀"), 5);
 }
 
 #[test]
 fn case_mappings_are_full_and_bounded_before_they_allocate() {
+    assert_eq!(lowercase_bounded("Ab1", 3).as_deref(), Some("ab1"));
+    assert_eq!(uppercase_bounded("Ab1", 3).as_deref(), Some("AB1"));
+    assert_eq!(lowercase_bounded("Ab1", 2), None);
+    assert_eq!(uppercase_bounded("Ab1", 2), None);
     assert_eq!(uppercase_bounded("ß", 2).as_deref(), Some("SS"));
     assert_eq!(uppercase_bounded("ß", 1), None);
     assert_eq!(lowercase_bounded("ΟΣ", 4).as_deref(), Some("ος"));
@@ -116,6 +121,10 @@ fn a_calendar_count_completes_when_the_later_day_reaches_the_earlier() {
     }
     assert_eq!(iso_date("2024-02-29"), Some((2024, 2, 29)));
     assert_eq!(iso_date("2100-02-29"), None);
+    assert_eq!(iso_date("2000-02-29"), Some((2000, 2, 29)));
+    for input in ["2024-04-31", "20é-06-10", "2024-0/-10", "2024-01-1:"] {
+        assert_eq!(iso_date(input), None, "{input}");
+    }
 }
 
 #[test]

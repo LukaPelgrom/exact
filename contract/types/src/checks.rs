@@ -2,7 +2,7 @@
 
 use super::{err, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types};
 use contract_syntax::{
-    Attr, Component, Expr, File, Node, Owner, Span, TypeExpr, UnOp, HOST_COMMANDS,
+    class, Attr, Component, Expr, File, Node, Owner, Span, TypeExpr, UnOp, HOST_COMMANDS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -395,18 +395,16 @@ pub(super) fn infer_owned_state_initializers(
         return Ok(());
     }
     let (scopes, complete) = owner_scopes(c, ct, types);
-    let mut names: Vec<(String, Ref, Ty)> = c
-        .props
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.clone(), Ref::Prop(i as u32), ct.props[i].clone()))
-        .collect();
+    let mut names = Vec::with_capacity(c.props.len() + c.injects.len());
+    for (i, p) in c.props.iter().enumerate() {
+        names.push((p.name.clone(), Ref::Prop(i as u32), ct.props[i].clone()));
+    }
     for (j, p) in c.injects.iter().enumerate() {
         let i = c.props.len() + j;
         names.push((p.name.clone(), Ref::Prop(i as u32), ct.props[i].clone()));
     }
     // What settled before any instance renders: derives and resources.
-    let mut settled = Vec::new();
+    let mut settled = Vec::with_capacity(c.derives.len() + c.resources.len() + c.mutations.len());
     for (i, d) in c.derives.iter().enumerate() {
         settled.push((d.name.clone(), Ref::Derive(i as u32), ct.derives[i].clone()));
     }
@@ -1069,7 +1067,7 @@ pub(super) fn check_command(
             return err("type-set-mode", "`setMode(axis, value)` takes an axis of the app's design and one of its values: `setMode(\"dark-style\", \"dim\")`", span);
         };
         for a in [axis, value] {
-            if !matches!(infer(a, scope, shapes)?, Ty::String) {
+            if !infer(a, scope, shapes)?.is_string() {
                 return err(
                     "type-set-mode",
                     "`setMode(axis, value)` takes two strings: `setMode(\"dark-style\", \"dim\")`",
@@ -1124,21 +1122,23 @@ pub(super) fn check_command(
     Ok(())
 }
 
-/// `setRootFontSize(px)`, a number of CSS pixels, `setRootFontSize("125%")`,
-/// a percentage of the host's size that follows it (LLP 1121 D6), or
-/// `setRootFontSize("medium")`, CSS's keyword for the host's own size (LLP
-/// 1069.000 D3). A size the source spells as zero or less, or a string that
-/// is neither, is refused here; a computed one, when it runs.
+/// A positive pixel size is fixed. A percentage follows the host's size
+/// (LLP 1121 D6) and `medium` restores it (LLP 1069.000 D3).
+/// Check literals and every enum member here. The runtime checks computed sizes.
 fn root_font_size_args(
     args: &[Expr],
     scope: &Scope,
     shapes: &Shapes,
     span: Span,
 ) -> Result<(), TypeError> {
+    let size = |s: &str| s == "medium" || exact_num::css_percent(s).is_some();
     let fits = match args {
-        [Expr::Str(s, _)] => s == "medium" || exact_num::css_percent(s).is_some(),
+        [Expr::Str(s, _)] => size(s),
         [Expr::Number(n, _)] => *n > 0.0,
-        [arg] => matches!(infer(arg, scope, shapes)?, Ty::Number | Ty::String),
+        [arg] => match infer(arg, scope, shapes)? {
+            Ty::Enum(members) => members.iter().all(|m| size(m)),
+            ty => matches!(ty, Ty::Number | Ty::String),
+        },
         _ => false,
     };
     if fits {
@@ -1353,29 +1353,27 @@ pub(super) fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(),
         }
     }
     if a.name == "class" {
-        // `class=Name` names a `style`, resolved at lowering; `class=(cond ?
-        // A : B)` chooses between two, and only its condition is typed here.
-        return match &a.value {
-            Expr::Ident(..) => Ok(()),
-            Expr::Ternary(cond, yes, no, _)
-                if matches!((&**yes, &**no), (Expr::Ident(..), Expr::Ident(..))) =>
-            {
-                let tc = infer(cond, scope, shapes)?;
-                if tc != Ty::Bool {
-                    return crate::err_for_type(&tc,
-                        "type-condition",
-                        format!("a condition must be a bool, given `{tc}`"),
-                        cond.span(),
-                    );
-                }
-                Ok(())
+        if let Err(error) = class::validate(&a.value) {
+            let id = match error {
+                class::ClassError::Invalid(_) => "type-class-name",
+                class::ClassError::TooManyLeaves(..) => "type-class-limit",
+            };
+            return err(id, error.message(), error.span());
+        }
+        let mut conds = Vec::new();
+        class::for_each_cond(&a.value, &mut |cond| conds.push(cond));
+        for cond in conds {
+            let tc = infer(cond, scope, shapes)?;
+            if tc != Ty::Bool {
+                return crate::err_for_type(
+                    &tc,
+                    "type-condition",
+                    format!("a condition must be a bool, given `{tc}`"),
+                    cond.span(),
+                );
             }
-            _ => err(
-                "type-class-name",
-                "`class=` names a style declared with `style Name`, or chooses between two: `class=(cond ? A : B)`",
-                a.span,
-            ),
-        };
+        }
+        return Ok(());
     }
     if shapes.style_attr.is_some_and(|style| style(&a.name)) {
         return style_value(&a.value, scope, shapes).map(|_| ());
@@ -1450,7 +1448,8 @@ fn handler_action(
 
 #[path = "checks/values.rs"]
 mod values;
-use values::{glass_group_value, style_value};
+use values::glass_group_value;
+pub use values::style_value;
 
 #[cfg(test)]
 #[path = "checks/list_maximum_tests.rs"]

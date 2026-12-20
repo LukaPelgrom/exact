@@ -1,6 +1,7 @@
 //! App-local files declared in `host.macos.resources`.
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
@@ -66,14 +67,19 @@ pub(crate) fn plan(app_dir: &Path) -> Result<Resources, String> {
 }
 
 // Compare names the same way as static route outputs, including on case-sensitive volumes.
-fn folded(name: &str) -> String {
+fn folded(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
-        return name.to_ascii_lowercase();
+        return match name.bytes().any(|b| b.is_ascii_uppercase()) {
+            true => Cow::Owned(name.to_ascii_lowercase()),
+            false => Cow::Borrowed(name),
+        };
     }
     let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
     let fold = icu_casemap::CaseMapper::new();
-    nfd.normalize(&fold.fold_string(&nfd.normalize(name)))
-        .into_owned()
+    Cow::Owned(
+        nfd.normalize(&fold.fold_string(&nfd.normalize(name)))
+            .into_owned(),
+    )
 }
 
 fn component(name: &str) -> Result<(), &'static str> {
@@ -92,25 +98,24 @@ fn component(name: &str) -> Result<(), &'static str> {
 fn source_name(name: &str) -> Result<(), &'static str> {
     component(name)?;
     let key = folded(name);
-    const PRIVATE: &[&str] = &[
-        ".exact",
-        ".git",
-        ".git-credentials",
-        ".ssh",
-        ".aws",
-        ".netrc",
-        ".npmrc",
-        ".env",
-        ".secrets",
-        "secrets",
-        "secrets.json",
-        "secrets.slot0.json",
-        "secrets.slot1.json",
-        "credentials.json",
-        "app.json",
-    ];
-    if PRIVATE.contains(&key.as_str())
-        || key.starts_with(".env.")
+    if matches!(
+        key.as_ref(),
+        ".exact"
+            | ".git"
+            | ".git-credentials"
+            | ".ssh"
+            | ".aws"
+            | ".netrc"
+            | ".npmrc"
+            | ".env"
+            | ".secrets"
+            | "secrets"
+            | "secrets.json"
+            | "secrets.slot0.json"
+            | "secrets.slot1.json"
+            | "credentials.json"
+            | "app.json"
+    ) || key.starts_with(".env.")
         || key.starts_with(".secrets.")
         || matches!(
             key.rsplit_once('.'),
@@ -129,22 +134,23 @@ fn reserve(to: &str, names: &mut BTreeMap<String, (String, bool)>) -> Result<(),
         .strip_prefix("Resources/")
         .ok_or("choose a path under Resources/")?;
     let root = folded(tail.split('/').next().unwrap());
-    const RESERVED: &[&str] = &[
-        "plan.bin",
-        "origin.plan",
-        "app.ibc",
-        "vectors.bin",
-        "font-stacks.json",
-        "assets",
-        "webviews",
-        "delivery.json",
-        "delivery-assets.json",
-        "info.plist",
-        "infoplist.strings",
-        "coderesources",
-        "_codesignature",
-    ];
-    if RESERVED.contains(&root.as_str()) || root.ends_with(".lproj") {
+    if matches!(
+        root.as_ref(),
+        "plan.bin"
+            | "origin.plan"
+            | "app.ibc"
+            | "vectors.bin"
+            | "font-stacks.json"
+            | "assets"
+            | "webviews"
+            | "delivery.json"
+            | "delivery-assets.json"
+            | "info.plist"
+            | "infoplist.strings"
+            | "coderesources"
+            | "_codesignature"
+    ) || root.ends_with(".lproj")
+    {
         return Err("choose a name outside the host's reserved bundle resources");
     }
     tail.split('/').try_for_each(component)?;
@@ -154,12 +160,15 @@ fn reserve(to: &str, names: &mut BTreeMap<String, (String, bool)>) -> Result<(),
     {
         let prefix = path.to_str().unwrap();
         let leaf = prefix == tail;
-        if let Some((other, was_leaf)) = names.insert(folded(prefix), (prefix.to_owned(), leaf)) {
-            if was_leaf || leaf || other != prefix {
+        let key = folded(prefix);
+        if let Some((other, was_leaf)) = names.get(key.as_ref()) {
+            if *was_leaf || leaf || other != prefix {
                 return Err(
                     "choose distinct, non-overlapping destinations with consistent spelling",
                 );
             }
+        } else {
+            names.insert(key.into_owned(), (prefix.to_owned(), leaf));
         }
     }
     Ok(())
@@ -259,7 +268,8 @@ mod files {
             if matches!(name, "." | "..") {
                 continue;
             }
-            if names.insert(folded(name), name.to_owned()).is_some() {
+            let key = folded(name).into_owned();
+            if names.insert(key, name.to_owned()).is_some() {
                 return Err(io::Error::other(format!(
                     "rename colliding resource {name:?}"
                 )));
@@ -384,7 +394,7 @@ mod files {
             let existing = names(&resources)?;
             for (row, _) in &self.rows {
                 let root = row.to.split('/').nth(1).unwrap();
-                if existing.contains_key(&folded(root)) {
+                if existing.contains_key(folded(root).as_ref()) {
                     return Err(io::Error::other(format!(
                         "choose a new destination, Resources/{root} already exists"
                     )));
@@ -397,7 +407,8 @@ mod files {
                 let mut path = PathBuf::new();
                 for dir in prefix.split('/').skip(1) {
                     path.push(dir);
-                    parent = directory(&parent, dir, parents.insert(path.clone()))?;
+                    let create = !parents.contains(&path) && parents.insert(path.clone());
+                    parent = directory(&parent, dir, create)?;
                 }
                 tree.copy(resolve(&self.app, &row.from)?, &parent, name)
                     .map_err(|e| io::Error::other(format!("{} to {}: {e}", row.from, row.to)))?;

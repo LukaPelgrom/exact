@@ -526,7 +526,7 @@ mod schedules {
             bindings: Some(look.clone()),
             size: [64.; 2],
         };
-        let world = live_world(&options, Box::new(()), options.size, 1., seed).unwrap();
+        let mut world = live_world(&options, Box::new(()), options.size, 1., seed).unwrap();
         let (tx, rx) = mpsc::channel();
         for e in [
             Event::PointerLock(true),

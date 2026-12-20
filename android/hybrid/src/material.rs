@@ -1,18 +1,17 @@
-//! Android hybrid translucent material fallback helper (`LLP 1053.000`, `LLP 1069.011`).
+//! Android control and surface paint (LLP 1172.001, LLP 1053.000, LLP 1069.011).
 
-#[cfg(exact_native)]
 use exact_scene::Material;
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 use exact_scene::{ColourScope, Revision, ScopeAccent, ScopeScheme, Snapshot, Table};
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 use std::collections::{BTreeSet, HashMap};
 
 /// Cached non-inherit `Table::ColourScope` state per node: `(scheme, accent, light, dark)`.
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 pub(crate) type ScopeKey = (u32, u32, u32, u32);
 
 /// Nodes invalidated by `Table::ColourScope` updates across one revision.
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 pub(crate) struct ScopeInvalidations {
     pub scheme: Vec<u32>,
     #[cfg(exact_dynamic_colours)]
@@ -20,7 +19,7 @@ pub(crate) struct ScopeInvalidations {
 }
 
 /// Snapshot one node's non-inherit `ColourScope` entry during a whole-delta walk.
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 pub(crate) fn record_whole_scope(
     snapshot: &Snapshot,
     id: u32,
@@ -43,16 +42,11 @@ pub(crate) fn effective_dark(
     host_dark: bool,
     seed_ignore: bool,
 ) -> bool {
-    #[cfg(all(exact_native, exact_scene_admission))]
-    {
-        if seed_ignore {
-            return host_dark;
-        }
-        let mut cur = Some(node);
-        for _ in 0..crate::MAX_SCENE_DEPTH {
-            let Some(id) = cur else {
-                break;
-            };
+    #[cfg(exact_scene_admission)]
+    if !seed_ignore {
+        for id in
+            std::iter::successors(Some(node), |&id| snap.parent(id)).take(crate::MAX_SCENE_DEPTH)
+        {
             if let Some((scope, _)) = snap.row::<ColourScope>(id) {
                 if scope.scheme == ScopeScheme::Dark as u32 {
                     return true;
@@ -61,21 +55,17 @@ pub(crate) fn effective_dark(
                     return false;
                 }
             }
-            cur = snap.parent(id);
         }
-        host_dark
     }
-    #[cfg(not(all(exact_native, exact_scene_admission)))]
-    {
-        let _ = (snap, node, seed_ignore);
-        host_dark
-    }
+    #[cfg(not(exact_scene_admission))]
+    let _ = (snap, node, seed_ignore);
+    host_dark
 }
 
 /// Collect descendants whose effective colour scheme or `accent-color` changed across `rev` or
 /// due to reparenting existing same-generation subtrees (`reparented_roots`), updating
 /// `sent_scopes` once. Stops at unchanged nested overrides (`P1`).
-#[cfg(all(exact_native, exact_scene_admission))]
+#[cfg(exact_scene_admission)]
 pub(crate) fn collect_scope_invalidations(
     snapshot: &Snapshot,
     rev: &Revision,
@@ -102,34 +92,28 @@ pub(crate) fn collect_scope_invalidations(
         }
     }
     for r in &rev.removals {
-        if r.table == Table::ColourScope as u32 {
-            let id = r.key as u32;
-            if let Some(prev) = sent_scopes.remove(&id) {
-                if prev.0 != ScopeScheme::Inherit as u32 {
-                    scheme_roots.push(id);
-                }
-                #[cfg(exact_dynamic_colours)]
-                if prev.1 != ScopeAccent::Inherit as u32 {
-                    accent_roots.push(id);
-                }
+        let id = r.key as u32;
+        // Replacing a node also clears its old side rows without a scope removal.
+        let node_removed = r.table == Table::Node as u32;
+        if node_removed {
+            if snapshot.row::<ColourScope>(id).is_some() {
+                continue;
             }
-        } else if r.table == Table::Node as u32 {
-            // In-place replacement wipes side rows silently (`scene/src/sides.rs`); clear stale
-            // `sent_scopes` and re-encode descendants when the replacement carries no `ColourScope`.
-            let id = r.key as u32;
-            if snapshot.row::<ColourScope>(id).is_none() {
-                if let Some(prev) = sent_scopes.remove(&id) {
-                    if snapshot.item(id).is_some() {
-                        if prev.0 != ScopeScheme::Inherit as u32 {
-                            scheme_roots.push(id);
-                        }
-                        #[cfg(exact_dynamic_colours)]
-                        if prev.1 != ScopeAccent::Inherit as u32 {
-                            accent_roots.push(id);
-                        }
-                    }
-                }
-            }
+        } else if r.table != Table::ColourScope as u32 {
+            continue;
+        }
+        let Some(prev) = sent_scopes.remove(&id) else {
+            continue;
+        };
+        if node_removed && snapshot.item(id).is_none() {
+            continue;
+        }
+        if prev.0 != ScopeScheme::Inherit as u32 {
+            scheme_roots.push(id);
+        }
+        #[cfg(exact_dynamic_colours)]
+        if prev.1 != ScopeAccent::Inherit as u32 {
+            accent_roots.push(id);
         }
     }
     for row in &rev.scopes {
@@ -148,7 +132,7 @@ pub(crate) fn collect_scope_invalidations(
             accent_roots.push(row.node);
         }
     }
-    let walk = |roots: Vec<u32>,
+    let walk = |mut roots: Vec<u32>,
                 stops_at: fn(&ColourScope) -> bool,
                 include: fn(&Snapshot, u32) -> bool|
      -> Vec<u32> {
@@ -158,10 +142,8 @@ pub(crate) fn collect_scope_invalidations(
         let root_set: BTreeSet<u32> = roots.iter().copied().collect();
         let mut visited: BTreeSet<u32> = BTreeSet::new();
         let mut out: Vec<u32> = Vec::new();
-        let mut stack: Vec<(u32, bool)> = roots.into_iter().map(|id| (id, true)).collect();
-        while let Some((cur, is_root)) = stack.pop() {
-            if !is_root
-                && !root_set.contains(&cur)
+        while let Some(cur) = roots.pop() {
+            if !root_set.contains(&cur)
                 && snapshot
                     .row::<ColourScope>(cur)
                     .is_some_and(|(s, _)| stops_at(s))
@@ -177,9 +159,7 @@ pub(crate) fn collect_scope_invalidations(
             if include(snapshot, cur) {
                 out.push(cur);
             }
-            for &child in &item.children {
-                stack.push((child, false));
-            }
+            roots.extend_from_slice(&item.children);
         }
         out
     };
@@ -203,7 +183,6 @@ pub(crate) fn collect_scope_invalidations(
 
 /// Compute the RGBA fallback background fill for a `Table::Material` row (`None` when the row
 /// carries neither an active `backgroundMaterial` nor a glass `buttonStyle`).
-#[cfg(exact_native)]
 pub(crate) fn material_background_rgba(mat: &Material, dark: bool) -> Option<u32> {
     let is_glass_button = matches!(mat.button_style, 9..=12);
     if mat.material == 0 && !is_glass_button {
@@ -215,6 +194,7 @@ pub(crate) fn material_background_rgba(mat: &Material, dark: bool) -> Option<u32
             return Some(c);
         }
     }
+    let surface = if dark { 0x2626_29B3 } else { 0xFFFF_FFB3 };
     if mat.material > 0 {
         return Some(
             exact_core_plan::vocab::MATERIALS
@@ -224,61 +204,88 @@ pub(crate) fn material_background_rgba(mat: &Material, dark: bool) -> Option<u32
                     let c = if dark { m.dark } else { m.light };
                     u32::from_be_bytes(c)
                 })
-                .unwrap_or(if dark { 0x2626_29B3 } else { 0xFFFF_FFB3 }),
+                .unwrap_or(surface),
         );
     }
     Some(match mat.button_style {
         10 | 12 => 0x0A84_FFCC,
-        11 => {
-            if dark {
-                0xFFFF_FF1A
-            } else {
-                0xFFFF_FF26
-            }
-        }
-        _ => {
-            if dark {
-                0x2626_29B3
-            } else {
-                0xFFFF_FFB3
-            }
-        }
+        11 if dark => 0xFFFF_FF1A,
+        11 => 0xFFFF_FF26,
+        _ => surface,
     })
 }
 
 /// Populate translucent background fill and subtle hairline border fallback on Android when
 /// a node declares `backgroundMaterial` or glass `buttonStyle` without an explicit fill/border.
-#[cfg(exact_native)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_material_fallback(
     mat: &Material,
     dark: bool,
     bg: &mut u32,
-    top: &mut f32,
-    right: &mut f32,
-    bottom: &mut f32,
-    left: &mut f32,
-    bt: &mut u32,
-    br: &mut u32,
-    bb: &mut u32,
-    bl: &mut u32,
+    widths: &mut [f32; 4],
+    borders: &mut [u32; 4],
 ) {
-    let Some(fallback_rgba) = material_background_rgba(mat, dark) else {
+    let Some(fill) = material_background_rgba(mat, dark) else {
         return;
     };
-    let applied_fallback_bg = (*bg & 0xFF) == 0 && fallback_rgba != 0;
-    if applied_fallback_bg {
-        *bg = fallback_rgba;
+    if *bg & 0xff != 0 || fill == 0 {
+        return;
     }
-    if applied_fallback_bg && *top == 0.0 && *right == 0.0 && *bottom == 0.0 && *left == 0.0 {
-        let hairline = if dark { 0xFFFF_FF2E } else { 0x0000_001F };
-        *top = 0.5;
-        *right = 0.5;
-        *bottom = 0.5;
-        *left = 0.5;
-        *bt = hairline;
-        *br = hairline;
-        *bb = hairline;
-        *bl = hairline;
+    *bg = fill;
+    if *widths == [0.; 4] {
+        *widths = [0.5; 4];
+        *borders = [if dark { 0xFFFF_FF2E } else { 0x0000_001F }; 4];
+    }
+}
+
+impl crate::Session {
+    pub(crate) fn apply_choice_paint(
+        &self,
+        node: &exact_scene::Node,
+        dark: bool,
+        bg: &mut u32,
+        corners: &mut [f32; 4],
+        bottom: &mut f32,
+        bottom_color: &mut u32,
+    ) {
+        #[cfg(exact_dynamic_colours)]
+        use crate::dynamic_colours::{argb_to_rgba, MaterialRole};
+        use exact_scene::{state, Authored, Kind, Role, TabBarItem};
+
+        let button = node.kind == Kind::Button as u32;
+        if !button && !(crate::core_engine::TABS && node.kind == Kind::Pressable as u32) {
+            return;
+        }
+        let Some((row, _)) = self.snapshot.row::<Authored>(node.node) else {
+            return;
+        };
+        #[cfg(exact_dynamic_colours)]
+        let color = |role| {
+            self.dynamic_colours
+                .palette
+                .map(|p| argb_to_rgba(p.role(role, dark)))
+        };
+
+        // Material 3 uses secondary container for a selected segment and primary for the tab indicator.
+        match Role::of(row.role) {
+            Some(Role::Radio) if button && row.state & state::CHECKED != 0 && *bg & 0xff == 0 => {
+                let fill = if dark { 0x4A44_58FF } else { 0xE8DE_F8FF };
+                #[cfg(exact_dynamic_colours)]
+                let fill = color(MaterialRole::SecondaryContainer).unwrap_or(fill);
+                *bg = fill;
+                *corners = [node.height.min(node.width) * 0.5; 4];
+            }
+            Some(Role::Tab) if row.state & state::SELECTED != 0 && *bottom == 0. => {
+                // A projected tab can lay out its symbol and title as a pressable.
+                if !button && self.snapshot.row::<TabBarItem>(node.node).is_none() {
+                    return;
+                }
+                let ink = if dark { 0xD0BC_FFFF } else { 0x6750_A4FF };
+                #[cfg(exact_dynamic_colours)]
+                let ink = color(MaterialRole::Primary).unwrap_or(ink);
+                *bottom = 3.;
+                *bottom_color = ink;
+            }
+            _ => {}
+        }
     }
 }

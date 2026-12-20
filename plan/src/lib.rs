@@ -33,26 +33,35 @@ extern crate alloc;
 
 use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec, vec::Vec};
 mod components;
+mod mutation_failures;
+mod sheets;
+mod timers;
 
 pub mod asm;
 #[cfg(not(exact_core_no_std))]
 pub mod builder;
 pub mod bytecode;
 pub mod bytes;
+pub mod code_links;
+pub mod code_pool;
 mod entry;
 pub mod i18n;
 pub mod input;
+pub mod orientation;
 pub mod page;
 pub mod pool;
 pub mod units;
 mod unsettled;
+pub use code_pool::CodeSlice;
 pub use entry::entry_identifier;
 pub use units::Units;
 pub use unsettled::is_literal;
-/// Sentinel stored in `routes.pages` for build-time statically enumerated routes (`LLP 1235` D2).
-///
+/// Static routes store this sentinel in `routes.pages` (LLP 1235 D2).
 /// `routes.pages_args` holds a `Value::List` of strings. Authored identifiers exclude `@`.
 pub const STATIC_PAGES: &str = "@static";
+
+/// Prefix of the trailing argument that identifies a declared view event.
+pub const EVENT_MARKER: &str = "exact:event:";
 
 /// ActivityKit's ordered placement identities (LLP 1126.001 WP8).
 pub const ACTIVITY_PLACEMENTS: [&str; 8] = [
@@ -130,8 +139,8 @@ pub struct StrId(pub u32);
 /// string on the wire, as any `str` field (format.json and its digest are
 /// unchanged), but no [`StrId`], so `plan.str()` and the string pool don't
 /// take it. An even-odd icon's path starts `evenodd:`, which only
-/// `exact_kernel::Icon` strips; its one method (below) is the one way
-/// out, called by `exact_runner::icon_of` alone (a guard test holds that).
+/// `exact_schema::Icon` strips; its one method (below) is the one way
+/// out, called by `exact_core_plan::icons::icon_of` alone (a guard test holds that).
 ///
 /// Every way a row's path could be read as a string fails to compile. A sibling field reads as written:
 ///
@@ -209,8 +218,8 @@ impl core::fmt::Debug for IconPathId {
 }
 
 impl IconPathId {
-    /// The path's string id, for `exact_runner::icon_of` to hand
-    /// `exact_kernel::Icon::of_row`, the one reader of the marker. Call it
+    /// The path's string id, for `exact_core_plan::icons::icon_of` to hand
+    /// `exact_schema::Icon::of_row`, the one reader of the marker. Call it
     /// nowhere else.
     pub fn raw_for_icon(self) -> StrId {
         StrId(self.0)
@@ -316,6 +325,11 @@ pub enum PlanError {
     },
     /// A frame timer (LLP 1073) carries no interval and repeats.
     FrameTimer {
+        timer: u32,
+    },
+    /// Only a gated or keyed one-shot with a zero interval can own a delay expression.
+    #[cfg(not(exact_literal_timers))]
+    TimerDelay {
         timer: u32,
     },
     /// A mutation's result slot is row-owned, but mutation results are global.
@@ -463,8 +477,10 @@ impl Plan {
     /// progress. Called by the generated `validate`, so every loaded or built
     /// plan has passed it.
     pub fn validate_semantics(&self) -> Result<(), PlanError> {
-        self.validate_base_semantics()?;
-        self.validate_resource_pages()?;
+        let mut code = self.code.reader();
+        self.validate_base_semantics_in(&mut code)?;
+        self.validate_mutation_failures()?;
+        self.validate_resource_pages_in(&mut code)?;
         self.validate_components()
     }
 
@@ -476,7 +492,10 @@ impl Plan {
             .map(|i| &self.resource_pages[i])
     }
 
-    fn validate_resource_pages(&self) -> Result<(), PlanError> {
+    fn validate_resource_pages_in(
+        &self,
+        code: &mut code_pool::CodeReader<'_>,
+    ) -> Result<(), PlanError> {
         let mut previous = None;
         for (i, row) in self.resource_pages.iter().enumerate() {
             let bad = |field| PlanError::BadReference {
@@ -503,8 +522,13 @@ impl Plan {
             ) {
                 return Err(bad("cursor_ty"));
             }
-            let key = bytecode::page_query_key(self, row.resource, row.next_expr).map_err(bad)?;
-            if self.code(row.query_key_expr) != key.finish() {
+            let key = bytecode::page_query_key_in(self, code, row.resource, row.next_expr)
+                .map_err(bad)?;
+            if code
+                .get(row.query_key_expr)
+                .ok_or_else(|| bad("query_key_expr"))?
+                != key.finish()
+            {
                 return Err(bad("query_key_expr"));
             }
             if self.list_maximum(resource.ty).map(|n| n.get()) != Some(row.max_pages) {
@@ -514,24 +538,13 @@ impl Plan {
         Ok(())
     }
 
-    fn validate_base_semantics(&self) -> Result<(), PlanError> {
-        self.validate_unsettled()?;
+    fn validate_base_semantics_in(
+        &self,
+        code: &mut code_pool::CodeReader<'_>,
+    ) -> Result<(), PlanError> {
+        self.validate_unsettled_in(code)?;
         self.validate_list_maxima()?;
-        for (i, request) in self.route_inspectors.iter().enumerate() {
-            let slot = request.route.0;
-            if !self
-                .routes
-                .get(slot as usize)
-                .is_some_and(|r| r.parent.is_some() && r.presentation == RoutePresentation::Sheet)
-                || (i > 0 && self.route_inspectors[i - 1].route.0 >= slot)
-            {
-                return Err(PlanError::BadReference {
-                    table: "route_inspectors",
-                    row: i as u32,
-                    field: "route",
-                });
-            }
-        }
+        self.validate_sheet_routes()?;
         let activity = !self.activity_slots.is_empty();
         if self.snapshot_entry.is_empty() {
             if self.snapshot_refresh.is_some() || activity {
@@ -742,32 +755,7 @@ impl Plan {
                 }
             }
         }
-        for (i, t) in self.timers.iter().enumerate() {
-            if t.change
-                && (!t.keyed
-                    || !t.once
-                    || t.frame
-                    || t.interval_ms != 0
-                    || t.wait != 0
-                    || t.max_ms != 0
-                    || t.tolerance_ms != 0)
-            {
-                return Err(PlanError::TimerWait { timer: i as u32 });
-            }
-            if (t.tolerance_ms != 0 && (t.wait != 0 || t.frame))
-                || t.wait > 4
-                || (t.wait != 0 && t.frame)
-                || (t.max_ms != 0 && t.wait < 3)
-            {
-                return Err(PlanError::TimerWait { timer: i as u32 });
-            }
-            if t.frame && (t.interval_ms != 0 || t.once) {
-                return Err(PlanError::FrameTimer { timer: i as u32 });
-            }
-            if !t.frame && !t.change && t.interval_ms == 0 {
-                return Err(PlanError::ZeroInterval { timer: i as u32 });
-            }
-        }
+        self.validate_timers()?;
         for i in 0..self.mutations.len() {
             self.validate_mutation_slot(MutationsId(i as u32))?;
         }
@@ -1271,13 +1259,20 @@ impl Plan {
             .collect()
     }
 
-    /// A package event's sole compiled argument names the wire event.
+    /// The wire name of a declared package event.
     pub fn view_event_name(&self, handler: &HandlersRow) -> Option<&str> {
-        if handler.event != EventKind::Message || handler.args.len != 1 {
+        self.view_event(handler).map(|(name, _)| name)
+    }
+
+    /// Split a package event's trailing wire name from its bound arguments.
+    pub fn view_event(&self, handler: &HandlersRow) -> Option<(&str, ArgsRange)> {
+        if handler.event != EventKind::Message {
             return None;
         }
-        let body = self.arg(handler.args.iter().next()?).expr;
-        let mut code = bytecode::instructions(self.code(body));
+        let mut bound = handler.args;
+        bound.len = bound.len.checked_sub(1)?;
+        let body = self.arg(ArgsId(bound.start + bound.len)).expr;
+        let mut code = bytecode::instructions_of(self.code_at(body));
         let name = code.next()?.ok()?;
         if name.op != Opcode::Str
             || code.next()?.ok()?.op != Opcode::Return
@@ -1285,8 +1280,8 @@ impl Plan {
         {
             return None;
         }
-        self.str(StrId(name.args[0] as u32))
-            .strip_prefix("exact:event:")
+        let marker = self.str(StrId(name.args[0] as u32));
+        Some((marker.strip_prefix(EVENT_MARKER)?, bound))
     }
 
     /// Declare a package's view, after lowering: the row comes from the
@@ -1404,6 +1399,33 @@ impl Plan {
             .find(|f| self.str(self.sources[f.source.0 as usize].name) == name)
     }
 
+    /// A second top-level string to try after `reason` on HTTP failure.
+    pub fn refusal_field(&self, source: SourcesId) -> Option<&str> {
+        self.refusals
+            .binary_search_by_key(&source.0, |row| row.source.0)
+            .ok()
+            .map(|i| self.str(self.refusals[i].field))
+    }
+
+    fn validate_refusals(&self) -> Result<(), PlanError> {
+        let mut fetches = self.fetches.iter();
+        let mut previous = None;
+        for (i, row) in self.refusals.iter().enumerate() {
+            if previous.is_some_and(|id| id >= row.source.0)
+                || !fetches.any(|f| f.source == row.source)
+                || matches!(self.str(row.field), "" | "reason")
+            {
+                return Err(PlanError::BadReference {
+                    table: "refusals",
+                    row: i as u32,
+                    field: "source or field",
+                });
+            }
+            previous = Some(row.source.0);
+        }
+        Ok(())
+    }
+
     /// A declared source's parts in `range`, each as `(name, value)`.
     pub fn fetch_parts(&self, range: FetchPartsRange) -> impl Iterator<Item = (&str, &str)> {
         let start = range.start as usize;
@@ -1436,13 +1458,14 @@ impl Plan {
     /// Root resource indices read transitively by `row.predicate` (`LLP 1212.001` D2),
     /// encoded as comma-separated decimal `u32` indices (`""` when synchronous).
     pub fn route_guard_resources(&self, row: &RouteGuardsRow) -> Vec<u32> {
-        let s = self.str(row.resources);
-        if s.is_empty() {
-            return Vec::new();
-        }
-        s.split(',')
-            .filter_map(|part| part.parse::<u32>().ok())
-            .collect()
+        self.route_guard_resource_ids(row).collect()
+    }
+
+    /// Iterate a guard's resource indices without materializing the list.
+    pub fn route_guard_resource_ids(&self, row: &RouteGuardsRow) -> impl Iterator<Item = u32> + '_ {
+        self.str(row.resources)
+            .split(',')
+            .filter_map(|part| part.parse().ok())
     }
 
     /// The synthesized `@route_hold` root bool slot, if any route guard is resource-backed

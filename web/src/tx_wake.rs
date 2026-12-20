@@ -1,7 +1,7 @@
 //! Cold-dormant single-session wake-up for content and form routes on `tx_split`
 //! publications.
 //!
-//! Routes whose cold view has no state-reactive collections and no inline tab-key handler
+//! Routes whose cold view has no state-reactive collections, tab keys or root key capture
 //! ship zero eager activation JS: the full cold activation session is extracted to an
 //! SRI-verified ES module `regions/<boot-hash>.js` with Merkle-chained child chunk hashes,
 //! leaving only a single-entry `<script type="importmap">` in `<head>` and a ~1.1 KB inline
@@ -25,24 +25,32 @@ const MIN_WAKE_BOOT_BYTES: usize = 16_000;
 const EARLY_RECORDER_HEAD: &str =
     "<script>{const s=document.currentScript,r=s.parentNode;const q=r._log=[];";
 const EARLY_RECORDER_TAIL: &str = "s.replaceWith('');}</script>";
-const LOAD_REGION_ORIG: &str = "const loadRegion=path=>{const i=regionIntegrity()?.['/'+path];if(!i)return Promise.reject(Error('Region integrity check failed: '+path));return verifiedRegion(path,i);};";
+pub(crate) fn inline_loader() -> &'static str {
+    static LOADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOADER.get_or_init(|| {
+        let verify: String = include_str!("region-verified.js").lines().map(str::trim).collect();
+        format!("{verify}{INTEGRITY}const loadRegion=path=>{{const i=regionIntegrity()?.['/'+path];if(!i)return Promise.reject(Error('Region integrity check failed: '+path));return verifiedRegion(path,i);}};")
+    })
+}
+
+const INTEGRITY: &str = "const regionIntegrity=()=>{const m=document.querySelector('script[type=\"importmap\"]');return m?JSON.parse(m.textContent).integrity:null;};";
 
 /// Attempt to convert an already-patched cold `tx_split` document into a Cold-Dormant
 /// Single-Session Wake-Up document. Returns `None` when the route stays eager inline
 /// (e.g., interactive list/tab pages like `/order`, or documents needing boot-time effects).
 pub(crate) fn maybe_defer_boot(
     plan: &Plan,
-    defer_nav: bool,
+    boot: &crate::tx_lazy::Boot,
     doc: &TxDoc,
     patched: &str,
     integrity: &BTreeMap<String, String>,
     files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<Option<DeferredBoot>, String> {
-    if !eligible(plan, defer_nav, doc, patched) {
+    if !eligible(plan, boot, doc) {
         return Ok(None);
     }
-
-    let Some((script_start, body_start, body_end, script_end)) = find_tx_script_span(patched)
+    let Some((script_start, body_start, body_end, script_end)) =
+        crate::tx_lazy::find_main_iife_span(patched)
     else {
         return Ok(None);
     };
@@ -50,60 +58,45 @@ pub(crate) fn maybe_defer_boot(
     if doc.has_cold_handlers && raw_body.len() < MIN_WAKE_BOOT_BYTES {
         return Ok(None);
     }
-    if !raw_body.contains("const r=document.currentScript.parentElement;")
-        || !raw_body.contains(LOAD_REGION_ORIG)
-        || !raw_body.contains("function regionRunLink(")
-        || !raw_body.contains("function regionEntryChange(")
-    {
+    let Some(mut boot_body) = boot.body(raw_body, false) else {
         return Ok(None);
+    };
+    let end = boot
+        .split
+        .and_then(|n| boot_body.len().checked_sub(n))
+        .ok_or("Missing region loader offset")?;
+    let loader = inline_loader();
+    if !boot_body.get(..end).is_some_and(|s| s.ends_with(loader)) {
+        return Err("Missing inline region loader".into());
     }
-
-    // 1. Build the SRI-authenticated ES boot module with Merkle-chained hashes for
-    // `regions/nav-<hash>.js` and sibling/cold route templates.
-    let verify_js: String = include_str!("region-verified.js")
-        .lines()
-        .map(str::trim)
-        .collect();
     let hashes_json = serde_json::to_string(integrity).unwrap();
     let load_region_merkle = format!(
-        "const regionHashes={hashes_json};\
+        "{INTEGRITY}const regionHashes={hashes_json};\
 const loadRegion=path=>{{const i=regionIntegrity()?.['/'+path]||regionHashes['/'+path];\
 if(!i)return Promise.reject(Error('Region integrity check failed: '+path));\
 return verifiedRegion(path,i);}};"
     );
-
-    let mut boot_body = raw_body
-        .replacen("const r=document.currentScript.parentElement;", "", 1)
-        .replacen("document.currentScript.remove();", "", 1)
-        .replacen(&verify_js, "", 1)
-        .replacen(LOAD_REGION_ORIG, &load_region_merkle, 1)
-        .replacen("routeURL(routeAddress(),true)", "routeURL(initUrl,true)", 1)
-        .replacen(",routeAddress(),", ",initUrl,", 1)
-        .replacen("===routeAddress()", "===initUrl", 1);
-
-    // Ensure no leftover currentScript references remain inside the ES module body.
-    if boot_body.contains("document.currentScript") {
-        return Ok(None);
-    }
+    boot_body.replace_range(end - loader.len()..end, &load_region_merkle);
     boot_body.push_str("return {runLink:regionRunLink,onEntryChange:regionEntryChange};");
-
     let boot_src = format!("export default function(r,verifiedRegion,initUrl){{{boot_body}}}");
     let boot_path = format!("regions/{}.js", chunk_api::digest(boot_src.as_bytes()));
     files.insert(boot_path.clone(), boot_src.into_bytes());
-
-    let mut boot_integrity = BTreeMap::new();
-    boot_integrity.insert(format!("/{boot_path}"), regions::sri_of(&boot_path));
-
-    // 2. Build the compact inline Cold Wake-Up Door and replace the main activation script
-    // (also removing any redundant inline early-input recorder script and cold `data-k="n..."`
-    // attributes that `coldPatch` stamps automatically on wake).
-    let door = build_wake_door();
+    let boot_integrity = BTreeMap::from([(format!("/{boot_path}"), regions::sri_of(&boot_path))]);
+    let door = plan.facts.wake_door.get_or_init(|| build_wake_door(plan));
     let mut out = String::with_capacity(patched.len() - (script_end - script_start) + door.len());
-    let prefix = strip_cold_data_k(&strip_early_recorder(&patched[..script_start]));
-    out.push_str(&prefix);
-    out.push_str(&door);
+    let prefix = &patched[..script_start];
+    let (a, b) = prefix
+        .find(EARLY_RECORDER_HEAD)
+        .and_then(|s| {
+            prefix[s..]
+                .find(EARLY_RECORDER_TAIL)
+                .map(|e| (&prefix[..s], &prefix[s + e + EARLY_RECORDER_TAIL.len()..]))
+        })
+        .unwrap_or((prefix, ""));
+    push_stripped_cold_data_k(a, &mut out);
+    push_stripped_cold_data_k(b, &mut out);
+    out.push_str(door);
     out.push_str(&patched[script_end..]);
-
     Ok(Some(DeferredBoot {
         html: out,
         integrity: boot_integrity,
@@ -111,8 +104,9 @@ return verifiedRegion(path,i);}};"
     }))
 }
 
-fn eligible(plan: &Plan, defer_nav: bool, doc: &TxDoc, patched: &str) -> bool {
-    defer_nav
+fn eligible(plan: &Plan, boot: &crate::tx_lazy::Boot, doc: &TxDoc) -> bool {
+    boot.nav.is_some()
+        && boot.cold
         && !doc.has_inline_tabs
         && !doc.has_reactive_each
         && plan.timers.is_empty()
@@ -124,78 +118,31 @@ fn eligible(plan: &Plan, defer_nav: bool, doc: &TxDoc, patched: &str) -> bool {
         && !plan.facts.media.enabled()
         && !plan.facts.modules.enabled()
         && !crate::window_mode::enabled(plan)
-        && patched.contains("coldPatch=true")
-        && !patched.contains("data-exact-height-target")
-        && !patched.contains("r._focus")
-        && !patched.contains("data-exact-viewport")
+        && !crate::events::root_capture(plan)
 }
 
-fn find_tx_script_span(html: &str) -> Option<(usize, usize, usize, usize)> {
-    let marker = html.find("const regionViews=new Map(")?;
-    let script_start = html[..marker].rfind("<script>(()=>{")?;
-    let body_start = script_start + "<script>(()=>{".len();
-    let close_rel = html[marker..].find("})();</script>")?;
-    let body_end = marker + close_rel;
-    let script_end = body_end + "})();</script>".len();
-    Some((script_start, body_start, body_end, script_end))
-}
-
-fn strip_early_recorder(prefix: &str) -> String {
-    let Some(start) = prefix.find(EARLY_RECORDER_HEAD) else {
-        return prefix.to_owned();
-    };
-    let Some(rel_end) = prefix[start..].find(EARLY_RECORDER_TAIL) else {
-        return prefix.to_owned();
-    };
-    let end = start + rel_end + EARLY_RECORDER_TAIL.len();
-    let mut out = String::with_capacity(prefix.len() - (end - start));
-    out.push_str(&prefix[..start]);
-    out.push_str(&prefix[end..]);
-    out
-}
-
-/// Strip ` data-k="n<digits>"` inside opening HTML tags of a Cold-Dormant document.
+/// Append `html` with ` data-k="n<digits>"` stripped inside opening HTML tags.
 /// When the session wakes, `coldPatch` adopts children by index and stamps `node.dataset.k = row.key`.
-fn strip_cold_data_k(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    let mut copied = 0usize;
-    let mut in_tag = false;
-    let mut quote: Option<u8> = None;
+fn push_stripped_cold_data_k(html: &str, out: &mut String) {
+    let (bytes, mut i, mut copied, mut in_tag, mut quote) = (html.as_bytes(), 0, 0, false, None);
     while i < bytes.len() {
         let b = bytes[i];
         if !in_tag {
-            if b == b'<' {
-                in_tag = true;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(q) = quote {
+            in_tag = b == b'<';
+        } else if let Some(q) = quote {
             if b == q {
                 quote = None;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
+        } else if b == b'"' || b == b'\'' {
             quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'>' {
+        } else if b == b'>' {
             in_tag = false;
-            i += 1;
-            continue;
-        }
-        if b == b' ' && html[i..].starts_with(" data-k=\"n") {
-            let mut j = i + " data-k=\"n".len();
-            let digits_start = j;
+        } else if b == b' ' && html[i..].starts_with(" data-k=\"n") {
+            let mut j = i + 10;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > digits_start && bytes.get(j) == Some(&b'"') {
+            if j > i + 10 && bytes.get(j) == Some(&b'"') {
                 out.push_str(&html[copied..i]);
                 i = j + 1;
                 copied = i;
@@ -205,12 +152,11 @@ fn strip_cold_data_k(html: &str) -> String {
         i += 1;
     }
     out.push_str(&html[copied..]);
-    out
 }
 
-fn build_wake_door() -> String {
-    let body = crate::sanitize::escape_inline_script(
-        "(()=>{const s=document.currentScript,r=s.parentElement,iu=location.pathname+location.search;s.remove();\
+fn build_wake_door(plan: &Plan) -> String {
+    let mouse = plan.takes_mouse_record();
+    let script = "(()=>{const s=document.currentScript,r=s.parentElement,iu=location.pathname+location.search;s.remove();\
 async function verifiedRegion(p,i){if(!('integrity'in Request.prototype))throw Error('SRI');\
 const q=await fetch('/'+p,{integrity:i,mode:'same-origin'});\
 if(!q.ok)throw Error(p);\
@@ -231,9 +177,9 @@ for(const[n,v]of vs){if(!r.contains(n))continue;\
 if(n.type==='checkbox'||n.type==='radio'){if(n.checked!==v)n.checked=v;if(n.model!==v)ev(n,'change');}\
 else{if(n.value!==v)n.value=v;if(n.model!==v)ev(n,n.localName==='select'?'change':'input');}}\
 for(const[k,t,e]of q.splice(0)){if(!r.contains(t)||t.disabled||t.closest('[inert]'))continue;\
-if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t.click();}\
+if(k)ev(t,'submit');else if(t._door&&t._press)t._door(e);else t./*click*/;}\
 return api;});\
-on(r,'pointerdown',e=>{if(e.target?.closest?.('a,'+btn+','+inp))load().catch(()=>{});});\
+on(r,'pointerdown',e=>{/*warm*/if(e.target?.closest?.('a,'+btn+','+inp))load().catch(()=>{});});\
 on(r,'focusin',e=>{if(e.target?.matches?.(inp))load().catch(()=>{});});\
 const mk=e=>{const t=e.target;if(t?.matches?.(inp)){dirty.add(t);go();}};\
 on(r,'input',mk);on(r,'change',mk);\
@@ -242,12 +188,20 @@ on(r,'submit',e=>{if(!e.target)return;e.preventDefault();e.stopPropagation();q.p
 const nv=globalThis.navigation;\
 if(nv){\
 on(nv,'navigate',e=>{if(aw||!r.isConnected||!e.canIntercept||e.hashChange||e.downloadRequest!==null||!/^push|replace$/.test(e.navigationType))return;\
-const a=e.sourceElement?.closest('a');if(a?.matches('[target],[download]'))return;\
-const u=new URL(e.destination.url);if(u.origin!==location.origin)return;\
+const a=e.sourceElement?.closest('a');if(a?.matches('/*native-link*/'))return;\
+const u=new URL(e.destination.url);if(u.origin!==location.origin)return;/*external*/\
 e.intercept({focusReset:'manual',scroll:'manual',async handler(){try{const b=await wake();e.signal.throwIfAborted();await b.runLink(e,u,a);}catch{if(!e.signal.aborted)location.assign(e.destination.url);}}});});\
 on(nv,'currententrychange',e=>{if(!aw&&e.navigationType==='traverse')wake().then(b=>b.onEntryChange(e),()=>location.reload());});\
 }else on(self,'popstate',()=>{if(!aw)wake().then(b=>b.onEntryChange({navigationType:'traverse'}),()=>location.reload());});\
-})();",
-    );
+})();";
+    let script = script
+        .replace("/*native-link*/", crate::routes::NATIVE_LINK)
+        .replace("/*click*/", crate::active::events::replay_click(mouse))
+        .replace(
+            "/*warm*/",
+            &crate::routes::external_guard(plan, "e.target?.closest?.('a')"),
+        )
+        .replace("/*external*/", &crate::routes::external_guard(plan, "a"));
+    let body = crate::sanitize::escape_inline_script(&script);
     format!("<script>{body}</script>")
 }

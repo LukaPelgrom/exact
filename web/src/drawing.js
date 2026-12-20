@@ -131,7 +131,7 @@ export default function installDrawing(r,load,pending) {
         restartDrawing(state,record);
     }
 
-    const canDraw = record => !record.failed && !record.refused && record.box?.width>0 &&
+    const canDraw = record => !record.failed && !record.refused && !record.over && record.box?.width>0 &&
         record.box.height>0 && record.sent!==record.version;
 
     function requestDrawing(record) {
@@ -170,17 +170,17 @@ export default function installDrawing(r,load,pending) {
         if (record.box && ['x','y','width','height'].every(k => record.box[k] === box[k]) &&
             record.scale === scale) return;
         const width = Math.round(box.width*scale), height = Math.round(box.height*scale);
-        if (width > 8192 || height > 8192 || width*height > 16777216) {
-            drawFailRecord(record,'backing store exceeds the canvas ceiling');
-            return;
-        }
+        const over = width > 8192 || height > 8192 || width*height > 16777216;
+        if (over && !record.over) drawReport(record,'backing store exceeds the canvas ceiling');
         /*pixels{*/if (record.state.pixels) record.refused = false;
-        /*}else{*//*}pixels*/record.box = box;
+        /*}else{*//*}pixels*/record.over = over;
+        record.box = box;
         record.scale = scale;
+        record.version++;
+        if (over) return; // The last image stays until a size fits.
         const style = record.canvas.style;
         style.left = box.x+'px'; style.top = box.y+'px';
         style.width = box.width+'px'; style.height = box.height+'px';
-        record.version++;
         requestDrawing(record);
     }
 

@@ -3,35 +3,6 @@ use super::*;
 
 const RUNTIME: &str = include_str!("sources-pages.js");
 
-// A transient gate closure would discard a committed prefix even if a later
-// pass reopened it. Settle the inputs first, keeping the request slots fixed.
-pub(crate) fn order_gates(plan: &Plan, head: &mut String, runtime: String) -> Checked<String> {
-    use crate::active::events::replace_once;
-    let order = crate::derive::reply_order(plan, true)?;
-    if order.iter().copied().eq(0..order.len()) {
-        return Ok(runtime);
-    }
-    if super::keyed(plan) {
-        return replace_once(
-            &runtime,
-            "resources.forEach((f,family)=>{",
-            &format!("{order:?}.forEach(family=>{{const f=resources[family];"),
-        );
-    }
-    if head.contains("function routeGates(){") {
-        *head = replace_once(
-            head,
-            "for(const [index,row]of resources.entries()){",
-            &format!("for(const index of {order:?}){{const row=resources[index];"),
-        )?;
-    }
-    replace_once(
-        &runtime,
-        "for(const [index,r]of resources.entries()){",
-        &format!("for(const index of {order:?}){{const r=resources[index];"),
-    )
-}
-
 pub(crate) fn page_helpers(app: bool) -> String {
     use exact_plan::bytecode::{MAX_LIST_STEPS, MAX_VALUE_BYTES, MAX_VALUE_DEPTH, MAX_VALUE_NODES};
     let runtime = crate::routes::select_template(RUNTIME, "page-app", app);
@@ -86,12 +57,8 @@ pub(crate) fn row(plan: &Plan, page: &exact_plan::ResourcePagesRow) -> Checked<S
         let args = crate::app_data::esm::arguments(plan, row)?;
         (format!("({{pageArgs:[{args}]}})"), "", "v".into())
     } else {
-        let (source, fetch) = plan
-            .fetches
-            .iter()
-            .enumerate()
-            .find(|(_, f)| plan.str(plan.sources[f.source.0 as usize].name) == name)
-            .ok_or("paginated resource needs a declared source")?;
+        let source = fetch_index(plan, name).ok_or("paginated resource needs a declared source")?;
+        let fetch = &plan.fetches[source];
         let args = arguments(plan, row)?;
         (
             format!("pageRequest({source},[{args}])"),
@@ -100,7 +67,6 @@ pub(crate) fn row(plan: &Plan, page: &exact_plan::ResourcePagesRow) -> Checked<S
         )
     };
     let decode = decode_reply(plan, elem, &selected, Some(plan.str(row.name)), true)?;
-    let decode = crate::admission::auth::seen(plan, row, decode);
     let decode = format!("pageDecoder((v,charge,text)=>{decode})");
     Ok(format!(
         "pages({{{checks}pageLimit:{},source:{},origin:{},gate:()=>{gate},query:()=>{query},request:p0=>{request},next:(p0,p1)=>{next},decode:{decode}}})",

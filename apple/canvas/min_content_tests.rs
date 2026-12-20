@@ -51,3 +51,50 @@ fn min_content_shapes_each_word_once() {
         assert!(!passes(sample(words, 1, false)));
     }
 }
+
+#[test]
+fn min_content_soft_hyphen_preserves_arena_with_and_without_existing_dash() {
+    for (text, expect_appended) in [
+        ("hy\u{ad}phen word", true),
+        ("hy\u{ad}phen mid-word", false),
+    ] {
+        let base = TextStyle::initial();
+        let source = [TextRun {
+            text: text.into(),
+            style: base,
+            edges: Default::default(),
+            inline: None,
+        }];
+        let request = Measurement {
+            runs: &source,
+            paragraph: Paragraph::initial(base),
+            width: AxisOffer::MinContent,
+            height: AxisOffer::MaxContent,
+            exclusions: &[],
+            atoms: Default::default(),
+        };
+        let ranges = [MeasureRun {
+            text_count: text.len() as u32,
+            ..MeasureRun::default()
+        }];
+        let orig = text.as_bytes();
+        let mut saw_hyphen = false;
+        let measured = width(&request, &ranges, orig, |parts, arena| {
+            assert!(arena.starts_with(orig), "arena prefix must stay intact");
+            let total: u32 = parts
+                .iter()
+                .map(|r| {
+                    let s = &arena[r.text_offset as usize..(r.text_offset + r.text_count) as usize];
+                    if s == b"-" {
+                        saw_hyphen = true;
+                        assert_eq!(arena.len() > orig.len(), expect_appended);
+                    }
+                    r.text_count
+                })
+                .sum();
+            total as f32
+        });
+        assert!(saw_hyphen);
+        assert!(measured >= 4.0);
+    }
+}

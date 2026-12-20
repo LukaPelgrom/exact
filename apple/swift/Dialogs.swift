@@ -5,7 +5,7 @@ enum AlertClose {
   case immediate, afterPostedTurn
 }
 typealias AlertDelivery = (NativeTarget, @escaping (AlertClose) -> Void) -> Bool
-final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
+final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
   weak var host: SessionView?
   let storage = UIView()
   var controllers: [UInt32: UIViewController] = [:]
@@ -49,24 +49,20 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
   private var pendingPostedCloses: [UInt64] = []
   private var pendingShows: [UInt32: PendingShow] = [:], pendingShowOrder: [UInt32] = []
   private var drainingPendingShows = false
-  @discardableResult private func removePendingShow(_ id: UInt32) -> PendingShow? {
+  private func removePendingShow(_ id: UInt32) {
     pendingShowOrder.removeAll { $0 == id }
-    return pendingShows.removeValue(forKey: id)
-  }
-  private func actionInertDisabled(_ node: UInt32, in s: Snapshot, host: SessionView) -> Bool {
-    #if AUTHORED_INERT
-      #if RESIDENT && !CANVAS
-        let projectsInert = host.authoredInert == true
-      #else
-        let projectsInert = true
-      #endif
-      if projectsInert && s.inert(node) { return true }
-    #endif
-    return false
+    pendingShows[id] = nil
   }
   private func actionEnabled(_ node: UInt32, in s: Snapshot, host: SessionView) -> Bool {
-    guard s.node(node).map({ $0.flags & SceneFlag.disabled == 0 }) == true else { return false }
-    return !actionInertDisabled(node, in: s, host: host)
+    guard let row = s.node(node), row.flags & SceneFlag.disabled == 0 else { return false }
+    #if AUTHORED_INERT
+      #if RESIDENT && !CANVAS
+        if host.authoredInert != true { return true }
+      #endif
+      return !s.inert(node)
+    #else
+      return true
+    #endif
   }
   private func setController(_ id: UInt32, _ vc: UIViewController?) {
     if let old = controllers[id] { controllerIDs.removeValue(forKey: ObjectIdentifier(old)) }
@@ -74,11 +70,9 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     if let vc { controllerIDs[ObjectIdentifier(vc)] = id }
   }
   private func clearDismissEpoch(for key: ObjectIdentifier) {
-    guard let old = dismissEpochs.removeValue(forKey: key) else { return }
-    if old.ownsCloseTargets {
-      deferredCloseTargets = deferredCloseTargets.filter { $0.value.epoch != old.epoch }
-      flushRetirements()
-    }
+    guard let old = dismissEpochs.removeValue(forKey: key), old.ownsCloseTargets else { return }
+    deferredCloseTargets = deferredCloseTargets.filter { $0.value.epoch != old.epoch }
+    flushRetirements()
   }
   private func dismissBarrierSeq() -> UInt64 {
     dismissEpochs.values.reduce(0) { best, entry in
@@ -97,7 +91,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     }
     return old
   }
-  @discardableResult private func takePresented(_ id: UInt32) -> NativeTarget? {
+  private func takePresented(_ id: UInt32) -> NativeTarget? {
     presentedSeq.removeValue(forKey: id)
     return presented.removeValue(forKey: id)
   }
@@ -179,10 +173,13 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         var checks = 0
         if witness != nil { stackReports = [] }
       #endif
-      var commands: [(UInt32, Bool)] = []
+      typealias Command = (UInt32, UInt32, UInt32, UInt32, UInt32)
+      var commands: [Command] = []
       let accepted = withUnsafeMutablePointer(to: &commands) { buffer in
-        takeDialogCommands(session, &ack, buffer) { context, node, show in
-          context!.assumingMemoryBound(to: [(UInt32, Bool)].self).pointee.append((node, show))
+        takeDialogCommands(session, &ack, buffer) {
+          context, node, code, generation, source, mount in
+          context!.assumingMemoryBound(to: [Command].self).pointee.append(
+            (node, code, generation, source, mount))
         }
       }
       guard accepted else { return false }
@@ -198,23 +195,30 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
       #endif
       reconcilePresented()
       publishRetiredStack()
-      for (node, opens) in commands {
+      for (node, code, generation, source, mount) in commands {
         #if DEVELOPMENT
           checks += 1
         #endif
-        guard row(node) != nil else {
+        guard let dialog = row(node) else {
           #if DEVELOPMENT
-            host?.refuse(
-              "\(opens ? "ShowModal" : "Close") target \(node) is not a dialog in the applied revision"
-            )
+            host?.refuse("Command target \(node) is not a dialog in the applied revision")
           #endif
           continue
         }
+        if code == 4 || code == 5 || code == 6 {
+          guard dialog.kind == 3, host?.snapshot?.node(node)?.generation == generation,
+            source == 0 || host?.snapshot?.node(source)?.generation == mount
+          else { continue }
+        }
+        let opens =
+          code == 1 || code == 4
+          || (code == 6 && pendingShows[node] == nil
+            && (presented[node] == nil || controllers[node].map(isRetiring) == true))
         if opens {
           guard presented[node] == nil || controllers[node].map(isRetiring) == true else {
             continue
           }
-          show(node)
+          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }
         } else {
           removePendingShow(node)
           if presented[node] != nil, controllers[node].map(isRetiring) != true {
@@ -263,10 +267,8 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
   var moving: Bool { controllers.values.contains { $0.isBeingPresented || $0.isBeingDismissed } }
   init(_ host: SessionView) { self.host = host }
   func row(_ id: UInt32) -> ExactSceneDialog? {
-    guard let r: ExactSceneDialog = host?.snapshot?.row(id, .dialog), r.commanded != 0 else {
-      return nil
-    }
-    return r
+    let dialog: ExactSceneDialog? = host?.snapshot?.row(id, .dialog)
+    return dialog?.commanded == 0 ? nil : dialog
   }
   func text(_ id: UInt32) -> String {
     guard let s = host?.snapshot else { return "" }
@@ -290,16 +292,14 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     return r.kind == 1 || r.kind == 3 ? controllers[id]?.view ?? storage : storage
   }
   func hostController() -> UIViewController? {
-    guard let host = host else { return nil }
     var responder: UIResponder? = host
     while responder != nil && !(responder is UIViewController) { responder = responder?.next }
     return responder as? UIViewController
   }
   func coversAccessibility(of presenter: UIViewController?) -> Bool {
-    guard let presented = presenter?.presentedViewController else { return false }
-    guard !presented.isBeingDismissed, controllerIDs[ObjectIdentifier(presented)] != nil else {
-      return false
-    }
+    guard let presented = presenter?.presentedViewController, !presented.isBeingDismissed,
+      controllerIDs[ObjectIdentifier(presented)] != nil
+    else { return false }
     return presented is UIAlertController
       || presented.viewIfLoaded?.accessibilityViewIsModal == true
   }
@@ -323,16 +323,73 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     }
     return owner
   }
-  private final class SheetController: UIViewController {
-    var heights: String?
+  func dialogOrigin(_ id: UInt32, _ frame: CGRect) -> CGPoint {
+    (controllers[id] as? SheetController)?.measured == true ? frame.origin : .zero
   }
 
-  private func configure(_ controller: SheetController, _ row: ExactSceneDialog) {
+  final class SheetController: UIViewController {
+    var measured = false
+    var report: ((SheetController) -> Void)?
+    private var pending = false
+
+    // Coalesce callbacks from the same layout. A scene application may start the next one.
+    func scheduleReport() {
+      guard report != nil, !pending else { return }
+      pending = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.pending = false
+        self.report?(self)
+      }
+    }
+
+    override func viewDidLayoutSubviews() {
+      super.viewDidLayoutSubviews()
+      scheduleReport()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+      super.viewSafeAreaInsetsDidChange()
+      scheduleReport()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+      super.viewDidDisappear(animated)
+      scheduleReport()
+    }
+
+    weak var configuredSheet: UISheetPresentationController?
+    var heights: String?
+    private(set) var fitHeight: CGFloat?
+
+    func updateFitHeight(_ content: CGFloat, invalidate: Bool = true) {
+      guard let heights, heights.isEmpty || heights.contains("fit-content") else { return }
+      // UIKit adds the system bottom band to an edge-attached detent.
+      let extra = additionalSafeAreaInsets
+      let height = (content + extra.top + extra.bottom).rounded(.up)
+      guard height != fitHeight else { return }
+      fitHeight = height
+      if invalidate, presentingViewController != nil, !isBeingDismissed {
+        configuredSheet?.invalidateDetents()
+      }
+    }
+  }
+
+  private func configure(
+    _ controller: SheetController, _ row: ExactSceneDialog, resized: Bool = false
+  ) {
     guard let sheet = controller.sheetPresentationController else { return }
     let id = row.node
     let heights = row.has_detents == 0 ? "" : text(id)
     // Replacing detents on an unrelated revision can reset the user's selected height.
-    if controller.heights != heights {
+    let install = controller.configuredSheet !== sheet || controller.heights != heights
+    if install || resized {
+      controller.heights = heights
+      if let node = host?.snapshot?.node(id) {
+        controller.updateFitHeight(CGFloat(node.height), invalidate: !install)
+      }
+    }
+    if install {
       var detents: [UISheetPresentationController.Detent] = []
       for word in (heights.isEmpty ? "fit-content" : heights).split(separator: " ") {
         switch word {
@@ -340,11 +397,9 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         case "large": detents.append(.large())
         case "fit-content":
           detents.append(
-            .custom(identifier: .init("exact.dialog")) { [weak self] context in
-              let height =
-                self?.host?.snapshot?.node(id).map { CGFloat($0.height) }
-                ?? context.maximumDetentValue
-              return min(max(1, height.rounded(.up)), context.maximumDetentValue)
+            .custom(identifier: .init("exact.dialog")) { [weak controller] context in
+              let height = controller?.fitHeight ?? context.maximumDetentValue
+              return min(max(1, height), context.maximumDetentValue)
             })
         default:
           let percent = word.hasSuffix("%")
@@ -363,7 +418,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         }
       }
       sheet.detents = detents
-      controller.heights = heights
+      controller.configuredSheet = sheet
     }
     let visible = row.grabber == 1 || (row.grabber == 0 && sheet.detents.count > 1)
     if sheet.prefersGrabberVisible != visible { sheet.prefersGrabberVisible = visible }
@@ -443,12 +498,16 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     controller.view = content
     controller.modalPresentationStyle = r.kind == 3 ? .popover : .pageSheet
     if let sheet = controller as? SheetController {
+      if let generation = s.node(id)?.generation {
+        bindDialogOwner(host, sheet, id, generation)
+      }
       configure(sheet, r)
     } else if r.kind == 4 {
       controller.sheetPresentationController?.detents = [.medium(), .large()]
       controller.sheetPresentationController?.prefersGrabberVisible = true
     }
     if r.kind == 3 {
+      controller.popoverPresentationController?.delegate = self
       configurePopoverAnchor(
         for: controller, invoker: nil, invokerGen: nil, in: host, container: host)
     }
@@ -533,7 +592,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
       host.departingLayers.insert(view.layer)
     }
   }
-  func refresh(replaced: Set<UInt32>, animated: Bool? = nil) {
+  func refresh(replaced: Set<UInt32>, reframed: Set<UInt32> = [], animated: Bool? = nil) {
     guard let host = host, let s = host.snapshot else { return }
     let ids = activeDialogIDs(in: s, host: host)
     handlers = handlers.filter { key, _ in
@@ -544,12 +603,9 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     }
     reconcilePresented()
     let active = Set(ids).subtracting(replaced)
-    let retired = Set(controllers.keys.filter { !active.contains($0) })
+    let retired = Set(controllers.keys).subtracting(active)
     let order = retired.isEmpty ? [] : rawChain().map(\.0)
-    let cascade =
-      order.firstIndex(where: { retired.contains($0) }).map {
-        Array(order[$0...].reversed())
-      } ?? []
+    let cascade = Array(order.drop(while: { !retired.contains($0) }).reversed())
     let closing = Dictionary(
       uniqueKeysWithValues: cascade.compactMap { id -> (UInt32, NativeTarget)? in
         guard let controller = controllers[id], let target = presented[id],
@@ -557,7 +613,6 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         else { return nil }
         return (id, target)
       })
-    let cascadeSet = Set(cascade)
     let lowestDismissed = cascade.reversed().first { id in
       retired.contains(id) && controllers[id]?.presentingViewController != nil
         && controllers[id]?.isBeingDismissed == false
@@ -646,7 +701,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         }
       }
     }
-    for id in retired.filter({ !cascadeSet.contains($0) }).sorted(by: {
+    for id in retired.subtracting(cascade).sorted(by: {
       (presentedSeq[$0] ?? 0) > (presentedSeq[$1] ?? 0)
     }) {
       clearPending(id)
@@ -699,7 +754,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         #endif
         root.removeFromSuperview()
         parent.addSubview(root)
-        root.frame.origin = .zero
+        root.frame.origin = dialogOrigin(id, root.frame)
       }
       if let alert = controllers[id] as? UIAlertController {
         alert.title = text(id)
@@ -715,7 +770,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         DialogHost.scheduleAlertActionDeduplication(alert)
       } else if let sheet = controllers[id] as? SheetController, let r = row(id), r.kind == 1 {
         sheet.viewIfLoaded?.accessibilityLabel = s.name(id)
-        if !fresh { configure(sheet, r) }
+        if !fresh { configure(sheet, r, resized: reframed.contains(id)) }
       }
       if fresh && row(id)?.commanded == 0 { show(id, animated: animated) }
     }
@@ -725,17 +780,14 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     animated: Bool? = nil, owner: UIViewController, controller: UIViewController,
     forceRearm: Bool = false
   ) {
-    let alreadyQueued = !forceRearm && pendingShows[id]?.generation == generation
-    let seq: UInt64
-    if let existing = pendingShows[id], alreadyQueued {
-      seq = existing.seq
-    } else {
-      nextSeq += 1
-      seq = nextSeq
-      if pendingShows[id] == nil { pendingShowOrder.append(id) }
+    if !forceRearm, let existing = pendingShows[id], existing.generation == generation {
+      pendingShows[id] = (invoker, invokerGen, generation, animated, existing.seq)
+      return
     }
+    nextSeq += 1
+    let seq = nextSeq
+    if pendingShows[id] == nil { pendingShowOrder.append(id) }
     pendingShows[id] = (invoker, invokerGen, generation, animated, seq)
-    guard !alreadyQueued else { return }
     let retry: () -> Void = { [weak self] in
       guard let self, self.pendingShows[id]?.seq == seq else { return }
       self.retryPendingShows()
@@ -814,7 +866,13 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
       setController(id, replacement)
       controller = replacement
     }
-    let dialogKind = row(id)?.kind
+    let dialog = row(id)
+    // Dismissal can clear the modal flag and replace the presentation controller.
+    if let sheet = controller as? SheetController, let dialog {
+      sheet.view.accessibilityViewIsModal = true
+      configure(sheet, dialog)
+    }
+    let dialogKind = dialog?.kind
     if let host, let dialogKind, dialogKind == 2 || dialogKind == 3 {
       configurePopoverAnchor(
         for: controller, invoker: invoker, invokerGen: capturedInvokerGen, in: host,
@@ -884,37 +942,33 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     var pending = root.subviews
     while let sub = pending.popLast() {
       if sub is UITextInput { continue }
-      if sub.isAccessibilityElement, sub.accessibilityTraits.contains(.button) {
-        let id = sub.accessibilityIdentifier.flatMap { $0.isEmpty ? nil : $0 }
-        let label = sub.accessibilityLabel.flatMap { $0.isEmpty ? nil : $0 }
-        if id != nil || label != nil {
-          var hasDuplicate = false
-          var hasOtherControl = false
-          var stack = sub.subviews
-          while let child = stack.popLast() {
-            if child is UITextInput {
-              hasOtherControl = true
-              break
-            }
-            if child.accessibilityTraits.contains(.button) {
-              if let id, let childId = child.accessibilityIdentifier, !childId.isEmpty {
-                hasOtherControl = id != childId
-              } else {
-                hasOtherControl = label == nil || child.accessibilityLabel != label
-              }
-              if hasOtherControl { break }
-              hasDuplicate = true
-            }
-            stack.append(contentsOf: child.subviews)
-          }
-          if hasDuplicate && !hasOtherControl {
-            sub.automationElements = []
-            continue
-          }
-        }
+      if sub.isAccessibilityElement, sub.accessibilityTraits.contains(.button),
+        onlyDuplicateButtons(in: sub)
+      {
+        sub.automationElements = []
+        continue
       }
       pending.append(contentsOf: sub.subviews)
     }
+  }
+  private static func onlyDuplicateButtons(in button: UIView) -> Bool {
+    let id = button.accessibilityIdentifier.flatMap { $0.isEmpty ? nil : $0 }
+    let label = button.accessibilityLabel.flatMap { $0.isEmpty ? nil : $0 }
+    guard id != nil || label != nil else { return false }
+    var found = false
+    var stack = button.subviews
+    while let child = stack.popLast() {
+      if child is UITextInput { return false }
+      stack.append(contentsOf: child.subviews)
+      guard child.accessibilityTraits.contains(.button) else { continue }
+      if let id, let other = child.accessibilityIdentifier, !other.isEmpty {
+        guard id == other else { return false }
+      } else if label == nil || child.accessibilityLabel != label {
+        return false
+      }
+      found = true
+    }
+    return found
   }
   private func focusSheet(_ phase: String, _ target: UIView?) {
     UIAccessibility.post(notification: .screenChanged, argument: target)
@@ -1041,8 +1095,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         finishOnce()
       }
     }
-    let stillPresented = isPresented()
-    if stillPresented && !controller.isBeingDismissed {
+    if isPresented() && !controller.isBeingDismissed {
       waitAndRetry(controller.transitionCoordinator ?? dismisser.transitionCoordinator)
     }
   }
@@ -1121,7 +1174,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     guard let host = host, let s = host.snapshot else { return false }
     let part: ExactSceneDialogPart? = s.row(id, .dialogpart)
     let invocation: ExactSceneInvocation? = s.row(id, .invocation)
-    if let part = part, row(part.owner) == nil, invocation == nil { return false }
+    if let part, invocation == nil && row(part.owner) == nil { return false }
     guard part?.part == 4 || invocation != nil else { return false }
     if let part, part.part == 4, let owner = row(part.owner), owner.kind == 0 || owner.kind == 2 {
       handlers[id]? { [weak self] target, close in self?.deliverAlert(target, then: close) == true }
@@ -1154,8 +1207,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
   }
   func requestClose(_ id: UInt32) {
     reconcilePresented(report: true)
-    guard let target = presented[id], controllers[id].map(isRetiring) != true else { return }
-    requestClose(target)
+    if let target = presented[id] { requestClose(target) }
   }
   func requestClose(_ target: NativeTarget) {
     let id = target.target.node
@@ -1191,24 +1243,19 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     #endif
     host.nativeInput(captured, .close, reportError: false)
   }
-  private func postRetiredTargets(_ targets: [NativeTarget]) {
-    for target in targets
-    where presented[target.target.node]?.target.generation != target.target.generation {
-      postRetirement(target)
-    }
-  }
   private func flushRetirements(above minSeq: UInt64 = 0) {
     guard pending == nil, !deferredRetirements.isEmpty else { return }
     let floor = max(minSeq, closeBarrierSeq())
-    let ready: [(UInt64, NativeTarget)]
-    if floor > 0 {
-      ready = deferredRetirements.filter { $0.0 > floor }
-      deferredRetirements.removeAll { $0.0 > floor }
-    } else {
-      ready = deferredRetirements
+    let ready = floor == 0 ? deferredRetirements : deferredRetirements.filter { $0.0 > floor }
+    if floor == 0 {
       deferredRetirements.removeAll()
+    } else {
+      deferredRetirements.removeAll { $0.0 > floor }
     }
-    postRetiredTargets(ready.sorted { $0.0 > $1.0 }.map(\.1))
+    for (_, target) in ready.sorted(by: { $0.0 > $1.0 })
+    where presented[target.target.node]?.target.generation != target.target.generation {
+      postRetirement(target)
+    }
   }
   func resetRequests() {
     (pending, pendingCascaded) = (nil, nil)
@@ -1289,6 +1336,13 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
     else { return nil }
     return answer
   }
+  func adaptivePresentationStyle(
+    for controller: UIPresentationController, traitCollection: UITraitCollection
+  ) -> UIModalPresentationStyle {
+    controller is UIPopoverPresentationController
+      ? .none : controller.adaptivePresentationStyle(for: traitCollection)
+  }
+
   func presentationControllerShouldDismiss(_ presentationController: UIPresentationController)
     -> Bool
   { false }
@@ -1297,11 +1351,8 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
   }
   func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController)
   {
-    if let id = controllers.first(where: {
-      $0.value === presentationController.presentedViewController
-    })?.key {
-      requestClose(id)
-    }
+    let key = ObjectIdentifier(presentationController.presentedViewController)
+    if let id = controllerIDs[key] { requestClose(id) }
   }
   #if DEVELOPMENT || ACCEPTANCE
     func texts(_ id: UInt32) -> [String]? {
@@ -1349,3 +1400,7 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
 func retainDepartingDialogLayers(_ view: SessionView, replaced: [UInt32], animated: Bool) {
   view.dialogues.retainDepartingLayers(replaced: replaced, animated: animated)
 }
+
+@MainActor private func bindDialogOwner(
+  _: some UIView, _: DialogHost.SheetController, _: UInt32, _: UInt32
+) {}

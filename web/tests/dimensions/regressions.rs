@@ -32,7 +32,8 @@ fn window_and_screen_keep_their_css_fallbacks() {
     let source = r#"
 component App
   view
-    column height="var(--exact-window-content-safe-area-inset-top, 1px)" width="var(--exact-screen-safe-area-inset-right, 9px)"
+    column padding-left="var(--exact-bar-inset-start, 3px)" padding-right="var(--exact-bar-inset-end, 5px)"
+      height="var(--exact-window-content-safe-area-inset-top, 1px)" width="var(--exact-screen-safe-area-inset-right, 9px)"
 "#;
     for development in [false, true] {
         let (dir, result) = publish(source, development);
@@ -41,6 +42,8 @@ component App
         for (name, fallback) in [
             ("window-content-safe-area-inset-top", 1),
             ("screen-safe-area-inset-right", 9),
+            ("bar-inset-start", 3),
+            ("bar-inset-end", 5),
         ] {
             assert!(document.contains(&format!("var(--exact-{name}, {fallback}px)")));
             assert!(!document.contains(&format!("--exact-{name}:")));
@@ -199,6 +202,38 @@ fn svg_pattern_lengths_reach_the_tile_attributes() {
         );
         if let Some(out) = std::env::var_os("EXACT_DIMENSION_SHEET") {
             fs::write(Path::new(&out).join(format!("pattern-{mode}.html")), page).unwrap();
+        }
+    }
+}
+
+#[test]
+fn inline_insets_follow_direction_and_keep_unsupported_window_fallbacks() {
+    let source = r#"
+component App
+  view
+    column direction="rtl" padding-top="var(--exact-safe-area-inset-start, 4px)" padding-bottom="var(--exact-layout-margins-inset-end, 5px)"
+      column direction="ltr" height="var(--exact-window-content-safe-area-inset-end, 11px)" width="var(--exact-screen-safe-area-inset-start, 12px)"
+"#;
+    for development in [false, true] {
+        let (dir, result) = publish(source, development);
+        assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+        let page = html(dir.path());
+        for term in [
+            "--exact-safe-area-inset-start:calc(",
+            "--exact-layout-margins-inset-end:calc(",
+            "--exact-inline-rtl:1",
+            "--exact-inline-rtl:0",
+            "var(--exact-window-content-safe-area-inset-end, 11px)",
+            "var(--exact-screen-safe-area-inset-start, 12px)",
+        ] {
+            assert!(page.contains(term), "{term}");
+        }
+        for term in [
+            "--exact-readable-content-inset-end:",
+            "--exact-window-content-safe-area-inset-end:",
+            "--exact-screen-safe-area-inset-start:",
+        ] {
+            assert!(!page.contains(term), "{term}");
         }
     }
 }

@@ -130,17 +130,17 @@ impl CalcValue {
     /// Append the tree in prefix order: a node is a header entry, its
     /// arguments follow it.
     #[inline]
-    fn flatten(&self, into: &mut Vec<CalcExpression>) {
+    fn flatten(&self, push: &mut impl FnMut(CalcExpression)) {
         match self {
-            Self::Linear(value) => into.push(*value),
-            Self::Number(px) => into.push(CalcExpression {
+            Self::Linear(value) => push(*value),
+            Self::Number(px) => push(CalcExpression {
                 px: *px,
                 ..Default::default()
             }),
             Self::Compare(value) => {
-                into.push(header(value.operation, value.arguments.len()));
+                push(header(value.operation, value.arguments.len()));
                 for argument in &value.arguments {
-                    argument.flatten(into);
+                    argument.flatten(push);
                 }
             }
         }
@@ -248,9 +248,13 @@ impl CalcTable {
             }),
             CalcValue::Linear(expression) => self.insert(expression),
             value if !value.reads_basis() => {
-                let mut entries = Vec::new();
-                value.flatten(&mut entries);
-                let px = calculation_result(evaluate(&entries, 0, &mut |term| term.px).0);
+                let mut entries = [CalcExpression::default(); MAX_NODES];
+                let mut len = 0usize;
+                value.flatten(&mut |entry| {
+                    entries[len] = entry;
+                    len += 1;
+                });
+                let px = calculation_result(evaluate(&entries[..len], 0, &mut |term| term.px).0);
                 self.insert(CalcExpression {
                     px,
                     ..Default::default()
@@ -264,7 +268,8 @@ impl CalcTable {
                         .expect("calc table exhausted"),
                 );
                 // The entries go in directly: `insert` refuses a header.
-                value.flatten(&mut self.expressions);
+                self.expressions.reserve(value.nodes());
+                value.flatten(&mut |entry| self.expressions.push(entry));
                 self.compare = Some(resolve_comparison);
                 id
             }
@@ -535,8 +540,8 @@ mod tests {
                 visits += 1;
                 expr.px
             };
-            let mut entries = Vec::new();
-            value.flatten(&mut entries);
+            let mut entries = Vec::with_capacity(value.nodes());
+            value.flatten(&mut |entry| entries.push(entry));
             assert_eq!(evaluate(&entries, 0, &mut term).0, f64::from(count - 1));
             assert!(admissible(visits));
             println!("{count} terms: {visits} visits in {:?}", start.elapsed());

@@ -2,6 +2,7 @@ use crate::delivery::ASSET;
 use crate::sdk::{run, Sdk};
 use crate::{Product, Result, Sizes, LIBRARY, MIN_SDK, PAGE, PLAN, TARGET_SDK};
 use std::collections::HashSet;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::{fs, path::Path};
 
 /// `delivery` says the build stored a validated `delivery.json`; only then is that entry allowed.
@@ -178,6 +179,26 @@ pub(crate) struct Entry<'a> {
     pub(crate) data: &'a [u8],
 }
 
+impl<'a> Entry<'a> {
+    pub(crate) fn require_stored(&self, command: &str) -> Result<()> {
+        if self.method != 0 {
+            return Err(format!(
+                "{} must be stored uncompressed ({command})",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stored_asset(&self, command: &str) -> Result<&'a [u8]> {
+        self.require_stored(command)?;
+        if self.data.is_empty() || self.uncompressed_len == 0 {
+            return Err(format!("{} is empty", self.name));
+        }
+        Ok(self.data)
+    }
+}
+
 // The SDK pipeline produces single-disk ZIP32 APKs without archive comments. Hello stores
 // at most six entries: manifest, resources, dex, library, plan and a delivery bootstrap; the
 // game package six: manifest, resources, dex, library and two shader bundles.
@@ -190,15 +211,23 @@ pub(crate) fn directory_in_range(
     min: usize,
     max: usize,
 ) -> Option<(usize, usize, usize)> {
-    let end = bytes.len().checked_sub(22)?;
-    let record = &bytes[end..];
+    zip_directory(Cursor::new(bytes)).filter(|(_, _, count)| (min..=max).contains(count))
+}
+
+pub(crate) fn zip_directory(mut apk: impl Read + Seek) -> Option<(usize, usize, usize)> {
+    let record = &mut [0; 22];
+    let end = apk.seek(SeekFrom::End(-(record.len() as i64))).ok()?;
+    let end = usize::try_from(end).ok()?;
+    apk.read_exact(record).ok()?;
     let offset = word(record, 16) as usize;
+    let size = word(record, 12) as usize;
     let count = half(record, 10) as usize;
     (record.starts_with(b"PK\x05\x06\0\0\0\0")
         && half(record, 8) as usize == count
-        && (min..=max).contains(&count)
         && half(record, 20) == 0
-        && offset.checked_add(word(record, 12) as usize)? == end)
+        && offset.checked_add(size)? == end
+        // Each central directory entry needs at least its 46-byte fixed header.
+        && count * 46 <= size)
         .then_some((end, offset, count))
 }
 

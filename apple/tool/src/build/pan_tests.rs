@@ -1,6 +1,40 @@
 use super::SwiftHooks;
 
 #[test]
+fn seeded_a_layout_pan_only_covers_its_own_pan_handlers() {
+    for (child, missing) in [
+        ("view", None),
+        ("view longpress=hold", Some("handlers.event.longpress")),
+        ("view panrelease=shift", Some("handlers.event.panrelease")),
+        (r#"view gesture="long-press" longpress=hold"#, None),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"component App:
+  state x = 0
+  action shift(dx: number, dy: number):
+    x = x + dx
+  action hold:
+    x = 0
+  view:
+    column pan=shift panrelease=shift pancancel=hold:
+      {child}
+"#,
+        ))
+        .unwrap();
+        let result = crate::admit::admit_ios_plan(&plan, &crate::root(), false);
+        if let Some(key) = missing {
+            let errors = result.unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.key.as_deref() == Some(key)),
+                "{errors:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_pan_without_styles_selects_input_and_the_uikit_scroll_policy() {
     let plan = contract::compile("component App:\n  state x = 0\n  action shift(dx: number, dy: number):\n    x = x + dx\n  view:\n    view pan=shift\n").unwrap();
     assert!(crate::selection::uses_box_transforms(&plan));
@@ -10,6 +44,7 @@ fn a_pan_without_styles_selects_input_and_the_uikit_scroll_policy() {
         crate::build::captured_inputs::CapturedInputs::for_plan(&plan, false, false, false, false)
             .unwrap();
     assert!(captured.shown);
+    crate::admit::admit_ios_plan(&plan, &crate::root(), false).unwrap();
     crate::admit::ios_links(&plan, false, false, true, true).unwrap();
     assert!(exact_core_link::emit_native(&plan, false, false, true, true).is_err());
     exact_core_link::emit_appkit(&plan, false, false, true, true).unwrap();

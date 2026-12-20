@@ -2,9 +2,6 @@
 //! issuing a head request, and the committed generation stays visible until
 //! that new head succeeds (LLP 1262).
 use super::*;
-#[cfg(exact_core_no_std)]
-#[allow(unused_imports)]
-use crate::no_std_prelude::*;
 use core::any::Any;
 use core::cell::{OnceCell, RefCell};
 use members::Parameters;
@@ -82,6 +79,7 @@ pub(super) struct Change {
     projections: RefCell<BTreeMap<usize, Value>>,
     aggregate: OnceCell<Value>,
     request: Option<Question>,
+    replacement: Option<Vec<Value>>,
 }
 
 impl State {
@@ -158,18 +156,19 @@ impl Pages {
         row: &exact_plan::ResourcePagesRow,
         lower: Lower,
         ordinal: usize,
+        views: BTreeMap<usize, projection::View>,
     ) -> Result<Self, String> {
         Ok(Self {
             ordinal,
             max: row.max_pages as usize,
             cursor_ty: row.cursor_ty,
-            query: lower(plan.code(row.query_key_expr))?,
-            next: lower(plan.code(row.next_expr))?,
+            query: lower(&plan.code_at(row.query_key_expr))?,
+            next: lower(&plan.code_at(row.next_expr))?,
             state: State::default(),
             chunks: Vec::new(),
             aggregate: OnceCell::new(),
             previous: RefCell::new(None),
-            projection: projection::Cache::new(plan, row.resource.0 as usize),
+            projection: projection::Cache::new(views),
         })
     }
 
@@ -202,6 +201,7 @@ impl Pages {
             projections: RefCell::default(),
             aggregate: OnceCell::new(),
             request: None,
+            replacement: None,
         }
     }
 
@@ -241,6 +241,23 @@ impl Pages {
                 (None, None) => false,
                 _ => true,
             };
+        let retry = matches!(demand, Demand::Retry | Demand::MoreOrRetry)
+            && !reset
+            && (current.head_failure.is_some() || current.tail_failure.is_some());
+        let more = matches!(demand, Demand::More | Demand::MoreOrRetry);
+        let head =
+            reset || matches!(demand, Demand::Refresh) || (retry && current.head_failure.is_some());
+        let index = prior.map_or(self.chunks.len(), |change| self.count(&change.delta));
+        if !head
+            && (!open
+                || current.pending.is_some()
+                || current.head_failure.is_some()
+                || index >= self.max
+                || !(retry || more && current.tail_failure.is_none())
+                || current.continuation().is_none())
+        {
+            return Ok(None);
+        }
         let mut state = if reset {
             State {
                 query: key,
@@ -257,11 +274,6 @@ impl Pages {
         } else {
             prior.map_or(Delta::Keep, |change| change.delta.clone())
         };
-        let retry = matches!(demand, Demand::Retry | Demand::MoreOrRetry)
-            && (state.head_failure.is_some() || state.tail_failure.is_some());
-        let more = matches!(demand, Demand::More | Demand::MoreOrRetry);
-        let head =
-            reset || matches!(demand, Demand::Refresh) || (retry && state.head_failure.is_some());
         let request = if head {
             state.generation = state
                 .generation
@@ -278,18 +290,7 @@ impl Pages {
                 cursor: Value::NONE,
             }
         } else {
-            let index = self.count(&delta);
-            if !open
-                || state.pending.is_some()
-                || state.head_failure.is_some()
-                || index >= self.max
-                || !(retry || more && state.tail_failure.is_none())
-            {
-                return Ok(None);
-            }
-            let Some(cursor) = state.continuation().cloned() else {
-                return Ok(None);
-            };
+            let cursor = state.continuation().cloned().unwrap();
             state.tail_failure = None;
             Request {
                 generation: state.committed.as_ref().unwrap().generation,
@@ -385,7 +386,8 @@ impl Pages {
                     match &change.delta {
                         Delta::Clear => Value::list(Vec::new()),
                         Delta::Put { index, page, .. } => {
-                            let mut pages = self.chunks[..*index].to_vec();
+                            let mut pages = Vec::with_capacity(*index + 1);
+                            pages.extend_from_slice(&self.chunks[..*index]);
                             pages.push(page.clone());
                             Value::list(pages)
                         }
@@ -406,41 +408,45 @@ impl Pages {
         out.push(u8::from(state.pending(true)));
         out.push(u8::from(state.pending(false)));
         if !omit_cached {
+            let next = state
+                .committed
+                .as_ref()
+                .map_or(Value::NONE, |c| c.next.clone());
             for value in [
                 state.query.clone().unwrap_or(Value::NONE),
                 self.aggregate(None).clone(),
-                state
-                    .committed
-                    .as_ref()
-                    .map_or(Value::NONE, |c| c.next.clone()),
+                next,
                 Failure::option(state.head_failure.as_ref()),
                 Failure::option(state.tail_failure.as_ref()),
             ] {
-                let bytes = value.to_bytes();
-                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                out.extend_from_slice(&bytes);
+                push_bytes(out, &value.to_bytes());
             }
         }
     }
 }
 
-pub(super) fn prepare(
+fn pages_mut(resource: &mut Resource) -> Option<&mut Pages> {
+    resource.family.as_deref_mut()?.downcast_mut::<Pages>()
+}
+
+pub(super) fn prepare<const F: usize>(
     index: usize,
     resource: &mut Resource,
     update: Box<dyn Any>,
-    prepared: &mut Prepared,
+    prepared: &mut Prepared<F>,
 ) -> Result<Option<(Question, bool)>, CoreFault> {
     let mut change = update
         .downcast::<Change>()
         .map_err(|_| CoreFault::InvalidPlan)?;
-    if let Delta::Put { .. } = change.delta {
-        resource
-            .family
-            .as_deref_mut()
-            .and_then(|p| p.downcast_mut::<Pages>())
-            .ok_or(CoreFault::InvalidPlan)?
-            .chunks
-            .try_reserve(1)?;
+    if let Delta::Put { index, .. } = change.delta {
+        let chunks = &mut pages_mut(resource).ok_or(CoreFault::InvalidPlan)?.chunks;
+        if index == 0 && chunks.capacity() > 8 {
+            let mut replacement = Vec::new();
+            replacement.try_reserve_exact(1)?;
+            change.replacement = Some(replacement);
+        } else if index == chunks.len() {
+            chunks.try_reserve(1)?;
+        }
     }
     // Reuse the ordinary resource outbox so mixed page and scalar requests
     // are released in declaration order. A landing consumes its own ticket.
@@ -456,20 +462,12 @@ pub(super) fn prepare(
 
 pub(super) fn install(resource: &mut Resource, update: Box<dyn Any>) {
     let change = *update.downcast::<Change>().expect("prepared page change");
-    let pages = resource
-        .family
-        .as_deref_mut()
-        .and_then(|p| p.downcast_mut::<Pages>())
-        .expect("prepared pages");
     #[cfg(not(exact_core_no_std))]
     {
-        resource.held.failure = change
-            .state
-            .head_failure
-            .as_ref()
-            .and_then(Failure::message)
-            .map(ToOwned::to_owned);
+        let head = change.state.head_failure.as_ref();
+        resource.held.failure = head.and_then(Failure::message).map(Into::into);
     }
+    let pages = pages_mut(resource).expect("prepared pages");
     pages.state = change.state;
     if matches!(change.delta, Delta::Keep) {
         return;
@@ -484,8 +482,11 @@ pub(super) fn install(resource: &mut Resource, update: Box<dyn Any>) {
     }
     match change.delta {
         Delta::Keep => unreachable!(),
-        Delta::Clear => pages.chunks.clear(),
+        Delta::Clear => pages.chunks = Vec::new(),
         Delta::Put { index, page, costs } => {
+            if let Some(replacement) = change.replacement {
+                pages.chunks = replacement;
+            }
             pages.chunks.truncate(index);
             pages.chunks.push(page);
             pages.projection.install(costs);

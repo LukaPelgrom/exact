@@ -10,6 +10,7 @@ pub(super) fn slate_legacy_fix(
     file_display: &str,
     text: &str,
     range: Option<(usize, usize)>,
+    cache: &super::FileFixCache,
 ) -> Option<DiagnosticFix> {
     let (start, end) = range?;
     match error.id.as_str() {
@@ -19,9 +20,8 @@ pub(super) fn slate_legacy_fix(
                     "Replace `:` with ` ->`",
                     FixApplicability::MachineApplicable,
                     file_display,
-                    text,
-                    start,
-                    end,
+                    cache.revision(text),
+                    (start, end),
                     " ->",
                 ));
             }
@@ -44,9 +44,8 @@ pub(super) fn slate_legacy_fix(
                 title,
                 FixApplicability::MachineApplicable,
                 file_display,
-                text,
-                rs,
-                re,
+                cache.revision(text),
+                (rs, re),
                 rep,
             ));
         }
@@ -66,9 +65,8 @@ pub(super) fn slate_legacy_fix(
                     "Replace `else if` with `elif`",
                     FixApplicability::MachineApplicable,
                     file_display,
-                    text,
-                    start,
-                    start + 4 + ws + 2,
+                    cache.revision(text),
+                    (start, start + 4 + ws + 2),
                     "elif",
                 ));
             }
@@ -79,9 +77,8 @@ pub(super) fn slate_legacy_fix(
                 format!("Rewrite record copy as `{}`", edit.text),
                 FixApplicability::MachineApplicable,
                 file_display,
-                text,
-                edit.start,
-                edit.end,
+                cache.revision(text),
+                (edit.start, edit.end),
                 edit.text,
             ));
         }

@@ -136,7 +136,7 @@ impl SessionDrawing {
     }
 }
 
-use super::canvas_commands::{lower, records, validate, Command};
+use super::canvas_commands::{lower, validate_list, Command};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -242,7 +242,7 @@ pub unsafe fn create<D: exact_engine_carrier::DrawingSource>(
             data,
             |drawing| {
                 for list in &drawing.lists {
-                    records(list)?.iter().try_for_each(validate)?;
+                    validate_list(list)?;
                 }
                 Ok(())
             },

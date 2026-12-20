@@ -1,0 +1,263 @@
+type Entry = {
+  id: string,
+  name: string,
+  folder: bool,
+  file: bool,
+  size: number,
+  index: number,
+}
+
+type Photo = {
+  source: string,
+  width: number,
+  height: number,
+}
+
+type Directory = {
+  location: string,
+  up: string,
+  term: string,
+  page: number,
+  total: number,
+  more: bool,
+  entries: Entry[],
+}
+
+fn entryAt(entries: Entry[], index: number) -> Entry:
+  match entries.at(index) {
+    case some(item) => item,
+    case none => Entry(id="", name="", folder=false, file=false, size=0, index=-1)
+  }
+
+fn moveTo(key: string, index: number, count: number) -> number:
+  key == "Home" ? 0 : key == "End" ? count - 1 : key == "ArrowDown" ? min(index + 1, count - 1) : max(index - 1, 0)
+
+fn isPicture(name: string) -> bool =
+  name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") || name.endsWith(".webp")
+
+fn sourceAt(sources: string[], index: number) -> string:
+  match sources.at(index) { case some(source) => source, case none => "" }
+
+component Files:
+  state folderId = ""
+  state page = 0
+  state revision = 0
+  state query = ""
+  state filtering = false
+  state search = ""
+  state picked = ""
+  state reading = ""
+  state photoPage = 0
+  resource listing = folder(folderId, page, search, revision) as shape Directory else empty()
+  derive needle = filtering ? query.toLowerCase() : ""
+  derive entries = needle == "" || query == listing.term ? listing.entries : listing.entries.filter(item => item.name.toLowerCase().includes(needle))
+  derive cursor = entries.map(item => item.id).indexOf(picked)
+  derive selected = entryAt(entries, cursor)
+  derive picture = isPicture(selected.name.toLowerCase())
+  derive pictures = entries.filter(item => item.file && isPicture(item.name.toLowerCase()))
+  derive position = pictures.map(item => item.id).indexOf(picked)
+  derive showing = photoPage > 0
+  derive canSearch = !showing && query != "" && query != listing.term
+  derive start = max(0, photoPage - 1) * 4
+  derive group = pictures.slice(start, start + 4)
+  resource tiles = thumbnails(group.map(item => item.id)) when showing && group.length > 0 as shape string[] else empty()
+  resource content = fileText(reading) when reading != "" && !picture as shape string
+  resource photo = filePicture(reading) when reading != "" && picture as shape Photo
+  action filterPage(value: string):
+    query = value
+    filtering = true
+    photoPage = 0
+    reading = ""
+  action browse(id: string, number: number, term: string):
+    search = term
+    photoPage = 0
+    reading = ""
+    folderId = id
+    page = number
+    picked = ""
+    revision = revision + 1
+  action openFolder(id: string):
+    filtering = false
+    browse(id, 0, "")
+  action searchFolder:
+    if !pending(listing) && !failed(listing) && canSearch:
+      filtering = true
+      browse(folderId, 0, query)
+  action choose(item: Entry):
+    reading = ""
+    if item.folder:
+      openFolder(item.id)
+    else:
+      scrollIntoView("entries", item.id, block="nearest")
+      picked = item.id
+  action select(item: Entry):
+    reading = ""
+    picked = item.id
+    focus("selection")
+    scrollIntoView("entries", item.id, block="nearest")
+  action copyName:
+    copyText(selected.name)
+  action showPhotos(index: number):
+    reading = ""
+    photoPage = floor(index / 4) + 1
+    picked = entryAt(pictures, index).id
+  action showList:
+    reading = ""
+    photoPage = 0
+    scrollIntoView("entries", picked, block="nearest")
+    focus("selection")
+  action preview:
+    reading = reading == "" ? picked : ""
+  action enter:
+    reading = ""
+    if selected.folder:
+      openFolder(selected.id)
+    else:
+      picked = ""
+  action navigate(key: string, event: KeyboardEvent):
+    if key == "f" && event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey:
+      focus("filter")
+      preventDefault()
+    if key == "Escape" && (reading != "" || showing):
+      if reading != "":
+        reading = ""
+        focus("selection")
+      else:
+        showList()
+      preventDefault()
+    else:
+      if showing:
+        let next = key == "PageDown" ? start + 4 : start - 4
+        if !event.ctrlKey && (key == "PageDown" || key == "PageUp") && next >= 0 && next < pictures.length:
+          showPhotos(next)
+          preventDefault()
+        else:
+          if key == "ArrowLeft" || key == "ArrowRight" || key == "Home" || key == "End":
+            let index = moveTo(key == "ArrowRight" ? "ArrowDown" : key, position - start, group.length)
+            showPhotos(start + index)
+            focus("preview")
+            preventDefault()
+      else:
+        if entries.length > 0 && (key == "Home" || key == "End" || key == "ArrowUp" || key == "ArrowDown"):
+          reading = ""
+          preventDefault()
+          focus("selection")
+          let item = entryAt(entries, moveTo(key, cursor, entries.length))
+          scrollIntoView("entries", item.id, block="nearest")
+          picked = item.id
+  view:
+    column keydown=navigate width="100%" height="100%" background-color="light-dark(#f6f8fa, #182027)" padding=18 gap=10 box-sizing="border-box":
+      head title=(pending(listing) || failed(listing) ? "Files" : `${listing.location} — Files`)
+      row align-items="center" gap=10 height=36 flex-shrink=0:
+        column width=6 height=24 border-radius=3 background-color="light-dark(#147563, #79d7c0)"
+        text "Files" font-size=23 font-weight=700 color="light-dark(#173643, #e7f0f4)"
+        input value=query input=filterPage submit=searchFolder inputmode="search" placeholder="Filter this page" aria-label="Filter this page" maxlength=128 height=34 flex=1 min-width=0 testId="filter"
+        button "Home" press=openFolder("") disabled=pending(listing) width="4.25rem" height=32 appearance="none" display="flex" justify-content="center" align-items="center" border-radius=5 font-size=14 font-weight=600 color="light-dark(#1a594f, #97e4d9)" background-color="light-dark(#e0eeec, #194b45)" aria-keyshortcuts="Control+Home" testId="home"
+        if folderId != "" && !pending(listing) && !failed(listing):
+          button "Up" press=openFolder(listing.up) width="3.25rem" height=32 appearance="none" display="flex" justify-content="center" align-items="center" border-radius=5 font-size=14 font-weight=600 color="light-dark(#1a594f, #97e4d9)" background-color="light-dark(#e0eeec, #194b45)" aria-keyshortcuts="Alt+ArrowUp" testId="up"
+        button "Refresh" press=browse(folderId, failed(listing) ? page : listing.page, search) disabled=pending(listing) width="5rem" height=32 appearance="none" display="flex" justify-content="center" align-items="center" border-radius=5 font-size=14 font-weight=600 color="light-dark(#1a594f, #97e4d9)" background-color="light-dark(#e0eeec, #194b45)" aria-keyshortcuts="F5" testId="refresh"
+      if pending(listing):
+        text "Opening folder…" color="light-dark(#34515d, #c1d2dd)" font-size=16
+      else:
+        if failed(listing):
+          text "Cannot open this folder" color="light-dark(#88391c, #ffb7a0)" font-size=18 font-weight=600
+          text "The folder may have moved or access may have changed. Use Home to return to the chosen folder." color="light-dark(#34515d, #c1d2dd)"
+        else:
+          row height=(canSearch ? 30 : 24) align-items="center" gap=8 flex-shrink=0:
+            text (showing && listing.term != "" ? `${listing.location}   ·   ${listing.term}` : listing.location) font-size=16 font-weight=600 color="light-dark(#147563, #79d7c0)" flex=1 min-width=0 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId="location"
+            if !filtering && query != "":
+              text "Showing all  ·  Edit to filter" font-size=14 color="light-dark(#425765, #c0cdd4)" testId="unfiltered"
+            if canSearch:
+              button "Search folder" press=searchFolder width=120 height=30 appearance="none" display="flex" justify-content="center" align-items="center" border-radius=6 font-size=14 font-weight=600 color="light-dark(#ffffff, #12312b)" background-color="light-dark(#146657, #8cdeca)" testId="search-folder"
+          if listing.term != "" && !showing:
+            row height=30 align-items="center" gap=8 flex-shrink=0:
+              text (listing.total == 1 ? "1 match in folder" : `${listing.total} matches in folder`) font-size=14 font-weight=600 color="light-dark(#173643, #e7f0f4)" testId="scope"
+              text listing.term font-size=14 flex=1 min-width=0 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" color="light-dark(#425765, #c0cdd4)" testId="term"
+              button "End search" press=openFolder(folderId) width=104 height=30 appearance="none" display="flex" justify-content="center" align-items="center" border-radius=6 font-size=14 font-weight=600 color="light-dark(#1a594f, #97e4d9)" background-color="light-dark(#e0eeec, #194b45)" testId="end-search"
+          if showing:
+            column flex=1 min-height=0 gap=8 width="100%":
+              if pending(tiles) || failed(tiles):
+                text (pending(tiles) ? "Opening pictures…" : "Couldn’t open pictures. Return to the list and try again.") color="light-dark(#49616b, #adc7d3)" flex=1 testId="loading-photos"
+              else:
+                row flex=1 min-height=0 width="100%" gap=8:
+                  for item, i in group key=item.id:
+                    button press=showPhotos(start + i) appearance="none" padding=0 flex=1 min-width=0 height="100%" aria-label=item.name testId=`tile-${i}`:
+                      column height="100%" width="100%" gap=6 padding=8 box-sizing="border-box" border-radius=6 background-color=(picked == item.id ? "light-dark(#daeee9, #194b45)" : "light-dark(#ffffff, #202b34)"):
+                        if sourceAt(tiles, i) != "":
+                          image sourceAt(tiles, i) width="100%" flex=1 min-height=0 object-fit="contain" aria-label=item.name testId=`thumb-${i}`
+                        else:
+                          column flex=1 min-height=0 justify-content="center" align-items="center":
+                            text "Unavailable" font-size=14 color="light-dark(#88391c, #ffb7a0)"
+                        text item.name height=20 flex-shrink=0 font-size=14 font-weight=600 color="light-dark(#19313e, #e5f4fc)" white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId=`label-${i}`
+                        column height=3 flex-shrink=0 background-color=(picked == item.id ? "light-dark(#147563, #79d7c0)" : "light-dark(#ffffff, #202b34)")
+          if !showing && entries.length == 0:
+            text (listing.total == 0 ? (listing.term == "" ? "This folder is empty." : "No names match this search. Change the filter or end the search.") : "No matches on this page. Change the filter or search the folder.") font-size=16 color="light-dark(#526374, #c1d2dd)" flex=1 testId="empty-filter"
+          if !showing && entries.length > 0:
+            for term in [needle] key=term:
+              list id="entries" virtualized=true flex=1 min-height=0 width="100%" estimated-item-height=42 background-color="light-dark(#ffffff, #202b34)" testId="entries":
+                for item in entries key=item.id:
+                  button appearance="none" press=choose(item) contextmenu=select(item) contextPopover="file-actions" padding=0 height=42 width="100%" aria-label=item.name testId=`open-${item.index}`:
+                    row width="100%" height=42 align-items="center" gap=12 box-sizing="border-box" padding-left=16 padding-right=18 background-color=(picked == item.id ? "light-dark(#daeee9, #194b45)" : "light-dark(#ffffff, #202b34)"):
+                      column width=20 height=20 justify-content="center" flex-shrink=0:
+                        if item.folder:
+                          column width=9 height=3 background-color="light-dark(#d68b12, #f2bf54)"
+                          column width=20 height=13 border-radius=2 background-color="light-dark(#f5b73e, #f4c65a)"
+                        else:
+                          column width=15 height=19 border-radius=2 background-color="light-dark(#dce8ef, #40576a)" justify-content="center" align-items="center" gap=3:
+                            column width=9 height=1 background-color="light-dark(#69889b, #bbcfdd)"
+                            column width=9 height=1 background-color="light-dark(#69889b, #bbcfdd)"
+                      text item.name min-width=0 color="light-dark(#19313e, #e5f4fc)" font-size=15 flex=1 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId=`entry-${item.index}`
+                      text (item.folder ? "Folder   ›" : item.file ? `${item.size} B` : "Unavailable") font-size=13 color="light-dark(#49616b, #adc7d3)" white-space="nowrap"
+          if cursor >= 0:
+            if reading == selected.id && picture:
+              column height=184 width="100%" flex-shrink=0 padding=10 gap=6 box-sizing="border-box" border-radius=6 background-color="light-dark(#ffffff, #202b34)":
+                row height=20 align-items="center" justify-content="space-between":
+                  text "Image preview" font-weight=600 font-size=14 color="light-dark(#147563, #79d7c0)"
+                  if !pending(photo) && !failed(photo):
+                    text `${photo.width} × ${photo.height}` font-size=14 color="light-dark(#526374, #c1d2dd)" testId="dimensions"
+                if pending(photo):
+                  text "Opening image…" color="light-dark(#49616b, #adc7d3)"
+                else:
+                  if failed(photo):
+                    text "Choose a still PNG, JPEG or WebP up to 8 MiB and 4 megapixels." color="light-dark(#88391c, #ffb7a0)" testId="preview-error"
+                  else:
+                    image photo.source width="100%" height=138 object-fit="contain" aria-label=selected.name testId="photo"
+            if reading == selected.id && !picture:
+              column height=128 width="100%" flex-shrink=0 gap=8 padding=12 box-sizing="border-box" border-radius=6 background-color="light-dark(#ffffff, #202b34)":
+                text "Text preview" font-weight=600 font-size=14 color="light-dark(#147563, #79d7c0)"
+                if pending(content):
+                  text "Reading…" color="light-dark(#49616b, #adc7d3)"
+                else:
+                  if failed(content):
+                    text "Cannot preview this file. Choose readable UTF-8 text up to 12 KiB." color="light-dark(#88391c, #ffb7a0)" testId="preview-error"
+                  else:
+                    scroll flex=1 min-height=0 width="100%":
+                      text (content == "" ? "This file is empty." : content) font-size=15 white-space="pre-wrap" color="light-dark(#19313e, #e5f4fc)" testId="content"
+            row height=32 flex-shrink=0 align-items="center" gap=8:
+              text (selected.folder ? `${selected.name}    /    Enter to open` : selected.file ? `${selected.name}    /    ${selected.size} ${selected.size == 1 ? "byte" : "bytes"}` : "This item is unavailable.") color="light-dark(#1a594f, #97e4d9)" flex=1 min-width=0 font-size=14 white-space="nowrap" overflow="hidden" text-overflow="ellipsis" testId="detail"
+              if showing:
+                button "List" press=showList width=72 height=32 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 font-size=14 font-weight=600 background-color="light-dark(#e0eeec, #194b45)" color="light-dark(#1a594f, #97e4d9)" testId="selection"
+              else:
+                button (selected.folder ? "Open" : "Clear") press=enter contextPopover="file-actions" width=72 height=32 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 font-size=14 font-weight=600 background-color="light-dark(#e0eeec, #194b45)" color="light-dark(#1a594f, #97e4d9)" testId="selection"
+              if selected.file:
+                button (reading == "" ? "Preview" : "Hide") press=preview width=84 height=32 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 font-size=14 font-weight=600 background-color="light-dark(#e0eeec, #194b45)" color="light-dark(#1a594f, #97e4d9)" testId="preview"
+              button "Copy name" press=copyName aria-keyshortcuts="Control+C" width=100 height=32 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 background-color="light-dark(#146657, #8cdeca)" color="light-dark(#ffffff, #173643)" font-size=14 font-weight=600 testId="copy"
+          row height=34 align-items="center" gap=8 flex-shrink=0:
+            if showing:
+              text (group.length == 1 ? `Photos ${start + 1} of ${pictures.length}` : `Photos ${start + 1}–${start + group.length} of ${pictures.length}`) color="light-dark(#173643, #e7f0f4)" flex=1 font-size=15 font-weight=600 testId="range"
+              button "Previous" press=showPhotos(start - 4) disabled=(start < 4) height=30 width=84 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 font-size=14 font-weight=600 background-color="light-dark(#e0eeec, #194b45)" color=(start < 4 ? "light-dark(#627774, #92aaa6)" : "light-dark(#1a594f, #97e4d9)") aria-keyshortcuts="PageUp" testId="previous-photos"
+              button "Next" press=showPhotos(start + 4) disabled=(start + 4 >= pictures.length) height=30 width=68 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 font-size=14 font-weight=600 background-color="light-dark(#e0eeec, #194b45)" color=(start + 4 >= pictures.length ? "light-dark(#627774, #92aaa6)" : "light-dark(#1a594f, #97e4d9)") aria-keyshortcuts="PageDown" testId="more-photos"
+            else:
+              text (needle != "" ? entries.length == 1 ? "1 match on this page" : `${entries.length} matches on this page` : listing.term != "" ? `${entries.length} on this page` : listing.total == 1 ? "1 item" : `${listing.total} items`) color="light-dark(#425765, #c0cdd4)" font-size=14 flex=1 testId="count"
+              if pictures.length > 0:
+                button "Photos" press=showPhotos(max(0, position)) height=32 width=84 appearance="none" display="flex" align-items="center" justify-content="center" border-radius=6 background-color="light-dark(#146657, #8cdeca)" color="light-dark(#ffffff, #173643)" font-size=14 font-weight=600 testId="photos"
+              if listing.page != 0:
+                button "Previous" press=browse(folderId, listing.page - 1, listing.term) height=32 width="5.5rem" aria-keyshortcuts="Control+PageUp" testId="previous"
+              if listing.page != 0 || listing.more:
+                text `Page ${listing.page + 1}` font-size=14 color="light-dark(#425765, #c0cdd4)"
+              if listing.more:
+                button "Next" press=browse(folderId, listing.page + 1, listing.term) height=32 width="4rem" aria-keyshortcuts="Control+PageDown" testId="next"
+      column id="file-actions" popover="auto" role="menu":
+        button "Open folder" press=enter disabled=(cursor < 0 || !selected.folder) popovertarget="file-actions" popovertargetaction="hide"
+        button "Copy name" press=copyName disabled=(cursor < 0) popovertarget="file-actions" popovertargetaction="hide"
+        button "Refresh" press=browse(folderId, failed(listing) ? page : listing.page, search) disabled=pending(listing) popovertarget="file-actions" popovertargetaction="hide"

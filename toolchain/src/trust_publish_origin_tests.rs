@@ -119,7 +119,17 @@ fn checkpoint_fsync_failure_after_rename_preserves_forward_recovery_and_refuses_
 }
 
 #[test]
+fn seeded_origin_install_crash_and_error_boundaries() {
+    origin_install_matrix(false);
+}
+
+#[test]
+#[ignore = "toolchain-origin-install runs every cut hourly"]
 fn origin_install_every_cut_crash_and_error_matrix() {
+    origin_install_matrix(true);
+}
+
+fn origin_install_matrix(every_cut: bool) {
     use crate::trust_publish::{rotate_root, verify_origin_checkpoint};
     use crate::trust_publish_install::InstallOp;
     use exact_trust::{verify_release, verify_root_chain, TrustState, VerifierPolicy};
@@ -152,27 +162,22 @@ fn origin_install_every_cut_crash_and_error_matrix() {
             }
         }
     };
-    let check_clean_trust_dir = |trust_dir: &Path,
-                                 root_version: u64,
-                                 want_root: &[u8],
-                                 want_targets: &[u8],
-                                 want_ts: Option<&[u8]>,
-                                 want_cp: &[u8]| {
+    let check_clean_trust_dir = |trust_dir: &Path, sc: &Scenario| {
         assert_eq!(
-            fs::read(trust_dir.join(format!("root.{root_version}.txt"))).unwrap(),
-            want_root
+            fs::read(trust_dir.join(format!("root.{}.txt", sc.cand_v))).unwrap(),
+            sc.cand_root
         );
         assert_eq!(
             fs::read(trust_dir.join("targets.txt")).unwrap(),
-            want_targets
+            sc.cand_targets
         );
-        match want_ts {
+        match sc.cand_ts {
             Some(ts) => assert_eq!(fs::read(trust_dir.join("timestamp.txt")).unwrap(), ts),
             None => assert!(!trust_dir.join("timestamp.txt").exists()),
         }
         assert_eq!(
-            fs::read(trust_dir.join(active_marker_name(root_version))).unwrap(),
-            want_cp
+            fs::read(trust_dir.join(active_marker_name(sc.cand_v))).unwrap(),
+            sc.cand_cp
         );
         for entry in fs::read_dir(trust_dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
@@ -184,60 +189,65 @@ fn origin_install_every_cut_crash_and_error_matrix() {
             );
         }
     };
-    let verify_consumer_snapshot =
-        |trust_dir: &Path, pinned_root_v1: &[u8], now_check: u64, allowed_targets: &[&[u8]]| {
-            let Ok((_, prev_meta)) = parse_root(pinned_root_v1) else {
-                return;
-            };
-            let state = TrustState {
-                domain: prev_meta.domain,
-                channel: prev_meta.channel,
-                root_version: prev_meta.version,
-                root_bytes: pinned_root_v1.to_vec(),
-                timestamp_seq_floor: 0,
-                timestamp_sha256: None,
-                timestamp_floor_keys: None,
-                targets_seq_floor: 0,
-                targets_sha256: [0u8; 32],
-                time_floor: prev_meta.issued_at,
-            };
-            let mut updates: Vec<Vec<u8>> = Vec::new();
-            for v in 2..=3u64 {
-                let p = trust_dir.join(format!("root.{v}.txt"));
-                if let Ok(bytes) = fs::read(&p) {
-                    updates.push(bytes);
-                }
-            }
-            let update_refs: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
-            let Ok(vr) = verify_root_chain(
-                &state,
-                Some(now_check),
-                &update_refs,
-                &RingEd25519Verifier,
-                VerifierPolicy::default(),
-            ) else {
-                return; // Mid-swap refusal fails closed cleanly.
-            };
-            let Ok(targets) = fs::read(trust_dir.join("targets.txt")) else {
-                return;
-            };
-            let ts = fs::read(trust_dir.join("timestamp.txt")).ok();
-            if let Ok(_outcome) = verify_release(
-                &vr,
-                Some(now_check),
-                ts.as_deref(),
-                &targets,
-                &RingEd25519Verifier,
-                VerifierPolicy::default(),
-            ) {
-                assert!(
-                    allowed_targets
-                        .iter()
-                        .any(|allowed| *allowed == targets.as_slice()),
-                    "consumer verified a torn/unknown targets bundle!"
-                );
-            }
+    let verify_consumer_snapshot = |trust_dir: &Path, pinned_root_v1: &[u8], sc: &Scenario| {
+        let Ok((_, prev_meta)) = parse_root(pinned_root_v1) else {
+            return;
         };
+        let state = TrustState {
+            domain: prev_meta.domain,
+            channel: prev_meta.channel,
+            root_version: prev_meta.version,
+            root_bytes: pinned_root_v1.to_vec(),
+            timestamp_seq_floor: 0,
+            timestamp_sha256: None,
+            timestamp_floor_keys: None,
+            targets_seq_floor: 0,
+            targets_sha256: [0u8; 32],
+            time_floor: prev_meta.issued_at,
+        };
+        let mut updates: Vec<Vec<u8>> = Vec::new();
+        for v in 2..=3u64 {
+            let p = trust_dir.join(format!("root.{v}.txt"));
+            if let Ok(bytes) = fs::read(&p) {
+                updates.push(bytes);
+            }
+        }
+        let update_refs: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
+        let Ok(vr) = verify_root_chain(
+            &state,
+            Some(sc.now_check),
+            &update_refs,
+            &RingEd25519Verifier,
+            VerifierPolicy::default(),
+        ) else {
+            return; // Mid-swap refusal fails closed cleanly.
+        };
+        let Ok(targets) = fs::read(trust_dir.join("targets.txt")) else {
+            return;
+        };
+        let ts = fs::read(trust_dir.join("timestamp.txt")).ok();
+        if let Ok(_outcome) = verify_release(
+            &vr,
+            Some(sc.now_check),
+            ts.as_deref(),
+            &targets,
+            &RingEd25519Verifier,
+            VerifierPolicy::default(),
+        ) {
+            // SignedHead ignores a timestamp left by the previous root until unlink.
+            let candidate = vr.next_state.root_bytes == sc.cand_root
+                && targets == sc.cand_targets
+                && (sc.cand_ts.is_none() || ts.as_deref() == sc.cand_ts);
+            let prior = sc.seed_prior.is_some_and(|(_, root, data, stamp, _)| {
+                vr.next_state.root_bytes == root && targets == data && ts.as_deref() == stamp
+            });
+            assert!(
+                candidate || prior,
+                "{}: consumer accepted a torn release",
+                sc.name
+            );
+        }
+    };
 
     let (r1, _) = mk_key();
     let (r2, _) = mk_key();
@@ -353,6 +363,7 @@ fn origin_install_every_cut_crash_and_error_matrix() {
 
     struct Scenario<'a> {
         name: &'static str,
+        gate_cut: (InstallOp, &'static str),
         seed_prior: Option<(u64, &'a [u8], &'a [u8], Option<&'a [u8]>, &'a [u8])>,
         cand_v: u64,
         cand_root: &'a [u8],
@@ -365,6 +376,7 @@ fn origin_install_every_cut_crash_and_error_matrix() {
     let scenarios = [
         Scenario {
             name: "fresh-v1",
+            gate_cut: (InstallOp::StageAll, TRUST_SUBDIR),
             seed_prior: None,
             cand_v: 1,
             cand_root: &root1,
@@ -375,6 +387,7 @@ fn origin_install_every_cut_crash_and_error_matrix() {
         },
         Scenario {
             name: "same-root-v1-seq1-to-seq2",
+            gate_cut: (InstallOp::WitnessWrite, ".trust-active.1.txt"),
             seed_prior: Some((1, &root1, &t_seq1, ts_seq1.as_deref(), &cp1)),
             cand_v: 1,
             cand_root: &root1,
@@ -385,6 +398,7 @@ fn origin_install_every_cut_crash_and_error_matrix() {
         },
         Scenario {
             name: "root-rotation-v1-to-v2-automated",
+            gate_cut: (InstallOp::RootLink, "root.2.txt"),
             seed_prior: Some((1, &root1, &t_seq2, ts_seq2.as_deref(), &cp2)),
             cand_v: 2,
             cand_root: &root2_auto,
@@ -395,6 +409,7 @@ fn origin_install_every_cut_crash_and_error_matrix() {
         },
         Scenario {
             name: "root-rotation-v1-to-v2-timestamp-removal",
+            gate_cut: (InstallOp::TimestampUnlink, TIMESTAMP_FILE),
             seed_prior: Some((1, &root1, &t_seq2, ts_seq2.as_deref(), &cp2)),
             cand_v: 2,
             cand_root: &root2_signed_head,
@@ -406,24 +421,27 @@ fn origin_install_every_cut_crash_and_error_matrix() {
     ];
 
     for sc in &scenarios {
-        // Axis A: uninterrupted run snapshotting `origin/trust/` at every durable boundary (zero Drop).
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
         fs::create_dir_all(&origin).unwrap();
         let origin_fd = directory(CWD, &origin).unwrap();
         origin_fd.lock().unwrap();
+        let prior = tmp.path().join("prior");
         if let Some((pv, pr, pt, pts, pcp)) = sc.seed_prior {
             write_origin_trust_metadata_at(&origin_fd, pv, pr, pt, pts, pcp).unwrap();
+            copy_dir(&origin.join(TRUST_SUBDIR), &prior);
         }
-        let prepared = PreparedOriginTrust::prepare(
-            &origin_fd,
-            sc.cand_v,
-            sc.cand_root.to_vec(),
-            sc.cand_targets,
-            sc.cand_ts,
-            sc.cand_cp,
-        )
-        .unwrap();
+        let prepare = |fd: &File| {
+            PreparedOriginTrust::prepare(
+                fd,
+                sc.cand_v,
+                sc.cand_root.to_vec(),
+                sc.cand_targets,
+                sc.cand_ts,
+                sc.cand_cp,
+            )
+            .unwrap()
+        };
         let (_, cand_root_meta) = parse_root(sc.cand_root).unwrap();
         let signer_floor_cp = verify_origin_checkpoint(
             &cand_root_meta,
@@ -432,75 +450,70 @@ fn origin_install_every_cut_crash_and_error_matrix() {
         )
         .unwrap();
 
-        let mut snapshots: Vec<(usize, InstallOp, String, std::path::PathBuf)> = Vec::new();
-        let mut op_idx = 0usize;
-        prepared
+        // Copy before Drop can run. Keep the original index for error injection.
+        let mut snapshots = Vec::new();
+        let mut op_count = 0;
+        prepare(&origin_fd)
             .install_with_observer(&origin_fd, |op, name| {
-                let snap_dir = tmp.path().join(format!("snap-{op_idx}"));
-                copy_dir(&origin.join("trust"), &snap_dir.join("trust"));
-                snapshots.push((op_idx, op, name.to_owned(), snap_dir));
-                op_idx += 1;
+                let k = op_count;
+                op_count += 1;
+                // RootLink also fires after unlinking the stage. Select the first exposure.
+                if every_cut || (snapshots.is_empty() && (op, name) == sc.gate_cut) {
+                    let snap_dir = tmp.path().join(format!("snap-{k}"));
+                    copy_dir(&origin.join(TRUST_SUBDIR), &snap_dir.join(TRUST_SUBDIR));
+                    snapshots.push((k, op, name.to_owned(), snap_dir));
+                }
                 Ok(())
             })
             .unwrap();
-        assert!(
-            snapshots.len() >= 5,
-            "{}: expected >= 5 durable cut points, got {}",
-            sc.name,
-            snapshots.len()
-        );
+        assert!(op_count >= 5, "{}: only {op_count} durable cuts", sc.name);
+        let expected = if every_cut { op_count } else { 1 };
+        assert_eq!(snapshots.len(), expected, "{}: missing cut", sc.name);
 
-        let allowed_targets: Vec<&[u8]> = match sc.seed_prior {
-            Some((_, _, pt, _, _)) => vec![pt, sc.cand_targets],
-            None => vec![sc.cand_targets],
+        let install = |fd: &File| {
+            write_origin_trust_metadata_at(
+                fd,
+                sc.cand_v,
+                sc.cand_root,
+                sc.cand_targets,
+                sc.cand_ts,
+                sc.cand_cp,
+            )
         };
-
-        for (k, op, name, snap_origin) in &snapshots {
+        for (k, op, name, snap_origin) in snapshots {
             let snap_trust = snap_origin.join("trust");
-            // 1. Consumer verification never accepts a torn mix.
-            verify_consumer_snapshot(&snap_trust, &root1, sc.now_check, &allowed_targets);
+            verify_consumer_snapshot(&snap_trust, &root1, sc);
 
-            let snap_fd = directory(CWD, snap_origin).unwrap();
+            let snap_fd = directory(CWD, &snap_origin).unwrap();
             snap_fd.lock().unwrap();
 
-            // 2. Monotonic floor enforcement once on-disk floor advanced.
-            if let Some((pv, pr, pt, pts, pcp)) = sc.seed_prior {
-                let floor_advanced = if sc.cand_v > pv {
-                    snap_trust.join(format!("root.{}.txt", sc.cand_v)).is_file()
-                } else {
-                    fs::read(snap_trust.join(active_marker_name(sc.cand_v)))
-                        .ok()
-                        .as_deref()
-                        == Some(sc.cand_cp)
+            let check_rollback = |fd: &File, trust: &Path| {
+                let Some((pv, pr, pt, pts, pcp)) = sc.seed_prior else {
+                    return;
                 };
-                if floor_advanced {
-                    let rollback_err =
-                        write_origin_trust_metadata_at(&snap_fd, pv, pr, pt, pts, pcp).unwrap_err();
+                let advanced = if sc.cand_v > pv {
+                    trust.join(format!("root.{}.txt", sc.cand_v)).is_file()
+                } else {
+                    fs::read(trust.join(active_marker_name(sc.cand_v))).unwrap() == sc.cand_cp
+                };
+                if advanced {
+                    let err = write_origin_trust_metadata_at(fd, pv, pr, pt, pts, pcp)
+                        .expect_err("accepted rollback after the floor advanced");
                     assert_eq!(
-                        rollback_err.code, "toolchain.trust-refused",
-                        "{} cut #{k} ({op:?} {name}): rollback must be refused, got {rollback_err:?}",
+                        err.code, "toolchain.trust-refused",
+                        "{} cut #{k} ({op:?} {name}): {err:?}",
                         sc.name
                     );
                 }
-            }
+            };
+            check_rollback(&snap_fd, &snap_trust);
 
-            // 3. Forward-repair convergence on real crash image.
+            // Fresh stages require the signer floor until the checkpoint is visible.
             let is_fresh_v1_pre_cp =
                 sc.seed_prior.is_none() && !snap_trust.join(active_marker_name(1)).is_file();
             if is_fresh_v1_pre_cp {
-                // Unauthenticated leftover stages on fresh v1 intentionally require signer_floor
-                // (`trust_publish_floor.rs:881`).
                 assert_eq!(
-                    write_origin_trust_metadata_at(
-                        &snap_fd,
-                        sc.cand_v,
-                        sc.cand_root,
-                        sc.cand_targets,
-                        sc.cand_ts,
-                        sc.cand_cp,
-                    )
-                    .unwrap_err()
-                    .code,
+                    install(&snap_fd).unwrap_err().code,
                     "toolchain.trust-refused",
                     "{} cut #{k} ({op:?} {name}): fresh v1 unauthenticated stage must refuse without signer floor",
                     sc.name
@@ -517,92 +530,49 @@ fn origin_install_every_cut_crash_and_error_matrix() {
                 )
                 .unwrap();
             } else {
-                write_origin_trust_metadata_at(
-                    &snap_fd,
-                    sc.cand_v,
-                    sc.cand_root,
-                    sc.cand_targets,
-                    sc.cand_ts,
-                    sc.cand_cp,
-                )
-                .unwrap();
+                install(&snap_fd).unwrap();
             }
-            check_clean_trust_dir(
-                &snap_trust,
-                sc.cand_v,
-                sc.cand_root,
-                sc.cand_targets,
-                sc.cand_ts,
-                sc.cand_cp,
-            );
-        }
+            check_clean_trust_dir(&snap_trust, sc);
 
-        // Axis B: inject an error return at every durable op `k = 0..N` and verify recovery.
-        for cut_k in 0..snapshots.len() {
-            let err_tmp = tempfile::tempdir().unwrap();
-            let err_origin = err_tmp.path().join("origin");
-            fs::create_dir_all(&err_origin).unwrap();
+            // Retry the same cut after error handling, starting from the same prior bytes.
+            let err_origin = tmp.path().join(format!("error-{k}"));
+            fs::create_dir(&err_origin).unwrap();
             let err_fd = directory(CWD, &err_origin).unwrap();
             err_fd.lock().unwrap();
-            if let Some((pv, pr, pt, pts, pcp)) = sc.seed_prior {
-                write_origin_trust_metadata_at(&err_fd, pv, pr, pt, pts, pcp).unwrap();
+            let err_trust = err_origin.join(TRUST_SUBDIR);
+            if sc.seed_prior.is_some() {
+                copy_dir(&prior, &err_trust);
             }
-            let prep = PreparedOriginTrust::prepare(
-                &err_fd,
-                sc.cand_v,
-                sc.cand_root.to_vec(),
-                sc.cand_targets,
-                sc.cand_ts,
-                sc.cand_cp,
-            )
-            .unwrap();
-            let mut idx = 0usize;
-            let err = prep
-                .install_with_observer(&err_fd, |_op, name| {
+            let mut idx = 0;
+            let err = prepare(&err_fd)
+                .install_with_observer(&err_fd, |actual, object| {
                     let cur = idx;
                     idx += 1;
-                    if cur == cut_k {
+                    if cur == k {
+                        assert_eq!((actual, object), (op, name.as_str()));
                         return Err(refuse(
                             "toolchain.durability-uncertain",
-                            format!("injected failure at cut {cut_k} ({name})"),
+                            format!("injected failure at cut {k} ({name})"),
                         ));
                     }
                     Ok(())
                 })
                 .unwrap_err();
-            // After the mode's irreversible point (StageAll is pre-commit; WitnessWrite on fresh v1
-            // and RootLink/RootSync+ on vN are post-commit), install wraps errors in `toolchain.io`.
-            let (_, cut_op, cut_name, _) = &snapshots[cut_k];
-            let post_commit = match (sc.seed_prior.is_some(), cut_op) {
-                (_, InstallOp::StageAll) => false,
-                (true, InstallOp::RootSync) if sc.cand_v == 1 => false,
-                _ => true,
+            let expected_code = match op {
+                InstallOp::StageAll => "toolchain.durability-uncertain",
+                InstallOp::RootSync if sc.seed_prior.is_some() && sc.cand_v == 1 => {
+                    "toolchain.durability-uncertain"
+                }
+                _ => "toolchain.io",
             };
-            if post_commit {
-                assert_eq!(
-                    err.code, "toolchain.io",
-                    "{} Axis B cut #{cut_k} ({cut_op:?} {cut_name}): expected toolchain.io, got {err:?}",
-                    sc.name
-                );
-            }
-            // Retry with candidate bundle converges cleanly with zero stale artifacts.
-            write_origin_trust_metadata_at(
-                &err_fd,
-                sc.cand_v,
-                sc.cand_root,
-                sc.cand_targets,
-                sc.cand_ts,
-                sc.cand_cp,
-            )
-            .unwrap();
-            check_clean_trust_dir(
-                &err_origin.join("trust"),
-                sc.cand_v,
-                sc.cand_root,
-                sc.cand_targets,
-                sc.cand_ts,
-                sc.cand_cp,
+            assert_eq!(
+                err.code, expected_code,
+                "{} cut #{k} ({op:?} {name}): {err:?}",
+                sc.name
             );
+            check_rollback(&err_fd, &err_trust);
+            install(&err_fd).unwrap();
+            check_clean_trust_dir(&err_trust, sc);
         }
     }
 }

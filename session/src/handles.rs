@@ -1,6 +1,6 @@
 //! The session owns open workers and their verdicts; client detachment owns nothing.
 use crate::{
-    api::{Answer, Code, Op, OpenVerdict, Refused, Reply, WorkHandle},
+    api::{Answer, Code, Op, OpenVerdict, Refused, Reply, VerifyRequest, WorkHandle},
     hosts::Running,
     Msg, Verifier,
 };
@@ -13,15 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What a verify walks: the session's app, to a depth and a count of states.
-pub(crate) struct Verify<'a> {
-    pub app: Option<&'a std::path::Path>,
-    /// The session's directory.
-    pub dir: &'a std::path::Path,
-    pub depth: Option<u32>,
-    pub states: Option<u64>,
-    pub merge: Option<String>,
-}
 struct Work {
     info: WorkHandle,
     dir: PathBuf,
@@ -40,8 +31,8 @@ pub(crate) struct Handles {
     workers: Vec<JoinHandle<()>>,
 }
 impl Handles {
-    pub fn blocked(&self, op: &Op) -> Option<Refused> {
-        let host = match op {
+    pub fn target(op: &Op) -> Option<&str> {
+        Some(match op {
             Op::Host { host, .. }
             | Op::ReopenHost { host, .. }
             | Op::UndoHost { host, .. }
@@ -56,9 +47,12 @@ impl Handles {
             | Op::EditStyle {
                 host: Some(host), ..
             } => host,
+            Op::Why(subject) => return subject.strip_suffix("/publication"),
             _ => return None,
-        };
-        self.blocked_host(host)
+        })
+    }
+    pub fn blocked(&self, op: &Op) -> Option<Refused> {
+        self.blocked_host(Self::target(op)?)
     }
     pub fn blocked_host(&self, host: &str) -> Option<Refused> {
         self.work
@@ -168,13 +162,9 @@ impl Handles {
     pub fn verify(
         &mut self,
         verifier: Option<&Verifier>,
-        Verify {
-            app,
-            dir: session,
-            depth,
-            states,
-            merge,
-        }: Verify,
+        app: Option<&std::path::Path>,
+        session: &std::path::Path,
+        request: VerifyRequest,
         calls: Sender<Msg>,
     ) -> Result<WorkHandle, Refused> {
         let verifier = verifier.cloned().ok_or_else(|| {
@@ -193,7 +183,7 @@ impl Handles {
             handle: handle.clone(),
             kind: "verify".into(),
             host: "hostless".into(),
-            url: format!("depth {depth:?}, states {states:?}"),
+            url: format!("depth {:?}, states {:?}", request.depth, request.states),
             started_at_ms: now_ms(),
             state: "running".into(),
             stage: "walk".into(),
@@ -208,7 +198,7 @@ impl Handles {
         self.work.insert(handle.clone(), work);
         let app = app.to_path_buf();
         let worker = std::thread::spawn(move || {
-            let done = verifier(&app, depth, states, merge);
+            let done = verifier(&app, request);
             let _ = calls.send(Msg::Verified(handle, done, Instant::now()));
         });
         self.workers.push(worker);
@@ -235,7 +225,7 @@ impl Handles {
         handle: String,
         within_ms: u64,
         tell: Sender<Reply>,
-        checkpoint: String,
+        checkpoint: impl FnOnce(&str) -> String,
     ) {
         let error = if !self.work.contains_key(&handle) {
             Some(Refused::new(
@@ -251,9 +241,10 @@ impl Handles {
             None
         };
         if let Some(error) = error {
+            let host = self.work.get(&handle).map_or("", |w| w.info.host.as_str());
             let _ = tell.send(Reply {
                 seq,
-                checkpoint,
+                checkpoint: checkpoint(host),
                 result: Err(error),
             });
         } else {
@@ -268,7 +259,7 @@ impl Handles {
     pub fn deadline(&self) -> Option<Instant> {
         self.waiting.iter().map(|w| w.by).min()
     }
-    pub fn wake(&mut self, checkpoint: &str) {
+    pub fn wake(&mut self, checkpoint: impl Fn(&str) -> String) {
         let work = &self.work;
         self.waiting.retain(|wait| {
             let w = &work[&wait.handle];
@@ -309,8 +300,7 @@ impl Handles {
                 .verdict
                 .as_ref()
                 .and_then(|v| v.result["checkpoint"].as_str())
-                .unwrap_or(checkpoint)
-                .into();
+                .map_or_else(|| checkpoint(&w.info.host), str::to_owned);
             let _ = wait.tell.send(Reply {
                 seq: wait.seq,
                 checkpoint,

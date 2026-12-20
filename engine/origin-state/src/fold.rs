@@ -34,8 +34,10 @@ pub(super) fn merged(row: &Value, fields: &[(u32, Value)]) -> Value {
     let Value::Record(items) = row else {
         unreachable!("a row reaches the fold checked")
     };
-    let held = |(place, value): &(u32, Value)| equivalent(&items[*place as usize], value);
-    if fields.iter().all(held) {
+    if fields
+        .iter()
+        .all(|(p, v)| equivalent(&items[*p as usize], v))
+    {
         return row.clone();
     }
     let mut items = items.to_vec();
@@ -90,7 +92,7 @@ impl Run {
     pub(super) fn whole(rows: Vec<Value>) -> Self {
         Self {
             rows,
-            ..Self::default()
+            frontier: Frontier::Open,
         }
     }
 
@@ -117,8 +119,8 @@ impl Run {
     /// The rows the list presents at `limit`.
     #[inline]
     pub fn shown(&self, limit: usize) -> &[Value] {
-        let known = match &self.frontier {
-            Frontier::Projected { known, .. } => *known,
+        let known = match self.frontier {
+            Frontier::Projected { known, .. } => known,
             _ => self.rows.len(),
         };
         &self.rows[..known.min(limit)]
@@ -145,18 +147,6 @@ impl Moved {
     }
 }
 
-impl std::ops::AddAssign for Moved {
-    #[inline]
-    fn add_assign(&mut self, other: Moved) {
-        self.probes += other.probes;
-        self.copied += other.copied;
-        self.shifts += other.shifts;
-        self.entering += other.entering;
-        self.changed += other.changed;
-        self.leaving += other.leaving;
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Order {
     pub index: usize,
@@ -166,10 +156,10 @@ pub(super) struct Order {
 impl Order {
     #[inline]
     pub fn position<'a>(self, row: &'a Value, key: usize) -> Option<(RowKey<'a>, &'a str)> {
-        let Value::Record(fields) = row else {
-            return None;
-        };
-        self.field_position(fields, key)
+        match row {
+            Value::Record(fields) => self.field_position(fields, key),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -181,18 +171,8 @@ impl Order {
 
     #[inline]
     pub fn compare(self, a: (RowKey<'_>, &str), b: (RowKey<'_>, &str)) -> Ordering {
-        let field = a.0.partial_cmp(&b.0).expect("order values are finite");
-        let field = if self.descending {
-            field.reverse()
-        } else {
-            field
-        };
-        field.then_with(|| a.1.cmp(b.1))
-    }
-
-    #[inline]
-    fn checked_position(self, row: &Value, key: usize) -> (RowKey<'_>, &str) {
-        self.position(row, key).expect("a checked order field")
+        let f = a.0.partial_cmp(&b.0).expect("order values are finite");
+        (if self.descending { f.reverse() } else { f }).then_with(|| a.1.cmp(b.1))
     }
 }
 
@@ -220,43 +200,41 @@ impl Shape {
     /// filled what it asked for.
     #[inline]
     pub fn base(self, rows: Vec<Value>, asked: usize) -> Run {
-        let frontier = if rows.len() >= asked {
-            Frontier::Key(rows.last().map_or("", |row| self.key_of(row)).into())
-        } else {
-            Frontier::Open
-        };
-        Run { rows, frontier }
+        let mut run = Run::whole(rows);
+        self.reframe(&mut run, asked);
+        run
     }
 
     /// The frontier of `run` after its rows changed in place, as [`Shape::base`] sets it.
     pub fn reframe(self, run: &mut Run, asked: usize) {
-        run.frontier = if run.rows.len() >= asked {
-            Frontier::Key(run.rows.last().map_or("", |row| self.key_of(row)).into())
+        if run.rows.len() >= asked {
+            let key = run.rows.last().map_or("", |row| self.key_of(row));
+            if run.end() != Some(key) {
+                run.frontier = Frontier::Key(key.into());
+            }
         } else {
-            Frontier::Open
-        };
+            run.frontier = Frontier::Open;
+        }
     }
 
     #[inline(never)]
     pub(super) fn projected_base(rows: Vec<Value>, asked: usize) -> Run {
-        let cutoff = rows.last().filter(|_| rows.len() >= asked).map(|row| {
-            let Value::Record(fields) = row else {
-                unreachable!("a projected base contains checked rows")
-            };
-            fields.clone()
-        });
-        let frontier = Frontier::Projected {
-            cutoff,
-            known: rows.len(),
-        };
-        Run { rows, frontier }
+        let cutoff = rows
+            .last()
+            .filter(|_| rows.len() >= asked)
+            .map(|row| match row {
+                Value::Record(fields) => fields.clone(),
+                _ => unreachable!("a projected base contains checked rows"),
+            });
+        let known = rows.len();
+        Run {
+            rows,
+            frontier: Frontier::Projected { cutoff, known },
+        }
     }
 
-    /// Apply `steps` to `run` in order, untrimmed. An add inserts at its key's place, a put
-    /// replaces the row with its key, a set changes that row's named fields and a remove
-    /// takes it out. An add of a present key, a put, set or remove of an absent key, and an
-    /// add past the base's last key when rows past it may exist show nothing: the port
-    /// answers them. An add at or before the base's last key is on known ground and shows.
+    /// Fold in statement order. The port decides duplicate adds, changes
+    /// to missing keys and adds beyond the last known key of a full window.
     #[inline]
     pub fn apply(self, run: &mut Run, steps: &[Step]) -> Moved {
         if let Some((order, links)) = self.projected {
@@ -364,23 +342,20 @@ impl Shape {
         let rows = &mut run.rows;
         let visible = from.filter(|&at| at < *known);
         let mut tail = from.filter(|&at| at >= *known);
-        let compare = |a: &Value, b: &Value| {
-            order.compare(
-                order.checked_position(a, self.key),
-                order.checked_position(b, self.key),
-            )
-        };
-        let end = cutoff.as_ref().map(|end| {
+        fn pos(order: Order, key: usize, r: &Value) -> (RowKey<'_>, &str) {
+            order.position(r, key).expect("a checked order field")
+        }
+        let compare =
+            |a: &Value, b: &Value| order.compare(pos(order, self.key, a), pos(order, self.key, b));
+        let end = cutoff.as_ref().map(|e| {
             order
-                .field_position(end, self.key)
+                .field_position(e, self.key)
                 .expect("a checked order cutoff")
         });
         let within = |row, moved: &mut Moved| {
-            end.is_none_or(|end| {
+            end.is_none_or(|e| {
                 moved.probes += 1;
-                !order
-                    .compare(order.checked_position(row, self.key), end)
-                    .is_gt()
+                !order.compare(pos(order, self.key, row), e).is_gt()
             })
         };
         moved.copied += usize::from(next.is_some());
@@ -395,23 +370,20 @@ impl Shape {
         if let Some(from) = visible {
             // If the prefix was full, its final slot can belong to a row in the tail.
             if *known == MAX_WINDOW && shown.is_none_or(|at| at == MAX_WINDOW - 1) {
-                let mut best = to.and_then(|_| next.as_ref());
-                let mut promote = None;
+                let (mut best, mut promote) = (to.and_then(|_| next.as_ref()), None);
                 for (offset, candidate) in rows[*known..].iter().enumerate() {
                     moved.probes += 1;
                     if best.is_none_or(|best| compare(candidate, best).is_lt())
                         && within(candidate, moved)
                     {
-                        best = Some(candidate);
-                        promote = Some(*known + offset);
+                        (best, promote) = (Some(candidate), Some(*known + offset));
                     }
                 }
                 if let Some(at) = promote {
                     let promoted = rows.swap_remove(at);
                     moved.shift(1 + usize::from(at < rows.len()));
                     rows.extend(next.replace(promoted));
-                    to = None;
-                    shown = Some(MAX_WINDOW - 1);
+                    (to, shown) = (None, Some(MAX_WINDOW - 1));
                 }
             }
             if let Some(at) = shown {
@@ -436,8 +408,8 @@ impl Shape {
                 rows.swap(slot, from);
                 moved.shift(usize::from(slot != from));
             } else if slot < rows.len() {
-                let displaced = std::mem::replace(&mut rows[slot], row);
-                rows.push(displaced);
+                let old = std::mem::replace(&mut rows[slot], row);
+                rows.push(old);
                 moved.shift(1);
             } else {
                 rows.push(row);
@@ -461,17 +433,45 @@ impl Shape {
         shown.filter(|_| to.is_some())
     }
 
+    /// Reuse the presented row buffer while replaying edits in admission
+    /// order. Each published list already owns its slice of row references.
+    #[inline]
+    pub fn fold_into<'e>(
+        self,
+        base: &Run,
+        dst: &mut Run,
+        edits: impl IntoIterator<Item = &'e [Step]>,
+    ) -> Moved {
+        dst.rows.clear();
+        if dst.rows.capacity() > base.rows.len().max(MAX_WINDOW) * 2 {
+            dst.rows.shrink_to(base.rows.len());
+        }
+        dst.rows.extend_from_slice(&base.rows);
+        if !matches!((&dst.frontier, &base.frontier), (Frontier::Key(a), Frontier::Key(b)) if a == b)
+        {
+            dst.frontier = base.frontier.clone();
+        }
+        let mut m = Moved {
+            copied: base.row_references(),
+            ..Default::default()
+        };
+        for steps in edits {
+            let s = self.apply(dst, steps);
+            m.probes += s.probes;
+            m.copied += s.copied;
+            m.shifts += s.shifts;
+            m.entering += s.entering;
+            m.changed += s.changed;
+            m.leaving += s.leaving;
+        }
+        m
+    }
+
     /// The run `base` presents with `edits` folded over it, in order, untrimmed.
     #[inline]
     pub fn fold<'e>(self, base: &Run, edits: impl IntoIterator<Item = &'e [Step]>) -> (Run, Moved) {
-        let mut run = base.clone();
-        let mut moved = Moved {
-            copied: base.row_references(),
-            ..Moved::default()
-        };
-        for steps in edits {
-            moved += self.apply(&mut run, steps);
-        }
+        let mut run = Run::default();
+        let moved = self.fold_into(base, &mut run, edits);
         (run, moved)
     }
 }

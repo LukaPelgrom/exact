@@ -25,6 +25,7 @@ import AppKit
 private final class SceneRecipientCell: NSTokenFieldCell, MacInsetCell {
   var edges = NSEdgeInsets()
   var pendingAlignment: NSTextAlignment?
+  var placeholderCache: MacPlaceholderCache?
 
   override func endEditing(_ textObj: NSText) {
     super.endEditing(textObj)
@@ -40,18 +41,17 @@ private final class SceneRecipientCell: NSTokenFieldCell, MacInsetCell {
     withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?,
     event: NSEvent?
   ) {
-    let target = contentRect(rect)
     super.edit(
-      withFrame: target, in: controlView, editor: textObj, delegate: delegate, event: event)
+      withFrame: contentRect(rect), in: controlView, editor: textObj, delegate: delegate,
+      event: event)
   }
 
   override func select(
     withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?,
     start selStart: Int, length selLength: Int
   ) {
-    let target = contentRect(rect)
     super.select(
-      withFrame: target, in: controlView, editor: textObj, delegate: delegate,
+      withFrame: contentRect(rect), in: controlView, editor: textObj, delegate: delegate,
       start: selStart, length: selLength)
   }
 }
@@ -123,6 +123,7 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
     authored = ""
     published = ""
     objectValue = [String]()
+    (cell as? SceneRecipientCell)?.placeholderCache = nil
     placeholderString = nil
     appearance = nil
     setAccessibilityLabel(nil)
@@ -167,12 +168,12 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
     deferredValue = nil
     // Only a settled frame reaches here. Assigning its echo to objectValue
     // would turn the unfinished address under the caret into a token.
-    if awaitingEcho && sameMacFieldValue(published, value) {
+    if awaitingEcho && macSameUTF8(published, value) {
       authored = value
       awaitingEcho = false
       return
     }
-    guard !sameMacFieldValue(value, authored) else { return }
+    guard !macSameUTF8(value, authored) else { return }
     if editor?.hasMarkedText() == true {
       deferredValue = value
       return
@@ -190,13 +191,13 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
   func commitDraft(to host: SessionView, id: UInt32) -> Bool {
     guard id == nodeId, host.views[nodeId] === self else { return false }
     let value = entries.flatMap(split).joined(separator: ", ")
-    guard !sameMacFieldValue(value, published) else { return true }
+    guard !macSameUTF8(value, published) else { return true }
     let previous = published
     let wasAwaitingEcho = awaitingEcho
     published = value
     awaitingEcho = true
     if host.deliverFieldText(nodeId: nodeId, value: value) { return true }
-    if awaitingEcho && sameMacFieldValue(published, value) {
+    if awaitingEcho && macSameUTF8(published, value) {
       published = previous
       awaitingEcho = wasAwaitingEcho
     }
@@ -266,7 +267,8 @@ final class SceneRecipientField: NSTokenField, NSTokenFieldDelegate, MacDraftEdi
     let used = Set(
       entries.enumerated().compactMap { $0.offset == index ? nil : $0.element.lowercased() })
     let matches = history.addresses.filter {
-      $0.lowercased().hasPrefix(prefix) && !used.contains($0.lowercased())
+      let lower = $0.lowercased()
+      return lower.hasPrefix(prefix) && !used.contains(lower)
     }
     selected?.pointee = -1
     return matches.isEmpty ? nil : matches

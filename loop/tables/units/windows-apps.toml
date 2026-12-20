@@ -1,0 +1,9 @@
+check = "cargo test -p exact-windows --features files,sheet,player,chat,local-chat --bin exact-chat --bin exact-sheet -- --test-threads=2"
+measured_ms = 2359
+budget_ms = 4800
+readings_ms = [2359, 2233, 2197, 2172, 2152]
+
+gate = true
+package = "exact-windows"
+paths = ["host/windows", "host/linux/src", "host/linux/Cargo.toml", "apps/files", "apps/sheet", "apps/player", "apps/chat", "apps/local-chat", "apps/hello/app.contract", "apps/web-fixture/requests/scalar.contract", "apps/web-fixture/routes/links/app.contract"]
+reason = "Run the scripted Windows applications against their Contract plans, compiled scripts and desktop adapters."

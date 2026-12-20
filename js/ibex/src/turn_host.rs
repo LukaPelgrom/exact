@@ -16,14 +16,15 @@
 //! runs, so a pump that always returns `true` ends the turn with `TurnTimeout` within the
 //! turn's fuel or deadline. Each host request is one capability call and one reply string.
 
+use crate::host::borrow_vm_str;
 use crate::is_callable;
 use ibex_heap::{CellHeader, CellKind, PromiseCell};
 use ibex_value::Value as JsValue;
 use ibex_vm::cap_table::{CapCallback, CapSlot};
 use ibex_vm::object::get_prop_result;
 use ibex_vm::promise::PROMISE_PENDING;
-use ibex_vm::string::heap_string_to_rust;
 use ibex_vm::{Vm, VmError};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -89,15 +90,21 @@ impl HostBinding {
                     "this call has no turn host; make it with call_with_turn_host",
                 ));
             };
-            let (Some(op), Some(text)) = (string_arg(vm, args, 0), string_arg(vm, args, 1)) else {
-                return Err(vm.make_type_error("__exact_turn_host takes an operation and a text"));
-            };
-            let reply = match host.try_borrow_mut() {
-                Ok(mut host) => host.request(&op, &text),
-                Err(_) => {
-                    return Err(vm.make_type_error(
-                        "the turn host is borrowed by its caller; release it before the call",
-                    ))
+            let reply = {
+                let (Some(op), Some(text)) = (string_arg(vm, args, 0), string_arg(vm, args, 1))
+                else {
+                    return Err(
+                        vm.make_type_error("__exact_turn_host takes an operation and a text")
+                    );
+                };
+                match host.try_borrow_mut() {
+                    Ok(mut host) => host.request(&op, &text),
+                    Err(_) => {
+                        drop((op, text));
+                        return Err(vm.make_type_error(
+                            "the turn host is borrowed by its caller; release it before the call",
+                        ));
+                    }
                 }
             };
             match reply {
@@ -112,10 +119,10 @@ impl HostBinding {
     }
 }
 
-fn string_arg(vm: &Vm, args: &[JsValue], index: usize) -> Option<String> {
+fn string_arg<'a>(vm: &'a Vm, args: &[JsValue], index: usize) -> Option<Cow<'a, str>> {
     let value = *args.get(index)?;
     let ptr = value.as_ptr().filter(|_| value.is_string())?;
-    Some(unsafe { heap_string_to_rust(&vm.heap, ptr) })
+    Some(borrow_vm_str(vm, ptr))
 }
 
 /// Install `callback` as the frozen `__exact_turn_host` global and return its slot.
@@ -182,7 +189,7 @@ pub(crate) fn pump_turns(
     }
 }
 
-fn promise_pending(vm: &Vm, val: JsValue) -> bool {
+pub(crate) fn promise_pending(vm: &Vm, val: JsValue) -> bool {
     let Some(ptr) = val.as_ptr() else {
         return false;
     };

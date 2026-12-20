@@ -4,17 +4,43 @@ use exact_core::scene_delta::{columns::Value, Properties};
 use exact_schema::PropId;
 
 #[cfg(any(exact_native, feature = "typed-drag"))]
-pub(super) fn drop_policy(props: &Properties) -> Option<(String, String)> {
-    let columns = props.carried()?;
-    let Some(Value::Str(kind)) = columns.get(PropId::DropAccept as u16) else {
+use exact_core::scene_delta::{columns::Set, Text};
+
+#[cfg(any(exact_native, feature = "typed-drag"))]
+fn policy(columns: &dyn Set) -> Option<(&Text, Option<&Text>)> {
+    let Value::Str(kind) = columns.get(PropId::DropAccept as u16)? else {
         return None;
     };
-    let rejected = match columns.get(PropId::DropReject as u16) {
-        Some(Value::Str(ids)) => ids.try_string().ok()?,
-        None => String::new(),
-        _ => return None,
-    };
+    match columns.get(PropId::DropReject as u16) {
+        Some(Value::Str(ids)) => Some((kind, Some(ids))),
+        None => Some((kind, None)),
+        _ => None,
+    }
+}
+
+#[cfg(any(exact_native, feature = "typed-drag"))]
+pub(super) fn drop_policy(props: &Properties) -> Option<(String, String)> {
+    let columns = props.carried()?;
+    let (kind, ids) = policy(&*columns)?;
+    let rejected = ids
+        .map(Text::try_string)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
     Some((kind.try_string().ok()?, rejected))
+}
+
+#[cfg(any(exact_native, feature = "typed-drag"))]
+pub(super) fn with_drop_policy<T>(
+    props: &Properties,
+    read: impl FnOnce(&str, &str) -> T,
+) -> Option<T> {
+    let columns = props.carried()?;
+    let (kind, ids) = policy(&*columns)?;
+    Some(kind.with_str(|kind| match ids {
+        Some(ids) => ids.with_str(|ids| read(kind, ids)),
+        None => read(kind, ""),
+    }))
 }
 
 // The four coordinates are in viewport and destination space respectively.
@@ -34,15 +60,19 @@ pub(super) fn local_drop(
 }
 
 #[cfg(any(exact_native, feature = "typed-drag"))]
-pub(super) fn accepts(accepted: &str, rejected: &str, kind: &str, data: &str) -> bool {
-    if kind != accepted {
-        return false;
+pub(super) fn accepts<T: AsRef<str>>(
+    accepted: &str,
+    rejected: &str,
+    kind: &str,
+    encode: impl FnOnce() -> T,
+) -> bool {
+    if kind != accepted || rejected.is_empty() {
+        return kind == accepted;
     }
-    if rejected.is_empty() {
-        return true;
-    }
-    let id = exact_route::encode_uri_component(data);
-    !rejected.split_terminator('\n').any(|item| item == id)
+    let id = encode();
+    !rejected
+        .split_terminator('\n')
+        .any(|item| item == id.as_ref())
 }
 
 #[cfg(any(exact_native, feature = "typed-drag"))]
@@ -60,11 +90,12 @@ pub(super) fn payload(
     let [x, y, dx, dy] = point.map(Value::Number);
     // A leave closes a preview even if the item just became ineligible.
     if event != EventKind::Dragleave {
-        if let Some((accepted, rejected)) = drop_policy(props) {
-            if !accepts(&accepted, &rejected, kind, data) {
-                return None;
-            }
-        } else if event == EventKind::Drop {
+        let allowed = with_drop_policy(props, |accepted, rejected| {
+            accepts(accepted, rejected, kind, || {
+                exact_route::encode_uri_component(data)
+            })
+        });
+        if !allowed.unwrap_or(event != EventKind::Drop) {
             return None;
         }
     }

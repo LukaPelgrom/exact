@@ -53,12 +53,12 @@ final class AccessibilityChecks {
     }
     return nil
   }
-  private func hittable(_ control: UIControl) -> Bool {
-    guard control.isEnabled, let window = control.window else { return false }
+  private func hitControl(_ control: UIControl) -> UIControl? {
+    guard control.isEnabled, let window = control.window else { return nil }
     window.layoutIfNeeded()
     let frame = control.convert(control.bounds, to: window)
     let hit = window.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
-    return enclosingControl(hit) === control
+    return enclosingControl(hit)
   }
   func tick() {
     guard let host = host, let snapshot = host.snapshot else { return }
@@ -91,6 +91,20 @@ final class AccessibilityChecks {
         failures.append("identity \(name): node \(node) was replaced")
       }
     }
+    if step <= 2 {
+      let radios = ["All", "Open"].compactMap { title in
+        host.views.values.first { $0 is UIButton && $0.accessibilityLabel == title } as? UIButton
+      }
+      guard radios.count == 2, let segments = hitControl(radios[0]) as? UISegmentedControl,
+        hitControl(radios[1]) === segments, segments.numberOfSegments == 2,
+        segments.titleForSegment(at: 0) == "All", segments.titleForSegment(at: 1) == "Open",
+        segments.selectedSegmentIndex == (step == 2 ? 1 : 0),
+        segments.accessibilityElementsHidden, radios.allSatisfy({ $0.layer.mask != nil })
+      else {
+        failures.append("Filter needs one native track with the displayed choice \(name)")
+        return finish()
+      }
+    }
     records.append(["step": name, "actual": actual, "expected": expected, "identities": held])
     guard step < presses.count else { return finish() }
     let press = presses[step]
@@ -103,19 +117,31 @@ final class AccessibilityChecks {
       failures.append("no control named \(press)")
       return finish()
     }
-    guard hittable(control) else {
+    waitingFor = snapshot.header.revision
+    if press == "Open", let segments = hitControl(control) as? UISegmentedControl {
+      segments.selectedSegmentIndex = 1
+      segments.sendActions(for: .valueChanged)
+    } else if hitControl(control) === control {
+      control.sendActions(for: .touchUpInside)
+    } else {
       failures.append("control \(press) is not hittable")
       return finish()
     }
-    waitingFor = snapshot.header.revision
-    control.sendActions(for: .touchUpInside)
     reference.press(press)
     poll()
   }
   private func checkInline(_ host: SessionView, _ snapshot: Snapshot) {
     guard let window = host.window else { return poll() }
     window.layoutIfNeeded()
-    let elements = (host.accessibilityElements ?? []).compactMap { $0 as? UIView }
+    let objects = (host.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+    let charts = objects.filter { $0.accessibilityLabel == "Chart" }
+    if charts.count != 1 || !charts[0].isAccessibilityElement
+      || !charts[0].accessibilityTraits.contains(.image)
+      || objects.contains(where: { $0.accessibilityLabel == "Example" })
+    {
+      failures.append("Chart must be a single image with no separate text stop")
+    }
+    let elements = objects.compactMap { $0 as? UIView }
     func element(_ id: String) -> UIView? {
       let matches = elements.filter {
         $0.accessibilityIdentifier == id && $0.isAccessibilityElement
@@ -150,7 +176,7 @@ final class AccessibilityChecks {
           "accessibility missed \(name): \((hit as? UIView)?.accessibilityIdentifier ?? "nil")")
       }
     }
-    for paragraph in [line, plain, wrapped] {
+    for paragraph in [line, plain, wrapped, actions] {
       let point = paragraph.convert(CGPoint(x: 4, y: 9), to: window)
       checkHit(point, paragraph, paragraph.accessibilityIdentifier!)
       if window.hitTest(point, with: nil) === paragraph {
@@ -211,6 +237,24 @@ final class AccessibilityChecks {
     if step == 0 {
       let prefix = wrapped.convert(CGPoint(x: 4, y: 9), to: window)
       if window.hitTest(prefix, with: nil) === link { failures.append("link stole the prefix") }
+      let path = link.accessibilityPath ?? UIBezierPath(rect: link.accessibilityFrame)
+      let screen = window.screen.coordinateSpace
+      let second = wrapped.convert(CGPoint(x: 4, y: 30), to: window)
+      checkHit(second, link, "directions")
+      if #available(iOS 18.0, *) {
+        for (point, target) in [(prefix, wrapped), (second, link)] {
+          let local = wrapped.convert(point, from: window)
+          if wrapped.accessibilityHitTest(local, event: nil) as? UIView !== target {
+            failures.append("paragraph missed \(target.accessibilityIdentifier!)")
+          }
+        }
+      }
+      if path.contains(window.convert(prefix, to: screen))
+        || !path.contains(link.accessibilityActivationPoint)
+        || !path.contains(window.convert(second, to: screen))
+      {
+        failures.append("wrapped link must include both words and exclude See")
+      }
     }
     if counter.text != "Count: \(step)" { failures.append("wrong count after activation") }
     var frames: [String: String] = [:]
@@ -272,7 +316,7 @@ final class AccessibilityChecks {
       failures.append("visibility work needs the control \(name)")
       return finish()
     }
-    guard hittable(control) else {
+    guard hitControl(control) === control else {
       failures.append("visibility control \(name) is not hittable")
       return finish()
     }

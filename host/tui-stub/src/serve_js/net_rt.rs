@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 use tokio_tungstenite::WebSocketStream;
@@ -29,6 +30,8 @@ pub(super) const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const DEFAULT_MAX_PENDING_MSGS: usize = 16;
 pub(super) const DEFAULT_MAX_WS_PAYLOAD: usize = 1024 * 1024;
 pub(super) const DEFAULT_MAX_WS_OUTBOUND: usize = 2 * 1024 * 1024;
+/// How long a closing WebSocket waits for its peer to read and to answer.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IngressPolicy {
@@ -512,11 +515,21 @@ pub(super) async fn handle_http_request(
         .unwrap_or("/");
     let url = format!("{scheme_host}{path_and_query}");
 
-    let mut headers = Vec::with_capacity(req.headers().len());
-    for (name, val) in req.headers() {
-        if let Ok(v) = val.to_str() {
-            headers.push((name.as_str().to_string(), v.to_string()));
+    let mut headers = Vec::with_capacity(req.headers().keys_len());
+    for name in req.headers().keys() {
+        let lines = req.headers().get_all(name).iter();
+        let mut values = lines.filter_map(|v| v.to_str().ok());
+        let Some(first) = values.next() else {
+            continue;
+        };
+        let cookie = name == http::header::COOKIE;
+        let mut combined = first.to_owned();
+        for value in values {
+            // Cookie pairs use a semicolon and a space (RFC 9113 §8.2.3).
+            combined.push_str(if cookie { "; " } else { ", " });
+            combined.push_str(value);
         }
+        headers.push((name.as_str().to_owned(), combined));
     }
 
     // Read HTTP body (bounded by both max_req_body_bytes and listener-wide budget).
@@ -694,7 +707,7 @@ pub(super) async fn pump_server_ws(
     let (pong_tx, mut pong_rx) = tokio_mpsc::channel::<Vec<u8>>(4);
     let mut write_shutdown = shutdown_rx.clone();
     let out_bytes_w = outbound_bytes.clone();
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = write_shutdown.changed() => {
@@ -743,6 +756,7 @@ pub(super) async fn pump_server_ws(
 
     let mut close_code: u16 = 1000;
     let mut close_reason = String::new();
+    let mut refused = false;
 
     loop {
         let next_msg = tokio::select! {
@@ -775,6 +789,7 @@ pub(super) async fn pump_server_ws(
                     let _ = out_tx.send(WsOutbound::Close(1009, "buffer limit".into()));
                     close_code = 1009;
                     close_reason = "buffer limit".into();
+                    refused = true;
                     break;
                 };
                 if event_tx
@@ -821,6 +836,7 @@ pub(super) async fn pump_server_ws(
                         let _ = out_tx.send(WsOutbound::Close(1009, "buffer limit".into()));
                         close_code = 1009;
                         close_reason = "buffer limit".into();
+                        refused = true;
                         break;
                     };
                     if event_tx
@@ -846,6 +862,8 @@ pub(super) async fn pump_server_ws(
                     close_code = f.code.into();
                     close_reason = f.reason.to_string();
                 }
+                // Reading on sends the queued reply, then ends the stream.
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, stream.next()).await;
                 break;
             }
             Err(e) => {
@@ -861,6 +879,15 @@ pub(super) async fn pump_server_ws(
         }
     }
 
+    if refused {
+        // The writer ends after its Close frame. Closing the socket with unread input could
+        // reset the connection and lose that frame, so read until the peer answers.
+        let handshake = async {
+            let _ = (&mut write_task).await;
+            while let Some(Ok(_)) = stream.next().await {}
+        };
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, handshake).await;
+    }
     write_task.abort();
     let _ = event_tx.send(ServeEvent::WsClose {
         ws_id,

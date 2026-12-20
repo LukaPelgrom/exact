@@ -595,6 +595,8 @@ export function subscribeRemotePush(host, pushUrl, opts = {}) {
       }
     } catch (e) {
       clearStall();
+      // Releasing the reader does not close the connection.
+      abort.abort();
       if (!closed) opts.onPushError?.(e);
     } finally {
       clearStall();

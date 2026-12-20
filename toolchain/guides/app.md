@@ -1,3 +1,5 @@
+<!-- Published on exact.expo.dev. Keep contributor notes, LLPs, and checklists in README.md or issues/. -->
+
 # Build an app and check a mobile update
 
 Run these commands in the app directory. Setup checks host prerequisites.
@@ -35,19 +37,98 @@ Contract HUD, and `exact build web` adds the world only when `web_worlds` in
 to build the HUD and the world together. The `app-store` and `play` plans report
 `permits_native_code_ota: false`: a store release takes no compiled Rust
 through an update, so a change to a game's simulation ships as a new store
-build. The initial Android Play product has no world renderer.
+build. The [Play worker](store.md#prepare-on-a-trusted-checkout) packages
+the Android renderer when the app declares a world.
+
+## Opt a build into signed updates
+
+Place the release operator's `delivery.json` in the app directory before
+building. The file (at most 32 KiB) carries the signed
+trust root (`root_text` and `root_version`), `domain`, `channel`, an
+HTTPS `origin` URL (or literal loopback HTTP for local testing), and the
+build's `target`, `runtime_abi`, `plan_format` and `schema_version`.
+Omit credentials, query strings and fragments from the URL.
+
+- On iOS, the [Mac worker](store.md#prepare-on-a-mac) validates and
+  bundles the file when it builds a native app from source. The prebuilt
+  development host used by `exact build ios` refuses it.
+- On macOS, build from source without a host pack, collections or bundled
+  HTML pages to include the validated file.
+- Static web builds validate and bundle the file unless you build a
+  fragment. The generated page stages updates and displays the embedded build.
+- Linux reads `delivery.json` only when `host.linux.updates` is set in
+  `app.json`. See [Linux signed updates](../../docs/site/pages/platforms/linux.md#signed-updates).
+- The Android hybrid builder (`exact build android` and
+  `toolchain/mobile_worker.py`) does not bundle `delivery.json` yet.
+
+### Create a trust root
+
+The [reference signer](../../tools/signer.rs) runs from a
+source checkout. For a new stream, save the build inputs in
+`config.json`. Replace the example domain, origin and binary values with
+those of the app. Include any installed `grants` and `linked_capabilities`.
+
+```json
+{
+  "domain": "com.example.notes",
+  "channel": "stable",
+  "origin": "https://updates.example.com/notes",
+  "target": "ios-arm64",
+  "runtime_abi": 1,
+  "plan_format": 7,
+  "schema_version": 1
+}
+```
+
+On an offline machine, choose a new directory under a private parent.
+The signer saves unencrypted Ed25519 PKCS#8 keys. Keep the entire
+directory outside the checkout and any published files.
+
+```sh
+cargo run --locked -p exact-delivery --example signer -- keys ../private/notes config.json
+cp ../private/notes/delivery.json ../my-app/delivery.json
+```
+
+Only `delivery.json` goes into the app. It contains the signed public
+root, valid for 90 days. Keep `root.pk8` offline. Transfer the
+`release` directory privately to one signing machine and preserve its
+sequence file between updates. Use one directory per target and channel.
+This example creates the initial root only. Plan a root rotation or
+a replacement binary before expiry.
+
+### Sign an update
+
+Prepare the manifest and blobs described below. Sign an initial recovery
+snapshot of the embedded generation with sequence 1. For a successor,
+use the digest approved by `exact push --check` and a higher sequence.
+Supply the source revision that produced the manifest. Run from the
+checkout, with `delivery.json` from the build.
+
+```sh
+cargo run --locked -p exact-delivery --example signer -- sign \
+  ../private/notes/release delivery.json next/manifest.json \
+  "$approved_sha256" 2 "$revision"
+```
+
+The signer checks the exact manifest bytes, signs targets and a timestamp
+valid for up to 24 hours, verifies the result against the build and
+writes `next/update.json` beside the manifest. It refuses to overwrite a
+file. If writing fails after reserving a sequence, use a higher one.
+Keep the private keys and sequence file together on the signing machine.
+Stage the update to check its blobs and compatibility before publishing.
 
 ## Check one pair of updates
 
 Use this workflow when a release operator has supplied all of the following.
 
-- `delivery.json` contains the exact bootstrap from the intended iOS or Android
+- `delivery.json` is the exact copy from the intended iOS, Android or Linux
   build. Verify its provenance separately.
 - `prior/update.json` contains signed recovery metadata. For a first update
   use a signed snapshot of the embedded generation.
 - `next/manifest.json` contains the proposed bundle manifest. Each generation
-  has its own `blobs/<sha256>` files, including the bytes indexed as
-  `evolution.json` in its manifest.
+  has its own `blobs/<sha256>` files. Mobile manifests include `evolution.json`.
+  Linux manifests list `app.exact` alone for next launch and also include
+  the build's unchanged `evolution.json` for live updates.
 
 ```sh
 exact push --check --bootstrap delivery.json --recovery prior/update.json \
@@ -68,3 +149,28 @@ Use a fresh directory under an existing parent. Check the release identities
 and the file receipts. The local result contains `stage/candidate.json` and
 verified blobs. Neither command changes a live origin, verifies that a device
 runs the named predecessor or tests recovery on hardware.
+
+## Show the release in the app
+
+On iOS and macOS, a build that bundles `delivery.json` checks for
+updates after the first frame and applies a staged release on the next
+launch without an app command.
+
+On iOS, the installed host checks the staged plan before opening it.
+If the host refuses the plan, it quarantines the release and tries the
+last good release on the same launch. If that release is unavailable or
+also fails the check, the app opens the embedded build.
+
+The iOS host skips this check for apps that declare an `origin`
+collection, use a Rust data crate (`data/Cargo.toml`) to draw a `canvas`
+or run the engine off the main thread.
+
+On iOS, a Check Now button can call `deliveryCheck()` with the same
+configuration. Read `checkStatus`, `staged` and the running `seq`
+through `exactDelivery()`.
+
+Linux also supplies the version and build number. In live mode, a Linux
+app can offer an update when `staged` is true and switch to it with
+`deliveryActivate()`. That command has no effect on iOS, Android or
+macOS. See [Read the app's release](../../modules/BUILTINS.md#read-the-apps-release)
+for iOS and Linux examples.

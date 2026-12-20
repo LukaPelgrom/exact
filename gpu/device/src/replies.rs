@@ -4,33 +4,24 @@ impl Wire for String {
     fn schema() -> String {
         "\"string\"".into()
     }
+    #[inline]
     fn put(&self, out: &mut Vec<u8>) {
-        self.as_bytes().to_vec().put(out);
+        (self.len() as u64).put(out);
+        out.extend_from_slice(self.as_bytes());
     }
+    #[inline]
     fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        String::from_utf8(Vec::<u8>::get(r)?).map_err(|_| DecodeError("reply UTF-8"))
+        let n = r.vector_len()?;
+        std::str::from_utf8(r.take(n)?)
+            .map(str::to_owned)
+            .map_err(|_| DecodeError("reply UTF-8"))
     }
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn examples_for(_browser: bool) -> Vec<Self> {
         vec![String::new(), "repair descriptor".into(), "λ".into()]
     }
 }
-impl Wire for SubmissionId {
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn schema() -> String {
-        u64::schema()
-    }
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.put(out);
-    }
-    fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self(u64::get(r)?))
-    }
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn examples_for(_browser: bool) -> Vec<Self> {
-        u64::examples_for(_browser).into_iter().map(Self).collect()
-    }
-}
+wire_newtype!(SubmissionId(u64));
 const MAGIC: &[u8; 4] = b"EGRP";
 const VERSION: u32 = 1;
 /// Generates the host reader's descriptor from the wire declarations; no parallel field list.
@@ -50,7 +41,21 @@ pub fn reply_examples() -> Vec<Reply> {
 }
 /// Encodes an ordered reply batch with a version and checksum; identities are preserved.
 pub fn encode_replies(replies: &[Reply]) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let cap: usize =
+        24 + replies.len() * 32
+            + replies
+                .iter()
+                .map(|r| match &r.body {
+                    ReplyBody::Readback { bytes, .. } | ReplyBody::BufferReadback { bytes, .. } => {
+                        bytes.len() + 24
+                    }
+                    ReplyBody::Fault { reason, .. }
+                    | ReplyBody::Refused(Refusal { reason, .. }) => reason.len() + 12,
+                    _ => 0,
+                })
+                .sum::<usize>();
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(MAGIC);
     VERSION.put(&mut out);
     (replies.len() as u64).put(&mut out);
     for reply in replies {
@@ -61,14 +66,11 @@ pub fn encode_replies(replies: &[Reply]) -> Vec<u8> {
 }
 /// Refuses invalid versions, lengths, UTF-8, tags, checksums, truncation and trailing bytes.
 pub fn decode_replies(bytes: &[u8]) -> Result<Vec<Reply>, DecodeError> {
-    let end = bytes
-        .len()
-        .checked_sub(8)
-        .ok_or(DecodeError("truncated checksum"))?;
-    if u64::get(&mut Reader(&bytes[end..]))? != checksum(&bytes[..end]) {
+    let (body, want) = split_checksum(bytes)?;
+    if want != checksum(body) {
         return Err(DecodeError("checksum mismatch"));
     }
-    let mut r = Reader(&bytes[..end]);
+    let mut r = Reader(body);
     if r.take(4)? != MAGIC || u32::get(&mut r)? != VERSION {
         return Err(DecodeError("reply magic or version"));
     }

@@ -9,26 +9,41 @@ use std::{
 };
 
 pub fn now_ms() -> u64 {
-    SystemTime::UNIX_EPOCH
-        .elapsed()
-        .expect("clock after epoch")
-        .as_millis() as u64
+    let elapsed = SystemTime::UNIX_EPOCH.elapsed().expect("clock after epoch");
+    elapsed.as_millis() as u64
 }
+
+/// Keep the start time printed by `ps` independent of the caller's language and time zone.
+pub const PROCESS_START_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("TZ", "UTC0")];
 
 /// The process start identity distinguishes a reused process id from a live holder.
 pub fn process_identity(pid: u32) -> Result<Option<String>, String> {
+    ps_field(pid, "lstart=")
+}
+
+fn ps_field(pid: u32, field: &str) -> Result<Option<String>, String> {
     let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .args(["-p", &pid.to_string(), "-o", field])
+        .envs(PROCESS_START_ENV)
         .output()
         .map_err(|e| format!("cannot inspect lease holder: {e}; restore ps"))?;
-    let text = String::from_utf8(out.stdout)
-        .map_err(|e| e.to_string())?
-        .trim()
-        .to_string();
     if !out.status.success() && out.status.code() != Some(1) {
         return Err("cannot inspect lease holder; check ps".into());
     }
-    Ok((out.status.success() && !text.is_empty()).then_some(text))
+    let text = std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?;
+    let text = text.trim();
+    Ok((out.status.success() && !text.is_empty()).then(|| text.to_owned()))
+}
+
+// ps etime prints [[days-]hours:]minutes:seconds.
+fn elapsed_seconds(elapsed: &str) -> Result<u64, &'static str> {
+    let invalid = "cannot read the lease holder's elapsed time. Check ps -o etime";
+    let number = |s: &str| s.parse::<u32>().map(u64::from).map_err(|_| invalid);
+    let (days, clock) = elapsed.split_once('-').unwrap_or(("0", elapsed));
+    let (prefix, seconds) = clock.rsplit_once(':').ok_or(invalid)?;
+    let (hours, minutes) = prefix.split_once(':').unwrap_or(("0", prefix));
+    let hours = number(days)? * 24 + number(hours)?;
+    Ok((hours * 60 + number(minutes)?) * 60 + number(seconds)?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,11 +79,18 @@ struct Stored {
     #[serde(flatten)]
     lease: Lease,
     token: String,
+    #[serde(default)]
+    utc_start: bool,
 }
 impl Lease {
-    fn alive(&mut self) -> Result<(), String> {
-        self.alive = process_identity(self.holder.pid)?.as_ref() == Some(&self.holder.process);
-        Ok(())
+    // Older records lack the writer's time zone and language. Only a younger
+    // process can have reused the PID. Sample the lease age before starting ps.
+    fn legacy_holder_alive(&self) -> Result<bool, String> {
+        let age = now_ms().saturating_sub(self.taken_at_ms) / 1000;
+        let Some(elapsed) = ps_field(self.holder.pid, "etime=")? else {
+            return Ok(false);
+        };
+        Ok(elapsed_seconds(&elapsed)? >= age)
     }
     pub fn contention(&self) -> String {
         let wait = self.expires_at_ms.map_or("until released".into(), |t| {
@@ -114,10 +136,15 @@ impl Registry {
         serde_json::from_slice(&bytes)
             .map_err(|e| format!("{}: {e}; repair this lease", path.display()))
     }
-    fn read_live(path: &Path) -> Result<Stored, String> {
-        let mut record = Self::read(path)?;
-        record.lease.alive()?;
-        Ok(record)
+    fn read_live(path: &Path) -> Result<Lease, String> {
+        let record = Self::read(path)?;
+        let mut lease = record.lease;
+        lease.alive = if record.utc_start {
+            process_identity(lease.holder.pid)?.as_ref() == Some(&lease.holder.process)
+        } else {
+            lease.legacy_holder_alive()?
+        };
+        Ok(lease)
     }
     pub fn list(&self) -> Result<Vec<Lease>, String> {
         let _lock = self.lock().map_err(|e| e.to_string())?;
@@ -125,7 +152,7 @@ impl Registry {
         for entry in fs::read_dir(&self.0).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
             if path.extension().is_some_and(|e| e == "json") {
-                leases.push(Self::read_live(&path)?.lease);
+                leases.push(Self::read_live(&path)?);
             }
         }
         leases.sort_by(|a, b| a.resource.cmp(&b.resource));
@@ -141,7 +168,7 @@ impl Registry {
         let path = self.path(resource);
         let reclaimed = path.exists();
         if reclaimed {
-            let old = Self::read_live(&path)?.lease;
+            let old = Self::read_live(&path)?;
             if old.resource != resource {
                 return Err("lease key collision; use another resource name".into());
             }
@@ -158,13 +185,14 @@ impl Registry {
             expires_at_ms: ttl_ms.map(|t| taken_at_ms.saturating_add(t)),
             alive: true,
         };
-        let lease = Stored { lease, token };
+        let lease = Stored {
+            lease,
+            token,
+            utc_start: true,
+        };
         let next = path.with_extension("next");
-        fs::write(
-            &next,
-            serde_json::to_vec(&lease).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&lease).map_err(|e| e.to_string())?;
+        fs::write(&next, bytes).map_err(|e| e.to_string())?;
         fs::rename(next, path).map_err(|e| e.to_string())?;
         Ok(Claim {
             registry: self.clone(),
@@ -209,3 +237,7 @@ impl Drop for Claim {
         let _ = self.release();
     }
 }
+
+#[cfg(test)]
+#[path = "lease_tests.rs"]
+mod tests;

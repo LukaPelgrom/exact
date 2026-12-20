@@ -2,7 +2,7 @@
 use crate::ShaderKey;
 use crate::{
     DecodeError,
-    wire::{Wire, record, variants},
+    wire::{Wire, record, variants, wire_newtype},
 };
 use std::marker::PhantomData;
 
@@ -80,22 +80,7 @@ impl Scalar {
         f32::from_bits(self.0)
     }
 }
-impl Wire for Scalar {
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn schema() -> String {
-        u32::schema()
-    }
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.put(out);
-    }
-    fn get(r: &mut crate::wire::Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self(u32::get(r)?))
-    }
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn examples_for(_browser: bool) -> Vec<Self> {
-        vec![Self(0), Self(0x80000000), Self(0x7fc00001), Self::new(1.0)]
-    }
-}
+wire_newtype!(Scalar(u32), examples: vec![Self(0), Self(0x80000000), Self(0x7fc00001), Self::new(1.0)]);
 macro_rules! flags {
     ($name:ident { $($flag:ident = $value:expr),* }) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct $name(pub u32);
@@ -132,12 +117,10 @@ impl Format {
     }
     /// Texel dimensions `(width, height)` of one encoded block (`(1, 1)` for uncompressed formats).
     pub const fn block_size(&self) -> (u32, u32) {
+        use Format::*;
         match self {
-            Self::Astc4x4Unorm
-            | Self::Astc4x4UnormSrgb
-            | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaUnormSrgb => (4, 4),
-            Self::Astc8x8Unorm | Self::Astc8x8UnormSrgb => (8, 8),
+            Astc4x4Unorm | Astc4x4UnormSrgb | Bc7RgbaUnorm | Bc7RgbaUnormSrgb => (4, 4),
+            Astc8x8Unorm | Astc8x8UnormSrgb => (8, 8),
             _ => (1, 1),
         }
     }
@@ -153,12 +136,12 @@ impl Format {
         self.block_size().0 > 1
     }
     pub const fn required_capability(&self) -> Option<Capability> {
+        use Format::*;
         match self {
-            Self::Astc4x4Unorm
-            | Self::Astc4x4UnormSrgb
-            | Self::Astc8x8Unorm
-            | Self::Astc8x8UnormSrgb => Some(Capability::TextureCompressionAstc),
-            Self::Bc7RgbaUnorm | Self::Bc7RgbaUnormSrgb => Some(Capability::TextureCompressionBc),
+            Astc4x4Unorm | Astc4x4UnormSrgb | Astc8x8Unorm | Astc8x8UnormSrgb => {
+                Some(Capability::TextureCompressionAstc)
+            }
+            Bc7RgbaUnorm | Bc7RgbaUnormSrgb => Some(Capability::TextureCompressionBc),
             _ => None,
         }
     }
@@ -197,6 +180,14 @@ record!(Size {
     height: u32
 });
 impl Copy for Size {}
+impl Size {
+    pub(crate) fn mip(self, mip: u32) -> Self {
+        Self {
+            width: (self.width >> mip).max(1),
+            height: (self.height >> mip).max(1),
+        }
+    }
+}
 record!(ByteRange {
     offset: u32,
     length: u32
@@ -238,14 +229,8 @@ record!(ColorTarget { format:Format, blend:Option<BlendState>, write_mask:u32 })
 impl BlendState {
     /// Whether a factor reads the pass's blend constant.
     pub fn reads_constant(&self) -> bool {
-        [
-            self.color.src,
-            self.color.dst,
-            self.alpha.src,
-            self.alpha.dst,
-        ]
-        .iter()
-        .any(|f| matches!(f, BlendFactor::Constant | BlendFactor::OneMinusConstant))
+        let c = |f| matches!(f, BlendFactor::Constant | BlendFactor::OneMinusConstant);
+        c(self.color.src) || c(self.color.dst) || c(self.alpha.src) || c(self.alpha.dst)
     }
 }
 // The colour a blend factor `Constant` reads: each channel finite and in 0 to 1.
@@ -276,7 +261,7 @@ impl Default for StencilState {
             pass: StencilOp::Keep,
         };
         Self {
-            front: face.clone(),
+            front: face,
             back: face,
             read_mask: 0,
             write_mask: 0,
@@ -331,22 +316,7 @@ record!(CompletedImage { texture:Handle<Texture>, adapter:AdapterIdentity, forma
 /// Host-allocated surface identity, independent of device generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SurfaceId(pub u32);
-impl Wire for SurfaceId {
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn schema() -> String {
-        u32::schema()
-    }
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.put(out);
-    }
-    fn get(r: &mut crate::wire::Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self(u32::get(r)?))
-    }
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn examples_for(_browser: bool) -> Vec<Self> {
-        u32::examples_for(_browser).into_iter().map(Self).collect()
-    }
-}
+wire_newtype!(SurfaceId(u32));
 variants!(
     /// One answer for a committed picture, identified by its reply's submission and generation.
     /// `Presented { at }` gives the observed display time in nanoseconds. `PresentSkipped`
@@ -427,7 +397,8 @@ copies!(
     Stages,
     BindingKind,
     Store,
-    Capability
+    Capability,
+    StencilFace
 );
 
 impl Frame {

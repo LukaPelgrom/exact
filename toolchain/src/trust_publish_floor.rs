@@ -12,7 +12,7 @@ use crate::trust_publish::{
     TRUST_SUBDIR,
 };
 use crate::{io, refuse, Result};
-use exact_trust::{parse_root, parse_targets, ROOT_LIMIT, TARGETS_LIMIT, TIMESTAMP_LIMIT};
+use exact_trust::{parse_targets, ROOT_LIMIT, TARGETS_LIMIT, TIMESTAMP_LIMIT};
 use rustix::{
     fs::{openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
@@ -556,6 +556,7 @@ fn find_bound_targets_snapshot(
     cp: &OriginCheckpoint,
     ts: &exact_trust::TimestampMetadata,
 ) -> Result<Option<Vec<u8>>> {
+    // Both retained snapshots must verify, even if the first one binds the timestamp.
     for snap in [
         read_verified_ts_targets(trust_fd, root.version, root)?,
         read_verified_prev_targets(trust_fd, root.version, root)?,
@@ -1007,14 +1008,16 @@ pub(super) fn load_authenticated_origin_floor(
                 || crate::trust_publish::targets_binds_timestamp(prev, tb, &ts)
         })
     });
-    let prev_snapshot = match active_prev_snap {
-        Some(bytes) => Some(bytes),
+    let (prev_snapshot, prev_snap_verified_by_prev) = match active_prev_snap {
+        Some(bytes) => (Some(bytes), false),
         None if live_t.sequence < prev_cp.targets_seq
             || (live_ts_bytes.is_some() && !live_targets_binds_ts) =>
         {
-            read_verified_prev_targets(trust_fd, prev.version, prev)?
+            let snap = read_verified_prev_targets(trust_fd, prev.version, prev)?;
+            let ok = snap.is_some();
+            (snap, ok)
         }
-        None => None,
+        None => (None, false),
     };
     let ts_snapshot = match active_ts_snap {
         Some(bytes) => Some(bytes),
@@ -1024,9 +1027,9 @@ pub(super) fn load_authenticated_origin_floor(
         None => None,
     };
     let ts_binding_snap = ts_snapshot.as_deref().or_else(|| {
-        prev_snapshot
-            .as_deref()
-            .filter(|b| crate::trust_publish::verify_targets_against_root(b, prev))
+        prev_snapshot.as_deref().filter(|b| {
+            prev_snap_verified_by_prev || crate::trust_publish::verify_targets_against_root(b, prev)
+        })
     });
 
     // Live `targets.txt` MUST be authenticated under either `active_root`
@@ -1322,8 +1325,7 @@ pub fn origin_has_trust_metadata(origin_fd: &File) -> Result<bool> {
     let versions = list_origin_root_versions(&trust_fd)?;
     let has_targets = check_replaceable_regular_at(&trust_fd, TARGETS_FILE)?;
     let has_timestamp = check_replaceable_regular_at(&trust_fd, TIMESTAMP_FILE)?;
-    let has_artifacts = trust_dir_has_artifacts(&trust_fd)?;
-    Ok(!versions.is_empty() || has_targets || has_timestamp || has_artifacts)
+    Ok(!versions.is_empty() || has_targets || has_timestamp || trust_dir_has_artifacts(&trust_fd)?)
 }
 
 /// Ensures an origin with existing `trust/` metadata is not left stale,
@@ -1370,8 +1372,11 @@ pub fn require_origin_trust_matches_head_with_signer(
         TIMESTAMP_LIMIT as u64,
         "toolchain.trust-refused",
     )?;
-    let has_artifacts = trust_dir_has_artifacts(&trust_fd)?;
-    if versions.is_empty() && targets.is_none() && timestamp.is_none() && !has_artifacts {
+    if versions.is_empty()
+        && targets.is_none()
+        && timestamp.is_none()
+        && !trust_dir_has_artifacts(&trust_fd)?
+    {
         if signer_floor.is_some() {
             return Err(refuse("toolchain.trust-refused", fix));
         }
@@ -1395,12 +1400,11 @@ pub fn require_origin_trust_matches_head_with_signer(
     let Some(targets_bytes) = targets else {
         return Err(refuse("toolchain.trust-refused", fix));
     };
-    let (_, root_meta) =
-        parse_root(&root_bytes).map_err(|_| refuse("toolchain.trust-refused", fix))?;
+    let root_meta = &chain.active_root;
     let ts_for_policy = match root_meta.freshness {
         exact_trust::FreshnessPolicy::Automated { .. } => timestamp.as_deref(),
         exact_trust::FreshnessPolicy::SignedHead { .. } => {
-            if timestamp.is_some() || !scan_staged_timestamps(&trust_fd, &root_meta)?.is_empty() {
+            if timestamp.is_some() || !scan_staged_timestamps(&trust_fd, root_meta)?.is_empty() {
                 return Err(refuse("toolchain.trust-refused", fix));
             }
             None
@@ -1410,7 +1414,7 @@ pub fn require_origin_trust_matches_head_with_signer(
         .map_err(|_| refuse("toolchain.trust-refused", fix))?;
     let (_, targets_meta) =
         parse_targets(&targets_bytes).map_err(|_| refuse("toolchain.trust-refused", fix))?;
-    let Some(cp) = read_active_checkpoint(&trust_fd, &chain.active_root, chain.active_root_sha256)
+    let Some(cp) = read_active_checkpoint(&trust_fd, root_meta, chain.active_root_sha256)
         .map_err(|_| refuse("toolchain.trust-refused", fix))?
     else {
         return Err(refuse("toolchain.trust-refused", fix));
@@ -1435,7 +1439,7 @@ pub fn require_origin_trust_matches_head_with_signer(
     ) {
         validate_staged_timestamps_within_floor(
             &trust_fd,
-            &root_meta,
+            root_meta,
             Some((cp.targets_seq, cp.targets_sha256)),
             Some((cp.timestamp_seq_floor, cp.timestamp_sha256)),
             cp.time_floor,

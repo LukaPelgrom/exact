@@ -58,24 +58,20 @@ pub(crate) fn attach_pass_timestamps(
     }
 }
 
-pub(crate) fn resolve_timestamps(
+pub(crate) fn with_resolved_timestamps<R>(
     buffer: &ProtocolObject<dyn MTLCounterSampleBuffer>,
     sample_count: usize,
-) -> Option<Vec<u64>> {
+    f: impl FnOnce(Option<&[u8]>) -> R,
+) -> R {
     if sample_count == 0 || sample_count > buffer.sampleCount() {
-        return None;
+        return f(None);
     }
     let range = objc2_foundation::NSRange::new(0, sample_count);
     // SAFETY: `range` is bounded by `buffer.sampleCount()` and resolved only after GPU completion.
-    let data = unsafe { buffer.resolveCounterRange(range) }?;
-    let bytes = data.to_vec();
-    if bytes.len() != sample_count * 8 {
-        return None;
-    }
-    Some(
-        bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_ne_bytes(c.try_into().expect("8 bytes")))
-            .collect(),
-    )
+    let Some(data) = (unsafe { buffer.resolveCounterRange(range) }) else {
+        return f(None);
+    };
+    // SAFETY: `data` is immutable and owned across the synchronous callback `f`.
+    let bytes = unsafe { data.as_bytes_unchecked() };
+    f((bytes.len() == sample_count * 8).then_some(bytes))
 }

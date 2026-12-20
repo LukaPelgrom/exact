@@ -1,4 +1,4 @@
-use super::{bounds, color::Batch};
+use super::{bounds, color::Batch, ColorInk};
 use crate::tsf::viewport::Paragraph;
 use std::{
     cell::{Cell, RefCell},
@@ -44,71 +44,60 @@ struct Paint {
 }
 
 impl Paint {
-    unsafe fn draw(
-        &self,
-        at: Vector2,
-        run: &DWRITE_GLYPH_RUN,
-        brush: &ID2D1SolidColorBrush,
-        mode: DWRITE_MEASURING_MODE,
-    ) {
-        self.target.DrawGlyphRunWithColorSupport(
-            at,
-            run,
-            None,
-            brush,
-            None,
-            0,
-            mode,
-            D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT,
-        );
+    // A layout can outlive the device. Only the effect's color travels
+    // from its software brush to the current target.
+    unsafe fn with_ink(&self, effect: Ref<IUnknown>, draw: impl FnOnce()) -> Result<()> {
+        if let Some(effect) = effect.as_ref() {
+            let color = effect.cast::<ID2D1SolidColorBrush>()?.GetColor();
+            let previous = self.brush.GetColor();
+            self.brush.SetColor(&color);
+            draw();
+            self.brush.SetColor(&previous);
+        } else {
+            draw();
+        }
+        Ok(())
     }
 
-    unsafe fn plain(&self, at: Vector2, run: &DWRITE_GLYPH_RUN) {
-        self.draw(at, run, &self.brush, DWRITE_MEASURING_MODE_NATURAL);
+    unsafe fn draw(&self, at: Vector2, run: &DWRITE_GLYPH_RUN, mode: DWRITE_MEASURING_MODE) {
+        let snap = D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT;
+        self.target
+            .DrawGlyphRunWithColorSupport(at, run, None, &self.brush, None, 0, mode, snap);
     }
 
     unsafe fn flush(&self) -> Result<()> {
         self.batch
             .try_borrow_mut()
             .map_err(|_| E_UNEXPECTED)?
-            .flush(|at, run| self.plain(at, run));
+            .flush(|at, run| self.draw(at, run, DWRITE_MEASURING_MODE_NATURAL));
         Ok(())
     }
 }
 
-enum Output {
-    Paint(Paint),
-    Sample(RefCell<Sample>, f32),
-}
-
-impl Output {
-    // Translate the old baseline after DirectWrite snaps it.
-    fn baseline(&self, y: f32) -> f32 {
-        match self {
-            Self::Sample(_, shift) => y - shift,
-            Self::Paint(..) => y,
-        }
-    }
-}
-
-fn effect_brush(effect: Ref<IUnknown>) -> Result<Option<ID2D1SolidColorBrush>> {
-    effect.as_ref().map(|e| e.cast()).transpose()
-}
-
 #[implement(IDWriteTextRenderer)]
+#[derive(Default)]
 struct Visible {
-    output: Output,
-    colored: Cell<bool>,
+    paint: Option<Paint>,
+    sample: RefCell<Sample>,
+    // Translate the old baseline after DirectWrite snaps it.
+    shift: f32,
+    colors: Cell<usize>,
+    runs: Cell<usize>,
     incomplete: Cell<bool>,
     height: f32,
 }
 
-unsafe fn visit(row: &Paragraph, area: RECT, output: Output) -> Result<ComObject<Visible>> {
+unsafe fn visit(
+    row: &Paragraph,
+    area: RECT,
+    paint: Option<Paint>,
+    shift: f32,
+) -> Result<ComObject<Visible>> {
     let renderer = ComObject::new(Visible {
-        output,
+        paint,
+        shift,
         height: (area.bottom - area.top) as f32,
-        colored: Cell::default(),
-        incomplete: Cell::default(),
+        ..Default::default()
     });
     row.layout.Draw(
         None,
@@ -119,6 +108,9 @@ unsafe fn visit(row: &Paragraph, area: RECT, output: Output) -> Result<ComObject
     if renderer.incomplete.get() {
         return Err(E_UNEXPECTED.into());
     }
+    if let Some(paint) = &renderer.paint {
+        paint.flush()?;
+    }
     Ok(renderer)
 }
 
@@ -127,22 +119,16 @@ pub(super) unsafe fn draw(
     brush: &ID2D1SolidColorBrush,
     row: &Paragraph,
     area: RECT,
-) -> Result<bool> {
-    let renderer = visit(
-        row,
-        area,
-        Output::Paint(Paint {
-            target: target.cast()?,
-            brush: brush.clone(),
-            width: (area.right - area.left) as f32,
-            batch: RefCell::default(),
-            previous: Cell::default(),
-        }),
-    )?;
-    if let Output::Paint(paint) = &renderer.output {
-        paint.flush()?;
-    }
-    Ok(renderer.colored.get())
+) -> Result<ColorInk> {
+    let paint = Paint {
+        target: target.cast()?,
+        brush: brush.clone(),
+        width: (area.right - area.left) as f32,
+        batch: RefCell::default(),
+        previous: Cell::default(),
+    };
+    let drawn = visit(row, area, Some(paint), 0.)?;
+    Ok(bounds::color_ink(drawn.runs.get(), drawn.colors.get()))
 }
 
 pub(super) unsafe fn retain(
@@ -160,13 +146,8 @@ pub(super) unsafe fn retain(
         bottom: field.bottom - up.max(0),
         ..field
     };
-    let sample = |row, shift| {
-        let renderer = visit(row, overlap, Output::Sample(RefCell::default(), shift))?;
-        match &renderer.output {
-            Output::Sample(data, _) => Ok(data.take().runs),
-            _ => Err(windows_core::Error::from(E_UNEXPECTED)),
-        }
-    };
+    let sample =
+        |row, shift| -> Result<_> { Ok(visit(row, overlap, None, shift)?.sample.take().runs) };
     let areas = bounds::first_change(&sample(old, rise)?, &sample(new, 0.)?, field, up);
     if up != 0 && areas[0] != field {
         ScrollDC(dc, 0, -up, Some(&field), Some(&field), None, None)?;
@@ -174,7 +155,7 @@ pub(super) unsafe fn retain(
     Ok(areas)
 }
 
-// Both software surfaces use physical pixels and the identity transform.
+// Both painters use physical pixels and the identity transform.
 impl IDWritePixelSnapping_Impl for Visible_Impl {
     fn IsPixelSnappingDisabled(&self, _: *const c_void) -> Result<BOOL> {
         Ok(false.into())
@@ -215,109 +196,103 @@ impl IDWriteTextRenderer_Impl for Visible_Impl {
             if run.isSideways.as_bool() {
                 return Err(E_UNEXPECTED.into());
             }
-            let face: IDWriteFontFace2 = run.fontFace.as_ref().ok_or(E_UNEXPECTED)?.cast()?;
+            let base = run.fontFace.as_ref().ok_or(E_UNEXPECTED)?;
+            let face: IDWriteFontFace2 = base.cast()?;
             let mut metrics = DWRITE_FONT_METRICS1::default();
             face.GetMetrics(&mut metrics);
+            self.runs.set(self.runs.get() + 1);
+            let n = run.glyphCount as usize;
+            let size = run.fontEmSize;
+            let positioned = !run.glyphIndices.is_null() && !run.glyphAdvances.is_null();
+            let indices = || std::slice::from_raw_parts(run.glyphIndices, n);
+            let advances = || std::slice::from_raw_parts(run.glyphAdvances, n);
             let offsets = if run.glyphOffsets.is_null() {
                 &[]
             } else {
-                std::slice::from_raw_parts(run.glyphOffsets, run.glyphCount as usize)
+                std::slice::from_raw_parts(run.glyphOffsets, n)
             };
-            let y = self.output.baseline(y);
-            let Some(rows) = bounds::vertical(y, self.height, run.fontEmSize, &metrics, offsets)
-            else {
+            let y = y - self.shift;
+            let Some(rows) = bounds::vertical(y, self.height, size, &metrics, offsets) else {
                 self.incomplete.set(false);
                 return Ok(());
             };
             let origin = Vector2 { X: x, Y: y };
-            let span = || {
-                bounds::horizontal(
-                    x,
-                    run.fontEmSize,
-                    &metrics,
-                    std::slice::from_raw_parts(run.glyphAdvances, run.glyphCount as usize),
-                    offsets,
-                    run.bidiLevel % 2 != 0,
-                )
-            };
-            match &self.output {
-                Output::Paint(paint) => {
-                    if (x < 0. || x > paint.width) && !run.glyphAdvances.is_null() {
-                        let columns = span();
-                        if columns.end < 0. || columns.start > f64::from(paint.width) {
-                            self.incomplete.set(false);
-                            return Ok(());
-                        }
-                    }
-                    let colored = face.IsColorFont().as_bool();
-                    if colored {
-                        self.colored.set(true);
-                    }
-                    let effect = effect_brush(effect)?;
-                    let n = run.glyphCount as usize;
-                    let mut batch = paint.batch.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
-                    let draw = |at, glyphs: &DWRITE_GLYPH_RUN| paint.plain(at, glyphs);
-                    let plain = colored
-                        && mode == DWRITE_MEASURING_MODE_NATURAL
-                        && run.bidiLevel == 0
-                        && effect.is_none()
-                        && !run.glyphIndices.is_null()
-                        && !run.glyphAdvances.is_null()
-                        && offsets.iter().all(|o| *o == DWRITE_GLYPH_OFFSET::default());
-                    // Draw an isolated picture directly. Start copying only
-                    // when the preceding run was a candidate too.
-                    let queued = paint.previous.replace(plain)
-                        && plain
-                        && batch.push(
-                            run.fontFace.as_ref().ok_or(E_UNEXPECTED)?,
-                            origin,
-                            run.fontEmSize,
-                            std::slice::from_raw_parts(run.glyphIndices, n),
-                            std::slice::from_raw_parts(run.glyphAdvances, n),
-                            draw,
-                        );
-                    if !queued {
-                        batch.flush(draw);
-                        paint.draw(origin, run, effect.as_ref().unwrap_or(&paint.brush), mode);
+            let rtl = run.bidiLevel % 2 != 0;
+            let span = || bounds::horizontal(x, size, &metrics, advances(), offsets, rtl);
+            if let Some(paint) = &self.paint {
+                if (x < 0. || x > paint.width) && !run.glyphAdvances.is_null() {
+                    let columns = span();
+                    if columns.end < 0. || columns.start > f64::from(paint.width) {
+                        self.incomplete.set(false);
+                        return Ok(());
                     }
                 }
-                Output::Sample(data, _) => {
-                    let mut data = data.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
-                    let n = run.glyphCount as usize;
-                    if !bounds::can_sample(data.runs.len(), data.glyphs, n)
-                        || run.glyphIndices.is_null()
-                        || run.glyphAdvances.is_null()
-                    {
-                        return Err(E_UNEXPECTED.into());
-                    }
-                    let glyphs = (0..n)
-                        .map(|i| {
-                            (
-                                *run.glyphIndices.add(i),
-                                *run.glyphAdvances.add(i),
-                                offsets.get(i).copied().unwrap_or_default(),
-                            )
-                        })
-                        .collect();
-                    let saved = Run::Glyph {
-                        effect: effect.as_ref().cloned(),
-                        face: run.fontFace.as_ref().ok_or(E_UNEXPECTED)?.clone(),
-                        origin,
-                        size: run.fontEmSize,
-                        level: run.bidiLevel,
-                        mode,
-                        glyphs,
-                    };
-                    let span = span();
-                    let area = RECT {
-                        left: span.start.floor() as i32,
-                        right: span.end.ceil() as i32,
-                        top: rows.start,
-                        bottom: rows.end,
-                    };
-                    data.runs.push((saved, area));
-                    data.glyphs += n;
+                let colored = face.IsColorFont().as_bool();
+                if colored {
+                    self.colors.set(self.colors.get() + n);
                 }
+                let mut batch = paint.batch.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
+                let draw = |at, glyphs: &DWRITE_GLYPH_RUN| {
+                    paint.draw(at, glyphs, DWRITE_MEASURING_MODE_NATURAL)
+                };
+                let plain = colored
+                    && mode == DWRITE_MEASURING_MODE_NATURAL
+                    && run.bidiLevel == 0
+                    && effect.as_ref().is_none()
+                    && positioned
+                    && offsets.iter().all(|o| *o == DWRITE_GLYPH_OFFSET::default());
+                // Only query the glyphs when the font box reaches the
+                // strip by at most the two-pixel rasterization margin.
+                if plain
+                    && rows.len() <= 2
+                    && paint.target.GetPaintFeatureLevel() == DWRITE_PAINT_FEATURE_LEVEL_COLR_V1
+                    && batch
+                        .clipped(&face, y, self.height, size, indices())
+                        .unwrap_or(false)
+                {
+                    self.incomplete.set(false);
+                    return Ok(());
+                }
+                // Draw an isolated picture directly. Start copying only
+                // when the preceding run was a candidate too.
+                let queued = paint.previous.replace(plain)
+                    && plain
+                    && batch.push(base, origin, size, indices(), advances(), draw);
+                if !queued {
+                    batch.flush(draw);
+                    paint.with_ink(effect, || paint.draw(origin, run, mode))?;
+                }
+            } else {
+                let mut data = self.sample.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
+                if !positioned || !bounds::can_sample(data.runs.len(), data.glyphs, n) {
+                    return Err(E_UNEXPECTED.into());
+                }
+                let glyphs = indices()
+                    .iter()
+                    .zip(advances())
+                    .enumerate()
+                    .map(|(i, (&id, &step))| {
+                        (id, step, offsets.get(i).copied().unwrap_or_default())
+                    })
+                    .collect();
+                let saved = Run::Glyph {
+                    effect: effect.as_ref().cloned(),
+                    face: base.clone(),
+                    origin,
+                    size,
+                    level: run.bidiLevel,
+                    mode,
+                    glyphs,
+                };
+                let span = span();
+                let area = RECT {
+                    left: span.start.floor() as i32,
+                    right: span.end.ceil() as i32,
+                    top: rows.start,
+                    bottom: rows.end,
+                };
+                data.runs.push((saved, area));
+                data.glyphs += n;
             }
         }
         self.incomplete.set(false);
@@ -352,36 +327,32 @@ impl IDWriteTextRenderer_Impl for Visible_Impl {
             return Err(E_UNEXPECTED.into());
         }
         // DirectWrite supplies the left edge even for right-to-left text.
-        let top = self.output.baseline(y) + strike.offset;
+        // Match the software and hardware edges at fractional scale.
+        let top = (y - self.shift + strike.offset).round();
         let rect = Common::D2D_RECT_F {
-            left: x,
-            right: x + strike.width,
+            left: x.round(),
+            right: (x + strike.width).round(),
             top,
-            bottom: top + strike.thickness,
+            bottom: top + strike.thickness.round().max(1.),
         };
-        match &self.output {
-            Output::Paint(paint) => unsafe {
-                let effect = effect_brush(effect)?;
+        if let Some(paint) = &self.paint {
+            unsafe {
                 paint.flush()?;
-                paint
-                    .target
-                    .FillRectangle(&rect, effect.as_ref().unwrap_or(&paint.brush));
-            },
-            Output::Sample(data, _) if rect.bottom >= -2. && rect.top <= self.height + 2. => {
-                let mut data = data.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
-                if !bounds::can_sample(data.runs.len(), data.glyphs, 0) {
-                    return Err(E_UNEXPECTED.into());
-                }
-                let area = RECT {
-                    left: (x - 2.).floor() as i32,
-                    top: (rect.top - 2.).floor().max(0.) as i32,
-                    right: (rect.right + 2.).ceil() as i32,
-                    bottom: (rect.bottom + 2.).ceil().min(self.height) as i32,
-                };
-                data.runs
-                    .push((Run::Strike(rect, effect.as_ref().cloned()), area));
+                paint.with_ink(effect, || paint.target.FillRectangle(&rect, &paint.brush))?;
             }
-            Output::Sample(..) => {}
+        } else if rect.bottom >= -2. && rect.top <= self.height + 2. {
+            let mut data = self.sample.try_borrow_mut().map_err(|_| E_UNEXPECTED)?;
+            if !bounds::can_sample(data.runs.len(), data.glyphs, 0) {
+                return Err(E_UNEXPECTED.into());
+            }
+            let area = RECT {
+                left: (x - 2.).floor() as i32,
+                top: (rect.top - 2.).floor().max(0.) as i32,
+                right: (rect.right + 2.).ceil() as i32,
+                bottom: (rect.bottom + 2.).ceil().min(self.height) as i32,
+            };
+            data.runs
+                .push((Run::Strike(rect, effect.as_ref().cloned()), area));
         }
         self.incomplete.set(false);
         Ok(())

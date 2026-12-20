@@ -15,10 +15,10 @@ func resetPooledLayerScope(_ layer: CALayer) {
 extension SceneBox {
   // A sheet can finish applying its appearance after its controller repaints.
   func refreshScopedPaint(after previous: UITraitCollection?) {
-    let scheme = traitCollection.userInterfaceStyle
     let id = UInt32(truncatingIfNeeded: tag)
-    guard previous?.userInterfaceStyle != scheme, let host,
-      let layer = host.layers[id] as? ScopedPaintLayer, layer.traitOwner === self
+    guard previous?.userInterfaceStyle != traitCollection.userInterfaceStyle, let host,
+      host.views[id] === self, let layer = host.layers[id] as? ScopedPaintLayer,
+      layer.traitOwner === self
     else { return }
     host.refreshScopedPaint(id, layer, for: self)
   }
@@ -129,10 +129,18 @@ extension SessionView {
     // UIKit resolves dynamic colours on views. A CALayer stores resolved CGColors.
     for id in snapshot.subtree(appearanceChanges) {
       worked("scope-visit", id)
-      guard let layer = layers[id] as? ScopedPaintLayer else { continue }
+      if let view = views[id] { refreshGradient(view) }
+      guard let layer = layers[id] as? ScopedPaintLayer, layer.traitOwner != nil else {
+        refreshScopedShadow(self, id)
+        continue
+      }
       let owner = views[id] ?? placement(id)?.0 ?? self
       if #available(iOS 17, *) { owner.updateTraitsIfNeeded() }
       refreshScopedPaint(id, layer, for: owner)
     }
+    refreshScopedHatches(self, ids)
   }
 }
+
+@inline(__always) private func refreshScopedShadow<T: UIView>(_: T, _: UInt32) {}
+@inline(__always) private func refreshScopedHatches<T: UIView>(_: T, _: Set<UInt32>) {}

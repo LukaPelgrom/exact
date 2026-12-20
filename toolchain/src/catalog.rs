@@ -31,7 +31,8 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
     path::Path,
 };
 #[cfg(unix)]
@@ -79,7 +80,12 @@ pub struct VerifiedCatalog {
 
 impl VerifiedCatalog {
     pub fn text(&self) -> String {
-        let mut out = format!(
+        fn short(s: &str) -> &str {
+            s.char_indices().nth(12).map_or(s, |(i, _)| &s[..i])
+        }
+        let mut out = String::with_capacity(128 + self.releases.len() * 64);
+        let _ = write!(
+            out,
             "Verified {} release(s) for {}/{} ({}) at sequence {} (pages={}, more={}):",
             self.releases.len(),
             self.domain,
@@ -91,16 +97,15 @@ impl VerifiedCatalog {
         );
         for row in &self.releases {
             let ver = row.version.as_deref().unwrap_or("-");
-            let commit_short: String = row.commit.chars().take(12).collect();
-            let core_short: String = row.core_sha256.chars().take(12).collect();
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "\n  #{} {} {} {} core=sha256:{}",
                 row.sequence,
                 row.status.as_str(),
-                commit_short,
+                short(&row.commit),
                 ver,
-                core_short,
-            ));
+                short(&row.core_sha256),
+            );
         }
         out
     }
@@ -144,17 +149,17 @@ pub fn derive_rows(
     mut record_of: impl FnMut(&ReleaseHead) -> Result<Vec<u8>>,
 ) -> Result<Vec<CatalogReleasePin>> {
     let mut rows = Vec::with_capacity(heads.len());
-    let mut statuses = vec![CatalogReleaseStatus::Active; heads.len()];
-    for j in 0..heads.len() {
-        let commit = &heads[j].commit;
-        if let Some(k) = (0..j).rev().find(|&i| &heads[i].commit == commit) {
-            for s in (k + 1)..j {
-                if &heads[s].commit != commit {
-                    statuses[s] = CatalogReleaseStatus::Withdrawn;
-                }
-            }
+    // Each pair of consecutive occurrences withdraws the open interval between
+    // them. Keep its end so overlapping intervals never rescan earlier rows.
+    let mut next = vec![0; heads.len()];
+    let mut last_seen = HashMap::with_capacity(heads.len());
+    for (i, head) in heads.iter().enumerate() {
+        if let Some(previous) = last_seen.insert(head.commit.as_str(), i) {
+            next[previous] = i;
         }
     }
+    drop(last_seen);
+    let mut withdrawn_until = 0;
     for (idx, head) in heads.iter().enumerate() {
         let expected_seq = idx as u64 + 1;
         if head.sequence != expected_seq {
@@ -201,12 +206,17 @@ pub fn derive_rows(
             signed_at: head.signed_at,
             commit: head.commit.clone(),
             version: parsed.version().map(str::to_owned),
-            status: statuses[idx],
+            status: if idx < withdrawn_until {
+                CatalogReleaseStatus::Withdrawn
+            } else {
+                CatalogReleaseStatus::Active
+            },
             record_sha256: head.record_sha256.clone(),
             core_sha256: head.core_sha256.clone(),
             core_bytes: parsed.core_bytes(),
             parts,
         });
+        withdrawn_until = withdrawn_until.max(next[idx]);
     }
     Ok(rows)
 }
@@ -402,10 +412,10 @@ pub fn verify_catalog(
     }
     let newest = page.rows.last().expect("parse_payload requires a row");
     if newest.commit != targets.commit
-        || newest.record_sha256 != signature_hex(&targets.manifest_sha256)
+        || crate::release::decode::<32>(&newest.record_sha256) != Some(targets.manifest_sha256)
         || targets
             .core_sha256
-            .is_some_and(|digest| newest.core_sha256 != signature_hex(&digest))
+            .is_some_and(|digest| crate::release::decode::<32>(&newest.core_sha256) != Some(digest))
     {
         return Err(refuse(
             "toolchain.trust-refused",
@@ -752,17 +762,17 @@ fn verify_role_signatures(
             "too many signatures on catalog",
         ));
     }
-    let mut valid_keys = BTreeSet::new();
+    let mut valid_keys: BTreeSet<&str> = BTreeSet::new();
     for sig in signatures {
         if let Some(key) = role.keys.iter().find(|k| k.key_id == sig.key_id) {
-            if valid_keys.contains(&sig.key_id) {
+            if valid_keys.contains(sig.key_id.as_str()) {
                 return Err(refuse(
                     "toolchain.trust-invalid",
                     "duplicate signature key id on catalog",
                 ));
             }
             if verifier.verify(&key.public_key, payload, &sig.signature) {
-                valid_keys.insert(sig.key_id.clone());
+                valid_keys.insert(sig.key_id.as_str());
             }
         }
     }
@@ -818,9 +828,15 @@ fn format_head_payload(
     prev_page_sha256: Option<&str>,
     rows: &[CatalogReleasePin],
 ) -> Result<String> {
-    let mut out = format!(
-        "{CATALOG_DOMAIN}\ndomain {domain}\nchannel {channel}\ntarget {target}\nhead_sequence {head_sequence}\nhead_targets_sha256 {}\nissued_at {issued_at}\nexpires_at {expires_at}\nprev_page_sha256 {}",
-        signature_hex(head_targets_sha256),
+    let mut out = String::with_capacity(256 + rows.len() * 256);
+    let _ = write!(
+        out,
+        "{CATALOG_DOMAIN}\ndomain {domain}\nchannel {channel}\ntarget {target}\nhead_sequence {head_sequence}\nhead_targets_sha256 "
+    );
+    crate::release::write_hex(&mut out, head_targets_sha256);
+    let _ = write!(
+        out,
+        "\nissued_at {issued_at}\nexpires_at {expires_at}\nprev_page_sha256 {}",
         prev_page_sha256.unwrap_or("none"),
     );
     append_rows(&mut out, rows)?;
@@ -839,7 +855,9 @@ fn format_history_payload(
     prev_page_sha256: Option<&str>,
     rows: &[CatalogReleasePin],
 ) -> Result<String> {
-    let mut out = format!(
+    let mut out = String::with_capacity(256 + rows.len() * 256);
+    let _ = write!(
+        out,
         "{CATALOG_PAGE_DOMAIN}\ndomain {domain}\nchannel {channel}\ntarget {target}\nmin_sequence {min_sequence}\nmax_sequence {max_sequence}\nissued_at {issued_at}\nexpires_at {expires_at}\nprev_page_sha256 {}",
         prev_page_sha256.unwrap_or("none"),
     );
@@ -856,17 +874,9 @@ fn append_rows(out: &mut String, rows: &[CatalogReleasePin]) -> Result<()> {
                 format!("invalid version label `{ver}`"),
             ));
         }
-        let parts = if row.parts.is_empty() {
-            "-".to_string()
-        } else {
-            row.parts
-                .iter()
-                .map(|(name, pin)| format!("{name}={}:{}", pin.sha256, pin.archive_bytes))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        out.push_str(&format!(
-            "\nrow {} {} {} {} {} {} {} {} {}",
+        let _ = write!(
+            out,
+            "\nrow {} {} {} {} {} {} {} {} ",
             row.sequence,
             row.signed_at,
             row.commit,
@@ -875,8 +885,17 @@ fn append_rows(out: &mut String, rows: &[CatalogReleasePin]) -> Result<()> {
             row.record_sha256,
             row.core_sha256,
             row.core_bytes,
-            parts
-        ));
+        );
+        if row.parts.is_empty() {
+            out.push('-');
+        } else {
+            for (i, (name, pin)) in row.parts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{name}={}:{}", pin.sha256, pin.archive_bytes);
+            }
+        }
     }
     Ok(())
 }
@@ -896,20 +915,8 @@ fn parse_u64_strict(raw: &str, label: &str) -> Result<u64> {
 }
 
 fn decode_sha256(raw: &str, label: &str) -> Result<[u8; 32]> {
-    if !hex(raw, 64) {
-        return Err(refuse(
-            "toolchain.trust-invalid",
-            format!("invalid {label}"),
-        ));
-    }
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(raw.as_bytes().chunks_exact(2)) {
-        let s = std::str::from_utf8(pair)
-            .map_err(|_| refuse("toolchain.trust-invalid", format!("invalid {label}")))?;
-        *byte = u8::from_str_radix(s, 16)
-            .map_err(|_| refuse("toolchain.trust-invalid", format!("invalid {label}")))?;
-    }
-    Ok(out)
+    crate::release::decode::<32>(raw)
+        .ok_or_else(|| refuse("toolchain.trust-invalid", format!("invalid {label}")))
 }
 
 fn parse_payload(text: &str, is_head: bool) -> Result<CatalogPage> {
@@ -929,7 +936,7 @@ fn parse_payload(text: &str, is_head: bool) -> Result<CatalogPage> {
         ));
     }
 
-    let next_kv = |lines: &mut std::str::Lines<'_>, key: &str| -> Result<String> {
+    fn next_kv<'a>(lines: &mut std::str::Lines<'a>, key: &str) -> Result<&'a str> {
         let line = lines
             .next()
             .ok_or_else(|| refuse("toolchain.trust-invalid", format!("missing `{key}` header")))?;
@@ -945,31 +952,31 @@ fn parse_payload(text: &str, is_head: bool) -> Result<CatalogPage> {
                 format!("invalid `{key}` header"),
             ));
         }
-        Ok(v.to_string())
-    };
+        Ok(v)
+    }
 
-    let domain = next_kv(&mut lines, "domain")?;
-    let channel = next_kv(&mut lines, "channel")?;
-    let target = next_kv(&mut lines, "target")?;
+    let domain = next_kv(&mut lines, "domain")?.to_owned();
+    let channel = next_kv(&mut lines, "channel")?.to_owned();
+    let target = next_kv(&mut lines, "target")?.to_owned();
     let (head_sequence, head_targets_sha256, declared_min, declared_max) = if is_head {
-        let seq = parse_u64_strict(&next_kv(&mut lines, "head_sequence")?, "head_sequence")?;
+        let seq = parse_u64_strict(next_kv(&mut lines, "head_sequence")?, "head_sequence")?;
         let sha = decode_sha256(
-            &next_kv(&mut lines, "head_targets_sha256")?,
+            next_kv(&mut lines, "head_targets_sha256")?,
             "head_targets_sha256",
         )?;
         (Some(seq), Some(sha), None, None)
     } else {
-        let min_s = parse_u64_strict(&next_kv(&mut lines, "min_sequence")?, "min_sequence")?;
-        let max_s = parse_u64_strict(&next_kv(&mut lines, "max_sequence")?, "max_sequence")?;
+        let min_s = parse_u64_strict(next_kv(&mut lines, "min_sequence")?, "min_sequence")?;
+        let max_s = parse_u64_strict(next_kv(&mut lines, "max_sequence")?, "max_sequence")?;
         (None, None, Some(min_s), Some(max_s))
     };
-    let issued_at = parse_u64_strict(&next_kv(&mut lines, "issued_at")?, "issued_at")?;
-    let expires_at = parse_u64_strict(&next_kv(&mut lines, "expires_at")?, "expires_at")?;
+    let issued_at = parse_u64_strict(next_kv(&mut lines, "issued_at")?, "issued_at")?;
+    let expires_at = parse_u64_strict(next_kv(&mut lines, "expires_at")?, "expires_at")?;
     let prev_raw = next_kv(&mut lines, "prev_page_sha256")?;
     let prev_page_sha256 = if prev_raw == "none" {
         None
-    } else if hex(&prev_raw, 64) {
-        Some(prev_raw)
+    } else if hex(prev_raw, 64) {
+        Some(prev_raw.to_owned())
     } else {
         return Err(refuse(
             "toolchain.trust-invalid",
@@ -977,12 +984,16 @@ fn parse_payload(text: &str, is_head: bool) -> Result<CatalogPage> {
         ));
     };
 
-    let mut rows: Vec<CatalogReleasePin> = Vec::new();
+    let mut rows: Vec<CatalogReleasePin> =
+        Vec::with_capacity((text.len() / 220).clamp(1, ROWS_PER_PAGE));
     for line in lines {
-        let cols: Vec<&str> = line.split(' ').collect();
-        if cols.len() != 10 || cols[0] != "row" {
+        let mut it = line.split(' ');
+        let raw_cols: [Option<&str>; 10] = std::array::from_fn(|_| it.next());
+        if it.next().is_some() || raw_cols[0] != Some("row") || raw_cols.iter().any(Option::is_none)
+        {
             return Err(refuse("toolchain.trust-invalid", "malformed catalog row"));
         }
+        let cols = raw_cols.map(Option::unwrap);
         if rows.len() >= ROWS_PER_PAGE {
             return Err(refuse(
                 "toolchain.trust-invalid",

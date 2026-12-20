@@ -438,50 +438,28 @@ where
     /// derive symmetric fallback segments so no host ever produces a zero-width column.
     pub fn set_fold_geometry(&mut self, dual_screen: bool, hinge_x: u32, hinge_w: u32) {
         let mut next = self.viewport_sample();
-        let vp_w = next.width;
-        let vp_h = next.height;
-        next.fold = if dual_screen {
-            let hx = hinge_x as f32;
-            let hw = hinge_w as f32;
-            if hinge_w > 0 && hinge_x > 0 && hx + hw < vp_w {
-                let left = exact_engine_api::SegmentRect::new(0.0, 0.0, hx, vp_h);
-                let right_x = hx + hw;
-                let right = exact_engine_api::SegmentRect::new(right_x, 0.0, vp_w - right_x, vp_h);
-                exact_engine_api::ViewportFold {
-                    posture: 1,
-                    cols: 2,
-                    rows: 1,
-                    separating: true,
-                    hinge_x: hx,
-                    hinge_w: hw,
-                    hinge_y: 0.0,
-                    hinge_h: 0.0,
-                    segment_count: 2,
-                    segments: [left, right, Default::default(), Default::default()],
-                }
+        let mut fold = exact_engine_api::ViewportFold::continuous();
+        if dual_screen {
+            let x = hinge_x as f32;
+            let width = hinge_w as f32;
+            let (left, right) = if hinge_w > 0 && hinge_x > 0 && x + width < next.width {
+                fold.separating = true;
+                fold.hinge_x = x;
+                fold.hinge_w = width;
+                (x, x + width)
             } else {
-                // Degenerate `(true, 0, 0)` or out-of-range vertical hinge: still dual-screen
-                // for `split.is_open` (`cols = 2`) with `separating = false` so route split
-                // projection normalizes to `hinge: None` (authored split widths, never 0-px col).
-                let half = (vp_w * 0.5).max(0.0);
-                let left = exact_engine_api::SegmentRect::new(0.0, 0.0, half, vp_h);
-                let right = exact_engine_api::SegmentRect::new(half, 0.0, vp_w - half, vp_h);
-                exact_engine_api::ViewportFold {
-                    posture: 1,
-                    cols: 2,
-                    rows: 1,
-                    separating: false,
-                    hinge_x: 0.0,
-                    hinge_w: 0.0,
-                    hinge_y: 0.0,
-                    hinge_h: 0.0,
-                    segment_count: 2,
-                    segments: [left, right, Default::default(), Default::default()],
-                }
-            }
-        } else {
-            exact_engine_api::ViewportFold::continuous()
-        };
+                // Without a usable hinge, split stays open with authored column widths.
+                let half = (next.width * 0.5).max(0.0);
+                (half, half)
+            };
+            fold.posture = 1;
+            fold.cols = 2;
+            fold.segment_count = 2;
+            fold.segments[0] = exact_engine_api::SegmentRect::new(0.0, 0.0, left, next.height);
+            fold.segments[1] =
+                exact_engine_api::SegmentRect::new(right, 0.0, next.width - right, next.height);
+        }
+        next.fold = fold;
         let _ = self.resize_with_sample(next);
     }
 
@@ -540,7 +518,7 @@ where
     }
 
     /// Bind the launch name before the root can read its page or start tasks.
-    #[cfg(exact_host_appkit)]
+    #[cfg(any(exact_host_appkit, not(exact_core_product)))]
     pub fn set_window_name(&mut self, name: String) {
         debug_assert!(self.session.is_none());
         self.host
@@ -604,6 +582,28 @@ where
         }
     }
 
+    // A window can cross the fence before collection, behind an older
+    // publication or while the host applies this one. Keep other commands.
+    pub(super) fn discard_android_urls(
+        session: Option<&mut exact_core_plan::Session<DATA, SELECT>>,
+        window: &mut crate::WindowState,
+    ) {
+        fn kept<Id, Target>(command: &crate::HostCommand<Id, Target>) -> bool {
+            !matches!(command, crate::HostCommand::OpenUrl(_))
+        }
+        if const { !exact_core_plan::ANDROID_URL_BRIDGE } {
+            return;
+        }
+        if let Some(session) = session {
+            session.drain_command_overloads(|name, n| name == "openURL" && n == 1);
+        }
+        window.pending_host_commands.retain(kept);
+        window.resolved_host_commands.retain(kept);
+        if let Some((_, commands)) = &mut window.in_flight_host_commands {
+            commands.retain(kept);
+        }
+    }
+
     pub(crate) fn broadcast_auth_fence_if_attached(&mut self) {
         if let Some(app) = &self.window.app {
             let next = app.broadcast_fence(self.view.scene.session(), self.url.clone());
@@ -626,6 +626,7 @@ where
             return false;
         }
         self.window.seen_auth_epoch = epoch;
+        Self::discard_android_urls(self.session.as_mut(), &mut self.window);
         // Drop all pre-fence queued inputs and rotate async reply authority (`P14`).
         // `self.view.generation` stays bound to `self.view.scene`'s immutable consumer generation;
         // `apply_local_fence_reset` mints disjoint VisitIds and fresh mounted node ids.
@@ -660,6 +661,12 @@ where
     /// Last `ExactApp.auth_epoch` observed by this window (`0` when single-window or before any fence).
     pub fn seen_auth_epoch(&self) -> u64 {
         self.window.seen_auth_epoch
+    }
+
+    /// A reset is local unless the app broadcasts an authentication fence.
+    #[cfg(all(not(exact_core_no_std), any(exact_data_actor, not(exact_core_product))))]
+    pub fn navigation_epoch(&self) -> u64 {
+        self.window.navigation_epoch + self.window.app.as_ref().map_or(0, |app| app.auth_epoch())
     }
 
     /// Export a fenced per-window [`NavSnapshot`] for OS window state restoration (`LLP 1212.000` D4).

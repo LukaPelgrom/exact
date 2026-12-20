@@ -155,6 +155,43 @@ fn plan_uses_colour_roles_matches_literal_admission_for_computed_borders() {
 }
 
 #[test]
+fn ios_hr_resolves_the_separator_and_preserves_authored_colours() {
+    use exact_core_plan::{boot_selected, AdmissionHost, StyleColumn};
+
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column:
+      hr
+      hr color="-exact-system-red"
+      hr color="-exact-system-red" border-color="light-dark(#112233, #445566)"
+"#,
+    )
+    .unwrap();
+    exact_core_link::admit_ios(&plan, false).unwrap();
+    let links = exact_core_link::dynamic_images(StyleColumn::Ios);
+    let report = links
+        .admit_on(AdmissionHost::UIKit, &plan, |_, _| {})
+        .unwrap();
+    assert!(report.missing.is_empty(), "{:?}", report.missing);
+
+    let session = boot_selected(&plan, 1, Default::default(), "/", 0., links).unwrap();
+    for (index, pair) in [(1, (0x3c3c431f, 0x54545880)), (2, (0xff383cff, 0xff4245ff))] {
+        let row = session.reader().node_at(index).unwrap();
+        let border = session
+            .core()
+            .computed_style(row.id)
+            .unwrap()
+            .border_paint();
+        assert_eq!(border.roles, 0);
+        assert_eq!(border.colours[0], pair);
+    }
+    let row = session.reader().node_at(3).unwrap();
+    let paint = session.style_reader().paint(3, &row, [100., 1.]).unwrap();
+    assert_eq!(paint.borders[0], Some([0x112233ff, 0x445566ff]));
+}
+
+#[test]
 fn uikit_release_links_open_brand_colours_and_refuses_fields_without_a_reader() {
     let plain = r##"component App:
   state ink = "#146428"
@@ -274,6 +311,69 @@ fn pressed_background_accepts_transparent_and_opaque_colors() {
     assert_eq!(parse("not-a-color"), None);
 }
 
+/// A literal link flattens a role to its pair. A role the platform draws in the accent keeps
+/// that identity in its operand, and the same pair written as a literal does not.
+#[test]
+fn uikit_links_keep_the_accent_of_a_role_and_never_of_its_literal_pair() {
+    let emit = |paint: &str| {
+        let source = format!("component App:\n  view:\n    column:\n      dialog id=\"sheet\":\n        text \"Details\"\n      view width=80 height=40 {paint}\n");
+        let plan = contract::compile(&source).unwrap();
+        let mac = exact_core_link::emit_appkit(&plan, false, false, true, true).unwrap();
+        assert!(!mac.contains("PaintOp::accent_"), "{mac}");
+        exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap()
+    };
+    let border = r#"border-width=2 border-style="solid""#;
+    let pair = "[8978431, 9568255]";
+    let role = emit(&format!(
+        r#"background-color="AccentColor" {border} border-color="AccentColor""#
+    ));
+    assert!(
+        role.contains(&format!("PaintOp::accent_background({pair})")),
+        "{role}"
+    );
+    for side in 0..4 {
+        assert!(
+            role.contains(&format!("PaintOp::accent_border({side}, {pair})")),
+            "{role}"
+        );
+    }
+    let literal = emit(&format!(
+        r##"background-color="light-dark(#0088ff, #0091ff)" {border} border-color="light-dark(#0088ff, #0091ff)""##
+    ));
+    assert!(
+        literal.contains(&format!("PaintOp::background({pair})")),
+        "{literal}"
+    );
+    assert!(
+        literal.contains(&format!("PaintOp::border(0, {pair})")),
+        "{literal}"
+    );
+    assert!(!literal.contains("PaintOp::accent_"), "{literal}");
+    // A role outside the accent stays a plain pair on a literal link.
+    let canvas = emit(r#"background-color="Canvas""#);
+    assert!(canvas.contains("PaintOp::background("), "{canvas}");
+    assert!(!canvas.contains("PaintOp::accent_"), "{canvas}");
+    for (plan, expected) in [
+        (r#"background-color="AccentColor""#, true),
+        (
+            r#"border-left-color=(w > 20 ? "red" : "AccentColor")"#,
+            true,
+        ),
+        (r##"background-color="#0088ff""##, false),
+    ] {
+        let source =
+            format!("component App:\n  state w = 80\n  view:\n    column:\n      dialog id=\"sheet\":\n        text \"Details\"\n      view width=w height=40 {plan}\n");
+        let plan = contract::compile(&source).unwrap();
+        let links = exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap();
+        assert_eq!(links.contains("PaintOp::accent_"), expected, "{source}");
+        assert_eq!(
+            exact_core_link::plan_paints_accent(&plan),
+            expected,
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn only_open_colours_link_the_srgb_parser() {
     for (declaration, srgb) in [
@@ -291,7 +391,10 @@ fn only_open_colours_link_the_srgb_parser() {
     w = width
     ink = next
   view:
-    view width=w {declaration}
+    column:
+      dialog id="sheet":
+        text "Details"
+      view width=w {declaration}
 "##
         ))
         .unwrap();
@@ -300,6 +403,9 @@ fn only_open_colours_link_the_srgb_parser() {
             links.contains(&format!("parse_scalar_open_with::<{srgb}>")),
             "{declaration}"
         );
+        let ios = exact_core_link::emit_uikit(&plan, false, false, true, false).unwrap();
+        assert!(!ios.contains("PaintOp::accent_"), "{declaration}");
+        assert!(!exact_core_link::plan_paints_accent(&plan), "{declaration}");
     }
 }
 
@@ -479,5 +585,107 @@ fn open_srgb_matches_literal_css_and_refuses_malformed_values() {
             );
         }
         assert_eq!(parse_scalar_open(&plan, &binding, &Value::Number(0.)), None);
+    }
+}
+
+#[test]
+fn appkit_links_open_placeholder_colour_without_other_paint() {
+    let plan = contract::compile(
+        r##"component App
+  state ink = "#146428"
+  action change(next: string)
+    ink = next
+  view
+    input aria-label="Name"
+      ::placeholder
+        color=(ink)
+"##,
+    )
+    .unwrap();
+    let links = exact_core_link::emit_appkit(&plan, false, false, true, true).unwrap();
+    assert!(links.contains("dynamic_bound_with"));
+    assert!(links.contains("parse_scalar_open_with::<false>"));
+
+    use exact_core_plan::{parse_scalar_open_with, Declaration};
+    use exact_plan::{BindingKind, Value};
+    let binding = plan
+        .bindings
+        .iter()
+        .find(|b| {
+            b.kind == BindingKind::Style
+                && b.id == exact_kernel_style::StyleId::PlaceholderColor as u16
+        })
+        .unwrap();
+    let parse = |s| parse_scalar_open_with::<false>(&plan, &binding, &Value::str(s));
+    assert_eq!(
+        parse("light-dark(#146428, #ac3085)"),
+        Some(Declaration::PlaceholderColour([0x146428ff, 0xac3085ff]))
+    );
+    assert_eq!(parse("unset"), Some(Declaration::Clear));
+    assert_eq!(parse("not-a-colour"), None);
+}
+
+#[test]
+fn appkit_open_paints_match_the_linked_values() {
+    use exact_kernel_style::StyleId;
+    use exact_plan::{BindingKind, Value};
+    for (id, node, alternatives) in [
+        (
+            StyleId::CaretColor,
+            r#"input aria-label="Name" caret-color=v"#,
+            ["auto", "#123456"],
+        ),
+        (
+            StyleId::ColorScheme,
+            "view color-scheme=v",
+            ["dark", "normal"],
+        ),
+        (
+            StyleId::Fill,
+            "svg viewBox=\"0 0 1 1\":\n      path d=\"M0 0\" fill=v",
+            ["none", "#123456"],
+        ),
+        (
+            StyleId::Stroke,
+            "svg viewBox=\"0 0 1 1\":\n      path d=\"M0 0\" stroke=v",
+            ["currentcolor", "#123456"],
+        ),
+        (
+            StyleId::BoxShadow,
+            "view box-shadow=v",
+            [
+                "none",
+                "inset 1px 2px 3px 4px light-dark(#ff0000, #0000ff), 0 1px #000000",
+            ],
+        ),
+    ] {
+        let source = format!(
+            r#"component App:
+  state v = "{}"
+  action set(next: string):
+    v = next
+  view:
+    {node}
+"#,
+            alternatives[0]
+        );
+        let plan = contract::compile(&source).unwrap();
+        let links = exact_core_link::emit_appkit(&plan, false, false, true, true).unwrap();
+        assert!(links.contains("dynamic_bound_with"), "{id:?}");
+        let binding = plan
+            .bindings
+            .iter()
+            .find(|b| b.kind == BindingKind::Style && b.id == id as u16)
+            .unwrap();
+        for s in alternatives {
+            let value = Value::str(s);
+            let parsed =
+                exact_core_plan::parse_scalar_open_with::<false>(&plan, &binding, &value).unwrap();
+            assert_eq!(
+                Some(parsed),
+                exact_core_link::parse_style(&plan, &binding, &value),
+                "{id:?}: {s}"
+            );
+        }
     }
 }

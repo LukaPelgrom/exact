@@ -1,6 +1,23 @@
 use super::warnings::warned;
 
 #[test]
+fn plain_pixels_and_calculations_name_the_same_width_bound() {
+    // Both lengths reach the kernel's upper limit, so width wins the tie.
+    for width in ["50000000px", "calc(50000000px)"] {
+        let src = format!(
+            "component App:\n  view:\n    text \"Scale\" width=\"{width}\" max-width=\"40000000px\"\n"
+        );
+        let (plan, warnings) = contract::compile_warned(&src);
+        plan.unwrap();
+        let warning = warnings
+            .iter()
+            .find(|w| w.id == "lower-text-px-width")
+            .unwrap();
+        assert!(warning.message.contains("`width`"), "{}", warning.message);
+    }
+}
+
+#[test]
 fn role_text_in_a_px_width_is_named_with_its_repair() {
     let src = "component App\n  view\n    row\n      text \"Mon\" font-size=\"-exact-body\" width=48\n      column width=\"42px\"\n        text \"Low\" font-size=\"-exact-caption1\"\n        text \"High\" font-size=\"-exact-caption1\"\n";
     assert_eq!(

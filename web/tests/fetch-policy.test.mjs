@@ -9,8 +9,12 @@ const root = resolve(import.meta.dir, '../..');
 const resourceTemplate = readFileSync(resolve(root, 'web/src/resource.js'), 'utf8');
 // Select the same alternative as routes::select_template before evaluating the script.
 const reask = /\/\*reask\{\*\/(.*?)\/\*\}else\{\*\/(.*?)\/\*\}reask\*\//gs;
-const resourceJs = resourceTemplate.replace(reask, '$1');
-const fixedJs = resourceTemplate.replace(reask, '$2');
+const get = /\/\*simple-get\{\*\/(.*?)\/\*\}else\{\*\/(.*?)\/\*\}simple-get\*\//gs;
+const dependent = /\/\*dependent\{\*\/(.*?)\/\*\}else\{\*\/(.*?)\/\*\}dependent\*\//gs;
+const template = resourceTemplate.replace(dependent, '$1');
+const resourceJs = template.replace(get, '$2').replace(reask, '$1');
+const fixedJs = template.replace(get, '$2').replace(reask, '$2');
+const simpleJs = template.replace(get, '$1').replace(reask, '$1');
 const requestTransportJs = readFileSync(resolve(root, 'web/src/request-transport.js'), 'utf8');
 const routeRequestsRs = readFileSync(resolve(root, 'web/src/route_requests.rs'), 'utf8');
 
@@ -19,6 +23,7 @@ function runResourceCarry({ source = resourceJs, fetchImpl, limitOverride } = {}
   const rootNode = { isConnected: true };
   const resources = [{
     gate: () => true,
+    url: 'https://api.example/items',
     decode: v => v,
     request: () => ({ method: 'GET', url: 'https://api.example/items', headers: [], body: '' }),
   }];
@@ -93,7 +98,7 @@ test('resource traces stay bounded without reviving old capabilities', () => {
   expect(exact.deliver({ ...second }, reply)).toBe('UnknownCapability');
 });
 
-test.each(['gated', 'fixed'])('%s resource.js carry sets redirect:error and credentials:omit and enforces streaming body limit', async mode => {
+test.each(['gated', 'fixed', 'simple'])('%s resource.js carry sets redirect:error and credentials:omit and enforces streaming body limit', async mode => {
   expect(fixedJs).not.toBe(resourceJs);
   const calls = [];
   const { response, wasCancelled, chunksRead } = streamingResponse([
@@ -102,7 +107,7 @@ test.each(['gated', 'fixed'])('%s resource.js carry sets redirect:error and cred
     new Uint8Array([91, 49, 44, 50, 44, 51, 93]), // should never be read
   ]);
   const { rootNode, resources, settled } = runResourceCarry({
-    source: mode === 'fixed' ? fixedJs : resourceJs,
+    source: { fixed: fixedJs, gated: resourceJs, simple: simpleJs }[mode],
     limitOverride: 10,
     fetchImpl: async (url, init) => {
       calls.push({ url, init });

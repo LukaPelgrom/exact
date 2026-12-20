@@ -157,7 +157,7 @@ fn path_helpers_follow_sensitivity_repetition_and_scroll() {
             let compiled = contract::compile(&format!("{source}{DRAFT_COMPONENT}")).unwrap();
             let mut plan = Plan::new(&compiled);
             plan.facts.development = development;
-            let html = crate::routes::session(&plan, false, false, false, (false, false)).unwrap();
+            let html = crate::routes::session(&plan, Default::default()).unwrap();
             for helper in [
                 "function publicPath",
                 "function savePaths",

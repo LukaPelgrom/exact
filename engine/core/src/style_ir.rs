@@ -13,7 +13,7 @@ mod tokens;
 mod typography;
 mod wire;
 use crate::CoreFault::{self, MalformedStyle};
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{rc::Rc, sync::Arc, vec::Vec};
 pub use typography::{apply_text_transform, TypographyRows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,11 +101,8 @@ impl StylePropId {
     pub const TEXT_BOX_TRIM: Self = Self(85);
     pub const TEXT_BOX_EDGE: Self = Self(86);
     pub const FIELD_SIZING: Self = Self(87);
-    const LAST: Self = if cfg!(any(not(exact_core_product), exact_button_metrics)) {
-        Self::BUTTON_STYLE
-    } else {
-        Self::FIELD_SIZING
-    };
+    pub const SCROLL_SNAP_STOP: Self = Self(90);
+    const LAST: Self = Self::SCROLL_SNAP_STOP;
     pub fn font_math(self) -> bool {
         matches!(self, Self::FONT_SIZE | Self::LINE_HEIGHT)
     }
@@ -183,14 +180,22 @@ impl StylePropId {
             );
         self.font_relative_length() && n.is_finite() && (n >= 0. || signed)
     }
+    pub fn accepts_math_input(self) -> bool {
+        matches!(
+            self,
+            Self::WIDTH
+                | Self::HEIGHT
+                | Self::TOP
+                | Self::RIGHT
+                | Self::BOTTOM
+                | Self::LEFT
+                | Self::FONT_SIZE
+        )
+    }
     fn accepts(self, v: StyleValue) -> bool {
         use StyleValue::*;
         if let MathPx(id, bits) = v {
-            return matches!(
-                self,
-                Self::WIDTH | Self::HEIGHT | Self::TOP | Self::RIGHT | Self::BOTTOM | Self::LEFT
-            ) && id != 0
-                && f64::from_le_bytes(bits).is_finite();
+            return self.accepts_math_input() && id != 0 && f64::from_le_bytes(bits).is_finite();
         }
         if let LengthRamp(id) = v {
             return self.font_relative_length() && named::valid_length(id);
@@ -259,6 +264,7 @@ impl StylePropId {
             }
             Self::SCROLL_SNAP_TYPE => matches!(v, Keyword(0..=6)),
             Self::SAFE_AREA => matches!(v, Keyword(0..=63)),
+            Self::SCROLL_SNAP_STOP => matches!(v, Keyword(0..=1)),
             Self::SCROLL_SNAP_ALIGN => matches!(v, Keyword(0..=15)),
             Self::SCROLLBAR_WIDTH | Self::OVERFLOW_WRAP | Self::HYPHENS => {
                 matches!(v, Keyword(0..=2))
@@ -451,7 +457,7 @@ pub enum StyleValue {
     AutoRatio([u32; 2]),
     /// A host-interned CSS math or environment expression (`min()`, `max()`, `clamp()`, `env()`).
     Math(u32),
-    /// A linked size or position calculation with one finite px input (little-endian f64).
+    /// A linked calculation with one finite px input (little-endian f64).
     MathPx(u16, [u8; 8]),
     /// Root-font-relative length (`rem`), stored as `f32` bits.
     Rem(u32),
@@ -461,6 +467,14 @@ pub enum StyleValue {
     GridPlacement([u32; 2]),
 }
 impl StyleValue {
+    pub fn math_input(self) -> Option<(u32, f64)> {
+        match self {
+            Self::Math(id) => Some((id, 0.)),
+            Self::MathPx(id, bits) => Some((u32::from(id), f64::from_le_bytes(bits))),
+            _ => None,
+        }
+    }
+
     pub fn length(self, basis: i32) -> Result<Option<i32>, CoreFault> {
         match self {
             Self::Auto => Ok(None),
@@ -571,6 +585,15 @@ pub enum StateChange {
     Focus(bool),
     Attribute(u16, Option<u16>),
 }
+impl StateChange {
+    fn into_input(self) -> (Input, Option<u16>) {
+        match self {
+            Self::Hover(on) => (Input::Hover, on.then_some(1)),
+            Self::Focus(on) => (Input::Focus, on.then_some(1)),
+            Self::Attribute(k, v) => (Input::Attribute(k), v),
+        }
+    }
+}
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct StyleIr {
     rules: Vec<StyleRule>,
@@ -628,30 +651,27 @@ impl StyleSite {
             return Ok(false);
         }
         let ir = self.0.as_ref().expect("subscribed program");
-        // Only this input changes. A matching conjunction can therefore only
-        // enter or leave when its own predicate changes.
-        let mut next = state.try_copy()?;
-        if !next.set(input, value)? {
+        let old = state.get(input);
+        if !state.set(input, value)? {
             return Ok(false);
         }
-        let changed = subscribers.iter().any(|&(_, i)| {
+        Ok(subscribers.iter().any(|&(_, i)| {
             let selector = ir.rules[i].selector;
-            state.matches(selector) != next.matches(selector)
-        });
-        *state = next;
-        Ok(changed)
+            state.matches_with(selector, Some((input, old))) != state.matches(selector)
+        }))
     }
     pub(crate) fn event(
         &self,
         state: &mut SelectorState,
         change: StateChange,
     ) -> Result<bool, CoreFault> {
-        let (input, value) = match change {
-            StateChange::Hover(on) => (Input::Hover, on.then_some(1)),
-            StateChange::Focus(on) => (Input::Focus, on.then_some(1)),
-            StateChange::Attribute(k, v) => (Input::Attribute(k), v),
-        };
+        let (input, value) = change.into_input();
         self.update(state, input, value)
+    }
+    pub(crate) fn reads_state(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|ir| !ir.subscriptions.is_empty())
     }
     pub(crate) fn ptr_key(&self) -> usize {
         self.0.as_ref().map_or(0, |ir| Rc::as_ptr(ir) as usize)
@@ -882,6 +902,16 @@ impl TextPresentation {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tokens(Option<Arc<Vec<(u16, Option<StyleValue>)>>>);
+
+impl core::ops::Deref for Tokens {
+    type Target = [(u16, Option<StyleValue>)];
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputedStyle {
     pub text: TextPresentation,
@@ -922,7 +952,7 @@ pub struct ComputedStyle {
     /// Named styles and root-relative lengths read the body even under a fixed font.
     pub(crate) named: bool,
     inset_hidden: bool,
-    tokens: Vec<(u16, Option<StyleValue>)>,
+    tokens: Tokens,
 }
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<ComputedStyle>() <= 384);
@@ -964,7 +994,7 @@ impl Default for ComputedStyle {
             inherits: 4095,
             named: false,
             inset_hidden: false,
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
         }
     }
 }
@@ -1052,12 +1082,6 @@ impl ComputedStyle {
     pub fn written(&self, property: StylePropId) -> bool {
         (1..=64).contains(&property.0) && self.written & (1 << (property.0 - 1)) != 0
     }
-    pub(crate) fn try_copy(&self) -> Result<Self, CoreFault> {
-        Ok(Self {
-            tokens: copy_slice(&self.tokens)?,
-            ..*self
-        })
-    }
     pub(crate) fn layout_equal(&self, other: &Self) -> bool {
         // Properties whose authored-vs-implied presence changes default box sizing or
         // scroll overflow even when their computed value equals the initial value.
@@ -1104,43 +1128,57 @@ impl ComputedStyle {
             && self.shrink_bits == other.shrink_bits
             && self.grow_bits == other.grow_bits
             && self.flex_basis == other.flex_basis
-            && self.extension(StylePropId::SAFE_AREA) == other.extension(StylePropId::SAFE_AREA)
-            && (!cfg!(exact_button_metrics)
-                || self.button_configuration() == other.button_configuration())
-            && self.content_sized_field() == other.content_sized_field()
-            && self.grid_columns() == other.grid_columns()
-            && self.justify_items() == other.justify_items()
-            && self.grid_column() == other.grid_column()
-            && self.grid_row() == other.grid_row()
-            && self.grid_rem().to_bits() == other.grid_rem().to_bits()
-            && self.extension(StylePropId::ASPECT_RATIO)
-                == other.extension(StylePropId::ASPECT_RATIO)
-            && self.measurement_typography() == other.measurement_typography()
             && self.position == other.position
             && self.insets == other.insets
             && self.wrap == other.wrap
             && self.align == other.align
+            && (match (&self.tokens.0, &other.tokens.0) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            } || (self.extension(StylePropId::SAFE_AREA)
+                == other.extension(StylePropId::SAFE_AREA)
+                && (!cfg!(exact_button_metrics)
+                    || self.button_configuration() == other.button_configuration())
+                && self.content_sized_field() == other.content_sized_field()
+                && self.grid_columns() == other.grid_columns()
+                && self.justify_items() == other.justify_items()
+                && self.grid_column() == other.grid_column()
+                && self.grid_row() == other.grid_row()
+                && self.grid_rem().to_bits() == other.grid_rem().to_bits()
+                && self.extension(StylePropId::ASPECT_RATIO)
+                    == other.extension(StylePropId::ASPECT_RATIO)
+                && self.measurement_typography() == other.measurement_typography()))
     }
     #[inline]
-    pub(crate) fn has_tokens(&self) -> bool {
-        !self.tokens.is_empty()
+    pub(crate) fn has_custom_tokens(&self) -> bool {
+        self.tokens.first().is_some_and(|(id, _)| *id < 0x8000)
     }
 
     fn custom_tokens(&self) -> &[(u16, Option<StyleValue>)] {
         &self.tokens[..self.tokens.partition_point(|(id, _)| *id < 0x8000)]
     }
 
-    /// Packed scroll-snap state: low nibble `ScrollSnapType` (0..=6), high nibble `ScrollSnapAlign` (0..=15).
+    /// Scroll margins take signed lengths without a percentage basis.
+    pub fn scroll_margins(&self) -> [i32; 4] {
+        StylePropId::SCROLL_MARGIN.map(|prop| {
+            self.extension(prop)
+                .and_then(|value| value.length(0).ok().flatten())
+                .unwrap_or(0)
+        })
+    }
+
+    /// Track stop changes even when the alignment and frame stay fixed.
     pub fn snap(&self) -> u8 {
-        let ty = match self.extension(StylePropId::SCROLL_SNAP_TYPE) {
-            Some(StyleValue::Keyword(k)) => k as u8 & 0x0f,
+        let keyword = |id| match self.extension(id) {
+            Some(StyleValue::Keyword(k)) => k as u8,
             _ => 0,
         };
-        let align = match self.extension(StylePropId::SCROLL_SNAP_ALIGN) {
-            Some(StyleValue::Keyword(k)) => k as u8 & 0x0f,
-            _ => 0,
-        };
-        ty | (align << 4)
+        let align = keyword(StylePropId::SCROLL_SNAP_ALIGN);
+        let stop = align != 0 && keyword(StylePropId::SCROLL_SNAP_STOP) == 1;
+        keyword(StylePropId::SCROLL_SNAP_TYPE)
+            | (u8::from(stop) * literal::SNAP_STOP_ALWAYS)
+            | (align << 4)
     }
 
     /// Authored CSS `aspect-ratio` (`(auto, ratio)`). Initial value is `(true, None)`.
@@ -1157,16 +1195,25 @@ impl ComputedStyle {
     }
 
     pub fn extension(&self, property: StylePropId) -> Option<StyleValue> {
-        self.token(property.0 | 0x8000)
+        let key = property.0 | 0x8000;
+        if self.tokens.last()?.0 < key {
+            return None;
+        }
+        self.token(key)
     }
 
     fn set_extension(&mut self, property: StylePropId, value: StyleValue) -> Result<(), CoreFault> {
         let id = property.0 | 0x8000;
-        match self.tokens.binary_search_by_key(&id, |(id, _)| *id) {
-            Ok(at) => self.tokens[at].1 = Some(value),
+        let shared = self.tokens.0.get_or_insert_with(Arc::default);
+        if Arc::get_mut(shared).is_none() {
+            *shared = Arc::new(copy_slice(shared)?);
+        }
+        let tokens = Arc::get_mut(shared).unwrap();
+        match tokens.binary_search_by_key(&id, |entry| entry.0) {
+            Ok(at) => tokens[at].1 = Some(value),
             Err(at) => {
-                self.tokens.try_reserve(1)?;
-                self.tokens.insert(at, (id, Some(value)));
+                tokens.try_reserve(1)?;
+                tokens.insert(at, (id, Some(value)));
             }
         }
         Ok(())
@@ -1364,6 +1411,7 @@ impl ComputedStyle {
                 | P::SCROLLBAR_WIDTH
                 | P::SCROLL_SNAP_TYPE
                 | P::SAFE_AREA
+                | P::SCROLL_SNAP_STOP
                 | P::SCROLL_SNAP_ALIGN
                 | P::ASPECT_RATIO
                 | P::OVERFLOW_WRAP

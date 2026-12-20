@@ -7,7 +7,7 @@ import {webPublisher} from './support/browser.mjs';
 
 const root = resolve(import.meta.dir, '../..');
 
-test('a published gesture recognizer follows its conditional or keyed element through retirement', async () => {
+test('mounted gestures preserve child clicks and follow conditional and keyed elements through retirement', async () => {
   const app = mkdtempSync(resolve(tmpdir(), 'exact-taps-'));
   let browser, server, site;
   try {
@@ -64,8 +64,30 @@ test('a published gesture recognizer follows its conditional or keyed element th
         await page.getByRole('button',{name:'Replace'}).click(); await ready('c');
         await taps('c',1); await counter(3,'b');
         await taps('c',1); await counter(4,'c');
+
+        await ready('swipe');
+        const button = page.getByRole('button', {name:'Increment'});
+        await button.click();
+        await counter(5,'click');
+        await button.press('Enter');
+        await counter(6,'click');
+        const drag = async (first, end) => {
+          await button.hover({position:{x:40,y:30}});
+          const {x,y} = await button.boundingBox();
+          await page.mouse.down();
+          await page.mouse.move(x+first,y+30);
+          await page.mouse.move(x+end,y+30);
+          await page.mouse.up();
+        };
+        await drag(41,42);
+        await counter(7,'click');
+        await drag(52,150);
+        await counter(8,'swipe');
+        // The first move can already be outside the container.
+        await drag(400,510);
+        await counter(9,'swipe');
         await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')));
-        await taps('always',2); await counter(4,'c');
+        await taps('always',2); await counter(9,'swipe');
         expect(errors).toEqual([]);
       } finally { await page.close(); }
     }

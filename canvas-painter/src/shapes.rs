@@ -26,16 +26,19 @@ pub fn dot(
 
 /// Split the zero-length subpaths (with a segment, or closed) out of
 /// user-space centerlines, as the points where they draw their caps.
-pub(crate) fn zero_length(contours: Vec<Contour>) -> (Vec<Contour>, Vec<Point>) {
-    let (mut rest, mut dots) = (vec![], vec![]);
-    for c in contours {
+pub(crate) fn zero_length(mut contours: Vec<Contour>) -> (Vec<Contour>, Vec<Point>) {
+    let mut dots = Vec::new();
+    contours.retain(|c| {
         let same = c.points.iter().all(|p| *p == c.points[0]);
         match c.points.first() {
-            Some(&p) if same && (c.closed || c.points.len() > 1) => dots.push(p),
-            _ => rest.push(c),
+            Some(&p) if same && (c.closed || c.points.len() > 1) => {
+                dots.push(p);
+                false
+            }
+            _ => true,
         }
-    }
-    (rest, dots)
+    });
+    (contours, dots)
 }
 
 /// A path's contours as a path of line segments.
@@ -54,6 +57,40 @@ pub(crate) fn polyline(contours: &[Contour]) -> Path {
         }
     }
     p
+}
+
+/// Flatten an axis-aligned rectangle under `t` into a device-space polyline path.
+/// Fast-paths rectangles whose mapped corners lie inside the painter's `±2^20`
+/// device box, avoiding intermediate `Path`, `Vec<Contour>`, and `Vec<Point>`
+/// allocations while matching `Path::rect(x, y, w, h).flatten_within(t, left)`
+/// bit-for-bit.
+pub(crate) fn flatten_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    t: Transform,
+    left: &mut Allowance,
+) -> Result<Path, Exhausted> {
+    const LIMIT: f32 = 1_048_576.;
+    let corners = [
+        t.map_point([x, y]),
+        t.map_point([x + w, y]),
+        t.map_point([x + w, y + h]),
+        t.map_point([x, y + h]),
+    ];
+    if corners.iter().flatten().all(|v| v.abs() <= LIMIT) {
+        left.take(4)?;
+        let mut p = Path::new();
+        p.move_to(corners[0][0], corners[0][1])
+            .line_to(corners[1][0], corners[1][1])
+            .line_to(corners[2][0], corners[2][1])
+            .line_to(corners[3][0], corners[3][1])
+            .close();
+        return Ok(p);
+    }
+    let contours = Path::rect(x, y, w, h).flatten_within(t, left)?;
+    Ok(polyline(&contours))
 }
 
 /// The pixels an aliased clear of rectangle `r` under `t` selects, as the

@@ -1,7 +1,10 @@
 use super::*;
 use std::io::BufReader;
 
-fn check_list_mount(device: &mut Simulator) -> Result<()> {
+#[test]
+#[ignore = "checks whole and fractional image widths in a list on a 3x simulator"]
+fn image_product_compares_list_mount_requests() -> Result<()> {
+    crate::hourly::catalogue(true)?;
     let server = network::Server::start();
     let source = root().join("target/image-mount-source");
     fs::create_dir_all(&source).unwrap();
@@ -22,9 +25,10 @@ fn check_list_mount(device: &mut Simulator) -> Result<()> {
             development: true,
             reference: false,
         },
-        "apple-images",
+        "apple-image-mount",
         &source.join("app.contract"),
     )?;
+    let mut device = Simulator::named(&format!("image-mount-{}", std::process::id()))?;
     {
         device.install(&product)?;
         let report = device.documents(&product)?.join("image-mount.json");
@@ -34,7 +38,7 @@ fn check_list_mount(device: &mut Simulator) -> Result<()> {
                 &product,
                 &["--image-suite", "--image-mount", "--applier-seed", seed],
             )?;
-            let row = image_report(device, pid, &report, seed)?;
+            let row = image_report(&mut device, pid, &report, seed)?;
             let count = server.counts.lock().unwrap().clone();
             server.counts.lock().unwrap().clear();
             let evidence = root().join(format!("target/image-mount-{seed}.json"));
@@ -106,13 +110,14 @@ fn check_list_mount(device: &mut Simulator) -> Result<()> {
             development: false,
             reference: false,
         },
-        "apple-images",
+        "apple-image-mount",
         &source.join("app.contract"),
     )?;
     device.install(&release)?;
     let pid = device.start(&release, &[])?;
-    let result = release_mount(device, &server);
+    let result = release_mount(&device, &server);
     device.stop(pid)?;
+    device.delete()?;
     result
 }
 
@@ -143,6 +148,18 @@ fn release_mount(device: &Simulator, server: &network::Server) -> Result<()> {
 }
 
 fn presented_image_scanlines(path: &std::path::Path) -> Result<usize> {
+    matching_scanlines(path, |pixels| {
+        pixels
+            .filter(|pixel| pixel[0] >= 220 && pixel[1] <= 20 && pixel[2] <= 20)
+            .count()
+            >= 30
+    })
+}
+
+fn matching_scanlines(
+    path: &std::path::Path,
+    matches: impl Fn(std::slice::ChunksExact<'_, u8>) -> bool,
+) -> Result<usize> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -158,13 +175,80 @@ fn presented_image_scanlines(path: &std::path::Path) -> Result<usize> {
     };
     Ok(pixels[..info.buffer_size()]
         .chunks_exact(info.line_size)
-        .filter(|line| {
-            line.chunks_exact(channels)
-                .filter(|pixel| pixel[0] >= 220 && pixel[1] <= 20 && pixel[2] <= 20)
-                .count()
-                >= 30
-        })
+        .filter(|line| matches(line.chunks_exact(channels)))
         .count())
+}
+
+#[test]
+#[ignore = "reads bundled paths and gradients from a release app on a 3x simulator"]
+fn image_product_compares_bundled_svg_pixels() -> Result<()> {
+    let source = tempfile::tempdir().unwrap();
+    let dir = source.path();
+    fs::create_dir_all(dir.join("assets/marks")).unwrap();
+    for name in ["path.svg", "gradient.svg"] {
+        fs::copy(
+            root().join("apple/stamp/tests/marks").join(name),
+            dir.join("assets/marks").join(name),
+        )
+        .unwrap();
+    }
+    fs::copy(
+        root().join("apps/apple-images/app.json"),
+        dir.join("app.json"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app.contract"),
+        r#"component App:
+  view:
+    row padding=24 align-items="start" background-color="white":
+      image "assets/marks/path.svg" width=28 height=28
+      image "assets/marks/path.svg"
+      image "assets/marks/gradient.svg" width=28 height=28
+"#,
+    )
+    .unwrap();
+    let product = build::build_app_core_from(
+        Options {
+            simulator: true,
+            development: false,
+            reference: false,
+        },
+        "image-marks",
+        &dir.join("app.contract"),
+    )?;
+    let mut device = Simulator::named(&format!("image-marks-{}", std::process::id()))?;
+    device.install(&product)?;
+    fs::create_dir_all(root().join("target/skelios/evidence")).unwrap();
+    let pid = device.start(&product, &[])?;
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut rows = 0;
+    while Instant::now() < until {
+        let screen = device.screenshot("image-marks.png")?;
+        rows = matching_scanlines(&screen, |line| {
+            // The second mark takes its intrinsic width. Both paths fill only the left half.
+            let pixel = |x: usize| line.clone().nth((24 + x) * 3).unwrap();
+            let clay = |x| {
+                pixel(x)[0].abs_diff(204) < 15 && pixel(x)[1].abs_diff(85) < 15 && pixel(x)[2] < 15
+            };
+            let white = |x| pixel(x)[..3].iter().all(|v| *v > 240);
+            clay(7)
+                && white(21)
+                && clay(35)
+                && white(49)
+                && pixel(59)[0] > 210
+                && pixel(59)[2] < 45
+                && pixel(81)[0] < 45
+                && pixel(81)[2] > 210
+        })?;
+        if rows == 84 {
+            break;
+        }
+    }
+    device.stop(pid)?;
+    device.delete()?;
+    assert_eq!(rows, 84, "presented rows with two paths and a gradient");
+    Ok(())
 }
 
 #[test]
@@ -288,7 +372,7 @@ fn image_product_compares_uikit_data_replacement_retirement_and_cached_revision(
             serde_json::to_vec_pretty(&observations).unwrap(),
         )
         .unwrap();
-        check_list_mount(&mut device)
+        Ok(())
     })();
     let deleted = device.delete();
     result?;

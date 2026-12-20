@@ -19,27 +19,29 @@ pub const SOURCE: SourceId = 1;
 /// gives another id; a shape the collection does not hold, a comment or a moved file
 /// changes nothing. A field's parts begin with a token that says how many follow.
 pub fn shape_id(plan: &CollectionPlan) -> Result<u32, String> {
+    use std::borrow::Cow::{self, Borrowed as B};
     let (inner, declaration) = (plan.plan(), plan.declaration());
     let kinds = row_fields(inner, declaration)?;
     let ids = inner.type_(declaration.shape).fields.iter();
     let key = inner.str(inner.field(declaration.key).name);
-    let mut parts = vec![declaration.name.clone(), key.to_owned()];
+    let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity(6 + kinds.len() * 3);
+    parts.extend([B(declaration.name.as_str()), B(key)]);
     if let Some(served) = &declaration.served {
         let ranked = declaration.is_in_served_order();
         match (served.second_key, ranked) {
-            (None, false) => parts.push("served".into()),
+            (None, false) => parts.push(B("served")),
             (second, _) => {
                 let count = if second.is_some() { "2" } else { "1" };
                 let order = if ranked { "position" } else { "key" };
-                parts.extend(["served-v2", count, order].map(str::to_owned));
-                parts.extend(second.map(|id| inner.str(inner.field(id).name).to_owned()));
+                parts.extend(["served-v2", count, order].map(B));
+                parts.extend(second.map(|id| B(inner.str(inner.field(id).name))));
             }
         }
     }
     for ((id, field_kind), entity) in ids.zip(kinds).zip(&declaration.entities) {
         let field = inner.field(id);
         if field_kind.optional {
-            parts.push("option".to_owned());
+            parts.push(B("option"));
         }
         let scalar = match field_kind.kind {
             TypeKind::Number => "number",
@@ -47,21 +49,17 @@ pub fn shape_id(plan: &CollectionPlan) -> Result<u32, String> {
             _ => "string",
         };
         let members = inner.type_(field.ty).fields;
-        parts.push(inner.str(field.name).to_owned());
+        parts.push(B(inner.str(field.name)));
         if !entity.is_empty() {
-            parts.extend(["id".to_owned(), entity.clone(), scalar.to_owned()]);
+            parts.extend([B("id"), B(entity.as_str()), B(scalar)]);
         } else if !members.is_empty() {
-            parts.extend(["enum".to_owned(), members.len.to_string()]);
-            parts.extend(
-                members
-                    .iter()
-                    .map(|m| inner.str(inner.field(m).name).to_owned()),
-            );
+            parts.extend([B("enum"), Cow::Owned(members.len.to_string())]);
+            parts.extend(members.iter().map(|m| B(inner.str(inner.field(m).name))));
         } else {
-            parts.push(scalar.to_owned());
+            parts.push(B(scalar));
         }
     }
-    records::digest_id(parts.iter().map(String::as_str))
+    records::digest_id(parts.iter().map(Cow::as_ref))
         .map_err(|e| format!("collection {:?}: {e:?}", declaration.name))
 }
 

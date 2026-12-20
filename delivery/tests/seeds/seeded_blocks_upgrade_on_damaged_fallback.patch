@@ -1,6 +1,6 @@
 --- a/delivery/src/store.rs
 +++ b/delivery/src/store.rs
-@@ -629,10 +629,10 @@
+@@ -717,10 +717,10 @@
              .is_some_and(|receipt| receipt.runtime_abi > self.envelope.runtime_abi);
          let mut recovery_pin = None;
          if !older {

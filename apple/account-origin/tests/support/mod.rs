@@ -50,16 +50,14 @@ pub fn root() -> PathBuf {
 }
 
 /// The fixture compiled as a device build bakes it, with its provider at `port`.
-pub fn envelope(port: u16, local: bool) -> Vec<u8> {
+fn compiled_app(port: u16, local: bool) -> contract::CompiledCollection {
     let dir = tempfile::tempdir().unwrap();
     let manifest = root().join("apps/notes/release/app.json");
     let manifest = std::fs::read_to_string(manifest).unwrap();
     let manifest = manifest.replace("127.0.0.1:8787", &format!("127.0.0.1:{port}"));
     std::fs::write(dir.path().join("app.json"), manifest).unwrap();
     std::fs::write(dir.path().join("app.contract"), source(port, local)).unwrap();
-    contract::compile_path_collection_mapped(&dir.path().join("app.contract"))
-        .unwrap()
-        .envelope
+    contract::compile_path_collection_mapped(&dir.path().join("app.contract")).unwrap()
 }
 
 /// The fixture accounts a sheet picks.
@@ -83,7 +81,7 @@ pub struct World {
     pub keychain: Double,
     pub credentials: tempfile::TempDir,
     pub support: tempfile::TempDir,
-    pub envelope: Vec<u8>,
+    pub app: contract::CompiledCollection,
 }
 
 impl World {
@@ -110,7 +108,7 @@ impl World {
             keychain: Double::default(),
             credentials: tempfile::tempdir().unwrap(),
             support: tempfile::tempdir().unwrap(),
-            envelope: envelope(port, local),
+            app: compiled_app(port, local),
         }
     }
 
@@ -148,22 +146,28 @@ impl World {
     /// What the build hands the host: the envelope, the sign-in record and the support
     /// directory, read as the production entry reads them.
     pub fn launching(&self) -> Launch {
-        launch(self.envelope.clone(), &self.auth(), self.support()).unwrap()
+        launch(self.app.envelope.clone(), &self.auth(), self.support()).unwrap()
     }
 
     /// The app launched as the production entry begins it: the origin's start thread reads the
     /// envelope, opens the store and reads it, and wakes the host; nothing is pumped yet.
     pub fn begin(&self) -> Host {
+        self.begin_with_script(None)
+    }
+
+    pub fn begin_with_script(&self, _script: Option<Vec<u8>>) -> Host {
         let signal = Arc::new(Signal::default());
         let carrier = Arc::new(Loopback::default());
         let wake = signal.clone();
         let wake = Arc::new(move || wake.ring());
-        let (envelope, auth, support) = (self.envelope.clone(), self.auth(), self.support());
+        let (envelope, auth, support) = (self.app.envelope.clone(), self.auth(), self.support());
         let (keychain, dir) = (self.keychain.clone(), self.credentials.path().to_owned());
         let read = auth.clone();
         let prepare = move || {
             let backend = KeychainBackend::in_directory(keychain, APP, SERVICE, &dir);
             Ok(Prepared {
+                #[cfg(feature = "app-sources")]
+                script: _script,
                 envelope,
                 backend: backend.map_err(|error| error.to_string())?,
                 auth: read,

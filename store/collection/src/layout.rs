@@ -1,7 +1,7 @@
 //! What the store remembers of a collection's layout (LLP 1172.026.005 §4).
 
 use crate::{
-    storage::{family_key, marker},
+    storage::{family_bytes, marker},
     store_refusal,
 };
 use exact_collection_api::{Access, CollectionId, Descriptor, DescriptorError, Layout};
@@ -10,7 +10,7 @@ use exact_store_api::{Batch, Range, Refusal, StoreRead, Value};
 pub use exact_collection_api::MAX_APART;
 
 pub fn layout_key(collection: CollectionId) -> Vec<u8> {
-    family_key(collection, 7, false)
+    family_bytes(collection, 7).to_vec()
 }
 
 pub(crate) fn prepare<const ALLOW_LOCAL: bool>(

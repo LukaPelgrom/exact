@@ -264,39 +264,42 @@ impl Served {
             )
         };
         PortRefusal {
-            code: "shape",
+            code: Some("shape"),
             message,
             reason: reason.into(),
         }
     }
 
-    /// The rows of `reply` or their refusal. A field mismatch names its row and path.
-    /// Data errors keep the ordinary declared source's code, message and reason.
-    /// The store applies the collection's declared order when it writes the rows.
-    fn rows(&mut self, reply: Reply) -> Result<Vec<Row>, PortRefusal> {
-        let refused = |why: exact_data_seam::DataError| match why {
-            exact_data_seam::DataError::Failed(code, message, reason) => PortRefusal {
-                code: code.name(),
+    pub(super) fn response(&self, reply: Reply) -> Result<exact_data_seam::Response, PortRefusal> {
+        match http(reply).map_err(|why| refusal(FailureCode::Error.name(), &why, ""))? {
+            Outcome::Response(response) if (200..300).contains(&response.status) => Ok(response),
+            outcome => Err(self.ordinary(outcome)),
+        }
+    }
+
+    pub(super) fn ordinary(&self, outcome: Outcome) -> PortRefusal {
+        let status = matches!(&outcome, Outcome::Response(r) if !(200..300).contains(&r.status));
+        let plan = &self.decoding;
+        let fetch = &plan.fetches[self.row.0 as usize];
+        match exact_data_seam::decode_reply_of(plan, fetch, self.ty, &self.source, outcome) {
+            Err(exact_data_seam::DataError::Failed(code, message, reason)) => PortRefusal {
+                code: (!status || reason.is_empty()).then_some(code.name()),
                 message,
                 reason,
             },
-            other => refusal(FailureCode::Error.name(), &format!("{other:?}"), ""),
-        };
-        let outcome = http(reply).map_err(|why| refusal(FailureCode::Error.name(), &why, ""))?;
-        let plan = &self.decoding;
-        let fetch = &plan.fetches[self.row.0 as usize];
-        let ordinary = |outcome| {
-            let decoded =
-                exact_data_seam::decode_reply_of(plan, fetch, self.ty, &self.source, outcome);
-            decoded.map_or_else(refused, |_| {
+            Err(other) => refusal(FailureCode::Error.name(), &format!("{other:?}"), ""),
+            Ok(_) => {
                 let message = format!("{}: the reply is outside the declared shape", self.source);
                 refusal(FailureCode::Shape.name(), &message, "")
-            })
-        };
-        let response = match outcome {
-            Outcome::Response(response) if (200..300).contains(&response.status) => response,
-            outcome => return Err(ordinary(outcome)),
-        };
+            }
+        }
+    }
+
+    /// The store applies the collection's declared order when it writes the rows.
+    fn rows(&mut self, reply: Reply) -> Result<Vec<Row>, PortRefusal> {
+        let response = self.response(reply)?;
+        let plan = &self.decoding;
+        let fetch = &plan.fetches[self.row.0 as usize];
         let mut field_failure = None;
         let value = match self.decode_mapped {
             Some(decode) => {
@@ -321,9 +324,9 @@ impl Served {
         let Some(value) = value else {
             // The ordinary decoder decides data errors before a shape refusal is enriched.
             self.counts.reread += response.body.len() as u64;
-            let ordinary = ordinary(Outcome::Response(response));
+            let ordinary = self.ordinary(Outcome::Response(response));
             return Err(match field_failure {
-                Some(why) if ordinary.code == "shape" => self.field_refusal(why, ""),
+                Some(why) if ordinary.code == Some("shape") => self.field_refusal(why, ""),
                 _ => ordinary,
             });
         };
@@ -416,7 +419,7 @@ impl Served {
             ),
         };
         PortRefusal {
-            code: "shape",
+            code: Some("shape"),
             message: format!("{}: {at} {what}", self.source),
             reason: reason.into(),
         }

@@ -137,18 +137,18 @@ fn wide_plan(virtualized: bool) -> Vec<u8> {
         .unwrap()
         .encode()
 }
-pub(super) fn wide_source(virtualized: bool) -> String {
-    let src = include_str!("../fixtures/rows.contract");
-    if virtualized {
-        let column = "      column\n        for";
-        assert_eq!(src.matches(column).count(), 1);
-        src.replace(column, "      list testId=\"window\" virtualized=true height=96 estimated-item-height=32 scrollTop=offset\n        for")
-    } else {
-        src.to_string()
-    }
-}
 fn row_refusal_plan() -> Vec<u8> {
-    let source=include_str!("../fixtures/rows.contract").replace("    button press=increment testId=`row-${position}` height=32\n      text `${item.title} ${count} 1 ${position}`", "    input press=increment input=refuse value=`${item.title} ${count} 1 ${position}` testId=`row-${position}` aria-label=`Row ${position}` height=32");
+    let rows = wide_source(false);
+    let button = concat!(
+        "    button press=increment testId=`row-${position}` height=32:\n",
+        "      text `${item.title} ${count} 1 ${position}`"
+    );
+    let input = concat!(
+        "    input press=increment input=refuse value=`${item.title} ${count} 1 ${position}` ",
+        "testId=`row-${position}` aria-label=`Row ${position}` height=32"
+    );
+    assert_eq!(rows.matches(button).count(), 1);
+    let source = rows.replace(button, input);
     contract::compile(&source).unwrap().encode()
 }
 fn row_body(n: usize, target: usize, change: &str) -> Vec<u8> {

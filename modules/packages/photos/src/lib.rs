@@ -113,6 +113,18 @@ impl PhotosSession {
 }
 
 pub fn schema() -> ModuleSchema {
+    let picker_only = |target, binding: &str, reason: &str, receipt_class| TargetSupport {
+        target,
+        supported: true,
+        min_os: None,
+        refusal_reason: Some(reason.into()),
+        binding: Some(binding.into()),
+        predicates: vec![SupportPredicate {
+            field: SLICE_PREDICATE.into(),
+            allowed_values: vec!["picker".into()],
+        }],
+        receipt_class,
+    };
     ModuleSchema {
         package_id: PACKAGE_ID.into(),
         kind: ModuleKind::FirstParty,
@@ -205,29 +217,18 @@ pub fn schema() -> ModuleSchema {
                     predicates: vec![],
                     receipt_class: ReceiptClass::Attended,
                 },
-                TargetSupport {
-                    target: Target::Android,
-                    supported: true,
-                    min_os: None,
-                    refusal_reason: Some(
-                        "Android serves the system photo picker only; library access has no Android adapter.".into(),
-                    ),
-                    binding: Some("AndroidPhotoPickerAndMediaStore".into()),
-                    predicates: vec![SupportPredicate {
-                        field: SLICE_PREDICATE.into(),
-                        allowed_values: vec!["picker".into()],
-                    }],
-                    receipt_class: ReceiptClass::Attended,
-                },
-                TargetSupport {
-                    target: Target::Web,
-                    supported: true,
-                    min_os: None,
-                    refusal_reason: None,
-                    binding: Some("WebFileInputPicker".into()),
-                    predicates: vec![],
-                    receipt_class: ReceiptClass::Unattended,
-                },
+                picker_only(
+                    Target::Android,
+                    "AndroidPhotoPickerAndMediaStore",
+                    "Android serves the system photo picker only; library access has no Android adapter.",
+                    ReceiptClass::Attended,
+                ),
+                picker_only(
+                    Target::Web,
+                    "WebFileInputPicker",
+                    "The web cannot run `queryLibrary`. Use `pickMedia` to let the user choose photos or videos.",
+                    ReceiptClass::Unattended,
+                ),
                 TargetSupport {
                     target: Target::Tvos,
                     supported: false,

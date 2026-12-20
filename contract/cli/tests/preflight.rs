@@ -1019,18 +1019,14 @@ fn all_invalid_operation_slices_name_the_declaration_on_every_entry() {
 
 #[cfg(unix)]
 #[test]
-fn a_declared_file_dependency_can_live_beside_the_app() {
+fn a_sibling_package_must_match_its_file_or_link_declaration() {
     let app = App::new();
     let library = App::new();
+    let outside = App::new();
     let name = "fixture-library";
-    library.write(
-        "package.json",
-        &json!({"name": name, "exports": "./index.contract"}).to_string(),
-    );
-    library.write(
-        "index.contract",
-        "use Label from \"fixture-label\"\ncomponent Card\n  view\n    Label()\n",
-    );
+    let manifest = json!({"name": name, "exports": "./index.contract"}).to_string();
+    library.write("package.json", &manifest);
+    outside.write("package.json", &manifest);
     std::fs::create_dir_all(library.0.join("node_modules/fixture-label")).unwrap();
     library.write(
         "node_modules/fixture-label/package.json",
@@ -1044,32 +1040,45 @@ fn a_declared_file_dependency_can_live_beside_the_app() {
         "app.contract",
         &format!("use Card from \"{name}\"\ncomponent App\n  view\n    Card()\n"),
     );
-    let dependency = format!(
-        "file:../{}",
-        library.0.file_name().unwrap().to_str().unwrap()
-    );
-    app.write(
-        "package.json",
-        &json!({"dependencies": {(name): dependency}}).to_string(),
-    );
     app.manifest(&json!({"app": {"id": "example.hello", "name": "Hello"}}));
     std::fs::create_dir(app.0.join("node_modules")).unwrap();
     std::os::unix::fs::symlink(&library.0, app.0.join("node_modules").join(name)).unwrap();
-    assert!(app.run(BUILD, 0).is_empty());
-    let plan = exact_plan::Plan::decode(&std::fs::read(app.0.join("app.plan")).unwrap()).unwrap();
-    assert!(plan.strings.iter().any(|text| text == "Library"));
-
-    let outside = App::new();
-    library.write(
-        "index.contract",
-        "use Label from \"./label.contract\"\ncomponent Card\n  view\n    Label()\n",
-    );
     let label = library.0.join("label.contract");
     std::os::unix::fs::symlink(outside.0.join("app.contract"), label).unwrap();
-    assert!(app
-        .run(PREFLIGHT, 1)
-        .iter()
-        .any(|row| row["code"] == "contract-use-path"));
+    for scheme in ["file", "link"] {
+        let declare = |target: &App| {
+            let sibling = target.0.file_name().unwrap().to_str().unwrap();
+            let dependency = format!("{scheme}:../{sibling}");
+            app.write(
+                "package.json",
+                &json!({"dependencies": {(name): dependency}}).to_string(),
+            );
+        };
+        library.write(
+            "index.contract",
+            "use Label from \"fixture-label\"\ncomponent Card\n  view\n    Label()\n",
+        );
+        declare(&outside);
+        assert!(app
+            .run(PREFLIGHT, 1)
+            .iter()
+            .any(|row| row["code"] == "contract-use-package-outside"));
+
+        declare(&library);
+        assert!(app.run(BUILD, 0).is_empty());
+        let bytes = std::fs::read(app.0.join("app.plan")).unwrap();
+        let plan = exact_plan::Plan::decode(&bytes).unwrap();
+        assert!(plan.strings.iter().any(|text| text == "Library"));
+
+        library.write(
+            "index.contract",
+            "use Label from \"./label.contract\"\ncomponent Card\n  view\n    Label()\n",
+        );
+        assert!(app
+            .run(PREFLIGHT, 1)
+            .iter()
+            .any(|row| row["code"] == "contract-use-path"));
+    }
 }
 
 fn require_microphone(app: &App) {

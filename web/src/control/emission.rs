@@ -1,5 +1,17 @@
 use std::borrow::Cow;
 
+pub(crate) fn pick(enabled: bool, fragment: &str) -> &str {
+    if enabled {
+        fragment
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn when(enabled: bool) -> impl Fn(&str) -> &str {
+    move |body| pick(enabled, body)
+}
+
 const AUDIT: bool = option_env!("EXACT_CONTROL_AUDIT").is_some();
 pub(crate) const ROW_PLACEMENT: &str =
     "if(node!==cursor)parent.insertBefore(node,cursor);else cursor=cursor.nextElementSibling;";
@@ -49,12 +61,15 @@ pub(crate) fn routed_payload(index: u32, body: &str) -> String {
 
 pub(crate) struct RowHooks {
     pub attrs: String,
+    pub artwork: &'static str,
     pub record: String,
     pub binding: String,
     pub rebind: Option<String>,
     pub listeners: String,
     pub retire: String,
     pub retired_events: bool,
+    pub root_capture: bool,
+    pub client_shell: bool,
     pub menu_pointer: bool,
     pub layout_pan: bool,
     pub retain_events: bool,
@@ -72,7 +87,7 @@ pub(crate) struct RowHooks {
     pub(crate) text_input: bool,
     /// An admitted document's rows (LLP 1172.011.000 §9); otherwise the reference bodies.
     pub(crate) ordered: bool,
-    /// The route commit blurs a focused node that listens for `blur` (`events::focused_blur`).
+    /// A departing field delivers its native change and blur before the route paints.
     pub(crate) route_blur: bool,
     /// A removed row retires the managed controls inside it.
     pub(crate) control_drop: bool,
@@ -89,12 +104,15 @@ impl Default for RowHooks {
     fn default() -> Self {
         Self {
             attrs: String::new(),
+            artwork: "",
             record: String::new(),
             binding: String::new(),
             rebind: None,
             listeners: String::new(),
             retire: String::new(),
             retired_events: false,
+            root_capture: false,
+            client_shell: false,
             menu_pointer: false,
             layout_pan: false,
             retain_events: false,
@@ -134,11 +152,7 @@ impl RowHooks {
 
     /// What hover retirement runs on each element child it replaces with row text.
     pub(crate) fn drop_child(&self) -> &'static str {
-        if self.control_drop {
-            "controlDrop(child);"
-        } else {
-            ""
-        }
+        pick(self.control_drop, "controlDrop(child);")
     }
 
     pub(crate) fn remove(&self) -> String {
@@ -160,14 +174,14 @@ impl RowHooks {
                 ("input", input),
                 ("mount", self.mount),
                 ("attrs", &self.attrs),
+                ("artwork", self.artwork),
                 ("record", &self.record),
                 (
                     "native-view",
-                    if self.native_views {
-                        "else if(row.nativeView)$modMountView(node,row.nativeView);"
-                    } else {
-                        ""
-                    },
+                    pick(
+                        self.native_views,
+                        "else if(row.nativeView)$modMountView(node,row.nativeView);",
+                    ),
                 ),
                 (
                     "window-children",
@@ -186,11 +200,10 @@ impl RowHooks {
                 ("placement", self.placement()),
                 (
                     "selection",
-                    if self.row_input {
-                        "if(fresh&&row.tag==='input')node.setSelectionRange(0,0,'none');"
-                    } else {
-                        ""
-                    },
+                    pick(
+                        self.row_input,
+                        "if(fresh&&row.tag==='input'&&node.selectionEnd)node.selectionEnd=0;",
+                    ),
                 ),
                 ("remove", &self.remove()),
                 ("after-patch", self.after_patch),

@@ -571,10 +571,10 @@ More: docs/recipes/list-rows.md (search, filter, the long-press menu)
 ## task: a timer, once or repeating (every, after)
 names: every, after, timer, interval, setInterval, setTimeout, debounce
 
-A root `task` has one schedule: `every(ms, action)` repeats, `after(ms, action)` fires once,
-`every(frame, action)` ticks once a display frame. `task t mount` runs from launch; `task t
-when cond` only while `cond` holds, and `key=x` restarts it when `x` changes. The interval is
-a literal number of milliseconds, and the action takes no parameters.
+`every(ms, action)` repeats, `after(ms, action)` fires once and `every(frame, action)`
+ticks each display frame. The action takes no parameters. Use literal milliseconds
+except for a gated or keyed `after`. `mount` starts at launch, `when cond` runs while
+`cond` holds and `key=x` restarts the task when `x` changes.
 
 ```contract
 component App
@@ -587,22 +587,20 @@ component App
     text `${seconds}s` testId="n"
 ```
 
-- A `derive` that reads `performanceNow()` is not read again as time passes: the tick's action
-  writes it to state. In a test `clock +N` fires the timers; never wait in real time.
-- Measure time, never count ticks: on a device, ticks missed while the app was suspended fire
-  once, not once each.
+- Store `performanceNow()` in state. A derive does not update as time passes.
+  Missed ticks fire once on resume. In tests, advance time with `clock +N`.
+- Each child use gets its own timer. Inside `if` or `match` arms, `for` rows,
+  tab panels or route screens, keep the task in the root.
 
-More: docs/recipes/timers.md
+More: docs/recipes/timers.md, docs/recipes/timer-in-a-component.md
 
 ## mutation: send a write and observe its reply
 names: send, mutate, post, put, patch, request
 
-A mutation holds its most recent shaped reply. Its value is `none` until a reply lands.
-On the web, declare the write's HTTP method, URL and body in Contract. An action calls
-it with `send`. Use `pending(name)` while the request is in flight. A shaped reply
-refreshes the reads named in `refreshes` and runs the action named in `then`.
-A second send replaces the outstanding request by default. Use `queue` to send one at
-a time or `parallel` to accept replies as they arrive. Parallel sends have no `then`.
+A mutation holds `none` until its first reply. Use `pending(added)` while waiting.
+A reply reruns the reads in `refreshes` and calls the action in `then`.
+A new send replaces the pending request. Use `queue` for one at a time or
+`parallel` for replies in arrival order (no `then`).
 
 ```contract
 type Reply = {
@@ -627,8 +625,8 @@ component App:
       text `Add (${items.length})`
 ```
 
-- One send of a mutation per path (`analyze-send-twice`): a second write needs its own mutation,
-  `queue` or `parallel`. Read the reply with `match added { case some(r) => r.ok, case none => false }`.
+Send once per path unless queued or parallel. Read the reply with
+`match added { case some(r) => r.ok, case none => false }`.
 
 More: docs/recipes/after-a-write.md
 
@@ -659,7 +657,7 @@ component App
 More: docs/recipes/fetch-loading-error.md
 
 ## source: one HTTP request declared in Contract (a GET, a GraphQL query), with no data module
-names: declared, http, get, rest, endpoint, url, api, graphql, json, pointer
+names: declared, http, get, rest, endpoint, url, api, graphql, json, pointer, refusal
 
 `source name(param: type) -> T` (or inside an `api` block) at the top of `app.contract` declares
 an HTTP read or write directly in Contract: `url` (required; `{param}` puts the argument in,
@@ -686,9 +684,13 @@ component App
     text `${now.temperature_2m}°` testId="temp"
 ```
 
-- `failure(now)`: `offline`, `timeout` or `refused` as the network failed, `error` for a status
-  outside 200–299 or a GraphQL `errors` (its `extensions.code` is `reason`), `shape` for an answer
-  outside the shape. Custom transforms, token refresh, pagination, and offline queues use named
+- For a status outside 200–299, a nonempty top-level string `reason` supplies both
+  `code` and `reason`. Add `refusal "error"` to try `error` second. An `api` sets a default
+  that a source can override or clear with `refusal none`. Without a matching string,
+  `code` is `"error"` and `reason` is `""`.
+- `failure(now)` can also report `offline`, `timeout`, `refused`, a GraphQL error
+  (`extensions.code` supplies `reason`) or `shape` for an answer outside the shape.
+  Custom transforms, token refresh, pagination, and offline queues use named
   exports in `app.ts`, or Rust when TypeScript cannot express the work well.
 - A `send` may use one with `method "POST"` and `body json`; rename a field in a `derive`.
 
@@ -864,7 +866,7 @@ component Tag
       text label
 ```
 
-- Resources, mutations and tasks are the root's: a child takes their results as props.
+- Pass results of root tasks, mutations and resources to children as props.
 
 ## derive: a value computed from state
 names: computed, memo, useMemo, selector, getter
@@ -1032,7 +1034,7 @@ routes nav
 
 component App
   state query = ""
-  state notes = ["Groceries", "Ideas", "Recipes"]
+  state notes: string[3] = ["Groceries", "Ideas", "Recipes"]
   derive shown = notes.filter(n => n.toLowerCase().includes(query.trim().toLowerCase()))
   action search(v: string)
     query = v
@@ -1105,13 +1107,16 @@ component App
 
 More: docs/recipes/list-rows.md
 
-**A search tab.** The root tab that says `rel="search"` (HTML's link type for "an interface
-for searching") is the app's search tab, a destination of its own: it stays `role="tab"`, and is written last. On iOS 18 and later it is a
-`UISearchTab` with the tab's own symbol and label; its root route's header `input
-type="search"` is its field, which UIKit moves into the bar when the tab is selected. With
-`autofocus` on that field, iOS 26 sets the tab apart at the bar's trailing end and opens the
-field each time the tab is selected; without it, the tab is one among the others. The web,
-the Mac's sidebar and the other hosts keep the tab where it is written.
+**A search tab.** Add `rel="search"` to the last root tab and keep `role="tab"`. On iOS 18
+and later, UIKit shows a `UISearchTab` with the tab's own symbol and label.
+
+With no search field, iOS 26.5 sets the tab apart at the trailing end of the bar.
+iOS 27.0 and 27.2 group it with the other tabs. The web, the Mac's sidebar and the
+other hosts keep the tab where it is written.
+
+To add a search field, put `input type="search"` in the `header` of the tab's root route.
+On iOS, `autofocus` only requests focus when the field appears. In the example below,
+tapping Speakers on iOS 27.0 opens the field and the tab stays grouped.
 
 ```contract
 routes nav
@@ -1138,7 +1143,7 @@ component App
                   text (e.name == "home" ? "Home" : "Speakers") role="heading" aria-level=1
                   if e.name == "find"
                     input type="search" autofocus value=query input=edit placeholder="Search speakers"
-                      testId="speaker-search"
+                      aria-label="Search speakers" testId="speaker-search"
                 scroll flex=1 min-height=0
                   text query
       row role="tablist"
@@ -1154,8 +1159,8 @@ component App
 
 - A field on a list's own screen filters that list (`contract vocab search`); a search tab
   searches the app. Never push a route for the bar's search.
-- `role="search"` on a tab  is refused: a tablist owns only tabs. A second
-  `rel="search"`, or one not on the last tab, is a warning.
+- A tablist accepts only tabs, so `role="search"` on a tab is an error. A second
+  `rel="search"`, or one before the last tab, triggers a warning.
 - A test taps the tab and types its field: `tap "tab-find"`, `type "speaker-search" "One"`.
 
 More: docs/recipes/tabs.md
@@ -1343,7 +1348,7 @@ component App:
       text `${n}`
 ```
 
-For iOS and Android, call `haptic(kind)` in the action. It plays after the action commits.
+On iOS, Android and the web, call `haptic(kind)` to request feedback after the action commits.
 An action can also report an outcome with `"success"`, `"warning"` or `"error"`.
 Use `exact check web`, `exact check ios` or `exact check android` to check the app for its host.
 
@@ -1388,9 +1393,10 @@ component App
       button press=save testId="save"
         text "Save"
       if toast != ""
-        text toast position="absolute" bottom=32 left=16 right=16 padding=12 border-radius=12 text-align="center"
+        box position="absolute" bottom=32 left=16 right=16 padding=12 border-radius=12
           backgroundMaterial="thin" box-shadow="0 4px 16px rgba(0, 0, 0, 0.2)" pointer-events="none"
           aria-live="polite" testId="toast"
+          text toast text-align="center"
 ```
 
 - A material takes the colour of what is behind it, so over a page of its own colour (a thin
@@ -1648,10 +1654,11 @@ component App
       text "3 patterns" color="ink"
 ```
 
-- `contract forma import css tokens.css` writes a stylesheet's `:root` custom properties
-  into `app.forma`, a `prefers-color-scheme: dark` redeclaration as `light-dark()`, between
-  `// forma:import tokens.css` and `// forma:end`; after an edit, import again. A `.dark` or
-  `[data-theme]` scope, or a value built around a `var()`, is refused by name.
+- `contract forma import css tokens.css` writes `:root` custom properties into `app.forma`
+  between `// forma:import tokens.css` and `// forma:end`. A `prefers-color-scheme: dark`
+  override makes a `light-dark()` pair. Import again to replace that block. If the importer
+  refuses a scope such as `.dark` or `[data-theme]`, or a value built around a `var()`,
+  it names the offending property and writes nothing.
 - A token of another kind (`color="var(--space)"` for a length) is refused as its name is.
 - JavaScript's `var`, a name inside an action, is `let` (`contract vocab let`).
 

@@ -190,7 +190,7 @@ pub(super) fn write_codec(out: &mut String, row: &str, fields: &[Field], tail: &
             "strings32" => {
                 // Each entry is at least its four-byte length: a count the bytes left
                 // cannot hold is refused before an entry is read.
-                "{ let n = r.count()?; if n > r.remaining() / 4 { return Err(PlanError::BadCount(n as u32)); } let mut v = Vec::new(); for _ in 0..n { v.push(r.string()?); } v }".into()
+                "{ let n = r.count()?; if n > r.remaining() / 4 { return Err(PlanError::BadCount(n as u32)); } let mut v = Vec::with_capacity(n); for _ in 0..n { v.push(r.string()?); } v }".into()
             }
             "operation" => "Operation::read(r)?".into(),
             "code" => "Code { offset: r.u32()?, len: r.u32()? }".into(),

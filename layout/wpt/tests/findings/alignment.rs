@@ -1,6 +1,102 @@
 use super::*;
 
 #[test]
+fn flex_items_blockify_hyphenated_elements_but_keep_their_inline_children() {
+    let page = r#"<style>
+        flex-stack { display:flex; flex-direction:column; height:120px; line-height:0 }
+        stack-item { flex:1 1 auto }
+        word-box { display:inline-block; width:10px; height:20px }
+        </style>
+        <flex-stack id="t">
+          <stack-item style="writing-mode:vertical-rl" data-expected-display="block" data-expected-height="70">
+            <word-box data-expected-display="inline-block"></word-box><word-box></word-box>
+          </stack-item>
+          <stack-item data-expected-height="50"><word-box></word-box></stack-item>
+        </flex-stack>"#;
+    admit(page, CHECK);
+    let shorter = page.replacen("<word-box></word-box>", "", 1);
+    assert!(matches!(
+        fixture(&shorter, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-height" && d.got == "60"
+    ));
+    admit(
+        &format!(
+            r#"{AHEM}<div id="t" style="display:flex;font:20px/1 Ahem">
+            <box-item data-expected-display="block"><box-item data-expected-display="inline">X</box-item></box-item>
+            </div>"#
+        ),
+        READY,
+    );
+    for name in ["wordbox", "word--box", "word-box:part"] {
+        refuse(
+            &format!(r#"<{name} id="t" data-expected-display="inline"></{name}>"#),
+            CHECK,
+            &format!("element {name}"),
+        );
+    }
+    refuse(
+        page,
+        "<script>customElements.define('word-box',class extends HTMLElement{});checkLayout('#t')</script>",
+        "script",
+    );
+}
+
+#[test]
+fn flex_padding_moves_children_within_a_positioned_item_after_body_text() {
+    let page = r#"Introductory text.
+        <card-row id="t" style="display:flex;width:240px">
+          <card-item style="position:relative;padding-left:25%">
+            <div style="width:40px;height:10px" data-offset-x="60"></div>
+          </card-item>
+        </card-row>"#;
+    admit(page, CHECK);
+    let narrow = page.replace("240px", "160px");
+    assert!(matches!(
+        fixture(&narrow, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-offset-x" && d.got == "40"
+    ));
+    for dependent in [
+        page.replace("position:relative", "position:static"),
+        page.replace("position:relative", "position:sticky"),
+        page.replace("<card-item ", r#"<card-item data-offset-y="0" "#),
+        page.replace("display:flex", "display:inline-flex"),
+        page.replace(
+            "Introductory",
+            "<style>card-row:last-child{width:80px}</style>Introductory",
+        ),
+    ] {
+        refuse(&dependent, CHECK, "font");
+    }
+}
+
+#[test]
+fn forced_breaks_in_anonymous_body_lines_keep_flex_offsets_local() {
+    let page = r#"First line.<br>Second line.
+        <div id="t" style="display:flex;position:relative;flex-flow:column wrap;
+            max-height:120px;justify-content:center">
+          <div style="height:120px"></div>
+          <div style="height:50px" data-offset-y="35"></div>
+        </div>"#;
+    let run = fixture(page, CHECK, crate::seeds::HARNESS);
+    assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+    let html = run.html.unwrap();
+    assert!(html.contains("First line.<br") && html.contains(">Second line."));
+    let start = page.replace("justify-content:center", "justify-content:start");
+    assert!(matches!(
+        fixture(&start, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-offset-y" && d.got == "0"
+    ));
+    for dependent in [
+        page.replace("<br>", "<br clear=both>"),
+        page.replace("position:relative", "position:static"),
+        page.replace("data-offset-y", "data-expected-client-height"),
+        page.replace("First line.", "<div style='float:left'></div>First line."),
+    ] {
+        refuse(&dependent, CHECK, "br context");
+    }
+}
+
+#[test]
 fn seeded_anonymous_body_lines_preserve_local_item_geometry() {
     let page = r#"First line.
         <div style="display:grid;position:relative;grid-template-columns:30px 20px">
@@ -30,6 +126,7 @@ fn seeded_anonymous_body_lines_preserve_local_item_geometry() {
 fn seeded_anonymous_body_lines_require_independent_geometry() {
     let page = r#"Label<div id="t" style="display:flex;position:relative">
         <div data-offset-y="0"></div></div>"#;
+    admit(&page.replace("Label", "<p>Label</p>"), CHECK);
     for unsafe_page in [
         page.replace("position:relative", "position:static"),
         page.replace("position:relative", "position:static")
@@ -37,9 +134,17 @@ fn seeded_anonymous_body_lines_require_independent_geometry() {
         page.replace(r#"id="t""#, r#"id="t" data-offset-y="0""#),
         page.replace("data-offset-y", "data-expected-client-height"),
         page.replace("data-offset-y", "data-expected-scroll-height"),
+        // The label keeps the row below the sticky inset. Without it the
+        // row starts at 8 px and the child's offset changes from 0 to 12 px.
+        page.replace("display:flex", "display:flex;height:60px")
+            .replace(
+                "<div data-",
+                "<div style='position:sticky;top:20px;height:10px' data-",
+            ),
+        page.replace("<div data-", "<div id='log' data-"),
         page.replace("display:flex", "display:inline-flex"),
         page.replace("></div>", ">Text</div>"),
-        page.replace("Label", "<p>Label</p>"),
+        page.replace("Label", "<p>Label</p>more text"),
         page.replace("Label", r#"<div style="float:left"></div>Label"#),
         page.replace("Label", r#"<div style="position:absolute"></div>Label"#),
         page.replace("Label", r#"<body data-expected-height="0">Label"#),
@@ -318,10 +423,17 @@ fn single_axis_scrolling_checks_only_geometry_local_to_the_scroll_boxes() {
         matches!(fixture(&moved, CHECK, crate::seeds::HARNESS).outcome,
         Outcome::Differs(d) if d.attribute == "data-offset-x" && d.got == "-40")
     );
+    admit(
+        &page.replace("overflow:hidden clip", "overflow:visible"),
+        CHECK,
+    );
     for dependent in [
         page.replace("position:relative", "position:static"),
         page.replace("data-expected-width", "data-expected-client-width"),
-        page.replace("overflow:hidden clip", "overflow:visible"),
+        page.replace(
+            "overflow:hidden clip",
+            "overflow:visible;position:sticky;top:100px",
+        ),
         page.replace("Intro", "<span>Intro</span>"),
         page.replace("display:grid", "display:grid;float:left"),
         page.replace("id=\"t\"", "id=\"t\" data-offset-y=\"10\""),
@@ -341,11 +453,13 @@ fn single_axis_scrolling_checks_only_geometry_local_to_the_scroll_boxes() {
         "<script>checkLayout('.check')</script>",
         "font",
     );
-    refuse(
-        page,
-        "<script>document.getElementById('t').style.width='20px';checkLayout('#t')</script>",
-        "font",
+    let resize =
+        "<script>document.getElementById('t').style.width='20px';checkLayout('#t')</script>";
+    assert!(
+        matches!(fixture(page, resize, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-offset-x" && d.got == "-70")
     );
+    admit(&page.replace("-30", "-70"), resize);
 }
 
 #[test]
@@ -354,10 +468,12 @@ fn overlay_scrollbars_leave_the_padding_box_available() {
         data-expected-width="206" data-expected-client-width="200"
         data-expected-height="56" data-expected-client-height="50"></div>"#;
     admit(page, CHECK);
+    let thin = page.replace("overflow:scroll", "overflow:scroll;scrollbar-width:thin");
+    admit(&thin, CHECK);
     refuse(
-        &page.replace("overflow:scroll", "overflow:scroll;scrollbar-width:thin"),
+        &thin.replace("thin", "stable"),
         CHECK,
-        "scrollbar geometry",
+        "value scrollbar-width",
     );
     refuse(
         &page.replace(
@@ -372,6 +488,108 @@ fn overlay_scrollbars_leave_the_padding_box_available() {
         CHECK,
         "scrollbar geometry",
     );
+}
+
+#[test]
+fn fractional_offsets_do_not_change_the_client_size() {
+    let page = r#"<div style="padding:1px">
+        <div id="t" style="overflow:scroll;margin:0.25px 0.5px;width:200.5px;height:50.25px;border:1px solid"
+          data-expected-client-width="201" data-expected-client-height="50"></div>
+        </div>"#;
+    admit(page, CHECK);
+    for (metric, expected, stale) in [("width", "201", "200"), ("height", "50", "51")] {
+        let attr = format!("data-expected-client-{metric}");
+        let changed = page.replace(&format!("=\"{expected}\""), &format!("=\"{stale}\""));
+        assert!(matches!(
+            fixture(&changed, CHECK, crate::seeds::HARNESS).outcome,
+            Outcome::Differs(d) if d.attribute == attr && d.got == expected
+        ));
+    }
+}
+
+#[test]
+fn forced_overlay_scrollbars_leave_viewport_units_unchanged() {
+    let page = r#"<style>html{overflow-y:scroll;scrollbar-gutter:stable both-edges}
+        body{margin:0}</style><div id="t" style="width:100vw;height:100vh"
+        data-expected-width="800" data-expected-height="600"></div>"#;
+    for axis in ["x", "y"] {
+        let source = page.replace("overflow-y", &format!("overflow-{axis}"));
+        let run = fixture(&source, CHECK, crate::seeds::HARNESS);
+        assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+        let reading = run.html.unwrap();
+        assert!(reading.contains(&format!("overflow-{axis}:scroll;")));
+        assert!(reading.contains("scrollbar-gutter:stable both-edges;"));
+        for (unit, larger) in [("100vw", "801px"), ("100vh", "601px")] {
+            refuse(&source.replace(unit, larger), CHECK, "scrollbar geometry");
+        }
+    }
+    let narrower = page.replace("800", "785");
+    assert!(matches!(
+        fixture(&narrower, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-width" && d.got == "800"
+    ));
+}
+
+#[test]
+fn viewport_queries_use_both_physical_dimensions_before_scrollbar_deductions() {
+    let page = |query: &str, height| {
+        format!(
+            r#"<style>
+                html {{ overflow-y:scroll; scrollbar-gutter:stable both-edges }}
+                #t {{ height:12px; width:40px }}
+                @media ({query}) {{
+                    #t {{ height:34px; width:50px }}
+                    div {{ height:56px }}
+                }}
+                #t {{ width:60px }}
+            </style>
+            <p>Viewport size</p>
+            <div id="t" data-expected-width="60" data-expected-height="{height}"></div>"#
+        )
+    };
+    for query in [
+        "width = 100vw",
+        "HEIGHT=100VH",
+        "width = 100vmax",
+        "height = 100vmin",
+        "width/**/=800px",
+    ] {
+        admit(&page(query, 34), CHECK);
+    }
+    for query in [
+        "width = 100vh",
+        "height = 100vw",
+        "width = 799px",
+        "height = 601px",
+    ] {
+        admit(&page(query, 12), CHECK);
+    }
+    let smaller = page("width = 99vw", 34);
+    assert!(matches!(
+        fixture(&smaller, CHECK, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-height" && d.got == "12"
+    ));
+    let important = page("height = 600px", 12).replace("12px", "12px !important");
+    admit(&important, CHECK);
+    for query in [
+        "width > 799px",
+        "width = 100%",
+        "width = 50em",
+        "width = 799.99999px",
+        "width = 100 vw",
+        "width = 100vw extra",
+        "width = 100vw) and (height = 600px",
+        "orientation = landscape",
+    ] {
+        refuse(&page(query, 12), CHECK, "stylesheet rule @media");
+    }
+    for nested in [
+        "@import '/fonts/ahem.css';",
+        "@media (width = 100vw) { div { height:1px } }",
+    ] {
+        let source = page("width = 799px", 12).replace("div { height:56px }", nested);
+        refuse(&source, CHECK, "stylesheet rule @media");
+    }
 }
 
 #[test]
@@ -428,6 +646,17 @@ fn viewport_expectations_use_the_measured_client_box() {
     }
     refuse(page, &script.replace("#t", "#probe"), "unchecked target");
     refuse(
+        &format!("<style>[data-expected-width] {{ width:1px !important }}</style>{page}"),
+        script,
+        "script",
+    );
+    refuse(
+        &page.replace("id=\"t\"", "id=\"t\" data-expected-width=\"1\""),
+        &script.replace("#t", r#"#t[data-expected-width="1"]"#),
+        "script",
+    );
+    refuse(&format!("<div id='log'>{page}</div>"), script, "script");
+    refuse(
         &page.replace("overflow:scroll", "overflow:hidden"),
         script,
         "script",
@@ -443,6 +672,102 @@ fn viewport_expectations_use_the_measured_client_box() {
         script,
         "font",
     );
+}
+
+#[test]
+fn viewport_gutter_measurement_does_not_need_text_metrics() {
+    let page = r#"<style>html{overflow-y:scroll;scrollbar-gutter:stable both-edges}
+        body{margin:0;padding:0}</style>
+        <div id="t" style="width:100vw;box-sizing:border-box;border:3px solid"></div>
+        <div id="probe" style="overflow:scroll;width:200px">
+            <div style="min-height:100px">Scrolling text</div>
+        </div>"#;
+    let script = r#"<script>
+        const gap = probe.offsetWidth - probe.clientWidth;
+        let box = document.getElementById('t');
+        box.setAttribute("data-expected-width", window.innerWidth - 2 * gap);
+        checkLayout('#t');
+    </script>"#;
+    let run = fixture(page, script, crate::seeds::HARNESS);
+    assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+    assert_eq!((run.reading.calls, run.reading.expectations), (1, 1));
+    let html = run.html.unwrap();
+    assert!(html.contains(">Scrolling text</div>"));
+    assert!(html.contains("probe.offsetWidth - probe.clientWidth"));
+    admit(
+        &page.replace("width:200px", "width:200.5px;margin-left:0.5px"),
+        script,
+    );
+    let bordered = page.replace("width:200px", "width:200px;border-right:3px solid");
+    assert!(matches!(
+        fixture(&bordered, script, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.expected == "794" && d.got == "800"
+    ));
+    admit(&bordered.replace("100vw", "794px"), script);
+    for dependent in [
+        page.replace("width:200px", "width:max-content"),
+        page.replace("width:200px", "width:200px;min-width:min-content"),
+        page.replace("width:200px", "width:200px;aspect-ratio:2"),
+        page.replace("width:200px", "width:200px;writing-mode:vertical-rl"),
+        page.replace("min-height:100px", "float:right"),
+        page.replace("min-height:100px", "overflow:auto"),
+        page.replace("Scrolling text", "<span>More text</span>"),
+        page.replace("<div id=\"t\"", "<div id=\"t\" data-offset-y=\"0\""),
+        page.replace("id=\"probe\"", "id=\"probe\" data-expected-height=\"100\""),
+        page.replace("body{", "body{width:max-content;"),
+        format!("<style>#probe::before {{ content:''; display:block }}</style>{page}"),
+    ] {
+        refuse(&dependent, script, "font");
+    }
+    let self_check = script.replace("'t'", "'probe'").replace("#t", "#probe");
+    refuse(page, &self_check, "font");
+}
+
+#[test]
+fn preformatted_labels_do_not_move_items_within_their_offset_parent() {
+    let page = format!(
+        r#"{AHEM}<style>body {{ overflow:scroll }}</style>
+        <pre>First  label</pre>
+        <div id="t" style="position:relative;display:grid;grid:20px / 30px 40px;font:10px/1 Ahem">
+          <div style="grid-column:2;width:max-content"
+            data-offset-x="30" data-offset-y="0" data-expected-width="20">XX</div>
+        </div><pre>Second label</pre>"#
+    );
+    let run = fixture(&page, READY, crate::seeds::HARNESS);
+    assert!(matches!(run.outcome, Outcome::Matched), "{:?}", run.outcome);
+    assert_eq!((run.reading.elements, run.reading.expectations), (1, 3));
+    let html = run.html.unwrap();
+    assert!(html.contains(">First  label</pre>") && html.contains(">Second label</pre>"));
+    assert!(html.contains("font-family:monospace;") && html.contains("white-space:pre;"));
+    admit(
+        &page.replace("body { overflow:scroll", "html { overflow-y:scroll"),
+        READY,
+    );
+    let moved = page.replace("30px", "45px");
+    assert!(
+        matches!(fixture(&moved, READY, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-offset-x" && d.got == "45")
+    );
+    let wider = page.replace(">XX<", ">XXX<");
+    assert!(
+        matches!(fixture(&wider, READY, crate::seeds::HARNESS).outcome,
+        Outcome::Differs(d) if d.attribute == "data-expected-width" && d.got == "30")
+    );
+    for unsupported in [
+        page.replace("position:relative", "position:static"),
+        page.replace("position:relative", "position:sticky"),
+        page.replace("30px 40px", "30px 40px;float:left"),
+        page.replace("id=\"t\"", "id=\"t\" data-offset-y=\"0\""),
+        page.replace("<pre>", "<pre data-expected-height='20'>"),
+        page.replace("<pre>", "<pre style='width:50%'>"),
+        page.replace("First  label", "<span>Label</span>"),
+        page.replace("data-expected-width", "data-expected-client-width"),
+        page.replace("overflow:scroll", "overflow:hidden"),
+        page.replace("overflow:scroll", "overflow:clip"),
+        page.replace("body {", "html { overflow:auto } body {"),
+    ] {
+        refuse(&unsupported, READY, "font");
+    }
 }
 
 #[test]
@@ -467,8 +792,9 @@ fn floated_grid_sizes_are_independent_of_the_preceding_paragraph() {
     assert!(matches!(
         fixture(&changed, CHECK, crate::seeds::HARNESS).outcome,
         Outcome::Differs(d) if d.expected == "70" && d.got == "108"));
+    admit(&page.replace("float:left;", ""), CHECK);
     for dependent in [
-        page.replace("float:left;", ""),
+        page.replace("float:left;", "position:absolute;"),
         page.replace("data-expected-width", "data-expected-client-width"),
         page.replace("data-expected-width", "data-offset-y"),
         page.replace("Introduction", "<span>Introduction</span>"),

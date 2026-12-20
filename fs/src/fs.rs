@@ -94,8 +94,25 @@ pub fn read_bounded_file(
         return Err(std::io::Error::other(RESULT_LIMIT));
     }
     let cap = usize::try_from(cap).map_err(|_| std::io::Error::other(RESULT_LIMIT))?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
+    let initial = usize::try_from(meta.len()).unwrap_or(cap).min(cap);
+    let mut bytes = vec![0u8; initial];
+    let mut filled = 0usize;
+    while filled < initial {
+        if canceled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "read abandoned",
+            ));
+        }
+        let step = (64 * 1024).min(initial - filled);
+        let n = file.read(&mut bytes[filled..filled + step])?;
+        if n == 0 {
+            bytes.truncate(filled);
+            return Ok(bytes);
+        }
+        filled += n;
+    }
+    let mut probe = [0u8; 4096];
     loop {
         if canceled() {
             return Err(std::io::Error::new(
@@ -104,15 +121,15 @@ pub fn read_bounded_file(
             ));
         }
         let remaining = cap.saturating_sub(bytes.len());
-        let count = chunk.len().min(remaining.saturating_add(1));
-        let n = file.read(&mut chunk[..count])?;
+        let count = probe.len().min(remaining.saturating_add(1));
+        let n = file.read(&mut probe[..count])?;
         if n == 0 {
             return Ok(bytes);
         }
         if n > remaining {
             return Err(std::io::Error::other(RESULT_LIMIT));
         }
-        bytes.extend_from_slice(&chunk[..n]);
+        bytes.extend_from_slice(&probe[..n]);
     }
 }
 
@@ -135,14 +152,70 @@ fn open_native(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+fn json_str_len(s: &str) -> usize {
+    let mut len = s.len() + 2;
+    for &b in s.as_bytes() {
+        if b < 0x20 {
+            len += match b {
+                b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
+                _ => 5,
+            };
+        } else if b == b'"' || b == b'\\' {
+            len += 1;
+        }
+    }
+    len
+}
+
+fn json_stat_len(stat: &Stat) -> usize {
+    const KEYS: &str =
+        r#"{"isDirectory":,"isFile":,"isSymbolicLink":,"mode":,"modifiedMs":,"size":}"#;
+    let digits = |n: u64| n.max(1).ilog10() as usize + 1;
+    KEYS.len()
+        + if stat.is_directory { 4 } else { 5 }
+        + if stat.is_file { 4 } else { 5 }
+        + if stat.is_symlink { 4 } else { 5 }
+        + digits(u64::from(stat.mode))
+        + digits(stat.modified_ms)
+        + digits(stat.size)
+}
+
+#[test]
+fn seeded_result_lengths_match_compact_json() {
+    let mut text: String = ('\0'..=' ').collect();
+    text.push_str("é\"\\");
+    assert_eq!(
+        json_str_len(&text),
+        serde_json::to_vec(&text).unwrap().len()
+    );
+    let stat = Stat {
+        is_file: true,
+        is_directory: false,
+        is_symlink: false,
+        mode: 0,
+        modified_ms: 1_000_000,
+        size: u64::MAX,
+    };
+    let json = serde_json::json!({
+        "size": stat.size,
+        "isFile": stat.is_file,
+        "isDirectory": stat.is_directory,
+        "modifiedMs": stat.modified_ms,
+        "mode": stat.mode,
+        "isSymbolicLink": stat.is_symlink,
+    });
+    assert_eq!(
+        json_stat_len(&stat),
+        serde_json::to_vec(&json).unwrap().len()
+    );
+}
+
 pub(crate) fn push_name(
     names: &mut Vec<String>,
     used: &mut usize,
     name: String,
 ) -> std::io::Result<()> {
-    let encoded = serde_json::to_string(&name)
-        .map_err(std::io::Error::other)?
-        .len();
+    let encoded = json_str_len(&name);
     *used = used
         .checked_add(encoded)
         .and_then(|n| n.checked_add(usize::from(!names.is_empty())))
@@ -219,19 +292,26 @@ pub fn normalize(path: &str) -> Result<PathBuf, FsError> {
             "TypeError: path must be absolute: {path}"
         )));
     }
-    let mut parts: Vec<String> = Vec::new();
+    if path == "/"
+        || path[1..]
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    {
+        return Ok(PathBuf::from(path));
+    }
+    let mut normalized = PathBuf::with_capacity(path.len());
+    normalized.push("/");
     for component in Path::new(path).components() {
         match component {
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
-                if parts.pop().is_none() {
+                if !normalized.pop() {
                     return Err(FsError::OutsideRoot(format!(
                         "TypeError: path escapes the root: {path}"
                     )));
                 }
             }
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::Normal(part) => normalized.push(part),
             Component::Prefix(_) => {
                 return Err(FsError::InvalidArgument(format!(
                     "TypeError: unsupported path: {path}"
@@ -239,12 +319,12 @@ pub fn normalize(path: &str) -> Result<PathBuf, FsError> {
             }
         }
     }
-    Ok(PathBuf::from(format!("/{}", parts.join("/"))))
+    Ok(normalized)
 }
 
 pub fn realize(path: &Path) -> PathBuf {
     let mut existing = path;
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     loop {
         if let Ok(canonical) = std::fs::canonicalize(existing) {
             let mut out = canonical;
@@ -255,7 +335,7 @@ pub fn realize(path: &Path) -> PathBuf {
         }
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
-                rest.push(name.to_os_string());
+                rest.push(name);
                 existing = parent;
             }
             _ => return path.to_path_buf(),
@@ -492,7 +572,7 @@ pub fn open_read(
     if path.starts_with("home:/") || path.starts_with("bundle:/") {
         admit_as(grants, FsOp::ReadFile, Path::new(path), None)?;
         #[cfg(unix)]
-        return regular(crate::fs_roots::below(roots, path)?.0.open()?);
+        return regular(crate::fs_roots::below(roots, path, false)?.0.open()?);
         #[cfg(not(unix))]
         return Err(FsError::Unavailable(format!("unsupported: no {path} here")));
     }
@@ -546,7 +626,7 @@ fn native_below(
     roots: &FsRoots,
     path: &Path,
     write: bool,
-) -> Result<(crate::app_fs::Below, PathBuf), FsError> {
+) -> Result<(crate::app_fs::Below<'static>, PathBuf), FsError> {
     let capability = if write { "fs.write" } else { "fs.read" };
     let denied = FsError::Denied { capability };
     let target = PathPrefix::new(&path.to_string_lossy()).ok_or(denied.clone())?;
@@ -595,11 +675,14 @@ fn native_below(
             .iter()
             .cloned(),
     );
-    let native = parts.iter().fold(at, |at, part| at.join(part));
+    let mut native = at;
+    for part in &parts {
+        native.push(part);
+    }
     Ok((
         crate::app_fs::Below {
-            root,
-            parts,
+            root: crate::app_fs::RootFd::Owned(root),
+            parts: crate::app_fs::BelowParts::Owned(parts),
             name: "granted",
         },
         native,
@@ -669,7 +752,8 @@ fn reach(
         }
         let error = match crate::app_fs::directory_at(&dir, &part) {
             Ok(next) => {
-                (dir, at) = (next, at.join(&part));
+                dir = next;
+                at.push(&part);
                 continue;
             }
             Err(error) => error,
@@ -786,18 +870,24 @@ fn lstat_identity_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> Option<(u64
 fn lstat_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> Option<libc::stat> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: descriptor, terminated name, and buffer stay live throughout fstatat.
-    let got = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    (got == 0).then(|| unsafe { stat.assume_init() })
+    crate::app_fs::with_cstr_bytes(name.as_bytes(), |c| {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: descriptor, terminated name, and buffer stay live throughout fstatat.
+        let got = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if got == 0 {
+            Ok(unsafe { stat.assume_init() })
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+    .ok()
 }
 
 #[cfg(unix)]
@@ -826,22 +916,22 @@ fn made_by_this_user(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Re
     if !matches!(refused, Some(libc::EACCES | libc::EROFS)) {
         return Ok(true);
     }
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: descriptor, terminated name, and buffer stay live throughout fstatat.
-    let got = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if got != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { stat.assume_init() }.st_uid == user)
+    crate::app_fs::with_cstr_bytes(name.as_bytes(), |c| {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: descriptor, terminated name, and buffer stay live throughout fstatat.
+        let got = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if got != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { stat.assume_init() }.st_uid == user)
+    })
 }
 
 /// Execute a filesystem operation with explicit session-owned context (`FsContext`).
@@ -861,18 +951,12 @@ pub fn run_with_context(
                 .and_then(|n| n.checked_div(3))
                 .and_then(|n| n.checked_mul(4))
                 .and_then(|n| n.checked_add(13)),
-            FsResult::Text(text) => serde_json::to_string(text).ok().map(|s| s.len()),
-            FsResult::Names(names) => serde_json::to_vec(names).ok().map(|s| s.len()),
-            FsResult::Stat(stat) => serde_json::to_vec(&serde_json::json!({
-                "size": stat.size,
-                "isFile": stat.is_file,
-                "isDirectory": stat.is_directory,
-                "modifiedMs": stat.modified_ms,
-                "mode": stat.mode,
-                "isSymbolicLink": stat.is_symlink,
-            }))
-            .ok()
-            .map(|s| s.len()),
+            FsResult::Text(text) => Some(json_str_len(text)),
+            FsResult::Names(names) => names
+                .iter()
+                .try_fold(2usize, |acc, n| acc.checked_add(json_str_len(n)))
+                .and_then(|n| n.checked_add(names.len().saturating_sub(1))),
+            FsResult::Stat(stat) => Some(json_stat_len(stat)),
             FsResult::Done => Some(4),
         };
         if size.is_none_or(|n| n > ctx.limits.bytes) {

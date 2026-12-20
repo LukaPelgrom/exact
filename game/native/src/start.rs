@@ -38,6 +38,7 @@ pub struct Start<G: Game> {
     consumer: Option<fn(Run, Reader) -> Consumer>,
     surface: Option<fn() -> Box<dyn crate::Surface>>,
     store: Option<PathBuf>,
+    stops_on_refused_save: bool,
     pictures: Option<(PathBuf, Add)>,
     shaders: Option<std::sync::Arc<[u8]>>,
 }
@@ -52,6 +53,7 @@ impl<G: Game> Clone for Start<G> {
             consumer: self.consumer,
             surface: self.surface,
             store: self.store.clone(),
+            stops_on_refused_save: self.stops_on_refused_save,
             pictures: self.pictures.clone(),
             shaders: self.shaders.clone(),
         }
@@ -71,6 +73,7 @@ impl<G: Game> Start<G> {
             consumer: None,
             surface: None,
             store: None,
+            stops_on_refused_save: false,
             pictures: None,
             shaders: None,
         }
@@ -142,7 +145,17 @@ impl<G: Game> Start<G> {
         Ok(self.store(default_store(application)?))
     }
 
-    #[cfg(debug_assertions)]
+    /// Stops launch if this build cannot restore the save in [`Self::store`] or
+    /// [`Self::store_default`]. The host reports the cause and leaves the world
+    /// and settings in place, even when a held run requests `--load FILE`.
+    /// By default the host discards a refused save and starts a new world.
+    pub fn stop_on_refused_save(self) -> Self {
+        Start {
+            stops_on_refused_save: true,
+            ..self
+        }
+    }
+
     pub(crate) fn keeps_saves(&self) -> bool {
         self.store.is_some()
     }
@@ -207,27 +220,42 @@ impl<G: Game> Start<G> {
         let mut store = DirectoryStore::open(directory).map_err(|e| e.to_string())?;
         let (bindings, refusal) = match store.get(SAVE).map_err(|e| e.to_string())? {
             Some(blob) => match (|| {
-                let (save, settings) = held::kept_parts(&blob)?;
-                let settings = exact_game_session::PlayerSettings::decode(settings)?;
-                let bindings = settings.bindings().cloned();
+                let (save, settings) = held::kept_parts(&blob).map_err(|error| {
+                    if self.stops_on_refused_save {
+                        format!("E0743: {error}")
+                    } else {
+                        format!("E0743: stored data is malformed ({error}); fix: reset it and keep a new save")
+                    }
+                })?;
+                let mut settings = exact_game_session::PlayerSettings::decode(settings)?;
                 if !save.is_empty() {
                     session.load(save)?;
                 }
+                // The next settings write commits the merged table.
+                let conflicts = defaults
+                    .as_ref()
+                    .map(|stated| settings.add_stated(stated))
+                    .unwrap_or_default();
+                let bindings = settings.bindings().cloned();
                 session.restore_settings(settings)?;
+                for line in conflicts {
+                    eprintln!("{line}");
+                }
                 Ok::<_, String>(bindings)
             })() {
                 Ok(bindings) => (bindings, None),
-                Err(error) => {
+                Err(reason) if self.stops_on_refused_save => {
+                    let cause = reason
+                        .rsplit_once("; fix: ")
+                        .map_or(reason.as_str(), |(why, _)| why);
+                    return Err(format!(
+                        "{cause}; the stored save is kept; fix: open it with a build that reads it, or \
+                         start without Start::stop_on_refused_save to discard it with its settings"
+                    ));
+                }
+                Err(reason) => {
                     store.drop(SAVE).map_err(|e| e.to_string())?;
                     *session = self.session(None)?;
-                    let coded = error.as_bytes().get(0..5).is_some_and(|code| {
-                        code[0] == b'E' && code[1..].iter().all(u8::is_ascii_digit)
-                    });
-                    let reason = if coded {
-                        error
-                    } else {
-                        format!("E0743: stored data is malformed ({error}); fix: reset it and keep a new save")
-                    };
                     (defaults, Some(reason))
                 }
             },

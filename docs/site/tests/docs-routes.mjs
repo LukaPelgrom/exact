@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test';
+import { decodePng } from '../../../tools/browser/png.mjs';
 import { ogSiteName, site } from '../constants/site.ts';
 
 export function registerDocsRouteTests({ visit, withPage, visitWithTools, headingInView, headTags, headBecomes, getOrigin }) {
+  const starsUrl = 'https://api.github.com/repos/expo/exact';
+  const starsKey = 'dev.exact.docs:github-stars';
+
   test('the home page presents the principles, guide cards and agent resources', () => withPage({}, async page => {
     await visit(page, '/docs');
     const principles = page.getByTestId('principles');
@@ -121,6 +125,7 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       ['cli', 'check', '/check-format-and-fix'],
       ['cli', 'studio-edit', '/studio-scenarios'],
       ['diagnostics', 'sessionno-target', '/sessions'],
+      ['compiler-diagnostics', 'type-unknown-name', '/types'],
       ['cli', 'build-for-the-web', ''],
     ]) {
       const path = `/docs/reference/${guide}`;
@@ -170,12 +175,85 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
     await headingInView(page);
   }));
 
-  test('the landing page respects reduced motion and remembers its theme', () => withPage({ reducedMotion: 'reduce', colorScheme: 'light' }, async page => {
+  test('landing GitHub stars load once, remain cached for an hour and stay beside the release', () => withPage({}, async page => {
+    const now = new Date('2026-12-17T12:00:00Z');
+    await page.clock.setFixedTime(now);
+    let requests = 0;
+    await page.route(starsUrl, route => route.fulfill({ json: { stargazers_count: 12344 + ++requests } }));
+    await visit(page, '/docs');
+    expect(requests).toBe(0);
     await visit(page, '/');
-    expect(await page.locator('#landing > :last-child').getAttribute('data-testid')).toBe('agent-prompt');
-    expect(await page.locator('#landing-wordmark svg, #landing-copy').evaluateAll(elements =>
-      elements.map(el => getComputedStyle(el).animationName)
-    )).toEqual(['none', 'none']);
+    expect(await page.locator('#landing-stars').count()).toBe(1);
+    await page.locator('#landing-stars[aria-busy="false"]').waitFor();
+    const stars = page.getByRole('link', { name: '12,345 GitHub stars for expo/exact', exact: true });
+    expect(await stars.innerText()).toBe('12,345');
+    expect(await stars.getAttribute('href')).toBe('https://github.com/expo/exact/stargazers');
+    expect(requests).toBe(1);
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), starsKey)).toEqual({ count: 12345, at: now.getTime() });
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await stars.evaluate(async link => {
+        const icon = link.querySelector('img');
+        await icon.decode();
+        const count = link.querySelector('#landing-star-count').getBoundingClientRect();
+        const release = document.querySelector('[data-testid="placeholder-docs-link"]').getBoundingClientRect();
+        const box = link.getBoundingClientRect();
+        return {
+          iconLoaded: icon.naturalWidth > 0,
+          iconBeforeCount: icon.getBoundingClientRect().right <= count.left,
+          besideRelease: release.right <= box.left && Math.abs(release.y - box.y) < 1,
+          font: getComputedStyle(link).fontSize,
+          overflows: document.documentElement.scrollWidth > innerWidth,
+        };
+      })).toEqual({ iconLoaded: true, iconBeforeCount: true, besideRelease: true, font: '12px', overflows: false });
+    }
+    await visit(page, '/');
+    expect(await stars.innerText()).toBe('12,345');
+    expect(requests).toBe(1);
+    await page.clock.setFixedTime(new Date(now.getTime() + 3600000));
+    await visit(page, '/');
+    await page.locator('#landing-stars[aria-busy="false"]').waitFor();
+    expect(await page.locator('#landing-star-count').innerText()).toBe('12,346');
+    expect(requests).toBe(2);
+  }));
+
+  test('landing GitHub stars keep an honest fallback when the request fails or the count is invalid', () => withPage({}, async page => {
+    let response;
+    let requests = 0;
+    await page.route(starsUrl, route => {
+      requests++;
+      return response ? route.fulfill(response) : route.abort();
+    });
+    for (response of [null, { status: 403, json: {} }, ...[-1, 1.5, '12345'].map(count => ({ json: { stargazers_count: count } }))]) {
+      await visit(page, '/');
+      await page.locator('#landing-stars[aria-busy="false"]').waitFor();
+      expect(await page.getByRole('link', { name: 'GitHub stars for expo/exact', exact: true }).innerText()).toBe('Star');
+      expect(await page.evaluate(key => localStorage.getItem(key), starsKey)).toBeNull();
+      expect(await page.getByRole('button', { name: 'Try it', exact: true }).isVisible()).toBe(true);
+    }
+    expect(requests).toBe(5);
+  }));
+
+  test('landing GitHub stars recover from malformed cache and unavailable storage', () => withPage({}, async page => {
+    let requests = 0;
+    await page.route(starsUrl, route => {
+      requests++;
+      return route.fulfill({ json: { stargazers_count: 0 } });
+    });
+    await page.addInitScript(key => { try { localStorage.setItem(key, '{broken'); } catch {} }, starsKey);
+    await visit(page, '/');
+    await page.locator('#landing-stars[aria-busy="false"]').waitFor();
+    expect(await page.locator('#landing-star-count').innerText()).toBe('0');
+    await page.addInitScript(() => Object.defineProperty(window, 'localStorage', { get() { throw new Error('Storage denied'); } }));
+    await visit(page, '/');
+    await page.locator('#landing-stars[aria-busy="false"]').waitFor();
+    expect(await page.getByRole('link', { name: '0 GitHub stars for expo/exact', exact: true }).innerText()).toBe('0');
+    expect(requests).toBe(2);
+  }));
+
+  test('the landing page remembers its theme', () => withPage({ reducedMotion: 'reduce', colorScheme: 'light' }, async page => {
+    await visit(page, '/');
+    expect(await page.locator('#landing-showcase > :last-child').getAttribute('id')).toBe('landing-footer');
     const toggle = page.getByRole('switch', { name: 'Dark mode' });
     expect(await toggle.getAttribute('aria-checked')).toBe('false');
     await toggle.click();
@@ -184,7 +262,7 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
     expect(await page.locator('html').getAttribute('data-theme')).toBe('dark');
   }));
 
-  test('the Exact landing page copies the app prompt and Start here opens the docs homepage', () => withPage({}, async page => {
+  test('the Exact landing page scales its artwork, copies the app prompt with Try it and Docs opens the docs homepage', () => withPage({}, async page => {
     const readHead = () => page.evaluate(() => {
       const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute('href') ?? null;
       const markdown = document.querySelector('link[rel="alternate"][type="text/markdown"]')?.getAttribute('href') ?? null;
@@ -225,21 +303,146 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       breadcrumbs: [],
     });
 
+    expect(await page.locator('#landing-header, #landing-platforms, #landing-footer').evaluateAll(elements =>
+      elements.map(element => getComputedStyle(element).fontSize)
+    )).toEqual(['12px', '12px', '12px']);
+    expect(await page.getByRole('group', { name: 'Build for', exact: true }).count()).toBe(1);
+    expect(await page.getByText('Build for', { exact: true }).isVisible()).toBe(false);
+    const viewport = page.viewportSize();
+    for (const width of [viewport.width, 320]) {
+      await page.setViewportSize({ width, height: viewport.height });
+      const layout = await page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const header = box('#landing-header'), intro = box('#landing-intro'), copy = box('#landing-copy');
+        const stage = box('#landing-icon-stage'), panel = box('#landing-showcase'), footer = box('#landing-footer');
+        const start = box('[data-testid="placeholder-start-link"]'), trial = box('[data-testid="agent-prompt-copy"]');
+        const platforms = box('#landing-platforms'), viewport = document.documentElement.clientWidth;
+        return {
+          viewport, width: stage.width, height: stage.height, copyWidth: copy.width,
+          insets: [header.left, viewport - header.right, intro.left, footer.left, viewport - footer.right],
+          panelInsets: [panel.left, viewport - panel.right],
+          centered: stage.left + stage.width / 2 - viewport / 2,
+          lift: panel.top + panel.height / 2 - stage.top - stage.height / 2,
+          footerBottom: panel.bottom - footer.bottom,
+          belowIntro: panel.top >= intro.bottom,
+          platformsInline: Math.abs(platforms.top + platforms.height / 2 - start.top - start.height / 2) < 1,
+          platformsBelow: platforms.top >= Math.max(start.bottom, trial.bottom),
+          overflows: document.documentElement.scrollWidth > innerWidth,
+        };
+      });
+      const inset = width === 320 ? 24 : 36;
+      expect(layout.insets).toEqual([inset, inset, inset, inset, inset]);
+      expect(layout.panelInsets).toEqual([0, 0]);
+      expect(Math.abs(layout.width - Math.min(522, layout.viewport - inset * 2) * 0.75)).toBeLessThan(1);
+      expect(Math.abs(layout.width / layout.height - 1)).toBeLessThan(0.01);
+      expect(Math.abs(layout.copyWidth - Math.min(522, layout.viewport - inset * 2))).toBeLessThan(1);
+      expect(Math.abs(layout.centered)).toBeLessThan(1);
+      expect(Math.abs(layout.lift - 20)).toBeLessThan(1);
+      expect(Math.abs(layout.footerBottom - 11)).toBeLessThan(1);
+      expect(layout.belowIntro).toBe(true);
+      expect(width === 320 ? layout.platformsBelow : layout.platformsInline).toBe(true);
+      expect(layout.overflows).toBe(false);
+    }
+    await page.setViewportSize(viewport);
+    const icons = await page.locator('#landing-platforms img, #landing-footer img').evaluateAll(async images => {
+      await Promise.all(images.map(image => image.decode()));
+      return images.map(image => ({ name: image.alt, loaded: image.naturalWidth > 0, local: new URL(image.currentSrc).origin === location.origin }));
+    });
+    expect(icons).toEqual(['Web', 'iOS', 'macOS', 'Android', 'Windows', 'Linux', 'Terminal', 'Expo'].map(name => ({ name, loaded: true, local: true })));
+    for (const name of ['Web', 'iOS', 'macOS', 'Android', 'Windows', 'Linux', 'Terminal']) {
+      const icon = page.getByRole('img', { name, exact: true });
+      const target = await icon.getAttribute('aria-controls');
+      expect(await page.locator(`#${target}`).getAttribute('role')).toBe('tooltip');
+      expect(await page.locator(`#${target}`).textContent()).toBe(name);
+    }
+    const platforms = page.locator('#landing-platforms');
+    for (const [name, trigger] of [['iOS', 'hover'], ['macOS', 'focus']]) {
+      const icon = page.getByRole('img', { name, exact: true });
+      const tooltip = page.locator(`#${await icon.getAttribute('aria-controls')}`);
+      const boxes = [await icon.boundingBox(), await platforms.boundingBox()];
+      if (trigger === 'hover') await icon.hover({ position: { x: 1, y: boxes[0].height / 2 } });
+      else {
+        await page.getByRole('img', { name: 'iOS', exact: true }).focus();
+        await page.keyboard.press('Tab');
+        expect(await icon.evaluate(element => element === document.activeElement)).toBe(true);
+      }
+      await tooltip.waitFor({ state: 'visible' });
+      expect(await tooltip.innerText()).toBe(name);
+      const tooltipBox = await tooltip.boundingBox();
+      expect(Math.abs(tooltipBox.x + tooltipBox.width / 2 - boxes[0].x - boxes[0].width / 2)).toBeLessThan(1);
+      expect(tooltipBox.y).toBeGreaterThan(boxes[0].y + boxes[0].height);
+      expect([await icon.boundingBox(), await platforms.boundingBox()]).toEqual(boxes);
+      await page.keyboard.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      await page.mouse.move(0, 0);
+    }
+
+
     const markdown = await Bun.file(new URL('../pages/root.md', import.meta.url)).text();
     const prompt = markdown.match(/^```prompt [^\n]*\n([\s\S]*?)\n```$/m)[1];
-    const card = page.getByTestId('agent-prompt');
-    expect(await card.getByRole('heading', { name: 'Try it', exact: true }).count()).toBe(1);
-    expect(prompt).not.toContain('\n');
-    expect(await card.evaluate(el => el.getBoundingClientRect().width)).toBe(await page.locator('#landing-intro').evaluate(el => el.getBoundingClientRect().width));
-    expect(await card.getByTestId('agent-prompt-text').textContent()).toBe(prompt);
+    const source = page.getByTestId('agent-prompt').getByTestId('agent-prompt-text');
+    const docsMarkdown = await Bun.file(new URL('../pages/home.md', import.meta.url)).text();
+    const docsPrompt = docsMarkdown.match(/^```prompt [^\n]*\n([\s\S]*?)\n```$/m)[1];
+    expect(prompt).toBe(docsPrompt);
+    expect(await source.textContent()).toBe(prompt);
+    expect(await source.isVisible()).toBe(false);
     await page.evaluate(() => {
-      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedPrompt = text; } } });
+      window.copiedPrompts = [];
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedPrompts.push(text); } } });
     });
-    await page.getByRole('button', { name: 'Copy prompt' }).click();
-    await page.getByRole('button', { name: 'Copied', exact: true }).waitFor();
-    expect(await page.evaluate(() => window.copiedPrompt)).toBe(prompt);
+    const trial = page.getByRole('button', { name: 'Try it', exact: true });
+    const feedback = page.getByTestId('landing-copy-feedback');
+    const iconsVisible = () => Promise.all(['landing-copy-icon', 'landing-check-icon'].map(id => page.getByTestId(id).isVisible()));
+    expect(await iconsVisible()).toEqual([true, false]);
+    const message = page.getByText('prompt copied to clipboard', { exact: true });
+    const buttonState = () => trial.evaluate(async button => {
+      await Promise.all(button.getAnimations().map(animation => animation.finished));
+      const style = getComputedStyle(button), box = button.getBoundingClientRect();
+      return {
+        label: button.textContent.trim(), bounds: [box.x, box.y, box.width, box.height],
+        background: style.backgroundColor, border: style.borderColor, color: style.color,
+        outline: style.outlineStyle, shadow: style.boxShadow,
+      };
+    });
+    await trial.hover();
+    const beforeCopy = await buttonState();
+    expect(beforeCopy.outline).toBe('none');
+    await page.clock.install({ time: 0 });
+    await page.clock.pauseAt(1000);
+    await trial.click();
+    await message.waitFor();
+    expect(await feedback.getAttribute('role')).toBe('status');
+    expect(await feedback.evaluate(element => getComputedStyle(element).opacity)).toBe('1');
+    expect(await buttonState()).toEqual(beforeCopy);
+    expect(await iconsVisible()).toEqual([false, true]);
+    const buttonBox = await trial.boundingBox(), feedbackBox = await feedback.boundingBox();
+    expect(Math.abs(feedbackBox.x + feedbackBox.width / 2 - buttonBox.x - buttonBox.width / 2)).toBeLessThan(1);
+    expect(feedbackBox.y).toBeGreaterThan(buttonBox.y + buttonBox.height);
+    expect(await page.evaluate(() => window.copiedPrompts)).toEqual([prompt]);
+    await page.clock.runFor(1500);
+    await trial.click();
+    expect(await page.evaluate(() => window.copiedPrompts)).toEqual([prompt, prompt]);
+    expect(await message.count()).toBe(1);
+    await page.clock.runFor(600);
+    expect(await message.isVisible()).toBe(true);
+    await page.clock.runFor(1400);
+    await message.waitFor({ state: 'hidden' });
+    expect(await iconsVisible()).toEqual([true, false]);
+    await trial.click();
+    await message.waitFor();
+    await page.keyboard.press('Escape');
+    await message.waitFor({ state: 'hidden' });
+    expect(await iconsVisible()).toEqual([true, false]);
+    await trial.click();
+    await message.waitFor();
+    await page.locator('#landing-title').click();
+    await message.waitFor({ state: 'hidden' });
+    expect(await iconsVisible()).toEqual([true, false]);
+    expect(await trial.innerText()).toBe('Try it');
+    await page.clock.resume();
 
-    await page.getByRole('link', { name: 'Start here' }).click();
+    expect(await page.getByRole('link', { name: 'Docs', exact: true }).locator('img, svg').count()).toBe(0);
+    await page.getByRole('link', { name: 'Docs', exact: true }).click();
     await page.waitForURL(url => new URL(url).pathname === '/docs');
     await page.getByTestId('home-page').waitFor();
     await page.waitForFunction(expected => document.querySelector('link[rel="alternate"][type="text/markdown"]')?.getAttribute('href') === expected, `${site.origin}/docs.md`);
@@ -287,6 +490,99 @@ export function registerDocsRouteTests({ visit, withPage, visitWithTools, headin
       articleUrl: null,
       breadcrumbs: [],
     });
+  }));
+
+  test('the landing headline overlaps the Docs fade and preserves a selection made during the reveal', () => withPage({
+    reducedMotion: 'no-preference', colorScheme: 'light',
+  }, async page => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Animation.enable');
+    await cdp.send('Animation.setPlaybackRate', { playbackRate: 0 });
+    const headline = page.locator('#landing-copy');
+    const advance = ms => page.evaluate(async time => {
+      for (const animation of document.getAnimations()) animation.currentTime = time;
+      await new Promise(requestAnimationFrame);
+      return Number(getComputedStyle(document.querySelector('[data-testid="placeholder-start-link"]')).opacity);
+    }, ms);
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      await visit(page, '/');
+      const lines = await headline.evaluate(element =>
+        Math.round(element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight)));
+      expect(lines).toBeGreaterThan(1);
+      await advance(180);
+      const frame = decodePng(await headline.screenshot());
+      const painted = (x, y) => frame.data[(y * frame.width + x) * 4] < 240;
+      let leading = 0, trailing = 0, below = 0;
+      for (let y = 0; y < frame.height; y++) {
+        for (let x = 0; x < frame.width; x++) {
+          if (!painted(x, y)) continue;
+          if (y >= Math.ceil(frame.height / lines)) below++;
+          else if (x < frame.width / 3) leading++;
+          else if (x > frame.width * 2 / 3) trailing++;
+        }
+      }
+      expect(leading).toBeGreaterThan(20);
+      expect([trailing, below]).toEqual([0, 0]);
+      const docsStart = 900 + (lines - 1) * 200 - 120;
+      expect(await advance(docsStart)).toBe(0);
+      expect(await advance(docsStart + 16)).toBeGreaterThan(0);
+      await advance(docsStart + 600);
+      expect(await headline.evaluate(element => element.getAnimations({ subtree: true }).length)).toBe(0);
+    }
+    await visit(page, '/');
+    await advance(500);
+    const box = await headline.boundingBox();
+    await page.mouse.move(box.x, box.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 150, box.y + 10, { steps: 4 });
+    await page.mouse.up();
+    const selected = () => page.evaluate(() => getSelection().toString());
+    const text = await selected();
+    expect(text).toContain('Exact. Ultra');
+    await advance(2000);
+    expect(await selected()).toBe(text);
+  }));
+
+  test('the landing confirmation clears the platform icons on a phone and stays dismissed after a late copy', () => withPage({
+    viewport: { width: 320, height: 700 }, reducedMotion: 'reduce',
+  }, async page => {
+    await visit(page, '/');
+    const trial = page.getByRole('button', { name: 'Try it', exact: true });
+    const feedback = page.getByTestId('landing-copy-feedback');
+    await page.evaluate(() => {
+      window.pending = Promise.withResolvers();
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => window.pending.promise } });
+    });
+    await trial.click();
+    await page.keyboard.press('Escape');
+    await page.evaluate(async () => {
+      window.pending.resolve();
+      await new Promise(requestAnimationFrame);
+    });
+    expect(await feedback.textContent()).toBe('');
+    await trial.click();
+    await page.getByText('prompt copied to clipboard').waitFor();
+    const box = await feedback.boundingBox();
+    const icons = await page.locator('#landing-platforms').boundingBox();
+    expect(box.y + box.height).toBeLessThanOrEqual(icons.y);
+  }));
+
+  test('the landing prompt stays available for manual copying when clipboard access fails', () => withPage({}, async page => {
+    await visit(page, '/');
+    const source = page.getByTestId('agent-prompt-text');
+    const prompt = await source.textContent();
+    expect(prompt.length).toBeGreaterThan(0);
+    expect(await source.isVisible()).toBe(false);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } } });
+      document.execCommand = () => false;
+    });
+    await page.getByRole('button', { name: 'Try it', exact: true }).click();
+    await source.waitFor({ state: 'visible' });
+    expect(await page.evaluate(() => getSelection().toString())).toBe(prompt);
+    expect(await page.getByTestId('landing-copy-feedback').textContent()).toBe('');
+    expect(await page.getByRole('button', { name: 'Try it', exact: true }).isVisible()).toBe(true);
   }));
 
   test('navigating between / and /docs matches direct-load head tags', () => withPage({}, async page => {

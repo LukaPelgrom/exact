@@ -9,6 +9,7 @@ final class Snapshot {
 
   func node(_ id: UInt32) -> ExactSceneNode? { mounted }
   func row(_ id: UInt32, _ table: SceneTable) -> ExactSceneImageSource? { image }
+  func sideText(_ id: UInt32, _ table: SceneTable) -> String { path }
 }
 
 @MainActor final class SessionView: NSView {
@@ -20,7 +21,6 @@ final class Snapshot {
   func take() { deliveries += 1 }
 }
 
-func macImagePath(_ scene: Snapshot, _ id: UInt32) -> String { scene.path }
 func postAppNativeEvent(
   _ session: UnsafeMutableRawPointer, _ target: ExactSceneTarget, _ kind: UInt32,
   _ value: String, _ scene: Snapshot

@@ -24,6 +24,7 @@
 //!   left it, still out of effect after an inactive one, 0 if it is new.
 
 use super::Engine;
+use crate::animation::properties_in_mask;
 use crate::property::Property;
 
 /// What a consumer's timeline name resolved to (LLP 1057.003 D4).
@@ -57,11 +58,19 @@ pub(super) struct Timelines {
 }
 
 impl Timelines {
+    pub(super) fn is_empty(&self) -> bool {
+        self.bound.is_empty()
+    }
+
     /// Whether `node` is a timeline's source or follows one.
     pub(super) fn names(&self, node: u64) -> bool {
         self.sources.iter().any(|s| s.0 == node)
-            || self.bound.iter().any(|b| b.0 == node)
+            || self.is_bound(node)
             || self.scrolls.iter().any(|s| s.0 == node)
+    }
+
+    pub(super) fn is_bound(&self, node: u64) -> bool {
+        self.bound.iter().any(|b| b.0 == node)
     }
 }
 
@@ -169,7 +178,7 @@ impl Engine {
 
     /// Whether `node`'s animations follow a timeline instead of the clock.
     pub fn timeline_bound(&self, node: u64) -> bool {
-        self.timelines.bound.iter().any(|b| b.0 == node)
+        self.timelines.is_bound(node)
     }
 
     pub(super) fn forget_timelines(&mut self, node: u64) {
@@ -270,13 +279,14 @@ impl Engine {
         }
         // A lowering host's executor seeks its own copy (the web's glue); only
         // what the engine samples is painted from here.
-        let properties: Vec<Property> = self.animations[&node]
-            .iter()
-            .flat_map(|play| play.animation.keyframes.properties())
-            .filter(|p| !self.lowered_for(node, *p))
-            .collect();
-        for property in properties {
-            self.dirty.insert((node, property));
+        let mut mask = 0u32;
+        for play in &self.animations[&node] {
+            mask |= play.animation.keyframes.property_mask();
+        }
+        for property in properties_in_mask(mask) {
+            if !self.lowered_for(node, property) {
+                self.dirty.insert((node, property));
+            }
         }
     }
 }

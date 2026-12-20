@@ -1,4 +1,5 @@
 use super::*;
+use exact_core_plan::NativeBand;
 use exact_engine_api::{
     ContentOwnerId, EnvViewport, InsetViewport, OwnerSample, SafeAreaInsets, ViewportSample,
 };
@@ -8,7 +9,14 @@ mod owner;
 mod window;
 
 fn inset_points(edges: [i32; 4]) -> SafeAreaInsets {
-    let [top, right, bottom, left] = edges.map(|v| v as f32 / 64.);
+    insets(edges.map(|v| v as f32 / 64.))
+}
+
+fn inset_edges(s: SafeAreaInsets) -> [f32; 4] {
+    [s.top, s.right, s.bottom, s.left]
+}
+
+fn insets([top, right, bottom, left]: [f32; 4]) -> SafeAreaInsets {
     SafeAreaInsets {
         top,
         right,
@@ -25,53 +33,12 @@ pub enum KeyboardPolicy {
     Overlay,
 }
 
-fn to_core_segment(s: exact_engine_api::SegmentRect) -> exact_core::layout_seam::SegmentRect {
-    exact_core::layout_seam::SegmentRect {
-        x: s.x,
-        y: s.y,
-        width: s.width,
-        height: s.height,
-    }
-}
-
-fn to_core_fold(f: exact_engine_api::ViewportFold) -> exact_core::layout_seam::ViewportFold {
-    exact_core::layout_seam::ViewportFold {
-        posture: f.posture,
-        cols: f.cols,
-        rows: f.rows,
-        separating: f.separating,
-        hinge_x: f.hinge_x,
-        hinge_w: f.hinge_w,
-        hinge_y: f.hinge_y,
-        hinge_h: f.hinge_h,
-        segment_count: f.segment_count,
-        segments: [
-            to_core_segment(f.segments[0]),
-            to_core_segment(f.segments[1]),
-            to_core_segment(f.segments[2]),
-            to_core_segment(f.segments[3]),
-        ],
-    }
-}
-
-fn to_core_regions(r: exact_engine_api::LayoutRegions) -> exact_core::layout_seam::LayoutRegions {
-    exact_core::layout_seam::LayoutRegions {
-        present: r.present,
-        edges: r.edges,
-    }
-}
-
 pub(super) fn to_core_env(sample: &ViewportSample) -> exact_core::layout_seam::LayoutEnv {
     exact_core::layout_seam::LayoutEnv {
-        safe_area: [
-            sample.safe_area.top,
-            sample.safe_area.right,
-            sample.safe_area.bottom,
-            sample.safe_area.left,
-        ],
+        safe_area: inset_edges(sample.safe_area),
         viewport: [sample.width, sample.height],
-        regions: to_core_regions(sample.regions),
-        fold: to_core_fold(sample.fold),
+        regions: sample.regions,
+        fold: sample.fold,
         keyboard_height: sample.keyboard_height,
         keyboard_gap: 0.,
         window_content: None,
@@ -80,51 +47,15 @@ pub(super) fn to_core_env(sample: &ViewportSample) -> exact_core::layout_seam::L
     }
 }
 
-pub(super) fn from_core_fold(
-    f: exact_core::layout_seam::ViewportFold,
-) -> exact_engine_api::ViewportFold {
-    let seg = |s: exact_core::layout_seam::SegmentRect| exact_engine_api::SegmentRect {
-        x: s.x,
-        y: s.y,
-        width: s.width,
-        height: s.height,
-    };
-    exact_engine_api::ViewportFold {
-        posture: f.posture,
-        cols: f.cols,
-        rows: f.rows,
-        separating: f.separating,
-        hinge_x: f.hinge_x,
-        hinge_w: f.hinge_w,
-        hinge_y: f.hinge_y,
-        hinge_h: f.hinge_h,
-        segment_count: f.segment_count,
-        segments: [
-            seg(f.segments[0]),
-            seg(f.segments[1]),
-            seg(f.segments[2]),
-            seg(f.segments[3]),
-        ],
-    }
-}
-
 pub(super) fn from_core_env(env: &exact_core::layout_seam::LayoutEnv, font: f32) -> ViewportSample {
     ViewportSample {
         width: env.viewport[0],
         height: env.viewport[1],
         font,
-        safe_area: SafeAreaInsets {
-            top: env.safe_area[0],
-            right: env.safe_area[1],
-            bottom: env.safe_area[2],
-            left: env.safe_area[3],
-        },
-        regions: exact_engine_api::LayoutRegions {
-            present: env.regions.present,
-            edges: env.regions.edges,
-        },
+        safe_area: insets(env.safe_area),
+        regions: env.regions,
         keyboard_height: env.keyboard_height,
-        fold: from_core_fold(env.fold),
+        fold: env.fold,
         preferences: 0,
     }
 }
@@ -273,7 +204,7 @@ where
         let direct = style.window_inset_padding();
         let safe = self.window.layout_env().safe_area;
         let mut edges = 0;
-        let mut credit = |i: usize| {
+        let credit = |i: usize| {
             if matches!(style.padding[i], exact_core::style_ir::StyleValue::Math(_)) {
                 limits[i].map(|limit| used[i].min(limit) as f32 / 64.)
             } else {
@@ -284,12 +215,7 @@ where
         };
         Some(exact_engine_api::NavigationClearance {
             padding: inset_points(used),
-            credit: SafeAreaInsets {
-                top: credit(0),
-                right: credit(1),
-                bottom: credit(2),
-                left: credit(3),
-            },
+            credit: insets(core::array::from_fn(credit)),
             edges,
         })
     }
@@ -305,7 +231,31 @@ where
             env.safe_area,
             true,
         )?;
-        let (overlap, reach, gap, local) = session.port_observation(slot, Some(document))?;
+        let (mut overlap, reach, gap, local) = session.port_observation(slot, Some(document))?;
+        // Omit side overlap for a port that clips x. UIKit adjusts only scrollable axes,
+        // so a side inset here is sideways travel. Under `always` UIKit adjusts every
+        // edge, and the writer needs the band to leave that adjustment in place.
+        let clipped_x = session
+            .core()
+            .computed_style(slot)
+            .is_some_and(|s| matches!(s.overflow[0], 1 | 4));
+        if clipped_x {
+            use exact_core::scene_delta::columns::Value;
+            let always = session
+                .reader()
+                .get(slot)
+                .and_then(|row| row.properties.carried())
+                .is_some_and(|set| {
+                    matches!(
+                        set.get(exact_schema::PropId::ScrollInsetAdjustment as u16),
+                        Some(Value::Str(text)) if text.with_str(|s| s.trim() == "always")
+                    )
+                });
+            if !always {
+                overlap[1] = 0;
+                overlap[3] = 0;
+            }
+        }
         let mut keyboard = SafeAreaInsets::default();
         let height = local.map_or(env.keyboard_height - env.keyboard_gap, |depth| {
             depth as f32 / 64.
@@ -331,15 +281,8 @@ where
 
     /// Current local observation for a mounted box under a reported route.
     pub fn local_safe_area(&self, target: ContentOwnerId) -> Option<SafeAreaInsets> {
-        let session = self.session.as_ref()?;
-        let slot = session.shown_target(&self.view.numbers, target.node, target.generation)?;
-        let [top, right, bottom, left] = session.local_safe_area(slot)?.map(|v| v as f32 / 64.);
-        Some(SafeAreaInsets {
-            top,
-            right,
-            bottom,
-            left,
-        })
+        let (session, slot) = self.shown_node(target.node, target.generation)?;
+        session.local_safe_area(slot).map(inset_points)
     }
 
     #[cfg(not(exact_core_no_std))]
@@ -353,16 +296,10 @@ where
         }) {
             return (Verdict::AppRefused, None);
         }
-        let (verdict, arrival) = self.resize_viewport_at::<false, true>(viewport, None, recorded);
-        let verdict = if verdict == Verdict::Idle {
-            Verdict::Accepted
-        } else {
-            verdict
-        };
-        (
-            verdict,
-            (verdict == Verdict::Accepted).then_some(arrival).flatten(),
-        )
+        match self.resize_viewport_at::<false, true>(viewport, None, recorded) {
+            (Verdict::Accepted | Verdict::Idle, arrival) => (Verdict::Accepted, arrival),
+            (refused, _) => (refused, None),
+        }
     }
 
     pub(super) fn resize_viewport<const WITH_INSETS: bool>(
@@ -376,14 +313,60 @@ where
 
     #[cfg(not(exact_core_no_std))]
     pub(super) fn resize_viewport_posted(&mut self, viewport: Viewport) -> Verdict {
-        let result = self
+        match self
             .resize_viewport_at::<false, false>(viewport, None, None)
-            .0;
-        if result == Verdict::Idle {
-            Verdict::Accepted
-        } else {
-            result
+            .0
+        {
+            Verdict::Idle => Verdict::Accepted,
+            verdict => verdict,
         }
+    }
+
+    fn resize_inputs(&mut self, viewport: Viewport) -> Option<(Constraints, BodyFont)> {
+        let (next, body) = sample(viewport)
+            .inspect_err(|&key| self.log.resize_refused = Some(key))
+            .ok()??;
+        #[cfg(exact_material_type)]
+        let body = self.window_font(body);
+        Some((next, body))
+    }
+
+    fn resize_error(&mut self, error: exact_core_plan::ActionError) -> Verdict {
+        let exact_core_plan::ActionError::Core(e) = error else {
+            return Verdict::AppRefused;
+        };
+        if let CoreVerdict::Refused(RefusalCause::Fault(CoreFault::LayoutRefused(key))) = e {
+            self.log.resize_refused = Some(key);
+        }
+        Verdict::CommitRefused
+    }
+
+    fn finish_resize(
+        &mut self,
+        viewport: Viewport,
+        next: Constraints,
+        body: BodyFont,
+        changed: bool,
+        split: bool,
+    ) {
+        if self.session.is_some() && (changed || split) {
+            if DATA && self.window.points.is_some() {
+                self.work_events();
+                #[cfg(not(exact_core_no_std))]
+                self.retire_clock_arm();
+            }
+            self.view.status.changed(split);
+        }
+        #[cfg(exact_engine_development)]
+        if let Some(dev) = &mut self.inspect.dev {
+            dev.viewport = viewport;
+        }
+        self.window.points = self
+            .window
+            .points
+            .map(|_| [viewport.width, viewport.height]);
+        self.window.viewport = next;
+        self.window.body = body;
     }
 
     fn resize_viewport_at<const WITH_INSETS: bool, const DRAIN: bool>(
@@ -398,16 +381,9 @@ where
             }
             self.log.resize_refused = None;
         }
-        let (next, body) = match sample(viewport) {
-            Ok(Some(sample)) => sample,
-            Ok(None) => return (Verdict::AppRefused, None),
-            Err(key) => {
-                self.log.resize_refused = Some(key);
-                return (Verdict::AppRefused, None);
-            }
+        let Some((next, body)) = self.resize_inputs(viewport) else {
+            return (Verdict::AppRefused, None);
         };
-        #[cfg(exact_material_type)]
-        let body = self.window_font(body);
         let points = [viewport.width, viewport.height];
         let viewport_changed = next != self.window.viewport
             || body != self.window.body
@@ -429,20 +405,6 @@ where
             self.drain();
         }
         let mut published = false;
-        #[cfg(all(
-            feature = "development",
-            not(exact_core_no_std),
-            not(exact_core_product)
-        ))]
-        let prev_dev_viewport = self.inspect.dev.as_ref().map(|d| d.viewport);
-        #[cfg(all(
-            feature = "development",
-            not(exact_core_no_std),
-            not(exact_core_product)
-        ))]
-        if let Some(dev) = &mut self.inspect.dev {
-            dev.viewport = viewport;
-        }
         #[cfg(not(exact_core_no_std))]
         let live_now = match recorded {
             Some(at) => Some(at.ms()),
@@ -460,10 +422,7 @@ where
         if let Some(session) = &mut self.session {
             #[cfg(not(exact_core_no_std))]
             if let Some(now) = live_now {
-                let by = (now - session.now()).max(0.);
-                if by > 0. {
-                    let _ = session.advance(by);
-                }
+                clock_arm::advance_to(session, now);
                 session.set_change_key(Some(now));
             }
             let epoch = session.reader().epoch();
@@ -485,47 +444,21 @@ where
             #[cfg(not(exact_core_no_std))]
             session.set_change_key(None);
             if let Err(error) = resized {
-                #[cfg(all(
-                    feature = "development",
-                    not(exact_core_no_std),
-                    not(exact_core_product)
-                ))]
-                if let (Some(dev), Some(prev)) = (&mut self.inspect.dev, prev_dev_viewport) {
-                    dev.viewport = prev;
-                }
-                let exact_core_plan::ActionError::Core(e) = error else {
-                    return (Verdict::AppRefused, None);
-                };
-                if let CoreVerdict::Refused(RefusalCause::Fault(CoreFault::LayoutRefused(key))) = e
-                {
-                    self.log.resize_refused = Some(key);
-                }
-                return (Verdict::CommitRefused, None);
+                return (self.resize_error(error), None);
             }
             published = epoch != session.reader().epoch()
                 || (insets.is_some() && session.reads_safe_geometry());
             if width_changed {
-                routing::reproject::<DATA, ROUTES, SELECT>(
-                    &self.plan,
-                    session,
-                    self.window.split_geometry_at(next),
-                    &mut self.url,
-                    &mut self.view.entries,
-                    &self.view.covered,
-                );
-            }
-            if viewport_changed || published || width_changed {
-                if DATA && self.window.points.is_some() {
-                    self.work_events();
-                    #[cfg(not(exact_core_no_std))]
-                    self.retire_clock_arm();
-                }
-                self.view.status.changed(width_changed);
+                self.reproject(self.window.split_geometry_at(next));
             }
         }
-        self.window.points = self.window.points.map(|_| points);
-        self.window.viewport = next;
-        self.window.body = body;
+        self.finish_resize(
+            viewport,
+            next,
+            body,
+            viewport_changed || published,
+            width_changed,
+        );
         if let Some(values) = insets {
             self.window.insets = values;
         }
@@ -533,12 +466,7 @@ where
             boxed.env.viewport = points;
             boxed.font = viewport.font;
             if let Some(values) = insets {
-                boxed.env.safe_area = [
-                    values[0] as f32 / 64.0,
-                    values[1] as f32 / 64.0,
-                    values[2] as f32 / 64.0,
-                    values[3] as f32 / 64.0,
-                ];
+                boxed.env.safe_area = values.map(|v| v as f32 / 64.);
             }
         }
         #[cfg(not(exact_core_no_std))]
@@ -549,6 +477,16 @@ where
             None
         };
         if viewport_changed || published || self.session.is_none() || recorded.is_some() {
+            #[cfg(exact_engine_development)]
+            if DRAIN && !WITH_INSETS {
+                // The viewport sample itself is replayed between recorded turns.
+                let verdict = self.present_authored(Verdict::Accepted, &mut Vec::new());
+                if verdict != Verdict::Accepted {
+                    return (verdict, arrival);
+                }
+            }
+            #[cfg(any(exact_orientationlock, feature = "development"))]
+            self.refresh_orientation();
             (Verdict::Accepted, arrival)
         } else {
             (Verdict::Idle, None)
@@ -578,9 +516,9 @@ where
         &mut self,
         sample: ViewportSample,
         gap: f32,
-        bands: &[exact_core_plan::NativeBand],
+        bands: &[NativeBand],
     ) -> Verdict {
-        if !exact_core_plan::NativeBand::valid_chain(bands) {
+        if !NativeBand::valid_chain(bands) {
             return Verdict::AppRefused;
         }
         self.resize_placed_at::<true>(sample, gap, None, Some(bands), true)
@@ -591,7 +529,7 @@ where
         sample_in: ViewportSample,
         gap: f32,
         window: Option<exact_engine_api::WindowInsets>,
-        document: Option<&[exact_core_plan::NativeBand]>,
+        document: Option<&[NativeBand]>,
         reports_keyboard: bool,
     ) -> Verdict {
         self.log.resize_refused = None;
@@ -599,16 +537,9 @@ where
             return Verdict::AppRefused;
         }
         let viewport = sample_in.viewport();
-        let (next, body) = match sample(viewport) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return Verdict::AppRefused,
-            Err(key) => {
-                self.log.resize_refused = Some(key);
-                return Verdict::AppRefused;
-            }
+        let Some((next, body)) = self.resize_inputs(viewport) else {
+            return Verdict::AppRefused;
         };
-        #[cfg(exact_material_type)]
-        let body = self.window_font(body);
         let mut core_env = to_core_env(&sample_in);
         core_env.keyboard_gap = gap.min(sample_in.keyboard_height);
         let Some(next_insets) = core_env.safe_area_units() else {
@@ -616,12 +547,8 @@ where
         };
         let prev_env = self.window.layout_env();
         if let Some(window) = window {
-            if window.frames.is_some_and(|f| !window::valid_frames(f)) {
-                return Verdict::AppRefused;
-            }
-            let points = |v: SafeAreaInsets| [v.top, v.right, v.bottom, v.left];
-            core_env.window_content = window.content.map(points);
-            core_env.screen = window.screen.map(points);
+            core_env.window_content = window.content.map(inset_edges);
+            core_env.screen = window.screen.map(inset_edges);
             if core_env.validate().is_err() {
                 return Verdict::AppRefused;
             }
@@ -632,13 +559,8 @@ where
         // Keep one immutable answer through layout and publication. Updates to
         // unrelated viewport facts (for example a keyboard event) retain it.
         let previous = self.window.env.as_deref().and_then(|e| e.chain.as_ref());
-        let mac = window
-            .and_then(|w| w.frames)
-            .map(|f| window::appkit_bands(f, &core_env));
-        let bands = if window.is_some() {
-            mac.as_ref().map(|rows| rows.as_slice())
-        } else if let Some(entries) = document {
-            (!entries.is_empty()).then_some(entries)
+        let bands = if window.is_some() || document.is_some() {
+            document.filter(|entries| !entries.is_empty())
         } else {
             previous.map(|p| p.as_ref())
         };
@@ -710,29 +632,12 @@ where
             .styles
             .is_some_and(|style| style.insets.is_some());
         let mut published = false;
-        #[cfg(all(
-            feature = "development",
-            not(exact_core_no_std),
-            not(exact_core_product)
-        ))]
-        let prev_dev_viewport = self.inspect.dev.as_ref().map(|d| d.viewport);
-        #[cfg(all(
-            feature = "development",
-            not(exact_core_no_std),
-            not(exact_core_product)
-        ))]
-        if let Some(dev) = &mut self.inspect.dev {
-            dev.viewport = viewport;
-        }
         #[cfg(not(exact_core_no_std))]
         let live_now = self.read_live_now();
         if let Some(session) = &mut self.session {
             #[cfg(not(exact_core_no_std))]
             if let Some(now) = live_now {
-                let by = (now - session.now()).max(0.);
-                if by > 0. {
-                    let _ = session.advance(by);
-                }
+                clock_arm::advance_to(session, now);
                 session.set_change_key(Some(now));
             }
             let epoch = session.reader().epoch();
@@ -751,22 +656,7 @@ where
             #[cfg(not(exact_core_no_std))]
             session.set_change_key(None);
             if let Err(error) = resized {
-                #[cfg(all(
-                    feature = "development",
-                    not(exact_core_no_std),
-                    not(exact_core_product)
-                ))]
-                if let (Some(dev), Some(prev)) = (&mut self.inspect.dev, prev_dev_viewport) {
-                    dev.viewport = prev;
-                }
-                let exact_core_plan::ActionError::Core(e) = error else {
-                    return Verdict::AppRefused;
-                };
-                if let CoreVerdict::Refused(RefusalCause::Fault(CoreFault::LayoutRefused(key))) = e
-                {
-                    self.log.resize_refused = Some(key);
-                }
-                return Verdict::CommitRefused;
+                return self.resize_error(error);
             }
             published = epoch != session.reader().epoch()
                 || keyboard_changed
@@ -775,27 +665,16 @@ where
                     || core_env.regions != prev_env.regions)
                     && session.reads_safe_geometry());
             if split_changed {
-                routing::reproject::<DATA, ROUTES, SELECT>(
-                    &self.plan,
-                    session,
-                    next_split_geom,
-                    &mut self.url,
-                    &mut self.view.entries,
-                    &self.view.covered,
-                );
-            }
-            if viewport_changed || published || split_changed {
-                if DATA && self.window.points.is_some() {
-                    self.work_events();
-                    #[cfg(not(exact_core_no_std))]
-                    self.retire_clock_arm();
-                }
-                self.view.status.changed(split_changed);
+                self.reproject(next_split_geom);
             }
         }
-        self.window.points = self.window.points.map(|_| points);
-        self.window.viewport = next;
-        self.window.body = body;
+        self.finish_resize(
+            viewport,
+            next,
+            body,
+            viewport_changed || published,
+            split_changed,
+        );
         self.window.insets = next_insets;
         let default_fold = exact_core::layout_seam::ViewportFold::continuous();
         if chain.is_some()
@@ -823,6 +702,8 @@ where
             }));
         }
         if viewport_changed || published || split_changed || self.session.is_none() {
+            #[cfg(any(exact_orientationlock, feature = "development"))]
+            self.refresh_orientation();
             Verdict::Accepted
         } else {
             Verdict::Idle
@@ -840,7 +721,7 @@ where
 
     /// Return the current committed canonical [`exact_engine_api::ViewportFold`].
     pub fn viewport_fold(&self) -> exact_engine_api::ViewportFold {
-        from_core_fold(self.window.fold())
+        *self.window.fold()
     }
 
     /// Project only the primary scroll views referenced by the published route bars.
@@ -864,6 +745,18 @@ where
                 ))
             })
             .collect()
+    }
+
+    /// The first viewport sample can precede open. Once mounted, use the session's
+    /// cached request so layout callbacks do not scan the plan.
+    pub fn reads_native_hierarchy(&self, routed: bool) -> bool {
+        if routed && self.plan.router.is_none() {
+            return false;
+        }
+        self.session.as_ref().map_or_else(
+            || exact_core_plan::geometry_hierarchy(&self.plan),
+            |s| s.reads_native_hierarchy(),
+        )
     }
 
     /// The document root owns the window fit, even when a nested route declares its own.
@@ -938,7 +831,7 @@ pub(super) fn text_white_space(
 /// The kernel's request for one run of resolved text: the size, effective weight and line
 /// height the core resolved, on the default style.
 #[cfg(not(exact_core_no_std))]
-pub(super) fn measure_points(
+pub(super) fn measure_points<const SELECT: u32>(
     platform: Box<dyn exact_scene::text::StyledPlatform>,
 ) -> exact_core::layout_seam::MeasurePoints {
     use exact_schema::{
@@ -971,7 +864,7 @@ pub(super) fn measure_points(
         let single_run;
         let multi_runs;
         let runs: &[TextRun<'_>] = if r.runs.is_empty() {
-            let displayed = if r.markdown {
+            let displayed = if SELECT & exact_core_plan::CARRIED != 0 && r.markdown {
                 alloc::borrow::Cow::Owned(crate::carried::markdown_text(r.text))
             } else {
                 alloc::borrow::Cow::Borrowed(r.text)
@@ -1063,7 +956,7 @@ pub(super) fn measure_points(
 }
 
 #[cfg(exact_core_no_std)]
-pub(super) fn measure_points(
+pub(super) fn measure_points<const SELECT: u32>(
     platform: Box<dyn exact_scene::text::StyledPlatform>,
 ) -> exact_core::layout_seam::MeasurePoints {
     use exact_scene::text::{AxisOffer, Measurement, ResolvedStyle, TextRun};
@@ -1236,124 +1129,7 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 }
 
 #[cfg(all(test, not(exact_core_no_std)))]
-mod tests {
-    use super::measure_points;
-    use exact_core::layout_seam::{OwnedTextRun, TextRequest, TextRunSpan};
-    use exact_core::style_ir::{TextFace, TypographyRows};
-    use exact_scene::text::{Measurement, StyledPlatform};
-    use exact_scene::Metrics;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    #[derive(Default)]
-    struct Recorded {
-        runs: Vec<(String, f32, u16, f32)>,
-    }
-
-    struct SpyPlatform(Rc<RefCell<Recorded>>);
-
-    impl StyledPlatform for SpyPlatform {
-        fn measure(&self, request: &Measurement<'_>) -> Metrics {
-            let mut rec = self.0.borrow_mut();
-            rec.runs.clear();
-            let mut width = 0.0f32;
-            let mut max_size = 0.0f32;
-            for run in request.runs {
-                rec.runs.push((
-                    run.text.to_string(),
-                    run.style.font_size,
-                    run.style.font_weight,
-                    run.style.letter_spacing,
-                ));
-                width += run.text.len() as f32 * run.style.font_size * 0.5;
-                max_size = max_size.max(run.style.font_size);
-            }
-            Metrics {
-                width,
-                height: max_size * 1.2,
-                baseline: max_size,
-            }
-        }
-    }
-
-    #[test]
-    fn measure_points_forwards_multi_run_styled_spans_to_styled_platform() {
-        let log = Rc::new(RefCell::new(Recorded::default()));
-        let f = measure_points(Box::new(SpyPlatform(Rc::clone(&log))));
-
-        // Single-run request uses zero-alloc single run path.
-        let single = TextRequest {
-            text: "Hello",
-            runs: &[],
-            size: 16.0,
-            weight: 400,
-            direction: exact_core_plan::Direction::Ltr,
-            alignment: 0,
-            field: false,
-            single_line_field: false,
-            markdown: false,
-            white_space: 0,
-            text_overflow: 0,
-            face: TextFace::default(),
-            typography: TypographyRows::default(),
-            leading: None,
-            width: f32::INFINITY,
-            min_content: false,
-        };
-        let [w_single, _, _] = f(&single);
-        assert_eq!(w_single, 40.0);
-        assert_eq!(log.borrow().runs, vec![("Hello".into(), 16.0, 400, 0.0)]);
-
-        // Multi-run request projects each distinct styled run to StyledPlatform.
-        let owned = [
-            OwnedTextRun {
-                text: "Bold ".into(),
-                size: 24.0,
-                weight: 700,
-                face: TextFace::default(),
-                leading: None,
-                letter_spacing: 1.5,
-                ..Default::default()
-            },
-            OwnedTextRun {
-                text: "plain".into(),
-                size: 12.0,
-                weight: 400,
-                face: TextFace::default(),
-                leading: Some(18.0),
-                letter_spacing: 0.0,
-                ..Default::default()
-            },
-        ];
-        let spans: Vec<TextRunSpan<'_>> = owned
-            .iter()
-            .map(|r| TextRunSpan {
-                text: r.text.as_str(),
-                size: r.size,
-                weight: r.weight,
-                face: r.face,
-                leading: r.leading,
-                letter_spacing: r.letter_spacing,
-                color_rgba: r.color_rgba,
-                decorations: r.decorations,
-            })
-            .collect();
-        let multi = TextRequest {
-            runs: &spans,
-            ..single
-        };
-        let [w_multi, h_multi, _] = f(&multi);
-        assert_eq!(w_multi, 5.0 * 12.0 + 5.0 * 6.0);
-        assert!((h_multi - 24.0 * 1.2).abs() < 1e-4);
-        assert_eq!(
-            log.borrow().runs,
-            vec![
-                ("Bold ".into(), 24.0, 700, 1.5),
-                ("plain".into(), 12.0, 400, 0.0),
-            ]
-        );
-    }
-}
+mod tests;
 
 /// On each overflowing axis the document fills the owner. Only travel beyond the inner
 /// clip adds travel. The host adjusts its own safe area separately.
@@ -1362,6 +1138,7 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     sides: &mut exact_scene::Sides,
     host: &exact_core::scene_names::HostRow,
     clips: bool,
+    drag_start: bool,
     extended: Option<exact_core::layout_seam::Extended>,
     item: &exact_scene::Node,
     style: Option<&exact_core::style_ir::ComputedStyle>,
@@ -1373,8 +1150,10 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     if item.flags & exact_scene::flag::SCROLLS == 0 {
         // An overflow clip can have no scrollport. Its padding edge is
         // the inner edge of each painted border, even without travel.
-        // Module children live in the platform view tree.
-        if !host.children.is_empty() || (cfg!(exact_native) && item.kind == Kind::NativeView as u32)
+        // Text paints its own ink. Module children live in the platform view tree.
+        if !host.children.is_empty()
+            || item.kind == Kind::Text as u32
+            || (cfg!(exact_native) && item.kind == Kind::NativeView as u32)
         {
             let [top, right, bottom, left] = extended
                 .map_or_else(Default::default, |e| e.border)
@@ -1425,13 +1204,19 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     } else {
         2
     };
-    if !clips || host.children.is_empty() {
-        if dismissal != 0 || report_axis != 0 {
-            side(
-                sides,
-                exact_scene::ScrollExtent::new(node, 0., 0., dismissal, report_axis),
-            );
+    let publish = |sides: &mut exact_scene::Sides, width, height| {
+        if dismissal != 0 || report_axis != 0 || drag_start || width > 0. || height > 0. {
+            let row = exact_scene::ScrollExtent::new(node, width, height, dismissal, report_axis);
+            #[cfg(exact_native)]
+            let row = exact_scene::ScrollExtent {
+                drag_start: drag_start.into(),
+                ..row
+            };
+            side(sides, row);
         }
+    };
+    if !clips || host.children.is_empty() {
+        publish(sides, 0., 0.);
         return Ok(());
     }
     let p = row
@@ -1464,17 +1249,6 @@ pub(super) fn publish_overflow<const SELECT: u32>(
     } else {
         span(height, p.maximum)
     };
-    if dismissal != 0 || report_axis != 0 || content_width > 0. || content_height > 0. {
-        side(
-            sides,
-            exact_scene::ScrollExtent::new(
-                node,
-                content_width,
-                content_height,
-                dismissal,
-                report_axis,
-            ),
-        );
-    }
+    publish(sides, content_width, content_height);
     Ok(())
 }

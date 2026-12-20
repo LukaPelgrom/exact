@@ -173,6 +173,8 @@ impl<M: Mode> GraphicsQueue<M> {
 
     fn record_loss(&mut self, reason: String) {
         self.loss = Some(reason.clone());
+        #[cfg(any(test, feature = "readback-reuse"))]
+        self.belt.spare.take();
         // A queued surface fault can reach the host after inspection lost the device.
         // Keep its native results and command index, with the generation's recovery.
         for (_, _, body) in &mut self.faults {
@@ -290,6 +292,9 @@ impl<M: Mode> Drop for GraphicsQueue<M> {
         if let Some(b) = &mut self.cx.trace.borrow_mut().boundary {
             b.abandoned = true;
         }
+        // Only the driver resources need to survive an abandoned generation.
+        #[cfg(any(test, feature = "readback-reuse"))]
+        self.belt.spare.take();
         // The context owns the instance and its loaded entry points. Retain that
         // loader mapping together with the device until process exit.
         std::mem::forget((

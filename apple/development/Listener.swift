@@ -512,7 +512,7 @@ final class HostListener {
         #if FIELD_POLICY
           let bypassPolicy =
             seed == "field-ignores-policy" || seed == "field-holds-composition-ignores-policy"
-          guard bypassPolicy || host.permitsFieldEdit(field) else {
+          guard bypassPolicy || host.textInputPermitsEdit(field) else {
             rejectInput("type", target, "enable and reveal the editable field")
             return
           }
@@ -542,7 +542,7 @@ final class HostListener {
           return
         }
         #if FIELD_POLICY
-          guard bypassPolicy || host.permitsFieldEdit(field) else {
+          guard bypassPolicy || host.textInputPermitsEdit(field) else {
             if !alreadyFocused { field.resignFirstResponder() }
             rejectInput("type", target, "enable and reveal the editable field")
             return
@@ -557,7 +557,7 @@ final class HostListener {
           }
           host.press(matches[0])
         }
-        secureType = field.isSecureTextEntry
+        secureType = host.capturesPrivately(field)
         if compositionProbe {
           let edit = #selector(SessionView.edit(_:))
           field.removeTarget(host, action: edit, for: .editingChanged)
@@ -637,7 +637,7 @@ final class HostListener {
         #endif
         if seed == "scene-texts" {
           shown = host.snapshot!.subtree([node.uint32Value]).map { id in
-            if let field = host.views[id] as? UITextField, host.hidesCapturedText(field) {
+            if let field = host.views[id] as? ObservedEditor, host.hidesCapturedText(field) {
               return "•••"
             }
             return host.snapshot!.text(id)
@@ -649,8 +649,8 @@ final class HostListener {
         var drafts: [String: String] = [:]
         var uncommitted: UInt32?
         for (id, view) in host.views {
-          guard let field = view as? UITextField else { continue }
-          let value = field.text ?? ""
+          guard let field = view as? ObservedEditor else { continue }
+          let value = MainActor.assumeIsolated { field.textInputText }
           if host.hidesCapturedText(field) {
             let witness = HMAC<SHA256>.authenticationCode(for: Data(value.utf8), using: draftKey)
             drafts[String(id)] = "\0" + Data(witness).base64EncodedString()

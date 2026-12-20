@@ -570,6 +570,8 @@ fn tx_smooth_resize_equal_and_unequal_tracks_and_rollback() {
     // sub-pixel 3-column tracks (`1fr 1fr 1fr` @ 610px -> 1/64px rounding), and unequal (`2fr 1fr`).
     for (label, width, tracks, exact_equal) in [
         ("equal_2col", 610, vec![fr(1.), fr(1.)], true),
+        ("equal_8col", 870, vec![fr(1.); 8], true),
+        ("equal_9col", 980, vec![fr(1.); 9], true),
         ("equal_3col_exact", 620, vec![fr(1.), fr(1.), fr(1.)], true),
         ("equal_3col_subpx", 610, vec![fr(1.), fr(1.), fr(1.)], false),
         ("unequal_2fr_1fr", 610, vec![fr(2.), fr(1.)], false),

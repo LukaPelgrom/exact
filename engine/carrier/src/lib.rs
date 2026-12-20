@@ -99,27 +99,29 @@ pub fn serve<D: DataSource>(data: D) {
 
 /// [`serve`] over any input and output. A line that is not a call ends it, said on
 /// standard error: the session then fails what it asked and starts another.
-pub fn serve_on<D: DataSource>(data: D, input: impl BufRead, mut output: impl Write) {
-    let mut adapter = Adapter(data);
-    for line in input.lines() {
-        let asked = line.map_err(|e| e.to_string());
-        let asked =
-            asked.and_then(|l| serde_json::from_str::<Asked>(&l).map_err(|e| e.to_string()));
-        let asked = match asked {
-            Ok(asked) => asked,
+pub fn serve_on<D: DataSource>(data: D, mut input: impl BufRead, mut output: impl Write) {
+    let (mut adapter, mut line, mut buf) = (Adapter(data), String::new(), Vec::new());
+    loop {
+        line.clear();
+        let asked: Asked = match input.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => match serde_json::from_str(&line) {
+                Ok(asked) => asked,
+                Err(e) => return eprintln!("the carrier read a line that is not a call: {e}"),
+            },
             Err(e) => return eprintln!("the carrier read a line that is not a call: {e}"),
         };
-        let reply = adapter.answer(&asked.source, &asked.args);
         let answered = Answered {
             key: asked.key,
-            reply,
+            reply: adapter.answer(&asked.source, &asked.args),
         };
-        let line = serde_json::to_string(&answered).expect("an answer encodes");
+        buf.clear();
+        buf.push(b'\n');
+        buf.extend_from_slice(MARK.as_bytes());
+        serde_json::to_writer(&mut buf, &answered).expect("an answer encodes");
+        buf.push(b'\n');
         // On a line of its own, even after something the app printed without ending a line.
-        if write!(output, "\n{MARK}{line}\n")
-            .and_then(|()| output.flush())
-            .is_err()
-        {
+        if output.write_all(&buf).is_err() || output.flush().is_err() {
             return;
         }
     }

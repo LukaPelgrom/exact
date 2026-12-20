@@ -238,14 +238,21 @@ fn measure_at(
         let Some(table) = e.as_ref() else {
             return (None, false);
         };
-        let found = table
-            .iter()
-            .find(|e| e.kind != Kind::Color && *e.name == *text && takes(e.kind, e.varies))
-            .map(|e| (e.kind, e.name.clone(), e.value.clone()));
-        (found, table.iter().any(|e| *e.name == *text))
+        let mut defined = false;
+        let mut found = None;
+        for entry in table.iter() {
+            if *entry.name == *text {
+                defined = true;
+                if entry.kind != Kind::Color && takes(entry.kind, entry.varies) {
+                    note(&entry.name);
+                    found = Some((entry.kind, entry.value.clone()));
+                    break;
+                }
+            }
+        }
+        (found, defined)
     });
-    if let Some((kind, name, value)) = found {
-        note(&name);
+    if let Some((kind, value)) = found {
         // A length whose value is a bare base name (an alias, `card.pad =
         // space.md`; LLP 1121 stage 11 B): kept unfolded, so it reads
         // the base here, per host, the design's own definition of it first
@@ -253,7 +260,7 @@ fn measure_at(
         // reads the scale.
         let alias = value.trim();
         if kind == Kind::Length && super::scale::is_base(alias) && depth < 8 {
-            if alias == &*name {
+            if alias == text {
                 return Some((Kind::Length, super::scale::text(alias)?.into()));
             }
             return measure_at(alias, takes, depth + 1);
@@ -262,18 +269,16 @@ fn measure_at(
         // B2): each base read as a bare alias reads it, the design's own
         // definition first and the read recorded, and the whole folded to
         // px by the kernel's `calc()`, in this process's column.
-        if kind == Kind::Length && alias.contains('(') && depth < 8 {
-            let bases = super::scale::named_in(alias);
-            if !bases.is_empty() {
-                let text = super::scale::substitute_with(alias, |base| {
-                    measure_at(base, takes, depth + 1).map(|(_, t)| t.into())
-                })?;
-                let px = super::scale::fold(&text)?;
-                return Some((
-                    Kind::Length,
-                    format!("{}px", exact_num::Shortest32(px)).into(),
-                ));
-            }
+        if kind == Kind::Length && alias.contains('(') && depth < 8 && super::scale::has_base(alias)
+        {
+            let text = super::scale::substitute_with(alias, |base| {
+                measure_at(base, takes, depth + 1).map(|(_, t)| t.into())
+            })?;
+            let px = super::scale::fold(&text)?;
+            return Some((
+                Kind::Length,
+                format!("{}px", exact_num::Shortest32(px)).into(),
+            ));
         }
         // A shadow whose lengths are over base names the design left unset
         // (stage 12 B3): each such length folded as an expression's is, in
@@ -283,7 +288,7 @@ fn measure_at(
         // reads px.
         if matches!(kind, Kind::BoxShadow | Kind::TextShadow)
             && depth < 8
-            && !super::scale::named_in(alias).is_empty()
+            && super::scale::has_base(alias)
         {
             let length = |k: Kind, varies: bool| k == Kind::Length && takes(kind, varies);
             let text = super::scale::fold_lengths(alias, |base| {
@@ -332,30 +337,38 @@ pub fn math_with(text: &str, mut token: impl FnMut(&str) -> Option<String>) -> O
     {
         return None;
     }
-    let (mut out, mut named, mut rest) = (String::with_capacity(text.len()), false, text);
+    let mut out: Option<String> = None;
+    let mut offset = 0usize;
+    let mut rest = text;
     while let Some(at) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
         let end = rest[at..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
             .map_or(rest.len(), |n| at + n);
         let word = &rest[at..end];
         let unit = rest[..at].ends_with(|c: char| c.is_ascii_digit() || c == '.');
-        out.push_str(&rest[..at]);
-        match (!unit && !rest[end..].starts_with('('))
+        if let Some(value) = (!unit && !rest[end..].starts_with('('))
             .then(|| token(word))
             .flatten()
         {
-            Some(value) => {
-                named = true;
-                out.push('(');
-                out.push_str(value.trim());
-                out.push(')');
-            }
-            None => out.push_str(word),
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len() + 16);
+                s.push_str(&text[..offset]);
+                s
+            });
+            buf.push_str(&rest[..at]);
+            buf.push('(');
+            buf.push_str(value.trim());
+            buf.push(')');
+        } else if let Some(buf) = out.as_mut() {
+            buf.push_str(&rest[..end]);
         }
+        offset += end;
         rest = &rest[end..];
     }
-    out.push_str(rest);
-    named.then_some(out)
+    if let Some(buf) = out.as_mut() {
+        buf.push_str(rest);
+    }
+    out
 }
 
 /// The rows a number token may name (LLP 1121 D3).
@@ -444,12 +457,18 @@ pub fn resolved<T>(text: &str, parse: impl FnOnce(&str) -> T) -> Option<T> {
     if !synthetic && text.contains([' ', '#']) {
         return None;
     }
-    let table = ENTRIES.with(|e| e.borrow().clone())?;
-    let Entry { name, value, .. } = table.iter().find(|e| {
-        e.kind == Kind::Color
-            && (*e.name == *text || !synthetic && e.role && e.name.eq_ignore_ascii_case(text))
-    })?;
-    note(name);
+    let matched = ENTRIES.with(|e| {
+        let e = e.borrow();
+        let table = e.as_ref()?;
+        let index = table.iter().position(|entry| {
+            entry.kind == Kind::Color
+                && (*entry.name == *text
+                    || !synthetic && entry.role && entry.name.eq_ignore_ascii_case(text))
+        })?;
+        note(&table[index].name);
+        Some((table.clone(), index))
+    });
+    let (table, index) = matched?;
     INSIDE.with(|i| i.set(true));
     struct Out;
     impl Drop for Out {
@@ -458,7 +477,7 @@ pub fn resolved<T>(text: &str, parse: impl FnOnce(&str) -> T) -> Option<T> {
         }
     }
     let _out = Out;
-    Some(parse(value))
+    Some(parse(&table[index].value))
 }
 
 #[cfg(test)]

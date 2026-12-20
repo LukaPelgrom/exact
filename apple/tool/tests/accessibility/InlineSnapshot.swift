@@ -7,9 +7,11 @@ final class Observe: XCTestCase {
     defer { app.terminate() }
     let elements = app.descendants(matching: .any)
     let line = elements["line"].firstMatch
-    let link = elements["guide"].firstMatch
+    let link = app.links["guide"].firstMatch
     let button = elements["inline"].firstMatch
     guard button.waitForExistence(timeout: 10) else { return XCTFail(app.debugDescription) }
+    XCTAssertEqual(app.images.matching(NSPredicate(format: "label == 'Chart'")).count, 1)
+    XCTAssertFalse(app.staticTexts["Example"].exists)
     func expectCount(_ count: Int) {
       let predicate = NSPredicate(format: "label == %@", "Count: \(count)")
       XCTAssertTrue(app.staticTexts.matching(predicate).firstMatch.waitForExistence(timeout: 5))
@@ -27,7 +29,7 @@ final class Observe: XCTestCase {
     XCTAssertGreaterThan(link.frame.minX, line.frame.minX + 10)
     XCTAssertGreaterThan(button.frame.minX, link.frame.maxX)
     let before = link.frame.minX
-    let map = elements["map"].firstMatch
+    let map = app.links["map"].firstMatch
     let more = elements["more"].firstMatch
     XCTAssertGreaterThan(map.frame.height, line.frame.height * 1.5)
     XCTAssertGreaterThan(more.frame.height, line.frame.height * 1.5)

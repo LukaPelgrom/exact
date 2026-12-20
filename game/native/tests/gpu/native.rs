@@ -288,6 +288,7 @@ fn every_draw<E: Tested>() -> Result<Vec<Draw>, String> {
                 held::Line::Draw(phase) => draw(&mut world, phase)?,
                 held::Line::Event(event) => world.apply(event).and_then(|()| world.follow())?,
                 held::Line::Args(_) => return Err("the script gives no arguments".into()),
+                held::Line::Held { .. } => return Err("the script loads no save".into()),
             }
         }
         if now >= end {

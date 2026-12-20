@@ -4,18 +4,19 @@
 //! emit `dN(...)` calls without recursively unfolding the derive's entire DAG,
 //! while value-position derives unfold on demand to prove finite literal alternatives.
 
-use super::{capture_thunk, entry, known, lower_checked, Checked, Condition, Entry, Scope};
+use super::{capture_thunk, entry, known, lower_checked, Checked, Entry, Scope};
 use crate::plan::Plan;
 use exact_plan::bytecode::instructions;
-use exact_plan::{ArmsId, Code, Opcode, TypeKind, Value};
+use exact_plan::{Code, Opcode, TypeKind, Value};
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) fn concat_choices(left: &Entry, right: &Entry) -> Option<Entry> {
+pub(super) fn concat_choices(left: &Entry, right: &Entry, scope: &Scope) -> Checked<Option<Entry>> {
     fn join<'a>(
         left: &'a Entry,
         right: &'a Entry,
         path: &mut BTreeMap<&'a str, bool>,
-    ) -> Option<Entry> {
+        scope: &Scope,
+    ) -> Checked<Option<Entry>> {
         let selected = |mut entry: &'a Entry| {
             while let Some((condition, yes, no)) = entry.choice.as_deref() {
                 entry = match path.get(condition.key()) {
@@ -31,27 +32,36 @@ pub(super) fn concat_choices(left: &Entry, right: &Entry) -> Option<Entry> {
         if let Some((condition, ..)) = choice {
             let mut branch = |taken| {
                 if condition.taken.is_some_and(|known| known != taken) {
-                    return Some(Entry::default());
+                    return Ok(Some(Entry::default()));
                 }
                 path.insert(condition.key(), taken);
-                let joined = join(left, right, path);
+                let joined = join(left, right, path, scope);
                 path.remove(condition.key());
                 joined
             };
-            let (yes, no) = (branch(true)?, branch(false)?);
-            let mut result = entry(
-                Condition::select(&condition.js, condition.taken, &yes.js, &no.js),
-                true,
-            );
+            let Some(yes) = branch(true)? else {
+                return Ok(None);
+            };
+            let Some(no) = branch(false)? else {
+                return Ok(None);
+            };
+            // Two small templates can produce a large cross product in a single opcode.
+            scope.spend(condition.printed_len() + yes.js.len() + no.js.len())?;
+            let mut result = entry(condition.select(&yes.js, &no.js), true);
             result.choice = Some(std::rc::Rc::new((condition.clone(), yes, no)));
-            Some(result)
+            Ok(Some(result))
         } else {
-            let left = left.value.as_ref()?.as_str()?;
-            let right = right.value.as_ref()?.as_str()?;
-            known(Value::str(&format!("{left}{right}")))
+            let (Some(left), Some(right)) = (
+                left.value.as_ref().and_then(Value::as_str),
+                right.value.as_ref().and_then(Value::as_str),
+            ) else {
+                return Ok(None);
+            };
+            scope.spend(left.len() + right.len())?;
+            Ok(known(Value::str(&format!("{left}{right}"))))
         }
     }
-    join(left, right, &mut BTreeMap::new())
+    join(left, right, &mut BTreeMap::new(), scope)
 }
 
 /// Preserve the literal parts of interpolations. Only numeric holes may reach CSS.
@@ -91,10 +101,47 @@ impl Template {
         result.slots.extend(next.slots);
         Some(result)
     }
+
+    fn percent_share(&self) -> Option<(u32, &str)> {
+        let n = self
+            .shape
+            .strip_prefix("calc(")?
+            .strip_suffix("% / #)")?
+            .parse()
+            .ok()?;
+        Some((n, &self.slots[0]))
+    }
+
+    fn whole_slots(&self, math: bool) -> bool {
+        // A digit or decimal point joined to the probe could make a
+        // different number or invalid CSS when the slot becomes fractional.
+        self.shape.match_indices('#').all(|(at, _)| {
+            let before = &self.shape[..at];
+            let start = before.strip_suffix(['+', '-']).unwrap_or(before);
+            let after = &self.shape[at + 1..];
+            (start.is_empty() || start.ends_with(['(', ',', ' ', ']', '*', '/']))
+                && (after.starts_with("px")
+                    || math && after.starts_with(['%', ' ', ')', ',', '*', '/']))
+        })
+    }
+
+    // Checking the slots separately cannot rule out zero in a computed divisor.
+    fn direct_divisors(&self) -> bool {
+        self.shape.split('/').skip(1).all(|rhs| {
+            let divisor = rhs.trim_start().split([' ', '*', ')', ',']).next().unwrap();
+            matches!(divisor, "#" | "+#" | "-#")
+                || divisor
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n != 0.0)
+        })
+    }
 }
 
 fn checked_number(js: &str, prop: &str, signed: bool) -> String {
-    let domain = if signed { "" } else { "||v<0" };
+    checked_in(js, prop, if signed { "" } else { "||v<0" })
+}
+
+fn checked_in(js: &str, prop: &str, domain: &str) -> String {
     format!(
         "((v)=>{{if(!Number.isFinite(v){domain})throw Error('Invalid {prop}');return v}})({js})"
     )
@@ -110,27 +157,55 @@ fn numeric_css(
     let prop = crate::projection::styles::css_name(id);
     let checked = |js: &str, signed: bool| checked_number(js, prop, signed);
     let mut css = format!("'{prop}:'");
-    let comparison = length
-        && value.template.as_ref().is_some_and(|t| {
-            ["min(", "max(", "clamp("]
-                .iter()
-                .any(|prefix| t.shape.starts_with(prefix))
-        });
-    if comparison || matches!(id, Translate | GridTemplateColumns | GridTemplateRows) {
+    let length_template = value
+        .template
+        .as_deref()
+        .filter(|_| length || id == LineHeight);
+    if id == LineHeight && length_template.is_some_and(|t| t.shape != "#px") {
+        return Err("line-height needs a number or one numeric slot followed by px".into());
+    }
+    if let Some((n, slot)) = length_template.and_then(Template::percent_share) {
+        map(&Value::str("1%"))?;
+        let divisor = checked(slot, false);
+        let percent = checked(&format!("{n}/({divisor})"), false);
+        return Ok(format!("({css}+{percent}+'%;')"));
+    }
+    let math = length_template.is_some_and(|t| {
+        ["min(", "max(", "clamp(", "calc("]
+            .iter()
+            .any(|prefix| t.shape.starts_with(prefix))
+    });
+    let signed = matches!(id, Translate | TransformOrigin);
+    let grid = matches!(id, GridTemplateColumns | GridTemplateRows);
+    if math || signed || grid || id == AspectRatio && value.template.is_some() {
         let error = || format!("{prop} needs numeric slots in a fixed template");
         let template = value.template.as_ref().ok_or_else(error)?;
-        let signed = id == Translate;
         let valid = |number: &str| {
-            number == "#"
-                || number
-                    .parse::<f64>()
-                    .is_ok_and(|v| v.is_finite() && (signed || v >= 0.0))
+            if number == "#" {
+                return true;
+            }
+            let mut input = cssparser::ParserInput::new(number);
+            let mut parser = cssparser::Parser::new(&mut input);
+            let Ok(cssparser::Token::Number { value, .. }) =
+                parser.next_including_whitespace_and_comments()
+            else {
+                return false;
+            };
+            value.is_finite()
+                && (signed || *value >= 0.0)
+                && parser.position().byte_index() == number.len()
         };
         let px = |part: &str| part.strip_suffix("px").is_some_and(valid);
         let shape = template.shape.as_str();
         let parts = shape.split_ascii_whitespace().collect::<Vec<_>>();
         let accepted = match id {
-            Translate => (1..=2).contains(&parts.len()) && parts.iter().all(|s| px(s)),
+            Translate | TransformOrigin => {
+                (1..=2).contains(&parts.len()) && parts.iter().all(|s| px(s))
+            }
+            AspectRatio => match shape.split_once('/') {
+                Some((width, height)) => valid(width.trim_ascii()) && valid(height.trim_ascii()),
+                None => valid(shape.trim_ascii()),
+            },
             _ => {
                 (1..=16).contains(&parts.len())
                     && parts
@@ -139,68 +214,74 @@ fn numeric_css(
             }
         };
         if !accepted {
-            // The style parser checks named tracks and comparisons. Only
-            // finite pixel counts may replace the probe in the same grammar.
-            if signed
+            if !(math || grid)
                 || template.slots.is_empty()
-                || !shape
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b" #,%.[]()+-".contains(&b))
-                || !shape
-                    .split('#')
-                    .skip(1)
-                    .all(|suffix| suffix.starts_with("px"))
+                || !template.whole_slots(math)
+                || shape.contains("/*")
+                || !shape.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || b" #,%.[]()+-".contains(&b)
+                        || math && b"*/".contains(&b)
+                })
             {
                 return Err(error());
             }
+            if !template.direct_divisors() {
+                return Err(format!(
+                    "{prop} needs a nonzero number or a single numeric slot as each divisor"
+                ));
+            }
             map(&Value::str(&shape.replace('#', "100")))?;
         }
+        let shape = if math {
+            crate::projection::styles::length_template(shape).ok_or_else(error)?
+        } else {
+            shape.into()
+        };
         let mut parts = shape.split('#');
-        css.push_str(&format!(
-            "+{}",
-            crate::resource::quote(parts.next().unwrap())
-        ));
-        for (slot, suffix) in template.slots.iter().zip(parts) {
-            css.push_str(&format!(
-                "+{}+{}",
-                checked(slot, signed),
-                crate::resource::quote(suffix)
-            ));
+        for (slot, prefix) in template.slots.iter().zip(&mut parts) {
+            let before = prefix.strip_suffix(['+', '-']).unwrap_or(prefix);
+            let number = if math && before.trim_end().ends_with('/') {
+                checked_in(slot, prop, "||v<=0")
+            } else {
+                checked(slot, signed)
+            };
+            css.push_str(&format!("+{}+{number}", crate::resource::quote(prefix)));
         }
-        Ok(format!("({css}+';')"))
+        let tail = crate::resource::quote(parts.next().unwrap());
+        Ok(format!("({css}+{tail}+';')"))
     } else {
-        let signed = matches!(id, Left | Right | Top | Bottom | Scale | Order | Rotate)
-            || crate::bindings::styles::margin(id);
-        let (number, unit) = match value.template.as_deref() {
-            Some(template) if length => {
-                if let Some(n) = template
-                    .shape
-                    .strip_prefix("calc(")
-                    .and_then(|s| s.strip_suffix("% / #)"))
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    map(&Value::str("1%"))?;
-                    let divisor = checked(&template.slots[0], false);
-                    let percent = checked(&format!("{n}/({divisor})"), false);
-                    return Ok(format!("({css}+{percent}+'%;')"));
-                }
-                let unit = match template.shape.as_str() {
-                    "#%" => {
-                        // A percent alternative on the document root selects its viewport basis.
-                        map(&Value::str("1%"))?;
-                        "%"
+        let signed = matches!(
+            id,
+            Left | Right | Top | Bottom | Scale | Order | Rotate | X | Y | Cx | Cy
+        ) || crate::bindings::styles::margin(id);
+        let (number, unit) = match (id, length_template) {
+            (_, Some(template)) => {
+                let unit = match template.shape.strip_prefix('#') {
+                    Some("px") => "px",
+                    // The row checks one probe in the unit, as for a literal: a percent
+                    // alternative on the document root selects its viewport basis.
+                    Some(unit)
+                        if ["%", "em", "rem"].contains(&unit)
+                            || exact_kernel_style::ViewportUnit::ALL
+                                .iter()
+                                .any(|u| u.name() == unit) =>
+                    {
+                        map(&Value::str(&format!("1{unit}")))?;
+                        unit
                     }
-                    "#px" => "px",
                     _ => {
                         return Err(format!(
-                            "{prop} needs a number or a numeric slot followed by px or %"
+                            "{prop} needs a number or a numeric slot followed by px, %, em, rem or a viewport unit"
                         ))
                     }
                 };
                 (template.slots[0].as_str(), unit)
             }
-            _ if matches!(id, FlexGrow | FlexShrink | Scale | Order) => (value.js.as_str(), ""),
-            _ if id == Rotate => (value.js.as_str(), "deg"),
+            (FlexGrow | FlexShrink | Scale | Order | LineHeight | AspectRatio, _) => {
+                (value.js.as_str(), "")
+            }
+            (Rotate, _) => (value.js.as_str(), "deg"),
             _ => (value.js.as_str(), "px"),
         };
         Ok(format!("({css}+{}+'{unit};')", checked(number, signed)))
@@ -234,55 +315,25 @@ fn is_const_derive(plan: &Plan, id: usize, memo: &mut [bool], state: &mut [u8]) 
     }
     state[id] = 1;
     let d = &plan.derives[id];
-    if d.owner.is_some() {
-        memo[id] = false;
-        state[id] = 2;
-        return false;
-    }
-    let mut is_const = true;
-    for op in instructions(plan.code(d.body)) {
-        let Ok(inst) = op else {
-            is_const = false;
-            break;
-        };
-        match inst.op {
-            Opcode::LoadSlot
-            | Opcode::LoadResource
-            | Opcode::PendingResource
-            | Opcode::FailedResource
-            | Opcode::FailureResource
-            | Opcode::CurrentResource
-            | Opcode::HasMoreResource
-            | Opcode::CappedResource
-            | Opcode::PendingMoreResource
-            | Opcode::FailedMoreResource
-            | Opcode::FailureMoreResource
-            | Opcode::PendingMutation
-            | Opcode::FailedMutation
-            | Opcode::FailureMutation
-            | Opcode::LoadItem
-            | Opcode::LoadIndex
-            | Opcode::LoadBound
-            | Opcode::LoadParam
-            | Opcode::Command
-            | Opcode::NativeProps => {
-                is_const = false;
-                break;
-            }
-            Opcode::Call if inst.args[0] as u32 == exact_plan::Stdlib::PerformanceNow as u32 => {
-                is_const = false;
-                break;
-            }
-            Opcode::LoadDerive => {
-                let child = inst.args[0] as usize;
-                if child >= memo.len() || !is_const_derive(plan, child, memo, state) {
-                    is_const = false;
-                    break;
+    let is_const = d.owner.is_none()
+        && instructions(plan.code(d.body)).all(|op| {
+            let Ok(inst) = op else { return false };
+            match inst.op {
+                Opcode::LoadSlot
+                | Opcode::LoadItem
+                | Opcode::LoadIndex
+                | Opcode::LoadBound
+                | Opcode::LoadParam
+                | Opcode::Command
+                | Opcode::NativeProps => false,
+                Opcode::Call => inst.args[0] as u32 != exact_plan::Stdlib::PerformanceNow as u32,
+                Opcode::LoadDerive => {
+                    let child = inst.args[0] as usize;
+                    child < memo.len() && is_const_derive(plan, child, memo, state)
                 }
+                op => !crate::active::reads_request_state(op),
             }
-            _ => {}
-        }
-    }
+        });
     memo[id] = is_const;
     state[id] = 2;
     is_const
@@ -341,7 +392,7 @@ pub(super) fn finite_lower(
             let cond_key = condition.key().to_owned();
             if let Some(taken) = condition.taken {
                 let chosen = visit(if taken { yes } else { no }, dimension, path, cx, map)?;
-                return Ok(format!("({},{chosen})", condition.js));
+                return Ok(condition.select(&chosen, &chosen));
             }
             if dimension {
                 if let Some(&test) = path.get(&cond_key) {
@@ -357,7 +408,7 @@ pub(super) fn finite_lower(
             if dimension {
                 path.remove(&cond_key);
             }
-            Ok(format!("({}?{yes}:{no})", condition.js))
+            Ok(condition.select(&yes, &no))
         } else if let Some(value) = &value.value {
             map(value)
         } else if let Some((id, owner)) = value.lazy_derive {
@@ -381,14 +432,22 @@ pub(super) fn finite_lower(
                 crate::projection::styles::css_name(id),
                 matches!(id, X | Y),
             ))
-        } else if let Some(id) = cx.scope.numeric_style {
+        } else if let Some(id) = cx.scope.numeric_style.filter(|_| !value.unbounded_text) {
             *cx.traps = true;
             numeric_css(id, value, dimension, map)
-        } else if let Some(id) = cx.scope.swatch {
+        } else if let Some((id, reset)) = &cx.scope.swatch {
             *cx.traps = true;
-            let name = crate::projection::styles::css_name(id);
+            let name = crate::projection::styles::css_name(*id);
+            let mut tokens = String::new();
+            if let Some(slot) = value.slot.filter(|_| !cx.plan.theme.is_empty()) {
+                for token in crate::option_color::tokens(cx.plan, slot) {
+                    let css = map(&Value::str(token))?;
+                    let key = crate::resource::quote(token);
+                    tokens.push_str(&format!("if(v==={key})return {css};"));
+                }
+            }
             Ok(format!(
-                "((v)=>{{if(typeof v!=='string'||!/^#[0-9a-fA-F]{{6}}$/.test(v))throw Error('Expected #RRGGBB');return '{name}:'+v+';'}})({})",
+                "((v)=>{{{tokens}if(typeof v!=='string'||!/^#[0-9a-fA-F]{{6}}$/.test(v))throw Error('Expected #RRGGBB');return '{name}:'+v+';{reset}'}})({})",
                 value.js
             ))
         } else {
@@ -398,6 +457,9 @@ pub(super) fn finite_lower(
 
     let mut scope = scope.clone();
     scope.alternatives = true;
+    if scope.string_choices {
+        scope.budget.get_or_insert_default();
+    }
     #[cfg(test)]
     let use_lazy = !plan.facts.inline_finite_conditions_seed.get();
     #[cfg(not(test))]
@@ -488,6 +550,3 @@ pub(super) fn lazy_derive_entry(
         ..super::entry(js, false)
     }))
 }
-
-#[allow(dead_code)]
-pub(super) fn _keep_arms_import(_: Option<ArmsId>, _: &Condition) {}

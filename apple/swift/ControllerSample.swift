@@ -1,0 +1,69 @@
+import UIKit
+
+extension SessionView {
+  private func ownerKeyboardDepth(_ content: UIView) -> CGFloat {
+    // Test docking against the window host before intersecting a narrow pane.
+    guard let window = content.window else { return 0 }
+    let host = superview.flatMap { $0.window === window ? $0 : nil } ?? window
+    guard let rect = dockedKeyboardFrame(in: host) else { return 0 }
+    return content.bounds.intersection(content.convert(rect, from: host)).height
+  }
+
+  func submitControllerSample(
+    _ controller: UIViewController, _ content: UIView, _ node: UInt32, _ generation: UInt32,
+    _ session: UnsafeMutableRawPointer, guide: UIEdgeInsets? = nil, cover: Bool
+  ) -> Int32? {
+    let bounds = content.bounds
+    let safe = guide ?? content.safeAreaInsets
+    guard safe.top + safe.bottom < bounds.height, safe.left + safe.right < bounds.width else {
+      return nil
+    }
+    let id = ExactContentOwnerId(node: node, generation: generation)
+    var report = ExactOwnerSample(
+      width: Float(bounds.width), height: Float(bounds.height),
+      safe_area: ExactSafeAreaInsets(
+        top: Float(safe.top), right: Float(safe.right), bottom: Float(safe.bottom),
+        left: Float(safe.left)), cover: cover ? 1 : 0)
+    // The root view’s layout margins already include safe-area clearance.
+    let minimum =
+      controller.viewRespectsSystemMinimumLayoutMargins
+      ? controller.systemMinimumLayoutMargins : .zero
+    let rtl = content.effectiveUserInterfaceLayoutDirection == .rightToLeft
+    let left = Float(rtl ? minimum.trailing : minimum.leading)
+    let right = Float(rtl ? minimum.leading : minimum.trailing)
+    let raw = guide == nil ? report.safe_area : nil
+    func submit(_ keyboard: UnsafePointer<Float>?) -> Int32 {
+      if var regions = ownerRegions(self, content) {
+        return reportController(
+          self, controller, session, id, &report, left, right, keyboard, &regions, raw)
+      }
+      return reportController(
+        self, controller, session, id, &report, left, right, keyboard, nil, raw)
+    }
+    guard usesOwnerKeyboard(self) else { return submit(nil) }
+    var depth = Float(ownerKeyboardDepth(content))
+    return submit(&depth)
+  }
+}
+
+@MainActor
+private func reportController<T: UIView>(
+  _ host: T, _ controller: UIViewController, _ session: UnsafeMutableRawPointer,
+  _ id: ExactContentOwnerId, _ sample: UnsafePointer<ExactOwnerSample>, _ left: Float,
+  _ right: Float,
+  _ keyboard: UnsafePointer<Float>?, _ regions: UnsafePointer<ExactLayoutRegions>?,
+  _ raw: ExactSafeAreaInsets? = nil
+) -> Int32 {
+  if let regions {
+    return exact_session_update_controller_regions(
+      session, id, sample, left, right, keyboard, regions)
+  }
+  return exact_session_update_controller(session, id, sample, left, right, keyboard)
+}
+
+@inline(__always) func usesOwnerKeyboard<T: UIView>(_: T) -> Bool { false }
+@inline(__always) private func ownerRegions<T: UIView>(_: T, _: UIView) -> ExactLayoutRegions? {
+  nil
+}
+
+@inline(__always) func watchOwnerEdge<T: UIView>(_: T, changed: @escaping @MainActor () -> Void) {}

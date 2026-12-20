@@ -24,7 +24,7 @@ pub fn parse_view_box(text: &str) -> Option<ViewBox> {
             return None;
         }
         for word in run.split_ascii_whitespace() {
-            *slots.next()? = exact_num::parse_f64(word).ok()? as f32;
+            *slots.next()? = crate::path::parse_f64_fast(word)? as f32;
         }
     }
     let complete = slots.next().is_none();
@@ -54,9 +54,13 @@ pub fn view_box_transform(
     if vb.width <= 0.0 || vb.height <= 0.0 {
         return None;
     }
-    let mut words = preserve.unwrap_or("xMidYMid meet").split_whitespace();
-    let align = words.next().unwrap_or("xMidYMid");
-    let slice = words.next() == Some("slice");
+    let (align, slice) = match preserve {
+        None => ("xMidYMid", false),
+        Some(p) => {
+            let mut w = p.split_whitespace();
+            (w.next().unwrap_or("xMidYMid"), w.next() == Some("slice"))
+        }
+    };
     let (mut sx, mut sy) = (width / vb.width, height / vb.height);
     if align != "none" {
         let s = if slice { sx.max(sy) } else { sx.min(sy) };

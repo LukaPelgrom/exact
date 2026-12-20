@@ -58,29 +58,6 @@ pub unsafe extern "C" fn exact_worker_update_column(
     })
 }
 
-// A clear with unchanged layout has no frame. Complete it against the
-// displayed frame only when no earlier projection awaits acknowledgement.
-pub(super) fn finish_clears(core: &WorkerCore) {
-    let clears = core.requests.clears;
-    if clears == 0 {
-        return;
-    }
-    let wake = {
-        let mut meta = core.meta.0.lock().unwrap();
-        let Some(frame) = meta.appkit.visible.as_mut() else {
-            return;
-        };
-        if frame.clears == clears {
-            return;
-        }
-        Arc::make_mut(frame).clears = clears;
-        meta.wake.clone()
-    };
-    if let Some(wake) = wake {
-        wake.call();
-    }
-}
-
 /// # Safety
 /// The main thread owns the live session.
 #[no_mangle]

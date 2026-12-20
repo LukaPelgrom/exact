@@ -1,4 +1,6 @@
-use exact_js_api::{EngineConfig, ExecutionMode, JsEngine, RuntimeFault, StatelessGrants};
+use exact_js_api::{
+    CompiledModule, EngineConfig, ExecutionMode, JsEngine, RuntimeFault, StatelessGrants,
+};
 use exact_js_ibex::{ActorState, IbexActorRuntime, IbexEngine};
 use exact_js_ibex_compile::compile_module;
 use exact_plan::Value;
@@ -31,6 +33,146 @@ export function checkConfinement() {
         Value::from_bytes(&outcome.value_bytes).unwrap(),
         Value::Bool(true)
     );
+}
+
+/// Admission passes a read of a foreign host global behind its own `typeof` guard
+/// (LLP 1192 D3) because the guard is false in every native realm. A realm that
+/// defined one of these names would run the read.
+#[test]
+fn seeded_no_native_realm_defines_a_foreign_host_global() {
+    // The names `js/admit` classifies as foreign host globals, then one that exists.
+    let names = [
+        "window",
+        "document",
+        "process",
+        "global",
+        "self",
+        "top",
+        "parent",
+        "frames",
+        "opener",
+        "content",
+        "navigator",
+        "localStorage",
+        "Array",
+    ];
+    let probes = names.map(|n| format!(r#"typeof {n} !== "undefined" ? {n}.length : "absent""#));
+    let source = format!(
+        "export function read() {{ return [{}].join(); }}",
+        probes.join(", ")
+    );
+    let module = compile_module("guards.js", &source).unwrap();
+    let expected = Value::str(&format!("{}1", "absent,".repeat(12)));
+
+    let mut engine = IbexEngine::new(EngineConfig::default()).unwrap();
+    let stateless = engine.call_stateless(&module, "read", &[], None).unwrap();
+    assert_eq!(Value::from_bytes(&stateless.value_bytes).unwrap(), expected);
+
+    let mut actor =
+        IbexActorRuntime::new(EngineConfig::default(), 1, ExecutionMode::StatefulActor, [])
+            .unwrap();
+    let instance = actor.instance();
+    let (_, turn) = actor
+        .call_turn(&instance, &module, "read", &[], None)
+        .unwrap();
+    assert_eq!(Value::from_bytes(&turn.value_bytes).unwrap(), expected);
+}
+
+/// `typeof X.member` evaluates `X`, so it throws where `X` is absent, and admission
+/// treats it as a read of `X` (LLP 1192 D3). `compile_module` refuses only the four
+/// browser names, so a probe of `process` compiles and shows what the runtime does.
+#[test]
+fn seeded_typeof_of_a_member_evaluates_an_absent_global() {
+    let read = "export function read() { return typeof navigator.userAgent; }";
+    assert!(matches!(
+        compile_module("probe.js", read),
+        Err(RuntimeFault::ForbiddenGlobal { name }) if name == "navigator"
+    ));
+    let module = compile_module(
+        "probes.js",
+        r#"
+export function member() { return typeof process.env; }
+export function bare() { return typeof process; }
+export function guarded() {
+    return typeof navigator !== "undefined" && typeof navigator.userAgent === "string";
+}
+"#,
+    )
+    .unwrap();
+    each_native_realm(&module, |call| {
+        let fault = call("member").unwrap_err().to_string();
+        assert!(
+            fault.contains("ReferenceError: process is not defined"),
+            "{fault}"
+        );
+        assert_eq!(call("bare").unwrap(), Value::str("undefined"));
+        assert_eq!(call("guarded").unwrap(), Value::Bool(false));
+    });
+}
+
+/// A package function that reads a refused global, and a package that probes
+/// `typeof X.member` of an absent one, are admitted with the read replaced by a throw
+/// (LLP 1192 D3). These sources are that rewrite as `js/admit` emits it
+/// (`seeded_ungranted_globals_and_lazy_trap_rewrite` holds the text). The error names
+/// the global, it is the `ReferenceError` a read of an absent global raises, and a
+/// trap that is not reached changes nothing.
+#[test]
+fn seeded_a_trapped_read_throws_an_error_that_names_the_global() {
+    let module = compile_module(
+        "trapped.js",
+        r#"
+export function read() {
+    return (()=>{throw new ReferenceError("Native code may not read `navigator`");})().userAgent;
+}
+export function caught() {
+    try {
+        return { window: (()=>{throw new ReferenceError("Native code may not read `window`");})(), ok: 1 };
+    } catch (error) {
+        return error instanceof ReferenceError ? error.message : "another error";
+    }
+}
+export function unreached(flag) {
+    return flag ? (()=>{throw new ReferenceError("Native code may not read `navigator`");})().userAgent : "safe";
+}
+let kind = "absent";
+if (typeof navigator !== "undefined") {
+    kind = typeof (()=>{throw new ReferenceError("Native code may not read `navigator`");})().userAgent;
+}
+export function topLevel() { return kind; }
+"#,
+    )
+    .unwrap();
+    each_native_realm(&module, |call| {
+        let fault = call("read").unwrap_err().to_string();
+        assert!(
+            fault.contains("ReferenceError: Native code may not read `navigator`"),
+            "{fault}"
+        );
+        let message = Value::str("Native code may not read `window`");
+        assert_eq!(call("caught").unwrap(), message);
+        assert_eq!(call("unreached").unwrap(), Value::str("safe"));
+        assert_eq!(call("topLevel").unwrap(), Value::str("absent"));
+    });
+}
+
+/// Calls exports of `module` without arguments on the stateless engine, then on an actor.
+fn each_native_realm(
+    module: &CompiledModule,
+    check: impl Fn(&mut dyn FnMut(&str) -> Result<Value, RuntimeFault>),
+) {
+    let mut engine = IbexEngine::new(EngineConfig::default()).unwrap();
+    check(&mut |name| {
+        let outcome = engine.call_stateless(module, name, &[], None)?;
+        Ok(Value::from_bytes(&outcome.value_bytes).unwrap())
+    });
+    let mut actor =
+        IbexActorRuntime::new(EngineConfig::default(), 1, ExecutionMode::StatefulActor, [])
+            .unwrap();
+    let instance = actor.instance();
+    check(&mut |name| {
+        let (_, turn) = actor.call_turn(&instance, module, name, &[], None)?;
+        Ok(Value::from_bytes(&turn.value_bytes).unwrap())
+    });
 }
 
 #[test]
@@ -107,16 +249,17 @@ export function echo(x) { return x; }
         [],
     )
     .unwrap();
+    let bake = baker.instance();
     assert!(matches!(
-        baker.call_turn(1, &module, "readRand", &[], None),
+        baker.call_turn(&bake, &module, "readRand", &[], None),
         Err(RuntimeFault::ForbiddenGlobal { .. })
     ));
     assert!(matches!(
-        baker.call_turn(1, &module, "readClock", &[], None),
+        baker.call_turn(&bake, &module, "readClock", &[], None),
         Err(RuntimeFault::ForbiddenGlobal { .. })
     ));
     assert!(baker
-        .call_turn(1, &module, "echo", &[Value::Number(42.0)], None)
+        .call_turn(&bake, &module, "echo", &[Value::Number(42.0)], None)
         .is_ok());
 
     // StatefulActor enforces origin grants, epoch fencing, deterministic timers, and D4 shutdown.
@@ -159,8 +302,9 @@ export function echo(x) { return x; }
     assert!(norm_actor
         .check_origin_grant("https://api.notes.example/v1")
         .is_ok());
+    let queued = norm_actor.instance();
     assert!(matches!(
-        actor.call_turn(4, &module, "echo", &[Value::Number(1.0)], None),
+        actor.call_turn(&queued, &module, "echo", &[Value::Number(1.0)], None),
         Err(RuntimeFault::EngineRetired { .. })
     ));
 
@@ -174,12 +318,13 @@ export function echo(x) { return x; }
     assert_eq!(due2.len(), 1);
     assert_eq!(due2[0].id, t2);
 
+    let active = actor.instance();
     let cancelled = actor.begin_shutdown();
     assert_eq!(cancelled, 1);
     assert_eq!(actor.state(), ActorState::Closed);
     assert_eq!(actor.live_vm_count(), 0);
     assert!(matches!(
-        actor.call_turn(5, &module, "echo", &[Value::Number(1.0)], None),
+        actor.call_turn(&active, &module, "echo", &[Value::Number(1.0)], None),
         Err(RuntimeFault::EngineRetired { .. })
     ));
 }
@@ -313,4 +458,109 @@ fn seeded_denial_precedes_initialization_effects_and_preserves_entropy() {
         engine.call_stateless(&granted, "run", &[], None).unwrap(),
         control.call_stateless(&granted, "run", &[], None).unwrap()
     );
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
+#[test]
+fn seeded_local_dates_follow_the_device_clock() {
+    // Isolate TZ from other tests and from the system zone cache.
+    const CHILD: &str = "EXACT_TEST_DATE_ZONE";
+    let Ok(zone) = std::env::var(CHILD) else {
+        for zone in ["Asia/Singapore", "America/New_York"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "seeded_local_dates_follow_the_device_clock"])
+                .env(CHILD, zone)
+                .env("TZ", zone)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{zone} {log}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let module = compile_module(
+        "app.ts",
+        r#"
+        export function read(instant: string) {
+            const d = new Date(instant);
+            return [d.getHours(), d.getUTCHours(), -d.getTimezoneOffset()].join(",");
+        }
+        export function live() {
+            const d = new Date();
+            return d.getHours() === (d.getUTCHours() + 8) % 24 && d.getTimezoneOffset() === -480;
+        }
+        export function transitions() {
+            const skipped = new Date(2024, 2, 10, 2, 30);
+            const later = new Date("2024-03-10T04:30:00");
+            const repeated = new Date(2024, 10, 3, 1, 30);
+            return [skipped, later, repeated].map(d => d.toISOString()).join(",");
+        }
+        "#,
+    )
+    .unwrap();
+    let app = module.clone().with_grants(StatelessGrants::CLOCK);
+    let mut engine = IbexEngine::new(EngineConfig::default()).unwrap();
+    let call = |engine: &mut IbexEngine, name, args: &[Value]| {
+        let result = engine.call_stateless(&app, name, args, None).unwrap();
+        assert!(engine.last_used_template());
+        Value::from_bytes(&result.value_bytes).unwrap()
+    };
+    if zone == "Asia/Singapore" {
+        let evening = [Value::str("2026-12-17T11:17:00Z")];
+        assert_eq!(call(&mut engine, "read", &evening), Value::str("19,11,480"));
+        assert_eq!(call(&mut engine, "live", &[]), Value::Bool(true));
+        engine.set_fixed_now_ms(Some(0));
+        assert_eq!(call(&mut engine, "read", &evening), Value::str("11,11,0"));
+        engine.set_fixed_now_ms(None);
+        let pure = engine
+            .call_stateless(&module, "read", &evening, None)
+            .unwrap();
+        assert_eq!(pure.clock_reads, 0);
+        assert_eq!(
+            Value::from_bytes(&pure.value_bytes).unwrap(),
+            Value::str("11,11,0")
+        );
+
+        let init = compile_module(
+            "init.ts",
+            r#"const hour = new Date("2026-12-17T11:17:00Z").getHours();
+               export function run() { return hour; }"#,
+        )
+        .unwrap()
+        .with_grants(StatelessGrants::CLOCK);
+        for _ in 0..2 {
+            let result = engine.call_stateless(&init, "run", &[], None).unwrap();
+            assert_eq!(
+                Value::from_bytes(&result.value_bytes).unwrap(),
+                Value::Number(19.)
+            );
+            assert!(!engine.last_used_template());
+            assert_eq!(result.clock_reads, 1);
+        }
+    } else {
+        // The spring gap and autumn fold, on both sides of the transition.
+        for (instant, expected) in [
+            ("2024-03-10T06:59:59.999Z", "1,6,-300"),
+            ("2024-03-10T07:00:00Z", "3,7,-240"),
+            ("2024-11-03T05:30:00Z", "1,5,-240"),
+            ("2024-11-03T06:30:00Z", "1,6,-300"),
+        ] {
+            assert_eq!(
+                call(&mut engine, "read", &[Value::str(instant)]),
+                Value::str(expected)
+            );
+        }
+        assert_eq!(
+            call(&mut engine, "transitions", &[]),
+            Value::str(
+                "2024-03-10T07:30:00.000Z,2024-03-10T08:30:00.000Z,2024-11-03T05:30:00.000Z"
+            )
+        );
+        assert_eq!(engine.template_captures(), 1);
+    }
 }

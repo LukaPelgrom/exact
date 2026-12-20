@@ -1,0 +1,11 @@
+--- a/delivery/src/host.rs
++++ b/delivery/src/host.rs
+@@ -617,7 +617,7 @@
+         let manifest_bytes = update.manifest;
+         let id = self
+             .store
+-            .stage_published_update(update, self.schema_version)?;
++            .stage_update(update, self.schema_version)?;
+         let manifest: BundleManifest = serde_json::from_slice(manifest_bytes)?;
+         let declared: BTreeSet<BlobDigest> = manifest.assets.values().map(|b| b.sha256).collect();
+         if !blobs.keys().all(|digest| declared.contains(digest)) {

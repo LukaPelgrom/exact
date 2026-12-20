@@ -22,6 +22,8 @@ pub mod canvas;
 mod commands;
 #[cfg(all(feature = "commands", any(feature = "local", feature = "reads")))]
 pub mod data;
+#[cfg(all(feature = "wayland-desktop", not(feature = "commands")))]
+mod direct;
 #[cfg(feature = "transfers")]
 mod drag;
 #[cfg(feature = "providers")]
@@ -55,13 +57,13 @@ pub mod views;
 #[cfg(feature = "showcase")]
 pub use vector::draw_static;
 mod entry;
-#[cfg(feature = "wall-clock")]
+#[cfg(any(feature = "wall-clock", feature = "origin"))]
 pub(crate) mod wall;
 #[cfg(feature = "commands")]
 mod windows;
 mod worker;
 pub use entry::LaunchUrl;
-use entry::{new_window, package};
+use entry::{new_window, package_for};
 #[cfg(feature = "commands")]
 mod workspace;
 #[cfg(feature = "world-trial")]
@@ -120,12 +122,14 @@ type Shape = (i32, i32, u16, u32);
 
 #[derive(Default)]
 struct GroundData {
+    #[cfg(feature = "origin")]
+    opening: std::cell::OnceCell<opening::Opening>,
     shapes: RefCell<HashMap<Shape, gdk::MemoryTexture>>,
     node: RefCell<Option<gsk::RenderNode>>,
     drawn: Cell<bool>,
     pending: Cell<Option<u64>>,
     first: Cell<bool>,
-    aim: RefCell<Vec<(Widget, bool)>>,
+    aim: RefCell<Vec<native::aim::Request>>,
 }
 
 #[glib::object_subclass]
@@ -153,6 +157,20 @@ type Gesture = fn(
     Rc<Cell<Receipt>>,
 ) -> Result<Rc<Cell<photo::Pose>>, String>;
 
+type Widgets = HashMap<Target, Native>;
+
+fn refill(map: &mut Widgets, spare: Option<Widgets>, count: usize) -> Widgets {
+    let n = map.len().min(count);
+    let next = spare.filter(|s| (n..=n * 2).contains(&s.capacity()));
+    std::mem::replace(map, next.unwrap_or_else(|| Widgets::with_capacity(n)))
+}
+
+fn recycle(mut old: Widgets, live: usize) -> Option<Widgets> {
+    let retired = !old.is_empty();
+    old.clear();
+    (retired && old.capacity() <= live * 2).then_some(old)
+}
+
 struct WindowState {
     #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
     projected: canvas::Display,
@@ -177,12 +195,13 @@ struct WindowState {
     body: gtk4::ScrolledWindow,
     card: Rc<native::DialogSlot>,
     card_background: native::Background,
-    button_focus: std::cell::OnceCell<gtk4::CssProvider>,
+    mounts: native::Mounts,
     return_to: Option<glib::WeakRef<Widget>>,
     back: Option<Button>,
     visit: Rc<Cell<Option<u64>>>,
     serial: Rc<Cell<u64>>,
-    widgets: HashMap<Target, Native>,
+    widgets: Widgets,
+    spare: Option<Widgets>,
     sources: raster::Sources,
     #[cfg(feature = "providers")]
     views: views::Registry,
@@ -279,15 +298,11 @@ impl Ground {
 fn place(container: &Fixed, widget: &Widget, rect: crate::Rect) {
     // A gesture or sticky header can have moved the child since its last layout.
     let at = (rect.x as f32, rect.y as f32);
-    let placed = match container.child_transform(widget) {
-        None => at == (0., 0.),
-        Some(t) => {
-            matches!(
-                t.category(),
-                gsk::TransformCategory::_2dTranslate | gsk::TransformCategory::Identity
-            ) && t.to_translate() == at
-        }
-    };
+    use gsk::TransformCategory::{_2dTranslate, Identity};
+    let transform = container.child_transform(widget);
+    let placed = transform.map_or(at == (0., 0.), |t| {
+        matches!(t.category(), _2dTranslate | Identity) && t.to_translate() == at
+    });
     if !placed {
         container.move_(widget, f64::from(rect.x), f64::from(rect.y));
     }
@@ -314,19 +329,11 @@ impl WindowState {
     }
 
     fn present(&mut self, frame: Frame) -> Result<(), String> {
-        let ground = self.ground.imp();
-        #[cfg(feature = "account")]
-        {
-            if frame.screen.expired() {
-                return Ok(());
-            }
-            if matches!(frame.screen, account::Screen::Waiting) {
-                ground.aim.take();
-                ground.pending.take();
-                self.return_to = None;
-                gtk4::prelude::GtkWindowExt::set_focus(&self.window, None::<&Widget>);
-            }
+        #[cfg(feature = "origin")]
+        if !self.mount_collection(&frame) {
+            return Ok(());
         }
+        let ground = self.ground.imp();
         self.receipt.set(frame.receipt);
         let title = frame.title.as_deref().unwrap_or(&self.name);
         if self.window.title().as_deref() != Some(title) {
@@ -390,13 +397,19 @@ impl WindowState {
         self.transfers.reset(frame.receipt.id);
         let ordering = !frame.parts.is_empty();
         let mut parts = frame.parts;
-        let mut old = std::mem::take(&mut self.widgets);
+        let mut old = refill(&mut self.widgets, self.spare.take(), frame.controls.len());
+        if old.len() == 1 {
+            if let Some(layer) = old.values().next().and_then(|n| n.scroll.as_ref()) {
+                let from_layer = layer.collect_rows();
+                old.extend(from_layer);
+            }
+        }
         let focused = old
             .iter()
             .find_map(|(t, n)| n.widget.has_focus().then_some(*t));
         let mut focus = None;
         let mut autofocus = None;
-        let mut siblings = HashMap::<Fixed, Vec<Widget>>::new();
+        let mut siblings = native::Siblings::new();
         let mut headers = Vec::new();
         #[cfg(feature = "showcase")]
         let mut covered = std::collections::HashSet::new();
@@ -421,7 +434,10 @@ impl WindowState {
         } else {
             controls
         };
-        for mut c in controls {
+        let aim = native::aim::bind(frame.aim, &controls, frame.dialog.is_some());
+        let mut pending: Option<scroll::NewRow> = None;
+        let mut controls = controls.into_iter();
+        while let Some(mut c) = controls.next() {
             if let Some(handle) = &mut c.handle {
                 handle.deliveries = frame.receipt.deliveries;
             }
@@ -430,6 +446,7 @@ impl WindowState {
                 covered.insert(c.target);
                 continue;
             }
+            let ready = pending.take();
             let target = c.target;
             let popup = c.meta.popover.as_ref().is_some_and(|p| p.target.is_none());
             let reuse = old.get(&target).is_some_and(|w| w.reusable(&c));
@@ -440,7 +457,7 @@ impl WindowState {
                     &c,
                     self.input.clone(),
                     self.serial.clone(),
-                    &self.button_focus,
+                    &self.mounts,
                     #[cfg(feature = "providers")]
                     &self.views,
                 )?;
@@ -460,12 +477,24 @@ impl WindowState {
                 }
                 if popup {
                     self.layers.root.add_overlay(&new.widget);
-                } else {
-                    self.container(c.parent, c.modal).put(&new.widget, 0., 0.);
+                } else if ready.is_none() {
+                    let parent = self.container(c.parent, c.modal);
+                    let next = controls.as_slice().first();
+                    pending = scroll::NewRow::put(parent, &new.widget, &c, next, &old);
                 }
                 new
             };
             native.apply(&c, frame.edit, &mut self.sources);
+            if let Some(layer) = &native.scroll {
+                let allow = self.widgets.is_empty()
+                    && old.is_empty()
+                    && c.port.as_ref().is_some_and(|p| p.rows.is_some())
+                    && !ordering
+                    && !c.modal
+                    && c.parent.is_none();
+                let program = c.port.as_ref().and_then(|p| p.program.as_ref());
+                layer.project_rows(target, &mut controls, &self.input, allow, program, &mut old);
+            }
             #[cfg(feature = "providers")]
             if let Some(child) = &mut native.child {
                 child.apply(c.child_data()?.1)?;
@@ -513,17 +542,16 @@ impl WindowState {
                 });
             }
             let container = self.container(c.parent, c.modal);
-            siblings
-                .entry(container.clone())
-                .or_default()
-                .push(native.widget.clone());
-            if let Some(rest) = &native.pose {
+            if let Some(row) = ready {
+                row.show(container, &native.widget, c.rect);
+            } else if let Some(rest) = &native.pose {
                 let pose = photo::Pose::from_control(&c)?;
                 rest.set(pose);
                 pose.apply(container, &native.widget);
-            } else {
+            } else if pending.is_none() {
                 place(container, &native.widget, c.rect);
             }
+            native::record(&mut siblings, container, &native.widget);
             if let Some(sticky) = c.sticky {
                 if let Some(port) = self
                     .widgets
@@ -590,13 +618,10 @@ impl WindowState {
                 }
             }
         }
-        native::restack(
-            siblings,
-            old.values().map(|n| &n.widget),
-            &self.layers.root,
-            &self.editors,
-        );
-        drop(old);
+        let retiring = old.values().map(|n| &n.widget);
+        native::restack(siblings, retiring, &self.layers.root, &self.editors);
+        self.mounts.retire(&old, &self.widgets);
+        self.spare = recycle(old, self.widgets.len());
         self.sources.retire();
         for header in headers {
             if let Some(parent) = header.parent() {
@@ -637,21 +662,21 @@ impl WindowState {
                     .announce(&message, if urgent { High } else { Medium });
             }
         }
-        for (node, focus) in frame.aim {
-            if let Some(native) = self
-                .widgets
-                .iter()
-                .find_map(|(t, n)| (t.node == node).then_some(n))
-            {
-                ground.aim.borrow_mut().push((native.widget.clone(), focus));
-            }
-        }
+        ground.aim.replace(native::aim::mount(
+            &self.widgets,
+            &self.editors,
+            aim,
+            frame.edit,
+        ));
         if let Some(update) = &self.reorder {
             update(mounts, order, frame.receipt);
         }
         self.ground.set_size_request(extent.0, extent.1);
         ground.drawn.set(false);
-        ground.pending.replace(Some(frame.receipt.id));
+        let receipt = Some(frame.receipt.id);
+        #[cfg(feature = "origin")]
+        let receipt = receipt.filter(|_| ground.can_present());
+        ground.pending.set(receipt);
         self.ground.queue_draw();
         if frame.activation {
             native::draw_input(self.window.upcast_ref());
@@ -660,42 +685,20 @@ impl WindowState {
     }
 }
 
-#[cfg(any(feature = "origin", feature = "wall-clock"))]
-fn wall_time(
-    start: std::time::Instant,
-) -> Result<(exact_origin_state::time::WallTime, glib::DateTime, f64), String> {
-    let elapsed = || start.elapsed().as_secs_f64() * 1000.;
-    let before = elapsed();
-    let now = glib::DateTime::now_local().map_err(|e| e.to_string())?;
-    let after = elapsed();
-    Ok((wall_at(&now, before, after)?, now, after))
-}
-
-#[cfg(any(feature = "origin", feature = "wall-clock"))]
-fn wall_at(
-    now: &glib::DateTime,
-    before: f64,
-    after: f64,
-) -> Result<exact_origin_state::time::WallTime, String> {
-    let unix = now.to_unix() as f64 * 1000. + f64::from(now.microsecond()) / 1000.;
-    let time = exact_origin_state::time::WallTime {
-        epoch_at_zero: unix - (before + after) / 2.,
-        utc_offset: now.utc_offset().as_microseconds() as f64 / 60_000_000.,
-    };
-    time.validate().map_err(|_| "invalid desktop clock")?;
-    Ok(time)
-}
-
+#[cfg(feature = "origin")]
+mod opening;
 #[cfg(feature = "origin")]
 mod origin;
 
 #[cfg(feature = "origin")]
 pub use origin::run_product as run_origin;
+#[cfg(all(feature = "origin", feature = "script"))]
+pub use origin::run_script_product as run_origin_script;
 
 #[cfg(feature = "sends")]
 pub fn run_sends() -> Result<(), String> {
     let provider = api::Provider::Sends;
-    let Some((bundle, dev, entry)) = package(provider)? else {
+    let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
         return Ok(());
     };
     let (app, plan) = bundle.decode(api::decode_for::<false>)?;
@@ -719,19 +722,13 @@ fn with_sends(
     let (sender, notices) = unbounded();
     options.drain_on_close = true;
     options.notices = Some(notices);
-    window(app.name.clone(), options, move |font, channels| {
+    let name = app.name.clone();
+    let start = worker::work::<false, _, _>(plan, false, catalogue, move |plan| {
         let path = data_dir(&app)?.join("submissions");
-        let http = crate::sends::Sends::open(&path, &plan, sender)?;
-        worker::work::<false, _>(
-            plan,
-            false,
-            (calls, http),
-            catalogue,
-            app.images,
-            font,
-            channels,
-        )
-    })
+        let http = crate::sends::Sends::open(&path, plan, sender)?;
+        Ok((app.images, calls, http))
+    });
+    window(name, options, start)
 }
 
 #[cfg(feature = "queries")]
@@ -746,7 +743,7 @@ pub fn run_timed_queries() -> Result<(), String> {
 
 #[cfg(feature = "queries")]
 fn queries(provider: api::Provider) -> Result<(), String> {
-    let Some((bundle, dev, entry)) = package(provider)? else {
+    let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
         return Ok(());
     };
     let file = std::env::current_exe()
@@ -774,7 +771,7 @@ pub fn run_providers(
     factories: &[views::Bindings],
 ) -> Result<(), String> {
     let provider = api::Provider::Providers;
-    let Some((bundle, dev, entry)) = package(provider)? else {
+    let Some((bundle, dev, entry)) = package_for::<false>(provider)? else {
         return Ok(());
     };
     let (app, plan) = bundle.decode(|data| api::providers::decode(data, identity))?;
@@ -812,30 +809,20 @@ pub fn run_providers(
         ..Default::default()
     };
     match api::providers::transport(&app, &plan) {
-        Transport::Offline => window(app.name, options, move |font, channels| {
-            worker::work::<false, _>(
-                plan,
-                false,
-                (calls, ()),
-                catalogue,
-                app.images,
-                font,
-                channels,
-            )
-        }),
+        Transport::Offline => {
+            let start = worker::work::<false, _, _>(plan, false, catalogue, move |_| {
+                Ok((app.images, calls, ()))
+            });
+            window(app.name, options, start)
+        }
         #[cfg(feature = "reads")]
-        Transport::Reads => window(app.name, options, move |font, channels| {
-            let reads = crate::reads::Reads::open()?;
-            worker::work::<false, _>(
-                plan,
-                false,
-                (calls, reads),
-                catalogue,
-                app.images,
-                font,
-                channels,
-            )
-        }),
+        Transport::Reads => {
+            let start = worker::work::<false, _, _>(plan, false, catalogue, move |_| {
+                let reads = crate::reads::Reads::open()?;
+                Ok((app.images, calls, reads))
+            });
+            window(app.name, options, start)
+        }
         #[cfg(feature = "sends")]
         Transport::Sends => with_sends(app, plan, calls, catalogue, options),
         #[cfg(not(feature = "sends"))]
@@ -847,7 +834,7 @@ pub fn run<const MOTION: bool, H: Http + 'static>(
     provider: api::Provider,
     open: impl FnOnce(&api::App) -> Result<H, String> + Send + 'static,
 ) -> Result<(), String> {
-    let Some((bundle, dev, entry)) = package(provider)? else {
+    let Some((bundle, dev, entry)) = package_for::<MOTION>(provider)? else {
         return Ok(());
     };
     let (app, plan) = bundle.open::<MOTION>(provider, dev, &entry)?;
@@ -879,28 +866,34 @@ fn show<const MOTION: bool, H: Http + 'static>(
     let catalogue = vector::decode(&app)?;
     let mut options = Options::single(&app, &plan, entry, dev);
     options.motion::<MOTION>(&plan);
-    let reorder = options.reorder;
-    window(app.name.clone(), options, move |font, channels| {
+    #[cfg(all(feature = "wayland-desktop", not(feature = "commands")))]
+    if !MOTION
+        && !dev
+        && options.entry.url() == "/"
+        && std::env::var_os("EXACT_WAYLAND").is_some_and(|s| s == "direct")
+    {
+        options.direct = direct::supports(&plan);
+        options.first = direct::First::lower(&plan);
+    }
+    let name = app.name.clone();
+    let start = worker::work::<MOTION, _, H>(plan, options.reorder, catalogue, move |_| {
         let http = open(&app)?;
-        worker::work::<MOTION, H>(
-            plan,
-            reorder,
-            ((), http),
-            catalogue,
-            app.images,
-            font,
-            channels,
-        )
-    })
+        Ok((app.images, (), http))
+    });
+    window(name, options, start)
 }
 
 #[derive(Default)]
 struct Options {
+    #[cfg(all(feature = "wayland-desktop", not(feature = "commands")))]
+    first: Option<direct::First>,
+    #[cfg(all(feature = "wayland-desktop", not(feature = "commands")))]
+    direct: bool,
     #[cfg(feature = "transfers")]
     photos: api::photos::Photos,
     entry: LaunchUrl,
     system_titlebar: bool,
-    boxes_only: bool,
+    skip_theme_row: bool,
     #[cfg(feature = "signed-updates")]
     witness: Option<updates::Witness>,
     #[cfg(feature = "signed-live")]
@@ -923,8 +916,8 @@ struct Options {
     editors: Option<editor::Inbox>,
     #[cfg(feature = "commands")]
     member: Option<windows::Member>,
-    #[cfg(feature = "account")]
-    account_window: Option<Rc<glib::WeakRef<Window>>>,
+    #[cfg(feature = "origin")]
+    collection: Option<opening::Collection>,
     dev: bool,
     gesture: Option<Gesture>,
     reorder: bool,
@@ -940,17 +933,6 @@ struct Options {
 }
 
 impl Options {
-    #[cfg(feature = "origin")]
-    fn collection(_commands: bool, _plan: &exact_plan::Plan, dev: bool) -> Self {
-        Self {
-            dev,
-            drain_on_close: true,
-            #[cfg(feature = "commands")]
-            commands: _commands.then(|| commands::Policy::read(_plan)),
-            ..Default::default()
-        }
-    }
-
     fn motion<const MOTION: bool>(&mut self, plan: &exact_plan::Plan) {
         if MOTION {
             self.gesture = Some(gesture::attach);
@@ -962,6 +944,18 @@ impl Options {
     }
 
     fn single(app: &api::App, plan: &exact_plan::Plan, entry: LaunchUrl, dev: bool) -> Self {
+        use exact_schema::NodeType::{self, Image, ScrollView, Svg, SvgGroup, View};
+        let visual = |n: exact_plan::NodesRow| match NodeType::from_wire(n.node_type) {
+            Some(View | ScrollView | Svg | SvgGroup) => true,
+            Some(Image) => n.bindings.iter().all(|id| {
+                let b = plan.binding(id);
+                b.kind != exact_plan::BindingKind::Prop
+                    || b.id != exact_schema::PropId::ImageSource as u16
+                    || exact_core_plan::direct(plan.code(b.expr), exact_plan::Opcode::Str)
+                        .is_some_and(|id| !plan.str(exact_plan::StrId(id)).starts_with("symbol:"))
+            }),
+            ty => ty.is_some_and(NodeType::is_svg_shape),
+        };
         #[cfg(feature = "commands")]
         let provider = app.provider(plan);
         Self {
@@ -970,13 +964,7 @@ impl Options {
             #[cfg(feature = "transfers")]
             photos: app.images.photos.clone(),
             system_titlebar: entry::system_titlebar(plan),
-            boxes_only: plan.nodes.iter().all(|node| {
-                use exact_schema::NodeType;
-                matches!(
-                    NodeType::from_wire(node.node_type),
-                    Some(NodeType::View | NodeType::ScrollView)
-                )
-            }),
+            skip_theme_row: plan.nodes.iter().all(visual),
             drain_on_close: cfg!(feature = "local") && app.binding.is_some(),
             #[cfg(feature = "commands")]
             commands: (provider.base() == api::Provider::Commands || provider.data_commands())
@@ -991,65 +979,31 @@ fn window(
     options: Options,
     launch: impl FnOnce(text::Font, worker::Channels) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    #[cfg(all(feature = "wayland-desktop", not(feature = "commands")))]
+    if options.direct
+        && !options.dev
+        && options.gesture.is_none()
+        && std::env::var_os("EXACT_WAYLAND").is_some_and(|s| s == "direct")
+    {
+        if let Ok(display) = wayland_client::Connection::connect_to_env() {
+            return direct::run(display, &name, options, launch);
+        }
+    }
     gtk4::init().map_err(|e| e.to_string())?;
     glib::MainContext::default().block_on(session(name, options, launch))
 }
 
 async fn session(
     name: String,
-    Options {
-        #[cfg(feature = "transfers")]
-        photos,
-        entry,
-        system_titlebar,
-        boxes_only,
-        #[cfg(feature = "signed-updates")]
-        witness,
-        #[cfg(feature = "signed-live")]
-        live,
-        #[cfg(all(
-            feature = "signed-network",
-            feature = "signed-live",
-            feature = "vulkan-canvas"
-        ))]
-        live_queries,
-        #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
-        canvas_exit,
-        #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
-        follow_canvas_scale,
-        #[cfg(feature = "activities")]
-        activities,
-        #[cfg(feature = "providers")]
-        views,
-        #[cfg(feature = "providers")]
-            editors: presentations,
-        #[cfg(feature = "commands")]
-        member,
-        #[cfg(feature = "account")]
-        account_window,
-        dev,
-        gesture,
-        reorder,
-        drain_on_close,
-        #[cfg(feature = "showcase")]
-        sample_failure,
-        #[cfg(feature = "sends")]
-        notices,
-        #[cfg(feature = "world-trial")]
-        game,
-        #[cfg(feature = "commands")]
-        commands,
-    }: Options,
+    options: Options,
     launch: impl FnOnce(text::Font, worker::Channels) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    let dev = options.dev;
+    #[cfg(feature = "world-trial")]
+    let game = options.game;
     #[cfg(feature = "commands")]
-    let (window, input, events, port) = match member {
-        Some(windows::Member {
-            window,
-            input,
-            events,
-            port,
-        }) => (window, input, events, Some(port)),
+    let (window, input, events, port) = match options.member {
+        Some(group) => (group.window, group.input, group.events, Some(group.port)),
         None => {
             let (input, events) = mpsc::channel();
             (new_window(&name), input, events, None)
@@ -1057,10 +1011,6 @@ async fn session(
     };
     #[cfg(not(feature = "commands"))]
     let window = new_window(&name);
-    #[cfg(feature = "account")]
-    if let Some(target) = account_window {
-        target.set(Some(&window));
-    }
     #[cfg(feature = "reader-trial")]
     reader::traversal(&window);
     let ground: Ground = glib::Object::new();
@@ -1081,9 +1031,13 @@ async fn session(
     let scroll = gtk4::ScrolledWindow::builder().child(&overlay).build();
     let root = gtk4::Overlay::new();
     root.set_child(Some(&scroll));
+    #[cfg(feature = "origin")]
+    ground
+        .imp()
+        .start_collection(options.collection, &window, &root);
     let card = Rc::new(native::DialogSlot::new(&root));
     #[cfg(feature = "showcase")]
-    if let Some(signal) = sample_failure {
+    if let Some(signal) = options.sample_failure {
         regions::warn(&root, signal);
     }
     #[cfg(not(feature = "commands"))]
@@ -1095,7 +1049,7 @@ async fn session(
         .and_then(|p| p.workspace.as_ref())
         .map(|spec| workspace::Workspace::new(&window, &fixed, input.clone(), spec));
     #[cfg(feature = "commands")]
-    let commands = commands.map(|policy| {
+    let commands = options.commands.map(|policy| {
         commands::Menus::attach(
             &window,
             &root,
@@ -1109,7 +1063,12 @@ async fn session(
         window.set_child(Some(&root));
     }
     let visit = Rc::new(Cell::new(None));
-    let back = entry::back_button(&window, system_titlebar, input.clone(), visit.clone());
+    let back = entry::back_button(
+        &window,
+        options.system_titlebar,
+        input.clone(),
+        visit.clone(),
+    );
     let keys = gtk4::EventControllerKey::new();
     let tx = input.clone();
     let visible = visit.clone();
@@ -1132,6 +1091,8 @@ async fn session(
         glib::Propagation::Proceed
     });
     window.add_controller(keys);
+    #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
+    let follow_canvas_scale = options.follow_canvas_scale;
     #[cfg(not(all(feature = "canvas-trial", exact_canvas_draw)))]
     let follow_canvas_scale = false;
     #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
@@ -1146,19 +1107,21 @@ async fn session(
     }
     let (close, mut closed) = unbounded();
     #[cfg(feature = "signed-live")]
-    let display = live.map(|cancelled| updates::live::Display::new(cancelled, close.clone()));
+    let display = options
+        .live
+        .map(|cancelled| updates::live::Display::new(cancelled, close.clone()));
     #[cfg(all(
         feature = "signed-network",
         feature = "signed-live",
         feature = "vulkan-canvas"
     ))]
-    if let Some(probe) = live_queries {
+    if let Some(probe) = options.live_queries {
         probe.arm(close.clone());
     }
     #[cfg(feature = "signed-updates")]
-    let first = Cell::new(witness.map(|w| (w, close.clone())));
+    let first = Cell::new(options.witness.map(|w| (w, close.clone())));
     #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
-    let projected = canvas::Display::new(close.clone(), canvas_exit.is_some());
+    let projected = canvas::Display::new(close.clone(), options.canvas_exit.is_some());
     #[cfg(feature = "commands")]
     let grouped = port.is_some();
     #[cfg(not(feature = "commands"))]
@@ -1182,7 +1145,7 @@ async fn session(
         glib::Propagation::Stop
     });
     let font = text::Font {
-        row: text::theme_row(boxes_only),
+        row: text::theme_row(options.skip_theme_row),
         round: window.pango_context().is_round_glyph_positions(),
         description: window
             .pango_context()
@@ -1191,8 +1154,9 @@ async fn session(
             .to_string(),
     };
     #[cfg(feature = "activities")]
-    let companion =
-        activities.map(|display| glib::spawn_future_local(display.serve(input.clone())));
+    let companion = options
+        .activities
+        .map(|display| glib::spawn_future_local(display.serve(input.clone())));
     let (send, mut frames) = unbounded();
     let system = appearance::current(&window);
     let observer = std::cell::OnceCell::new();
@@ -1200,9 +1164,9 @@ async fn session(
     let ticket = windows::Ticket::for_port(port.as_ref());
     let channels = worker::Channels {
         scale: window.scale_factor(),
-        drain_on_close,
+        drain_on_close: options.drain_on_close,
         system,
-        entry,
+        entry: options.entry,
         #[cfg(feature = "commands")]
         commands: commands.is_some(),
         #[cfg(feature = "commands")]
@@ -1223,11 +1187,13 @@ async fn session(
         #[cfg(feature = "commands")]
         workspace,
         #[cfg(feature = "transfers")]
-        transfers: drag::Controller::new(&root, input.clone(), photos),
+        transfers: drag::Controller::new(&root, input.clone(), options.photos),
         #[cfg(feature = "commands")]
         commands,
-        gesture,
-        reorder: reorder.then(|| reorder::install(&root, input.clone())),
+        gesture: options.gesture,
+        reorder: options
+            .reorder
+            .then(|| reorder::install(&root, input.clone())),
         receipt: Rc::default(),
         url: String::new(),
         name,
@@ -1241,15 +1207,16 @@ async fn session(
         body: scroll,
         card,
         card_background: native::Background::default(),
-        button_focus: Default::default(),
+        mounts: Default::default(),
         return_to: None,
         back,
         visit,
         serial: Rc::default(),
         widgets: HashMap::new(),
+        spare: None,
         sources: raster::Sources::default(),
         #[cfg(feature = "providers")]
-        views,
+        views: options.views,
         input,
     };
     #[cfg(feature = "world-trial")]
@@ -1269,9 +1236,9 @@ async fn session(
         );
     }
     #[cfg(feature = "sends")]
-    let submitting = notices.is_some();
+    let submitting = options.notices.is_some();
     #[cfg(feature = "sends")]
-    let warning = notices.map(|mut notices| {
+    let warning = options.notices.map(|mut notices| {
         let parent = window.clone();
         let input = state.input.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -1290,7 +1257,7 @@ async fn session(
         })
     });
     #[cfg(feature = "providers")]
-    let mut presentation = Box::pin(editor::serve(presentations, &window, state.card.clone()));
+    let mut presentation = Box::pin(editor::serve(options.editors, &window, state.card.clone()));
     window.present();
     let receipt_tx = state.input.clone();
     #[cfg(feature = "signed-live")]
@@ -1301,10 +1268,13 @@ async fn session(
         };
         let clock = ground.imp();
         if clock.drawn.replace(false) {
-            // Scroll only once GTK has allocated the target in this revision.
-            for (widget, focus) in clock.aim.take() {
-                scroll::reveal(&widget, focus);
+            #[cfg(feature = "origin")]
+            if !clock.can_present() {
+                clock.pending.take();
+                return;
             }
+            // Scroll only once GTK has allocated the target in this revision.
+            native::aim::run(clock.aim.take());
             #[cfg(feature = "signed-live")]
             if clock_display.is_some() && !ground.is_mapped() {
                 return;
@@ -1347,7 +1317,8 @@ async fn session(
             closing,
         )) = event
         {
-            if !prompt.retry(&window, closing).await {
+            let choice = prompt.retry(&window, closing);
+            if !state.ground.imp().retry_opening(choice).await {
                 dismissed = Some(prompt.message);
                 break Ok(());
             }
@@ -1362,7 +1333,7 @@ async fn session(
             Either::Left((reason, _)) => break reason.unwrap_or(Ok(())),
             #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
             Either::Right((Some(Ok(frame)), _)) if frame.reload => {
-                if let Some(exit) = &canvas_exit {
+                if let Some(exit) = &options.canvas_exit {
                     exit.set(canvas::Exit::Reload);
                 }
                 break Ok(());
@@ -1402,10 +1373,12 @@ async fn session(
         task.abort();
     }
     state.receipt.set(Receipt::default());
+    #[cfg(feature = "origin")]
+    state.ground.imp().stop_opening();
     let _ = state.input.send(Action::End);
     state.ground.imp().pending.take();
     gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&Widget>);
-    if drain_on_close {
+    if options.drain_on_close {
         window.set_sensitive(false);
         // The sender lives until the writer has drained, regardless of display receipts.
         while let Some(page) = frames.next().await {

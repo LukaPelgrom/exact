@@ -109,7 +109,11 @@ pub fn check(p: &Plan, bytes: &[u8], usage: &Counts, schema: &Value) {
             .map(|(_, v)| v)
             .sum::<usize>()
     };
-    assert_eq!(total("node."), p.nodes.len());
+    let count = |key: &str| usage.get(key).copied().unwrap_or(0);
+    // Audio and unsupported video refusals describe existing Video rows.
+    let refusals = count("node.Audio") + count("node.UnsupportedVideo");
+    assert!(refusals <= count("node.Video"));
+    assert_eq!(total("node."), p.nodes.len() + refusals);
     let styles = p
         .bindings
         .iter()
@@ -117,13 +121,6 @@ pub fn check(p: &Plan, bytes: &[u8], usage: &Counts, schema: &Value) {
         .count();
     assert_eq!(total("style."), styles);
     // Ownership restrictions are separate from the prop's wire identity.
-    assert_eq!(
-        total("prop.")
-            - usage.get("prop.text.non-text-node").copied().unwrap_or(0)
-            - usage
-                .get("prop.imageSource.non-image-node")
-                .copied()
-                .unwrap_or(0),
-        p.bindings.len() - styles
-    );
+    let wrong_owner = count("prop.text.non-text-node") + count("prop.imageSource.non-image-node");
+    assert_eq!(total("prop."), p.bindings.len() - styles + wrong_owner);
 }

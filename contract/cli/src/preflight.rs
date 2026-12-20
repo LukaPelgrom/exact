@@ -1,6 +1,7 @@
 //! Package requirements evaluated over the compiler's admitted imports.
 
 use crate::{CompileError, Manifest, MODULE_TARGETS};
+use contract_syntax::Span;
 use exact_module_schema::GrantSpec;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,6 +21,8 @@ pub struct PreflightDiagnostic {
     pub remedy: String,
     /// The missing or refused member when the pointer does not identify it.
     pub name: Option<String>,
+    // Keep the manifest pointer for preflight and the authored call for the compiler.
+    call: Option<Box<(PathBuf, Span)>>,
 }
 
 impl PreflightDiagnostic {
@@ -34,6 +37,12 @@ impl PreflightDiagnostic {
     }
 
     pub(crate) fn compile_error(self) -> CompileError {
+        if let Some(call) = self.call {
+            let (file, span) = *call;
+            let mut error = crate::sources::name_error(&self.code, self.remedy, span);
+            error.file = Some(file.into_boxed_path());
+            return error;
+        }
         CompileError {
             pass: "app",
             id: self.code,
@@ -62,6 +71,7 @@ pub(crate) fn source_diagnostic(error: CompileError, path: &Path) -> PreflightDi
         pointer: String::new(),
         remedy: error.message,
         name: None,
+        call: None,
     }
 }
 
@@ -350,7 +360,7 @@ pub(crate) fn selected_targets<'a>(manifest: &Value, target: Option<&'a str>) ->
 pub(crate) struct PackageUse<'a> {
     pub(crate) name: &'a str,
     pub(crate) metadata: Option<&'a PackageRequirements>,
-    pub(crate) operations: BTreeSet<&'a str>,
+    pub(crate) operations: BTreeMap<&'a str, Option<(&'a Path, Span)>>,
 }
 
 pub(crate) fn check_packages<'a>(
@@ -426,7 +436,7 @@ pub(crate) fn check_packages<'a>(
             check_legacy_config(issues, metadata.config(), name, entry, &targets);
             for op in metadata
                 .operations()
-                .filter(|op| package.operations.contains(op.name.as_str()))
+                .filter(|op| package.operations.contains_key(op.name.as_str()))
             {
                 let refused_everywhere = match metadata {
                     PackageRequirements::Module(module) => {
@@ -559,6 +569,27 @@ fn check_legacy_config(
 }
 
 impl ModuleRequirements {
+    pub(crate) fn web_config_keys<'a>(
+        &'a self,
+        slices: &'a BTreeSet<&str>,
+    ) -> impl Iterator<Item = &'a String> {
+        self.rows(slices.iter().copied(), &["web"])
+            .flat_map(|row| &row.required_config_keys)
+    }
+
+    fn rows<'a>(
+        &'a self,
+        slices: impl Iterator<Item = &'a str> + 'a,
+        targets: &'a [&str],
+    ) -> impl Iterator<Item = &'a Requirements> {
+        slices.filter_map(|slice| self.slices.get(slice)).chain(
+            self.target_requirements
+                .iter()
+                .filter(|(target, _)| targets.is_empty() || targets.contains(&target.as_str()))
+                .map(|(_, row)| row),
+        )
+    }
+
     fn operation_refused_on_all(&self, op_name: &str, targets: &[&str]) -> bool {
         if targets.is_empty() {
             return false;
@@ -602,11 +633,10 @@ impl ModuleRequirements {
         }
         let mut reached = BTreeSet::new();
         let mut refused_slices = BTreeSet::new();
-        for operation in self
-            .operations
-            .iter()
-            .filter(|op| package.operations.contains(op.operation.name.as_str()))
-        {
+        for operation in &self.operations {
+            let Some(&call) = package.operations.get(operation.operation.name.as_str()) else {
+                continue;
+            };
             let slice_name = operation.slice.as_str();
             let first_visit = reached.insert(slice_name);
             if let Some(slice) = self.slices.get(&operation.slice) {
@@ -615,14 +645,16 @@ impl ModuleRequirements {
                     for target in targets {
                         if let Some(reason) = slice.target_refusals.get(*target) {
                             refused_targets += 1;
-                            issues.named(
-                                "contract-module-target-unsupported",
-                                pointer,
-                                name,
-                                format!(
-                                    "Remove `{name}` slice `{slice_name}` for `{target}` or choose a supported target. {reason}"
+                            issues.diagnostics.push(PreflightDiagnostic {
+                                code: "contract-module-target-unsupported".into(),
+                                file: issues.path.into(),
+                                pointer: pointer.into(),
+                                remedy: format!(
+                                    "`{name}` does not support the `{slice_name}` slice on `{target}`. {reason}"
                                 ),
-                            );
+                                name: Some(name.into()),
+                                call: call.map(|(file, span)| Box::new((file.into(), span))),
+                            });
                         }
                     }
                     if !targets.is_empty() && refused_targets == targets.len() {
@@ -631,7 +663,22 @@ impl ModuleRequirements {
                 }
                 if !refused_slices.contains(slice_name) {
                     for grant in &slice.grants {
-                        check_grant(issues, name, &operation.operation.name, manifest, grant);
+                        match grant {
+                            GrantSpec::Capability { name: access }
+                                if name.starts_with("local/")
+                                    && matches!(targets, ["web"] | ["ios"])
+                                    && matches!(access.as_str(), "fs.read" | "fs.write") =>
+                            {
+                                check_temporary_files(issues, manifest, access);
+                            }
+                            _ => check_grant(
+                                issues,
+                                name,
+                                &operation.operation.name,
+                                manifest,
+                                grant,
+                            ),
+                        }
                     }
                 }
             }
@@ -664,16 +711,7 @@ impl ModuleRequirements {
                 .iter()
                 .any(|target| matches!(*target, "ios" | "macos" | "tvos"));
         let android = targets.is_empty() || targets.contains(&"android");
-        let rows = active_reached
-            .into_iter()
-            .filter_map(|slice| self.slices.get(slice))
-            .chain(
-                self.target_requirements
-                    .iter()
-                    .filter(|(target, _)| targets.is_empty() || targets.contains(&target.as_str()))
-                    .map(|(_, row)| row),
-            );
-        for row in rows {
+        for row in self.rows(active_reached.into_iter(), targets) {
             for key in &row.required_config_keys {
                 if nonempty(&manifest["config"][name][key]).is_none() {
                     issues.named(
@@ -711,6 +749,17 @@ impl ModuleRequirements {
                 }
             }
         }
+    }
+}
+
+fn check_temporary_files(issues: &mut Issues<'_>, manifest: &Value, name: &str) {
+    if !exact_module_schema::local::permits_temporary_files(manifest, name) {
+        issues.named(
+            "manifest-grant-missing",
+            "/grants/-",
+            name,
+            format!("Add `{name} app:/tmp` to grants."),
+        );
     }
 }
 
@@ -786,6 +835,7 @@ impl<'a> Issues<'a> {
             pointer,
             remedy,
             name,
+            call: None,
         });
     }
 

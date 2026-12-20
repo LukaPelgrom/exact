@@ -25,12 +25,14 @@ private final class MacMaterialView: NSView {
   fileprivate private(set) var effect: NSView?
   private var tint: (UInt32, UInt32)?
   private var accent = false
+  private var tintSynced = false
 
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
   private func use<T: NSView>(_ type: T.Type, make: () -> T) -> T {
     if let current = effect as? T { return current }
     effect?.removeFromSuperview()
+    tintSynced = false
     let next = make()
     next.autoresizingMask = [.width, .height]
     next.setAccessibilityElement(false)
@@ -47,7 +49,10 @@ private final class MacMaterialView: NSView {
         let style: NSGlassEffectView.Style = clear ? .clear : .regular
         if glass.style != style { glass.style = style }
         if glass.cornerRadius != radius { glass.cornerRadius = radius }
-        tint = row.tinted != 0 ? (row.tint_light, row.tint_dark) : nil
+        let nextTint: (UInt32, UInt32)? = row.tinted != 0 ? (row.tint_light, row.tint_dark) : nil
+        let tintChanged =
+          !tintSynced || accent != prominent || (tint?.0 != nextTint?.0) || (tint?.1 != nextTint?.1)
+        tint = nextTint
         accent = prominent
         #if compiler(>=6.4)
           if #available(macOS 27.0, *) {
@@ -55,7 +60,7 @@ private final class MacMaterialView: NSView {
             if glass.effectIsInteractive != interactive { glass.effectIsInteractive = interactive }
           }
         #endif
-        updateTint()
+        if tintChanged { updateTint() }
       } else {
         blur(clear ? .underWindowBackground : .popover, radius)
       }
@@ -87,6 +92,7 @@ private final class MacMaterialView: NSView {
 
   func updateTint() {
     if #available(macOS 26.0, *), let glass = effect as? NSGlassEffectView {
+      tintSynced = true
       let color =
         tint.map { packedNSColor(macViewIsDark(self) ? $0.1 : $0.0) }
         ?? (accent ? NSColor.controlAccentColor : nil)
@@ -195,7 +201,8 @@ func macHasMaterial(_ snapshot: Snapshot, _ id: UInt32) -> Bool {
       group.contentView = content
       box.addSubview(group, positioned: .below, relativeTo: box.subviews.first)
     }
-    group.spacing = CGFloat(row.group_spacing)
+    let spacing = CGFloat(row.group_spacing)
+    if group.spacing != spacing { group.spacing = spacing }
     return
   }
   guard let material = macBackdrop(row) else {
@@ -220,7 +227,7 @@ func macHasMaterial(_ snapshot: Snapshot, _ id: UInt32) -> Bool {
     removeAppMaterialFromBox(box)
     if let reused = host.glassBackdrops.take(material) {
       background = reused
-      background.frame = box.bounds
+      if background.frame != box.bounds { background.frame = box.bounds }
     } else {
       background = MacMaterialView(frame: box.bounds)
       background.autoresizingMask = [.width, .height]
@@ -236,4 +243,9 @@ func refreshAppMaterialAppearance(_ box: SceneBoxView, _ ap: NSAppearance?) {
   if let background = box.subviews.first as? MacMaterialView, !background.behindField {
     background.updateTint()
   }
+}
+
+@MainActor func trimMacMaterialCaches(_ host: SessionView) {
+  host.glassBackdrops.regular = nil
+  host.glassBackdrops.clear = nil
 }

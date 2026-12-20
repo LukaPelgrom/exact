@@ -3,6 +3,13 @@ use super::log::{Log, Seg};
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
+pub(super) enum RootSync {
+    Both,
+    RootOnly,
+    #[cfg(any(test, feature = "observe"))]
+    Neither,
+}
+
 pub(super) enum Contents {
     Empty,
     /// A run file, with format 1's header a read of its first bytes answers where format 1
@@ -125,8 +132,9 @@ fn unknown_outcome(error: io::Error) -> io::Error {
 /// followed by a decimal number without leading zeros. No other name is the host's: the
 /// sweep leaves it in place.
 pub(super) fn own_name(name: &str) -> bool {
-    let decimal = |n: &str| n.parse::<u32>().is_ok_and(|id| id.to_string() == n);
-    name.strip_prefix(['l', 'r']).is_some_and(decimal)
+    name.strip_prefix(['l', 'r']).is_some_and(|n| {
+        !n.starts_with('+') && (n == "0" || !n.starts_with('0')) && n.parse::<u32>().is_ok()
+    })
 }
 impl Volume {
     /// Creation's step 2 (§5): the slots file made in the staged incarnation, at its
@@ -208,22 +216,23 @@ impl Volume {
         names: Names,
         requested: impl Into<Option<Epoch>>,
     ) -> Result<Self, Refusal> {
+        let slots_path = dir.join("0");
         let slots = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(dir.join("0"))
+            .open(&slots_path)
             .map_err(missing)?;
-        names::tally(&dir.join("0"), names::Op::Open);
-        names::tally(&dir.join("0"), names::Op::Length);
+        names::tally(&slots_path, names::Op::Open);
+        names::tally(&slots_path, names::Op::Length);
         let length = slots.metadata().map_err(host_error)?.len();
         let mut v = Self::blank(dir, selector, lease, names, 0, slots)?;
         v.opening = true;
         // The units a slots file of any version holds are read first: one of another
         // version is refused as such before its length is judged.
         let mut bytes = vec![0; (length.min((SLOTS * UNIT) as u64)) as usize];
-        v.names.read(&v.dir.join("0")).map_err(host_error)?;
+        v.names.read(&slots_path).map_err(host_error)?;
         v.slots.read_exact_at(&mut bytes, 0).map_err(missing)?;
-        names::tally(&v.dir.join("0"), names::Op::Read(bytes.len()));
+        names::tally(&slots_path, names::Op::Read(bytes.len()));
         if !v.seeded("VersionUnchecked") {
             exact_store_web::native::slots_version(&bytes)?;
         }
@@ -300,11 +309,9 @@ impl Volume {
         if v.seeded("NextBelowRoot") {
             v.next = root.next.saturating_sub(1);
         }
-        let parted = v.layout.files.iter().map(|f| f.number);
-        for n in parted.collect::<Vec<_>>() {
-            let path = v.dir.join(format!("r{n}"));
-            let named = v.layout.files.iter().find(|f| f.number == n);
-            // A run file's length and descriptor wait for its first use (§5).
+        let open_runs = v.seeded("OpensEveryRunFile");
+        for i in 0..v.layout.files.len() {
+            let (n, id) = (v.layout.files[i].number, v.layout.files[i].id);
             v.files.insert(
                 n,
                 Entry {
@@ -312,14 +319,13 @@ impl Volume {
                     reserved: 0,
                     synced: true,
                     file: Descriptor::default(),
-                    path,
-                    id: named.map_or(0, |f| f.id),
+                    path: v.dir.join(format!("r{n}")),
+                    id,
                     named: true,
                     contents: Contents::Run(None),
                 },
             );
-            // Seeded: the open opens every run file, as many as the cap holds at once.
-            if v.seeded("OpensEveryRunFile") {
+            if open_runs {
                 v.hold(n).map_err(missing)?;
             }
         }
@@ -639,47 +645,37 @@ impl Volume {
         };
         self.naming(root, logs)
     }
-    /// Writes `root` to the older of the two root slots not holding the anchor and syncs,
-    /// then its first head to the head slot not holding the anchor's first head and syncs:
-    /// the root is then the anchor (LLP 1172.026.004.002.001 §1).
-    /// A seeded certification: root and head written, neither synced.
-    #[cfg(any(test, feature = "observe"))]
-    pub(super) fn write_root_unsynced(&mut self, root: Slot, layout: &Layout) -> io::Result<()> {
-        self.require_resolved_heads()?;
-        let slot = (0..3)
-            .filter(|&i| Some(i) != self.anchor)
-            .min_by_key(|&i| self.roots[i].map(|r| r.generation))
-            .ok_or(io::ErrorKind::InvalidData)?;
-        self.names.arm();
-        let bytes = layout_slot_bytes(root, false, layout);
-        self.names.put(&self.slots, (slot * UNIT) as u64, &bytes)?;
-        self.roots[slot] = Some(root);
-        (self.root, self.layout) = (root, layout.clone());
-        let head = self.head_slot();
-        self.write_head(head)?;
-        (self.anchor, self.first_head) = (Some(slot), Some(head));
-        Ok(())
+    /// Sync the older non-anchor root slot before publishing and syncing its first
+    /// head. The pair becomes the new anchor (LLP 1172.026.004.002.001 §1).
+    pub(super) fn write_root(&mut self, root: Slot, layout: Option<&Layout>) -> io::Result<()> {
+        self.write_root_inner(root, layout, RootSync::Both)
     }
-    pub(super) fn write_root(&mut self, root: Slot, layout: &Layout) -> io::Result<()> {
-        self.write_root_then(root, layout, true)
-    }
-    /// As `write_root`; the head is left unsynced unless `sync_head`.
-    pub(super) fn write_root_then(
+    pub(super) fn write_root_inner(
         &mut self,
         root: Slot,
-        layout: &Layout,
-        sync_head: bool,
+        layout: Option<&Layout>,
+        sync: RootSync,
     ) -> io::Result<()> {
+        let (sync_root, sync_head) = match sync {
+            RootSync::Both => (true, true),
+            RootSync::RootOnly => (true, false),
+            #[cfg(any(test, feature = "observe"))]
+            RootSync::Neither => (false, false),
+        };
         self.require_resolved_heads()?;
-        self.cover_named(&root)?;
+        if sync_root {
+            self.cover_named(&root)?;
+        }
         let slot = (0..3)
             .filter(|&i| Some(i) != self.anchor)
             .min_by_key(|&i| self.roots[i].map(|r| r.generation))
             .ok_or(io::ErrorKind::InvalidData)?;
         #[cfg(test)]
         let slot = match self.names.medium.borrow().defect {
-            super::explore_tests::Defect::RootOverAnchor => self.anchor.unwrap_or(slot),
-            super::explore_tests::Defect::NeitherNewest => {
+            super::explore_tests::Defect::RootOverAnchor if sync_root => {
+                self.anchor.unwrap_or(slot)
+            }
+            super::explore_tests::Defect::NeitherNewest if sync_root => {
                 let mut by_age = [0, 1, 2];
                 by_age.sort_by_key(|&i| self.roots[i].map(|r| r.generation));
                 by_age[0]
@@ -687,17 +683,21 @@ impl Volume {
             _ => slot,
         };
         self.names.arm();
-        let bytes = layout_slot_bytes(root, false, layout);
+        let bytes = layout_slot_bytes(root, false, layout.unwrap_or(&self.layout));
         self.names.put(&self.slots, (slot * UNIT) as u64, &bytes)?;
-        self.names.barrier(&self.slots)?;
-        self.roots[slot] = Some(root);
-        (self.root, self.layout) = (root, layout.clone());
+        if sync_root {
+            self.names.barrier(&self.slots)?;
+        }
+        (self.root, self.roots[slot]) = (root, Some(root));
+        if let Some(layout) = layout {
+            self.layout = layout.clone();
+        }
         let head = self.head_slot();
         if sync_head {
-            self.sync_head(head)?;
+            self.sync_head(head)
         } else {
-            self.write_head(head)?;
-        }
+            self.write_head(head)
+        }?;
         (self.anchor, self.first_head) = (Some(slot), Some(head));
         Ok(())
     }
@@ -763,9 +763,9 @@ impl Volume {
     /// A manifest's publication. A freeze's writes no root: its segment frame, or the
     /// replacement its first write made, is all it writes (LLP 1172.026.004.002.003 §4). An
     /// open's, at a higher epoch, writes a root naming the segments the open read.
-    fn publish(&mut self, manifest: &[u8]) -> io::Result<()> {
+    fn publish_slot(&mut self, slot: usize) -> io::Result<()> {
         self.require_resolved_heads()?;
-        let (_, runs, logs, _, next) = manifest_files(manifest).map_err(data_error)?;
+        let (_, runs, logs, _, next) = manifest_files(&self.manifests[slot]).map_err(data_error)?;
         if !runs.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -775,8 +775,7 @@ impl Volume {
         }
         self.name_files()?;
         let root = self.next_root(next, logs, self.root.commit)?;
-        let layout = self.layout.clone();
-        self.write_root(root, &layout)
+        self.write_root(root, None)
     }
     /// Syncs the directory once where a file this session made is not yet named.
     fn name_files(&mut self) -> io::Result<()> {
@@ -797,8 +796,10 @@ impl Volume {
         }
         for f in &layout.files {
             if self.uncovered.contains(&f.number) {
-                let named = format!("r{}", f.number);
-                let why = format!("{named} is named by no directory sync; no root names it");
+                let why = format!(
+                    "r{} is named by no directory sync; no root names it",
+                    f.number
+                );
                 return Err(io::Error::new(io::ErrorKind::InvalidData, why));
             }
             if self.unheaded.contains_key(&f.number) {
@@ -811,7 +812,7 @@ impl Volume {
             }
         }
         let root = self.next_root(next, logs, layout.commit)?;
-        self.write_root(root, layout)?;
+        self.write_root(root, Some(layout))?;
         // The flush has published the frozen segment's rows. It may free the
         // segment now even if the engine's file requests still have run files to retire.
         if let Some((&frozen, _)) = self.segs.first_key_value() {
@@ -994,7 +995,7 @@ impl Volume {
         // A freeze's publication: its first file operation is the root's write, so a
         // refusal of it is the stop and the engine's slot in memory is never read again.
         if n < 2 {
-            return self.publish(&self.manifests[n as usize].clone());
+            return self.publish_slot(n as usize);
         }
         if self.pending.contains(&n) {
             return Ok(());
@@ -1080,6 +1081,17 @@ impl Volume {
         }
     }
 
+    #[cfg(any(test, feature = "observe"))]
+    fn note_read(&mut self, n: u32, at: u64, len: u64) {
+        self.names.io.read_calls += 1;
+        self.names.io.read_bytes += len;
+        if let Some(calls) = &mut self.names.calls {
+            calls.extents.push((false, n, at, len));
+        }
+    }
+    #[cfg(not(any(test, feature = "observe")))]
+    fn note_read(&mut self, _: u32, _: u64, _: u64) {}
+
     /// Reads run file `n`'s bytes from `at` into each of `outs` in turn, as one positioned
     /// read of their total length would, with one vectored read where they fit in one.
     pub(crate) fn read_into(
@@ -1089,14 +1101,7 @@ impl Volume {
         outs: &mut [&mut [u8]],
     ) -> Result<(), FileError> {
         let total = outs.iter().map(|out| out.len() as u64).sum::<u64>();
-        #[cfg(any(test, feature = "observe"))]
-        {
-            self.names.io.read_calls += 1;
-            self.names.io.read_bytes += total;
-            if let Some(calls) = &mut self.names.calls {
-                calls.extents.push((false, n, at, total));
-            }
-        }
+        self.note_read(n, at, total);
         self.hold(n).map_err(file_error)?;
         let e = self.files.get(&n).ok_or(FileError::NotFound)?;
         if let Contents::Log(_) = e.contents {
@@ -1148,37 +1153,21 @@ impl FileLayer for Volume {
     fn read(&mut self, n: u32, at: u64, out: &mut [u8]) -> Result<(), FileError> {
         let at = usize::try_from(at).map_err(|_| FileError::ShortRead)?;
         let end = at.checked_add(out.len()).ok_or(FileError::ShortRead)?;
-        #[cfg(any(test, feature = "observe"))]
-        {
-            self.names.io.read_calls += 1;
-            self.names.io.read_bytes += out.len() as u64;
-            if let Some(calls) = &mut self.names.calls {
-                calls.extents.push((false, n, at as u64, out.len() as u64));
-            }
-        }
-        let bytes = if n < 2 {
-            &self.manifests[n as usize][..]
-        } else if let Some(s) = self.segs.get(&n) {
-            s.view()
-        } else {
-            self.hold(n).map_err(file_error)?;
-            let e = self.files.get(&n).ok_or(FileError::NotFound)?;
-            match &e.contents {
-                Contents::Log(_) => return Err(FileError::NotFound),
-                _ => {
-                    self.names.read(&e.path).map_err(recorded)?;
-                    let file = opened(&e.file, &e.path).map_err(file_error)?;
-                    file.read_exact_at(out, at as u64).map_err(file_error)?;
-                    names::tally(&e.path, names::Op::Read(out.len()));
-                    if let Contents::Run(Some(header)) = &e.contents {
-                        if at < 16 {
-                            let limit = end.min(16);
-                            out[..limit - at].copy_from_slice(&header[at..limit]);
-                        }
-                    }
-                    return Ok(());
+        if n >= 2 && !self.segs.contains_key(&n) {
+            self.read_into(n, at as u64, &mut [out])?;
+            if at < 16 {
+                if let Some(Contents::Run(Some(header))) = self.files.get(&n).map(|e| &e.contents) {
+                    let limit = end.min(16);
+                    out[..limit - at].copy_from_slice(&header[at..limit]);
                 }
             }
+            return Ok(());
+        }
+        self.note_read(n, at as u64, out.len() as u64);
+        let bytes = if n < 2 {
+            &self.manifests[n as usize][..]
+        } else {
+            self.segs[&n].view()
         };
         out.copy_from_slice(bytes.get(at..end).ok_or(FileError::ShortRead)?);
         Ok(())
@@ -1193,10 +1182,7 @@ impl FileLayer for Volume {
         }
         #[cfg(test)]
         if self.names.medium.borrow().defect == super::explore_tests::Defect::FloorFirst {
-            self.idle().map_err(|error| match error.kind() {
-                io::ErrorKind::PermissionDenied => file_error(error),
-                _ => FileError::Host(error.to_string()),
-            })?;
+            self.idle().map_err(recorded)?;
         }
         self.maintaining(n, b).map_err(file_error)?;
         if self.segs.contains_key(&n) {
@@ -1204,7 +1190,7 @@ impl FileLayer for Volume {
         }
         // A file's first write gives its kind: a log's begins a segment, a run's makes `r<n>`.
         if self.pending.contains(&n) {
-            let mut bytes = b.get(..16).ok_or(FileError::ShortRead)?.to_vec();
+            let mut bytes: [u8; 16] = b.get(..16).ok_or(FileError::ShortRead)?.try_into().unwrap();
             let kind = change_header(&mut bytes, 1, 2).map_err(|e| FileError::Host(e.to_string()));
             if kind? == 2 {
                 if at != 0 || b.len() != UNIT {
@@ -1264,6 +1250,9 @@ impl FileLayer for Volume {
             let cut = records.len() != kept || end < s.image.len();
             s.image.reserve_exact(end.saturating_sub(s.image.len()));
             s.image.resize(end, 0);
+            if s.image.capacity() > 4 * UNIT && s.image.len() * 4 <= s.image.capacity() {
+                s.image.shrink_to(s.image.len().max(UNIT));
+            }
             s.logical = len;
             if let Some(Contents::Log(l)) = self.files.get_mut(&s.file).map(|e| &mut e.contents) {
                 l.cut |= cut;

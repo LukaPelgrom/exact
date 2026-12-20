@@ -26,11 +26,14 @@ pub fn accepts(prop: PropId) -> Option<&'static str> {
     }
 }
 
-/// Current native target admission for screen lock properties.
-pub fn screen_lock_note(name: &str) -> Option<&'static str> {
+/// Host support shared by the text and JSON vocabulary entries.
+pub fn host_note(name: &str) -> Option<&'static str> {
     match name {
+        "intersect" | "intersect-margin" => Some(
+            "The web and macOS deliver `intersect`. Use it on a virtualized row or a keyed marker as in `contract vocab responsive-columns`. IntersectionObserver reports on mount and on entry or exit at threshold 0, relative to the nearest scroller or the viewport. The optional final IntersectionObserverEntry has isIntersecting (bool) and intersectionRatio (number). `intersect-margin` sets rootMargin with one to four literal px or % lengths and defaults to 0px. For paging on iOS, put `reachend=` on a `list virtualized=true` with one direct keyed `for`. Use `scroll=` for offsets.",
+        ),
         "wakelock" => Some(
-            r#""screen" requests an awake display while the element is mounted and displayed on a visible route. An ancestor with `display: none`, a closed `dialog` or a route a stack keeps under its top hides it; a sheet over its route does not. "none" withdraws the request. UIKit and Android keep the display awake while a foreground window's session holds one, and `expect wakelock held` or `expect wakelock released` reads the same result in a test. AppKit and the web refuse this property at target admission (LLP 1172.008.001)."#,
+            r#""screen" requests an awake display while the element is mounted and displayed on a visible route. An ancestor with `display: none`, a closed `dialog` or a route a stack keeps under its top hides it; a sheet over its route does not. "none" withdraws the request. Standalone UIKit apps and Android keep the display awake while a foreground window's session holds a request. In standalone AppKit apps, a visible window counts even when another app has focus. Hiding, fully covering or miniaturizing the window withdraws its contribution. Tests read the session request with `expect wakelock held` or `expect wakelock released`. The web refuses this property at target admission (LLP 1172.008.001)."#,
         ),
         "orientationlock" => Some(
             r#"A request can narrow the manifest's `orientation`. Contract accepts "portrait", "landscape", their "-primary" and "-secondary" forms, "natural", "any", "current" and "none". A literal outside the manifest's allowed orientations or a lock written inside a dialog or popover fails the bake. UIKit and Android refuse this property at target admission (LLP 1172.008.001)."#,
@@ -55,19 +58,25 @@ pub struct CompileAttr {
     pub note: &'static str,
 }
 
-/// `class` (LLP 1017 P6), anatomy and the grouped row's look (LLP 1139).
+/// Attributes that affect expansion or the compiler's default sheet.
 pub const COMPILE_ATTRS: &[CompileAttr] = &[
     CompileAttr {
         name: "class",
-        accepts: "a style name: `class=Card`, or `class=(cond ? A : B)`",
+        accepts: "a style name, `none`, or a choice such as `class=(cond ? A : other ? B : none)`",
         only: "an element",
-        note: "Names a `style` in this file. Its rows apply before the node's own attributes; the node's own attributes win within each state layer.",
+        note: "Choose up to 16 arms. Each names a `style` or uses `none` to apply no style. The node's own attributes win within each state layer.",
     },
     CompileAttr {
         name: contract_syntax::anatomy::PART,
         accepts: "a non-empty string literal: `part=\"surface\"`",
         only: "an element of the component's own view",
         note: "Names a part declared in the component's `parts` section, with one node per part. The part's groups constrain the rows its classes bring; native controls take the control group alone. No part attribute reaches the runtime plan.",
+    },
+    CompileAttr {
+        name: crate::grouped::CARD_INSET,
+        accepts: "a nonnegative number literal such as `cardInset=8`",
+        only: "a list with `listStyle=\"inset-grouped\"` or `listStyle=\"grouped\"`",
+        note: "Sets both side margins of inset-grouped cards. Omit it for automatic margins or use zero to put the cards at the list's content edges. The grouped style keeps its platform margins.",
     },
     CompileAttr {
         name: crate::row_look::ROW_LOOK,
@@ -160,7 +169,7 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
 
 /// The compiler and target emitters share the collection-edge refusal.
 pub fn collection_edge_refusal(event: &str) -> String {
-    format!("`{event}` belongs to a virtualized list (LLP 1010): write `list virtualized=true` with one direct `for`. Only a non-empty collection has edges in its geometric window; a plain list lays out all its children and has no collection window to report an edge. For a plain feed or masonry, use the web's `intersect=` on a marker at the end of the content, after the columns (docs/reference.md, \"Intersection visibility\"):\nview intersect=loadMore intersect-margin=\"0px 0px 800px 0px\"\n  height=1")
+    format!("`{event}` belongs to a virtualized list (LLP 1010). Write `list virtualized=true` with one direct keyed `for`. Only a non-empty collection reports edges. A plain list lays out all its children and has no collection window. For a plain feed or masonry on the web or macOS, place an `intersect=` marker after the columns as in `contract vocab responsive-columns`.\nview intersect=loadMore intersect-margin=\"0px 0px 800px 0px\"\n  height=1")
 }
 
 /// What `transform` is on a box (LLP 1055.000 D5), printed by `contract
@@ -336,11 +345,11 @@ pub fn codec(row: StyleId) -> String {
 }
 
 /// What a `transition` names (`transition-property`, LLP 1002): `all`,
-/// `border-color`, and each property the engine moves, a path's `d` among
-/// them (LLP 1055.000 D15).
+/// `border-color`, `filter` (the web plays it), and each property the
+/// engine moves, a path's `d` among them (LLP 1055.000 D15).
 pub fn transition_properties() -> Vec<&'static str> {
     use exact_motion::Property;
-    let mut names = vec!["all", "border-color"];
+    let mut names = vec!["all", "border-color", "filter"];
     names.extend(
         Property::ALL
             .into_iter()

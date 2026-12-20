@@ -1,4 +1,4 @@
-//! Stable keys for the root settings explicitly listed by a standalone web publication.
+//! Standalone web pages persist root slots by plan digest or a declared settings key.
 use super::{slot_decoder, Plan};
 use crate::resource::quote;
 use crate::routes::select_template;
@@ -6,25 +6,25 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     #[serde(default)]
     namespace: String,
     version: NonZeroU32,
-    pub(super) slots: BTreeMap<String, Slot>,
+    slots: BTreeMap<String, Slot>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Slot {
+struct Slot {
     #[serde(default)]
     from: Vec<Legacy>,
     #[serde(default)]
     scope: Scope,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
     #[default]
@@ -32,7 +32,7 @@ enum Scope {
     Window,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Legacy {
     key: String,
@@ -40,73 +40,62 @@ struct Legacy {
     path: Vec<String>,
 }
 
-pub(super) fn script(settings: bool, imports: bool, window: bool) -> String {
-    let script = select_template(include_str!("web-settings.js"), "legacy", imports);
-    let script = select_template(&script, "window", window);
-    select_template(&script, "settings", settings)
+pub(crate) fn runtime(
+    plan: &Plan,
+    persisted: &[(usize, u32)],
+    settings: Option<&Settings>,
+) -> Result<String, String> {
+    let mut plain = 0;
+    let mut windows = 0;
+    let mut has_imports = false;
+    let mut rows = Vec::with_capacity(persisted.len());
+    for &(index, id) in persisted {
+        let slot = &plan.slots[id as usize];
+        let name = plan.str(slot.name);
+        let decode = slot_decoder(plan, slot.ty)
+            .ok_or_else(|| format!("persisted slot {name} has unsupported static-web type"))?;
+        let Some((key, choice)) = settings.and_then(|s| s.named(name)) else {
+            plain += 1;
+            rows.push(format!("[{index},PERSIST_PRE+{},{decode}]", quote(name)));
+            continue;
+        };
+        let window = if matches!(choice.scope, Scope::Window) {
+            windows += 1;
+            ",1"
+        } else {
+            ""
+        };
+        let imports: Vec<_> = choice.from.iter().map(|s| (&s.key, &s.path)).collect();
+        has_imports |= !imports.is_empty();
+        let imports =
+            crate::sanitize::escape_inline_script(&serde_json::to_string(&imports).unwrap());
+        rows.push(format!("[{index},{key},{decode},{imports}{window}]"));
+    }
+    let prefix = if plain > 0 {
+        let digest = crate::web_keep::plan_digest12(plan);
+        format!("PERSIST_PRE='exact:persist:v1:{digest}:',")
+    } else {
+        String::new()
+    };
+    let script = select_template(include_str!("web-settings.js"), "legacy", has_imports);
+    let script = select_template(&script, "window", windows > 0);
+    let script = select_template(&script, "origin", windows < rows.len());
+    let script: String = select_template(&script, "settings", plain < rows.len())
         .lines()
         .map(str::trim)
         .filter(|line| !line.starts_with("//"))
-        .collect()
+        .collect();
+    Ok(format!(
+        "const {prefix}PERSIST_SLOTS=[{}];\n{script}",
+        rows.join(",")
+    ))
 }
 
 impl Settings {
-    pub(super) fn runtime(
-        &self,
-        plan: &Plan,
-        persisted: &[(usize, u32)],
-    ) -> Result<String, String> {
-        let private = std::cell::OnceCell::new();
-        let mut has_imports = false;
-        let mut has_window = false;
-        let mut rows = Vec::new();
-        for &(index, id) in persisted {
-            let slot = &plan.slots[id as usize];
-            let name = plan.str(slot.name);
-            let decode = slot_decoder(plan, slot.ty)
-                .ok_or_else(|| format!("unsupported persisted setting {name}"))?;
-            let mut window = "";
-            let (key, imports) = match self.slots.get(name) {
-                Some(setting) => {
-                    if matches!(setting.scope, Scope::Window) {
-                        has_window = true;
-                        window = ",1";
-                    }
-                    has_imports |= !setting.from.is_empty();
-                    let imports = setting
-                        .from
-                        .iter()
-                        .map(|source| {
-                            let path = source
-                                .path
-                                .iter()
-                                .map(|s| quote(s))
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            format!("[{},[{path}]]", quote(&source.key))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (
-                        format!("exact:settings:{}:{}:{name}", self.namespace, self.version),
-                        imports,
-                    )
-                }
-                None => {
-                    let digest = private.get_or_init(|| crate::web_keep::plan_digest12(plan));
-                    (format!("exact:persist:v1:{digest}:{name}"), String::new())
-                }
-            };
-            rows.push(format!(
-                "[{index},{},{decode},[{imports}]{window}]",
-                quote(&key)
-            ));
-        }
-        Ok(format!(
-            "const PERSIST_SLOTS=[{}];\n{}",
-            rows.join(","),
-            script(true, has_imports, has_window)
-        ))
+    fn named(&self, name: &str) -> Option<(String, &Slot)> {
+        let slot = self.slots.get(name)?;
+        let key = format!("exact:settings:{}:{}:{name}", self.namespace, self.version);
+        Some((quote(&key), slot))
     }
 
     pub(crate) fn read(manifest: &Value, plan: &Plan) -> Result<Option<Self>, String> {

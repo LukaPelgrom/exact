@@ -597,8 +597,8 @@ impl<H: Host, L: LeasePolicy> WebDirectory<H, L> {
             .collect();
         let quota = space::Quota::open(&mut files, &self.host, &finished)?;
         // Each run is verified in the list's order against the run listed before it.
-        let mut runs: Vec<run::Run> = Vec::new();
         let listed = state.runs().count();
+        let mut runs: Vec<run::Run> = Vec::with_capacity(listed);
         for file in state.runs() {
             let newer = runs.last().map(|newer| newer.last).ok_or(state.first);
             runs.push(run::Run::open(
@@ -804,7 +804,7 @@ impl<H: Host, L: LeasePolicy> WebDirectory<H, L> {
                 store.requests.needed.clear();
             }
         } else if store.stopped.is_none() {
-            store.requests.needed = upcoming(next);
+            store.requests.needed.extend(upcoming(next));
         }
         if let Some(batch) = batch {
             #[cfg(test)]
@@ -1099,13 +1099,18 @@ impl<F: FileLayer + FileInventory, L> WebStore<F, L> {
         Ok(())
     }
 
-    fn append(&mut self, batch: &Batch, durability: Durability) -> Result<(), Refusal> {
+    fn append(
+        &mut self,
+        batch: &Batch,
+        durability: Durability,
+        (record_bytes, entries): (u64, u64),
+    ) -> Result<(), Refusal> {
         let live = self.live();
         let files = self.files.get_mut();
         let number = self.log.number.checked_add(1).ok_or(Refusal::Full)?;
         #[cfg(feature = "observe")]
         let log = observe::write::span(observe::write::Cause::Log, 0);
-        let (bytes, crc, record_bytes) = log::encode(batch, &self.log, number);
+        let (bytes, crc) = log::encode(batch, &self.log, number, record_bytes as usize);
         let end = self
             .log
             .end
@@ -1136,7 +1141,7 @@ impl<F: FileLayer + FileInventory, L> WebStore<F, L> {
         log.bytes(record_bytes);
         self.written.0 += next - self.log.end;
         // Saturating: a store may be configured with no bound on what an open replays.
-        let (entries, options) = (batch.entries().count() as u64, &self.options);
+        let options = &self.options;
         let share = entries.saturating_mul(options.replay_bytes) / options.replay_entries.max(1);
         self.shared = self.shared.saturating_add(share);
         self.log = log::Log {
@@ -1259,7 +1264,7 @@ impl<F: FileLayer + FileInventory, L> Store for WebStore<F, L> {
                 return Err(Refusal::Busy);
             }
         }
-        let result = self.append(batch, durability);
+        let result = self.append(batch, durability, record);
         #[cfg(test)]
         if self.defect == checks::Defect::Retry {
             return result;

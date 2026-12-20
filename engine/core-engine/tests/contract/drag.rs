@@ -500,6 +500,20 @@ fn seeded_drag_lift_style_changes_without_replacing_the_item() {
     assert_eq!(inset.background, LiftBackground::Auto);
     assert_eq!(engine.post(Event::Press { node: button }), Verdict::Queued);
     assert_eq!(engine.run(), Verdict::Accepted);
+    #[cfg(exact_native)]
+    {
+        let offer = |scene: &Snapshot| {
+            scene
+                .row::<exact_scene::DragOffer>(link)
+                .unwrap()
+                .0
+                .lift_shape
+        };
+        assert_eq!(offer(&scene), 1);
+        let shown = received(&mut engine, &mut scene);
+        assert_eq!(engine.acknowledge(shown), Verdict::Accepted);
+        assert_eq!(offer(&scene), 0);
+    }
     assert!(engine.take_revision().unwrap().is_none());
     let next = engine.lift_style(link).unwrap();
     assert_eq!(next.shape, None);

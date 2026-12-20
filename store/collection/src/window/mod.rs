@@ -63,9 +63,7 @@ impl<S: Store> Engine<'_, S> {
     }
 
     pub fn open_for(&mut self, grant: u64, demand: Demand) -> Result<Receipt, Refusal> {
-        if self.uncertain.get() {
-            return Err(Refusal::LostAuthority);
-        }
+        self.check_authority()?;
         if self.window.lease.is_some() {
             return Err(Refusal::LeaseExists);
         }
@@ -122,8 +120,7 @@ impl<S: Store> Engine<'_, S> {
                     _ => prior
                         .view
                         .keys
-                        .get(&key)
-                        .and_then(|pos| prior.view.rows.get(pos))
+                        .get(key.as_slice())
                         .map(|row| &row.value.at.position),
                 });
             if let Some(position) = position {

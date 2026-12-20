@@ -114,3 +114,42 @@ fn cargo_jobs_respect_the_machine_and_cargo_limits() {
         assert!(jobs_for(36, value).is_err());
     }
 }
+
+#[test]
+fn seeded_catalogue_refuses_inherited_rustflags() {
+    const CHILD: &str = "EXACT_TEST_CATALOGUE_FLAGS";
+    const DEVICE: &str = "CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS";
+    const SIMULATOR: &str = "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS";
+    if let Ok(name) = std::env::var(CHILD) {
+        for (simulator, other) in [(false, SIMULATOR), (true, DEVICE)] {
+            let error =
+                Catalogue::load_with(simulator, |_| Err(std::io::Error::other("read inputs")))
+                    .err()
+                    .unwrap();
+            if name == other {
+                assert!(error.to_string().contains("read inputs"), "{error}");
+            } else {
+                assert!(
+                    matches!(&error, Failure::Environment(message)
+                    if message.contains(&format!("unset {name}"))),
+                    "{error}"
+                );
+            }
+        }
+        return;
+    }
+    for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", DEVICE, SIMULATOR] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("seeded_catalogue_refuses_inherited_rustflags")
+            .env_clear()
+            .env(CHILD, name)
+            .env(name, "-Cdebuginfo=0")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{name} {log}"
+        );
+    }
+}

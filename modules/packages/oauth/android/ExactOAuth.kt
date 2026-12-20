@@ -11,7 +11,13 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
+import org.json.JSONArray
+import org.json.JSONObject
 
+/**
+ * A token endpoint response. [idToken] is the `id_token` of that response, never one received
+ * through the browser: the session checks its claims and not its signature.
+ */
 data class ExchangeOutcome(
     val bundle: TokenBundle,
     val refreshToken: String?,
@@ -54,14 +60,18 @@ interface OAuthTransport {
 
 /**
  * Session-scoped Android OAuth 2.0 / OIDC PKCE adapter conforming to [ExactOauthProtocolSlice] (P12).
+ * An ID token is stored only when its `aud` names [clientId], so a session without one refuses
+ * every ID token.
  */
 class ExactOAuthSession(
     private val transport: OAuthTransport,
     private val sessionId: Long? = null,
+    private val clientId: String? = null,
 ) : ExactOauthProtocolSlice, AutoCloseable {
     companion object {
         const val PACKAGE_ID: String = "@exact/oauth"
         const val SLICE_NAME: String = "protocol"
+        private const val ID_TOKEN_LEEWAY_SECS = 60L
         private val RFC7636_VERIFIER_REGEX = Regex("^[A-Za-z0-9\\-._~]{43,128}$")
 
         fun generateRandomToken(): String {
@@ -85,6 +95,68 @@ class ExactOAuthSession(
             val ab = a.toByteArray(Charsets.UTF_8)
             val bb = b.toByteArray(Charsets.UTF_8)
             return MessageDigest.isEqual(ab, bb)
+        }
+
+        /**
+         * The claims of [idToken], refused unless its `iss` is [issuer], its `aud` names
+         * [clientId] and it has not expired (OpenID Connect Core 1.0 §3.1.3.7, steps 2, 3 and 9).
+         *
+         * Only the payload is read; the signature is not verified. [OAuthTransport] returns the
+         * ID token of a token endpoint response it received itself, and for a token received
+         * that way step 6 of §3.1.3.7 lets TLS server validation stand in for the signature
+         * check. The web adapter and the Rust client check the same claims and no signature.
+         */
+        fun validateIdTokenClaims(
+            idToken: String,
+            issuer: String,
+            clientId: String?,
+            nowSecs: Long = System.currentTimeMillis() / 1000,
+        ): JSONObject {
+            val parts = idToken.split('.')
+            if (parts.size != 3 || parts.any { it.isEmpty() }) {
+                throw IllegalStateException("InvalidIdToken: ID token must be a three-segment compact JWS")
+            }
+            val claims = try {
+                JSONObject(String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8))
+            } catch (_: Exception) {
+                throw IllegalStateException("InvalidIdToken: failed to decode ID token payload")
+            }
+            if (claims.opt("iss") != issuer) {
+                throw IllegalStateException("IssuerMismatch: ID token iss claim did not match expected issuer")
+            }
+            if (clientId.isNullOrEmpty() || clientId !in audiences(claims)) {
+                throw IllegalStateException("InvalidIdToken: ID token aud claim did not match clientId")
+            }
+            val exp = claims.opt("exp")
+            if (exp !is Int && exp !is Long) {
+                throw IllegalStateException("InvalidIdToken: ID token missing integer exp claim")
+            }
+            if (nowSecs - ID_TOKEN_LEEWAY_SECS > (exp as Number).toLong()) {
+                throw IllegalStateException("TokenExpired: ID token is expired")
+            }
+            return claims
+        }
+
+        /**
+         * Refuses [refreshed], the claims of an ID token a refresh returned, unless they repeat
+         * the `sub` of [original], the claims of the login's first ID token, and their `aud`
+         * includes each of its audiences (OpenID Connect Core 1.0 §12.2). The `iss` needs no
+         * comparison: both carry the session's issuer.
+         */
+        private fun requireSameLogin(original: JSONObject, refreshed: JSONObject) {
+            if (refreshed.opt("sub") != original.opt("sub")) {
+                throw IllegalStateException("InvalidIdToken: refreshed ID token sub claim differs from the original's")
+            }
+            if (!audiences(refreshed).containsAll(audiences(original))) {
+                throw IllegalStateException("InvalidIdToken: refreshed ID token aud claim lacks an audience of the original's")
+            }
+        }
+
+        /** The values of the `aud` claim: one audience, the elements of an array, or none. */
+        private fun audiences(claims: JSONObject): List<Any?> {
+            if (claims.isNull("aud")) return emptyList()
+            val aud = claims.opt("aud")
+            return if (aud is JSONArray) List(aud.length()) { aud.opt(it) } else listOf(aud)
         }
 
         private fun encodeQueryComponent(value: String): String =
@@ -158,7 +230,12 @@ class ExactOAuthSession(
     private val lock = Any()
     private var issuer: String? = null
     private var refreshToken: String? = null
+    private var fallbackAccessToken: String? = null
     private var idToken: String? = null
+
+    // The claims of the ID token of this login's original authentication: sign-in's, or else the
+    // first one a refresh returned. Each refreshed ID token is compared with them.
+    private var originalIdClaims: JSONObject? = null
     private var rotationEpoch: Long = 0L
     private var authEpoch: Long = 0L
     private var nextFlightId: Long = 0L
@@ -195,6 +272,7 @@ class ExactOAuthSession(
         if (!constantTimeEquals(returnedState, state)) {
             throw IllegalStateException("StateMismatch: returned OAuth state did not match request state")
         }
+        val idClaims = outcome.idToken?.let { validateIdTokenClaims(it, args.issuer, clientId) }
         val superseded = synchronized(lock) {
             ensureAlive()
             if (authEpoch != capturedEpoch) {
@@ -206,8 +284,10 @@ class ExactOAuthSession(
             inFlightRefresh = null
             activeRefreshFlightId = null
             issuer = args.issuer
-            refreshToken = outcome.refreshToken
+            refreshToken = outcome.refreshToken?.takeIf { it.isNotEmpty() }
+            fallbackAccessToken = if (refreshToken == null) outcome.bundle.accessToken else null
             idToken = outcome.idToken
+            originalIdClaims = idClaims
             rotationEpoch += 1L
             prev
         }
@@ -215,7 +295,10 @@ class ExactOAuthSession(
         return outcome.bundle
     }
 
-    /** Coalesces concurrent callers onto one rotating refresh exchange fenced by [authEpoch]. */
+    /**
+     * Coalesces concurrent callers onto one rotating refresh exchange fenced by [authEpoch]. A
+     * response whose ID token is refused stores nothing.
+     */
     override suspend fun refresh(
         context: CallContext,
         args: ExactOauth_RefreshArgs,
@@ -256,6 +339,7 @@ class ExactOAuthSession(
         }
         return try {
             val outcome = transport.refresh(flight.issuer!!, flight.refreshToken!!)
+            val idClaims = outcome.idToken?.let { validateIdTokenClaims(it, flight.issuer, clientId) }
             synchronized(lock) {
                 if (destroyed.get()) {
                     error("$PACKAGE_ID session is destroyed")
@@ -263,11 +347,14 @@ class ExactOAuthSession(
                 if (authEpoch != flight.capturedEpoch || activeRefreshFlightId != flight.flightId) {
                     throw IllegalStateException("AuthEpochStale: refresh superseded by signOut or new signIn")
                 }
-                if (outcome.refreshToken != null) {
+                val original = originalIdClaims
+                if (original != null && idClaims != null) requireSameLogin(original, idClaims)
+                if (!outcome.refreshToken.isNullOrEmpty()) {
                     refreshToken = outcome.refreshToken
                 }
-                if (outcome.idToken != null) {
+                if (idClaims != null) {
                     idToken = outcome.idToken
+                    if (original == null) originalIdClaims = idClaims
                 }
                 rotationEpoch += 1L
                 inFlightRefresh = null
@@ -295,20 +382,19 @@ class ExactOAuthSession(
         val snapshot = synchronized(lock) {
             ensureAlive()
             authEpoch += 1L
-            val prev = inFlightRefresh
+            val current = SignOutSnapshot(issuer, refreshToken ?: fallbackAccessToken, idToken, inFlightRefresh)
             inFlightRefresh = null
             activeRefreshFlightId = null
-            val currentIssuer = issuer
-            val currentTok = refreshToken
-            val currentIdTok = idToken
             refreshToken = null
+            fallbackAccessToken = null
             idToken = null
-            SignOutSnapshot(currentIssuer, currentTok, currentIdTok, prev)
+            originalIdClaims = null
+            current
         }
         snapshot.pending?.cancel()
         var revoked = false
-        if (snapshot.issuer != null && snapshot.refreshToken != null) {
-            transport.revoke(snapshot.issuer, snapshot.refreshToken)
+        if (snapshot.issuer != null && !snapshot.token.isNullOrEmpty()) {
+            transport.revoke(snapshot.issuer, snapshot.token)
             revoked = true
         }
         if (!options.endSession) {
@@ -351,7 +437,9 @@ class ExactOAuthSession(
             inFlightRefresh = null
             activeRefreshFlightId = null
             refreshToken = null
+            fallbackAccessToken = null
             idToken = null
+            originalIdClaims = null
             issuer = null
             prev
         }
@@ -366,7 +454,7 @@ class ExactOAuthSession(
 
     private data class SignOutSnapshot(
         val issuer: String?,
-        val refreshToken: String?,
+        val token: String?,
         val idToken: String?,
         val pending: CompletableDeferred<TokenBundle>?,
     )

@@ -700,6 +700,8 @@ structure Timer where
   /-- A gated task's gate and key (LLP 1092 D7); `none` for `mount`. -/
   gate : Option Expr := .none
   key : Option Expr := .none
+  /-- A one-shot delay evaluated in the settled environment at each arm. -/
+  delay : Option Expr := .none
   /-- Whether its gate holds; an idle timer's `next` is infinite (D8). -/
   armed : Bool := true
   /-- The key it was armed with, as `rowKey` reads it. -/
@@ -827,6 +829,17 @@ def gateKey (env : Env) : Option Expr → Result (Option Value)
   | .none => .ok .none
   | .some k => eval fuel env false [] k >>= fun v => rowKey v >>= fun kv => .ok (.some kv)
 
+def armInterval (env : Env) (tm : Timer) : Result F64 :=
+  match tm.delay with
+  | .none => .ok tm.interval
+  | .some e =>
+    eval fuel env false [] e >>= fun v =>
+    match v with
+    | .num ms =>
+      if Number.isFinite ms && 1 ≤ ms && ms ≤ 4294967295 && ms == ms.floor then .ok ms
+      else .error (.refused "a delay must be a whole number of milliseconds in 1..4294967295")
+    | _ => .error (.refused "a delay must be a number")
+
 /-- One timer after a commit (D8): a false gate drops it (an infinite
 deadline); a gate turned true, or a changed key, arms it from the commit's
 time — a frame task's virtual frames start again there (the runner's
@@ -838,28 +851,22 @@ def gateTimer (env : Env) (tm : Timer) : Result Timer :=
     gateOn env g >>= fun on =>
     if !on then .ok { tm with armed := false, armedKey := .none, next := F64.posInf } else
     gateKey env k >>= fun key =>
-    .ok (if tm.armed && keySame key tm.armedKey then tm
-      else if tm.frame then
-        { tm with armed := true, armedKey := key, base := env.now, k := 1,
-                  next := virtualFrame env.now 1 }
-      else { tm with armed := true, armedKey := key, nominal := env.now + tm.interval, next := (if tm.waitKind == 1 then frameAtOrAfter (env.now + tm.interval) else env.now + tm.interval) })
+    if tm.armed && keySame key tm.armedKey then .ok tm
+    else if tm.frame then
+      .ok { tm with armed := true, armedKey := key, base := env.now, k := 1,
+                    next := virtualFrame env.now 1 }
+    else
+      armInterval env tm >>= fun ms =>
+      let nominal := env.now + ms
+      .ok { tm with armed := true, armedKey := key, nominal,
+                    next := if tm.waitKind == 1 then frameAtOrAfter nominal else nominal }
 
 theorem gateTimer_fields {env : Env} {tm tm' : Timer} (h : gateTimer env tm = .ok tm') :
-    tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key := by
+    tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key ∧ tm'.delay = tm.delay := by
   unfold gateTimer at h
-  split at h
-  · cases h; exact ⟨rfl, rfl, rfl⟩
-  · simp only [bind, Except.bind] at h
-    split at h
-    · cases h
-    · split at h
-      · cases h; exact ⟨rfl, rfl, rfl⟩
-      · split at h
-        · cases h
-        · cases h
-          split
-          · exact ⟨rfl, rfl, rfl⟩
-          · split <;> exact ⟨rfl, rfl, rfl⟩
+  simp only [bind, Except.bind] at h
+  repeat' split at h
+  all_goals cases h <;> exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem gateTimer_action {env : Env} {tm tm' : Timer} (h : gateTimer env tm = .ok tm') :
     tm'.action = tm.action :=
@@ -887,7 +894,7 @@ theorem mapM_gateTimer_actions {env : Env} :
 
 theorem mapM_gateTimer_mem {env : Env} :
     ∀ {ts ts' : List Timer}, ts.mapM (gateTimer env) = .ok ts' → ∀ tm' ∈ ts', ∃ tm ∈ ts,
-      tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key
+      tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key ∧ tm'.delay = tm.delay
   | [], ts', h, _, hm => by cases h; cases hm
   | t :: ts, ts', h, tm', hm => by
     simp only [List.mapM_cons, bind, Except.bind] at h
@@ -904,10 +911,9 @@ theorem mapM_gateTimer_mem {env : Env} :
         · obtain ⟨tm, h₁, h₂⟩ := mapM_gateTimer_mem hs tm' hm
           exact ⟨tm, List.mem_cons_of_mem _ h₁, h₂⟩
 
-/-- The gate step keeps every timer, its gate and its key; it moves only
-whether it is armed and its deadline. -/
+/-- A gate step preserves each timer’s action and input expressions. -/
 theorem gateStep_mem {p slots st now ts ts'} (h : gateStep p slots st now ts = .ok ts') :
-    ∀ tm' ∈ ts', ∃ tm ∈ ts, tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key :=
+    ∀ tm' ∈ ts', ∃ tm ∈ ts, tm'.action = tm.action ∧ tm'.gate = tm.gate ∧ tm'.key = tm.key ∧ tm'.delay = tm.delay :=
   mapM_gateTimer_mem h
 
 /-- The gate step keeps every timer's action. -/
@@ -1152,6 +1158,10 @@ theorem restore_cases (p : Program) (o : Oracle) (st : StateDecl) (v : Value) :
     · simp [hc]
     · simp only [hc]; exact .inl rfl
 
+/-- A gated or keyed one-shot reads its delay when it arms (LLP 1172.013 E11). -/
+def TaskDecl.armDelay (t : TaskDecl) : Bool :=
+  t.kind == .after && (t.gate.isSome || t.key.isSome)
+
 /-- The timers boot starts, one per task. -/
 def startTimers (p : Program) (slots : List (String × Value)) : Result (List Timer) :=
   p.tasks.mapM fun t => do
@@ -1159,6 +1169,10 @@ def startTimers (p : Program) (slots : List (String × Value)) : Result (List Ti
     -- is a placeholder, never read.
     -- A gated task starts idle; boot's gate step arms it (LLP 1092 D8).
     let gated := t.gate.isSome || t.key.isSome
+    if t.armDelay then
+      return { action := t.action, interval := 0, once := true, next := F64.posInf,
+               waitKind := t.waitKind, maxMs := t.maxMs, gate := t.gate, key := t.key,
+               delay := .some t.ms, armed := false }
     if t.kind == .frame then
       return { action := t.action, interval := 0, once := false,
                next := if gated then F64.posInf else virtualFrame 0 1, frame := true, base := 0, k := 1,

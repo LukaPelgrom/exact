@@ -720,11 +720,62 @@ pub const ENV_NAMES: [(&str, &str); 8] = [
 pub const LOCAL_PREFIX: &str = "--exact-safe-area-inset-";
 /// The keyboard overlap remaining at the reading box's bottom edge.
 pub const KEYBOARD_BOTTOM: &str = "--exact-keyboard-inset-bottom";
+/// Navigation next to a controller, in the reading box's inline direction.
+pub const BAR_INSETS: [&str; 2] = ["--exact-bar-inset-start", "--exact-bar-inset-end"];
+
+/// Whether an authored value refers to either logical navigation width.
+pub fn reads_bar_inset(text: &str) -> bool {
+    BAR_INSETS.iter().any(|name| text.contains(name))
+}
 
 /// Physical edges of the window content layout rectangle and its display.
 pub const WINDOW_PREFIX: &str = "--exact-window-content-safe-area-inset-";
 /// Safe area of the whole display.
 pub const SCREEN_PREFIX: &str = "--exact-screen-safe-area-inset-";
+
+/// Source of an inline inset before the reading box supplies its direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineInset {
+    /// Remaining safe area at this box.
+    SafeArea,
+    /// A layout region at this box.
+    Region(Region),
+    /// Window content or display safe area.
+    Window {
+        /// True for the display.
+        screen: bool,
+    },
+}
+
+impl InlineInset {
+    /// Parse a custom property after its two leading dashes. True means end.
+    pub fn parse(name: &str) -> Option<(Self, bool)> {
+        let (prefix, end) = if let Some(prefix) = name.strip_suffix("start") {
+            (prefix, false)
+        } else {
+            (name.strip_suffix("end")?, true)
+        };
+        let source = [
+            Self::SafeArea,
+            Self::Window { screen: false },
+            Self::Window { screen: true },
+        ]
+        .into_iter()
+        .chain(Region::ALL.into_iter().map(Self::Region))
+        .find(|source| prefix == source.prefix())?;
+        Some((source, end))
+    }
+
+    /// Custom property prefix without the initial two dashes.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::SafeArea => &LOCAL_PREFIX[2..],
+            Self::Region(r) => &r.prefix()[1..],
+            Self::Window { screen: true } => &SCREEN_PREFIX[2..],
+            Self::Window { screen: false } => &WINDOW_PREFIX[2..],
+        }
+    }
+}
 
 /// The source (true for the display) and physical edge of a document inset.
 pub fn window_inset(name: &str) -> Option<(bool, Edge)> {
@@ -759,7 +810,17 @@ pub(super) fn term(inner: &str) -> Result<Dimension, EnvRefusal> {
         .trim();
     let mut words = body.split_whitespace();
     let name = words.next().ok_or(EnvRefusal::UnknownVariable)?;
-    named(name, &words.collect::<Vec<_>>())
+    let mut indices = [""; 3];
+    let mut count = 0usize;
+    for w in words {
+        if count < indices.len() {
+            indices[count] = w;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    named(name, &indices[..count])
 }
 
 /// A variable by its name, as CSS decodes it, and its indices' text.
@@ -813,13 +874,18 @@ pub fn parse(text: &str) -> Result<Option<Dimension>, EnvRefusal> {
 /// region resolves to on a host that reports none. Names are matched as CSS
 /// identifiers, escapes decoded, and the rest of the text is kept as written.
 pub fn browser_css(c: super::Comparison, out: &mut String) {
-    let mut text = String::new();
-    c.css(&mut text);
-    if !text.contains("-exact-") && !text.contains('\\') {
-        out.push_str(&text);
+    let start = out.len();
+    c.css(out);
+    if !out[start..].contains("-exact-") && !out[start..].contains('\\') {
         return;
     }
-    let mut input = cssparser::ParserInput::new(&text);
+    let text = out.split_off(start);
+    browser_css_text(&text, out);
+}
+
+/// Map layout regions to safe-area insets in a checked CSS length or template.
+pub fn browser_css_text(text: &str, out: &mut String) {
+    let mut input = cssparser::ParserInput::new(text);
     rename_regions(&mut cssparser::Parser::new(&mut input), out);
 }
 
@@ -854,9 +920,27 @@ fn rename_regions(p: &mut cssparser::Parser<'_, '_>, out: &mut String) {
     }
 }
 
+static DIMENSION_MASK: std::sync::LazyLock<crate::StyleMask> = std::sync::LazyLock::new(|| {
+    let mut mask = crate::StyleMask::EMPTY;
+    for id in crate::StyleId::ALL {
+        if id.codec() == crate::StyleCodec::Dimension {
+            mask.set(id);
+        }
+    }
+    mask
+});
+
+static ROOT_FONT_READER_MASK: std::sync::LazyLock<crate::StyleMask> =
+    std::sync::LazyLock::new(|| {
+        let mut mask = *DIMENSION_MASK;
+        mask.set(crate::StyleId::GridTemplateColumns);
+        mask.set(crate::StyleId::GridTemplateRows);
+        mask
+    });
+
 /// Whether a style reads a viewport or environment length.
 pub fn uses_env(style: &crate::StyleProps) -> bool {
-    style.mask.iter().any(|id| {
+    style.mask.intersect(*DIMENSION_MASK).iter().any(|id| {
         matches!(
             style.get(id),
             crate::RowValue::Dimension(
@@ -875,14 +959,14 @@ pub fn uses_env(style: &crate::StyleProps) -> bool {
 #[doc(hidden)]
 pub fn root_font_readers(style: &crate::StyleProps) -> crate::StyleMask {
     let mut rows = crate::StyleMask::EMPTY;
-    for id in style.mask.iter() {
-        let reads = match style.get(id) {
-            crate::RowValue::Dimension(Dimension::Compare(c)) => c.reads_rem(),
-            _ => match id {
-                crate::StyleId::GridTemplateColumns => style.rare.grid_template_columns.reads_rem(),
-                crate::StyleId::GridTemplateRows => style.rare.grid_template_rows.reads_rem(),
-                _ => false,
-            },
+    for id in style.mask.intersect(*ROOT_FONT_READER_MASK).iter() {
+        let reads = match id {
+            crate::StyleId::GridTemplateColumns => style.rare.grid_template_columns.reads_rem(),
+            crate::StyleId::GridTemplateRows => style.rare.grid_template_rows.reads_rem(),
+            _ => matches!(
+                style.get(id),
+                crate::RowValue::Dimension(Dimension::Compare(c)) if c.reads_rem()
+            ),
         };
         if reads {
             rows.set(id);

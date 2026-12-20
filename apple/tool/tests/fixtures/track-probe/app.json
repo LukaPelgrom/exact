@@ -1,0 +1,10 @@
+{
+  "app": { "name": "TrackProbe", "id": "org.example.trackprobe" },
+  "packages": ["local/recorder"],
+  "grants": ["geolocation", "geolocation.background-updates"],
+  "apple": {
+    "permissions": {
+      "NSLocationWhenInUseUsageDescription": "Record your route while the screen is locked, until you press Stop."
+    }
+  }
+}

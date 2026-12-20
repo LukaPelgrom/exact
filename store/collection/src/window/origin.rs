@@ -1,13 +1,15 @@
 use crate::{
     origin::{check_primary, store_reason, visit_primaries, Origin},
-    storage::{family_key, order_prefix, primary_from_position, read_primary, PrimaryRecord},
+    storage::{
+        family_bytes, ordered_bytes, primary_from_position, read_primary, span_range, PrimaryRecord,
+    },
     Engine,
 };
 use exact_collection_api::{
     origin::{OriginPort, OriginRefusal, OriginWindow},
     Collection, Cut, Located, Presented, Run,
 };
-use exact_store_api::{Bound, Range, Store};
+use exact_store_api::Store;
 
 pub(crate) type ReadProjected = fn(
     &dyn Store,
@@ -52,38 +54,31 @@ fn read_run(
     let cut = collection
         .cut_key(&[], from)
         .map_err(OriginRefusal::InvalidWindow)?;
-    let family = order_prefix(collection.id, &[], 0);
-    let at = [family.as_slice(), &cut].concat();
+    let fam = ordered_bytes(collection.id, 2);
+    let at = [&fam[..], &[0; 8], &cut].concat();
+    let bound = [&fam[..], &[0; 8], &[if reverse { 0 } else { 2 }]].concat();
     let (lo, hi) = if reverse {
-        ([family.as_slice(), &[0]].concat(), at)
+        (bound.as_slice(), at.as_slice())
     } else {
-        (at, [family.as_slice(), &[2]].concat())
+        (at.as_slice(), bound.as_slice())
     };
     let mut positions = Vec::new();
     let mut bad_locator = false;
     store
-        .range(
-            Range {
-                lo: Bound::Included(&lo),
-                hi: Bound::Excluded(&hi),
-                limit,
-                reverse,
-            },
-            &mut |key, value| {
-                if !value.is_empty() {
-                    bad_locator = true;
-                    return false;
-                }
-                positions.push(key[family.len()..].to_vec());
-                true
-            },
-        )
+        .range(span_range(lo, hi, limit, reverse), &mut |key, value| {
+            if !value.is_empty() {
+                bad_locator = true;
+                return false;
+            }
+            positions.push(key[19..].to_vec());
+            true
+        })
         .map_err(store_reason)?;
     if bad_locator {
         return Err(Damaged);
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(positions.len());
     let mut positions_in_run = positions.iter();
     let mut append = |row: PrimaryRecord| {
         let position = collection
@@ -129,17 +124,16 @@ pub(crate) fn visit_projected(
     use OriginRefusal::Damaged;
     if complete {
         let mut primaries = 0;
-        let range = Range {
-            lo: Bound::Included(&family_key(collection.id, 1, false)),
-            hi: Bound::Excluded(&family_key(collection.id, 2, false)),
-            limit: positions.len() + 1,
-            reverse: false,
-        };
+        let id = collection.id;
+        let (lo, hi) = (family_bytes(id, 1), family_bytes(id, 2));
         store
-            .range(range, &mut |_, _| {
-                primaries += 1;
-                true
-            })
+            .range(
+                span_range(&lo, &hi, positions.len() + 1, false),
+                &mut |_, _| {
+                    primaries += 1;
+                    true
+                },
+            )
             .map_err(store_reason)?;
         if primaries != positions.len() {
             return Err(Damaged);
@@ -159,7 +153,7 @@ pub(crate) fn visit_projected(
         return Err(Damaged);
     }
     for (key, value) in keys.iter().zip(values) {
-        let row = read_primary(collection, key, value)
+        let row = read_primary(collection, key, value.as_deref())
             .map_err(|_| Damaged)?
             .ok_or(Damaged)?;
         check_primary(&row, seq)?;

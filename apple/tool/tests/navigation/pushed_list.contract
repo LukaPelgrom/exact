@@ -1,7 +1,10 @@
+type Window = { height: number }
+
 routes nav:
   home "/"
   detail "/detail"
 component App:
+  resource viewport = exactViewport() as shape Window
   action navigate(url: string):
     nav = push(nav, url)
   view:
@@ -20,5 +23,5 @@ component App:
               section:
                 header:
                   text "Peaks"
-                column min-height=760:
+                column min-height=(viewport.height < 720 ? 580 : viewport.height < 830 ? 670 : viewport.height < 910 ? 760 : 840):
                   text "Trail"

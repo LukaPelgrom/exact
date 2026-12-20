@@ -252,8 +252,18 @@ export function createNotificationsSession({
       reminder.tapUrl != null
         ? validateTapUrl(reminder.tapUrl, { allowedSchemes, allowedOrigins })
         : null;
+    if (reminder.body != null &&
+        (typeof reminder.body !== "string" || new TextEncoder().encode(reminder.body).length > 4096)) {
+      throw new Error("invalid body: expected at most 4096 UTF-8 bytes");
+    }
     const normalized = { ...reminder, tapUrl };
     requireShowable();
+    if (normalized.requestPermission === true && notificationCtor?.permission === "default" &&
+        typeof notificationCtor.requestPermission === "function" &&
+        globalThis.navigator?.userActivation?.isActive !== false && !globalThis.document?.hidden) {
+      await notificationCtor.requestPermission();
+      ensureAlive();
+    }
     requireGranted();
     clearTimer(reminder.id);
     const prev = active.get(reminder.id);

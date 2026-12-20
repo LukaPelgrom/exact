@@ -86,13 +86,25 @@ component App
 fn geometry_resource_selects_only_the_requested_owner_measurements() {
     for (field, keyboard) in [
         ("keyboard: Keys?", true),
+        ("keyboard: Guide?", true),
+        ("keyboard: Near?", true),
+        ("keyboard: Away?", true),
+        ("keyboard: Occupancy?", true),
         ("observations: Observed?", true),
+        ("observations: Floating?", true),
         ("observations: Minimum?", false),
     ] {
         let source = r#"
 type Keys = { docked: bool? }
+type Guide = { guide: Rect? }
+type Near = { near: Flags? }
+type Away = { away: Flags? }
+type Flags = { bottom: bool }
+type Occupancy = { occupancy: Rect? }
+type Rect = { x: number }
 type Insets = { bottom: number }
 type Observed = { keyboard: Insets? }
+type Floating = { keyboardUndocked: Insets? }
 type Minimum = { systemMinimumLayoutMargins: Insets? }
 type Box = { available: bool, FIELD }
 component App
@@ -106,6 +118,23 @@ component App
         let policy = owner_policy(&plan);
         assert!(policy.enabled, "{field}");
         assert_eq!(policy.owner_keyboard, keyboard, "{field}");
+        let tracking = matches!(field, "keyboard: Near?" | "keyboard: Away?");
+        let followed = tracking
+            || matches!(
+                field,
+                "observations: Floating?" | "keyboard: Guide?" | "keyboard: Keys?"
+            );
+        assert_eq!(policy.samples_bands(), followed, "{field}");
+        let mut out = String::new();
+        crate::build::swift_hooks::SwiftHooks {
+            owner: policy,
+            viewport: true,
+            ..Default::default()
+        }
+        .emit(&mut out);
+        assert_eq!(out.contains("KeyboardHost.keyboardGuide(in:"), followed);
+        assert_eq!(out.contains("activeWhenNearEdge:"), tracking, "{field}");
+        assert_eq!(out.contains("activeWhenAwayFrom:"), tracking, "{field}");
         assert!(!policy.regions && !policy.chain && !policy.inset_padding);
     }
 }
@@ -130,43 +159,57 @@ component App
         let owner = owner_policy(&plan);
         assert_eq!(owner.scroll_geometry, selected);
         assert!(!owner.enabled);
-        let hooks = crate::build::swift_hooks::SwiftHooks {
-            owner,
-            scroll: true,
-            viewport: true,
-            ..Default::default()
-        };
-        let mut out = String::new();
-        hooks.emit(&mut out);
-        assert_eq!(out.contains("class GeometryScroll:"), selected);
-        assert_eq!(
-            out.contains("exact_session_update_scroll_geometry("),
-            selected
-        );
-        assert_eq!(
-            out.contains("ReportingScrollBase = GeometryScroll"),
-            selected
-        );
+        for development in [false, true] {
+            let hooks = crate::build::swift_hooks::SwiftHooks {
+                owner,
+                scroll: true,
+                viewport: true,
+                development,
+                ..Default::default()
+            };
+            let mut out = String::new();
+            hooks.emit(&mut out);
+            for entry in [
+                "class GeometryScroll:",
+                "exact_session_next_scroll_sample(",
+                "exact_session_update_scroll_geometry(",
+                "ReportingScrollBase = GeometryScroll",
+            ] {
+                assert_eq!(
+                    out.contains(entry),
+                    selected,
+                    "{entry} development={development}"
+                );
+            }
+        }
     }
 }
 
 #[test]
 fn development_scroll_policy_requires_the_viewport_writer() {
-    for (scroll, viewport) in [(true, false), (false, true), (true, true)] {
-        let hooks = crate::build::swift_hooks::SwiftHooks {
-            development: true,
-            native_hints: true,
-            scroll,
-            viewport,
-            ..Default::default()
-        };
-        let mut out = String::new();
-        hooks.emit(&mut out);
-        assert_eq!(
-            out.contains("func scrollPolicyHook("),
-            scroll && viewport,
-            "scroll={scroll}, viewport={viewport}"
-        );
+    for (scroll, viewport) in [(false, false), (true, false), (false, true), (true, true)] {
+        for native_hints in [false, true] {
+            let hooks = crate::build::swift_hooks::SwiftHooks {
+                development: true,
+                native_hints,
+                scroll,
+                viewport,
+                ..Default::default()
+            };
+            let mut out = String::new();
+            hooks.emit(&mut out);
+            for reader in [
+                "func scrollPolicyHook(",
+                "ViewportScrollInsets.Policy",
+                "func appliedScrollMarginWidth(",
+            ] {
+                assert_eq!(
+                    out.contains(reader),
+                    scroll && viewport,
+                    "{reader} with scroll={scroll}, viewport={viewport}, native_hints={native_hints}"
+                );
+            }
+        }
     }
 }
 
@@ -193,16 +236,26 @@ fn authored_scroll_policy_selects_the_existing_viewport_writer() {
         let mut out = String::new();
         hooks.emit(&mut out);
         assert_eq!(out.contains("ExactSceneScrollPolicy"), selected);
+        assert_eq!(
+            out.contains("func appliedScrollMarginWidth("),
+            declaration.starts_with("-exact-scroll-content-inset=")
+        );
         assert_eq!(out.contains("exact_session_scroll_terms("), selected);
         assert!(!out.contains("class GeometryScroll:"));
     }
 }
 
 #[test]
-fn vertical_bar_read_selects_a_controller_even_without_a_chain_reader() {
-    for (field, enabled) in [
-        ("verticalBarEdge: string?", true),
-        ("overscan: string?", false),
+fn chrome_read_selects_only_requested_controller_measurements() {
+    for (field, edge, sidebar) in [
+        ("verticalBarEdge: string?", true, false),
+        ("sidebarAvailable: bool?", false, true),
+        (
+            "verticalBarEdge: string?, sidebarAvailable: bool?",
+            true,
+            true,
+        ),
+        ("overscan: string?", false, false),
     ] {
         let plan = contract::compile(
             &r#"
@@ -217,12 +270,72 @@ component App
         )
         .unwrap();
         let policy = owner_policy(&plan);
-        assert_eq!(policy.enabled, enabled, "{field}");
-        assert_eq!(policy.vertical_bar, enabled);
+        assert_eq!(policy.enabled, edge || sidebar, "{field}");
+        assert_eq!(policy.vertical_bar, edge);
+        assert_eq!(policy.sidebar, sidebar);
+        assert!(!policy.bar_width);
         assert!(!policy.chain);
         assert!(!policy.owner_keyboard && !policy.regions && !policy.inset_padding);
         assert!(!selection::native_chain(&plan));
         assert_eq!(selection::appkit_window_insets(&plan), (false, false));
+    }
+}
+
+#[test]
+fn a_reloaded_plan_can_start_reading_native_view_guides() {
+    for (source, resident, dynamic_core) in [
+        (
+            include_str!("../../../development/app.contract"),
+            true,
+            false,
+        ),
+        (
+            include_str!("../../../../apps/hello/app.contract"),
+            false,
+            true,
+        ),
+    ] {
+        let plan = contract::compile(source).unwrap();
+        for (reload, canvas) in [(true, false), (false, false), (true, true)] {
+            let mut owner = owner_policy(&plan);
+            let fold_env =
+                owner.select_geometry(&plan, resident && reload, dynamic_core && reload, canvas);
+            let hooks = crate::build::swift_hooks::SwiftHooks {
+                owner,
+                fold_env,
+                canvas,
+                resident: resident && reload,
+                development: reload,
+                scroll: true,
+                window_host: true,
+                viewport: true,
+                ..Default::default()
+            };
+            let mut out = String::new();
+            hooks.emit(&mut out);
+            for entry in [
+                "exact_session_reads_native_hierarchy",
+                "route != 0 && usesLoadedOwners(view)",
+                "func usesOwnerViewport(_ view: SessionView) -> Bool { usesLoadedOwners(view, routed: true) }",
+                "func usesScrollTerms(_ view: SessionView) -> Bool { usesLoadedOwners(view) }",
+                "view.scheduleOwnerReport(c)",
+                "exact_session_next_view_geometry(",
+                "exact_session_update_view_geometry(",
+                "FoldHost.sampleRegions(of: view",
+                "exact_session_next_scroll_sample(",
+            ] {
+                assert_eq!(
+                    out.contains(entry),
+                    reload && !canvas,
+                    "{entry} resident={resident} reload={reload} canvas={canvas}"
+                );
+            }
+            assert_eq!(owner.samples_bands(), reload && !canvas);
+            if !canvas {
+                assert_eq!(out.contains("func usesDocumentRegions("), reload);
+                assert_eq!(out.contains("func sendViewportSample("), reload);
+            }
+        }
     }
 }
 
@@ -409,5 +522,162 @@ fn a_development_build_links_the_margin_writers_only_with_the_native_scene_table
             assert_eq!(header.contains(row), native_hints, "{row} in Scene.h");
             assert_eq!(out.contains(row), native_hints, "{row} in Links.swift");
         }
+    }
+}
+
+#[test]
+fn mounted_owner_refresh_includes_each_native_pane() {
+    let plan = contract::compile(include_str!(
+        "../../tests/navigation/arranged_keyboard.contract"
+    ))
+    .unwrap();
+    let owner = owner_policy(&plan);
+    assert!(owner.arrangement && owner.owner_keyboard);
+    for scroll in [false, true] {
+        let mut out = String::new();
+        crate::build::swift_hooks::SwiftHooks {
+            owner,
+            scroll,
+            viewport: true,
+            window_host: true,
+            ..Default::default()
+        }
+        .emit(&mut out);
+        let body = |name: &str| out.split_once(name).unwrap().1.split_once("\n}").unwrap().0;
+        let keyboard = body("func refreshOwnerKeyboards(");
+        assert!(keyboard.contains("refreshMountedOwners(view)"));
+        let refresh = body("func refreshMountedOwners(");
+        assert!(refresh.contains("reportSearchOwners(view)"));
+        assert_eq!(refresh.contains("reportArrangedOwners(view)"), scroll);
+    }
+}
+
+#[test]
+fn inline_editor_uses_only_selected_scroll_credit() {
+    for attr in [
+        "",
+        r#" padding-top="env(safe-area-inset-top)""#,
+        r#" -exact-scroll-content-inset="0 0 -12px""#,
+    ] {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    scroll height=140{attr}\n      input aria-label=\"Notes\"\n"
+        ))
+        .unwrap();
+        for field in [false, true] {
+            let mut out = String::new();
+            crate::build::swift_hooks::SwiftHooks {
+                owner: owner_policy(&plan),
+                field,
+                scroll: true,
+                viewport: true,
+                ..Default::default()
+            }
+            .emit(&mut out);
+            assert_eq!(out.contains("func reorderCredit("), field);
+            assert_eq!(out.contains("?.reorder.edges"), field && !attr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn bar_width_selects_only_the_allocation_and_edge_changes() {
+    let plan = contract::compile(
+        r#"
+type Insets = { left: number, right: number }
+type Observed = { bar: Insets? }
+type Box = { available: bool, observations: Observed? }
+component App
+  resource box = exactGeometry("probe") as shape Box
+  view
+    text `${box.available}` id="probe"
+"#,
+    )
+    .unwrap();
+    let policy = owner_policy(&plan);
+    assert!(policy.enabled && policy.bar_width && policy.samples_bands());
+    assert!(!policy.chain && !policy.sidebar && !policy.keyboard_guide);
+    assert!(!policy.regions && !policy.inset_padding);
+}
+
+#[test]
+fn logical_bar_style_selects_width_without_safe_padding_or_hierarchy() {
+    for value in [
+        "var(--exact-bar-inset-start, 0px)",
+        "max(1px, var(--exact-bar-inset-end))",
+    ] {
+        let plan = contract::compile(&format!(
+            r#"
+component App
+  view
+    column padding-left="{value}"
+"#
+        ))
+        .unwrap();
+        let policy = owner_policy(&plan);
+        assert!(policy.enabled && policy.bar_width && policy.samples_bands());
+        assert!(!policy.chain && !policy.sidebar && !policy.keyboard_guide);
+        assert!(!policy.regions && !policy.inset_padding);
+    }
+}
+
+#[test]
+fn inline_lengths_request_only_their_native_measurements() {
+    for (space, expected) in [
+        ("window-content-safe-area", (true, false)),
+        ("screen-safe-area", (false, true)),
+        ("safe-area", (false, false)),
+    ] {
+        let source = r#"
+component App
+  view
+    column padding-left="var(--exact-safe-area-inset-start, 0px)" padding-top="var(--exact-layout-margins-inset-end, 0px)" height="var(--exact-SPACE-inset-end, 2px)"
+"#;
+        let plan = contract::compile(&source.replace("SPACE", space)).unwrap();
+        let policy = owner_policy(&plan);
+        assert!(policy.enabled && policy.inset_padding);
+        assert!(policy.view_geometry && policy.regions);
+        assert!(!policy.chain && !policy.bar_width && !policy.keyboard_guide);
+        assert_eq!(selection::appkit_window_insets(&plan), expected);
+    }
+}
+
+#[test]
+fn route_bar_settings_link_without_arranged_panes() {
+    for enabled in [false, true] {
+        let source = r#"
+routes nav
+  home "/"
+component App
+  action goBack
+    nav = back(nav)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="goBack"
+      for entry in stack(nav) key=entry.id
+        column navigationKey=`${entry.id}` HATCH data-bar-minimization="never" data-safe-area-adjustment="disabled"
+          header
+            text "Moving Edge" role="heading" aria-level=1
+          scroll height=200
+            text "Body"
+"#;
+        let plan = contract::compile(&source.replace(
+            "HATCH",
+            if enabled {
+                r#"hatch="navigation-bar""#
+            } else {
+                ""
+            },
+        ))
+        .unwrap();
+        let mut out = String::new();
+        crate::build::swift_hooks::SwiftHooks {
+            owner: owner_policy(&plan),
+            window_host: true,
+            scroll: true,
+            viewport: true,
+            ..Default::default()
+        }
+        .emit(&mut out);
+        assert_eq!(out.contains("func syncRouteBarSettings("), enabled);
+        assert!(!out.contains("UIArrangementViewController"));
     }
 }

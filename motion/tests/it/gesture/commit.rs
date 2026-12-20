@@ -376,6 +376,66 @@ fn seeded_gesture_commit_projection_and_cancel_refusal() {
 }
 
 #[test]
+fn a_pan_moves_the_node_from_where_it_catches_it() {
+    fn presented(events: &[GestureProgramEvent]) -> Option<Value> {
+        events.iter().rev().find_map(|e| match e {
+            GestureProgramEvent::Present { value, .. } => Some(*value),
+            _ => None,
+        })
+    }
+
+    let mut engine = Engine::new();
+    let mut rt = GestureRuntime::new();
+    seed_all(&mut engine, 8, None);
+    let authored = Value::four(40.0, -12.0, 10.0, -5.0);
+    engine
+        .observe(Change {
+            node: 8,
+            property: Property::Translate,
+            value: authored,
+            velocity: None,
+        })
+        .unwrap();
+    engine.frame();
+    rt.register_dsl(8, "pan(any)").unwrap();
+
+    let sample = |phase, x, y, time| PointerSample::new(1, phase, x, y, time);
+    rt.step_down(
+        sample(PointerPhase::Down, 10.0, 10.0, 0.0),
+        &[8],
+        &mut engine,
+    )
+    .unwrap();
+    let began = rt
+        .step(sample(PointerPhase::Move, 30.0, 10.0, 0.016), &mut engine)
+        .unwrap();
+    assert_eq!(presented(&began), Some(authored));
+    let moved = rt
+        .step(sample(PointerPhase::Move, 45.0, 15.0, 0.032), &mut engine)
+        .unwrap();
+    let held = Value::four(55.0, -7.0, 10.0, -5.0);
+    assert_eq!(presented(&moved), Some(held));
+    assert_eq!(engine.value(8, Property::Translate), Some(held));
+    rt.step(sample(PointerPhase::Up, 45.0, 15.0, 0.048), &mut engine)
+        .unwrap();
+
+    // Catch the released node in flight.
+    rt.step_down(
+        sample(PointerPhase::Down, 100.0, 100.0, 0.08),
+        &[8],
+        &mut engine,
+    )
+    .unwrap();
+    engine.advance(0.1).unwrap();
+    let caught = engine.value(8, Property::Translate).unwrap();
+    assert!(caught.x > 1.0, "already at rest: {caught:?}");
+    let began = rt
+        .step(sample(PointerPhase::Move, 120.0, 100.0, 0.1), &mut engine)
+        .unwrap();
+    assert_eq!(presented(&began), Some(caught));
+}
+
+#[test]
 fn seeded_compound_recognizer_commits_doubletap_longpress_and_sequence_pan() {
     let mut engine = Engine::new();
     let mut rt = GestureRuntime::new();
@@ -476,8 +536,14 @@ fn seeded_compound_recognizer_commits_doubletap_longpress_and_sequence_pan() {
         .unwrap(),
     );
     assert_eq!(rel.len(), 1);
-    assert!(matches!(
-        rel[0].kind,
-        GestureCommitKind::PanRelease { vx, vy } if vx.is_finite() && vy.is_finite()
-    ));
+    // The contact's last 40 ms: (80, 110) to (120, 140).
+    assert!(
+        matches!(
+            rel[0].kind,
+            GestureCommitKind::PanRelease { vx, vy }
+                if (vx - 1000.0).abs() < 1.0 && (vy - 750.0).abs() < 1.0
+        ),
+        "{:?}",
+        rel[0].kind
+    );
 }

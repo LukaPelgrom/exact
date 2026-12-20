@@ -120,6 +120,7 @@ void exact_snapshot_visit_reorders(const void *, void *, ExactReorderRowEmit);
 typedef struct { float top, right, bottom, left; } ExactSafeAreaInsets;
 typedef struct { uint32_t node, generation; } ExactContentOwnerId;
 int32_t exact_session_attach_inspector(void *, uint64_t, ExactContentOwnerId, bool);
+int32_t exact_session_set_sheet_interaction(void *, uint64_t, ExactContentOwnerId, bool);
 typedef struct {
     float width, height;
     ExactSafeAreaInsets safe_area;
@@ -137,9 +138,17 @@ int32_t exact_session_update_controller(void *, ExactContentOwnerId, const Exact
 typedef struct {
     ExactSafeAreaInsets reach, overlap, keyboard;
 } ExactScrollTerms;
-// Start cursor at zero. Report the mounted port's adjustment or pass null on detachment.
-bool exact_session_next_scroll_geometry(void *, size_t *cursor, ExactContentOwnerId *);
-int32_t exact_session_update_scroll_geometry(void *, uint64_t, ExactContentOwnerId, const ExactSafeAreaInsets *);
+typedef struct { float x, y, width, height; } ExactSegmentRect;
+typedef struct {
+    ExactSafeAreaInsets adjusted;
+    ExactSegmentRect frame, content;
+} ExactScrollMeasurement;
+// Start cursor at zero. Bits 0, 1 and 2 request adjustment, frame and content.
+// Bits 3 and 4 select frame x and y. Bits 5 and 6 select content x and y.
+// Return 0 at the end, 1 before measurement or 2 with the last accepted sample in prior.
+int32_t exact_session_next_scroll_sample(void *, size_t *cursor, ExactContentOwnerId *, uint8_t *fields, ExactScrollMeasurement *prior);
+// Pass a null report on detachment.
+int32_t exact_session_update_scroll_geometry(void *, uint64_t, ExactContentOwnerId, const ExactScrollMeasurement *);
 // Returns false without writing for an obsolete revision or a non-scroll node.
 bool exact_session_scroll_terms(void *, uint64_t, uint32_t, ExactScrollTerms *);
 // Scroll padding supplied by a matching window, owner or keyboard inset.
@@ -157,7 +166,6 @@ typedef struct {
 bool exact_session_navigation_clearance(void *, uint64_t, uint32_t, ExactNavigationClearance *);
 
 #ifdef NATIVE_HINTS
-typedef struct { float x, y, width, height; } ExactSegmentRect;
 typedef struct {
     uint8_t posture;
     uint8_t cols;
@@ -178,10 +186,16 @@ uint8_t exact_session_next_view_geometry(void *, size_t *cursor, ExactContentOwn
 int32_t exact_session_update_view_geometry(void *, uint64_t, ExactContentOwnerId, const ExactLayoutRegions *, const ExactSafeAreaInsets *);
 typedef struct {
     uint32_t relation;
-    uint16_t kinds, vertical_bar_edge;
+    uint16_t kinds;
+    uint8_t vertical_bar_edge, sidebar_available;
     uint32_t available;
     ExactSegmentRect frame;
     ExactSafeAreaInsets insets;
+    uint8_t keyboard_kind; // Unreported, resting, docked or floating on the first entry.
+    uint8_t keyboard_tracking, keyboard_near, keyboard_away; // Presence and two masks in top, right, bottom, left order.
+    ExactSegmentRect keyboard_frame; // Allocation coordinates, before clipping.
+    uint32_t bar_side; // Unreported, clear, left or right on the first entry.
+    float bar_width;
 } ExactNativeBand;
 int32_t exact_session_update_controller_chain(void *, ExactContentOwnerId, const ExactOwnerSample *, float, float, const float *, const ExactLayoutRegions *, const ExactNativeBand *, size_t);
 // Submit a controller's regions in the same placement report as its safe area.
@@ -208,6 +222,13 @@ int32_t exact_session_keyboard_settled(void *, float);
 int32_t exact_session_resize_placed(void *, const ExactViewportSample *, float);
 int32_t exact_session_resize_placed_chain(void *, const ExactViewportSample *, float, const ExactNativeBand *, size_t);
 size_t exact_session_column_rects(void *, ExactColumnRect *, size_t);
+typedef struct {
+    bool routed, controller, regions, padding, safe_padding, dynamic_padding;
+} ExactInsetReaders;
+ExactInsetReaders exact_session_inset_readers(void *);
+void exact_session_sheet_preferences(void *, void *, void (*)(void *, uint32_t, bool), void (*)(void *, uint32_t, bool, const bool *, const bool *, size_t));
+void exact_session_route_stops(void *, void *, void (*)(void *, uint32_t, size_t, const char *, double));
+bool exact_session_reads_native_hierarchy(void *, bool routed);
 bool exact_session_viewport_cover(void *);
 uint64_t exact_session_viewport_layout_pass(void *);
 bool exact_session_native(void *, const ExactSceneTarget *, uint32_t, uint64_t, const uint8_t *, size_t);

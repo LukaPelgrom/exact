@@ -31,3 +31,5 @@ component App:
       for item in ids key=item:
         view gesture="tap(taps=2)" dblclick=hit(item) width=100 height=40 testId=item:
           text item
+      column gesture="swipe(right)" swiperight=hit("swipe") width=360 testId="swipe":
+        button "Increment" press=hit("click") width=160 height=60

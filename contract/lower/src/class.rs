@@ -1,11 +1,13 @@
-//! `class=` (LLP 1017 P6): a node names a `style`, or chooses between two
-//! with `class=(cond ? A : B)`. Either way its rows come in ahead of the
-//! node's own attributes, which win for the same name.
+//! `class=` (LLP 1017 P6): a node names a `style` or `none`, or chooses
+//! among them with a tree of conditions, `class=(a ? A : b ? B : none)`.
+//! Either way its rows come in ahead of the node's own attributes, which win
+//! for the same name.
 
 use crate::tags::{self, AttrTarget};
 use crate::{err, LowerError, Lowerer};
+use contract_syntax::class::{self, ClassError};
 use contract_syntax::state::state_of;
-use contract_syntax::{Attr, BinOp, Expr, Node, Span};
+use contract_syntax::{Attr, Expr, Node, Span};
 use exact_kernel_style::StyleId;
 
 pub(super) fn omitted_style_rows(
@@ -27,6 +29,11 @@ impl Lowerer<'_> {
                 continue;
             }
             for a in &s.attrs {
+                // The expanded element supplies the owner for part validation.
+                if a.name.starts_with("::backdrop ") && crate::dataset::part_key(&a.name).is_some()
+                {
+                    continue;
+                }
                 // A state part's row is checked as the row it is; `:active`
                 // targets resolve directly, and which rows a state takes is the
                 // fold's (`states`, LLP 1121 D8).
@@ -125,15 +132,11 @@ impl Lowerer<'_> {
     }
 }
 
-/// A node's class rows as attributes, with a label for the source map: a
-/// named style's rows as declared; a choice's as one `cond ? A's : B's` per
-/// attribute either style sets. A side that does not set a row is what the
-/// node takes unwritten (`unwritten`: its tag's fixed rows, a link's
-/// colour), else `none`, an explicit unset the runner clears to the
-/// kernel's default. Attributes that write one row under different names (a
-/// shorthand and its longhand) are paired row by row, so neither side's
-/// unset clears what it set under the other name. Rows the node itself sets
-/// are left out. `style` finds a style's rows by name.
+/// Project each class row over the choice and keep its source label.
+/// A missing row uses the tag's fixed value or a link's colour, then
+/// falls back to the kernel default. Pair shorthands with their longhands
+/// so a missing value cannot clear a row written under another name.
+/// The node's own attributes win.
 pub fn rows<'s>(
     attrs: &[Attr],
     style: &dyn Fn(&str) -> Option<&'s [Attr]>,
@@ -142,35 +145,32 @@ pub fn rows<'s>(
     rows_mapped(attrs, style, unwritten, None, None)
 }
 
-// An explicit overflow policy can make a scroll view a horizontal strip.
-// Leave its cross axis to the author, including when a class chooses it.
-fn default_axes(attrs: &[Attr]) -> bool {
-    !attrs
-        .iter()
-        .flat_map(tags::rows)
-        .any(|row| matches!(row, StyleId::OverflowX | StyleId::OverflowY))
+// Keep automatic side clearance when no overflow policy is authored, when only y
+// is authored and stays vertical, or when authored overflow resolves to a clipped
+// x axis and a scrolling y axis (including through a class overridden on the node).
+fn default_axes(attrs: &[Attr], class: &[Attr]) -> bool {
+    let mut touches_x = false;
+    let mut touches_y = false;
+    for row in class.iter().chain(attrs).flat_map(tags::rows) {
+        touches_x |= row == StyleId::OverflowX;
+        touches_y |= row == StyleId::OverflowY;
+    }
+    if !touches_x && !touches_y {
+        return true;
+    }
+    let resolved = crate::overflow::Overflow::of(class.iter().chain(attrs), "scroll");
+    if !touches_x {
+        resolved.scrolls_y() == Some(true)
+    } else {
+        resolved.clipped_vertical()
+    }
 }
 
 pub(crate) fn scroll_sheet(attrs: &[Attr], class: &[Attr], span: Span) -> Vec<Attr> {
-    if !default_axes(attrs) || !default_axes(class) {
+    if !default_axes(attrs, class) {
         return Vec::new();
     }
     crate::grouped::split(&crate::grouped::side_rows(attrs, class, span)).0
-}
-
-// Inlining may reduce a variant prop to a literal. Keep its class rows
-// literal too, especially appearance and the host-applied state paints.
-fn static_choice(cond: &Expr) -> Option<bool> {
-    match cond {
-        Expr::Bool(value, _) => Some(*value),
-        Expr::Binary(op @ (BinOp::Eq | BinOp::Ne), left, right, _) => {
-            match (left.as_ref(), right.as_ref()) {
-                (Expr::Str(a, _), Expr::Str(b, _)) => Some((a == b) == (*op == BinOp::Eq)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
 }
 
 pub(crate) fn rows_mapped<'s>(
@@ -185,118 +185,185 @@ pub(crate) fn rows_mapped<'s>(
     };
     let own = |name: &str| attrs.iter().any(|a| a.name == name);
     let style = |name: &str, span| -> Result<&'s [Attr], LowerError> {
+        if name == NONE {
+            return Ok(&[]);
+        }
         style(name).ok_or_else(|| LowerError {
             id: "lower-unknown-class",
             message: format!("`class={name}`: no `style {name}` in this file"),
             span,
         })
     };
-    let named = |name: &str, rows: &[Attr]| {
-        let own_rows = rows.iter().filter(|s| !own(&s.name)).cloned().collect();
-        Some((name.to_owned(), own_rows))
+    let named = |name: &str, span| {
+        let rows = style(name, span)?
+            .iter()
+            .filter(|s| !own(&s.name))
+            .cloned()
+            .collect();
+        Ok(Some((name.to_owned(), rows)))
     };
-    match &c.value {
-        Expr::Ident(name, _) => Ok(named(name, style(name, c.span)?)),
-        Expr::Ternary(cond, yes, no, span) => {
-            let (Expr::Ident(a, _), Expr::Ident(b, _)) = (&**yes, &**no) else {
-                return err(
-                    "lower-class-name",
-                    "`class=(cond ? A : B)` chooses between two styles by name",
-                    c.span,
-                );
-            };
-            let (sa, sb) = (style(a, yes.span())?, style(b, no.span())?);
-            if let Some(first) = static_choice(cond) {
-                return Ok(if first { named(a, sa) } else { named(b, sb) });
-            }
-            // Resolve the side defaults on each arm before pairing shorthand
-            // and longhand rows. An omitted side then takes its local inset.
-            let sides = match covering {
-                Some((cx, tag)) if match tag {
-                    "scroll" => default_axes(attrs) && default_axes(sa) && default_axes(sb),
-                    "list" => crate::grouped::grouped_choice(attrs, sa, sb)?,
-                    _ => false,
-                } => Some((
-                    cx.class_with_sides(attrs, sa, c.span)?,
-                    cx.class_with_sides(attrs, sb, c.span)?,
-                )),
-                _ => None,
-            };
-            let grouped = sides.is_some();
-            let (sa, sb) = sides.as_ref().map_or((sa, sb), |(a,b)| (a.as_slice(), b.as_slice()));
-            let both: Vec<&Attr> = sa.iter().chain(sb).collect();
-            let (sa, sb) = (by_row(sa, &both, unwritten), by_row(sb, &both, unwritten));
-            let mut rows: Vec<Attr> = Vec::new();
-            for s in sa.iter().chain(&sb) {
-                if own(&s.name) || rows.iter().any(|r| r.name == s.name) {
-                    continue;
-                }
-                // Attribute the choice to the written side even when the
-                // first class takes its value from the list sheet.
-                let s = if grouped && !s.written {
-                    sb.iter().find(|r| r.written && r.name == s.name).unwrap_or(s)
-                } else {
-                    s
-                };
-                let side = |style: &[Attr]| {
-                    style.iter().rfind(|r| r.name == s.name).map_or_else(
-                        || absent(s, unwritten, *span).unwrap_or(Expr::None(*span)),
-                        |r| r.value.clone(),
-                    )
-                };
-                let (va, vb) = (side(&sa), side(&sb));
-                // @ref LLP 1069.011 D12 — a prop has no `none` to fall to.
-                let styleable = matches!(crate::tags::attr(&s.name), Some(crate::tags::AttrTarget::Prop(p)) if p.styleable());
-                if styleable && (matches!(va, Expr::None(_)) || matches!(vb, Expr::None(_))) {
-                    return err(
-                        "lower-style-prop",
-                        format!("`class=(cond ? {a} : {b})`: `{}` is set by one style and not the other; set it in both or neither", s.name),
-                        s.span,
-                    );
-                }
-                if let Some(choices) = &mut choices {
-                    let choice = |side: &[Attr], value: &Expr| {
-                        match side.iter().rfind(|r|r.name==s.name && (!grouped || r.written)) {
-                            Some(row)=>crate::selection::Choice::row(value,row.span),
-                            None=>crate::selection::Choice::unwritten(s.span),
-                        }
-                    };
-                    choices.insert(
-                        s.name.clone(),
-                        crate::selection::Choice::choose(
-                            (**cond).clone(),
-                            choice(&sa, &va),
-                            choice(&sb, &vb),
-                            None,
-                            Some(c.span),
-                        )?,
-                    );
-                }
-                // The same literal on both sides is that literal: what lets
-                // a shared `font-family` be chosen.
-                let value = match (&va, &vb) {
-                    (Expr::Str(x, _), Expr::Str(y, _)) if x == y => va.clone(),
-                    (Expr::Number(x, _), Expr::Number(y, _)) if x == y => va.clone(),
-                    _ => Expr::Ternary(cond.clone(), Box::new(va), Box::new(vb), *span),
-                };
-                // No author's row may hold a metric the compiler writes (an
-                // `hr`'s hairline): a choice with a side that takes one
-                // unwritten is unwritten, as a state's fold over one is.
-                let written = s.written && !crate::states::metric_in(&value);
-                rows.push(Attr {
-                    value,
-                    written,
-                    ..s.clone()
-                });
-            }
-            Ok(Some((format!("{a}/{b}"), rows)))
-        }
-        _ => err(
-            "lower-class-name",
-            "`class=` names a style declared with `style Name`, or chooses between two: `class=(cond ? A : B)`",
-            c.span,
-        ),
+    if let Expr::Ident(name, span) = &c.value {
+        return named(name, *span);
     }
+    if let Err(error) = class::validate(&c.value) {
+        let id = match error {
+            ClassError::Invalid(_) => "lower-class-name",
+            ClassError::TooManyLeaves(..) => "lower-class-limit",
+        };
+        return err(id, error.message(), error.span());
+    }
+    // Resolve names even in branches the compiler can discard.
+    for (name, span) in class::style_names(&c.value) {
+        style(name, span)?;
+    }
+    // Inlining may reduce a variant prop to a literal. Keep its class rows
+    // literal too, especially appearance and the host-applied state paints.
+    let tree = class::fold_expr(&c.value);
+    let Expr::Ternary(.., span) = &tree else {
+        return named(arm(&tree), tree.span());
+    };
+    let span = *span;
+    let names: Vec<_> = class::alternatives(&tree)
+        .expect("a folded class tree is valid")
+        .into_iter()
+        .map(|name| name.unwrap_or(NONE))
+        .collect();
+    let styles: Vec<&[Attr]> = names
+        .iter()
+        .map(|n| style(n, c.span))
+        .collect::<Result<_, _>>()?;
+    // Resolve the side defaults on each arm before pairing shorthand
+    // and longhand rows. An omitted side then takes its local inset.
+    let covered = match covering {
+        Some((cx, "scroll")) => styles.iter().all(|s| default_axes(attrs, s)).then_some(cx),
+        Some((cx, "list")) => {
+            let mut grouped = true;
+            for s in &styles {
+                grouped &= crate::grouped::grouped_choice(attrs, styles[0], s)?;
+            }
+            grouped.then_some(cx)
+        }
+        _ => None,
+    };
+    let sided = covered
+        .map(|cx| {
+            styles
+                .iter()
+                .map(|s| cx.class_with_sides(attrs, s, c.span))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let grouped = sided.is_some();
+    let styles: Vec<&[Attr]> = sided
+        .as_ref()
+        .map_or(styles, |s| s.iter().map(Vec::as_slice).collect());
+    let all: Vec<&Attr> = styles.iter().flat_map(|s| s.iter()).collect();
+    let arms: Vec<Vec<Attr>> = styles.iter().map(|s| by_row(s, &all, unwritten)).collect();
+    let arm_rows = |name: &str| {
+        &arms[names
+            .iter()
+            .position(|n| *n == name)
+            .expect("each leaf is an arm")]
+    };
+    let mut rows: Vec<Attr> = Vec::new();
+    for s in arms.iter().flatten() {
+        if own(&s.name) || rows.iter().any(|r| r.name == s.name) {
+            continue;
+        }
+        // Attribute the choice to a written arm even when the first class
+        // takes its value from the list sheet.
+        let s = if grouped && !s.written {
+            arms.iter()
+                .flatten()
+                .find(|r| r.written && r.name == s.name)
+                .unwrap_or(s)
+        } else {
+            s
+        };
+        let value_in = |name: &str| {
+            arm_rows(name)
+                .iter()
+                .rfind(|r| r.name == s.name)
+                .map_or_else(
+                    || absent(s, unwritten, span).unwrap_or(Expr::None(span)),
+                    |r| r.value.clone(),
+                )
+        };
+        // @ref LLP 1069.011 D12 — a prop has no `none` to fall to.
+        let styleable = matches!(crate::tags::attr(&s.name), Some(crate::tags::AttrTarget::Prop(p)) if p.styleable());
+        if styleable && names.iter().any(|n| matches!(value_in(n), Expr::None(_))) {
+            return err(
+                "lower-style-prop",
+                format!("Only some arms of `class=` set `{}`. Set it on the node, in every style, or in none of them", s.name),
+                s.span,
+            );
+        }
+        if let Some(choices) = &mut choices {
+            let leaf = |name: &str| match arm_rows(name)
+                .iter()
+                .rfind(|r| r.name == s.name && (!grouped || r.written))
+            {
+                Some(row) => crate::selection::Choice::row(&value_in(name), row.span),
+                None => crate::selection::Choice::unwritten(s.span),
+            };
+            choices.insert(s.name.clone(), choice(&tree, &leaf, c.span)?);
+        }
+        let value = project(&tree, &value_in);
+        // No author's row may hold a metric the compiler writes (an
+        // `hr`'s hairline): a choice with a side that takes one
+        // unwritten is unwritten, as a state's fold over one is.
+        let written = s.written && !crate::states::metric_in(&value);
+        rows.push(Attr {
+            value,
+            written,
+            ..s.clone()
+        });
+    }
+    Ok(Some((names.join("/"), rows)))
+}
+
+const NONE: &str = "none";
+
+fn arm(leaf: &Expr) -> &str {
+    match leaf {
+        Expr::Ident(name, _) => name,
+        Expr::None(_) => NONE,
+        _ => unreachable!("validated class arm"),
+    }
+}
+
+/// One row's value across a choice tree, each arm's from `value_in`. The
+/// same literal on both sides of a condition is that literal: what lets a
+/// shared `font-family` be chosen.
+fn project(tree: &Expr, value_in: &dyn Fn(&str) -> Expr) -> Expr {
+    let Expr::Ternary(cond, yes, no, span) = tree else {
+        return value_in(arm(tree));
+    };
+    let (yes, no) = (project(yes, value_in), project(no, value_in));
+    match (&yes, &no) {
+        (Expr::Str(x, _), Expr::Str(y, _)) if x == y => yes,
+        (Expr::Number(x, _), Expr::Number(y, _)) if x == y => yes,
+        (Expr::None(_), Expr::None(_)) => yes,
+        _ => Expr::Ternary(cond.clone(), Box::new(yes), Box::new(no), *span),
+    }
+}
+
+/// The development map's choice of one row across a choice tree.
+fn choice(
+    tree: &Expr,
+    leaf: &dyn Fn(&str) -> crate::selection::Choice,
+    class: Span,
+) -> Result<crate::selection::Choice, LowerError> {
+    let Expr::Ternary(cond, yes, no, _) = tree else {
+        return Ok(leaf(arm(tree)));
+    };
+    crate::selection::Choice::choose(
+        (**cond).clone(),
+        choice(yes, leaf, class)?,
+        choice(no, leaf, class)?,
+        None,
+        Some((class, tree.span())),
+    )
 }
 
 /// What `a`'s rows are on a node whose class choice leaves them unset: the
@@ -317,17 +384,15 @@ fn absent(a: &Attr, unwritten: &[(StyleId, Expr)], span: Span) -> Option<Expr> {
         .then(|| first.cloned().unwrap_or(Expr::None(span)))
 }
 
-/// `style`'s attributes in a class choice, `both` the two styles'
-/// attributes together: each that writes a row another name among `both`
-/// writes in the same state layer, or whose rows differ unwritten
-/// ([`absent`]), as one attribute a row ([`longhands`]).
-fn by_row(style: &[Attr], both: &[&Attr], unwritten: &[(StyleId, Expr)]) -> Vec<Attr> {
+/// Split a shorthand when another attribute in any arm
+/// writes the same row in that state layer or its rows differ when omitted.
+fn by_row(style: &[Attr], all: &[&Attr], unwritten: &[(StyleId, Expr)]) -> Vec<Attr> {
     let layer = |a: &Attr| state_of(&a.name).map(|(s, _)| s.to_string());
     style
         .iter()
         .flat_map(|a| {
             let ids = crate::anatomy::rows_of(a);
-            let shared = both.iter().any(|o| {
+            let shared = all.iter().any(|o| {
                 o.name != a.name
                     && layer(o) == layer(a)
                     && crate::anatomy::rows_of(o).iter().any(|id| ids.contains(id))
@@ -412,8 +477,6 @@ impl Lowerer<'_> {
                 children,
                 ..
             } => {
-                let class = self.class_rows(attrs).ok().flatten().map(|(_, rows)| rows);
-                let rows = attrs.iter().chain(class.iter().flatten());
                 let positioned = |a: &Attr| {
                     a.name == "position"
                         && !matches!(&a.value, Expr::Str(v, _) if v == "static" || v == "relative" || v == "sticky")
@@ -424,7 +487,17 @@ impl Lowerer<'_> {
                         "-exact-exit-animation" | "-exact-layout-transition"
                     )
                 };
-                rows.clone().any(|a| positioned(a) || moves(a))
+                let relevant = |a: &Attr| positioned(a) || moves(a);
+                let class_holds = || match attrs.iter().find(|a| a.name == "class").map(|a| &a.value) {
+                    None => false,
+                    Some(Expr::Ident(name, _)) => self.styles.get(name).is_some_and(|rows| {
+                        rows.iter().any(|row| relevant(row) && !attrs.iter().any(|a| a.name == row.name))
+                    }),
+                    Some(_) => self.class_rows(attrs).ok().flatten()
+                        .is_some_and(|(_, rows)| rows.iter().any(relevant)),
+                };
+                attrs.iter().any(relevant)
+                    || class_holds()
                     || crate::tags::tag(tag).is_none()
                     || tag == "canvas"
                     || self.may_hold_absolute(children)
@@ -447,5 +520,108 @@ impl Lowerer<'_> {
                 .into_iter()
                 .any(|list| self.may_hold_absolute(list)),
         })
+    }
+}
+
+/// Deduplicate per-element bindings keeping the last write per `(kind, id)` in
+/// first-seen order. Avoids allocating a `BTreeMap` on small elements (<= 24 rows).
+pub(crate) fn dedup_bindings<O>(
+    bindings: &mut Vec<exact_plan::BindingsRow>,
+    origins: &mut Option<Vec<O>>,
+    track_competing: bool,
+) -> std::collections::BTreeSet<u16> {
+    let mut competing = std::collections::BTreeSet::new();
+    if bindings.len() <= 1 {
+        return competing;
+    }
+    let mut unique = 0;
+    let mut seen = std::collections::BTreeMap::new();
+    for index in 0..bindings.len() {
+        let (kind, id) = (bindings[index].kind, bindings[index].id);
+        let previous = if bindings.len() <= 24 {
+            bindings[..unique]
+                .iter()
+                .position(|b| b.kind == kind && b.id == id)
+        } else {
+            let position = *seen.entry((kind as u8, id)).or_insert(unique);
+            (position < unique).then_some(position)
+        };
+        let target = if let Some(i) = previous {
+            if track_competing && kind == exact_plan::BindingKind::Style {
+                competing.insert(id);
+            }
+            i
+        } else {
+            unique += 1;
+            unique - 1
+        };
+        if target != index {
+            bindings.swap(target, index);
+            if let Some(origins) = origins.as_mut() {
+                origins.swap(target, index);
+            }
+        }
+    }
+    bindings.truncate(unique);
+    if let Some(origins) = origins.as_mut() {
+        origins.truncate(unique);
+    }
+    competing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attr(name: &str, value: Expr) -> Attr {
+        Attr {
+            name: name.into(),
+            value,
+            span: Span::default(),
+            written: true,
+        }
+    }
+
+    fn lit(value: &str) -> Expr {
+        Expr::Str(value.into(), Span::default())
+    }
+
+    #[test]
+    fn default_axes_follows_computed_vertical_overflow() {
+        let cond = Expr::Ident("wide".into(), Span::default());
+        let both_clipped = Expr::Ternary(
+            Box::new(cond.clone()),
+            Box::new(lit("hidden")),
+            Box::new(lit("clip")),
+            Span::default(),
+        );
+        let mixed = Expr::Ternary(
+            Box::new(cond),
+            Box::new(lit("hidden")),
+            Box::new(lit("auto")),
+            Span::default(),
+        );
+        assert!(default_axes(&[], &[]));
+        assert!(default_axes(&[attr("overflow-x", lit("hidden"))], &[]));
+        assert!(default_axes(&[attr("overflow-y", lit("auto"))], &[]));
+        assert!(default_axes(&[attr("overflow-x", both_clipped)], &[]));
+        assert!(default_axes(
+            &[
+                attr("overflow-x", lit("scroll")),
+                attr("overflow", lit("hidden auto")),
+            ],
+            &[]
+        ));
+        assert!(default_axes(
+            &[attr("overflow-x", lit("hidden"))],
+            &[attr("overflow", lit("auto"))],
+        ));
+        assert!(!default_axes(&[attr("overflow-y", lit("hidden"))], &[]));
+        assert!(!default_axes(&[attr("overflow", lit("hidden"))], &[]));
+        assert!(!default_axes(&[attr("overflow-x", mixed)], &[]));
+        assert!(!default_axes(
+            &[attr("overflow-x", lit("auto"))],
+            &[attr("overflow", lit("hidden auto"))],
+        ));
     }
 }

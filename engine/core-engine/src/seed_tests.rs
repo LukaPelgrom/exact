@@ -85,7 +85,7 @@ where
             }
         };
         let header = built.map_or_else(Default::default, |r| r.header);
-        let compared = publisher::Publisher::compared(header, held, &projection.tables);
+        let compared = Revision::compared(header, held, &projection.tables);
         let bytes = |r: Option<&Revision>| {
             r.map(|r| {
                 let mut normalized = r.clone();

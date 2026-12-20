@@ -490,6 +490,26 @@ fn empty_controls_can_take_their_size_from_flex_basis() {
     empty_controls_sized_by_flex("flex-basis=40", 40.0);
 }
 
+#[test]
+fn empty_controls_can_take_their_size_from_logical_padding() {
+    let source = |control: &str, attrs: &str| {
+        format!("component App\n  action go\n  view\n    column\n      {control} {attrs} aria-label=\"Close\"\n")
+    };
+    for control in ["button press=go", "link href=\"/close\""] {
+        for attrs in ["padding-inline=12", "padding-block=8"] {
+            if let Err(e) = contract::compile(&source(control, attrs)) {
+                panic!("{control} {attrs}: {e}");
+            }
+        }
+        let both = source(control, "padding-inline=12 padding-block=8");
+        contract::bake(contract::compile(&both).unwrap(), NoData).unwrap();
+        // A margin is outside the box that takes the press.
+        let margins = source(control, "margin-inline=12 margin-block=8");
+        let e = contract::compile(&margins).unwrap_err();
+        assert_eq!(e.id, "lower-zero-size", "{control}: {e}");
+    }
+}
+
 /// an absolutely positioned button is sized by its insets
 /// (a modal's backdrop, `inset=0`), so neither the compiler's check nor
 /// the bake's refuses it; a relatively positioned one with `inset` still has
@@ -630,6 +650,7 @@ fn conditional_style_checks_preserve_computation_and_match_bindings() {
 
 #[test]
 fn a_platform_colour_is_a_plan_literal_never_data() {
+    use crate::style_snapshot::{style, Live};
     // LLP 1095 D3: state may choose between the plan's literals; a string
     // that came from an action's argument names no platform colour.
     let source = r##"component App
@@ -644,19 +665,10 @@ fn a_platform_colour_is_a_plan_literal_never_data() {
       text "a" testId="chosen" color=(on ? "-exact-platform-color(ios lintTestOnColor, #010203)" : "-exact-platform-color(ios lintTestOffColor, #040506)")
       text "b" testId="named" color=named
 "##;
-    let mut runner = crate::exact_runner::Runner::boot(
-        contract::compile(source).unwrap(),
-        NoData,
-        crate::exact_runner::Kernel::with_monospace(),
-        Default::default(),
-        "/",
-    )
-    .unwrap();
-    let color = |runner: &crate::exact_runner::Runner<NoData>, id: &str| {
-        let kernel = runner.kernel();
-        let key = kernel.find_by_test_id(id)[0];
-        kernel.node_by_key(key).unwrap().style.text_color
-    };
+    let mut live = Live::new(contract::compile(source).unwrap(), |id, _| {
+        id == exact_kernel_style::StyleId::TextColor
+    });
+    let color = |live: &Live, id: &str| style(&live.snapshot(), id).text_color;
     let platform = |c: exact_kernel_style::style::ColorValue| {
         let exact_kernel_style::style::ColorValue::Platform(id) = c else {
             return None;
@@ -664,23 +676,18 @@ fn a_platform_colour_is_a_plan_literal_never_data() {
         exact_kernel_style::style::roles::platform(id).and_then(|p| p.ios.clone())
     };
     assert_eq!(
-        platform(color(&runner, "chosen")).as_deref(),
+        platform(color(&live, "chosen")).as_deref(),
         Some("lintTestOffColor")
     );
-    runner.act("toggle", vec![]).unwrap();
+    live.runner.act("toggle", vec![]).unwrap();
     assert_eq!(
-        platform(color(&runner, "chosen")).as_deref(),
+        platform(color(&live, "chosen")).as_deref(),
         Some("lintTestOnColor")
     );
-    runner
-        .act(
-            "name",
-            vec![Value::str(
-                "-exact-platform-color(ios lintTestDataColor, #070809)",
-            )],
-        )
-        .unwrap();
-    let named = color(&runner, "named");
+    let data = Value::str("-exact-platform-color(ios lintTestDataColor, #070809)");
+    live.runner.act("name", vec![data.clone()]).unwrap();
+    assert_eq!(live.runner.slot("named"), Some(&data));
+    let named = color(&live, "named");
     assert_eq!(
         platform(named),
         None,
@@ -1357,7 +1364,7 @@ fn a_refused_member_does_not_hide_the_other_passes_refusals() {
         .collect();
     assert_eq!(ids, ["syntax-expected-expression"]);
     // A state only a refused action wrote cannot be inferred now: that is not said.
-    let written = "component App\n  state selected = none\n  action pick\n    selected = some(1) +\n  view\n    button \"go\" press=pick color=missingName\n";
+    let written = "component App\n  state selected = none\n  action pick\n    selected =\n  view\n    button \"go\" press=pick color=missingName\n";
     let ids: Vec<String> = compile_all("written", written)
         .into_iter()
         .map(|(id, _, _)| id)

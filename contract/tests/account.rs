@@ -640,6 +640,165 @@ fn missing_auth_in_an_import_names_the_imported_resource() {
 }
 
 #[test]
+fn seeded_secret_header_needs_an_account_product_even_with_a_grant() {
+    let plain = r#"source read(id: string) -> string:
+  url "https://example.test/{id}"
+  header "Accept" "application/json"
+  header "X-Session" "prefix {id}"
+component App:
+  resource result = read("self") as shape string
+  view:
+    text result
+"#;
+    let secret = mutate(plain, "prefix {id}", "prefix {secret:app.session}");
+    let app = App::new(
+        "header",
+        plain,
+        Some(r#"{"app":{"id":"com.example.header","name":"Header"}}"#),
+    );
+    let build = |host| {
+        contract::compile_path_for_build(&app.source(), Default::default(), Some(host))
+            .unwrap()
+            .compiled
+            .0
+    };
+    let hosts = ["macos", "ios", "android", "web", "linux", "windows"];
+    for host in hosts {
+        build(host).unwrap();
+    }
+    std::fs::write(app.source(), secret).unwrap();
+    for granted in [false, true] {
+        if granted {
+            std::fs::write(
+                app.0.join("app.ts"),
+                "export const grants = 'secret.keep app.session';\n",
+            )
+            .unwrap();
+            assert_eq!(contract::kept_secret_names(&app.0), ["app.session"]);
+        }
+        for host in hosts {
+            let errors = build(host)
+                .err()
+                .unwrap_or_else(|| panic!("{host} admitted the header, granted={granted}"));
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!(error.id, "target-secret-header");
+            assert_eq!(error.file.as_deref(), Some(app.source().as_path()));
+            assert_eq!((error.span.line, error.span.col), (4, 3));
+            assert!(
+                error.message.contains("cannot fill")
+                    && error.message.contains("app.session")
+                    && error.message.contains("Remove the header"),
+                "{host}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_secret_headers_report_each_declaration_once_up_to_the_limit() {
+    let source = r#"api service:
+  url "https://example.test"
+  header "X-Session" "{secret:app.session}"
+  source first() -> string:
+    get "/one"
+  source second() -> string:
+    get "/two"
+component App:
+  resource a = service.first() as shape string
+  resource b = service.second() as shape string
+  view:
+    column:
+      text a
+      text b
+"#;
+    let app = App::new("shared-headers", source, Some(MANIFEST));
+    let check = |count| {
+        let path = app.source();
+        let mut session = contract::CompileSession::new();
+        let target = session.check_target(&path, Some("macos"), &mut Default::default());
+        let neutral = contract::check_path(&path);
+        for errors in [
+            target.err().unwrap(),
+            neutral.diagnostics.into_iter().map(|d| d.error).collect(),
+        ] {
+            assert_eq!(errors.len(), count);
+            for (index, error) in errors.iter().enumerate() {
+                assert_eq!(error.span.line as usize, 3 + index);
+                assert!(error.message.contains("app.session"), "{error:?}");
+            }
+        }
+    };
+    check(1);
+    let headers = (0..contract::MAX_DIAGNOSTICS)
+        .map(|i| format!("  header \"X-{i}\" \"{{secret:app.session}} {{secret:other.name}}\"\n"))
+        .collect::<String>();
+    std::fs::write(
+        app.source(),
+        source.replace("  source first", &format!("{headers}  source first")),
+    )
+    .unwrap();
+    check(contract::MAX_DIAGNOSTICS);
+}
+
+#[test]
+fn declared_graphql_recipe_builds_without_an_account() {
+    let recipe = include_str!("../reference/docs/recipes/declared-source.md");
+    let source = recipe
+        .split("```contract\n")
+        .skip(1)
+        .map(|block| block.split_once("```").unwrap().0)
+        .find(|source| source.contains("graphql \""))
+        .unwrap();
+    let app = App::new(
+        "graphql",
+        source,
+        Some(include_str!("../../apps/hello/app.json")),
+    );
+    contract::compile_path_for_build(&app.source(), Default::default(), Some("macos"))
+        .unwrap()
+        .compiled
+        .0
+        .unwrap();
+}
+
+#[test]
+fn sign_in_guide_grants_an_extra_header_secret() {
+    let guide = include_str!("../../docs/site/pages/sign-in.md");
+    let example = |info: &str| {
+        let (_, rest) = guide
+            .split_once(&format!("```{info}\n"))
+            .unwrap_or_else(|| panic!("missing {info} in the sign-in guide"));
+        rest.split_once("\n```").unwrap().0
+    };
+    let source = mutate(
+        SOURCE,
+        "  header ",
+        "  header \"X-Device-Key\" \"{secret:device.key}\"\n  header ",
+    );
+    let manifest = example("json app.json");
+    let mut misplaced: serde_json::Value = serde_json::from_str(manifest).unwrap();
+    misplaced["grants"] = serde_json::json!(["secret.keep device.key"]);
+    let app = App::new("guide-grants", &source, Some(&misplaced.to_string()));
+    let compile = || compile_path_collection_mapped(&app.source());
+    assert_eq!(compile().err().unwrap().id, "app-auth-source-secret");
+
+    std::fs::write(app.0.join("app.json"), manifest).unwrap();
+    let ts = app.0.join("app.ts");
+    std::fs::write(&ts, example("ts app.ts")).unwrap();
+    compile().unwrap();
+
+    std::fs::remove_file(ts).unwrap();
+    let data = app.0.join("data");
+    std::fs::create_dir_all(data.join("src")).unwrap();
+    std::fs::write(data.join("Cargo.toml"), "[package]\nname = \"data\"\n").unwrap();
+    let rust = example("rust data/src/lib.rs");
+    std::fs::write(data.join("src/lib.rs"), rust).unwrap();
+    compile().unwrap();
+}
+
+#[test]
 fn explicit_secret_grant_must_come_from_data_grants() {
     let source = mutate(SOURCE, "secret:auth.access_token", "secret:other.token");
     let app = App::new("other-grant", &source, Some(MANIFEST));
@@ -1013,4 +1172,52 @@ component App:
     let mut names: Vec<_> = plan.theme.iter().map(|t| plan.str(t.name)).collect();
     names.sort_unstable();
     assert_eq!(names, ["unused", "used"]);
+}
+
+#[test]
+fn provider_parameters_are_bound_once_without_overriding_pkce() {
+    use serde_json::json;
+    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest["auth"]["resource"] = json!("https://api.example/notes?tag=a&b=c");
+    manifest["auth"]["userInfoEndpoint"] = json!("https://id.example/userinfo");
+    manifest["auth"]["authorizationParameters"] = json!({"prompt":"login", "ui_locales":"en fr"});
+    let app = App::new("provider", SOURCE, Some(&manifest.to_string()));
+    let read = || Manifest::read(&app.0).unwrap().auth().unwrap().unwrap();
+    let auth = read();
+    assert!(auth
+        .authorization_endpoint
+        .contains("resource=https%3A%2F%2Fapi.example%2Fnotes%3Ftag%3Da%26b%3Dc"));
+    assert!(auth.authorization_endpoint.contains("prompt=login"));
+    assert!(auth.authorization_endpoint.contains("ui_locales=en%20fr"));
+    for (key, value) in [
+        ("resource", json!("https://api.example/#notes")),
+        ("userInfoEndpoint", json!("http://id.example/")),
+        (
+            "authorizationEndpoint",
+            json!("https://example.org/?pr%6fmpt=again"),
+        ),
+        ("authorizationParameters", json!({"state":"guess"})),
+        (
+            "authorizationParameters",
+            json!({"resource":"https://other.example/"}),
+        ),
+        (
+            "authorizationParameters",
+            json!({"code_challenge":"changed"}),
+        ),
+        ("authorizationParameters", json!({"client_secret":"secret"})),
+        ("authorizationParameters", json!({"prompt":12})),
+    ] {
+        let mut bad = manifest.clone();
+        bad["auth"][key] = value;
+        assert!(
+            Manifest {
+                json: bad,
+                ..Default::default()
+            }
+            .auth()
+            .is_err(),
+            "{key}"
+        );
+    }
 }

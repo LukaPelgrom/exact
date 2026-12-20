@@ -165,6 +165,7 @@ fn ignored_probes_are_scheduled() {
         transcript.contains("0 passed; 0 failed; 1 ignored"),
         "{transcript}"
     );
+    eprintln!();
     eprintln!("seed refused: android-skipped-probe :: Android probe skipped while check exited 0: {target} ignored {probe}");
 }
 

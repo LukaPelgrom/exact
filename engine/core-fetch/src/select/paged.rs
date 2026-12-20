@@ -146,11 +146,14 @@ fn cursor_request(base: &str, name: &str, token: String) -> NextRequest {
         Some((_, query)) if !query.is_empty() && !query.ends_with('&') => "&",
         _ => "",
     };
-    let (name, value) = (crate::encode(name), crate::encode(&token));
-    NextRequest {
-        token,
-        url: format!("{base}{separator}{name}={value}"),
-    }
+    let mut url =
+        String::with_capacity(base.len() + separator.len() + name.len() + token.len() + 1);
+    url.push_str(base);
+    url.push_str(separator);
+    crate::encode_into(name, &mut url);
+    url.push('=');
+    crate::encode_into(&token, &mut url);
+    NextRequest { token, url }
 }
 
 pub(super) fn walk<P: Numbers>(

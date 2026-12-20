@@ -247,7 +247,7 @@
   },
   {
    "property": "toolbarPlacement",
-   "reason": "toolbarPlacement needs toolbar layout and overflow; use an authored header"
+   "reason": "the browser lays out the authored toolbar row where it is written"
   },
   {
    "property": "heightDragFor",
@@ -396,10 +396,6 @@
   {
    "property": "headStatus",
    "reason": "document metadata needs its supported head field projection"
-  },
-  {
-   "property": "refreshing",
-   "reason": "this property needs host behaviour beyond an HTML attribute"
   },
   {
    "property": "bitmapWidth",
@@ -603,7 +599,7 @@
   },
   {
    "property": "glassGroup",
-   "reason": "this property needs host behaviour beyond an HTML attribute"
+   "reason": "a glass group draws nothing and changes no layout off Apple hosts"
   },
   {
    "property": "buttonStyle",
@@ -691,7 +687,7 @@
   },
   {
    "property": "navigationGrabber",
-   "reason": "this property needs host behaviour beyond an HTML attribute"
+   "reason": "the browser has no native sheet detents or grabber"
   },
   {
    "property": "wakelock",
@@ -840,6 +836,14 @@
   {
    "property": "tabBarMinimize",
    "reason": "the browser draws the authored tabs without a native tab bar"
+  },
+  {
+   "property": "navigationSelectedDetent",
+   "reason": "the browser has no native sheet detents or grabber"
+  },
+  {
+   "property": "navigationDetentRequest",
+   "reason": "the browser has no native sheet detents or grabber"
   }
  ],
  "View": {
@@ -1449,15 +1453,15 @@
   "same": true
  },
  "retainFocus=true": {
-  "generated": "<div id=\"target\"><button type=\"button\" data-exact-retain-focus></button></div><script>(()=>{const script=document.currentScript,r=script.parentElement;\nscript.remove();\nr.addEventListener('pointerdown',event=>{\n  const target=event.target,button=target.closest?.('button[data-exact-retain-focus]');\n  if(button&&r.contains(button)&&!target.isContentEditable&&!target.closest('input,textarea,select'))\n    event.preventDefault();\n},true);\n})();</script>",
-  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'button',key:'n1'+k,attrs:{'data-exact-retain-focus':\"\",type:\"button\"},children:[]}]}]",
-  "reference": "<div id=\"target\"><button data-exact-retain-focus type=\"button\"></button></div>",
+  "generated": "<div id=\"target\"><div data-exact-retain-focus></div></div><script>(()=>{const script=document.currentScript,r=script.parentElement;\nscript.remove();\nr.addEventListener('pointerdown',event=>{\n  const target=event.target,scope=target.closest?.('[data-exact-retain-focus]');\n  if(scope&&r.contains(scope)&&!target.isContentEditable&&!target.closest('input,textarea,select'))\n    event.preventDefault();\n},true);\n})();</script>",
+  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'div',key:'n1'+k,attrs:{'data-exact-retain-focus':\"\"},children:[]}]}]",
+  "reference": "<div id=\"target\"><div data-exact-retain-focus></div></div>",
   "same": true
  },
  "retainFocus=false": {
-  "generated": "<div id=\"target\"><button type=\"button\"></button></div>",
-  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'button',key:'n1'+k,attrs:{type:\"button\"},children:[]}]}]",
-  "reference": "<div id=\"target\"><button type=\"button\"></button></div>",
+  "generated": "<div id=\"target\"><div></div></div>",
+  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'div',key:'n1'+k,attrs:{},children:[]}]}]",
+  "reference": "<div id=\"target\"><div></div></div>",
   "same": true
  },
  "autocapitalize=\"sample\"": {
@@ -1788,6 +1792,18 @@
   "generated": "<div id=\"target\"><div></div></div>",
   "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'div',key:'n1'+k,attrs:{},children:[]}]}]",
   "reference": "<div id=\"target\"><div></div></div>",
+  "same": true
+ },
+ "refreshing=true": {
+  "generated": "<div id=\"target\"><div data-exact-refreshing=\"true\"></div></div>",
+  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'div',key:'n1'+k,attrs:{'data-exact-refreshing':true},children:[]}]}]",
+  "reference": "<div id=\"target\"><div data-exact-refreshing=\"true\"></div></div>",
+  "same": true
+ },
+ "refreshing=false": {
+  "generated": "<div id=\"target\"><div data-exact-refreshing=\"false\"></div></div>",
+  "live": "[{tag:'div',key:'n0'+k,attrs:{id:\"target\"},children:[{tag:'div',key:'n1'+k,attrs:{'data-exact-refreshing':false},children:[]}]}]",
+  "reference": "<div id=\"target\"><div data-exact-refreshing=\"false\"></div></div>",
   "same": true
  },
  "viewBox=\"0 0 64 64\"": {

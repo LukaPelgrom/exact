@@ -12,7 +12,7 @@ use crate::placement::MAX_GRID_TRACKS;
 use crate::repeat::RepeatPlan;
 use crate::sizing::finalize_simple_tracks;
 use crate::style::{as_self, resolve_alignment};
-use crate::tracks::{unit, Breadth, Track};
+use crate::tracks::{unit, Breadth, SmallBuf, Track};
 use alloc::rc::Rc;
 use exact_layout::*;
 
@@ -323,7 +323,12 @@ pub(crate) fn try_resolve_definite_tracks(
     grid_axis: usize,
     repeat: &RepeatPlan,
     calc: &CalcTable,
-) -> Option<(Vec<Track>, LayoutUnit, LayoutUnit)> {
+) -> Option<(
+    SmallBuf<i64, 8>,
+    SmallBuf<LayoutUnit, 8>,
+    LayoutUnit,
+    LayoutUnit,
+)> {
     let basis = geom.basis[grid_axis]?;
     let fixed = if grid_axis == 0 {
         &s.grid.columns
@@ -339,8 +344,8 @@ pub(crate) fn try_resolve_definite_tracks(
         .ok()?
         .unwrap_or(ZERO)
         .max(ZERO);
-    let mut tracks = Vec::with_capacity(count);
-    for idx in 0..count {
+    let mut tracks = SmallBuf::<Track, 8>::from_elem(Track::collapsed(), count);
+    for (idx, slot) in tracks.iter_mut().enumerate() {
         let spec = if fixed.is_empty() && auto_rep.is_none() {
             None
         } else {
@@ -364,18 +369,16 @@ pub(crate) fn try_resolve_definite_tracks(
         if !definite_ok && !auto_fr_ok {
             return None;
         }
-        tracks.push(tr);
+        *slot = tr;
     }
-    let [min, max] = geom.limits[grid_axis];
-    let inner = finalize_simple_tracks(
-        &mut tracks,
-        gap,
-        Some(basis),
-        min,
-        max,
-        geom.align[grid_axis],
-    );
-    Some((tracks, gap, inner))
+    let inner = finalize_simple_tracks(&mut tracks, gap, geom, grid_axis);
+    let mut starts = SmallBuf::<i64, 8>::from_elem(0, count);
+    let mut sizes = SmallBuf::<LayoutUnit, 8>::from_elem(ZERO, count);
+    for (i, tr) in tracks.iter().enumerate() {
+        starts[i] = tr.start;
+        sizes[i] = tr.base;
+    }
+    Some((starts, sizes, gap, inner))
 }
 
 #[derive(Clone, Copy)]
@@ -647,14 +650,14 @@ impl LanesFrame {
         let s = ctx.tree.style(ctx.node);
         let geom = self.geometry.as_ref().unwrap();
         let calc = ctx.tree.calc_table();
-        if let Some((tracks, gap, inner)) =
+        if let Some((starts, sizes, gap, inner)) =
             try_resolve_definite_tracks(s, geom, self.grid_axis, &self.repeat, calc)
         {
             self.grid_gap = gap;
             self.grid_inner = inner;
             self.grid_min_inner = inner;
-            self.track_starts = tracks.iter().map(|t| t.start).collect();
-            self.track_sizes = tracks.iter().map(|t| t.base).collect();
+            self.track_starts = starts.into_vec();
+            self.track_sizes = sizes.into_vec();
             self.begin_layout(ctx);
             return;
         }
@@ -793,15 +796,7 @@ impl LanesFrame {
                 }
             }
         }
-        let [min, max] = geom.limits[a];
-        let inner = finalize_simple_tracks(
-            &mut tracks,
-            self.grid_gap,
-            geom.basis[a],
-            min,
-            max,
-            geom.align[a],
-        );
+        let inner = finalize_simple_tracks(&mut tracks, self.grid_gap, geom, a);
         self.grid_inner = inner;
         self.track_starts = tracks.iter().map(|t| t.start).collect();
         self.track_sizes = tracks.iter().map(|t| t.base).collect();

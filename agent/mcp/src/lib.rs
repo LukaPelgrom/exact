@@ -475,118 +475,19 @@ impl<H: OperationHost> McpSession<H> {
 
     /// Serve newline-delimited JSON-RPC 2.0 / MCP requests with bounded per-line memory
     /// (`MAX_FRAME_BYTES`, LLP 1213.002 D1).
-    pub fn serve_stdio<R: BufRead, W: Write>(
-        &mut self,
-        mut reader: R,
-        mut writer: W,
-    ) -> io::Result<()> {
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let read = reader
-                .by_ref()
-                .take((MAX_FRAME_BYTES + 2) as u64)
-                .read_until(b'\n', &mut buf)?;
-            if read == 0 {
-                break;
-            }
-            let ended_with_newline = buf.last() == Some(&b'\n');
-            let content_len = if ended_with_newline {
-                let mut len = buf.len() - 1;
-                if len > 0 && buf[len - 1] == b'\r' {
-                    len -= 1;
-                }
-                len
-            } else {
-                buf.len()
-            };
-
-            if content_len > MAX_FRAME_BYTES {
-                if !ended_with_newline {
-                    drain_to_newline(&mut reader)?;
-                }
-                let err = jsonrpc_error(
-                    Value::Null,
-                    -32600,
-                    &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
-                );
-                writeln!(writer, "{err}")?;
-                writer.flush()?;
-                continue;
-            }
-
-            let line = match core::str::from_utf8(&buf[..content_len]) {
-                Ok(s) => s,
-                Err(_) => {
-                    let err = jsonrpc_error(Value::Null, -32700, "invalid UTF-8 in JSON-RPC frame");
-                    writeln!(writer, "{err}")?;
-                    writer.flush()?;
-                    continue;
-                }
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = self.handle_line(line) {
-                writeln!(writer, "{reply}")?;
-                writer.flush()?;
-            }
-        }
-        Ok(())
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, writer: W) -> io::Result<()> {
+        serve_jsonl_stdio(reader, writer, |line| self.handle_line(line))
     }
 
     /// Handle a single JSON-RPC 2.0 / MCP request line. Returns `None` for notifications.
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
-        if line.len() > MAX_FRAME_BYTES {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
-            ));
-        }
-        let value: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(err) => {
-                return Some(jsonrpc_error(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {err}"),
-                ));
-            }
+        let (id, method, params) = match parse_rpc_frame(line) {
+            RpcFrame::Request(id, method, params) => (id, method, params),
+            RpcFrame::Reply(reply) => return Some(reply),
+            RpcFrame::Ignore => return None,
         };
-        let Some(obj) = value.as_object() else {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "JSON-RPC request must be an object",
-            ));
-        };
-        let has_id = obj.contains_key("id");
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
-        if has_id && !(id.is_number() || id.is_string() || id.is_null()) {
-            return Some(jsonrpc_error(
-                Value::Null,
-                -32600,
-                "JSON-RPC id must be a string, number, or null",
-            ));
-        }
-        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return has_id
-                .then(|| jsonrpc_error(id, -32600, "missing or invalid jsonrpc version \"2.0\""));
-        }
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return has_id.then(|| jsonrpc_error(id, -32600, "missing string method"));
-        };
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
-        // Notifications (absent `id`) never emit a reply.
-        // `notifications/initialized` acknowledges a prior `initialize` handshake and never
-        // initializes an un-handshaked session on its own.
-        if !has_id {
-            return None;
-        }
-
-        let response = match method {
+        let response = match method.as_str() {
             "initialize" => {
                 self.initialized = true;
                 Ok(json!({
@@ -631,12 +532,7 @@ impl<H: OperationHost> McpSession<H> {
         };
 
         Some(match response {
-            Ok(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            })
-            .to_string(),
+            Ok(result) => jsonrpc_result(id, result),
             Err((code, message)) => jsonrpc_error(id, code, &message),
         })
     }
@@ -668,12 +564,14 @@ impl<H: OperationHost> McpSession<H> {
     }
 
     fn handle_resource_read(&mut self, params: &Value) -> Result<Value, (i32, String)> {
-        let uri_label = params
+        let uri = params
             .as_object()
             .and_then(|o| o.get("uri"))
-            .and_then(Value::as_str)
-            .unwrap_or("<invalid>");
-        if self.charge_call(uri_label, "resources/read").is_err() {
+            .and_then(Value::as_str);
+        if self
+            .charge_call(uri.unwrap_or("<invalid>"), "resources/read")
+            .is_err()
+        {
             return Err((
                 -32002,
                 format!(
@@ -682,11 +580,7 @@ impl<H: OperationHost> McpSession<H> {
                 ),
             ));
         }
-        let Some(uri) = params
-            .as_object()
-            .and_then(|o| o.get("uri"))
-            .and_then(Value::as_str)
-        else {
+        let Some(uri) = uri else {
             return Err((-32602, "resources/read requires string `uri`".into()));
         };
         let text = match uri {
@@ -749,12 +643,14 @@ impl<H: OperationHost> McpSession<H> {
         if self.audit_log.len() == AUDIT_CAP {
             self.audit_log.pop_front();
         }
-        self.audit_log.push_back(entry.clone());
         if committed {
+            self.audit_log.push_back(entry.clone());
             if self.commit_audit_log.len() == COMMIT_AUDIT_CAP {
                 self.commit_audit_log.pop_front();
             }
             self.commit_audit_log.push_back(entry);
+        } else {
+            self.audit_log.push_back(entry);
         }
     }
 
@@ -867,8 +763,7 @@ fn validate_context_snapshot(
             ));
         }
     }
-    let bytes = serde_json::to_string(&context_payload(Some(ctx), commit_epoch))
-        .map_or(usize::MAX, |s| s.len());
+    let bytes = json_encoded_len(&context_payload(Some(ctx), commit_epoch));
     if bytes > MAX_CONTEXT_BYTES {
         return Err(ContextError::TooLarge {
             bytes,
@@ -882,18 +777,22 @@ fn route_matches_pattern(concrete: &str, pattern: &str) -> bool {
     if concrete == "/" && pattern == "/" {
         return true;
     }
-    let c_segs: Vec<&str> = concrete.trim_start_matches('/').split('/').collect();
-    let p_segs: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
-    if c_segs.len() != p_segs.len() {
-        return false;
-    }
-    c_segs.iter().zip(&p_segs).all(|(c, p)| {
-        if let Some(param) = p.strip_prefix(':') {
-            !param.is_empty() && !c.is_empty()
-        } else {
-            c == p
+    let mut c_segs = concrete.trim_start_matches('/').split('/');
+    let mut p_segs = pattern.trim_start_matches('/').split('/');
+    loop {
+        match (c_segs.next(), p_segs.next()) {
+            (None, None) => return true,
+            (Some(c), Some(p)) => {
+                if !p
+                    .strip_prefix(':')
+                    .map_or(c == p, |param| !param.is_empty() && !c.is_empty())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-    })
+    }
 }
 
 fn validate_handoff_route(
@@ -934,8 +833,128 @@ fn validate_handoff_route(
     Ok(())
 }
 
+pub(crate) enum RpcFrame {
+    Request(Value, String, Value),
+    Reply(String),
+    Ignore,
+}
+
+pub(crate) fn parse_rpc_frame(line: &str) -> RpcFrame {
+    if line.len() > MAX_FRAME_BYTES {
+        return RpcFrame::Reply(jsonrpc_error(
+            Value::Null,
+            -32600,
+            &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
+        ));
+    }
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            return RpcFrame::Reply(jsonrpc_error(
+                Value::Null,
+                -32700,
+                &format!("parse error: {err}"),
+            ));
+        }
+    };
+    let Value::Object(mut obj) = value else {
+        return RpcFrame::Reply(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "JSON-RPC request must be an object",
+        ));
+    };
+    let id_opt = obj.remove("id");
+    let has_id = id_opt.is_some();
+    let id = id_opt.unwrap_or(Value::Null);
+    if has_id && !(id.is_number() || id.is_string() || id.is_null()) {
+        return RpcFrame::Reply(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "JSON-RPC id must be a string, number, or null",
+        ));
+    }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return if has_id {
+            RpcFrame::Reply(jsonrpc_error(
+                id,
+                -32600,
+                "missing or invalid jsonrpc version \"2.0\"",
+            ))
+        } else {
+            RpcFrame::Ignore
+        };
+    }
+    let Some(Value::String(method)) = obj.remove("method") else {
+        return if has_id {
+            RpcFrame::Reply(jsonrpc_error(id, -32600, "missing string method"))
+        } else {
+            RpcFrame::Ignore
+        };
+    };
+    if !has_id {
+        return RpcFrame::Ignore;
+    }
+    let params = obj.remove("params").unwrap_or(Value::Null);
+    RpcFrame::Request(id, method, params)
+}
+
+pub(crate) fn serve_jsonl_stdio<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    mut handle: impl FnMut(&str) -> Option<String>,
+) -> io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_FRAME_BYTES + 2) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let ended = buf.last() == Some(&b'\n');
+        let len = if ended {
+            let mut n = buf.len() - 1;
+            if n > 0 && buf[n - 1] == b'\r' {
+                n -= 1;
+            }
+            n
+        } else {
+            buf.len()
+        };
+        if len > MAX_FRAME_BYTES {
+            if !ended {
+                drain_to_newline(&mut reader)?;
+            }
+            let err = jsonrpc_error(
+                Value::Null,
+                -32600,
+                &format!("frame exceeds {MAX_FRAME_BYTES} byte limit"),
+            );
+            writeln!(writer, "{err}")?;
+            writer.flush()?;
+            continue;
+        }
+        let Ok(line) = core::str::from_utf8(&buf[..len]) else {
+            let err = jsonrpc_error(Value::Null, -32700, "invalid UTF-8 in JSON-RPC frame");
+            writeln!(writer, "{err}")?;
+            writer.flush()?;
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle(line) {
+            writeln!(writer, "{reply}")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn drain_to_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
-    let mut chunk = [0u8; 4096];
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
@@ -945,29 +964,65 @@ pub(crate) fn drain_to_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
             reader.consume(pos + 1);
             return Ok(());
         }
-        let n = available.len().min(chunk.len());
-        chunk[..n].copy_from_slice(&available[..n]);
+        let n = available.len();
         reader.consume(n);
     }
 }
 
+pub(crate) fn push_json_item_len(acc: usize, empty: bool, len: usize) -> usize {
+    if empty {
+        len
+    } else {
+        acc.saturating_add(1).saturating_add(len)
+    }
+}
+
+pub(crate) fn json_encoded_len<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Count(0);
+    serde_json::to_writer(&mut out, value).map_or(usize::MAX, |()| out.0)
+}
+
 pub(crate) fn jsonrpc_result(id: Value, result: Value) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
+    #[derive(Serialize)]
+    struct Reply {
+        id: Value,
+        jsonrpc: &'static str,
+        result: Value,
+    }
+    serde_json::to_string(&Reply {
+        id,
+        jsonrpc: "2.0",
+        result,
     })
-    .to_string()
+    .expect("JSON-RPC replies contain only JSON values")
 }
 
 pub(crate) fn jsonrpc_error(id: Value, code: i32, message: &str) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message
-        }
+    #[derive(Serialize)]
+    struct ErrBody<'a> {
+        code: i32,
+        message: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        error: ErrBody<'a>,
+        id: Value,
+        jsonrpc: &'static str,
+    }
+    serde_json::to_string(&Reply {
+        error: ErrBody { code, message },
+        id,
+        jsonrpc: "2.0",
     })
-    .to_string()
+    .expect("JSON-RPC replies contain only JSON values")
 }

@@ -10,7 +10,7 @@ func configureMacButtonSymbol(
   let cell = view.cell
   // A symbol can change or disappear independently of the title and bezel.
   let hadImage = cell.image != nil
-  if id != nil || hadImage { view.needsDisplay = true }
+  if id != nil || hadImage { view.invalidateDisplay() }
   guard let id, let node = snapshot.node(id) else {
     cell.image = nil
     cell.imagePosition = .noImage
@@ -19,12 +19,7 @@ func configureMacButtonSymbol(
     return
   }
   let row: ExactSceneImageSource? = snapshot.row(id, .imagesource)
-  let source =
-    row?.kind != 2
-    ? ""
-    : stringBytes {
-      exact_snapshot_side_text(snapshot.raw, SceneTable.imagesource.rawValue, UInt64(id), $0)
-    }
+  let source = row?.kind == 2 ? snapshot.sideText(id, .imagesource) : ""
   var config = NSImage.SymbolConfiguration(
     pointSize: CGFloat(snapshot.font(id) ?? Float(NSFont.systemFontSize)),
     weight: macSymbolWeight(snapshot, id))
@@ -87,12 +82,19 @@ func macWindowImages(_ host: SessionView) -> MacWindowImages {
   return images
 }
 
+@MainActor func trimMacImageCaches(_ host: SessionView) {
+  (host.imageLoaderStorage as? MacWindowImages)?.trimForIdle()
+}
+
 final class MacWindowImages {
   let loader = MacImageLoader()
   private var pendingSizes: [UInt32: (ExactSceneNaturalImageSize, String)] = [:]
 
-  var hasPendingLoads: Bool {
-    loader.hasPendingLoads || !pendingSizes.isEmpty
+  var hasPendingLoads: Bool { loader.hasPendingLoads || !pendingSizes.isEmpty }
+
+  @MainActor func trimForIdle() {
+    compactMacDict(&pendingSizes, floor: 32)
+    loader.trimForIdle()
   }
 
   private var captionPending = false

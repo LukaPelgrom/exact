@@ -16,6 +16,32 @@ pub const ROUTE_TAB_VAR: &str = "@t";
 /// (`LLP 1212.001` D2).
 pub const ROUTE_HOLD_SLOT: &str = "@route_hold";
 
+/// Routes for which lowering supplies the root and visit navigation keys.
+pub fn declared_router(file: &File) -> Option<&RoutesDecl> {
+    let routes = file.routes.as_ref()?;
+    let declared = routes
+        .fields
+        .iter()
+        .any(|f| f.name == "shell" || (f.name == "back" && matches!(f.value, Expr::Str(..))))
+        || routes.rows.iter().any(|row| {
+            row.component.is_some()
+                || row.presentation.is_some()
+                || row.fields.iter().any(|f| f.name == "scroll")
+        });
+    declared.then_some(routes)
+}
+
+/// A stack walk over the router or one of its tabs.
+pub fn is_stack_list(list: &Expr, slot: &str) -> bool {
+    match list {
+        Expr::Call(f, args, _) => {
+            f == "stack" && matches!(args.as_slice(), [Expr::Ident(name, _)] if name == slot)
+        }
+        Expr::Member(_, field, _) => field == "stack",
+        _ => false,
+    }
+}
+
 /// Collect every identifier referenced by `expr` (excluding shadowed arrow/match/let bindings).
 pub fn collect_expr_idents(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
     match expr {
@@ -807,16 +833,58 @@ pub(crate) fn normalize_stack_splits(file: &mut File) {
     else {
         return;
     };
-    if tag != "main"
-        || !attrs.iter().any(|a| a.name == "navigationBack")
-        || !attrs.iter().any(|a| a.name == "navigationKey")
-    {
+    if !attrs.iter().any(|a| a.name == "navigationKey") {
         return;
     }
-    for node in children {
+    let allow_split = tag == "main" && attrs.iter().any(|a| a.name == "navigationBack");
+    normalize_stacks(routes, children, None, allow_split);
+    if routes.rows.iter().any(|r| r.tab) {
+        normalize_tab_panels(routes, children, None);
+    }
+}
+
+// Only a tab from this router can supply a panel's stack. Stop at a
+// keyed screen so its local tabs cannot declare a route presentation.
+fn normalize_tab_panels(routes: &mut RoutesDecl, nodes: &mut [Node], tab: Option<&str>) {
+    for node in nodes {
+        match node {
+            Node::Each {
+                var, list, body, ..
+            } if member_of(list, &routes.slot, "tabs") => {
+                normalize_tab_panels(routes, body, Some(var));
+            }
+            Node::Element { attrs, .. } if attrs.iter().any(|a| a.name == "navigationKey") => {}
+            Node::Element {
+                attrs, children, ..
+            } if tab.is_some()
+                && attrs.iter().any(|a| {
+                    a.name == "role" && matches!(&a.value, Expr::Str(s, _) if s == "tabpanel")
+                }) =>
+            {
+                normalize_stacks(routes, children, tab, false)
+            }
+            Node::Use { .. } => {}
+            _ => {
+                for (children, binds) in node.scoped_child_lists_mut() {
+                    if !binds.contains(&routes.slot) && !tab.is_some_and(|t| binds.contains(t)) {
+                        normalize_tab_panels(routes, children, tab);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_stacks(
+    routes: &mut RoutesDecl,
+    nodes: &mut [Node],
+    tab: Option<&str>,
+    allow_split: bool,
+) {
+    for node in nodes {
         let Node::Each {
             var,
-            list: Expr::Call(op, args, _),
+            list,
             key,
             body,
             ..
@@ -824,26 +892,44 @@ pub(crate) fn normalize_stack_splits(file: &mut File) {
         else {
             continue;
         };
-        if op != "stack"
-            || !matches!(args.as_slice(), [Expr::Ident(name, _)] if name == &routes.slot)
-            || !visit_id(key, var)
-        {
-            continue;
+        let stack = match tab {
+            Some(tab) => member_of(list, tab, "stack"),
+            None => matches!(list, Expr::Call(..)) && is_stack_list(list, &routes.slot),
+        };
+        if stack && member_of(key, var, "id") {
+            normalize_arms(routes, var, body, allow_split);
         }
-        for arm in body {
-            let Node::When { cond, then, .. } = arm else {
-                continue;
+    }
+}
+
+fn normalize_arms(routes: &mut RoutesDecl, var: &str, body: &mut [Node], allow_split: bool) {
+    for arm in body {
+        let mut branch = Some(arm);
+        while let Some(Node::When {
+            cond,
+            then,
+            otherwise,
+            ..
+        }) = branch
+        {
+            // Each `elif` is the sole node of the preceding else arm.
+            branch = match otherwise.as_mut_slice() {
+                [next] => Some(next),
+                _ => None,
             };
             let Some((name, entry)) = entry_route(cond) else {
                 continue;
             };
-            if entry != *var {
+            if entry != var {
                 continue;
             }
             let Some(route) = routes.rows.iter_mut().find(|r| r.name == name) else {
                 continue;
             };
             if route.parent.is_none() {
+                if !allow_split {
+                    continue;
+                }
                 if let [Node::Element { attrs, .. }] = then.as_mut_slice() {
                     if let Some(index) = keyed_split(attrs, var) {
                         route.split = true;
@@ -860,7 +946,7 @@ pub(crate) fn normalize_stack_splits(file: &mut File) {
                     index,
                     body,
                     ..
-                }] if local != var && index.as_ref() != Some(var) => body.as_mut_slice(),
+                }] if local != var && index.as_deref() != Some(var) => body.as_mut_slice(),
                 nodes => nodes,
             };
             let [Node::Element { attrs, .. }] = pane else {
@@ -887,9 +973,9 @@ pub(crate) fn normalize_stack_splits(file: &mut File) {
     }
 }
 
-fn visit_id(expr: &Expr, entry: &str) -> bool {
-    matches!(expr, Expr::Member(base, field, _) if field == "id"
-        && matches!(base.as_ref(), Expr::Ident(name, _) if name == entry))
+fn member_of(expr: &Expr, object: &str, name: &str) -> bool {
+    matches!(expr, Expr::Member(base, field, _) if field == name
+        && matches!(base.as_ref(), Expr::Ident(var, _) if var == object))
 }
 
 fn keyed_split(attrs: &[Attr], entry: &str) -> Option<usize> {
@@ -910,7 +996,7 @@ fn keyed_pane(attrs: &[Attr], entry: &str) -> bool {
         .find(|a| a.name == "navigationKey")
         .is_some_and(|a| {
             matches!(&a.value, Expr::Template(parts, _)
-            if matches!(parts.as_slice(), [TemplatePart::Expr(e)] if visit_id(e, entry)))
+            if matches!(parts.as_slice(), [TemplatePart::Expr(e)] if member_of(e, entry, "id")))
         })
 }
 

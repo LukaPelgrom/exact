@@ -71,12 +71,20 @@ impl Lowerer<'_> {
         // `class=` expands its style's rows first; the node's own
         // attribute of the same name replaces the style's (LLP 1017 P6).
         // @ref LLP 1084 D7 — a grouped list's sheet, under its classes.
-        let button_context = grouped::button_context(attrs);
-        let separated = grouped::row_separator(attrs);
-        let acting = grouped::actions::said(attrs);
-        let shadow_part = grouped::shadow::part(attrs);
-        let (mut sheet, unmarked) = grouped::split(attrs);
-        sheet.retain(|a| grouped::shadow::part(std::slice::from_ref(a)).is_none());
+        let (mut button_context, mut separated, mut acting, mut shadow_part) =
+            (None, false, None, None);
+        let (mut sheet, mut unmarked) = (Vec::new(), None);
+        if attrs
+            .iter()
+            .any(|a| a.name.starts_with(grouped::MARK) || a.name.starts_with('$'))
+        {
+            button_context = grouped::button_context(attrs);
+            separated = grouped::row_separator(attrs);
+            acting = grouped::actions::said(attrs);
+            shadow_part = grouped::shadow::part(attrs);
+            (sheet, unmarked) = grouped::split(attrs);
+            sheet.retain(|a| grouped::shadow::part(std::slice::from_ref(a)).is_none());
+        }
         let attrs = unmarked.as_ref().unwrap_or(attrs);
         // A `delete=` no list row expanded does nothing (`lower-delete-row`).
         let kept = swipe_rows::stray(attrs);
@@ -89,29 +97,33 @@ impl Lowerer<'_> {
             Some((declared, rest)) => (declared.as_slice(), rest),
             None => (&[][..], attrs),
         };
-        // A class choice's side that sets no row leaves it as the node has
-        // it unwritten: its tag's fixed rows, then a link's colour.
-        let unwritten: Vec<(exact_kernel_style::StyleId, Expr)> = t
-            .fixed_styles
-            .iter()
-            .map(|(id, v)| (*id, Expr::Str(v.to_string(), *span)))
-            .chain(
-                self.link_colour(tag, parent_tag, attrs, children)
-                    .map(|e| (exact_kernel_style::StyleId::TextColor, e)),
-            )
-            .collect();
         let styles = |name: &str| self.styles.get(name).map(Vec::as_slice);
         let primary = tag == "scroll" && self.nav_place.primary_scroll(attrs);
         let cover = (tag == "list" || primary) && grouped::may_cover_viewport(&self.root.view);
         let mut class_choices = std::collections::BTreeMap::new();
-        let (class_label, mut expanded) = crate::class::rows_mapped(
-            attrs,
-            &styles,
-            &unwritten,
-            cover.then_some((&*self, tag.as_str())),
-            self.sites.is_some().then_some(&mut class_choices),
-        )?
-        .unzip();
+        let (class_label, mut expanded) = if attrs.iter().any(|a| a.name == "class") {
+            // A class choice's side that sets no row leaves it as the node has
+            // it unwritten: its tag's fixed rows, then a link's colour.
+            let unwritten: Vec<(exact_kernel_style::StyleId, Expr)> = t
+                .fixed_styles
+                .iter()
+                .map(|(id, v)| (*id, Expr::Str(v.to_string(), *span)))
+                .chain(
+                    self.link_colour(tag, parent_tag, attrs, children)
+                        .map(|e| (exact_kernel_style::StyleId::TextColor, e)),
+                )
+                .collect();
+            crate::class::rows_mapped(
+                attrs,
+                &styles,
+                &unwritten,
+                cover.then_some((&*self, tag.as_str())),
+                self.sites.is_some().then_some(&mut class_choices),
+            )?
+            .unzip()
+        } else {
+            (None, None)
+        };
         if primary && cover {
             sheet.extend(crate::class::scroll_sheet(
                 attrs,
@@ -125,12 +137,17 @@ impl Lowerer<'_> {
         // The class's rows by their places: a rewrite below (an animation's
         // longhands composed, a grouped list's rows inserted) moves rows
         // across `class_len`, never their spans (LLP 1122 D6's address).
-        let class_spans: std::collections::BTreeSet<contract_syntax::Span> = expanded
-            .iter()
-            .flatten()
-            .filter(|a| a.written)
-            .map(|a| a.span)
-            .collect();
+        let class_spans: std::collections::BTreeSet<contract_syntax::Span> = if self.sites.is_some()
+        {
+            expanded
+                .iter()
+                .flatten()
+                .filter(|a| a.written)
+                .map(|a| a.span)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         if capture_omissions && !self.omitted_styles.is_empty() {
             if let Some(Expr::Ident(name, _)) =
                 attrs.iter().find(|a| a.name == "class").map(|a| &a.value)
@@ -173,15 +190,18 @@ impl Lowerer<'_> {
         // @ref LLP 1084 D7 — the platform's separator under a grouped row; a
         // native button row is the platform's control, under none.
         let separated = separated && !native_button;
-        let class_len = expanded.as_ref().map_or(0, Vec::len) + sheet.len();
+        let sheet_len = sheet.len();
+        let class_len = expanded.as_ref().map_or(0, Vec::len) + sheet_len;
         let expanded = match &mut expanded {
             Some(rows) => {
-                rows.splice(0..0, sheet.iter().cloned());
+                rows.splice(0..0, sheet);
                 rows.extend(attrs.iter().filter(|a| a.name != "class").cloned());
                 rows.as_slice()
             }
             None if !sheet.is_empty() => {
-                expanded = Some([sheet.clone(), attrs.to_vec()].concat());
+                sheet.reserve(attrs.len());
+                sheet.extend(attrs.iter().cloned());
+                expanded = Some(sheet);
                 expanded.as_deref().expect("just set")
             }
             None => attrs.as_slice(),
@@ -190,7 +210,7 @@ impl Lowerer<'_> {
         let inked = crate::symbols::symbol_ink(
             tag,
             positional,
-            &expanded[sheet.len()..],
+            &expanded[sheet_len..],
             face,
             !self.fns.contains_key("startsWith")
                 && !contract_types::records::is_record_call("startsWith", &self.types.shapes),
@@ -200,15 +220,20 @@ impl Lowerer<'_> {
             self.styles.get(name).map(Vec::as_slice)
         });
         let inherited_ws = self.with_style_defaults(tag, parent_tag, expanded);
-        let added: Vec<Attr> = inked
-            .into_iter()
-            .chain(painted_group)
-            .chain(surfaced)
-            .chain(inherited_ws)
-            .collect();
-        let expanded = match added.is_empty() {
-            false => std::borrow::Cow::Owned([expanded, &added].concat()),
-            true => std::borrow::Cow::Borrowed(expanded),
+        let extra_len = inked.len()
+            + usize::from(painted_group.is_some())
+            + usize::from(surfaced.is_some())
+            + inherited_ws.len();
+        let expanded = if extra_len == 0 {
+            std::borrow::Cow::Borrowed(expanded)
+        } else {
+            let mut merged = Vec::with_capacity(expanded.len() + extra_len);
+            merged.extend_from_slice(expanded);
+            merged.extend(inked);
+            merged.extend(painted_group);
+            merged.extend(surfaced);
+            merged.extend(inherited_ws);
+            std::borrow::Cow::Owned(merged)
         };
         let expanded = &*expanded;
         decorations::check_field(tag, expanded)?;
@@ -296,11 +321,10 @@ impl Lowerer<'_> {
                 );
             }
         }
+        let in_text = matches!(parent_tag, Some("text" | "p" | "strong" | "em" | "time"));
         // @ref LLP 1034 §8 — an inline run paints in its paragraph's
         // scheme: no host gives a run an appearance of its own.
-        if matches!(tag.as_str(), "text" | "strong" | "em" | "time")
-            && matches!(parent_tag, Some("text" | "p" | "strong" | "em" | "time"))
-        {
+        if in_text && matches!(tag.as_str(), "text" | "strong" | "em" | "time") {
             if let Some(a) = expanded.iter().find(|a| a.name == "color-scheme") {
                 return Err(LowerError {
                             id: "lower-attr-tag",
@@ -327,6 +351,7 @@ impl Lowerer<'_> {
         // type is a text field, `checkbox` a form control.
         let canonical_type = controls::canonical_type_attrs(tag, expanded);
         let expanded = canonical_type.as_deref().unwrap_or(expanded);
+        controls::check_rel_and_tab_role(tag, in_text, expanded)?;
         let control = controls::control(tag, expanded, button.as_ref().is_some_and(|b| b.native))?;
         let t = control.map_or(t.clone(), |kind| controls::tag(kind, t.clone()));
         let face = (control == Some("button"))
@@ -349,15 +374,14 @@ impl Lowerer<'_> {
         let expanded = numeric.as_deref().unwrap_or(expanded);
         // @ref LLP 1084 D1, D3 — a grouped list's sheet, before its
         // author's rows, and its sections' shape.
-        let grouped = grouped::style(tag, expanded)?;
+        let grouped = grouped::sheet(tag, expanded)?;
         let listed;
         let mut sections = None;
         let (expanded, children) = match grouped {
-            Some(style) => {
-                let defaults = grouped::list_rows(style, *span, cover, expanded);
-                listed = [defaults, expanded.to_vec()].concat();
+            Some(list) => {
+                listed = grouped::list_rows(list.style, *span, cover, expanded);
                 sections = Some(grouped::sections(
-                    style,
+                    list,
                     children,
                     grouped::ClassRows {
                         rows: &|a| self.class_rows(a),
@@ -374,13 +398,13 @@ impl Lowerer<'_> {
             None => (expanded, children),
         };
         tags::validate_list(tag, expanded, *span)?;
-        self.check_collection(tag, expanded, children, *span, scope)?;
+        let grouped_list = grouped.is_some();
+        self.check_collection(tag, expanded, children, *span, scope, grouped_list)?;
         if let Some(origin) = &mut self.origin {
             origin.list_pitch(expanded, children);
         }
         // @ref LLP 1115.000 D16 — whether this list's rows are cells.
-        let cells = cells::rows(tag, expanded, children, grouped.is_some());
-        let grouped_list = grouped.is_some();
+        let cells = cells::rows(tag, expanded, children, grouped_list);
         // A cell's row is no state part's target (LLP 1121 D8).
         // @ref LLP 1116.020 D1 — a cell's `delete=`, its swipe.
         let swiped = cells.then(|| swipe_rows::cells(children)).flatten();
@@ -417,7 +441,7 @@ impl Lowerer<'_> {
             in_svg,
             *span,
             self.host_transforms.contains(&(*span, *instance)),
-            !self.may_hold_absolute(children),
+            || !self.may_hold_absolute(children),
         )?;
         let expanded = relative.as_deref().unwrap_or(expanded);
         let first = parent_tag.is_none() && arm.is_none() && order == 0;
@@ -481,30 +505,13 @@ impl Lowerer<'_> {
         } else {
             None
         };
-        // What the node takes unwritten, a state's base where its author
-        // writes none: its tag's fixed rows (an `hr`'s separator colour),
-        // then a link's colour, which is pushed after them.
-        let mut implied: Vec<(&str, Expr)> = t
-            .fixed_styles
+        let has_state_part = expanded
             .iter()
-            .filter_map(|(id, v)| {
-                Some((
-                    crate::states::row_name(*id)?,
-                    Expr::Str(v.to_string(), *span),
-                ))
-            })
-            .collect();
-        implied.extend(
-            self.link_colour(tag, parent_tag, expanded, children)
-                .map(|e| ("color", e)),
-        );
-        // A run inside a paragraph has no box of its own on every host: its hover, focus and
-        // press are its paragraph's; press rows paint no individual run on Apple or
-        // Linux either. (A run is a text node under a text node, as the kernel
-        // has it: under `text`, `time` or `option` alike.)
-        if parent_tag
-            .and_then(tags::tag)
-            .is_some_and(|p| p.node_type == NodeType::Text)
+            .any(|a| contract_syntax::state::state_of(&a.name).is_some());
+        if has_state_part
+            && parent_tag
+                .and_then(tags::tag)
+                .is_some_and(|p| p.node_type == NodeType::Text)
             && t.node_type == NodeType::Text
         {
             let host = |a: &&Attr| {
@@ -530,20 +537,39 @@ impl Lowerer<'_> {
                 a.span,
             );
         }
-        let states = self.fold_states(
-            expanded,
-            target,
-            &implied,
-            class_len,
-            scope,
-            locals,
-            &class_choices,
-        )?;
+        let states = if has_state_part {
+            let mut implied: Vec<(&str, Expr)> = t
+                .fixed_styles
+                .iter()
+                .filter_map(|(id, v)| {
+                    Some((
+                        crate::states::row_name(*id)?,
+                        Expr::Str(v.to_string(), *span),
+                    ))
+                })
+                .collect();
+            implied.extend(
+                self.link_colour(tag, parent_tag, expanded, children)
+                    .map(|e| ("color", e)),
+            );
+            self.fold_states(
+                expanded,
+                target,
+                &implied,
+                class_len,
+                scope,
+                locals,
+                &class_choices,
+            )?
+        } else {
+            None
+        };
         let expanded = states.as_ref().map_or(expanded, |s| s.attrs.as_slice());
         if let Some(error) = crate::lint::inset_conflict(expanded) {
             return Err(error);
         }
-        let mut bindings: Vec<BindingsRow> = Vec::new();
+        let mut bindings: Vec<BindingsRow> =
+            Vec::with_capacity(t.fixed_styles.len() + t.fixed_props.len() + expanded.len());
         let mut handlers: Vec<(EventKind, exact_plan::ActionsId, Vec<Code>)> = Vec::new();
         let mut surface: Option<exact_plan::SurfacesId> = None;
         for (style, value) in t.fixed_styles {
@@ -683,16 +709,18 @@ impl Lowerer<'_> {
         // the authored list: `expanded` is rewritten above (an
         // animation shorthand and its longhands compose), so a
         // position in it does not say whose an attribute is.
-        let own: Vec<&Attr> = attrs.iter().filter(|a| a.name != "class").collect();
-        let refused: Vec<&str> = own
-            .iter()
-            .filter(|a| native::refused(&self.cx, tag, a).is_some())
-            .map(|a| a.name.as_str())
-            .collect();
-        for a in &own {
-            self.errors.extend(native::refused(&self.cx, tag, a));
+        let is_module = native::is_module_tag(tag);
+        let mut refused: Vec<&str> = Vec::new();
+        if is_module {
+            for a in attrs.iter().filter(|a| a.name != "class") {
+                if let Some(err) = native::refused(&self.cx, tag, a) {
+                    refused.push(a.name.as_str());
+                    self.errors.push(err);
+                }
+            }
         }
         let flex = tags::flex_container(tag, expanded);
+        let payload_control = contract_syntax::payload_control(tag, attrs);
         self.element_children = !children.is_empty();
         let mut row_choices = std::collections::BTreeMap::new();
         for (index, a) in expanded.iter().enumerate() {
@@ -701,7 +729,7 @@ impl Lowerer<'_> {
                 self.errors.push(e);
                 continue;
             }
-            if native::leftover(tag, a)
+            if (is_module && native::leftover(tag, a))
                 || refused.contains(&a.name.as_str())
                 || a.name == "gesture"
                 || dataset::paint_part(&a.name)
@@ -715,7 +743,7 @@ impl Lowerer<'_> {
             }
             if let Err(e) = self.attr(
                 tag,
-                contract_syntax::payload_control(tag, attrs),
+                payload_control,
                 a,
                 scope,
                 locals,
@@ -755,10 +783,10 @@ impl Lowerer<'_> {
                 // compiler wrote goes by position as before.
                 let positioned = class
                     && (folded == Some(true)
-                        || folded.is_none() && index >= sheet.len() && index < class_len);
+                        || folded.is_none() && index >= sheet_len && index < class_len);
                 let (in_class, sheet_row) = match a.written {
                     true => (class && class_spans.contains(&a.span), false),
-                    false => (positioned, folded.is_none() && index < sheet.len()),
+                    false => (positioned, folded.is_none() && index < sheet_len),
                 };
                 let written = (a.written && folded.is_none()).then(|| crate::Written {
                     span: a.span,
@@ -1105,38 +1133,11 @@ impl Lowerer<'_> {
         self.data_row(tag, expanded, scope, locals, &mut bindings, &mut origins);
         // Two bindings for one row — a style's and the node's own, a
         // tag's fixed row and an attribute — the last one wins.
-        let mut competing = std::collections::BTreeSet::new();
-        if bindings.len() > 1 {
-            let mut seen: BTreeMap<(u8, u16), usize> = BTreeMap::new();
-            let mut unique = 0;
-            for index in 0..bindings.len() {
-                let b = &bindings[index];
-                let target = match seen.get(&(b.kind as u8, b.id)) {
-                    Some(&i) => {
-                        if self.authored_choices.is_some() && b.kind == BindingKind::Style {
-                            competing.insert(b.id);
-                        }
-                        i
-                    }
-                    None => {
-                        seen.insert((b.kind as u8, b.id), unique);
-                        unique += 1;
-                        unique - 1
-                    }
-                };
-                // Targets are in the consumed prefix: unread rows stay intact.
-                if target != index {
-                    bindings.swap(target, index);
-                    if let Some(origins) = &mut origins {
-                        origins.swap(target, index);
-                    }
-                }
-            }
-            bindings.truncate(unique);
-            if let Some(origins) = &mut origins {
-                origins.truncate(unique);
-            }
-        }
+        let competing = crate::class::dedup_bindings(
+            &mut bindings,
+            &mut origins,
+            self.authored_choices.is_some(),
+        );
         let handler_refs: Vec<(EventKind, exact_plan::ActionsId, &[Code])> = handlers
             .iter()
             .map(|(e, a, c)| (*e, *a, c.as_slice()))
@@ -1164,7 +1165,7 @@ impl Lowerer<'_> {
                 }
             }
             // A `text` that holds runs, not a string or a `time` value.
-            let paragraph = !matches!(parent_tag, Some("text" | "p" | "strong" | "em" | "time"))
+            let paragraph = !in_text
                 && tags::paragraph(tag)
                 && positional.is_empty()
                 && !expanded.iter().any(|a| a.name == "text");

@@ -152,11 +152,25 @@ impl InlineStr {
         self.len as usize
     }
 
+    /// The raw UTF-8 bytes without re-running UTF-8 validation.
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// Branchless FxHash over the canonical zero-padded inline storage.
+    #[inline]
+    pub(crate) fn hash(&self) -> u64 {
+        use crate::value::mix;
+        let lo = u64::from_le_bytes(self.bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(self.bytes[Self::CAP - 8..].try_into().unwrap());
+        mix(mix(u64::from(self.len), lo), hi)
+    }
+
     /// The text.
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len as usize])
-            .expect("inline text is UTF-8 by construction")
+        core::str::from_utf8(self.as_bytes()).expect("inline text is UTF-8 by construction")
     }
 }
 
@@ -228,8 +242,21 @@ impl Borrow<[Value]> for Items {
 }
 
 impl Default for Items {
+    #[inline]
     fn default() -> Items {
-        Items::from(Vec::new())
+        #[cfg(not(exact_core_no_std))]
+        {
+            std::thread_local! {
+                static EMPTY: Items = Items::from(Vec::new());
+            }
+            EMPTY
+                .try_with(Items::clone)
+                .unwrap_or_else(|_| Items::from(Vec::new()))
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            Items::from(Vec::new())
+        }
     }
 }
 
@@ -340,5 +367,41 @@ mod tests {
         check::<9>();
         check::<64>();
         check::<1024>();
+    }
+
+    #[test]
+    fn default_items_share_empty_storage_and_inline_hash_distinguishes_lengths() {
+        let a = Items::default();
+        let b = Items::default();
+        assert!(a.is_empty() && b.is_empty());
+        assert_eq!(a, b);
+        #[cfg(not(exact_core_no_std))]
+        assert!(Items::ptr_eq(&a, &b));
+
+        // Trailing NULs occupy the same bytes as inline padding.
+        let samples = [
+            "",
+            "\0",
+            "\0\0",
+            "a",
+            "a\0",
+            "12345678901234",
+            "12345678901235",
+        ];
+        for (i, s) in samples.iter().enumerate() {
+            let v1 = Value::str(s);
+            let v2 = Value::str(s);
+            assert_eq!(v1.str_identity(), v2.str_identity());
+            assert_eq!(v1.str_identity().unwrap() & 1, 1);
+            for (j, t) in samples.iter().enumerate() {
+                if i != j {
+                    assert_ne!(
+                        v1.str_identity(),
+                        Value::str(t).str_identity(),
+                        "{s:?} vs {t:?}"
+                    );
+                }
+            }
+        }
     }
 }

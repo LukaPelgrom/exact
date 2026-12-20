@@ -20,6 +20,44 @@ fn delivery_startup_publications() {
     let shell = "      text `${range(marks).length}` testId=\"marked\"";
     let loaded = "resource loaded = inventory() when atCatalogue";
     let other = "      link href=\"/other\" testId=\"away\":";
+    let icon = "symbol:icon|data-exact-route-requests|0 0 24 24|M0 0H1V1Z|";
+    let caption = r#"text "Mark""#;
+    let row = edit(source, &[(caption, r#"text "$symbolRow(""#)]);
+    let state = edit(
+        &row,
+        &[(
+            component,
+            &format!("{component}  state sample = \"{icon}\"\n"),
+        )],
+    );
+    let failure = edit(
+        source,
+        &[
+            (
+                component,
+                &format!("{component}  state sample = \"{icon}\"\n"),
+            ),
+            (
+                shell,
+                &format!(
+                    r#"{shell}
+      text(match failure(loaded) {{ case some(f) => `${{f.code}}|${{f.reason}}`, case none => "$symbolRow(" }}, testId="why")"#
+                ),
+            ),
+        ],
+    );
+    let test_id = edit(
+        &row,
+        &[(r#"testId="marker-0""#, &format!(r#"testId="{icon}""#))],
+    );
+    let comparison = edit(
+        &row,
+        &[(
+            r#"text "Other pane""#,
+            &format!(r#"text (route.name == "{icon}" ? "Matched" : "Other pane")"#),
+        )],
+    );
+    let visible = edit(source, &[(caption, r#"text "data-exact-route-requests""#)]);
     let keyed = edit(source, &[
         (component, concat!(
             "source supplement(id: string) -> Catalogue:\n",
@@ -245,6 +283,11 @@ fn delivery_startup_publications() {
         ), count))])
     };
     for (name, source) in [
+        ("marker-state", state),
+        ("marker-id", test_id),
+        ("marker-failure", failure),
+        ("marker-comparison", comparison),
+        ("marker-caption", visible),
         ("keyed", keyed),
         ("pending", pending),
         ("gate", gate),
@@ -423,10 +466,102 @@ fn delivery_outlet_publications() {
 
 #[test]
 fn delivery_covered_publications() {
-    delivery_variant(
-        include_str!("fixtures/delivery-covered.contract"),
-        "EXACT_DELIVERY_COVERED_OUTPUT",
+    let source = include_str!("fixtures/delivery-covered.contract");
+    delivery_variant(source, "EXACT_DELIVERY_COVERED_OUTPUT");
+    let refresh = edit(
+        source,
+        &[
+            ("read(\"home\") as", "read(\"home\") when askedA as"),
+            ("  view:", "  action reload:\n    refresh a\n  view:"),
+            (
+                "      button press=previous",
+                concat!(
+                    "      button press=reload testId=\"reload\":\n        text \"Reload\"\n",
+                    "      button press=previous",
+                ),
+            ),
+        ],
     );
+    delivery_variant(&refresh, "EXACT_DELIVERY_REFRESH_OUTPUT");
+    let timed = edit(
+        source,
+        &[
+            (
+                "component App:",
+                concat!(
+                    "source detail(key: string) -> Reply:\n",
+                    "  url \"https://delivery.example/reply/item-{key}\"\n\ncomponent App:",
+                ),
+            ),
+            ("read(\"a\") when", "detail(\"a\") when"),
+            ("read(\"home\") as", "read(\"home\") when pending(a) as"),
+            (
+                "  view:",
+                concat!(
+                    "  action reload:\n    refresh a\n",
+                    "  task refreshDetail when askedA:\n    after(300, reload)\n  view:",
+                ),
+            ),
+        ],
+    );
+    delivery_variant(&timed, "EXACT_DELIVERY_TIMED_OUTPUT");
+    let viewport = edit(
+        &timed,
+        &[
+            (
+                "component App:",
+                "type Window = { width: number }\ncomponent App:",
+            ),
+            ("when pending(a)", "when waiting"),
+            (
+                "  view:",
+                concat!(
+                    "  resource viewport = exactViewport() as shape Window\n",
+                    "  derive waiting = pending(a)\n  view:",
+                ),
+            ),
+            (
+                "      button press=previous",
+                "      text `${viewport.width}` testId=\"width\"\n      button press=previous",
+            ),
+        ],
+    );
+    delivery_variant(&viewport, "EXACT_DELIVERY_VIEWPORT_OUTPUT");
+    let writes = edit(
+        &timed,
+        &[
+            (
+                "component App:",
+                concat!(
+                    "source save() -> Reply:\n",
+                    "  url \"https://delivery.example/save\"\n  method \"POST\"\n",
+                    "component App:\n  mutation saved as shape Reply\n",
+                    "  action saveDetail:\n    send saved = save()",
+                ),
+            ),
+            (
+                "      button press=previous",
+                "      button press=saveDetail:\n        text \"Save\"\n      button press=previous",
+            ),
+        ],
+    );
+    delivery_variant(&writes, "EXACT_DELIVERY_WRITES_OUTPUT");
+    let refusal = edit(
+        &timed,
+        &[
+            ("  value: string,", "  value: string,\n  bad: bool,"),
+            ("  view:", "  derive guarded = 1 / (a.bad ? 0 : 1)\n  view:"),
+            (
+                "      button press=previous",
+                concat!(
+                    "      text `${guarded}` testId=\"guarded\"\n",
+                    "      text (failed(a) ? \"Failed\" : \"OK\") testId=\"detail-state\"\n",
+                    "      button press=previous",
+                ),
+            ),
+        ],
+    );
+    delivery_variant(&refusal, "EXACT_DELIVERY_REFUSAL_OUTPUT");
 }
 
 fn delivery_variant(source: &str, output: &str) {

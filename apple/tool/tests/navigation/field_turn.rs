@@ -1,6 +1,8 @@
 use super::*;
 #[path = "field_lifetime.rs"]
 mod field_lifetime;
+#[path = "field_writer.rs"]
+mod field_writer;
 #[path = "wake_pair.rs"]
 mod wake_pair;
 #[path = "../fields/xctest.rs"]
@@ -647,7 +649,7 @@ fn field_queue_settles_editor() -> Result<()> {
                     "edit-before-clock",
                     vec![
                         json!({"press":"Arm clock"}),
-                        json!({"edit":"hello!", "wake":"now"}),
+                        json!({"edit":"hello!", "wake":"drain"}),
                         json!({"wake":"now"}),
                     ],
                     "CANCEL",
@@ -733,7 +735,6 @@ fn field_queue_settles_editor() -> Result<()> {
                     eprintln!("field-fills-label refused: 16 accepted posts targeted the label and ran no fill action");
                 }
                 let seed = match case {
-                    "a" => Some(("field-skips-bound-change", "hello", "ab")),
                     "b" => Some(("field-writes-during-selection", "Assigned", "Assigned")),
                     "d" => Some(("field-keeps-rejected", "Refused", "hello")),
                     _ => None,

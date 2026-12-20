@@ -237,6 +237,7 @@ pub struct SwarmOverlay {
     picture_view: Option<(Handle<Texture>, Handle<TextureView>)>,
     next_view_index: u32,
     painter: Option<Painter>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) readback: Option<Box<OverlayReadback>>,
     glyphs: OsGlyphEngine,
     telemetry: std::rc::Rc<std::cell::Cell<OverlayTelemetry>>,
@@ -262,6 +263,7 @@ impl SwarmOverlay {
             picture_view: None,
             next_view_index: OVERLAY_HANDLE_BASE + 128,
             painter: None,
+            #[cfg(not(target_arch = "wasm32"))]
             readback: None,
             glyphs,
             telemetry,
@@ -333,6 +335,7 @@ impl SwarmOverlay {
         format: Format,
         frame: &mut Frame,
     ) -> Result<(), Refusal> {
+        #[cfg(not(target_arch = "wasm32"))]
         if self
             .readback
             .as_deref()
@@ -355,10 +358,14 @@ impl SwarmOverlay {
         let indirect = self.uses_indirect();
         let mut charged_kib = 0;
         if let Some(painter) = &mut self.painter {
+            #[cfg(not(target_arch = "wasm32"))]
+            let readback = self.readback.as_deref_mut();
+            #[cfg(target_arch = "wasm32")]
+            let readback: Option<&mut OverlayReadback> = None;
             if painter.can_encode() {
                 let list =
                     Self::build_painter_list(&mut self.glyphs, indirect, &arena, visible, pixels);
-                if let Some(readback) = &mut self.readback {
+                if let Some(readback) = readback {
                     readback
                         .begin(picture, picture_view, pixels, &list, &mut self.glyphs)
                         .map_err(Refusal)?;
@@ -376,7 +383,7 @@ impl SwarmOverlay {
                         .encode_step(generation, &mut replay, frame)
                         .map_err(|e| Refusal(format!("vector-swarm painter encode failed: {e}")))?;
                 }
-            } else if self.readback.is_some() {
+            } else if readback.is_some() {
                 return Err(Refusal("painter unavailable".into()));
             }
             charged_kib = (painter.charged_bytes() / 1024) as u32;

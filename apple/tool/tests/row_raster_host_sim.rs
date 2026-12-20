@@ -1,14 +1,14 @@
 #![cfg(target_os = "macos")]
 
 //! Automated end-to-end iOS Simulator test for `LLP 1238.000` (`RowRasterHost.swift`,
-//! `RowRasterShelf.swift`, `RowRasterPainter.swift`, `SessionView`, and `Accessibility.swift`):
+//! `RowRasterShelf.swift`, `RowRasterPainter.swift`, `SessionView`, and the flat accessibility list):
 //! compiles the real Apple Swift session + row-raster sources against an in-memory `Session.h`
 //! C fixture and verifies on iOS Simulator:
 //! 1. Fail-closed eligibility (`1238.000/fail-closed-eligibility`): static `.box`+`.text` and
 //!    pressable-card rows admit; `editable`, `href` side-table, and `gesture` side-table rows
 //!    stay on native `RowRecycle` views.
 //! 2. Atomic off-main swap + non-interactive static `RasterRowHostView` + per-descendant
-//!    `Accessibility.swift` projection & object identity (`1238.000/atomic-handoff-and-a11y`).
+//!    accessibility projection & object identity (`1238.000/atomic-handoff-and-a11y`).
 //! 3. Synchronous stale-tile native restore before revision acknowledgement when a tiled row
 //!    mutates (`1238.000/presentation-epoch-and-stale-restore`).
 //! 4. Clean teardown via `SessionView.dispose()`.
@@ -20,7 +20,8 @@ use std::{
     process::Command,
 };
 
-const STUB_C: &str = r#"
+const STUB_C: &str = concat!(
+    r#"
 #include "Session.h"
 #include "Clock.h"
 #include <stdlib.h>
@@ -37,8 +38,11 @@ typedef struct {
     char text[128];
     uint32_t role;
     bool inert;
-    bool has_href;
-    bool has_gesture;
+    uint32_t side_table;
+    uint32_t paint_table;
+    ExactScenePaint paint;
+    uint32_t pattern_table;
+    ExactSceneBorderPattern pattern;
 } FakeNode;
 
 typedef struct {
@@ -114,10 +118,21 @@ void test_scene_set_node(
     }
 }
 
-void test_scene_set_side_flags(uint32_t id, bool has_href, bool has_gesture) {
+void test_scene_set_side(uint32_t id, uint32_t table) {
+    if (id < MAX_NODES) g_scene.nodes[id].side_table = table;
+}
+
+// `table` is SceneTable.paint, which is nonzero.
+void test_scene_set_paint(uint32_t id, uint32_t table, uint32_t background, uint32_t pattern_table) {
     if (id >= MAX_NODES) return;
-    g_scene.nodes[id].has_href = has_href;
-    g_scene.nodes[id].has_gesture = has_gesture;
+    FakeNode *fn = &g_scene.nodes[id];
+    fn->paint_table = table;
+    fn->paint.node = id;
+    fn->paint.background_light = background;
+    fn->paint.background_dark = background;
+    fn->pattern_table = pattern_table;
+    fn->pattern.node = id;
+    fn->pattern.styles = 1u << 27;
 }
 
 void test_scene_commit_revision(uint64_t revision, uint32_t whole, const uint32_t *touched, size_t touched_count) {
@@ -287,24 +302,29 @@ const uint32_t *exact_snapshot_children(const void *s, uint32_t id, size_t *n) {
 const void *exact_snapshot_row(const void *s, uint32_t table, uint64_t key) {
     (void)s;
     if (key >= MAX_NODES || !g_scene.nodes[key].present) return NULL;
-    // SceneTable.href == 23, SceneTable.gesture == 24 in scene/tables/scene.json.
-    if (g_scene.nodes[key].has_href && (table == 17 || table == 23)) return &g_scene.dummy_side_row;
-    if (g_scene.nodes[key].has_gesture && (table == 24 || table == 33)) return &g_scene.dummy_side_row;
+    const FakeNode *node = &g_scene.nodes[key];
+    if (!table) return NULL;
+    if (table == node->side_table) return &g_scene.dummy_side_row;
+    if (table == node->pattern_table) return &node->pattern;
+    if (table == node->paint_table) return &node->paint;
     return NULL;
+}
+static uint64_t table_bit(uint32_t table) {
+    return table ? (1ULL << (table < 63 ? table : 63)) : 0;
 }
 uint64_t exact_snapshot_node_table_mask(const void *s, uint32_t node) {
     (void)s;
     if (node >= MAX_NODES || !g_scene.nodes[node].present) return 0;
-    uint64_t mask = 0;
-    if (g_scene.nodes[node].has_href) mask |= (1ULL << 23);
-    if (g_scene.nodes[node].has_gesture) mask |= (1ULL << 24);
-    return mask;
+    const FakeNode *n = &g_scene.nodes[node];
+    return table_bit(n->side_table) | table_bit(n->pattern_table) | table_bit(n->paint_table);
 }
 bool exact_snapshot_accepts_target(const void *s, uint32_t node, uint32_t generation) {
     (void)s; (void)node; (void)generation;
     return true;
 }
-"#;
+"#,
+    include_str!("support/snapshot_grid.c")
+);
 
 const HARNESS_SWIFT: &str = r#"
 import Foundation
@@ -341,8 +361,10 @@ func test_scene_set_node(
   _ x: Float, _ y: Float, _ w: Float, _ h: Float,
   _ parent: Int64, _ role: UInt32, _ text: UnsafePointer<CChar>?
 )
-@_silgen_name("test_scene_set_side_flags")
-func test_scene_set_side_flags(_ id: UInt32, _ hasHref: Bool, _ hasGesture: Bool)
+@_silgen_name("test_scene_set_side")
+func test_scene_set_side(_ id: UInt32, _ table: UInt32)
+@_silgen_name("test_scene_set_paint")
+func test_scene_set_paint(_ id: UInt32, _ table: UInt32, _ background: UInt32, _ patternTable: UInt32)
 @_silgen_name("test_scene_commit_revision")
 func test_scene_commit_revision(
   _ revision: UInt64, _ whole: UInt32, _ touched: UnsafePointer<UInt32>?, _ count: Int
@@ -390,22 +412,8 @@ func collectRasterHostViews(in root: UIView) -> [RasterRowHostView] {
   return result
 }
 
-func flattenAccessibilityLabels(_ elements: [Any]) -> [(label: String, obj: AnyObject)] {
-  var out: [(String, AnyObject)] = []
-  func walk(_ items: [Any]) {
-    for item in items {
-      let obj = item as AnyObject
-      if let label = (item as? NSObject)?.accessibilityLabel, !label.isEmpty {
-        out.append((label, obj))
-      }
-      if let children = (item as? NSObject)?.accessibilityElements {
-        walk(children)
-      }
-    }
-  }
-  walk(elements)
-  return out
-}
+// The list contains a pressable, so select the flat presenter's caption filter.
+func hasButtonCaptions(_: Snapshot) -> Bool { true }
 
 @main
 struct RowRasterHostSimTests {
@@ -419,13 +427,16 @@ struct RowRasterHostSimTests {
     //   Row 30: disqualified editable text (31, SceneFlag.editable)
     //   Row 40: disqualified by SceneTable.href on child (41)
     //   Row 50: disqualified by SceneTable.gesture on child (51)
+    //   Row 60: eligible box painted in a literal pair + text (61)
+    //   Row 62: disqualified by the same pair marked as the accent + text (63)
     setNode(1, kind: .box, frame: CGRect(x: 0, y: 0, width: 390, height: 844), parent: -1)
     setNode(
       2, kind: .box, flags: SceneFlag.scrolls | SceneFlag.scrollChanges | SceneFlag.scrollCompletion,
       frame: CGRect(x: 0, y: 0, width: 390, height: 844), parent: 1
     )
 
-    setNode(10, kind: .box, frame: CGRect(x: 0, y: 0, width: 390, height: 72), parent: 2)
+    setNode(10, kind: .box, frame: CGRect(x: 0, y: 0, width: 390, height: 72),
+      parent: 2, role: .listitem)
     setNode(
       11, kind: .text, frame: CGRect(x: 16, y: 20, width: 358, height: 24),
       parent: 10, role: .text, text: "Static Row Title"
@@ -433,7 +444,8 @@ struct RowRasterHostSimTests {
 
     setNode(
       20, kind: .pressable, flags: SceneFlag.pressable | SceneFlag.focusable,
-      frame: CGRect(x: 0, y: 72, width: 390, height: 72), parent: 2
+      frame: CGRect(x: 0, y: 72, width: 390, height: 72), parent: 2,
+      role: .button, text: "Pressable Card"
     )
     setNode(
       21, kind: .text, frame: CGRect(x: 16, y: 92, width: 358, height: 24),
@@ -452,19 +464,32 @@ struct RowRasterHostSimTests {
       41, kind: .text, frame: CGRect(x: 16, y: 236, width: 358, height: 24),
       parent: 40, role: .text, text: "Link Row"
     )
-    // Verify raw table IDs match our C stub constants (17 = href, 33 = gesture? check via fallback).
-    test_scene_set_side_flags(41, true, false)
+    test_scene_set_side(41, SceneTable.href.rawValue)
 
     setNode(50, kind: .box, frame: CGRect(x: 0, y: 288, width: 390, height: 72), parent: 2)
     setNode(
       51, kind: .text, frame: CGRect(x: 16, y: 308, width: 358, height: 24),
       parent: 50, role: .text, text: "Swipe Row"
     )
-    test_scene_set_side_flags(51, false, true)
+    test_scene_set_side(51, SceneTable.gesture.rawValue)
+
+    setNode(60, kind: .box, frame: CGRect(x: 0, y: 360, width: 390, height: 72), parent: 2)
+    setNode(
+      61, kind: .text, frame: CGRect(x: 16, y: 380, width: 358, height: 24),
+      parent: 60, role: .text, text: "Literal Fill"
+    )
+    test_scene_set_paint(60, SceneTable.paint.rawValue, 0x0088ffff, 0)
+
+    setNode(62, kind: .box, frame: CGRect(x: 0, y: 432, width: 390, height: 72), parent: 2)
+    setNode(
+      63, kind: .text, frame: CGRect(x: 16, y: 452, width: 358, height: 24),
+      parent: 62, role: .text, text: "Accent Fill"
+    )
+    test_scene_set_paint(62, SceneTable.paint.rawValue, 0x0088ffff, SceneTable.borderpattern.rawValue)
 
     setNode(3, kind: .box, flags: SceneFlag.scrolls | SceneFlag.scrollChanges, frame: .zero, parent: 1)
     setNode(4, kind: .box, flags: SceneFlag.scrolls, frame: .zero, parent: 1)
-    let allNodes: [UInt32] = [1, 2, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 3, 4]
+    let allNodes: [UInt32] = [1, 2, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61, 62, 63, 3, 4]
     allNodes.withUnsafeBufferPointer { ptr in
       test_scene_commit_revision(1, 1, ptr.baseAddress, ptr.count)
     }
@@ -481,13 +506,21 @@ struct RowRasterHostSimTests {
     check(view.views[21] is UILabel, "row 20 text must be native before async raster finishes")
     check(view.views[31] is UILabel, "row 30 editable text must be native")
 
-    // Drain frame-commit acknowledgement + off-main worker queue + main swap callbacks.
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    func waitForTiles(_ revision: UInt64) {
+      let deadline = Date().addingTimeInterval(10)
+      while test_scene_last_ack_revision() != revision || collectRasterHostViews(in: view).count != 3 {
+        check(Date() < deadline, "waiting for three tiles and acknowledgement of revision \(revision)")
+        _ = RunLoop.main.run(mode: .default, before: deadline)
+      }
+    }
+    waitForTiles(1)
     check(test_scene_ack_calls() == 1 && test_scene_last_ack_revision() == 1, "revision 1 must ack, got calls=\(test_scene_ack_calls()) rev=\(test_scene_last_ack_revision())")
 
-    // 1. Fail-closed eligibility: rows 10 & 20 rasterized; rows 30, 40, 50 stayed native!
+    // A literal paint can rasterize. The sparse accent row requires a live view.
     let tiles = collectRasterHostViews(in: view)
-    check(tiles.count == 2, "expected exactly 2 rasterized rows (10 & 20), got \(tiles.count)")
+    check(tiles.count == 3, "expected exactly 3 rasterized rows (10, 20 & 60), got \(tiles.count)")
+    check(view.views[60] == nil && view.views[61] == nil, "literal painted row 60 must rasterize")
+    check(view.views[63] is UILabel, "accent row 62 must stay native to follow UIKit's tint")
     check(view.views[10] == nil && view.views[11] == nil, "row 10 native views must be removed after tile install")
     check(view.views[20] == nil && view.views[21] == nil, "row 20 native views must be removed after tile install")
     check(view.views[31] is UILabel, "disqualified editable row 30 MUST stay native")
@@ -505,21 +538,51 @@ struct RowRasterHostSimTests {
     check(pressableTile!.isUserInteractionEnabled, "pressable card tile must accept taps on committed hit rects")
     check(pressableTile!.point(inside: CGPoint(x: 20, y: 20), with: nil), "pressable tile must hit inside card bounds")
 
-    // 3. Per-descendant Accessibility projection while rasterized!
-    let a11y = flattenAccessibilityLabels(view.accessibilityElements ?? [])
-    let staticElem = a11y.first { $0.label == "Static Row Title" }
-    let cardElem = a11y.first { $0.label == "Pressable Card" }
-    check(staticElem != nil, "rasterized static row text MUST remain accessible")
-    check(cardElem != nil, "rasterized pressable card text MUST remain accessible")
-    check((staticElem!.obj as? UIAccessibilityIdentification)?.accessibilityIdentifier == "11", "static row text element must preserve node id 11")
-    check((cardElem!.obj as? UIAccessibilityIdentification)?.accessibilityIdentifier == "21", "pressable card text element must preserve node id 21")
+    func tileStops() -> [UIAccessibilityElement] {
+      (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        .filter { $0.isAccessibilityElement }
+    }
+    // UIKit can release the array before it queries an element.
+    weak var previous: UIAccessibilityElement?
+    autoreleasepool {
+      previous = tileStops().first
+    }
+    check(previous != nil, "the tiled row must retain its text element between accessibility reads")
+    let stops = tileStops()
+    check(stops.map { $0.accessibilityLabel } == ["Static Row Title", "Pressable Card", "Literal Fill"],
+      "the tiled list must expose the text and button once each without an empty row stop")
+    check(stops.map { $0.accessibilityIdentifier } == ["11", "20", "61"],
+      "the button must speak its own caption after the static text")
+    check(previous === stops.first, "a second read must return the same text element")
+    let automation = view.accessibleContent(nil, forAutomation: true)
+    check(automation.contains { ($0 as? UIAccessibilityElement)?.accessibilityIdentifier == "21" },
+      "automation must still expose the button's text node")
+
+    // Start a literal tile offscreen, then restore its accent row in the same
+    // main-thread turn, before the worker can install the tile.
+    let saved = view.views[2]
+    let scroll = TestScroll(frame: window.bounds)
+    scroll.contentSize = CGSize(width: 390, height: 3000)
+    scroll.tag = 2
+    view.views[2] = scroll
+    scroll.contentOffset.y = 1200
+    test_scene_set_paint(62, SceneTable.paint.rawValue, 0x0088ffff, 0)
+    var touched: Set<UInt32> = [62], gates = Set<UInt32>()
+    var geometry = [UInt32](), replaced = [UInt32](), reordered = [UInt32](), moved = [UInt32]()
+    RowRasterHost.prepareApply(view, snapshot: view.snapshot!, touched: &touched, gates: &gates,
+      geometry: &geometry, replaced: &replaced, reordered: &reordered, moved: &moved, removed: [])
+    check(touched.isEmpty && view.views[63] == nil && collectRasterHostViews(in: view).count == 3,
+      "the offscreen literal row must await its tile")
+    view.views[2] = saved
+    scroll.contentOffset.y = 0
+    test_scene_set_paint(62, SceneTable.paint.rawValue, 0x0088ffff, SceneTable.borderpattern.rawValue)
 
     // 4. Synchronous stale-tile native restore BEFORE revision acknowledgement when Row 10 mutates!
     setNode(
       11, gen: 1, kind: .text, frame: CGRect(x: 16, y: 20, width: 358, height: 24),
       parent: 10, role: .text, text: "Updated Row Title"
     )
-    let touchedRev2: [UInt32] = [11]
+    let touchedRev2: [UInt32] = [11, 62]
     touchedRev2.withUnsafeBufferPointer { ptr in
       test_scene_commit_revision(2, 0, ptr.baseAddress, ptr.count)
     }
@@ -528,24 +591,27 @@ struct RowRasterHostSimTests {
     // IMMEDIATELY upon view.take() returning — BEFORE frame-commit acknowledgement (ack_calls still 1)!
     // Row 10 MUST be restored natively with zero blank frame!
     check(test_scene_ack_calls() == 1, "stale native restore must happen strictly BEFORE revision 2 acknowledgement")
+    check((view.views[63] as? UILabel)?.text == "Accent Fill",
+      "switching a pending row to the accent must restore its unchanged label")
     let restoredLabel = view.views[11] as? UILabel
     check(restoredLabel != nil, "mutated tiled row MUST synchronously restore native UILabel before acknowledgement")
     check(restoredLabel?.text == "Updated Row Title", "restored UILabel must show updated text, got \(String(describing: restoredLabel?.text))")
     let tilesImmediate = collectRasterHostViews(in: view)
-    check(tilesImmediate.count == 1, "stale row 10 tile must be retired synchronously while untouched row 20 stays tiled; got \(tilesImmediate.count)")
+    check(tilesImmediate.count == 2, "stale row 10 tile must be retired synchronously while untouched rows 20 & 60 stay tiled; got \(tilesImmediate.count)")
 
-    // Drain frame-commit ack + off-main queue again -> rev 2 acks & row 10 re-rasterizes with updated text!
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    waitForTiles(2)
     check(test_scene_ack_calls() == 2 && test_scene_last_ack_revision() == 2, "revision 2 must ack")
     let tilesAfterReRaster = collectRasterHostViews(in: view)
-    check(tilesAfterReRaster.count == 2, "updated row 10 must re-rasterize off-main")
-    let a11yUpdated = flattenAccessibilityLabels(view.accessibilityElements ?? [])
-    check(a11yUpdated.contains { $0.label == "Updated Row Title" }, "re-rasterized row 10 must project updated accessibility label")
+    check(tilesAfterReRaster.count == 3, "updated row 10 must re-rasterize off-main")
+    let updated = tileStops().first
+    check(updated === stops[0] && updated?.accessibilityLabel == "Updated Row Title",
+      "repainting the same generation must refresh its label and preserve its element")
+    setNode(11, gen: 2, kind: .text, frame: CGRect(x: 16, y: 20, width: 358, height: 24),
+      parent: 10, role: .text, text: "Next Row Title")
+    let replacement = tileStops().first
+    check(replacement !== stops[0] && replacement?.accessibilityLabel == "Next Row Title",
+      "a new generation must get a new accessibility element")
 
-    let saved = view.views[2]
-    let scroll = TestScroll(frame: window.bounds)
-    scroll.contentSize = CGSize(width: 390, height: 3000)
-    scroll.tag = 2
     view.views[2] = scroll
     let before = test_scroll_ends()
     func move(_ y: CGFloat) {
@@ -867,90 +933,6 @@ struct RowRasterHostSimTests {
 }
 "#;
 
-struct SimulatorLease {
-    udid: String,
-    booted_by_us: bool,
-}
-
-impl Drop for SimulatorLease {
-    fn drop(&mut self) {
-        if self.booted_by_us {
-            let _ = Command::new("xcrun")
-                .args(["simctl", "shutdown", &self.udid])
-                .output();
-        }
-    }
-}
-
-fn acquire_simulator() -> Option<SimulatorLease> {
-    let out = Command::new("xcrun")
-        .args(["simctl", "list", "devices", "available", "-j"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let devices = json.get("devices")?.as_object()?;
-    let mut fallback_iphone: Option<String> = None;
-    for (runtime, list) in devices {
-        if !runtime.contains("iOS") {
-            continue;
-        }
-        let Some(arr) = list.as_array() else {
-            continue;
-        };
-        for dev in arr {
-            if !dev
-                .get("isAvailable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(udid) = dev.get("udid").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let state = dev.get("state").and_then(|v| v.as_str()).unwrap_or("");
-            let name = dev.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if state == "Booted" && name.contains("iPhone") {
-                return Some(SimulatorLease {
-                    udid: udid.to_owned(),
-                    booted_by_us: false,
-                });
-            }
-            if fallback_iphone.is_none() && name.contains("iPhone") {
-                fallback_iphone = Some(udid.to_owned());
-            }
-        }
-    }
-    let udid = fallback_iphone?;
-    let boot = Command::new("xcrun")
-        .args(["simctl", "boot", &udid])
-        .output()
-        .ok()?;
-    if !boot.status.success()
-        && !String::from_utf8_lossy(&boot.stderr)
-            .contains("Unable to boot device in current state: Booted")
-    {
-        return None;
-    }
-    let ready = Command::new("xcrun")
-        .args(["simctl", "bootstatus", &udid, "-b"])
-        .output()
-        .ok()?;
-    if !ready.status.success() {
-        let _ = Command::new("xcrun")
-            .args(["simctl", "shutdown", &udid])
-            .output();
-        return None;
-    }
-    Some(SimulatorLease {
-        udid,
-        booted_by_us: true,
-    })
-}
-
 fn build_simulator_binary(dir: &Path) -> Result<PathBuf> {
     let scene_swift = dir.join("Scene.swift");
     let links_swift = dir.join("Links.swift");
@@ -961,8 +943,8 @@ fn build_simulator_binary(dir: &Path) -> Result<PathBuf> {
     let harness_swift = dir.join("Harness.swift");
     let bin = dir.join("row_raster_host_sim");
 
-    fs::write(&scene_swift, exact_scene::SWIFT).map_err(|e| e.to_string())?;
-    fs::write(dir.join("Scene.h"), exact_scene::C_HEADER).map_err(|e| e.to_string())?;
+    fs::write(&scene_swift, exact_scene::NATIVE_SWIFT).map_err(|e| e.to_string())?;
+    fs::write(dir.join("Scene.h"), exact_scene::NATIVE_C_HEADER).map_err(|e| e.to_string())?;
     fs::write(&links_swift, emit_row_raster_list_links(true)).map_err(|e| e.to_string())?;
     fs::write(&bridge_h, "#include \"Session.h\"\n#include \"Clock.h\"\n")
         .map_err(|e| e.to_string())?;
@@ -1019,6 +1001,7 @@ fn build_simulator_binary(dir: &Path) -> Result<PathBuf> {
         root().join("apple/swift/ApplierTake.swift"),
         root().join("apple/swift/ApplierApply.swift"),
         root().join("apple/swift/Snapshot.swift"),
+        root().join("apple/scene/SceneReads.swift"),
         root().join("apple/swift/Reports.swift"),
         root().join("apple/swift/RowRecycle.swift"),
         root().join("apple/row-raster/RowRasterShelf.swift"),
@@ -1074,14 +1057,10 @@ fn row_raster_host_eligibility_swap_a11y_and_stale_restore_hold_on_simulator() -
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let bin = build_simulator_binary(tmp.path())?;
 
-    let Some(sim) = acquire_simulator() else {
-        eprintln!(
-            "no available iPhone Simulator runtime; verified iphonesimulator compilation only"
-        );
-        return Ok(());
-    };
+    let sim = exact_apple_tool::simulator::Simulator::named("row-raster")?;
+    eprintln!("Testing raster eligibility on {}", sim.id);
     let run = Command::new("xcrun")
-        .args(["simctl", "spawn", &sim.udid, bin.to_str().unwrap()])
+        .args(["simctl", "spawn", &sim.id, bin.to_str().unwrap()])
         .output()
         .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&run.stdout);

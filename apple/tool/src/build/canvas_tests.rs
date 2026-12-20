@@ -50,7 +50,7 @@ fn canvas_clock_follows_the_plan_without_adding_an_archive() {
         let plan = contract::compile(source).unwrap();
         let selected = Configuration::for_plan(&plan);
         assert!(!selected.field_events);
-        assert_eq!(selected.seek_clock, clock);
+        assert_eq!(selected.clock, clock);
     }
     for simulator in [false, true] {
         assert_eq!(super::super::archive_recipes(simulator).len(), 50);
@@ -185,30 +185,11 @@ fn canvas_resident_defines_follow_plan_status_and_inert() {
         let config = Configuration::for_plan(&plan);
         assert_eq!(config.status_announcements, want_status, "{name}");
         assert_eq!(config.authored_inert, want_inert, "{name}");
-        let product = CanvasProduct {
-            archive: PathBuf::new(),
-            rust_flags: String::new(),
-            rust_features: String::new(),
-            drawers: vec!["tile".into()],
-            fixture: false,
-            images: config.images,
-            clock: config.seek_clock,
-            field_events: config.field_events,
-            secure_field: config.secure_field,
-            field_change: config.field_change,
-            field_submit: config.field_submit,
-            field_keys: config.field_keys,
-            hover: config.hover,
-            accessibility_hidden: config.accessibility_hidden,
-            status_announcements: config.status_announcements,
-            authored_inert: config.authored_inert,
-            prompt_fields: config.prompt_fields,
-        };
         for (label, kind) in [
             ("canvas", ResidentKind::Canvas),
             ("canvas-calls", ResidentKind::CanvasCalls),
         ] {
-            let defines = product.resident_swift_defines(kind);
+            let defines = config.resident_swift_defines(kind);
             let has = |flag: &str| defines.windows(2).any(|pair| pair == ["-D", flag]);
             assert_eq!(has("STATUS_ANNOUNCEMENTS"), want_status, "{name} {label}");
             assert_eq!(has("AUTHORED_INERT"), want_inert, "{name} {label}");
@@ -280,7 +261,7 @@ pub extern "C" fn canvas_source() -> *const u8 { file!().as_ptr() }
             host,
             &target,
             &manifest,
-            &configuration.rust_flags(kind, true),
+            &configuration.rust_flags(Host::Resident(kind), true),
         )
         .unwrap();
         if !kind.calls() {

@@ -14,6 +14,12 @@ pub struct BreakPoint {
     pub kind: BreakKind,
 }
 
+impl Default for BreakPoint {
+    fn default() -> Self {
+        Self::new(0, BreakKind::Soft)
+    }
+}
+
 impl BreakPoint {
     #[inline(always)]
     pub fn new(byte: usize, kind: BreakKind) -> Self {
@@ -144,10 +150,19 @@ impl PreparedCore {
     }
 
     #[inline(always)]
-    pub(super) fn vertical_calc(&self) -> alloc::rc::Rc<[CalcExpression]> {
-        self.rare
-            .as_deref()
-            .map_or_else(|| alloc::rc::Rc::from([]), |r| r.vertical_calc.clone())
+    pub(super) fn query_ref(&self, offer: LineOffer) -> PreparedRef<'_> {
+        PreparedRef {
+            core: self,
+            settings: QuerySettings {
+                width: offer.width,
+                indent: offer.indent,
+                joining: self.joining,
+                vertical_calc: self.rare_slice(|r| &r.vertical_calc),
+                #[cfg(debug_assertions)]
+                omitted: None,
+            },
+            filter: offer.filter,
+        }
     }
 
     pub(super) fn spaced_hyphen(&self, start: usize, end: usize) -> Option<&SpacedHyphen> {
@@ -165,6 +180,15 @@ impl PreparedCore {
             && self.edge_prefix().is_empty()
             && self.spaced_hyphens().is_empty()
             && !self.flow.has_place
+            && self.itemization.boxes.is_empty()
+    }
+
+    /// True iff no flow cell can produce tabs, empty-inline flags, or atomic/place entries.
+    #[inline]
+    pub fn is_plain_line_output(&self) -> bool {
+        self.tabs().is_empty()
+            && !self.flow.has_paint_positions
+            && !self.flow.has_atomics()
             && self.itemization.boxes.is_empty()
     }
 }
@@ -430,7 +454,7 @@ impl PreparedCore {
 
     /// An overflowing word keeps the next space in its bidi run.
     /// A tab starts a separate text item.
-    pub(super) fn keeps_separator_group(&self, end: usize, settings: &Settings) -> bool {
+    pub(super) fn keeps_separator_group(&self, end: usize, settings: QuerySettings<'_>) -> bool {
         let cells = &self.flow.cells;
         let word = self.trim_end_at(end);
         if self.collapsible_space(end) {
@@ -477,77 +501,54 @@ impl PreparedCore {
     fn rare_slice<T>(&self, get: impl FnOnce(&RareData) -> &[T]) -> &[T] {
         self.rare.as_deref().map_or(&[], get)
     }
-
-    #[inline(always)]
     pub fn word_segmentations(&self) -> &[Segmentation] {
         self.rare_slice(|r| &r.word_segmentations)
     }
-
     #[inline(always)]
     pub(crate) fn run_metrics(&self, run: usize) -> FontMetrics {
-        if self.metrics.is_empty() {
-            self.strut
-        } else {
-            self.metrics[run]
-        }
+        self.metrics.get(run).copied().unwrap_or(self.strut)
     }
-
-    #[inline(always)]
     pub(crate) fn box_fonts(&self) -> &[FontMetrics] {
         self.rare_slice(|r| &r.box_fonts)
     }
-
-    #[inline(always)]
     pub(super) fn tabs(&self) -> &[(usize, TabStop)] {
         self.rare_slice(|r| &r.tabs)
     }
-
-    #[inline(always)]
     pub(super) fn spaced_hyphens(&self) -> &[SpacedHyphen] {
         self.rare_slice(|r| &r.spaced_hyphens)
     }
-
-    #[inline(always)]
     pub(crate) fn break_space_items(&self) -> &[Range<usize>] {
         self.rare_slice(|r| &r.break_space_items)
     }
-
-    #[inline(always)]
     pub(crate) fn edge_prefix(&self) -> &[f64] {
         self.rare_slice(|r| &r.edge_prefix)
     }
-
-    #[inline(always)]
     pub(super) fn removed_edges(&self, cells: Range<usize>) -> f64 {
         let prefix = self.rare_slice(|r| &r.removed_edge_prefix);
         prefix
             .get(cells.end)
             .map_or(0., |after| after - prefix[cells.start])
     }
-
     #[inline(always)]
     pub(crate) fn trim_start_at(&self, i: usize) -> usize {
         self.flow.trimmed_start(&self.styles, &self.trim_start, i)
     }
-
     #[inline(always)]
     pub(crate) fn trim_end_at(&self, i: usize) -> usize {
         self.flow.trimmed_end(&self.styles, &self.trim_end, i)
     }
-
     #[inline(always)]
     pub(crate) fn edge_width_at(&self, i: usize) -> (f64, f64) {
-        self.rare
-            .as_deref()
-            .and_then(|r| r.edge_width.get(i).copied())
+        self.rare_slice(|r| &r.edge_width)
+            .get(i)
+            .copied()
             .unwrap_or((0., 0.))
     }
-
     #[inline(always)]
     pub(crate) fn base_at(&self, i: usize) -> u8 {
-        self.rare
-            .as_deref()
-            .and_then(|r| r.bases.get(i).copied())
+        self.rare_slice(|r| &r.bases)
+            .get(i)
+            .copied()
             .unwrap_or(self.default_base)
     }
 
@@ -662,13 +663,34 @@ impl PreparedCore {
     }
 }
 
-/// Borrowed view pairing `&PreparedCore` with `&Settings` and `BreakFilter` so
+/// Zero-allocation borrowed view of `Settings` for `PreparedRef` queries.
+#[derive(Clone, Copy)]
+pub(crate) struct QuerySettings<'a> {
+    pub(crate) width: LayoutUnit,
+    pub(crate) indent: LayoutUnit,
+    pub(crate) joining: Joining,
+    pub(crate) vertical_calc: &'a [CalcExpression],
+    #[cfg(debug_assertions)]
+    pub(crate) omitted: Option<PlaceRule>,
+}
+
+impl QuerySettings<'_> {
+    #[inline(always)]
+    pub(crate) fn applies(self, _rule: PlaceRule) -> bool {
+        #[cfg(debug_assertions)]
+        return self.omitted != Some(_rule);
+        #[cfg(not(debug_assertions))]
+        true
+    }
+}
+
+/// Borrowed view pairing `&PreparedCore` with `QuerySettings` and `BreakFilter` so
 /// `PaintJob`, `LineJob`, and `PreparedCore` line walking share one core
-/// without cloning `Rc<PreparedCore>` (`LLP 1186.004` D2).
+/// without cloning `Rc<PreparedCore>` or allocating `Settings::vertical_calc` (`LLP 1186.004` D2).
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedRef<'a> {
     pub(crate) core: &'a PreparedCore,
-    pub(crate) settings: &'a Settings,
+    pub(crate) settings: QuerySettings<'a>,
     pub(crate) filter: BreakFilter,
 }
 
@@ -700,11 +722,14 @@ impl core::ops::Deref for Prepared {
 impl Prepared {
     #[inline(always)]
     pub(crate) fn as_ref(&self) -> PreparedRef<'_> {
-        PreparedRef {
-            core: &self.core,
-            settings: &self.settings,
-            filter: self.filter,
+        let mut r = self.core.query_ref(self.offer());
+        r.settings.joining = self.settings.joining;
+        r.settings.vertical_calc = &self.settings.vertical_calc;
+        #[cfg(debug_assertions)]
+        {
+            r.settings.omitted = self.settings.omitted;
         }
+        r
     }
 
     /// Validates styles and resolves width-dependent `text-indent` for a cached

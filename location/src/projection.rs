@@ -124,12 +124,10 @@ impl Routes<'_> {
                 });
             }
         } else if address.is_empty() {
-            for destination in chain {
-                out.columns.push(Pane {
-                    address: address.to_vec(),
-                    stack: vec![destination],
-                });
-            }
+            out.columns.extend(chain.into_iter().map(|d| Pane {
+                address: Vec::new(),
+                stack: vec![d],
+            }));
         } else {
             out.columns.push(Pane {
                 address: address.to_vec(),

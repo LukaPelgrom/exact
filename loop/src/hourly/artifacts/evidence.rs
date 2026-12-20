@@ -28,10 +28,12 @@ fn assignment(word: &str) -> bool {
 /// steps of its script. Game-row admission and completion evidence both read a command
 /// through this, so a wrapped `cargo test` meets the rules a bare one does.
 pub(crate) fn steps(line: &str) -> Option<Vec<Step>> {
-    let words = shlex::split(&line.replace("&&", " && "))?;
-    let mut steps = Vec::new();
-    let mut joined: Option<String> = None;
-    let mut start = 0;
+    let words = if line.contains("&&") {
+        shlex::split(&line.replace("&&", " && "))
+    } else {
+        shlex::split(line)
+    }?;
+    let (mut steps, mut joined, mut start) = (Vec::new(), None::<String>, 0);
     for end in 0..=words.len() {
         let separator = words.get(end).filter(|word| SEPARATORS.contains(&word.as_str()));
         if end < words.len() && separator.is_none() {
@@ -45,9 +47,9 @@ pub(crate) fn steps(line: &str) -> Option<Vec<Step>> {
         match rest {
             [shell, flag, script] if shell == "sh" && flag == "-c" => {
                 let mut inner = self::steps(script)?;
-                for step in &mut inner {
-                    step.assignments.splice(0..0, assignments.iter().cloned());
-                }
+                inner.iter_mut().for_each(|s| {
+                    s.assignments.splice(0..0, assignments.iter().cloned());
+                });
                 if let Some(first) = inner.first_mut() {
                     first.joined.clone_from(&joined);
                 }
@@ -94,7 +96,7 @@ pub(crate) struct Targets(BTreeMap<String, Workspace>);
 #[derive(Default)]
 struct Workspace {
     members: BTreeSet<String>,
-    kinds: BTreeMap<(String, String), Option<Kind>>,
+    kinds: BTreeMap<String, BTreeMap<String, Option<Kind>>>,
 }
 
 impl Targets {
@@ -132,11 +134,12 @@ impl Targets {
                     target.src_path.strip_prefix(directory).and_then(|s| s.strip_prefix('/'))
                 };
                 let Some(source) = source else { continue };
-                targets
-                    .entry((source.to_owned(), normal(&target.name)))
-                    .and_modify(|known: &mut Option<Kind>| {
-                        if *known != Some(kind) {
-                            *known = None;
+                let entry =
+                    targets.entry(source.to_owned()).or_default().entry(normal(&target.name));
+                entry
+                    .and_modify(|k| {
+                        if *k != Some(kind) {
+                            *k = None
                         }
                     })
                     .or_insert(Some(kind));
@@ -173,8 +176,7 @@ fn header(line: &str, workspace: Option<&Workspace>) -> Option<(Kind, String)> {
     let directory = parts.next();
     let name = normal(file.rsplit_once('-').map_or(file, |(name, _)| name));
     let unit = source.strip_prefix("unittests ");
-    let key = (unit.unwrap_or(source).to_owned(), name.clone());
-    let known = workspace.and_then(|workspace| workspace.kinds.get(&key));
+    let known = workspace.and_then(|w| w.kinds.get(unit.unwrap_or(source))?.get(&name));
     let kind = known.copied().flatten().unwrap_or(match unit {
         None => Kind::Test,
         Some(_) if directory == Some("examples") => Kind::Example,
@@ -267,9 +269,7 @@ impl<'a> Run<'a> {
             match result {
                 "ok" => self.passed.push(name),
                 "FAILED" => {}
-                _ if result == "ignored" || result.starts_with("ignored, ") => {
-                    self.ignored.push(name)
-                }
+                r if r == "ignored" || r.starts_with("ignored, ") => self.ignored.push(name),
                 _ => self.pending = Some(name),
             }
         } else if let Some(name) = self.pending {
@@ -295,8 +295,7 @@ impl CargoEvidence<'_> {
     }
 
     fn satisfied<'a>(&self, log: impl Iterator<Item = &'a str>, targets: &Targets) -> bool {
-        let mut runs = vec![Run::default()];
-        let workspace = targets.selected(self.manifest);
+        let (mut runs, workspace) = (vec![Run::default()], targets.selected(self.manifest));
         for line in log {
             if let Some(found) = header(line, workspace) {
                 runs.push(Run { harness: Some(found), ..Run::default() });
@@ -309,69 +308,55 @@ impl CargoEvidence<'_> {
             }
             runs.last_mut().unwrap().read(line);
         }
-        let mut summaries = Vec::new();
-        let mut passing_tests = BTreeSet::new();
+        let (mut summaries, mut passing_tests) = (Vec::new(), BTreeSet::new());
         for run in &runs {
             let Some(summary) = run.summary else { continue };
-            let Some((passed, counts)) =
-                summary.strip_prefix("ok. ").and_then(|text| text.split_once(" passed; "))
+            let Some((passed, rest)) = summary
+                .strip_prefix("ok. ")
+                .and_then(|t| t.split_once(" passed; 0 failed;"))
+                .and_then(|(p, r)| Some((p.parse::<usize>().ok()?, r)))
             else {
                 return false;
             };
-            let Ok(passed) = passed.parse::<usize>() else { return false };
-            if !counts.starts_with("0 failed;") {
-                return false;
-            }
-            let ignored = counts
-                .strip_prefix("0 failed; ")
-                .and_then(|counts| counts.split_once(" ignored;"))
-                .is_some_and(|(ignored, _)| ignored.parse::<usize>().is_ok_and(|n| n > 0));
-            let matching_ignored = run
-                .ignored
-                .iter()
-                .any(|name| self.names.iter().any(|filter| self.matches(name, filter)));
+            let ignored = rest
+                .strip_prefix(' ')
+                .and_then(|r| r.split_once(" ignored;"))
+                .is_some_and(|(n, _)| n.parse::<usize>().is_ok_and(|n| n > 0));
             if passed > 0 {
                 passing_tests.extend(run.passed.iter().copied());
-            } else if matching_ignored && ignored {
+            } else if ignored
+                && run.ignored.iter().any(|n| self.names.iter().any(|f| self.matches(n, f)))
+            {
                 return false;
             }
             summaries.push((&run.harness, passed));
         }
         let named = self.harnesses.iter().all(|(kind, name)| {
-            let mut runs = summaries
-                .iter()
-                .filter(|(found, _)| {
-                    found.as_ref().is_some_and(|(found_kind, found_name)| {
-                        found_kind == kind && name.as_ref().is_none_or(|name| name == found_name)
-                    })
-                })
-                .peekable();
-            runs.peek().is_some() && runs.all(|(_, passed)| *passed > 0)
+            let mut matched = summaries.iter().filter(|(found, _)| {
+                found
+                    .as_ref()
+                    .is_some_and(|(fk, fnm)| fk == kind && name.as_ref().is_none_or(|n| n == fnm))
+            });
+            matched.next().is_some_and(|(_, p)| *p > 0) && matched.all(|(_, p)| *p > 0)
         });
         named
             && summaries.iter().any(|(_, passed)| *passed > 0)
-            && self
-                .names
-                .iter()
-                .all(|filter| passing_tests.iter().any(|name| self.matches(name, filter)))
+            && self.names.iter().all(|f| passing_tests.iter().any(|n| self.matches(n, f)))
     }
 }
 
 fn bun_summary(lines: &[&str]) -> Option<u64> {
-    let ran = |line: &&str| {
-        line.strip_prefix("Ran ").and_then(|rest| rest.split_once(' ')).is_some_and(
-            |(count, rest)| {
-                count.parse::<u64>().is_ok()
-                    && (rest.starts_with("test across ") || rest.starts_with("tests across "))
-            },
-        )
-    };
-    let at = lines.iter().rposition(ran)?;
-    let mut counts = lines[..at].iter().rev().map_while(|line| {
-        let (count, kind) = line.split_once(' ')?;
-        Some((count.parse::<u64>().ok()?, kind))
-    });
-    counts.find(|(_, kind)| *kind == "pass").map(|(n, _)| n)
+    let at = lines.iter().rposition(|l| {
+        l.strip_prefix("Ran ").and_then(|r| r.split_once(' ')).is_some_and(|(n, r)| {
+            n.parse::<u64>().is_ok()
+                && (r.starts_with("test across ") || r.starts_with("tests across "))
+        })
+    })?;
+    lines[..at]
+        .iter()
+        .rev()
+        .map_while(|l| l.split_once(' ').and_then(|(n, k)| Some((n.parse::<u64>().ok()?, k))))
+        .find_map(|(n, k)| (k == "pass").then_some(n))
 }
 
 /// Each Bun invocation's pass count. For a single declared invocation, its terminal summary is
@@ -383,21 +368,22 @@ fn bun_passes(log: &str, expected: usize) -> Vec<Option<u64>> {
     if expected <= 1 {
         return bun_summary(&lines).into_iter().map(Some).collect();
     }
-    let header = |line: &&str| line.starts_with("bun test v") && line.ends_with(')');
-    let mut starts: Vec<_> = (0..lines.len()).filter(|&i| header(&lines[i])).collect();
+    let mut starts: Vec<_> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("bun test v") && lines[i].ends_with(')'))
+        .collect();
     let headed = !starts.is_empty();
     if !headed {
         starts.push(0);
     }
-    let ends = starts.iter().skip(1).copied().chain([lines.len()]);
-    let mut summaries = Vec::new();
-    for (start, end) in starts.iter().copied().zip(ends) {
-        let summary = bun_summary(&lines[start..end]);
-        if summary.is_some() || headed {
-            summaries.push(summary);
-        }
-    }
-    summaries
+    starts
+        .iter()
+        .copied()
+        .zip(starts.iter().skip(1).copied().chain([lines.len()]))
+        .filter_map(|(s, e)| {
+            let summary = bun_summary(&lines[s..e]);
+            (summary.is_some() || headed).then_some(summary)
+        })
+        .collect()
 }
 
 /// Individual `&&`-joined steps when a blocking command chains more than one Bun invocation, so
@@ -405,30 +391,30 @@ fn bun_passes(log: &str, expected: usize) -> Vec<Option<u64>> {
 /// headers.
 pub(crate) fn chained_bun_steps(command: &str) -> Option<Vec<String>> {
     let steps = steps(command)?;
+    let bad_cmd = |s: &Step| {
+        matches!(
+            s.words.first().map(String::as_str),
+            None | Some("cd" | "export" | "set" | "unset" | "." | "source")
+        )
+    };
     if TestEvidence::required(&steps, true).bun <= 1
-        || steps.iter().skip(1).any(|step| step.joined.as_deref() != Some("&&"))
-        || steps.iter().any(|step| {
-            matches!(
-                step.words.first().map(String::as_str),
-                None | Some("cd" | "export" | "set" | "unset" | "." | "source")
-            )
-        })
+        || steps.iter().skip(1).any(|s| s.joined.as_deref() != Some("&&"))
+        || steps.iter().any(bad_cmd)
     {
         return None;
     }
-    let quote =
-        |word: &str| shlex::try_quote(word).map_or_else(|_| word.to_owned(), |q| q.into_owned());
+    let quote = |w: &str| shlex::try_quote(w).map_or_else(|_| w.to_owned(), |q| q.into_owned());
     Some(
         steps
             .into_iter()
             .map(|step| {
                 step.assignments
                     .into_iter()
-                    .map(|pair| {
-                        let (name, value) = pair.split_once('=').unwrap();
-                        format!("{name}={}", quote(value))
+                    .map(|p| {
+                        let (k, v) = p.split_once('=').unwrap();
+                        format!("{k}={}", quote(v))
                     })
-                    .chain(step.words.iter().map(|word| quote(word)))
+                    .chain(step.words.iter().map(|w| quote(w)))
                     .collect::<Vec<_>>()
                     .join(" ")
             })
@@ -506,8 +492,10 @@ impl<'a> TestEvidence<'a> {
                 }
             }
         }
-        let bun = bun_passes(log, self.bun);
-        self.bun == 0 || bun.len() >= self.bun && bun.iter().all(|pass| pass.is_some_and(|n| n > 0))
+        self.bun == 0 || {
+            let bun = bun_passes(log, self.bun);
+            bun.len() >= self.bun && bun.iter().all(|pass| pass.is_some_and(|n| n > 0))
+        }
     }
 }
 

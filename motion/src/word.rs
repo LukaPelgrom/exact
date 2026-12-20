@@ -19,6 +19,21 @@ use crate::parse::EASING_FUNCTIONS;
 
 pub use exact_num::is_css_number as is_number;
 
+/// Split outside parentheses. A space matches all CSS whitespace (CSS Syntax 3 §4.2).
+/// Keep empty fields so each grammar can diagnose missing arguments.
+#[inline]
+pub fn split_top_level(text: &str, sep: char) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    text.split(move |c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => return depth == 0 && (c == sep || (sep == ' ' && c.is_ascii_whitespace())),
+        }
+        false
+    })
+}
+
 /// The number `word` is, in CSS's syntax ([`is_number`]); one too large for
 /// a double is infinite, which the grammars' validation refuses by name.
 pub fn number(word: &str) -> Option<f64> {

@@ -28,6 +28,30 @@ for (const mode of ['release', 'development']) {
     }
   }, 15_000);
 
+  test.skipIf(!publication)(`${mode} entering a button directly also enters its panel`, async () => {
+    const site = serve(join(publication, `hover-${mode}-8`));
+    const browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.goto(site.url.href);
+      const state = () => page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        return ['outer', 'hot'].map(id => document.querySelector(`[data-testid="${id}"]`).textContent);
+      });
+      await page.getByTestId('second').hover();
+      expect(await state()).toEqual(['true', 'second']);
+      await page.getByTestId('panel').hover();
+      expect(await state()).toEqual(['true', '']);
+      await page.getByTestId('second').hover();
+      expect(await state()).toEqual(['true', 'second']);
+      await page.getByTestId('remove').evaluate(node => node.click());
+      expect(await state()).toEqual(['false', '']);
+    } finally {
+      await browser.close();
+      site.stop(true);
+    }
+  });
+
   test.skipIf(!publication)(`${mode} hover delivers the latest sample once per frame`, async () => {
     const browser = await suiteBrowser();
     try {
@@ -38,7 +62,7 @@ for (const mode of ['release', 'development']) {
             const page = await browser.newPage();
             try {
               if (seeded) {
-                const anchor = 'function queueHover(node,deliver,event){';
+                const anchor = "const enter=event.type==='pointerenter';";
                 await interceptPublication(page, site.url.href, anchor,
                   anchor + "deliver(event);return;");
               }
@@ -166,8 +190,8 @@ for (const mode of ['release', 'development']) {
             const page = await browser.newPage();
             try {
               if (seeded) await interceptPublication(page, site.url.href,
-                "if(event.type==='pointerleave'&&hover.hot?.node===node)hover.exit=hover.latest;",
-                "if(event.type==='pointerleave')hover.exit=hover.latest;");
+                'queue.set(node,{node,deliver,event});',
+                'queue.clear();queue.set(node,{node,deliver,event});');
               await page.goto(site.url.href);
               expect(await page.getByTestId('retained').count()).toBe(rows);
               await page.getByTestId('first').hover();

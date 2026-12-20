@@ -1,6 +1,6 @@
 --- a/delivery/src/assets.rs
 +++ b/delivery/src/assets.rs
-@@ -124,7 +124,9 @@
+@@ -126,7 +126,9 @@
 
  fn snapshot(mut file: File, blob: Blob) -> Result<Vec<u8>> {
      if file.metadata()?.len() != blob.bytes {

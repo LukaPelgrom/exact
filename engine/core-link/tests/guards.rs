@@ -55,6 +55,48 @@ fn refused(plan: &Plan) -> Vec<String> {
 const COMPUTED: [&str; 2] = ["regions.style-binding.computed", "style-binding.computed"];
 
 #[test]
+fn includes_keeps_border_colour_choices_closed_on_every_side() {
+    use exact_core_link::{emit_appkit, emit_uikit, plan_uses_colour_roles};
+
+    for (derive, guard) in [
+        ("", r#"query.includes("a")"#),
+        (r#"  derive picked = query.includes("a")"#, "picked"),
+    ] {
+        for side in ["top", "right", "bottom", "left"] {
+            let source = format!(
+                r##"component App:
+  state query = "a"
+  action edit(value: string):
+    query = value
+{derive}
+  view:
+    view border-{side}-width=1 border-{side}-style="solid" border-{side}-color=({guard} ? "#1C1B19" : "#E6E1D9")
+"##
+            );
+            let explicit = contract::compile(&source).unwrap();
+            let current = contract::compile(&source.replace("#E6E1D9", "currentcolor")).unwrap();
+            let open = contract::compile(&source.replace(r##""#E6E1D9""##, "query")).unwrap();
+            let case = format!("{side} {guard}");
+            assert!(!plan_uses_colour_roles(&explicit), "{case}");
+            assert!(plan_uses_colour_roles(&current), "{case}");
+            assert!(plan_uses_colour_roles(&open), "{case}");
+            for emit in [emit_uikit, emit_appkit] {
+                let refusal = emit(&current, false, false, true, false);
+                assert!(
+                    refusal.is_err_and(|error| error.contains("paint.border-current-colour")),
+                    "{case} should refuse currentcolor"
+                );
+                let links = emit(&explicit, false, false, true, false).unwrap();
+                assert!(!links.contains("parse_scalar_open"), "{case}");
+                assert_eq!(links.matches("PaintOp::border(").count(), 2, "{case}");
+                let links = emit(&open, false, false, true, false).unwrap();
+                assert!(links.contains("parse_scalar_open_with::<true>"), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn uikit_links_the_press_cue_behind_each_supported_guard_call() {
     for guard in [
         "query.isEmpty()",
@@ -214,19 +256,55 @@ fn empty_panel_guards_require_the_selected_calls_on_kept_rows() {
     assert_eq!(refused(&unsupported), COMPUTED);
 }
 
+fn mask(links: &str) -> u32 {
+    links
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("property_mask: "))
+        .and_then(|mask| mask.trim_end_matches(',').parse().ok())
+        .unwrap_or_else(|| panic!("{links}"))
+}
+
+#[test]
+fn property_words_follow_the_target_archive() {
+    use exact_core_plan::PROPERTY_WORDS;
+    for (attribute, portable, native) in [
+        ("", false, false),
+        (r#"navigationBar="none""#, false, true),
+        (r#"navigationGrabber="hidden""#, true, false),
+        (r#"-exact-press-haptic="none""#, true, true),
+    ] {
+        let plan = contract::compile(&format!(
+            r#"routes nav:
+  home "/":
+    detail "/detail" modal-on-compact
+component App:
+  view:
+    view navigationBack="back":
+      view navigationKey="1" {attribute}:
+        text "Detail"
+"#
+        ))
+        .unwrap();
+        let selected = |links: String| mask(&links) & PROPERTY_WORDS != 0;
+        let current = selected(exact_core_link::emit(&plan).unwrap());
+        assert_eq!(
+            current,
+            if cfg!(exact_native) { native } else { portable },
+            "{attribute}"
+        );
+        for emit in [exact_core_link::emit_uikit, exact_core_link::emit_appkit] {
+            let links = emit(&plan, false, false, true, false).unwrap();
+            assert_eq!(selected(links), native, "{attribute}");
+        }
+    }
+}
+
 /// The product generator selects the block only for a plan whose guard calls: the links
 /// it emits hold the block's bit in their mask and in their region link, and name the
 /// binder and the baked values that admit the call; a plan whose `display` is a literal,
 /// or is bound to a slot, is given none of the three.
 #[test]
 fn the_generator_selects_the_block_only_for_a_plan_whose_guard_calls() {
-    let mask = |links: &str| {
-        let mask = links
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("property_mask: "))
-            .and_then(|mask| mask.trim_end_matches(',').parse::<u32>().ok());
-        mask.unwrap_or_else(|| panic!("{links}"))
-    };
     let block = exact_core_plan::GUARD_CALLS;
     let selected = [
         "exact_core_plan::bind_guarded_style".to_owned(),
@@ -413,4 +491,41 @@ fn display_first_matches_the_first_entry_to_the_selected_tab() {
         .unwrap()
         .missing;
     assert_eq!(missing.keys().collect::<Vec<_>>(), COMPUTED);
+}
+
+#[test]
+fn seeded_android_rotation_checks_the_guard_and_selects_every_moving_arm() {
+    use exact_core_plan::AdmissionHost::AndroidCanvas;
+    let check = |plan: &Plan| {
+        exact_core_link::DYNAMIC
+            .admit_on(AndroidCanvas, plan, |_, _| {})
+            .unwrap()
+            .missing
+    };
+    for (values, moves) in [
+        (["90deg", "0deg", "none"], true),
+        (["none", "0 0 -1 45deg", "0deg"], true),
+        (["0deg", "none", "180deg"], true),
+        (["none", "0deg", "1turn"], false),
+    ] {
+        let [a, b, c] = values;
+        let mut plan = contract::compile(&format!(
+            r#"component App:
+  state left = false
+  state right = false
+  view:
+    text "Turn" rotate=(left ? "{a}" : (right ? "{b}" : "{c}"))
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            exact_core_link::plan_uses_android_transforms(&plan),
+            moves,
+            "{values:?}"
+        );
+        let missing = check(&plan);
+        assert!(missing.is_empty(), "{values:?} {missing:?}");
+        plan.slots[1].late = true;
+        assert!(check(&plan).contains_key("value.style.rotate"));
+    }
 }

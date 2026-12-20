@@ -11,6 +11,7 @@ use crate::image::{Images, Protocol};
 use crate::paint::Painted;
 use exact_core_engine::{CoreEngine, DataPath};
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 
 const MAX_PRINTED_HISTORY: usize = 4096;
 const MAX_PENDING_QUERIES: usize = 16;
@@ -25,7 +26,8 @@ enum PrintedKey {
 pub struct Inline {
     /// Settled `role="log"` entries already printed into scrollback (per log epoch;
     /// keyed by authored `id` when present so live reloads never reprint scrollback).
-    printed: HashSet<PrintedKey>,
+    printed_authored: HashSet<String>,
+    printed_nodes: HashSet<u32>,
     printed_order: VecDeque<PrintedKey>,
     /// `id` attribute of the last settled child printed into scrollback.
     through: String,
@@ -55,7 +57,8 @@ pub struct Inline {
 impl Inline {
     pub fn new(protocol: Protocol) -> Self {
         Self {
-            printed: HashSet::new(),
+            printed_authored: HashSet::new(),
+            printed_nodes: HashSet::new(),
             printed_order: VecDeque::new(),
             through: String::new(),
             logs: 0,
@@ -72,12 +75,29 @@ impl Inline {
         }
     }
 
+    fn is_printed(&self, c: &crate::host::TranscriptEntry) -> bool {
+        match &c.authored_id {
+            Some(aid) => self.printed_authored.contains(aid.as_str()),
+            None => self.printed_nodes.contains(&c.node),
+        }
+    }
+
     fn record_printed(&mut self, key: PrintedKey) {
-        if self.printed.insert(key.clone()) {
+        let inserted = match &key {
+            PrintedKey::Authored(s) => self.printed_authored.insert(s.clone()),
+            PrintedKey::Node(n) => self.printed_nodes.insert(*n),
+        };
+        if inserted {
             self.printed_order.push_back(key);
             while self.printed_order.len() > MAX_PRINTED_HISTORY {
-                if let Some(evicted) = self.printed_order.pop_front() {
-                    self.printed.remove(&evicted);
+                match self.printed_order.pop_front() {
+                    Some(PrintedKey::Authored(s)) => {
+                        self.printed_authored.remove(&s);
+                    }
+                    Some(PrintedKey::Node(n)) => {
+                        self.printed_nodes.remove(&n);
+                    }
+                    None => {}
                 }
             }
         }
@@ -87,7 +107,8 @@ impl Inline {
     /// live tail redraws cleanly without clearing terminal scrollback.
     pub fn on_hot_reload(&mut self, log_node: Option<u32>) {
         self.log = log_node;
-        self.printed.clear();
+        self.printed_authored.clear();
+        self.printed_nodes.clear();
         self.printed_order.clear();
         self.last = None;
         self.shown = None;
@@ -111,8 +132,7 @@ impl Inline {
     ) where
         CoreEngine<DATA, EDITS, ROUTES, SELECT>: DataPath,
     {
-        self.printed
-            .retain(|k| matches!(k, PrintedKey::Authored(_)));
+        self.printed_nodes.clear();
         self.printed_order
             .retain(|k| matches!(k, PrintedKey::Authored(_)));
         self.log = host.log_node();
@@ -214,11 +234,12 @@ impl Inline {
         }
         if cleared {
             if self.cursor_row > 0 {
-                out.push_str(&format!("\x1b[{}A", self.cursor_row));
+                let _ = write!(out, "\x1b[{}A", self.cursor_row);
             }
             // Clear only the visible screen so the user's prior shell scrollback stays intact.
             out.push_str("\x1b[H\x1b[2J");
-            self.printed.clear();
+            self.printed_authored.clear();
+            self.printed_nodes.clear();
             self.printed_order.clear();
             self.cursor_row = 0;
             self.last = None;
@@ -235,10 +256,7 @@ impl Inline {
             .iter()
             .position(|c| c.busy)
             .unwrap_or(children.len());
-        let lead = children
-            .iter()
-            .take_while(|c| self.printed.contains(&entry_key(c)))
-            .count();
+        let lead = children.iter().take_while(|c| self.is_printed(c)).count();
         let bottom_of = |n: usize| if n == 0 { 0 } else { children[n - 1].bottom };
 
         out.push_str("\x1b[?2026h\x1b[?25l");
@@ -248,7 +266,7 @@ impl Inline {
             .saturating_sub(lost)
             .min(rows.saturating_sub(1));
         if move_up > 0 {
-            out.push_str(&format!("\x1b[{move_up}A"));
+            let _ = write!(out, "\x1b[{move_up}A");
         }
         out.push('\r');
 
@@ -280,28 +298,27 @@ impl Inline {
         let content = show.saturating_sub(layer);
         let from = total.saturating_sub(content).max(top);
         let painted = host.stage_slice(from, show, true);
-        let combined_grid = if let Some(ov) = overlay.filter(|_| overlay_rows > 0) {
+        let overlay_grid = overlay.filter(|_| overlay_rows > 0).map(|ov| {
             let mut g = Grid::new(cols, show + overlay_rows);
             g.blit_rows(0, &painted.grid);
             g.blit_rows(show, ov);
             g.limit_colors(host.colors);
             g.cursor = painted.grid.cursor;
             g
-        } else {
-            painted.grid.clone()
-        };
-        let total_show = combined_grid.rows;
+        });
+        let active_grid = overlay_grid.as_ref().unwrap_or(&painted.grid);
+        let total_show = active_grid.rows;
 
         let row = match self
             .last
             .as_ref()
             .filter(|last| !fresh && last.rows == total_show && last.cols == cols)
         {
-            Some(last) => combined_grid.diff_relative(last, out),
+            Some(last) => active_grid.diff_relative(last, out),
             None => {
                 out.push_str("\x1b[J");
                 for y in 0..total_show {
-                    out.push_str(&combined_grid.row_sgr(y));
+                    active_grid.write_row_sgr(y, out);
                     if y + 1 < total_show {
                         out.push_str("\r\n");
                     }
@@ -312,20 +329,24 @@ impl Inline {
         };
 
         self.live = total_show;
-        let (target_row, col) = match combined_grid.cursor {
+        let (target_row, col) = match active_grid.cursor {
             Some((cx, cy)) => (cy.min(total_show - 1), Some(cx)),
             None => (total_show - 1, None),
         };
         if target_row > row {
-            out.push_str(&format!("\x1b[{}B", target_row - row));
+            let _ = write!(out, "\x1b[{}B", target_row - row);
         } else if row > target_row {
-            out.push_str(&format!("\x1b[{}A", row - target_row));
+            let _ = write!(out, "\x1b[{}A", row - target_row);
         }
         if let Some(cx) = col {
-            out.push_str(&format!("\x1b[{}G\x1b[5 q\x1b[?25h", cx + 1));
+            let _ = write!(out, "\x1b[{}G\x1b[5 q\x1b[?25h", cx + 1);
         }
         self.cursor_row = target_row;
-        self.last = Some(combined_grid);
+        if let Some(ov) = overlay_grid {
+            self.last = Some(ov);
+        } else {
+            Grid::store_into(&mut self.last, &painted.grid);
+        }
 
         let want_mouse = host.mode == Mode::Inline && host.has_layer();
         if want_mouse != self.mouse {
@@ -342,14 +363,12 @@ impl Inline {
         }
         out.push_str("\x1b[?2026l");
 
-        let surface_update = {
-            let now = (self.logs, self.through.clone());
-            if now != self.published {
-                self.published = now.clone();
-                Some(now)
-            } else {
-                None
-            }
+        let surface_update = if self.logs != self.published.0 || self.through != self.published.1 {
+            self.published.0 = self.logs;
+            self.published.1.clone_from(&self.through);
+            Some((self.logs, self.through.clone()))
+        } else {
+            None
         };
         Some((painted, surface_update))
     }
@@ -358,7 +377,7 @@ impl Inline {
     pub fn finish(&self, out: &mut String) {
         let down = self.live.saturating_sub(1 + self.cursor_row);
         if down > 0 {
-            out.push_str(&format!("\x1b[{down}B"));
+            let _ = write!(out, "\x1b[{down}B");
         }
         out.push_str("\r\n");
     }
@@ -367,22 +386,19 @@ impl Inline {
         let rows = painted.grid.rows;
         let bounds = painted.grid.bounds();
         for y in 0..rows {
-            out.push_str(&painted.grid.row_sgr(y));
+            painted.grid.write_row_sgr(y, out);
             if self.protocol != Protocol::Blocks {
                 for (id, r) in &painted.images {
                     let r = r.intersect(bounds);
                     if r.w > 0 && r.h > 0 && r.y + r.h - 1 == y as i32 {
                         if let Some(image) = images.get(*id) {
-                            let mut bytes = String::new();
-                            self.protocol
-                                .write(&mut bytes, image, r.w as usize, r.h as usize);
                             out.push_str("\x1b7");
                             let up = (r.h - 1).min(y as i32);
                             if up > 0 {
-                                out.push_str(&format!("\x1b[{up}A"));
+                                let _ = write!(out, "\x1b[{up}A");
                             }
-                            out.push_str(&format!("\x1b[{}G", r.x + 1));
-                            out.push_str(&bytes);
+                            let _ = write!(out, "\x1b[{}G", r.x + 1);
+                            self.protocol.write(out, image, r.w as usize, r.h as usize);
                             out.push_str("\x1b8");
                         }
                     }

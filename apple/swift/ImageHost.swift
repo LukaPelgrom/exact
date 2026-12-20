@@ -25,36 +25,28 @@ extension SessionView {
     #endif
   }
 
-  func reportImageFailure(id: UInt32, generation: UInt32, kind: UInt32, source: String) {
-    guard let applied = snapshot, let mounted = applied.node(id), mounted.generation == generation,
-      currentImageSource(applied, id) == source,
-      let row: ExactSceneImageSource = applied.row(id, .imagesource), row.kind == kind
-    else { return }
-    notifyImageFailedHook(self, id, generation, kind, source, nil)
+  func currentImage(
+    _ id: UInt32, _ generation: UInt32, _ source: String, _ kind: UInt32?
+  ) -> Snapshot? {
+    guard let snapshot, snapshot.node(id)?.generation == generation,
+      currentImageSource(snapshot, id) == source
+    else { return nil }
+    let row: ExactSceneImageSource? = snapshot.row(id, .imagesource)
+    return row?.kind == kind ? snapshot : nil
   }
 
-  func reportNaturalImageSize(
-    id: UInt32, generation: UInt32, kind: UInt32, source: String, size: CGSize?
+  func queueImageSize(
+    _ session: UInt64, _ revision: UInt64, _ id: UInt32, _ generation: UInt32,
+    _ source: String, _ size: CGSize?
   ) {
-    guard let applied = self.snapshot, let mounted = applied.node(id),
-      mounted.generation == generation
-    else { return }
-    guard self.currentImageSource(applied, id) == source else { return }
-    let current: ExactSceneImageSource? = applied.row(id, .imagesource)
-    guard current?.kind == kind else { return }
-    let r = ExactSceneNaturalImageSize(
-      session: applied.header.session, revision: applied.header.revision, node: id,
-      generation: mounted.generation, width: Float(size?.width ?? 0),
-      height: Float(size?.height ?? 0), source_offset: 0, source_count: 0)
-    self.pendingImageSizes[id] = (r, source)
-    if !self.imageSizePosted {
-      self.imageSizePosted = true
-      DispatchQueue.main.async { [weak self] in self?.reportImageSizes() }
-    }
-    syncImageLoadSourceHook(self, id, generation, kind, source)
-    if let size, size.width > 0, size.height > 0 {
-      notifyImageLoadedHook(self, id, generation, kind, source, nil)
-    }
+    let record = ExactSceneNaturalImageSize(
+      session: session, revision: revision, node: id, generation: generation,
+      width: Float(size?.width ?? 0), height: Float(size?.height ?? 0), source_offset: 0,
+      source_count: 0)
+    pendingImageSizes[id] = (record, source)
+    guard !imageSizePosted else { return }
+    imageSizePosted = true
+    DispatchQueue.main.async { [weak self] in self?.reportImageSizes() }
   }
 
   func scheduleImagePriorityRebalance() {
@@ -82,50 +74,46 @@ extension SessionView {
     (view as? SceneImageView)?.resetRecycledImage()
   }
 
-  func buttonSymbol(_ snapshot: Snapshot, _ ids: inout [UInt32]) -> (UInt32, UIImage)? {
+  func buttonSymbolEntry(
+    _ snapshot: Snapshot, _ ids: inout [UInt32]
+  ) -> (UInt32, String, ExactSceneImageStyle?)? {
     for index in ids.indices.dropFirst() {
       let id = ids[index]
-      guard let row: ExactSceneImageSource = snapshot.row(id, .imagesource), row.kind == 2 else {
-        continue
-      }
+      guard (snapshot.row(id, .imagesource) as ExactSceneImageSource?)?.kind == 2 else { continue }
       // An unavailable symbol still owns its font. Keep it out of the title.
       ids.remove(at: index)
-      guard
-        let symbol = symbolImage(currentImageSource(snapshot, id))
-      else { return nil }
-      let style: ExactSceneImageStyle? = snapshot.row(id, .imagestyle)
-      let tint = imageTint(style)
-      if let paint = symbolPaint(style, tint),
-        let configured = symbol.applyingSymbolConfiguration(paint)
-      {
-        return (id, configured)
-      }
-      if let tint {
-        return (id, symbol.withTintColor(tint, renderingMode: .alwaysOriginal))
-      }
-      return (id, symbol)
+      return (id, currentImageSource(snapshot, id), snapshot.row(id, .imagestyle))
     }
     return nil
   }
 
+  func styledButtonSymbol(_ source: String, _ style: ExactSceneImageStyle?) -> UIImage? {
+    guard let symbol = symbolImage(source) else { return nil }
+    let tint = imageTint(style)
+    if let paint = symbolPaint(style, tint),
+      let configured = symbol.applyingSymbolConfiguration(paint)
+    {
+      return configured
+    }
+    return tint.map { symbol.withTintColor($0, renderingMode: .alwaysOriginal) } ?? symbol
+  }
+
+  func buttonSymbol(_ snapshot: Snapshot, _ ids: inout [UInt32]) -> (UInt32, UIImage)? {
+    guard let (id, source, style) = buttonSymbolEntry(snapshot, &ids) else { return nil }
+    return styledButtonSymbol(source, style).map { (id, $0) }
+  }
+
   private func imageTint(_ style: ExactSceneImageStyle?) -> UIColor? {
     if let ink = symbolForeground(style) { return ink }
+    guard let style, style.tint == 1 else { return nil }
     #if COLOUR_SCOPES
-      let tint: UIColor? = style.flatMap { style in
-        guard style.tint == 1 else { return nil }
-        return packedControlColour(style.light, style.dark)
-      }
+      return packedControlColour(style.light, style.dark)
     #else
-      let value = traitCollection.userInterfaceStyle == .dark ? style?.dark : style?.light
-      let tint =
-        style?.tint == 1
-        ? value.map { n in
-          UIColor(
-            red: CGFloat(n >> 24 & 255) / 255, green: CGFloat(n >> 16 & 255) / 255,
-            blue: CGFloat(n >> 8 & 255) / 255, alpha: CGFloat(n & 255) / 255)
-        } : nil
+      let n = traitCollection.userInterfaceStyle == .dark ? style.dark : style.light
+      return UIColor(
+        red: CGFloat(n >> 24 & 255) / 255, green: CGFloat(n >> 16 & 255) / 255,
+        blue: CGFloat(n >> 8 & 255) / 255, alpha: CGFloat(n & 255) / 255)
     #endif
-    return tint
   }
 
   private func symbolFont(_ id: UInt32, _ snapshot: Snapshot) -> UIFont? {
@@ -151,9 +139,10 @@ extension SessionView {
     #if !CANVAS
       let revision = snapshot.header.revision
     #endif
+    let frame = row?.kind == 0 ? snapshot.pixelRect(n.frame, in: snapshot.parent(id)) : n.frame
     let initialSize =
       (view.superview == nil || view.recycledImage || (n.frame.width > 0 && n.frame.height > 0))
-      ? n.frame.size : nil
+      ? frame.size : nil
     view.recycledImage = false
     let lazy = n.flags & SceneFlag.imageLazy != 0
     let frameInHost = view.window != nil ? view.convert(view.bounds, to: self) : n.frame
@@ -187,26 +176,12 @@ extension SessionView {
         return
       }
       #if CANVAS
-        guard let applied = self.snapshot, let mounted = applied.node(id),
-          mounted.generation == n.generation, self.imageSource(applied, id) == source
-        else { return }
-        let current: ExactSceneImageSource? = applied.row(id, .imagesource)
-        guard current?.kind == row?.kind else { return }
-        let r = ExactSceneNaturalImageSize(
-          session: applied.header.session, revision: applied.header.revision, node: id,
-          generation: mounted.generation, width: Float(size?.width ?? 0),
-          height: Float(size?.height ?? 0), source_offset: 0, source_count: 0)
+        guard let applied = self.currentImage(id, n.generation, source, row?.kind) else { return }
+        let (session, revision) = (applied.header.session, applied.header.revision)
       #else
-        let r = ExactSceneNaturalImageSize(
-          session: snapshot.header.session, revision: revision, node: id, generation: n.generation,
-          width: Float(size?.width ?? 0), height: Float(size?.height ?? 0), source_offset: 0,
-          source_count: 0)
+        let session = snapshot.header.session
       #endif
-      self.pendingImageSizes[id] = (r, source)
-      if !self.imageSizePosted {
-        self.imageSizePosted = true
-        DispatchQueue.main.async { [weak self] in self?.reportImageSizes() }
-      }
+      self.queueImageSize(session, revision, id, n.generation, source, size)
       if let size, size.width > 0, size.height > 0 {
         refreshChromeImage(self, id, n.generation)
         notifyImageLoadedHook(self, id, n.generation, view.loadedKind, source, view)
@@ -261,24 +236,19 @@ extension SessionView {
   }
 }
 
-@MainActor @inline(__always)
-private func syncImageLoadSourceHook<T: UIView>(
-  _: T, _: UInt32, _: UInt32, _: UInt32, _: String
+@MainActor func syncImageLoadSourceHook(
+  _: some UIView, _: UInt32, _: UInt32, _: UInt32, _: String
 ) {}
-@MainActor @inline(__always)
-private func notifyImageLoadedHook<T: UIView>(
-  _: T, _: UInt32, _: UInt32, _: UInt32, _: String, _: UIView?
+@MainActor func notifyImageLoadedHook(
+  _: some UIView, _: UInt32, _: UInt32, _: UInt32, _: String, _: UIView?
 ) {}
-@MainActor @inline(__always)
-private func notifyImageFailedHook<T: UIView>(
-  _: T, _: UInt32, _: UInt32, _: UInt32, _: String, _: UIView?
+@MainActor func notifyImageFailedHook(
+  _: some UIView, _: UInt32, _: UInt32, _: UInt32, _: String, _: UIView?
 ) {}
-@MainActor @inline(__always)
-private func refreshChromeImage<T: UIView>(_: T, _: UInt32, _: UInt32) {}
-@MainActor @inline(__always)
-private func resetImageLoadHook<T: UIView>(_: T, _: UInt32) {}
+@MainActor private func refreshChromeImage(_: some UIView, _: UInt32, _: UInt32) {}
+@MainActor private func resetImageLoadHook(_: some UIView, _: UInt32) {}
 
-@inline(__always) private func symbolPaint<T>(_ style: T?, _ tint: UIColor?) -> UIImage
+private func symbolPaint<T>(_ style: T?, _ tint: UIColor?) -> UIImage
   .SymbolConfiguration?
 { nil }
-@inline(__always) private func symbolForeground<T>(_ style: T?) -> UIColor? { nil }
+private func symbolForeground<T>(_ style: T?) -> UIColor? { nil }

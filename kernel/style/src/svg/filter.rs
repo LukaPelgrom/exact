@@ -4,6 +4,7 @@
 //! their equivalents)
 
 use crate::gradient::ColorText;
+use exact_num::push_text;
 
 /// One entry of CSS `filter` on an SVG element (Filter Effects 1 §7,
 /// §12): a reference to a `filter`, or a filter function.
@@ -97,7 +98,18 @@ impl FilterList {
             let open = rest.find('(')?;
             // A function's name meets its parenthesis: `saturate (2)` is
             // not a function.
-            let name = rest[..open].to_ascii_lowercase();
+            let raw_name = &rest[..open];
+            let mut lower_buf = [0u8; 16];
+            let name = if raw_name.len() > lower_buf.len() || !raw_name.is_ascii() {
+                return None;
+            } else if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                for (dst, &src) in lower_buf.iter_mut().zip(raw_name.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&lower_buf[..raw_name.len()]).ok()?
+            } else {
+                raw_name
+            };
             // The matching parenthesis: a colour may hold its own.
             let mut depth = 0;
             let close = open
@@ -112,7 +124,7 @@ impl FilterList {
             let arg = &rest[open + 1..close];
             rest = rest[close + 1..].trim_start();
             let one = |d: f32| amount(arg).map(|a| a.unwrap_or(d));
-            out.push(match name.as_str() {
+            out.push(match name {
                 "url" => {
                     let id = arg.trim().trim_matches(|c| c == '"' || c == '\'');
                     FilterFn::Url(id.strip_prefix('#').filter(|i| !i.is_empty())?.into())
@@ -135,16 +147,20 @@ impl FilterList {
                     angle(arg)?
                 }),
                 "drop-shadow" => {
-                    let mut lengths = Vec::new();
+                    let mut lengths = [0.0f32; 3];
+                    let mut nlen = 0usize;
                     let mut color = None;
                     // The lengths are together: a colour after the first
                     // ends them (`<color>? && <length>{2,3}`).
                     let mut ended = false;
                     for word in split_words(arg) {
                         match px(word) {
-                            Some(v) if lengths.len() < 3 && !ended => lengths.push(v),
+                            Some(v) if nlen < 3 && !ended => {
+                                lengths[nlen] = v;
+                                nlen += 1;
+                            }
                             _ if color.is_none() => {
-                                ended = !lengths.is_empty();
+                                ended = nlen > 0;
                                 color = Some(if word.eq_ignore_ascii_case("currentcolor") {
                                     None
                                 } else {
@@ -156,13 +172,13 @@ impl FilterList {
                             _ => return None,
                         }
                     }
-                    if lengths.len() < 2 || lengths.get(2).is_some_and(|b| *b < 0.0) {
+                    if nlen < 2 || (nlen == 3 && lengths[2] < 0.0) {
                         return None;
                     }
                     FilterFn::DropShadow(
                         lengths[0],
                         lengths[1],
-                        lengths.get(2).copied().unwrap_or(0.0),
+                        if nlen == 3 { lengths[2] } else { 0.0 },
                         color.flatten(),
                     )
                 }
@@ -186,37 +202,34 @@ impl FilterList {
         if self.0.is_empty() {
             return "none".into();
         }
-        let n = |v: f32| exact_num::Shortest(v as f64).to_string();
-        self.0
-            .iter()
-            .map(|f| match f {
-                FilterFn::Url(id) => match mode {
-                    ColorText::Css => {
-                        use cssparser::ToCss;
-                        cssparser::Token::UnquotedUrl(format!("#{id}").into()).to_css_string()
-                    }
-                    ColorText::Wire => format!("url(#{id})"),
-                },
-                FilterFn::Blur(v) => format!("blur({}px)", n(*v)),
-                FilterFn::Brightness(v) => format!("brightness({})", n(*v)),
-                FilterFn::Contrast(v) => format!("contrast({})", n(*v)),
-                FilterFn::Grayscale(v) => format!("grayscale({})", n(*v)),
-                FilterFn::HueRotate(v) => format!("hue-rotate({}deg)", n(*v)),
-                FilterFn::Invert(v) => format!("invert({})", n(*v)),
-                FilterFn::Opacity(v) => format!("opacity({})", n(*v)),
-                FilterFn::Saturate(v) => format!("saturate({})", n(*v)),
-                FilterFn::Sepia(v) => format!("sepia({})", n(*v)),
+        let n = |v: &f32| exact_num::Shortest(f64::from(*v));
+        let mut out = String::with_capacity(self.0.len() * 20);
+        for (i, f) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            match f {
+                FilterFn::Url(id) => out.push_str(&super::url_text(id, mode)),
+                FilterFn::Blur(v) => push_text!(&mut out, "blur({}px)", n(v)),
+                FilterFn::Brightness(v) => push_text!(&mut out, "brightness({})", n(v)),
+                FilterFn::Contrast(v) => push_text!(&mut out, "contrast({})", n(v)),
+                FilterFn::Grayscale(v) => push_text!(&mut out, "grayscale({})", n(v)),
+                FilterFn::HueRotate(v) => push_text!(&mut out, "hue-rotate({}deg)", n(v)),
+                FilterFn::Invert(v) => push_text!(&mut out, "invert({})", n(v)),
+                FilterFn::Opacity(v) => push_text!(&mut out, "opacity({})", n(v)),
+                FilterFn::Saturate(v) => push_text!(&mut out, "saturate({})", n(v)),
+                FilterFn::Sepia(v) => push_text!(&mut out, "sepia({})", n(v)),
                 FilterFn::DropShadow(x, y, b, c) => {
-                    let mut color = String::new();
+                    push_text!(&mut out, "drop-shadow({}px {}px {}px", n(x), n(y), n(b));
                     if let Some(c) = c {
-                        color.push(' ');
-                        crate::gradient::color_text(&mut color, *c, mode);
+                        out.push(' ');
+                        crate::gradient::color_text(&mut out, *c, mode);
                     }
-                    format!("drop-shadow({}px {}px {}px{color})", n(*x), n(*y), n(*b))
+                    out.push(')');
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+            }
+        }
+        out
     }
 
     /// Every number is finite.
@@ -231,29 +244,18 @@ impl FilterList {
 }
 
 /// Words separated by white space, a function's parentheses kept whole.
-fn split_words(t: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut depth, mut start) = (0, None);
-    for (i, c) in t.char_indices() {
+fn split_words(t: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    t.split(move |c: char| {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
-            c if c.is_whitespace() && depth == 0 => {
-                if let Some(s) = start.take() {
-                    out.push(&t[s..i]);
-                }
-                continue;
-            }
+            _ if c.is_whitespace() && depth == 0 => return true,
             _ => {}
         }
-        if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(s) = start {
-        out.push(&t[s..]);
-    }
-    out
+        false
+    })
+    .filter(|w| !w.is_empty())
 }
 
 #[cfg(test)]
