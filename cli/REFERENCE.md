@@ -58,6 +58,8 @@ Verbs:
   setup            Check host prerequisites.
   release          Inspect, sign or stage a mobile release.
   build            Build Web, Mac or Linux, stamp iOS, or export mobile packages.
+  keys             Create an offline trust root and release keys.
+  sign             Sign an approved update manifest offline.
   push             Check, stage or publish local updates.
   symbolicate      Resolve a release fault record offline against a sidecar symbol archive.
   migrate          Inspect an Exact 2 project or migrate one Contract file.
@@ -111,7 +113,7 @@ Run `exact --static-web build APP --out DIRECTORY` to publish a site. See the [w
 - [Requests, records and checkpoints](#requests-records-and-checkpoints): [`requests`](#requests), [`answer`](#answer), [`record`](#record), [`why`](#why), [`checkpoint`](#checkpoint), [`reopen`](#reopen), [`leases`](#leases), [`handles`](#handles)
 - [Studio scenarios](#studio-scenarios): [`studio declare`](#studio-declare), [`studio select`](#studio-select), [`studio deselect`](#studio-deselect), [`studio input`](#studio-input), [`studio edit`](#studio-edit), [`studio tick`](#studio-tick), [`studio show`](#studio-show)
 - [Test and verify](#test-and-verify): [`test`](#test), [`verify`](#verify)
-- [Build and release](#build-and-release): [`build`](#build), [`release`](#release), [`push`](#push), [`symbolicate`](#symbolicate)
+- [Build and release](#build-and-release): [`build`](#build), [`release`](#release), [`keys`](#keys), [`sign`](#sign), [`push`](#push), [`symbolicate`](#symbolicate)
 
 ## Help and feedback
 
@@ -5153,6 +5155,88 @@ Its result, when it passes:
     "state",
     "signed",
     "store"
+  ],
+  "type": "object"
+}
+```
+
+### `keys`
+
+```text
+exact keys: Create an offline trust root and release keys.
+
+Usage: exact keys <config> --out <string>
+
+Keep the new directory private and outside the app. Copy only delivery.json into the build. Back up root.pk8 offline.
+
+Hosts: none; it takes no host.
+Target: <config>, required. Bootstrap JSON without root_text or root_version.
+Arguments:
+  --out <string>  required. New directory for unencrypted keys.
+Global flags: --json, --strict, --help.
+Side effects: writes-files.
+Progress: none. Cancellation: per-file.
+Refusals: sign.refused, and the parser's.
+`exact explain <id>` explains a refusal.
+```
+
+Its result, when it passes:
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "bootstrap": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "bootstrap"
+  ],
+  "type": "object"
+}
+```
+
+### `sign`
+
+```text
+exact sign: Sign an approved update manifest offline.
+
+Usage: exact sign <manifest> --keys <string> --bootstrap <path> --sha256 <string> --sequence <integer> --commit <string>
+
+Verify the digest and the signed result, advance the sequence and write update.json beside the manifest. Use exact push to publish.
+
+Hosts: none; it takes no host.
+Target: <manifest>, required. Unsigned manifest.json.
+Arguments:
+  --keys <string>  required. Private release directory from exact keys.
+  --bootstrap <path>  required. The build's delivery.json.
+  --sha256 <string>  required. Approved manifest SHA-256 in lowercase hex.
+  --sequence <integer>  required. Sequence above the last signed release.
+  --commit <string>  required. Source revision for this manifest.
+Global flags: --json, --strict, --help.
+Side effects: writes-files.
+Progress: none. Cancellation: per-file.
+Refusals: sign.refused, and the parser's.
+`exact explain <id>` explains a refusal.
+```
+
+Its result, when it passes:
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "sequence": {
+      "type": "integer"
+    },
+    "update": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "update",
+    "sequence"
   ],
   "type": "object"
 }

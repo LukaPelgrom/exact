@@ -63,8 +63,7 @@ Omit credentials, query strings and fragments from the URL.
 
 ### Create a trust root
 
-The [reference signer](../../tools/signer.rs) runs from a
-source checkout. For a new stream, save the build inputs in
+The installed CLI signs updates offline. For a new stream, save the build inputs in
 `config.json`. Replace the example domain, origin and binary values with
 those of the app. Include any installed `grants` and `linked_capabilities`.
 
@@ -85,7 +84,7 @@ The signer saves unencrypted Ed25519 PKCS#8 keys. Keep the entire
 directory outside the checkout and any published files.
 
 ```sh
-cargo run --locked -p exact-delivery --example signer -- keys ../private/notes config.json
+exact keys config.json --out ../private/notes
 cp ../private/notes/delivery.json ../my-app/delivery.json
 ```
 
@@ -101,13 +100,14 @@ a replacement binary before expiry.
 Prepare the manifest and blobs described below. Sign an initial recovery
 snapshot of the embedded generation with sequence 1. For a successor,
 use the digest approved by `exact push --check` and a higher sequence.
-Supply the source revision that produced the manifest. Run from the
-checkout, with `delivery.json` from the build.
+Supply the source revision that produced the manifest and the build’s
+`delivery.json`. For the recovery snapshot, compute the SHA-256 of the
+reviewed manifest bytes and use it as `approved_sha256`.
 
 ```sh
-cargo run --locked -p exact-delivery --example signer -- sign \
-  ../private/notes/release delivery.json next/manifest.json \
-  "$approved_sha256" 2 "$revision"
+exact sign next/manifest.json --keys ../private/notes/release \
+  --bootstrap delivery.json --sha256 "$approved_sha256" \
+  --sequence 2 --commit "$revision"
 ```
 
 The signer checks the exact manifest bytes, signs targets and a timestamp
@@ -135,10 +135,10 @@ exact push --check --bootstrap delivery.json --recovery prior/update.json \
   --candidate next/manifest.json --json
 ```
 
-Save `result.comparison` as `comparison`. Give the external release signer the
-exact manifest identified by `result.manifest_sha256` and `result.manifest_bytes`.
-The signer assigns a new sequence and returns signed update metadata in
-`next/update.json`. The CLI does not issue signatures.
+Save `result.comparison` as `comparison`. Review the manifest identified
+by `result.manifest_sha256` and `result.manifest_bytes`. Use that digest
+as `approved_sha256` with [exact sign](#sign-an-update). Bring the resulting
+`next/update.json` back to the staging machine.
 
 ```sh
 exact push --stage --bootstrap delivery.json --recovery prior/update.json \

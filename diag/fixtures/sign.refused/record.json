@@ -1,0 +1,28 @@
+{
+  "id": "sign.refused",
+  "class": "finding",
+  "severity": "error",
+  "message": "supply a fresh bootstrap without root_text or root_version",
+  "range": null,
+  "lost": "Nothing was published. Check the output directory before retrying.",
+  "expected": null,
+  "actual": null,
+  "related": [],
+  "host_fact": null,
+  "fixes": [
+    {
+      "title": "Review the signing inputs",
+      "applicability": "none",
+      "action": {
+        "kind": "command",
+        "argv": [
+          "exact",
+          "help",
+          "keys"
+        ]
+      }
+    }
+  ],
+  "doc": "diag/REFERENCE.md#sign.refused",
+  "consequences": []
+}

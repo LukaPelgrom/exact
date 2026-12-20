@@ -38,7 +38,8 @@
 # 61: Report an incompatible OTA candidate as a release finding.
 # Mobile producer and signed update refusals (LLP 1209.002.000).
 # 64: An installed Android builder can refuse module inputs (LLP 1172.008.003 D3).
-ids = 64
+# 65: Offline release key generation and signing (LLP 1172.014 E5).
+ids = 65
 
 # The reference page's sections, in order. A section lists the ids that start
 # with each of its prefixes, in prefix order then table order. Every id matches
@@ -69,7 +70,7 @@ prefixes = ["studio."]
 
 [[section]]
 title = "Development and delivery"
-prefixes = ["dev.", "build.", "push."]
+prefixes = ["dev.", "build.", "sign.", "push."]
 
 [[diagnostic]]
 id = "cli.missing-verb"
@@ -876,4 +877,14 @@ severity = "error"
 title = "The update comparison could not complete"
 rule = """
 Check the proposed manifest against a signed predecessor and a supplied bootstrap. Stage the same comparison with the signed candidate in a fresh directory (LLP 1209.002.000 D3).
+"""
+
+[[diagnostic]]
+id = "sign.refused"
+layer = "cli"
+class = "finding"
+severity = "error"
+title = "Offline update signing could not complete"
+rule = """
+Use a new private directory for key generation. Sign the approved manifest with the matching release keys, bootstrap and a fresh sequence (LLP 1172.014 E5).
 """

@@ -13,6 +13,7 @@ mod linux;
 pub mod module;
 pub mod operations;
 pub mod release;
+pub mod signing;
 pub mod update;
 #[cfg(unix)]
 pub mod verify;

@@ -103,7 +103,7 @@ fn macos_locates_unpresented_roles_and_field_types_before_packaging() {
 
 #[test]
 fn macos_check_and_build_locate_the_vector_catalogue_refusal() {
-    let refused = r#"component App:
+    let bound_points = r#"component App:
   state pts = "0,0 4,4"
   view:
     svg(width=24, height=24):
@@ -116,7 +116,10 @@ fn macos_check_and_build_locate_the_vector_catalogue_refusal() {
         let issue = finding(&out, key).unwrap_or_else(|| panic!("{command}: {:?}", out.findings));
         let span = issue.range.as_ref().unwrap();
         assert_eq!(span.line, 5);
-        assert_eq!(span.column, if token == "points" { 16 } else { 7 });
+        assert_eq!(
+            span.column,
+            if token == "stroke-miterlimit" { 16 } else { 7 }
+        );
         assert_eq!(&text[span.start..span.end], token);
         let fix = issue.expected.as_deref().unwrap();
         assert!(
@@ -137,7 +140,11 @@ fn macos_check_and_build_locate_the_vector_catalogue_refusal() {
     let invalid = bound_path.replace("d=d", r#"d="M0 0Lbroken""#);
     let command = "exact check macos --strict";
     let check_refusals = |cmd| {
-        check(cmd, refused, "points", "Use literal geometry");
+        let refused = bound_points.replace(
+            "points=pts",
+            r#"stroke-miterlimit=(pts == "" ? 3 : 4), points=pts"#,
+        );
+        check(cmd, &refused, "stroke-miterlimit", "Write a literal number");
         check(cmd, &invalid, "path", "Correct the path data");
     };
     check_refusals(command);
@@ -147,6 +154,7 @@ fn macos_check_and_build_locate_the_vector_catalogue_refusal() {
     let literal = bound_path.replace("d=d", r#"d="M0 0L4 4", stroke=(d == "" ? "red" : "blue")"#);
     for (host, text) in [
         (command, bound_path),
+        (command, bound_points),
         (command, literal.as_str()),
         ("exact check ios", bound_path),
     ] {

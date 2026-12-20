@@ -83,7 +83,7 @@ refusals = [
 # Raised by the hostless verify (LLP 1172.025 A8): one verb, `verify`, its page, its two
 # bounded arguments and its line in the list, inside the help-byte budget's reserve.
 [budget]
-verbs = 53 # Inspect signing and export approved products (LLP 1265.000 D2).
+verbs = 55 # Includes offline keys and sign (LLP 1172.014 E5).
 # +1428 buys scroll and clock: two input pages, arguments, named refusals and list entries.
 # +1000 reserves the provenance page and inspection fields.
 # +36 buys `requests` saying it lists app calls (LLP 1172.005 E20).
@@ -113,7 +113,8 @@ verbs = 53 # Inspect signing and export approved products (LLP 1265.000 D2).
 # +1129 covers release diagnostics, approval and local export (LLP 1265.000 D2).
 # +320 covers release sets and strict fleet membership (LLP 1265.006 D4).
 # +351 covers the Linux desktop CLI and Debian package options (LLP 1231.000).
-help_bytes = 48403
+# +1657 documents offline key generation and signing (LLP 1172.014 E5).
+help_bytes = 50060
 
 [[flag]]
 name = "json"
@@ -167,7 +168,7 @@ verbs = ["test", "verify"]
 
 [[section]]
 title = "Build and release"
-verbs = ["build", "release", "push", "symbolicate"]
+verbs = ["build", "release", "keys", "sign", "push", "symbolicate"]
 
 [[operation]]
 verb = "help"
@@ -2425,6 +2426,42 @@ output = '''
   }
 }
 '''
+
+[[operation]]
+verb = "keys"
+summary = "Create an offline trust root and release keys."
+description = "Keep the new directory private and outside the app. Copy only delivery.json into the build. Back up root.pk8 offline."
+handler = "crate::ops::signing::keys"
+hosts = []
+target = { name = "config", required = true, help = "Bootstrap JSON without root_text or root_version." }
+args = [
+  { name = "out", type = "string", required = true, help = "New directory for unencrypted keys." },
+]
+side_effects = ["writes-files"]
+progress = "none"
+cancellation = "per-file"
+refusals = ["sign.refused"]
+output = '''{"type":"object","required":["bootstrap"],"properties":{"bootstrap":{"type":"string"}},"additionalProperties":false}'''
+
+[[operation]]
+verb = "sign"
+summary = "Sign an approved update manifest offline."
+description = "Verify the digest and the signed result, advance the sequence and write update.json beside the manifest. Use exact push to publish."
+handler = "crate::ops::signing::sign"
+hosts = []
+target = { name = "manifest", required = true, help = "Unsigned manifest.json." }
+args = [
+  { name = "keys", type = "string", required = true, help = "Private release directory from exact keys." },
+  { name = "bootstrap", type = "path", required = true, help = "The build's delivery.json." },
+  { name = "sha256", type = "string", required = true, help = "Approved manifest SHA-256 in lowercase hex." },
+  { name = "sequence", type = "integer", required = true, min = 1, max = 9223372036854775807, help = "Sequence above the last signed release." },
+  { name = "commit", type = "string", required = true, help = "Source revision for this manifest." },
+]
+side_effects = ["writes-files"]
+progress = "none"
+cancellation = "per-file"
+refusals = ["sign.refused"]
+output = '''{"type":"object","required":["update","sequence"],"properties":{"update":{"type":"string"},"sequence":{"type":"integer"}},"additionalProperties":false}'''
 
 [[operation]]
 verb = "push"

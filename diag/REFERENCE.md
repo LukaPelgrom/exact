@@ -9,7 +9,7 @@ Choose a section by ID prefix.
 - [Checks and fixes](#checks-and-fixes): `check.*`, `fmt.*`, `fix.*`, `verify.*`
 - [Sessions](#sessions): `session.*`
 - [Studio boards](#studio-boards): `studio.*`
-- [Development and delivery](#development-and-delivery): `dev.*`, `build.*`, `push.*`
+- [Development and delivery](#development-and-delivery): `dev.*`, `build.*`, `sign.*`, `push.*`
 
 ## Command line
 
@@ -54,7 +54,7 @@ Its record:
   error[cli.unknown-verb] usage: The verb is not in the operation table
     `verison` is not a verb
     at        command:1:7 (bytes 6..13)
-    expected  one of: help, version, ops, explain, fix, governs, open, press, type, back, show, select, deselect, requests, answer, wait, provenance, lookup, inspect, set-token, set-style, undo, reopen, style, close, record, why, scroll, clock, studio declare, studio select, studio deselect, studio input, studio edit, studio tick, studio show, checkpoint, leases, handles, test, verify, update, dev, fmt, check, setup, release, build, push, symbolicate, migrate, feedback, module
+    expected  one of: help, version, ops, explain, fix, governs, open, press, type, back, show, select, deselect, requests, answer, wait, provenance, lookup, inspect, set-token, set-style, undo, reopen, style, close, record, why, scroll, clock, studio declare, studio select, studio deselect, studio input, studio edit, studio tick, studio show, checkpoint, leases, handles, test, verify, update, dev, fmt, check, setup, release, build, keys, sign, push, symbolicate, migrate, feedback, module
     actual    `verison`
     lost      Nothing ran.
     fix       Did you mean `version`?: exact version [possibly wrong: read it first]
@@ -749,6 +749,7 @@ Failing input:
   $ exact check app.contract
 exact build ios --release --plan
 exact release ios
+exact migrate --write
 
 Its record:
   error[check.finding] finding: Contract compiler check reported an error
@@ -2243,6 +2244,30 @@ Its record:
     lost      No package or symbol archive was produced.
     fix       Inspect the build plan: exact build android --plan --json --release --profile play [a step to complete]
     doc       diag/REFERENCE.md#build.producer-unavailable
+
+It has no machine-applicable fix: its fixes are steps to complete.
+```
+
+<a id="sign.refused"></a>
+### `sign.refused`
+
+Offline update signing could not complete. finding, error; emitted by cli.
+
+```text
+Use a new private directory for key generation. Sign the approved manifest with the matching release keys, bootstrap and a fresh sequence (LLP 1172.014 E5).
+
+Failing input:
+  $ exact keys config.json --out private
+exact sign config.json --keys private --bootstrap config.json --sha256 bad --sequence 1 --commit test
+  --- config.json
+  {"root_version":1}
+
+Its record:
+  error[sign.refused] finding: Offline update signing could not complete
+    supply a fresh bootstrap without root_text or root_version
+    lost      Nothing was published. Check the output directory before retrying.
+    fix       Review the signing inputs: exact help keys [a step to complete]
+    doc       diag/REFERENCE.md#sign.refused
 
 It has no machine-applicable fix: its fixes are steps to complete.
 ```

@@ -1,0 +1,2 @@
+exact keys config.json --out private
+exact sign config.json --keys private --bootstrap config.json --sha256 bad --sequence 1 --commit test

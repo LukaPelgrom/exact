@@ -391,7 +391,10 @@ fn ios_vector_refusals_locate_each_dynamic_operand() {
         operands.push(attr);
     }
     operands.sort_unstable();
-    assert_eq!(operands, ["cx", "stroke-miterlimit"], "{report:?}");
+    assert_eq!(operands, ["stroke-miterlimit"], "{report:?}");
+    let fixed = source.replace("stroke-miterlimit=w", "stroke-miterlimit=4");
+    let (accepted, _) = run("exact check ios", &[("app.contract", fixed.as_bytes())]);
+    assert_eq!(accepted.exit_code, 0, "{accepted:?}");
 }
 
 #[test]
