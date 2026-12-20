@@ -1,5 +1,6 @@
 //! Pattern documents and their URL projection (LLP 1172.011).
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::route_scroll::{client, private_paths, scalar_session, scroll_kinds, scroll_session};
 use crate::{
     active::events::replace_once,
@@ -184,7 +185,7 @@ pub(crate) fn href_helper(plan: &Plan) -> Result<String, String> {
     }
     if let Some(guard) = external_return(plan) {
         let start = "function routeHref(r){";
-        source = replace_once(&source, start, &format!("{start}{guard}"))?;
+        source.patch(start, &format!("{start}{guard}"))?;
     }
     Ok(source)
 }
@@ -213,9 +214,10 @@ fn navigation_helpers(
     let hash = |include| if include { "+url.hash" } else { "" };
     let mut external = external_guard(plan, "a");
     // A sign-out link can dispatch navigate after click() returns.
-    if plan.fetch_named("exactSignOut").is_some() {
-        external.push_str("if(a?.exactSignOut)return;");
-    }
+    external.push_if(
+        plan.fetch_named("exactSignOut").is_some(),
+        "if(a?.exactSignOut)return;",
+    );
     let mut js = checked_route_hooks(
         include_str!("route-links.js").into(),
         &[
@@ -240,10 +242,8 @@ fn navigation_helpers(
                 "/*action*/",
                 if authored && crate::active::events::hover(plan) {
                     "if(owner){if(!owner._retired)owner._navigateRun({location:raw,stopPropagation(){}});return;}"
-                } else if authored {
-                    "if(owner){owner._navigateRun({location:raw,stopPropagation(){}});return;}"
                 } else {
-                    ""
+                    pick(authored, "if(owner){owner._navigateRun({location:raw,stopPropagation(){}});return;}")
                 },
             ),
             ("/*owner*/", link_owner(authored)),
@@ -253,12 +253,11 @@ fn navigation_helpers(
         js = href_helper(plan)? + &js;
     }
     let prepare = deferred && crate::regions::redirects(plan);
-    if literal_regions {
-        js.push_str("const name=routeURL(destination).row.name;");
-    }
-    if deferred {
-        js.push_str("routeCapture();");
-    }
+    js.push_if(
+        literal_regions,
+        "const name=routeURL(destination).row.name;",
+    );
+    js.push_if(deferred, "routeCapture();");
     // Interception commits a new entry before the handler runs. Let an
     // authored return to an ancestor pop its original entry and restore focus.
     if !deferred
@@ -758,9 +757,10 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Resul
         js.push_str("while(row.parent!==null){depth++;row=routeRows[row.parent];}");
     }
     js.push_str("nav=[d.row.notfound?1:depth,d.row.name,d.url,routeRows.find(r=>!r.notfound&&r.parent===null).name,paramNames.map(n=>d.params[n]),location.hash.slice(1)];");
-    if reads_depth {
-        js.push_str("var visitCount=d.row.notfound||d.ctx?2:depth+1;");
-    }
+    js.push_if(
+        reads_depth,
+        "var visitCount=d.row.notfound||d.ctx?2:depth+1;",
+    );
     js.push_str("if(location.pathname+location.search!==d.url)history.replaceState(history.state,'',d.url+location.hash);}catch(refusal){r.textContent=JSON.stringify(refusal);return;}const k='';");
     if expanded(plan) {
         js=js.replace("let nav;", "const roots=routeRows.filter(r=>!r.notfound&&r.parent===null);let nav;")
@@ -1084,7 +1084,7 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
     let source = select_template(&source, "refresh", requests::refreshable(plan));
     let mut source = select_template(&source, "hydrate", options.hydrate);
     if plan.facts.development {
-        source = replace_once(&source, "crypto.randomUUID()", crate::mutation::PREVIEW_ID)?;
+        source.patch("crypto.randomUUID()", crate::mutation::PREVIEW_ID)?;
     }
     let sweep = !options.deferred_local && crate::mutation::order_route_gates(plan, &mut source)?;
     let esm = crate::app_data::esm::enabled(plan);
@@ -1103,10 +1103,7 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
     let source = select_template(&source, "route-delivery", !options.deferred_local);
     let source = select_template(&source, "tab-focus", plan.routes.iter().any(|r| r.tab));
     let autofocus = plan.facts.route_options.client_shell
-        && plan.view_bindings().any(|b| {
-            b.kind == exact_plan::BindingKind::Prop
-                && b.id == exact_kernel_style::PropId::Autofocus as u16
-        });
+        && crate::plan::has_prop(plan.view_bindings(), exact_kernel_style::PropId::Autofocus);
     let source = select_template(&source, "arrival-autofocus", autofocus);
     let visit_params = parameterized || options.has_continuation;
     let source = select_template(&source, "path-params", parameterized);
@@ -1181,10 +1178,11 @@ pub(crate) fn session(plan: &Plan, options: Session) -> Result<String, String> {
         ",[data-route-top=false]:not([data-route-width]),[data-route-top=false]:not([data-route-width]) *"
     } else if !plan.route_splits.is_empty() {
         ",[data-route-top=false]:not([data-route-list]),[data-route-top=false]:not([data-route-list]) *"
-    } else if split::selected(plan) {
-        ",[data-route-top=false],[data-route-top=false] *"
     } else {
-        ""
+        pick(
+            split::selected(plan),
+            ",[data-route-top=false],[data-route-top=false] *",
+        )
     };
     checked_route_hooks(
         source,
@@ -1211,7 +1209,7 @@ pub(crate) fn wrap_direct_handlers(plan: &Plan, development: bool) -> bool {
 }
 
 pub(crate) fn entry_frame(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
-    node.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+    crate::plan::bindings(plan, node).any(|b| {
         b.kind == exact_plan::BindingKind::Prop
             && b.id == exact_kernel_style::PropId::NavigationKey as u16
             && exact_plan::bytecode::instructions(plan.code(b.expr))

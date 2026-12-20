@@ -2,6 +2,7 @@
 //!
 //! Runs once on the merged program (after multi-file `sources.rs` + `scope::rescope`,
 //! or at the end of single-file `parse()`):
+//! - Orders each component's states after the states their initializers read.
 //! - Reorders explicit `app Root uses [...]` to `file.components[0]`.
 //! - Resolves inferred `resource`/`mutation` shapes (`TypeExpr::Infer`) from `source_shapes`.
 //! - Resolves shorthand string-vocabulary `enum Sort = *"a" | "b"` across all files.
@@ -36,8 +37,10 @@ pub const EXACT_RM_SHAPE: &str = "@ExactRM";
 pub(crate) const WIDTH_PREFIX: &str = "@width ";
 
 /// Normalize all Contract vNext constructs on the merged program in place (`LLP 1223.001` D1).
-/// Returns immediately with zero allocations when no vNext constructs appear.
 pub fn normalize_merged(file: &mut File) -> Result<(), SyntaxError> {
+    file.components
+        .iter_mut()
+        .for_each(crate::dependencies::order_states);
     let has_vnext = file.names.vnext.is_some()
         || file.styles.iter().any(style_needs_normalization)
         || file.components.iter().any(component_needs_normalization);

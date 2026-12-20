@@ -23,10 +23,7 @@ pub const PLAIN_ACK: &str = r#"func acknowledgeAppRevision(_ host: SessionView, 
 "#;
 
 pub fn emit_dialog_ack(header: &mut String, swift: &mut String, prefix: &str) {
-    header.push_str(&format!(
-        "bool {prefix}acknowledge_dialogs(void *, const ExactSceneAcknowledgement *, void *, void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t));\n\
-         void {prefix}set_presented_dialogs(void *, const uint32_t *, size_t);\n"
-    ));
+    super::captured_inputs::dialog_header(header, prefix);
     swift.push_str(&format!(
         r#"func acknowledgeAppRevision(_ host: SessionView, _ session: UnsafeMutableRawPointer, _ ack: inout ExactSceneAcknowledgement) -> Bool {{
   var commands: [MacDialogCommand] = []

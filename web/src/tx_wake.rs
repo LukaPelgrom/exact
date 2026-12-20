@@ -111,13 +111,7 @@ fn eligible(plan: &Plan, boot: &crate::tx_lazy::Boot, doc: &TxDoc) -> bool {
         && !doc.has_reactive_each
         && plan.timers.is_empty()
         && plan.resources.is_empty()
-        && plan.module_events.is_empty()
-        && plan.tools.is_empty()
-        && plan.sequences.is_empty()
-        && !plan.facts.drawings.enabled()
-        && !plan.facts.media.enabled()
-        && !plan.facts.modules.enabled()
-        && !crate::window_mode::enabled(plan)
+        && crate::tx_lazy::can_wait_for_input(plan)
         && !crate::events::root_capture(plan)
 }
 

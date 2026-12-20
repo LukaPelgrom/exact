@@ -1,3 +1,4 @@
+use crate::events::Template;
 use std::borrow::Cow;
 
 pub(crate) fn pick(enabled: bool, fragment: &str) -> &str {
@@ -47,9 +48,10 @@ pub(crate) fn owned(template: &str) -> Cow<'_, str> {
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .next();
         out.push('.');
-        if matches!(property, Some("value" | "checked" | "selectedIndex")) {
-            out.push_str("/*control*/");
-        }
+        out.push_if(
+            matches!(property, Some("value" | "checked" | "selectedIndex")),
+            "/*control*/",
+        );
         out.push_str(chunk);
     }
     out.into()
@@ -188,10 +190,11 @@ impl RowHooks {
                     if self.window_items {
                         // A band can place existing slots without replaying their accepted contents.
                         "else if(row.windowPitch!==undefined)windowRows(node,row);else if(row.windowItem)windowPatchItem(node,row.windowItem);"
-                    } else if self.window_rows {
-                        "else if(row.windowPitch!==undefined)windowRows(node,row);"
                     } else {
-                        ""
+                        pick(
+                            self.window_rows,
+                            "else if(row.windowPitch!==undefined)windowRows(node,row);",
+                        )
                     },
                 ),
                 ("inert", inert),
@@ -226,7 +229,7 @@ pub(crate) fn row_runtime() -> String {
 pub(crate) fn parts(template: &str, values: &[(&str, &str)]) -> Result<String, String> {
     let mut text = template.to_owned();
     for (name, body) in values {
-        text = crate::events::replace_once(&text, &format!("/*control.{name}*/"), body)?;
+        text.patch(&format!("/*control.{name}*/"), body)?;
     }
     Ok(text)
 }

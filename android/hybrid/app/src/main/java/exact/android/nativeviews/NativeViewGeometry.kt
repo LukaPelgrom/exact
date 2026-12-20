@@ -365,7 +365,7 @@ internal fun punchNativeViewDescendantsGeometry(
         canvas.clipRect(0f, 0f, wPx, hPx)
         canvas.translate(
             -(container.scrollX * density).roundToInt().toFloat(),
-            -(container.scrollY * density).roundToInt().toFloat(),
+            -(scene.shownScrollY(container) * density).roundToInt().toFloat(),
         )
     } else if (container.clipEnabled) {
         canvas.clipRect(
@@ -714,7 +714,7 @@ internal fun projectNativeViewGeometryCore(
         }
         if (p.isScrollable) {
             addClipRect(0f, 0f, p.shownWidth, pH)
-            m.preTranslate(-p.scrollX, -p.scrollY)
+            m.preTranslate(-p.scrollX, -scene.shownScrollY(p))
         } else if (p.clipEnabled) {
             addClipRect(p.clipX, p.clipY, p.clipX + p.clipW, p.clipY + p.clipH)
         }
@@ -1391,9 +1391,10 @@ private fun hitVirtualNodeNativeViews(
     val clipped = !node.isScrollable && node.clipEnabled &&
         (nx < node.clipX || ny < node.clipY || nx > node.clipX + node.clipW || ny > node.clipY + node.clipH)
     val childX = if (node.isScrollable) nx + node.scrollX else nx
-    val childY = if (node.isScrollable) ny + node.scrollY else ny
+    val scrollY = if (node.isScrollable) scene.shownScrollY(node) else 0f
+    val childY = ny + scrollY
     val nextClipBottom = when {
-        node.isScrollable -> minOf(localClipBottom, h) + node.scrollY
+        node.isScrollable -> minOf(localClipBottom, h) + scrollY
         node.clipEnabled -> minOf(localClipBottom, node.clipY + node.clipH)
         column != null -> maxOf(h, localClipBottom)
         else -> localClipBottom

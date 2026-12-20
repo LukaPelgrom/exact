@@ -3,7 +3,7 @@ use crate::plan::Plan;
 use exact_diag::Diagnostic;
 use exact_kernel_style::{PropId, StyleId};
 use exact_motion::{Property, SpringConfig, TimingFunction, TransitionProperty, Transitions};
-use exact_plan::{BindingKind, EventKind, NodesId};
+use exact_plan::{EventKind, NodesId};
 use std::path::Path;
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -57,11 +57,7 @@ fn checked<'a>(plan: &'a Plan<'_>) -> &'a Checked {
 fn shape(plan: &Plan) -> Checked {
     use crate::projection::props;
     let mut selected = HeightDrags::default();
-    if !releases(plan)
-        && !plan
-            .view_bindings()
-            .any(|b| b.kind == BindingKind::Prop && b.id == PropId::HeightDragFor as u16)
-    {
+    if !releases(plan) && !crate::plan::has_prop(plan.view_bindings(), PropId::HeightDragFor) {
         return Ok(selected);
     }
     for (site, node) in plan.view_nodes() {
@@ -71,10 +67,9 @@ fn shape(plan: &Plan) -> Checked {
             continue;
         }
         let handle = NodesId(site as u32);
-        let release = node
-            .handlers
-            .iter()
-            .any(|id| plan.handler(id).event == EventKind::Heightrelease);
+        let release = plan
+            .events(&node)
+            .any(|event| event == EventKind::Heightrelease);
         let property = props::binding(plan, site, PropId::HeightDragFor);
         if release && property.is_none() && crate::events::node_has_gesture(plan, site) {
             continue;

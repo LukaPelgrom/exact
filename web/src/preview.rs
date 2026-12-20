@@ -2,7 +2,7 @@
 use crate::plan::Plan;
 use crate::projection::props;
 use exact_kernel_style::{NodeType, PropId};
-use exact_plan::{BindingKind, EventKind, NodesRow};
+use exact_plan::{EventKind, NodesRow};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -38,11 +38,7 @@ fn url_origin(source: &str) -> Option<String> {
 }
 
 fn value<'a>(plan: &'a Plan, node: &NodesRow, prop: PropId) -> Option<&'a str> {
-    let row = node
-        .bindings
-        .iter()
-        .map(|id| plan.binding(id))
-        .find(|b| b.kind == BindingKind::Prop && b.id == prop as u16)?;
+    let row = crate::plan::first_prop(plan, node, prop)?;
     crate::routes::split::literal_value(plan, row.expr)
 }
 

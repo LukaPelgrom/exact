@@ -282,15 +282,11 @@ pub(crate) fn needs_control(
 }
 
 pub(crate) fn supplies_value(plan: &crate::plan::Plan, node: &NodesRow) -> bool {
-    node.bindings.iter().any(|id| {
-        let binding = plan.binding(id);
-        binding.kind == exact_plan::BindingKind::Prop && binding.id == PropId::Value as u16
-    })
+    crate::plan::first_prop(plan, node, PropId::Value).is_some()
 }
 
 pub(crate) fn bound_value(plan: &crate::plan::Plan, node: &NodesRow) -> bool {
-    node.bindings.iter().any(|id| {
-        let binding = plan.binding(id);
+    crate::plan::bindings(plan, node).any(|binding| {
         let property = PropId::from_wire(binding.id);
         binding.kind == exact_plan::BindingKind::Prop
             && matches!(property, Some(PropId::Value | PropId::Checked))
@@ -390,8 +386,7 @@ pub(crate) fn unread_control(plan: &crate::plan::Plan, site: usize, node: &Nodes
 pub(crate) fn scoped_ids(plan: &crate::plan::Plan) -> bool {
     plan.view_nodes().any(|(site, n)| {
         plan.repeated(n.arm)
-            && n.bindings.iter().any(|b| {
-                let b = plan.binding(b);
+            && crate::plan::bindings(plan, &n).any(|b| {
                 b.kind == exact_plan::BindingKind::Prop
                     && (b.id == PropId::AlertPart as u16
                         || (b.id == PropId::Id as u16
@@ -553,7 +548,7 @@ pub(crate) fn runtime(plan: &crate::plan::Plan, dom: &mut String) -> Result<(), 
     let mut presence = crate::routes::split::bound(plan);
     let mut muted = false;
     for (site, node) in plan.view_nodes() {
-        for b in node.bindings.iter().map(|id| plan.binding(id)) {
+        for b in crate::plan::bindings(plan, &node) {
             if b.kind == exact_plan::BindingKind::Prop {
                 muted |= b.id == PropId::Muted as u16;
                 presence = presence || removes_attribute(site, b);
@@ -621,12 +616,7 @@ pub(crate) fn plan_element_in(
     scope: Option<&crate::expr::Scope>,
 ) -> Result<(String, &'static str), String> {
     let mut props = PropList::new();
-    for b in node
-        .bindings
-        .iter()
-        .map(|b| plan.binding(b))
-        .filter(|b| b.kind == exact_plan::BindingKind::Prop)
-    {
+    for b in crate::plan::bindings(plan, node).filter(|b| b.kind == exact_plan::BindingKind::Prop) {
         let id = PropId::from_wire(b.id).ok_or("unknown property")?;
         if id == PropId::Href {
             props.set(id, "".into());
@@ -694,8 +684,7 @@ pub(crate) fn plan_element_in(
     }
     if kind == NodeType::Image
         && props.str(PropId::ImageSource).is_none()
-        && node.bindings.iter().any(|id| {
-            let b = plan.binding(id);
+        && crate::plan::bindings(plan, node).any(|b| {
             b.kind == exact_plan::BindingKind::Style
                 && b.id == exact_kernel_style::StyleId::TintColor as u16
         })

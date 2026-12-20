@@ -7,7 +7,6 @@ use exact_apple_session::{CoreEngine, Measure, SessionLoader, StyledMeasure};
 use exact_apple_session::{ExactReorderRow, ExactReorderRowEmit};
 pub use exact_core_scene::Target;
 use exact_engine_api::*;
-use exact_image_api::*;
 use exact_scene as scene;
 use scene::{Array, Header, Revision};
 use std::{ffi::c_void, ptr, slice};
@@ -41,28 +40,8 @@ enum Pending {
     Shown(ShownIdentity, Target, Event, #[cfg(exact_native)] bool),
 }
 
-#[cfg(exact_native)]
-type Dispatch = fn(&ImageScene, &mut CoreEngine, ShownIdentity, Target, Event, bool) -> Verdict;
-#[cfg(not(exact_native))]
-type Dispatch = fn(&ImageScene, &mut CoreEngine, ShownIdentity, Target, Event) -> Verdict;
-
-fn dispatch_shown(
-    images: &ImageScene,
-    engine: &mut CoreEngine,
-    shown: ShownIdentity,
-    target: Target,
-    event: Event,
-    #[cfg(exact_native)] secure: bool,
-) -> Verdict {
-    images.dispatch_shown(
-        engine,
-        shown,
-        target,
-        event,
-        #[cfg(exact_native)]
-        secure,
-    )
-}
+#[path = "../../src/image_sizes.rs"]
+mod image_sizes;
 
 impl ImageSession {
     fn build<const OPEN: bool>(
@@ -156,10 +135,7 @@ impl ImageSession {
         self.base.record(Ok(()))
     }
 
-    fn run_next<const SEED: u8>(
-        &mut self,
-        dispatch: Option<Dispatch>,
-    ) -> Result<(Verdict, bool), String> {
+    fn run_next<const SEED: u8>(&mut self) -> Result<(Verdict, bool), String> {
         let Some(pending) = self.pending.front() else {
             return run_captured(&mut self.base, Engine::run);
         };
@@ -201,8 +177,7 @@ impl ImageSession {
                 }
                 let images = &self.images;
                 run_captured(&mut self.base, |loaded| {
-                    dispatch.expect("the companion selected shown input")(
-                        images,
+                    images.dispatch_shown(
                         &mut loaded.engine,
                         shown,
                         target,
@@ -232,12 +207,8 @@ impl ImageSession {
         result
     }
 
-    fn run<const SEED: u8>(
-        &mut self,
-        dispatch: Option<Dispatch>,
-        ran: &mut bool,
-    ) -> Result<Verdict, String> {
-        let (verdict, recorded) = self.run_next::<SEED>(dispatch)?;
+    fn run<const SEED: u8>(&mut self, ran: &mut bool) -> Result<Verdict, String> {
+        let (verdict, recorded) = self.run_next::<SEED>()?;
         *ran |= recorded;
         match verdict {
             Verdict::Accepted
@@ -250,15 +221,18 @@ impl ImageSession {
     }
 
     #[cfg(any(not(feature = "shown-archive"), feature = "reports", test))]
-    fn drain<const SEED: u8>(
-        &mut self,
-        dispatch: Option<Dispatch>,
-        ran: &mut bool,
-    ) -> Result<(), String> {
+    fn drain<const SEED: u8>(&mut self, ran: &mut bool) -> Result<(), String> {
         while !self.pending.is_empty() || self.base.engine()?.engine.posted_len() != 0 {
-            self.run::<SEED>(dispatch, ran)?;
+            self.run::<SEED>(ran)?;
         }
         Ok(())
+    }
+
+    fn run_shown(&mut self, ran: &mut bool) -> bool {
+        match self.run::<0>(ran) {
+            Ok(Verdict::WrongSession | Verdict::StaleGeneration | Verdict::Dropped) => true,
+            result => self.base.record(result.map(|_| ())),
+        }
     }
 
     fn take(&mut self, accessible: bool) -> *mut c_void {
@@ -329,37 +303,10 @@ unsafe fn sizes(
         return true;
     }
     // A batch of cleared sources has an empty arena, which may be null.
-    if records.is_null() || (arena.is_null() && len != 0) {
-        return s.base.record(Err(
-            "image size records and source arena must be present; report the shown source".into(),
-        ));
-    }
-    let bytes: &[u8] = if len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(arena, len)
+    let sizes = match image_sizes::decode_image_sizes(records, n, arena, len) {
+        Ok(sizes) => sizes,
+        Err(message) => return s.base.record(Err(message.into())),
     };
-    let mut sizes = Vec::with_capacity(n);
-    for r in slice::from_raw_parts(records, n) {
-        let text = bytes
-            .get(r.source_offset as usize..)
-            .and_then(|b| b.get(..r.source_count as usize))
-            .and_then(|b| std::str::from_utf8(b).ok());
-        let Some(source) = text else {
-            return s.base.record(Err(
-                "image size source is outside its UTF-8 arena; report the shown source".into(),
-            ));
-        };
-        sizes.push(ImageSize {
-            session: r.session,
-            revision: r.revision,
-            node: r.node,
-            generation: r.generation,
-            source: source.into(),
-            width: r.width,
-            height: r.height,
-        });
-    }
     let v = s.base.engine().ok().map_or(Verdict::Ended, |e| {
         s.images.sizes::<0>(&mut e.engine, &sizes)
     });
@@ -441,7 +388,6 @@ const DUPLICATE_INPUT: u8 = 6;
 #[cfg(any(feature = "reports", test))]
 unsafe fn scroll_input<const SEED: u8>(
     s: &mut ImageSession,
-    dispatch: Option<Dispatch>,
     session: u64,
     target: *const Target,
     offset: f64,
@@ -457,7 +403,7 @@ unsafe fn scroll_input<const SEED: u8>(
         ));
     }
     if SEED != SKIP_EARLIER_INPUT {
-        if let Err(error) = s.drain::<SEED>(dispatch, &mut false) {
+        if let Err(error) = s.drain::<SEED>(&mut false) {
             return s.base.record(Err(error));
         }
     }

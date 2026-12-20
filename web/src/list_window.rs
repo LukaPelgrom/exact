@@ -242,10 +242,9 @@ fn admit(plan: &Plan, id: NodesId, node: &NodesRow) -> Option<Window> {
     let estimate = estimate
         .filter(|&b| fixed.is_none() && scalar_literal(plan, b.expr).is_none())
         .map(|b| b.expr);
-    let start = node
-        .handlers
-        .iter()
-        .any(|h| plan.handler(h).event == EventKind::Reachstart);
+    let start = plan
+        .events(node)
+        .any(|event| event == EventKind::Reachstart);
     let scroll =
         node.handlers.iter().map(|h| plan.handler(h)).any(|h| {
             h.event == EventKind::Scroll && plan.action(h.action).params.len > h.args.len + 2
@@ -266,16 +265,11 @@ fn admit(plan: &Plan, id: NodesId, node: &NodesRow) -> Option<Window> {
                 NodeType::from_wire(node.node_type),
                 Some(NodeType::TextInput | NodeType::Control | NodeType::Video)
             )
-            || node.bindings.iter().any(|id| {
-                let binding = plan.binding(id);
-                !exact_plan::bytecode::is_literal(plan, plan.code(binding.expr))
-            })
+            || crate::plan::bindings(plan, node)
+                .any(|binding| !exact_plan::bytecode::is_literal(plan, plan.code(binding.expr)))
     };
     let patch_items = changing(&row, 0) || descendants(plan, parent, row.arm, 0, &changing);
-    let end = node
-        .handlers
-        .iter()
-        .any(|h| plan.handler(h).event == EventKind::Reachend);
+    let end = plan.events(node).any(|event| event == EventKind::Reachend);
     let margin = match prop(node, PropId::ReachMargin) {
         Some(value) => value.as_str().and_then(EdgeMargin::parse),
         None if first_prop(plan, node, PropId::ReachMargin).is_none() => {
@@ -352,8 +346,7 @@ fn can_pin(plan: &Plan, node: &NodesRow) -> bool {
     matches!(
         kind,
         Some(NodeType::Pressable | NodeType::TextInput | NodeType::Control | NodeType::Video)
-    ) || node.bindings.iter().any(|b| {
-        let b = plan.binding(b);
+    ) || crate::plan::bindings(plan, node).any(|b| {
         b.kind == BindingKind::Prop
             && [
                 PropId::Href,
@@ -567,10 +560,7 @@ pub(crate) fn containment(plan: &Plan) -> bool {
 pub(crate) fn unwindowed_reach(plan: &Plan) -> bool {
     plan.nodes.iter().enumerate().any(|(i, node)| {
         !windows(plan).contains_key(&i)
-            && node
-                .handlers
-                .iter()
-                .any(|id| plan.handler(id).event == EventKind::Reachend)
+            && plan.events(&node).any(|event| event == EventKind::Reachend)
     })
 }
 

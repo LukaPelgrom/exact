@@ -1,6 +1,7 @@
 //! Reach-end admission and selected browser geometry.
+use crate::control_emission::pick;
 use exact_kernel_style::{NodeType, PropId};
-use exact_plan::{BindingKind, EventKind, Plan};
+use exact_plan::{BindingKind, BindingsRow, EventKind, Plan};
 const RUNTIME: &str = include_str!("reach.js");
 const MARGIN: &str = r#"parts=(n.getAttribute('data-exact-margin')||'100%').trim().split(/\s+/),px=s=>parseFloat(s)*(s.endsWith('%')?port/100:1),before=px(parts[0]),after=px(parts[1]||parts[0]),"#;
 
@@ -73,26 +74,21 @@ impl EdgeMargin {
     }
 }
 
-pub(crate) fn enabled(plan: &Plan) -> bool {
-    plan.bindings
-        .iter()
-        .any(|b| b.kind == BindingKind::Prop && b.id == PropId::Virtualized as u16)
+fn virtualized(binding: BindingsRow) -> bool {
+    binding.kind == BindingKind::Prop && binding.id == PropId::Virtualized as u16
 }
+
+pub(crate) fn enabled(plan: &Plan) -> bool {
+    plan.bindings.iter().any(virtualized)
+}
+
 pub(crate) fn admit(plan: &Plan, site: usize) -> Result<(), String> {
     let node = plan.node(exact_plan::NodesId(site as u32));
-    if !node
-        .handlers
-        .iter()
-        .any(|h| plan.handler(h).event == EventKind::Reachend)
-    {
+    if !super::handles(plan, &node, EventKind::Reachend) {
         return Ok(());
     }
-    let virtualized = node
-        .bindings
-        .iter()
-        .map(|b| plan.binding(b))
-        .any(|b| b.kind == BindingKind::Prop && b.id == PropId::Virtualized as u16);
-    if node.node_type != NodeType::List as u8 || !virtualized {
+    let mut bindings = node.bindings.iter().map(|id| plan.binding(id));
+    if node.node_type != NodeType::List as u8 || !bindings.any(virtualized) {
         return Err("reachend needs list virtualized=true and its keyed rows".into());
     }
     Ok(())
@@ -141,11 +137,7 @@ pub(crate) fn runtime(
         format!("{state}.next.at(-1)?.key")
     };
     // An unmounted edge needs no port rectangle, even in a fixed-height list.
-    let ready = if measured_end || (window_rows && !start_only) {
-        "b&&"
-    } else {
-        ""
-    };
+    let ready = pick(measured_end || (window_rows && !start_only), "b&&");
     let ordinary = "n.getBoundingClientRect().top+n.clientTop";
     let origin = format!("{ready}({state}.port===n?{ordinary}:0)");
     let (init, geometry, owns, bounds, top, listen) = match (window_rows, contained) {

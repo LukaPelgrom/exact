@@ -191,6 +191,82 @@ fn android_links_refuse_missing_canvas_effects() {
     }
 }
 
+fn feedback_plan(fixture: &str) -> Plan {
+    contract::compile(&format!(
+        r#"keyframes breathe:
+  0%, 100% opacity=1
+  50% opacity=0.4
+
+component App:
+  state count = 0
+  action reload:
+    count = count + 1
+  view:
+    column:
+      {fixture}
+"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn android_links_refuse_either_refresh_attribute_and_suggest_a_button() {
+    for owner in [
+        "scroll height=120 refresh=reload",
+        "list height=120 refreshing=false",
+    ] {
+        let plan = feedback_plan(owner);
+        for target in android_targets() {
+            let error =
+                emit_for(&plan, false, false, false, Some(target), false, false).expect_err(owner);
+            assert!(
+                error.contains("refresh") && error.contains("button"),
+                "{error}"
+            );
+        }
+        let refused = require_presenters(&plan, None).unwrap_err();
+        assert!(refused.contains("Table::Refresh"), "{refused}");
+    }
+}
+
+#[test]
+fn android_links_press_feedback_and_omits_unplayed_keyframe_tracks() {
+    for (fixture, refusal) in [
+        (
+            r#"button "Press" press=reload -exact-press-opacity=0.5"#,
+            "Table::PressFeedback",
+        ),
+        (
+            r#"button appearance="none" press=reload:
+        :active:
+          scale=0.97
+        text "Press""#,
+            "Table::PressFeedback",
+        ),
+        (
+            r#"text "Pulse" animation="breathe 1s infinite""#,
+            "Table::KeyframeAnim",
+        ),
+        (
+            r#"text "Exit" -exact-exit-animation="breathe 1s""#,
+            "Table::KeyframeAnim",
+        ),
+    ] {
+        let plan = feedback_plan(fixture);
+        for target in android_targets() {
+            let (links, _) =
+                emit_for(&plan, false, false, false, Some(target), false, false).unwrap();
+            assert!(!links.contains("AnimEntry"), "{fixture}");
+        }
+        let refused = require_presenters(&plan, None).unwrap_err();
+        assert!(refused.contains(refusal), "{fixture}: {refused}");
+        if refusal == "Table::KeyframeAnim" {
+            let links = emit_uikit(&plan, false, false, true, false).unwrap();
+            assert!(links.contains("AnimEntry"), "{fixture}");
+        }
+    }
+}
+
 #[test]
 fn android_placement_keeps_the_screen_and_clipboard_providers() {
     let plan = contract::compile(

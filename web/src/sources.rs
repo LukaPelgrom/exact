@@ -3,6 +3,7 @@
 use super::{quote, transactional, Checked};
 use crate::active::events::replace_once;
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::expr::request_expr;
 use crate::plan::Plan;
 use exact_plan::{Code, TypeKind, TypesId};
@@ -280,16 +281,11 @@ fn spent(
     let preserve_refresh =
         recovery && reuse && plan.mutations.iter().any(|m| !m.refreshes.is_empty());
     if recovery && !reuse {
-        runtime = replace_once(
-            &runtime,
-            "function turn(body){",
-            "function turn(body,retry){",
-        )?;
+        runtime.patch("function turn(body){", "function turn(body,retry){")?;
     }
     // A spent mutation can owe a refresh across several refused views.
     let restore = if preserve_refresh {
-        runtime = replace_once(
-            &runtime,
+        runtime.patch(
             "forced=new Set();",
             "const owed=forced;forced=new Set(owed);",
         )?;
@@ -328,7 +324,7 @@ fn spent(
             },
         ),
     ] {
-        runtime = replace_once(&runtime, from, to)?;
+        runtime.patch(from, to)?;
     }
     // The failed mark is the starting state for the recovery turn.
     if keyed(plan) {
@@ -342,9 +338,7 @@ fn spent(
         runtime.push_str(MARK_FAILURE);
     }
     let viewport = lists && !recovery && !plan.fetches.is_empty();
-    if viewport {
-        runtime.push_str("viewportBegin();try{");
-    }
+    runtime.push_if(viewport, "viewportBegin();try{");
     let sync = pick(reuse && !plan.mutations.is_empty(), "sync();");
     if recovery {
         runtime.push_str(if reuse {
@@ -396,9 +390,7 @@ fn spent(
             "{before}try{{prepared=view();{accepted}commitView()}}catch(e){{console.error(e){refused}}}return verdict='CommitRefused'"
         ));
     }
-    if viewport {
-        runtime.push_str("}finally{viewportEnd()}");
-    }
+    runtime.push_if(viewport, "}finally{viewportEnd()}");
     runtime.push('}');
     Ok(runtime)
 }
@@ -500,9 +492,10 @@ fn scalar_gate_rows(plan: &Plan, runtime: &str) -> Checked<String> {
         request.push_str("if(r.world)return;");
     }
     if crate::app_data::esm::enabled(plan) {
-        if !crate::mutation::repeat_page_gates(plan) {
-            transition.push_str("if(r.appEsm)continue;");
-        }
+        transition.push_if(
+            !crate::mutation::repeat_page_gates(plan),
+            "if(r.appEsm)continue;",
+        );
         request.push_str("if(r.appEsm)return;");
     }
     let runtime = replace_once(runtime, "/*gates.transition*/", &transition)?;
@@ -527,13 +520,11 @@ pub(crate) fn wire(
 ) -> Checked<String> {
     if read_only(plan) {
         // A resource owns at most one pending request. Check its slot directly.
-        runtime = replace_once(
-            &runtime,
+        runtime.patch(
             "const wanted=[...resources.map(r=>r.active).filter(Boolean),...mutations.flatMap(m=>m.active).sort((a,b)=>a.number-b.number)];",
             "const wanted=resources.map(r=>r.active).filter(Boolean);",
         )?;
-        runtime = replace_once(
-            &runtime,
+        runtime.patch(
             "!wanted.includes(entry)",
             "resources[entry.resource]?.active!==entry",
         )?;
@@ -561,7 +552,7 @@ pub(crate) fn wire(
             } else {
                 launch.to_owned()
             };
-            gates = replace_once(&gates, request, &dispatch)?;
+            gates.patch(request, &dispatch)?;
         }
         if !plan.resource_pages.is_empty() {
             pages::members(&mut gates, app_families)?;
@@ -581,7 +572,7 @@ pub(crate) fn wire(
                 "JSON.stringify(row.active.request)===JSON.stringify(f.request(args)))",
                 "{row.signature=signature;return index;}"
             );
-            gates = replace_once(&gates, update, &format!("{reuse}{update}"))?;
+            gates.patch(update, &format!("{reuse}{update}"))?;
         }
         replace_section(&mut runtime, head, GATES_END, &gates)?;
     } else {
@@ -593,7 +584,7 @@ pub(crate) fn wire(
     } else {
         runtime = crate::mutation::guard_gates(plan, runtime, keyed(plan))?;
     }
-    runtime = replace_once(&runtime, GATES_END, "")?;
+    runtime.patch(GATES_END, "")?;
     if !plan.resource_pages.is_empty() {
         let app = crate::app_data::esm::page_calls(plan);
         crate::expr::Helper::Equal.require(plan);
@@ -607,7 +598,7 @@ pub(crate) fn wire(
             "if([{}].includes(source)&&Array.isArray(parsed?.errors)&&parsed.errors.length){{const first=parsed.errors[0],code=first?.extensions?.code;return {{failure:['error',source+': '+(typeof first?.message==='string'?first.message:'the GraphQL operation failed'),typeof code==='string'?code:'']}};}}",
             operations.join(",")
         );
-        runtime = replace_once(&runtime, decode, &format!("{envelope}{decode}"))?;
+        runtime.patch(decode, &format!("{envelope}{decode}"))?;
     }
     if development {
         runtime = wire_unhandled_failure_log(plan, runtime)?;
@@ -632,8 +623,7 @@ pub(crate) fn wire(
     }
     replace_section(&mut runtime, "function scalar(", "function snapshot(", "")?;
     if has_pointers(plan) {
-        runtime = replace_once(
-            &runtime,
+        runtime.patch(
             "row.decode(parsed)",
             "row.decode(entry.mutation===undefined||!sourcePointers[entry.source]?parsed:$pointer(parsed,sourcePointers[entry.source]))",
         )?;
@@ -703,7 +693,7 @@ fn wire_unhandled_failure_log(plan: &Plan, mut runtime: String) -> Checked<Strin
             let logging = format!(
                 "if((tail?{tails:?}:{heads:?}).includes(entry.resource))console.error('exact: unhandled resource failure ['+failure[0]+'] '+failure[1]);{anchor}"
             );
-            runtime = crate::active::events::replace_once(&runtime, anchor, &logging)?;
+            runtime.patch(anchor, &logging)?;
         }
     }
     if silent.is_empty() {

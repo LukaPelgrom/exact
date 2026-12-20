@@ -7,8 +7,10 @@ const OPTIONS: Options = Options {
     reference: false,
 };
 
-const STORE_LINK: &str =
-    "Ordinary Apple builds do not yet carry origin collections. Notebook is the only product supported by the Apple qualification build.";
+const ACCOUNT_REQUIRED: &str =
+    "iOS requires an account partition for origin collections. \
+    Keep the same id, fields and order. Add `partition account keep-sealed` after `order`. \
+    Declare an `exactAccount()` resource in the root component and configure `oauth2-pkce` in the `auth` block of `app.json`.";
 
 const ORIGIN: &str = r#"type Note = {
   id: string,
@@ -107,10 +109,10 @@ fn refuse_publication(source: &Path, declaration: &Path, at: (usize, usize), exp
 fn notebook_admits_its_origin_envelope_for_apple_selection() {
     let app = root().join("apps/notes/fixtures/local");
     let source = app.join("app.contract");
-    refuse_publication(&source, &source, (11, 1), STORE_LINK);
+    refuse_publication(&source, &source, (11, 1), ACCOUNT_REQUIRED);
     let error = build_app_from(OPTIONS, "notebook", &source).unwrap_err();
     assert_eq!(error.class(), exact_diag::Class::Finding);
-    refuse(error, &source, (11, 1), STORE_LINK);
+    refuse(error, &source, (11, 1), ACCOUNT_REQUIRED);
     let contract::PortCompiled::Collection(compiled) =
         contract::compile_path_ported(&source).unwrap()
     else {
@@ -134,10 +136,10 @@ fn notebook_admits_its_origin_envelope_for_apple_selection() {
 }
 
 #[test]
-fn another_origin_declaration_names_the_one_qualified_product() {
+fn another_origin_declaration_names_the_account_partition() {
     let app = App::new("other-origin", &ORIGIN.replace("notes", "journal"));
     let source = app.source();
-    refuse_publication(&source, &source, (5, 1), STORE_LINK);
+    refuse_publication(&source, &source, (5, 1), ACCOUNT_REQUIRED);
 }
 
 #[test]
@@ -221,10 +223,10 @@ fn an_origin_refusal_keeps_its_sentence_when_the_location_compile_fails() {
         |_| None,
     )
     .unwrap();
-    let error = selected.window_refusal(&source);
+    let error = selected.account_required(&source);
     assert_eq!(
         error.to_string(),
-        format!("{}: {STORE_LINK}", source.display())
+        format!("{}: {ACCOUNT_REQUIRED}", source.display())
     );
     let Failure::Findings(findings) = error else {
         panic!("{error}");
@@ -250,7 +252,7 @@ fn an_origin_refusal_prints_the_compilers_byte_column_after_a_bom() {
     assert!(diagnostic
         .to_string()
         .starts_with(&format!("{}:1:4", source.display())));
-    refuse_publication(&source, &source, (1, 4), STORE_LINK);
+    refuse_publication(&source, &source, (1, 4), ACCOUNT_REQUIRED);
 }
 
 #[test]
@@ -292,7 +294,7 @@ fn a_collection_refusal_points_to_its_imported_declaration() {
     );
     let declaration = app.0.join("rows.contract");
     fs::write(&declaration, ORIGIN).unwrap();
-    refuse_publication(&app.source(), &declaration, (5, 1), STORE_LINK);
+    refuse_publication(&app.source(), &declaration, (5, 1), ACCOUNT_REQUIRED);
 }
 
 #[test]
@@ -323,7 +325,7 @@ fn canvas_source() -> String {
 fn a_canvas_control_without_a_data_crate_admits_its_origin_collection() {
     let app = App::new("canvas-control", &canvas_source());
     let source = app.source();
-    refuse_publication(&source, &source, (5, 1), STORE_LINK);
+    refuse_publication(&source, &source, (5, 1), ACCOUNT_REQUIRED);
 }
 
 #[test]

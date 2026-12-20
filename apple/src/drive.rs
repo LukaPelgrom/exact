@@ -173,41 +173,17 @@ macro_rules! drive_entries {
         $crate::drive_entries!(@shared $prefix, $crate::captured_session::Session<$engine>, all());
     };
     (@shared $prefix:literal, $session:ty, $export:meta) => {
-        /// # Safety
-        /// The session is exclusive, `bytes` is readable and `count` is writable.
-        /// The output is borrowed until the next drive.
-        #[cfg_attr($export, export_name = concat!($prefix, "drive"))]
-        pub unsafe extern "C" fn exact_session_drive(
-            raw: *mut c_void,
-            bytes: *const u8,
-            len: usize,
-            count: *mut usize,
-        ) -> *const u8 {
-            let output = (*raw.cast::<$session>()).drive_json(bytes, len);
-            *count = output.len();
-            output.as_ptr()
-        }
-
-        /// # Safety
-        /// The session is exclusive and `len` is writable. The result is borrowed
-        /// until the next drive or URL read.
-        #[cfg_attr($export, export_name = concat!($prefix, "url"))]
-        pub unsafe extern "C" fn exact_session_url(raw: *mut c_void, len: *mut usize) -> *const u8 {
-            let output = (*raw.cast::<$session>()).url_output();
-            *len = output.len();
-            output.as_ptr()
-        }
-
-        /// # Safety
-        /// Session is exclusive and bytes readable for len. Install fixtures before carrying work.
-        #[cfg_attr($export, export_name = concat!($prefix, "fixtures"))]
-        pub unsafe extern "C" fn exact_session_fixtures(
-            raw: *mut c_void,
-            bytes: *const u8,
-            len: usize,
-        ) -> bool {
-            (*raw.cast::<$session>()).install_fixtures(bytes, len)
-        }
+        $crate::session_entries!(@bytes $prefix, $session, $export;
+            /// The input is readable for `len` bytes. The output is borrowed until the next drive.
+            exact_session_drive(bytes: *const u8, len: usize) => "drive", drive_json;
+            /// The result is borrowed until the next drive or URL read.
+            exact_session_url() => "url", url_output;
+        );
+        $crate::session_entries!(@calls $prefix, $session, $export;
+            /// The input is readable for `len` bytes. Install fixtures before carrying work.
+            exact_session_fixtures(bytes: *const u8, len: usize) -> bool
+                => "fixtures", install_fixtures(bytes, len);
+        );
 
         /// # Safety
         /// Session is exclusive and the development table is readable for len.

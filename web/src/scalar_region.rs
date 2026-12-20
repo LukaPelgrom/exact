@@ -114,8 +114,7 @@ pub(super) fn script(
     }
     for &view in &visible {
         let site = runner.view_site(view).unwrap();
-        for id in plan.node(site).bindings.iter() {
-            let b = plan.binding(id);
+        for b in crate::plan::bindings(plan, &plan.node(site)) {
             let reads = active::access(plan, b.expr, Opcode::LoadSlot);
             if reads.is_disjoint(&written) {
                 continue;
@@ -145,8 +144,7 @@ pub(super) fn script(
     let mut urls = Vec::new();
     for view in visible {
         let site = runner.view_site(view).unwrap();
-        for id in plan.node(site).bindings.iter() {
-            let binding = plan.binding(id);
+        for binding in crate::plan::bindings(plan, &plan.node(site)) {
             if crate::url_inputs::reads(plan, binding.expr, false).is_none() {
                 continue;
             }
@@ -272,8 +270,7 @@ fn native_navigation(plan: &Plan, runner: &DevStyleSnapshot) -> Result<bool, Str
         .iter()
         .filter(|h| h.event == EventKind::Navigate)
     {
-        let ops = exact_plan::bytecode::instructions(plan.code(plan.action(handler.action).body))
-            .collect::<Result<Vec<_>, _>>()
+        let ops = crate::plan::decode(plan, plan.action(handler.action).body)
             .map_err(|e| format!("{e:?}"))?;
         if ops.iter().any(|op| super::writes_router(plan, op))
             && !super::forwards_link(plan, handler)

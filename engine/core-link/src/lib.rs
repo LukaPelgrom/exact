@@ -1045,6 +1045,9 @@ fn style_entries(
                     "{{ use exact_core_plan::presentation::{{CssList, TransitionTiming}}; Transition(CssList(std::borrow::Cow::Borrowed(&{:?}))) }}", list.0
                 ),
                 Declaration::EmptyShadow => "EmptyShadow".into(),
+                Declaration::KeyframeAnims(a) if host == AdmissionHost::AndroidCanvas => {
+                    format!("EmptyAnim({})", a.is_exit())
+                }
                 Declaration::KeyframeAnims(a) => style::paint_values::render_anim_list(&a),
                 Declaration::EmptyAnim(is_exit) => format!("EmptyAnim({is_exit})"),
                 Declaration::PlaceholderColour(pair) => format!("PlaceholderColour({pair:?})"),

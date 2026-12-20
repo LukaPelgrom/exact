@@ -1,13 +1,12 @@
+use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{expr::Scope, mode::dom_parent, plan::Plan};
 use exact_plan::bytecode::{instructions, Instruction};
 use exact_plan::{Code, NodesId, Opcode, RegionKind, RegionsId, Stdlib};
 
 fn projection(plan: &Plan, code: Code, op: Opcode, arg: u64) -> Option<Instruction> {
-    let mut ops = instructions(plan.code(code));
-    let base = ops.next()?.ok()?;
-    let project = ops.next()?.ok()?;
-    let returned = ops.next()?.ok()?.op == Opcode::Return && ops.next().is_none();
-    (project.op == op && project.args[0] == arg && returned).then_some(base)
+    let [base, project] = crate::plan::pair(plan, code)?;
+    (project.op == op && project.args[0] == arg).then_some(base)
 }
 
 fn item_key(plan: &Plan, code: Code) -> bool {
@@ -385,9 +384,7 @@ pub(crate) fn scroll_session(
     let runtime = select_template(&runtime, "single-scroller", single);
     let runtime = select_template(&runtime, "retained-scroll", retained);
     let mut runtime = select_template(&runtime, "direct-scroll", direct);
-    if retained {
-        runtime.push_str(include_str!("route-retained-scroll.js"));
-    }
+    runtime.push_if(retained, include_str!("route-retained-scroll.js"));
     let paths = private
         .then(|| private_pattern(plan))
         .flatten()
@@ -407,11 +404,7 @@ const node=/*shell-travel{*/routeOpener(document.activeElement,event)/*}else{*/d
         r#"}
 function routeHeading(node=r,within=false){if(/*split-top{*/node.matches('[data-route-top=false]')||/*}else{*//*}split-top*/node.inert||node.hidden)return;within||=!!node.getAttribute('data-route-frame');if(within&&(/^h[1-6]$/i.test(node.tagName)||node.getAttribute('role')==='heading'))return routeVisible(node)?node:null;for(const child of node.children){const heading=routeHeading(child,within);if(heading)return heading;}}
 function routeRestore(record=/*private-rows{*/entryPaths/*}else{*/current/*}private-rows*/()/*continuation{*//*route-scroll{*/,sameVisit/*}else{*//*}route-scroll*//*}else{*//*}continuation*/){let node=routeNode(record.focus/*frame-record{*/,record.focusVisit,record.focusFrame/*}else{*//*}frame-record*/);if(!routeVisible(node)){node=routeHeading()||routeHeading(r,true);if(node)node.setAttribute('tabindex','-1');}node?.focus({preventScroll:true});"#,
-        if direct {
-            "if(r.isConnected&&record.scroll?.visit===routeTop()[0])routeScrollRestore(true,true);"
-        } else {
-            ""
-        },
+        pick(direct, "if(r.isConnected&&record.scroll?.visit===routeTop()[0])routeScrollRestore(true,true);"),
         restore,
         if retained { "routeScrollConfirm(false,routeTop());" } else { "" },
         "}\n",

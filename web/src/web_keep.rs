@@ -5,6 +5,7 @@
 //! payloads with a synchronous 128-bit `Math.imul` digest (never truncating GraphQL bodies), scrubs
 //! `Cache-Control: no-store` and `Vary: *` entries, and bounds storage at `256 KiB` per entry and
 //! `512 KiB` total across `exact:kept:v1:*` with stale-plan and oldest-entry eviction.
+use crate::events::Template;
 use crate::{census::Census, plan::Plan};
 use sha2::{Digest, Sha256};
 
@@ -64,14 +65,12 @@ pub(crate) fn template(plan: &Plan, mut turn: String) -> Result<String, String> 
     use crate::active::events::replace_once;
     if !plan.resource_pages.is_empty() {
         let active = "row.active={resource:index,request,forced:refresh};";
-        turn = replace_once(
-            &turn,
+        turn.patch(
             active,
             &format!("{active}keptHydrate(row.family??index,row,request);"),
         )?;
     } else if crate::resource::sources::keyed(plan) {
-        turn = replace_once(
-            &turn,
+        turn.patch(
             "row.active=enabled?{resource:index,request:f.request(args),forced:force}:null;",
             "const req=enabled?f.request(args):null;row.active=enabled?{resource:index,request:req,forced:force}:null;if(req)keptHydrate(family,row,req);",
         )?;

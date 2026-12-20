@@ -178,21 +178,29 @@ pub(super) fn push_admission_missing(
             Some(ids) => mapped_ranges(ctx, &sources, ids),
             None => ranges_for_key(ctx, &sources, key),
         };
-        let hint = if key == "regions.container"
-            && !ranges.is_empty()
-            && !admission_sites.contains_key(key)
-        {
-            Some("Wrap the root `svg` in a `column`. The conditional selects whole drawings and needs a stable parent.".into())
-        } else {
-            guidance_for(key).or_else(|| binding_repair(key).map(String::from))
-        };
         let host = ctx.host;
         let plural = if count == 1 { "" } else { "s" };
-        let mut msg = format!("{host} host does not admit `{key}` ({count} occurrence{plural})");
-        if let Some(h) = &hint {
-            msg.push_str("; fix: ");
-            msg.push_str(h);
-        }
+        let uses = format_args!("{count} occurrence{plural}");
+        let (msg, hint) = if host == "ios" && key == "handlers.event.paste" {
+            let repair = r#"Use `input` or `change` to read the updated field value, including pasted text. For attachments from Files, use a separate image picker (`input type="file" accept="image/*" change=picked`)."#;
+            let message = format!("iOS does not support `paste=` handlers ({uses}). {repair}");
+            (message, Some(repair.into()))
+        } else {
+            let hint = if key == "regions.container"
+                && !ranges.is_empty()
+                && !admission_sites.contains_key(key)
+            {
+                Some("Wrap the root `svg` in a `column`. The conditional selects whole drawings and needs a stable parent.".into())
+            } else {
+                guidance_for(key).or_else(|| binding_repair(key).map(String::from))
+            };
+            let mut msg = format!("{host} host does not admit `{key}` ({uses})");
+            if let Some(h) = &hint {
+                msg.push_str("; fix: ");
+                msg.push_str(h);
+            }
+            (msg, hint)
+        };
         let finding = host_finding(msg, Some(key.clone()), hint, ranges);
         if let Some((ids, root)) = &mut module {
             if module_consequence(ctx.plan, key, admission_sites, ids) {

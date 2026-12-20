@@ -1,4 +1,5 @@
 //! The asynchronous slice is held to Engine::deliver until LLP 1172.011 step 3a.
+use crate::events::Template;
 pub(crate) use crate::expr::expr;
 use crate::expr::{lower, Scope};
 use crate::mode;
@@ -250,19 +251,15 @@ fn nested(
         let tag = match run {
             true => crate::projection::nodes::inline_run(
                 tag,
-                node.bindings.iter().any(|b| {
-                    let b = plan.binding(b);
-                    b.kind == BindingKind::Prop && b.id == PropId::Href as u16
-                }),
+                crate::plan::first_prop(plan, &node, PropId::Href).is_some(),
             ),
             false => tag,
         };
         census.input |= (tag == "input" && node.node_type != NodeType::Control as u8
             || matches!(tag, "select" | "input")
-                && node
-                    .handlers
-                    .iter()
-                    .any(|id| plan.handler(id).event == exact_plan::EventKind::Input))
+                && plan
+                    .events(&node)
+                    .any(|event| event == exact_plan::EventKind::Input))
             && node.handlers.len <= 1;
         census.events_multiple |= node.handlers.len > 1;
         let pressable = node.node_type == NodeType::Pressable as u8 && tag == "button";
@@ -1344,9 +1341,7 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Check
         js.push_str(&sources::helpers(plan));
     }
     js.push_str("function scalar(v,t){if(typeof v!==t||(t==='number'&&!Number.isFinite(v)))throw Error('shape');return v}function array(v){if(!Array.isArray(v))throw Error('shape');return v}");
-    if !extended && sources::has_record(plan) {
-        js.push_str("function record(v,f){if(!v||typeof v!=='object'||Array.isArray(v))throw Error('shape');return f.map(([n,d])=>{if(!Object.hasOwn(v,n))throw Error('shape');return d(v[n])})}");
-    }
+    js.push_if(!extended && sources::has_record(plan), "function record(v,f){if(!v||typeof v!=='object'||Array.isArray(v))throw Error('shape');return f.map(([n,d])=>{if(!Object.hasOwn(v,n))throw Error('shape');return d(v[n])})}");
     let fetches = plan
         .resources
         .iter()

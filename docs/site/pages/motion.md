@@ -69,7 +69,7 @@ component Save:
 ```
 
 - A node takes at most 8 animations, and a rule at most 32 keyframes. A computed value, such as a delay worked out from a row's index, is refused on the web, iOS, macOS and Linux.
-- Android does not play keyframes, exit animations or `:active` press feedback yet, although `exact check android` accepts them.
+- Android accepts keyframes, exit animations and press feedback (`:active` or `-exact-press-opacity`) in checks and builds. It shows the resting styles and runs the press action without playing those effects.
 - The web prints CSS `@keyframes` that the browser runs, so a page with only constant animations can ship no JavaScript. iOS animates `opacity`, `translate`, `scale`, `rotate` and `background-color` tracks. macOS plays `opacity`, `translate` and planar `rotate` tracks. Linux refuses an app that declares any `keyframes`.
 
 ## Exit and layout animations

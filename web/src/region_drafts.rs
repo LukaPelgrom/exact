@@ -5,6 +5,7 @@ use super::{
     needs_router, quote_rows, route_name, scalar, selection, stack_views, template_selection,
     writes_router, Document, Files, Handoff, GUARD,
 };
+use crate::events::Template;
 use crate::{active, census::Census, plan::Plan, projection, resource};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -489,9 +490,7 @@ pub(super) fn split_drafts(
         for (file, activation, mut cold, source, needs_cover, index) in cold_documents {
             let press = source.zip(press_module.as_deref());
             let code = &mut cold.code;
-            if covering && needs_cover {
-                code.push_str("regionState.needsCover=true;");
-            }
+            code.push_if(covering && needs_cover, "regionState.needsCover=true;");
             if let Some(url) = url_module.as_deref() {
                 let ready = "regionState.loadTemplate=regionModules.regionLoader(verifiedRegion);";
                 let install = match press {

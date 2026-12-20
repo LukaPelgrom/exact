@@ -6,6 +6,7 @@
 //! runtime (`auth.js`) is emitted only into a page that declares web sign-in, so every other
 //! page keeps every byte (P9).
 
+use crate::events::Template;
 use crate::plan::Plan;
 use exact_plan::{FetchPartsRange, FetchPartsRow, FetchesRow, StrId};
 
@@ -212,7 +213,7 @@ pub(crate) fn runtime(
         script = script.replacen(from, &to, 1);
     }
     let mut edit = |from: &str, to: &str| -> Result<(), String> {
-        template = replace_once(&template, from, to)?;
+        template.patch(from, to)?;
         Ok(())
     };
     // The action can copy a private reply before it asks to change the login.

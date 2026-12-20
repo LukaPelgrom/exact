@@ -7,7 +7,6 @@
 //! while keeping derive calls, resource reads, and non-scalar (recursive list/record) equality
 //! cached under `P1`.
 use crate::{expr::Scope, plan::Plan};
-use exact_plan::bytecode::instructions;
 use exact_plan::{Code, Opcode, Stdlib, TypeKind};
 
 /// Maximum bytecode instruction count for a proven O(1) scalar leaf binding.
@@ -101,11 +100,13 @@ pub(crate) fn elide_value_binding(
 /// Statically prove that `code` executes in bounded O(1) time with zero derive/resource calls
 /// and zero recursive composite equality (`equal(listA, listB)`).
 pub(crate) fn is_proven_o1_scalar_leaf(plan: &Plan, code: Code) -> bool {
-    let Ok(ops) = instructions(plan.code(code)).collect::<Result<Vec<_>, _>>() else {
-        return false;
-    };
+    scalar_leaf(plan, code).is_some()
+}
+
+fn scalar_leaf(plan: &Plan, code: Code) -> Option<()> {
+    let ops = crate::plan::decode(plan, code).ok()?;
     if ops.is_empty() || ops.len() > MAX_LEAF_OPS {
-        return false;
+        return None;
     }
 
     // Abstract stack tracks whether each value is statically proven to be a primitive scalar
@@ -115,173 +116,94 @@ pub(crate) fn is_proven_o1_scalar_leaf(plan: &Plan, code: Code) -> bool {
     let mut locals: Vec<bool> = Vec::new();
     // Pending conditional branches: (saved_locals, saved_stack) for matching `Jump` / join.
     let mut branches: Vec<(Vec<bool>, Vec<bool>)> = Vec::new();
-    // Active join target pc -> (else_result_scalar_or_none, base_len)
+    // A join combines the result of the first branch with the top of the second.
     let mut joins: Vec<(usize, bool)> = Vec::new();
 
     for ins in &ops {
-        while let Some(&(end_pc, yes_scalar)) = joins.last() {
-            if ins.pc >= end_pc {
-                joins.pop();
-                let Some(no_scalar) = stack.pop() else {
-                    return false;
-                };
-                stack.push(yes_scalar && no_scalar);
-            } else {
-                break;
-            }
+        while joins.last().is_some_and(|&(end, _)| end <= ins.pc) {
+            let (_, yes) = joins.pop()?;
+            let no = stack.last_mut()?;
+            *no &= yes;
         }
+        let id = ins.args[0] as usize;
         match ins.op {
-            Opcode::Number | Opcode::Bool | Opcode::Str | Opcode::None | Opcode::Unit => {
-                stack.push(true);
-            }
+            Opcode::Number
+            | Opcode::Bool
+            | Opcode::Str
+            | Opcode::None
+            | Opcode::Unit
+            | Opcode::LoadIndex => stack.push(true),
             Opcode::LoadSlot => {
-                let Some(slot) = plan.slots.get(ins.args[0] as usize) else {
-                    return false;
-                };
-                let is_scalar = matches!(
+                let slot = plan.slots.get(id)?;
+                stack.push(matches!(
                     plan.type_(slot.ty).kind,
                     TypeKind::Number | TypeKind::Bool | TypeKind::String
-                );
-                stack.push(is_scalar);
+                ));
             }
-            Opcode::LoadIndex => stack.push(true),
             Opcode::LoadItem | Opcode::LoadParam | Opcode::LoadBound => stack.push(false),
-            Opcode::Field => {
-                if stack.pop().is_none() {
-                    return false;
+            // A record field or an optional payload can be composite.
+            Opcode::Field | Opcode::Some | Opcode::Unwrap => *stack.last_mut()? = false,
+            Opcode::JumpIfFalse | Opcode::JumpIfNone => {
+                if id <= ins.pc {
+                    return None;
                 }
-                // Conservative: record field type may be composite unless proven by its peer.
-                stack.push(false);
-            }
-            Opcode::Some => {
-                if stack.pop().is_none() {
-                    return false;
-                }
-                stack.push(false);
-            }
-            Opcode::Unwrap => {
-                if stack.pop().is_none() {
-                    return false;
-                }
-                stack.push(false);
-            }
-            Opcode::Neg | Opcode::Not => {
-                if stack.pop().is_none() {
-                    return false;
-                }
-                stack.push(true);
-            }
-            Opcode::Add
-            | Opcode::Sub
-            | Opcode::Mul
-            | Opcode::Div
-            | Opcode::Rem
-            | Opcode::Lt
-            | Opcode::Le
-            | Opcode::Gt
-            | Opcode::Ge
-            | Opcode::Concat => {
-                if stack.len() < 2 {
-                    return false;
-                }
-                stack.pop();
-                stack.pop();
-                stack.push(true);
-            }
-            Opcode::Eq | Opcode::Ne => {
-                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
-                    return false;
-                };
-                // Refuse non-scalar equality (`equal(listA, listB)` is O(N)).
-                if !(lhs || rhs) {
-                    return false;
-                }
-                stack.push(true);
-            }
-            Opcode::JumpIfFalse => {
-                if (ins.args[0] as usize) <= ins.pc || stack.pop().is_none() {
-                    return false;
-                }
-                branches.push((locals.clone(), stack.clone()));
-            }
-            Opcode::JumpIfNone => {
-                if (ins.args[0] as usize) <= ins.pc || stack.is_empty() {
-                    return false;
+                if ins.op == Opcode::JumpIfFalse {
+                    stack.pop()?;
+                } else {
+                    stack.last()?;
                 }
                 branches.push((locals.clone(), stack.clone()));
             }
             Opcode::Jump => {
-                let target = ins.args[0] as usize;
-                if target <= ins.pc {
-                    return false;
-                }
-                let Some((saved_locals, saved_stack)) = branches.pop() else {
-                    return false;
-                };
-                let Some(yes_scalar) = stack.pop() else {
-                    return false;
-                };
-                if stack.len() != saved_stack.len() {
-                    return false;
+                let (saved_locals, saved_stack) = branches.pop()?;
+                let yes = stack.pop()?;
+                if id <= ins.pc || stack.len() != saved_stack.len() {
+                    return None;
                 }
                 locals = saved_locals;
                 stack = saved_stack;
-                joins.push((target, yes_scalar));
+                joins.push((id, yes));
             }
             Opcode::Pop => {
-                if stack.pop().is_none() {
-                    return false;
-                }
+                stack.pop()?;
             }
-            Opcode::BindLocal => {
-                let Some(v) = stack.pop() else {
-                    return false;
-                };
-                locals.push(v);
-            }
-            Opcode::LoadLocal => {
-                let idx = ins.args[0] as usize;
-                let Some(&v) = locals.get(idx) else {
-                    return false;
-                };
-                stack.push(v);
-            }
+            Opcode::BindLocal => locals.push(stack.pop()?),
+            Opcode::LoadLocal => stack.push(*locals.get(id)?),
             Opcode::DropLocal => {
-                if locals.pop().is_none() {
-                    return false;
-                }
+                locals.pop()?;
             }
-            Opcode::Call => {
-                let Some(std_fn) = Stdlib::from_wire(ins.args[0] as u8) else {
-                    return false;
+            Opcode::Return if branches.is_empty() && joins.is_empty() => {}
+            op => {
+                let arity = if op == Opcode::Call {
+                    let function = Stdlib::from_wire(id as u8)?;
+                    match function {
+                        Stdlib::ToString
+                        | Stdlib::Floor
+                        | Stdlib::Ceil
+                        | Stdlib::Round
+                        | Stdlib::Sin
+                        | Stdlib::Cos
+                        | Stdlib::Length
+                        | Stdlib::IsEmpty
+                        | Stdlib::Max
+                        | Stdlib::Min
+                        | Stdlib::ToFixed
+                        | Stdlib::FormatDecimal => function.arity(),
+                        _ => return None,
+                    }
+                } else {
+                    crate::expr::primitive_arity(op)?
                 };
-                let arity = match std_fn {
-                    Stdlib::ToString
-                    | Stdlib::Floor
-                    | Stdlib::Ceil
-                    | Stdlib::Round
-                    | Stdlib::Sin
-                    | Stdlib::Cos
-                    | Stdlib::Length
-                    | Stdlib::IsEmpty => 1,
-                    Stdlib::Max | Stdlib::Min | Stdlib::ToFixed | Stdlib::FormatDecimal => 2,
-                    _ => return false,
-                };
-                if stack.len() < arity {
-                    return false;
+                let base = stack.len().checked_sub(arity)?;
+                if matches!(op, Opcode::Eq | Opcode::Ne) && !stack[base..].contains(&true) {
+                    return None;
                 }
-                stack.truncate(stack.len() - arity);
+                stack.truncate(base);
                 stack.push(true);
             }
-            Opcode::Return => {
-                if !branches.is_empty() || !joins.is_empty() {
-                    return false;
-                }
-            }
-            _ => return false,
         }
     }
-    branches.is_empty() && joins.is_empty()
+    (branches.is_empty() && joins.is_empty()).then_some(())
 }
 
 /// A list of scalar text has no per-item state to retire. The containing

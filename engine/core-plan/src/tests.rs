@@ -721,7 +721,12 @@ component App:
         if host != AdmissionHost::AppKit {
             assert!(expected.remove("stdlib.rangeFrame"));
             assert!(lookup("stdlib.rangeFrame").is_none());
-            for key in appkit_keys {
+            // UIKit also presents commanded popovers; the toggle event stays AppKit's.
+            let uikit = host == AdmissionHost::UIKit;
+            for key in appkit_keys
+                .into_iter()
+                .filter(|k| !uikit || !k.starts_with("command."))
+            {
                 assert!(expected.remove(key), "{key}");
                 assert!(lookup(key).is_none(), "{key}");
             }

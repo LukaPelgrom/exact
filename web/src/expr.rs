@@ -500,9 +500,7 @@ fn lower_checked(
     let mut callbacks: Vec<(usize, Vec<Entry>, String, usize)> = vec![];
     let transactional = scope.turns || transactional(plan);
     let pop = |s: &mut Vec<Entry>| s.pop().ok_or("resource expression stack".to_string());
-    let ops = instructions(plan.code(code))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{e:?}"))?;
+    let ops = crate::plan::decode(plan, code).map_err(|e| format!("{e:?}"))?;
     let action = plan.is_action_body(code);
     let format_numbers = !scope.gesture
         && ops

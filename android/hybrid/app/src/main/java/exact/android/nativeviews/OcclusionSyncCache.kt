@@ -137,7 +137,7 @@ internal class OcclusionSyncCache {
         }
         if (nextClipR < nextClipL || nextClipB < nextClipT) return true
         val childBaseX = if (n.isScrollable) x0 - n.scrollX else x0
-        val childBaseY = if (n.isScrollable) y0 - n.scrollY else y0
+        val childBaseY = if (n.isScrollable) y0 - scene.shownScrollY(n) else y0
         val nextNonInertDepth = if (skipInert) nonInertDepth else nonInertDepth + 1
         for (c in n.children) {
             if (!collectSubtreeSolidBounds(
@@ -398,7 +398,7 @@ internal class OcclusionSyncCache {
         }
         if (nextClipR <= nextClipL || nextClipB <= nextClipT) return true
         val childBaseX = if (n.isScrollable) x0 - n.scrollX else x0
-        val childBaseY = if (n.isScrollable) y0 - n.scrollY else y0
+        val childBaseY = if (n.isScrollable) y0 - scene.shownScrollY(n) else y0
         val nextOpaque = parentOpaque && effAlpha >= 0.999f
         for (c in n.children) {
             if (!collectBackdropSubtreeBounds(

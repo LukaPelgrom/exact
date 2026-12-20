@@ -102,21 +102,9 @@ pub unsafe extern "C" fn exact_identifier_cursor_free(cursor: *mut Cursor) {
     }
 }
 
-/// # Safety
-/// All pointers belong to the current exclusive UIKit session turn.
-#[cfg_attr(any(not(feature = "captured-archive"), exact_apple_canvas), no_mangle)]
-pub unsafe extern "C" fn exact_session_identifiers(
-    raw: *mut c_void,
-    cursor: *mut Cursor,
-    context: *mut c_void,
-    receive: Receive,
-) -> *mut Cursor {
-    let session = &mut *raw.cast::<super::Session>();
-    if let Ok(loaded) = session.engine() {
-        return read(&loaded.engine, cursor, context, receive);
-    }
-    cursor
-}
+crate::core_entries!(@identifiers super::Session,
+    cfg_attr(any(not(feature = "captured-archive"), exact_apple_canvas), no_mangle)
+);
 
 #[cfg(all(test, not(any(exact_apple_canvas, exact_core_product))))]
 mod tests {

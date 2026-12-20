@@ -161,7 +161,7 @@ internal fun projectVideoGeometryImpl(
             clipTop = max(clipTop, bounds[1])
             clipRight = min(clipRight, bounds[2])
             clipBottom = min(clipBottom, bounds[3])
-            m.preTranslate(-p.scrollX, -p.scrollY)
+            m.preTranslate(-p.scrollX, -scene.shownScrollY(p))
         } else if (p.clipEnabled) {
             m.mapRectBounds(p.clipX, p.clipY, p.clipX + p.clipW, p.clipY + p.clipH, bounds)
             clipLeft = max(clipLeft, bounds[0])

@@ -10,6 +10,8 @@ open class PlacementOwner : ScrollSnapHost() {
     internal val placements = ListPlacement()
 }
 
+internal fun SceneState.shownScrollY(node: SceneNode) = placements.shownScrollY(this, node)
+
 internal object PlacementNative {
     @JvmStatic external fun scale(h: Long, density: Float)
     @JvmStatic external fun answer(
@@ -59,6 +61,9 @@ internal class ListPlacement {
         var request: Request? = null
         var maximum: Float? = null
         var liveReport: ListReport? = null
+
+        fun current(next: Request?): Request? =
+            if (next != null && Integer.compareUnsigned(next.sequence, latest) <= 0) request else next
     }
 
     private val mounts = HashMap<Int, Mount>()
@@ -118,6 +123,22 @@ internal class ListPlacement {
 
     fun owns(node: SceneNode) = mounts[node.id]?.generation == node.generation
 
+    // Core has already moved the rows and their quiet interval. Keep the gesture
+    // and its reports in platform coordinates until the placement settles.
+    fun shownScrollY(scene: SceneState, node: SceneNode): Float {
+        val state = mounts[node.id] ?: return node.scrollY
+        if (state.gesture == null || state.generation != node.generation) return node.scrollY
+        // Native views project the incoming scene before commit.
+        val rows = incoming
+        val request = if (rows == null) state.request else {
+            if (sessionGeneration != scene.generation || node.id in renewals) return node.scrollY
+            state.current(rows[node.id]?.second)
+        }
+        if (request == null || request.end) return node.scrollY
+        val applied = if (state.run == request.run) state.applied else 0f
+        return (node.scrollY + (request.total.toDouble() - applied)).toFloat().coerceIn(0f, node.maxScrollY)
+    }
+
     fun attach(deliver: (ListReport) -> Unit, invalidate: (SceneNode) -> Unit) {
         send = deliver
         moved = invalidate
@@ -135,12 +156,10 @@ internal class ListPlacement {
             val state = mounts[id]?.takeIf { it.generation == row.first }
                 ?: Mount(row.first).also { mounts[id] = it }
             state.top = scene.scrollRequests?.get(id)?.top
-            val request = row.second
-            if (request == null || Integer.compareUnsigned(request.sequence, state.latest) > 0) {
-                if (request != null) state.latest = request.sequence
-                if (request?.run != state.request?.run) state.deferredFrom = null
-                state.request = request
-            }
+            val request = state.current(row.second)
+            if (request != null) state.latest = request.sequence
+            if (request?.run != state.request?.run) state.deferredFrom = null
+            state.request = request
         }
         // A placement can reveal a field and scroll another list synchronously.
         // Reconcile every request before any canvas can report a movement.
@@ -181,7 +200,7 @@ internal class ListPlacement {
         if (discrete) {
             rest(scene, node.id, node)
         } else if (state.liveReport == null &&
-            ExactCanvasView.shouldWakeForScroll(node.scrollY, node.quietLo, node.quietHi, force)
+            ExactCanvasView.shouldWakeForScroll(shownScrollY(scene, node), node.quietLo, node.quietHi, force)
         ) {
             val report = report(scene, node).copy(live = true)
             state.liveReport = report

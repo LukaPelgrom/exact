@@ -2,6 +2,7 @@
 //! slot initialization so the same URL reader works at cold entry (LLP 1212 D4).
 
 use crate::control_emission::{pick, when};
+use crate::events::Template;
 use crate::plan::Plan;
 use crate::resource::quote;
 use serde_json::{json, Value as Json};
@@ -619,9 +620,10 @@ fn emit(spec: &CodecSpec, opening: bool) -> String {
     js.push_str("function routeURL(raw,external=false){");
     // Keep separators inside the tail, including newlines in a malformed input.
     js.push_str(r"const [base,h]=raw.split(/#(.*)/s),[path,q]=base.split(/\?(.*)/s);");
-    if !opening {
-        js.push_str("const fragment=h?new URL('http://x/#'+h).hash.slice(1):'';");
-    }
+    js.push_if(
+        !opening,
+        "const fragment=h?new URL('http://x/#'+h).hash.slice(1):'';",
+    );
     js.push_str("const values=new Map();for(const pair of q?q.split('&'):[]){");
     js.push_str("const [k,v]=pair.split(/=(.*)/s);let key;");
     js.push_str("try{key=urlDecode(k)}catch(e){if(external)continue;if(v!=null)throw e}");
@@ -731,9 +733,7 @@ fn emit(spec: &CodecSpec, opening: bool) -> String {
         ));
         }
 
-        if has_path_params {
-            js.push_str("for(const [name,value]of ordered)if(row.parts.includes(':'+name)&&(!value||value==='.'||value==='..'||/[\\/\\\\\\0]/.test(value)))urlRefuse('Type',name,'exclude ., .., separators and NUL from path segments');");
-        }
+        js.push_if(has_path_params, "for(const [name,value]of ordered)if(row.parts.includes(':'+name)&&(!value||value==='.'||value==='..'||/[\\/\\\\\\0]/.test(value)))urlRefuse('Type',name,'exclude ., .., separators and NUL from path segments');");
     }
     let query_list = if has_scoped_queries {
         "kept"
@@ -745,9 +745,7 @@ fn emit(spec: &CodecSpec, opening: bool) -> String {
             "for(const [name,value]of {query_list})routeCheckType(row,name,value);"
         ));
     }
-    if has_scoped_queries {
-        js.push_str("if(row.req)for(const req of row.req)if(!kept.some(([n])=>n===req))urlRefuse('Missing',req,'supply the required query parameter');");
-    }
+    js.push_if(has_scoped_queries, "if(row.req)for(const req of row.req)if(!kept.some(([n])=>n===req))urlRefuse('Missing',req,'supply the required query parameter');");
 
     if has_tab_contexts {
         js.push_str(

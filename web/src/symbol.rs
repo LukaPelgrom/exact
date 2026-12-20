@@ -1,4 +1,5 @@
 use super::{has_prop, Plan, PropId};
+use crate::control_emission::pick;
 use crate::projection::escape;
 use crate::resource::quote;
 use std::collections::BTreeMap;
@@ -137,8 +138,7 @@ pub(crate) fn dynamic(plan: &Plan, code: exact_plan::Code) -> bool {
 
 pub(crate) fn wrap(plan: &Plan, node: &exact_plan::NodesRow, row: String) -> String {
     if node.node_type != exact_kernel_style::NodeType::Image as u8
-        || !node.bindings.iter().any(|b| {
-            let b = plan.binding(b);
+        || !crate::plan::bindings(plan, node).any(|b| {
             b.kind == exact_plan::BindingKind::Prop
                 && b.id == PropId::ImageSource as u16
                 && dynamic(plan, b.expr)
@@ -156,11 +156,10 @@ pub(crate) const METHODS: &str = concat!(
 );
 
 pub(crate) fn namespace(ns: &str, node: &exact_plan::NodesRow, deferred: bool) -> String {
-    let methods = if deferred && node.node_type == exact_kernel_style::NodeType::Image as u8 {
-        ",...$art"
-    } else {
-        ""
-    };
+    let methods = pick(
+        deferred && node.node_type == exact_kernel_style::NodeType::Image as u8,
+        ",...$art",
+    );
     format!(",ns:{}{methods}", quote(ns))
 }
 
@@ -192,13 +191,8 @@ pub(crate) fn runtime(plan: &Plan, deferred: bool) -> String {
     format!(
         "const $symbols={};{}",
         crate::sanitize::escape_inline_script(&urls),
-        include_str!("symbol.js").replace("/*mask*/", mask).replace(
-            "/*methods*/",
-            if deferred {
-                "Object.assign(row,$art);"
-            } else {
-                ""
-            }
-        )
+        include_str!("symbol.js")
+            .replace("/*mask*/", mask)
+            .replace("/*methods*/", pick(deferred, "Object.assign(row,$art);"))
     )
 }

@@ -129,7 +129,8 @@ pub use contract_types::strings::Strings;
 pub use exact_data_seam::DataSource;
 pub use manifest::{
     external_paths, reserved_literals_refusal, web_auth, Activity, AuthManifest, CapturedManifest,
-    Configuration, EventStream, Manifest, Parameter, WebAuth, Widget, WEB_FIX, WEB_PATHS,
+    Configuration, EventStream, Manifest, Parameter, WebAuth, Widget, WEB_FIX,
+    WEB_OUTPUT_DIRECTORIES, WEB_PATHS,
 };
 pub use map::{
     compile_path_mapped_inline, compile_path_mapped_with_omissions,

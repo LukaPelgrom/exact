@@ -34,18 +34,15 @@ fn native_core_components_match_inline_and_decouple_decoder_from_execution() {
     >(&routed_bytes)
     .is_ok());
     let routed_links = exact_core_link::emit(&routed).unwrap();
-    let mask_line = routed_links
-        .lines()
-        .find(|l| l.trim_start().starts_with("property_mask:"))
-        .expect("property_mask line");
-    let mask: u32 = mask_line
-        .split(':')
-        .nth(1)
-        .unwrap()
-        .trim()
-        .trim_end_matches(',')
-        .parse()
-        .unwrap();
+    let paged = routed.needs_code_paging();
+    assert!(routed_links.starts_with(exact_plan::code_links::header(paged)));
+    let (_, fields) = routed_links.split_once("property_mask: ").unwrap();
+    let (mask, _) = fields.split_once(',').unwrap();
+    let mask: u32 = mask.parse().unwrap();
+    assert!(routed_links.contains(&format!(
+        "decoder: exact_core_plan::Decoder::new({mask}, PAGED_CODE),"
+    )));
+    assert!(routed_links.contains("data: None,"));
     assert_ne!(mask & DECODE_COMPONENTS, 0, "typed route must link decoder");
     assert_eq!(
         mask & COMPONENTS,
@@ -54,7 +51,7 @@ fn native_core_components_match_inline_and_decouple_decoder_from_execution() {
     );
 
     let decoder = exact_core_plan::Links {
-        decoder: exact_core_plan::Decoder::new(mask, routed.needs_code_paging()),
+        decoder: exact_core_plan::Decoder::new(mask, paged),
         property_mask: mask,
         data: None,
         ..exact_core_link::DYNAMIC

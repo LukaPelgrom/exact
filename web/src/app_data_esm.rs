@@ -1,4 +1,6 @@
 //! Publish named TypeScript sources as browser ES modules (LLP 1208 D1/D5).
+use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{plan::Plan, resource::quote};
 use exact_js_ts_build::GrantedCapabilities;
 use exact_plan::{ResourcesRow, TypeKind, TypesId};
@@ -1114,11 +1116,10 @@ pub(crate) fn runtime(plan: &Plan) -> String {
         )
     };
     let local = module.local_imports;
-    let member = if crate::resource::sources::keyed(plan) {
-        "familyRows(resources[row.family]);"
-    } else {
-        ""
-    };
+    let member = pick(
+        crate::resource::sources::keyed(plan),
+        "familyRows(resources[row.family]);",
+    );
     let (stream, retire_stream, start, close, ask, landed) = if owned {
         (
             include_str!("source-stream.js"),
@@ -1249,31 +1250,21 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
     {
         crate::derive::reply_order(plan, true)?;
     }
-    let replace = crate::active::events::replace_once;
     if delivery {
         // Check the raw result before await or a promise chain can unwrap it.
         if plan.facts.app_module.has_owned_sources() {
             if page_calls(plan) {
-                runtime = replace(
-                    &runtime,
+                runtime.patch(
                     "mod[source](...entry.request.pageArgs)",
                     "$sourceCall(mod[source],entry.request.pageArgs,mod)",
                 )?;
             }
             if runtime.contains("async function appMutationStart(") {
-                runtime = replace(
-                    &runtime,
-                    "await call(...args)",
-                    "await $sourceCall(call,args)",
-                )?;
+                runtime.patch("await call(...args)", "await $sourceCall(call,args)")?;
             }
         }
         if crate::resource::sources::keyed(plan) {
-            runtime = replace(
-                &runtime,
-                "function gates(){",
-                "function gates(){$appPending=[];",
-            )?;
+            runtime.patch("function gates(){", "function gates(){$appPending=[];")?;
             if plan.resource_pages.is_empty() {
                 runtime = runtime.replacen(
                     "forced.clear();",
@@ -1281,9 +1272,7 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
                     1,
                 );
             } else {
-                runtime = replace(
-                    &runtime,
-                    "resources.forEach((f,family)=>{",
+                runtime.patch("resources.forEach((f,family)=>{",
                     concat!(
                         "resources.forEach((f,family)=>{",
                         "if(f.appEsm){if(appEsmSync(false,family))changed=true;forced.delete(family);return;}"
@@ -1291,11 +1280,7 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
                 )?;
             }
             if runtime.contains("r.entries||r.platform") {
-                runtime = replace(
-                    &runtime,
-                    "r.entries||r.platform",
-                    "r.entries||r.platform||r.appEsm",
-                )?;
+                runtime.patch("r.entries||r.platform", "r.entries||r.platform||r.appEsm")?;
             }
         } else if crate::mutation::repeat_page_gates(plan) {
             // Settle key changes before release. A prior current() check
@@ -1305,9 +1290,7 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
             } else {
                 "do{changed=false;for(const [index,r]of resources.entries()){"
             };
-            runtime = replace(
-                &runtime,
-                rows,
+            runtime.patch(rows,
                 concat!(
                     "$appPending=[];do{changed=false;",
                     "for(const [index,r]of resources.entries()){",
@@ -1317,27 +1300,17 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String, delivery: bool) -> Result<S
         } else if runtime.contains("forced.clear();}") {
             runtime = runtime.replacen("forced.clear();}", "appEsmSync();forced.clear();}", 1);
         }
-        runtime = replace(
-            &runtime,
-            "function release(){",
-            "function release(){appEsmRelease();",
-        )?;
+        runtime.patch("function release(){", "function release(){appEsmRelease();")?;
         // Each gate pass starts a fresh queue. A synchronous turn during commit
         // must return the enclosing turn's jobs after releasing its own. A routed
         // blur skips release and joins its jobs to the enclosing turn instead.
-        runtime = replace(
-            &runtime,
+        runtime.patch(
             "function snapshot(){return {",
             "function snapshot(){return {jobs:$appPending,",
         )?;
-        runtime = replace(
-            &runtime,
-            "release();",
-            "release();$appPending=saved?.jobs??[];",
-        )?;
+        runtime.patch("release();", "release();$appPending=saved?.jobs??[];")?;
         // Loaded exports can reject even when rollback discards their replies.
-        runtime = replace(
-            &runtime,
+        runtime.patch(
             "function putBack(saved){",
             "function putBack(saved){if($appPending.length){Promise.allSettled($appPending.map(([,,,,promise])=>promise));}$appPending=saved.jobs;",
         )?;

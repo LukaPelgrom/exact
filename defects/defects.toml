@@ -376,10 +376,9 @@ awaited = "Add a scheduled cross-browser comparison that refuses a platform-spec
 id = "multi-browser-divergence-android"
 class = "multi-browser-divergence"
 platform = "android"
-unit = ""
-seed = ""
-expect = ""
-awaited = "Add a scheduled cross-browser comparison that refuses a platform-specific divergence on android."
+unit = "android-browser-divergence-defect"
+seed = "android-platform-divergence"
+expect = "Android Chrome cross-browser divergence: chromium diverged from peer (firefox, release): back-home.activeTestId: chromium=\"home-heading\" peer=\"open-detail\""
 
 [[defect]]
 id = "outside-process-assistive-tree-web-chrome"

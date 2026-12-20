@@ -121,7 +121,7 @@ pub(crate) fn named(field: Field) -> Option<&'static str> {
     SUPPORT.iter().find(own)?.0.strip_prefix("prop.")
 }
 
-/// Android shares layout motion and growing textareas with the Apple hosts.
+/// Android shares growing textareas with the Apple hosts.
 /// Only the Apple hosts read property transitions.
 pub(crate) fn lookup_for(key: &str, uikit: bool, host: crate::AdmissionHost) -> Option<Lower> {
     let appkit = host == crate::AdmissionHost::AppKit;
@@ -137,11 +137,12 @@ pub(crate) fn lookup_for(key: &str, uikit: bool, host: crate::AdmissionHost) -> 
         "style.transition" if !apple => Some(Metadata),
         #[cfg(any(not(exact_core_product), exact_geometry_observers))]
         "handlers.event.resize" | "handlers.event.intersect" if !appkit => None,
-        "handlers.event.toggle" | "command.showPopover" | "command.hidePopover" if !appkit => None,
+        "handlers.event.toggle" if !appkit => None,
+        "command.showPopover" | "command.hidePopover" if !apple => None,
         "style.resize" if !appkit => None,
         #[cfg(any(not(exact_core_product), exact_vectors))]
         "style.transform" if !canvas => None,
-        "style.field_sizing" | "style.layout_transition" if !apple_canvas => None,
+        "style.field_sizing" if !apple_canvas => None,
         "style.scroll_snap_stop" if !uikit => None,
         "style.press_haptic" if host != crate::AdmissionHost::UIKit => Some(Metadata),
         #[cfg(any(not(exact_core_product), exact_button_metrics))]

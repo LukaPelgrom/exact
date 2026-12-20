@@ -16,14 +16,12 @@ pub(crate) fn heading_tag(
 ) -> Checked<Option<String>> {
     let mut props = exact_kernel_style::PropList::default();
     let mut live_level = false;
-    for id in node.bindings.iter() {
-        let b = plan.binding(id);
+    for b in crate::plan::bindings(plan, node) {
         if b.kind != BindingKind::Prop
-            || ![
-                PropId::AccessibilityRole as u16,
-                PropId::AccessibilityHeadingLevel as u16,
-            ]
-            .contains(&b.id)
+            || !matches!(
+                PropId::from_wire(b.id),
+                Some(PropId::AccessibilityRole | PropId::AccessibilityHeadingLevel)
+            )
         {
             continue;
         }
@@ -62,10 +60,7 @@ pub(crate) fn navigation_shell(plan: &Plan, id: NodesId) -> bool {
         let (child_nodes, child_regions) = plan.children(parent, arm);
         for &ni in child_nodes {
             let node = plan.node(NodesId(ni as u32));
-            if !node.bindings.iter().any(|b| {
-                plan.binding(b).kind == BindingKind::Prop
-                    && plan.binding(b).id == PropId::NavigationKey as u16
-            }) {
+            if crate::plan::first_prop(plan, &node, PropId::NavigationKey).is_none() {
                 return None;
             }
             found = true;
@@ -81,27 +76,19 @@ pub(crate) fn navigation_shell(plan: &Plan, id: NodesId) -> bool {
         }
         Some(found)
     }
-    plan.node(id).handlers.len == 0
-        && !plan.node(id).bindings.iter().any(|b| {
-            plan.binding(b).kind == BindingKind::Prop
-                && plan.binding(b).id == PropId::NavigationKey as u16
-        })
-        && visits(plan, Some(id), plan.node(id).arm) == Some(true)
+    let node = plan.node(id);
+    node.handlers.is_empty()
+        && crate::plan::first_prop(plan, &node, PropId::NavigationKey).is_none()
+        && visits(plan, Some(id), node.arm) == Some(true)
 }
 
 pub(crate) fn outlet_key(plan: &Plan) -> Option<Code> {
     // A covered entry is inert, as the scene reads it: its navigation key is not its outlet's.
-    let key = |n: &exact_plan::NodesRow, id: PropId| {
-        n.bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .find(|b| b.kind == BindingKind::Prop && b.id == id as u16)
-    };
     *plan.facts.outlet_key.get_or_init(|| {
         plan.nodes
             .iter()
-            .find(|n| key(n, PropId::NavigationBack).is_some())
-            .and_then(|n| key(&n, PropId::NavigationKey))
+            .find(|n| crate::plan::first_prop(plan, n, PropId::NavigationBack).is_some())
+            .and_then(|n| crate::plan::first_prop(plan, &n, PropId::NavigationKey))
             .map(|binding| binding.expr)
     })
 }

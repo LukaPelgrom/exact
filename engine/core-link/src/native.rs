@@ -383,6 +383,7 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = AndroidPrese
         OpenTransition,
         BorderPattern,
         Range,
+        PullToRefresh,
     }
 
     let mut gaps = BTreeMap::<Gap, BTreeSet<_>>::new();
@@ -390,6 +391,9 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = AndroidPrese
         gaps.entry(Gap::Range)
             .or_default()
             .insert(AdmissionSite::Node(node));
+    }
+    for site in super::refresh_sites(p) {
+        gaps.entry(Gap::PullToRefresh).or_default().insert(site);
     }
     // The canvas receives final translations, rotations and opacity, and the width and colour of each edge.
     for (index, b) in p.bindings.iter().enumerate() {
@@ -441,6 +445,11 @@ pub fn android_presenter_refusals(p: &Plan) -> impl Iterator<Item = AndroidPrese
                 "Android cannot display or adjust `input type=\"range\"`.".into(),
                 "Use buttons to set the value or change it by one step.".into(),
             ),
+            Gap::PullToRefresh => (
+                "host.android.pull-to-refresh".into(),
+                "Android has no pull-to-refresh control for a `scroll` or `list`.".into(),
+                "Remove `refresh` and `refreshing`. Use a button to run the refresh action.".into(),
+            ),
         };
         AndroidPresenterRefusal { key, message, repair, sites }
     })
@@ -480,7 +489,8 @@ pub(super) fn require_presenters(p: &Plan, target: Option<NativeTarget>) -> Resu
     if !presents_gradients_and_rotation && p.bindings.iter().any(|b| rotates(&b)) {
         return Err("Select the native UIKit transform presenter, use a z rotation on AppKit or an Android canvas leaf, or remove `rotate`.".into());
     }
-    if scene.is_none() && host != Some(AdmissionHost::UIKit) {
+    // Android accepts visual feedback without playback. A missing pull gesture would lose an action.
+    if !android && scene.is_none() && host != Some(AdmissionHost::UIKit) {
         if super::plan_uses_refresh(p) {
             return Err(
                 "pull-to-refresh (`refresh=` / `refreshing=`) requires a native Table::Refresh presenter"

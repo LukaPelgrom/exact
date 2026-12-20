@@ -1,4 +1,5 @@
 use crate::control_emission::pick;
+use crate::events::Template;
 pub(crate) use crate::plan::literal_string as literal_value;
 use crate::{census::Census, plan::Plan, projection::props};
 use exact_core_engine::{DevStyleSnapshot, SsrNode};
@@ -116,9 +117,7 @@ pub(crate) fn has_resizable(plan: &Plan) -> bool {
 }
 
 fn has_declaration(plan: &Plan) -> bool {
-    plan.bindings
-        .iter()
-        .any(|b| b.kind == exact_plan::BindingKind::Prop && b.id == PropId::NavigationSplit as u16)
+    crate::plan::has_prop(plan.bindings.iter(), PropId::NavigationSplit)
 }
 
 pub(crate) fn unwitnessed(
@@ -175,9 +174,7 @@ pub(crate) fn has_route_modal(plan: &Plan) -> bool {
 
 pub(crate) fn sheet_style(plan: &Plan) -> &'static str {
     if plan.router.is_some()
-        && plan.view_bindings().any(|b| {
-            b.kind == exact_plan::BindingKind::Prop && b.id == PropId::NavigationDetent as u16
-        })
+        && crate::plan::has_prop(plan.view_bindings(), PropId::NavigationDetent)
     {
         include_str!("route-sheet.css")
     } else {
@@ -207,9 +204,10 @@ pub(crate) fn append_cold_modal_attrs(
             .is_some_and(|v| matches!(v, "modal" | "sheet" | "fullscreen"))
     {
         attrs.push_str(" data-route-modal=\"\"");
-        if node.props.str(PropId::AccessibilityRole).is_none() {
-            attrs.push_str(" role=\"dialog\" aria-modal=\"true\"");
-        }
+        attrs.push_if(
+            node.props.str(PropId::AccessibilityRole).is_none(),
+            " role=\"dialog\" aria-modal=\"true\"",
+        );
     }
 }
 
@@ -288,11 +286,7 @@ pub(crate) fn style_for(plan: &Plan, embed: bool) -> String {
                 ));
             }
         }
-        if !embed {
-            style.push_str(
-                "@media (horizontal-viewport-segments:2){[data-route-col=\"0\"][data-route-split-fold-hide]{clip-path:polygon(0 0)!important;interactivity:inert!important}}",
-            );
-        }
+        style.push_if(!embed, "@media (horizontal-viewport-segments:2){[data-route-col=\"0\"][data-route-split-fold-hide]{clip-path:polygon(0 0)!important;interactivity:inert!important}}");
         style.push_str(
             "}[data-route-top=false]{visibility:hidden;pointer-events:none}\
 [data-route-split-empty]{display:none}\
@@ -537,9 +531,7 @@ pub(crate) fn append_cold_split_attrs(
             let _ = write!(attrs, " data-route-list=\"{w}\" data-route-min=\"{min_w}\"");
         }
         let _ = write!(attrs, " data-route-col=\"{col}\"");
-        if fold_hide {
-            attrs.push_str(" data-route-split-fold-hide=\"\"");
-        }
+        attrs.push_if(fold_hide, " data-route-split-fold-hide=\"\"");
     } else if let Some(width) = list {
         let _ = write!(attrs, " data-route-list=\"{width}\"");
     }
@@ -629,9 +621,10 @@ pub(crate) fn runtime_for(
             "const routeSplits={}",
             serde_json::Value::Object(splits)
         ));
-        if fold_enabled {
-            js.push_str(",routeFoldMedia=matchMedia('(horizontal-viewport-segments:2)')");
-        }
+        js.push_if(
+            fold_enabled,
+            ",routeFoldMedia=matchMedia('(horizontal-viewport-segments:2)')",
+        );
         if resizable {
             js.push_str(&format!(
                 ",routeSplitKeyPrefix='exact:pane:{}:'",

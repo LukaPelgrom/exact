@@ -9,6 +9,7 @@ use super::{
 mod derives;
 
 use crate::calls::{Handlers, CAPTURE};
+pub(super) use contract_syntax::first_free;
 use contract_syntax::inline::calls::shown;
 use contract_syntax::{Binding, Component, Expanded, Expr, Node, Owner, Param, Span, Stmt};
 use std::{collections::BTreeMap, sync::Arc};
@@ -1242,7 +1243,7 @@ fn state_scope(c: &Component, ct: &ComponentTypes) -> Scope {
 }
 
 /// An empty list or option can get its type from a write. Replay later
-/// initializers in declaration order so copies and calls see the new type.
+/// initializers in dependency order so copies and calls see the new type.
 fn revisit_initializers(
     c: &Component,
     ct: &mut ComponentTypes,
@@ -1308,11 +1309,9 @@ fn without_inferred_maxima(ty: Ty) -> Ty {
     }
 }
 
-/// @ref LLP 1088 D4 — a state's initializer runs before any resource
-/// answers and before any derive, so it reads only props, injects and the
-/// states declared above it. A name it reads that the component declares
-/// otherwise is refused as what it is; an unknown name keeps its
-/// near-name suggestion.
+/// Normalization puts dependencies before their readers. A state still
+/// following its reader belongs to the same cycle (LLP 1172.013 E2).
+/// Leave unknown names to inference for its near-name suggestion.
 pub(crate) fn initializer_scope(
     c: &Component,
     i: usize,
@@ -1342,24 +1341,26 @@ pub(crate) fn initializer_scope(
         scope.lookup(name).is_none() && declared(name)
     })?;
     let shown = name.split('#').next().unwrap_or_default();
-    let reads = "a state's initializer runs before any resource answers, and reads only props, injects and earlier states";
+    let reads = "State initializers run before resources answer and can read props, injects, static data and other states";
     let message = if c.resources.iter().any(|r| r.name == name) {
         let path = member_path(&c.states[i].expr, &name).unwrap_or_else(|| shown.to_string());
         format!(
-            "`{shown}` is a resource; {reads}. Derive it from `{shown}`, or keep per-row state in a component used inside `for … in {path}`"
+            "`{shown}` is a resource. {reads}. Derive it from `{shown}`, or keep per-row state in a component used inside `for … in {path}`"
         )
     } else if c.derives.iter().any(|d| d.name == name) {
         format!(
-            "`{shown}` is a derive; {reads}. Make `{state}` a derive too, or start it from a value and write it in an action"
+            "`{shown}` is a derive. {reads}. Make `{state}` a derive too, or start it from a value and write it in an action"
         )
     } else if c.mutations.iter().any(|m| m.name == name) {
-        format!("`{shown}` is a mutation; {reads}. Write its answer into `{state}` from the mutation's `then` action")
+        format!("`{shown}` is a mutation. {reads}. Write its answer into `{state}` from the mutation's `then` action")
     } else if c.actions.iter().any(|a| a.name == name) {
-        format!("`{shown}` is an action; {reads}")
+        format!("`{shown}` is an action. {reads}")
     } else if c.states[i].name == name {
-        format!("`{shown}` is the state this initializer starts; {reads}")
+        format!(
+            "`{shown}` cannot initialize itself. Start it from a value and write it in an action"
+        )
     } else {
-        format!("`{shown}` is declared after `{state}`; {reads}: declare `{shown}` above `{state}`")
+        format!("The initializers for `{state}` and `{shown}` depend on each other, directly or through other states. Start one from a value and write it in an action")
     };
     Some(TypeError::new("type-initializer-scope", message, span))
 }
@@ -1390,40 +1391,6 @@ fn member_path(e: &Expr, name: &str) -> Option<String> {
         }
     }
     best
-}
-
-/// The first free name in `e` (not bound by a `let`, a `match` or an arrow
-/// inside it) that `hit` accepts, or the first name a call is made by that
-/// `calls` accepts, with where.
-pub(super) fn first_free(
-    e: &Expr,
-    calls: &dyn Fn(&str) -> bool,
-    hit: &mut dyn FnMut(&str) -> bool,
-) -> Option<(String, Span)> {
-    fn walk(
-        e: &Expr,
-        calls: &dyn Fn(&str) -> bool,
-        hit: &mut dyn FnMut(&str) -> bool,
-        bound: &mut Vec<String>,
-    ) -> Option<(String, Span)> {
-        match e {
-            Expr::Ident(name, span) => {
-                return (!bound.contains(name) && hit(name)).then(|| (name.clone(), *span));
-            }
-            Expr::Call(name, _, span) if !bound.contains(name) && calls(name) => {
-                return Some((name.clone(), *span));
-            }
-            _ => {}
-        }
-        e.scoped_operands().find_map(|(x, binds)| {
-            let depth = bound.len();
-            bound.extend(binds.iter().map(String::from));
-            let found = walk(x, calls, hit, bound);
-            bound.truncate(depth);
-            found
-        })
-    }
-    walk(e, calls, hit, &mut Vec::new())
 }
 
 /// A curried action reference, `action(args)`: the leading parameters

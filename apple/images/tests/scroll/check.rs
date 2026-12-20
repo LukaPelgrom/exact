@@ -105,7 +105,6 @@ unsafe fn scroll_checked<const SEED: u8>(
 ) -> bool {
     scroll_input::<SEED>(
         &mut *raw.cast::<ImageSession>(),
-        Some(dispatch_shown),
         session,
         t,
         offset,

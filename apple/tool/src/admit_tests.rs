@@ -666,6 +666,38 @@ fn ios_accepts_dialog_sheet_options_and_refuses_plain_columns() {
 }
 
 #[test]
+fn a_button_opener_cannot_mask_an_invalid_popover_command() {
+    for command in [
+        r#"showPopover("details", source="absent")"#,
+        r#"showPopover("details", source=(on ? "absent" : "anchor"))"#,
+        r#"showPopover(on ? "missing" : "details")"#,
+        r#"hidePopover("missing")"#,
+    ] {
+        let source = format!(
+            r#"component App:
+  state on = true
+  action invoke:
+    {command}
+  view:
+    main:
+      button "Open" popovertarget="details"
+      button "Invoke" id="anchor" press=invoke
+      column id="details" popover="manual":
+        text "Details"
+"#
+        );
+        let (dir, plan) = compile_ios_plan(&source);
+        let errors = admit_ios_plan(&plan, dir.path(), false).expect_err(command);
+        assert!(
+            errors
+                .iter()
+                .any(|r| r.key.as_deref() == Some("host.ios.unpresented-popover")),
+            "{command}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn uikit_admits_anchored_panels_and_rejects_unresolved_popover_targets() {
     let (dir, popover_plan) = compile_ios_plan(
         "component App:\n  view:\n    main:\n      button(popovertarget=\"menu\"):\n        text(\"Open\")\n      column(id=\"menu\", popover=\"auto\"):\n        text(\"Item\")\n",

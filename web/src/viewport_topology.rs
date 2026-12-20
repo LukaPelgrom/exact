@@ -1,6 +1,7 @@
 //! Browser media preferences, posture and viewport segments rendered only for selected viewport reads.
 
 use super::{quote, value, viewport_size, Checked};
+use crate::events::Template;
 use exact_plan_analysis::{
     viewport::{Contrast, Pointer, Viewport},
     viewport_reads::{Constant, Reads},
@@ -171,18 +172,22 @@ impl<'a> Watches<'a> {
 
     pub(super) fn install(&self, script: &mut String, changed: &str) {
         use std::fmt::Write;
-        if self.fields.iter().any(|f| f.window()) {
-            script.push_str(include_str!("viewport-window.js"));
-        }
-        if self.fields.iter().any(|f| matches!(f, Field::PixelRatio)) {
-            script.push_str(include_str!("viewport-resolution.js"));
-        }
-        if self.fields.iter().any(|f| matches!(f, Field::Posture)) {
-            script.push_str(include_str!("viewport-posture.js"));
-        }
-        if self.fields.iter().any(|f| f.axis().is_some()) {
-            script.push_str(include_str!("viewport-segments.js"));
-        }
+        script.push_if(
+            self.fields.iter().any(|f| f.window()),
+            include_str!("viewport-window.js"),
+        );
+        script.push_if(
+            self.fields.iter().any(|f| matches!(f, Field::PixelRatio)),
+            include_str!("viewport-resolution.js"),
+        );
+        script.push_if(
+            self.fields.iter().any(|f| matches!(f, Field::Posture)),
+            include_str!("viewport-posture.js"),
+        );
+        script.push_if(
+            self.fields.iter().any(|f| f.axis().is_some()),
+            include_str!("viewport-segments.js"),
+        );
         for field in self.subscriptions() {
             let watcher = field.watcher();
             if let Some(axis) = field.axis() {

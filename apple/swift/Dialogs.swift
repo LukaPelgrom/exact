@@ -173,10 +173,13 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
         var checks = 0
         if witness != nil { stackReports = [] }
       #endif
-      var commands: [(UInt32, Bool)] = []
+      typealias Command = (UInt32, UInt32, UInt32, UInt32, UInt32)
+      var commands: [Command] = []
       let accepted = withUnsafeMutablePointer(to: &commands) { buffer in
-        takeDialogCommands(session, &ack, buffer) { context, node, show in
-          context!.assumingMemoryBound(to: [(UInt32, Bool)].self).pointee.append((node, show))
+        takeDialogCommands(session, &ack, buffer) {
+          context, node, code, generation, source, mount in
+          context!.assumingMemoryBound(to: [Command].self).pointee.append(
+            (node, code, generation, source, mount))
         }
       }
       guard accepted else { return false }
@@ -192,23 +195,30 @@ final class DialogHost: NSObject, UIPopoverPresentationControllerDelegate {
       #endif
       reconcilePresented()
       publishRetiredStack()
-      for (node, opens) in commands {
+      for (node, code, generation, source, mount) in commands {
         #if DEVELOPMENT
           checks += 1
         #endif
-        guard row(node) != nil else {
+        guard let dialog = row(node) else {
           #if DEVELOPMENT
-            host?.refuse(
-              "\(opens ? "ShowModal" : "Close") target \(node) is not a dialog in the applied revision"
-            )
+            host?.refuse("Command target \(node) is not a dialog in the applied revision")
           #endif
           continue
         }
+        if code == 4 || code == 5 || code == 6 {
+          guard dialog.kind == 3, host?.snapshot?.node(node)?.generation == generation,
+            source == 0 || host?.snapshot?.node(source)?.generation == mount
+          else { continue }
+        }
+        let opens =
+          code == 1 || code == 4
+          || (code == 6 && pendingShows[node] == nil
+            && (presented[node] == nil || controllers[node].map(isRetiring) == true))
         if opens {
           guard presented[node] == nil || controllers[node].map(isRetiring) == true else {
             continue
           }
-          show(node)
+          if source == 0 { show(node) } else { show(node, invoker: source, invokerGen: mount) }
         } else {
           removePendingShow(node)
           if presented[node] != nil, controllers[node].map(isRetiring) != true {

@@ -97,6 +97,52 @@ fn android_locates_range_inputs_and_accepts_buttons_for_the_same_action() {
 }
 
 #[test]
+fn android_locates_both_refresh_attributes_and_accepts_the_button_alone() {
+    let source = r#"keyframes breathe:
+  0%, 100% opacity=1
+  50% opacity=0.4
+
+component App:
+  state count = 0
+  action reload:
+    count = count + 1
+  view:
+    column:
+      button "Refresh" press=reload -exact-press-opacity=0.5
+      scroll height=120 refresh=reload refreshing=false:
+        text `Refreshed ${count}` animation="breathe 1s infinite"
+      list height=120 refreshing=false:
+        text "Items"
+"#;
+    let fixed = source
+        .replace(" refresh=reload", "")
+        .replace(" refreshing=false", "");
+    for command in [
+        "exact check android --strict",
+        "exact build android --profile app-drop --plan",
+    ] {
+        let out = run_app(command, source);
+        assert_eq!(out.exit_code, 1, "{command}: {:?}", out.findings);
+        let issue = finding(&out, "host.android.pull-to-refresh").unwrap();
+        let sites = issue
+            .range
+            .iter()
+            .chain(issue.related.iter().map(|r| &r.range))
+            .map(|r| (r.line, &source[r.start..r.end]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sites,
+            [(12, "refresh"), (12, "refreshing"), (14, "refreshing")]
+        );
+        assert!(issue.expected.as_deref().unwrap().contains("button"));
+        let ok = run_app(command, &fixed);
+        assert_eq!(ok.exit_code, 0, "{command}: {:?}", ok.findings);
+    }
+    let ios = run_app("exact check ios --strict", source);
+    assert_eq!(ios.exit_code, 0, "{:?}", ios.findings);
+}
+
+#[test]
 fn route_detent_refusal_gives_a_working_android_repair() {
     let attr = r#"navigationDetent="medium large" "#;
     let source = ROUTED.replace("column ", &format!("column {attr}"));

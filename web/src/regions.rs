@@ -1,4 +1,6 @@
 //! Cold scalar regions and route templates share the existing emitted session.
+use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{active, census::Census, plan::Plan, projection, resource};
 use exact_core_engine::DevStyleSnapshot;
 use exact_plan::{Code, Opcode, RegionKind, Stdlib, Value};
@@ -247,9 +249,7 @@ fn continuation(
         at = edit.range.end;
     }
     js.push_str(&script[at..end]);
-    if redirects {
-        js.push_str(include_str!("region-navigation.js"));
-    }
+    js.push_if(redirects, include_str!("region-navigation.js"));
     js.push_str(concat!(
         "regionViews.set(routeTop()[1],regionFactory(regionInitial[1]));",
         "regionViews.set(routeURL(destination).row.name,regionFactory(regionInitial[0]));",
@@ -271,9 +271,10 @@ fn continuation(
         js.push_str("signal.throwIfAborted();");
     }
     js.push_str("regionState.retire?.();");
-    if timers {
-        js.push_str("if(regionState.clock){regionState.clock(T,clockKeys(),c.now());tick();}");
-    }
+    js.push_if(
+        timers,
+        "if(regionState.clock){regionState.clock(T,clockKeys(),c.now());tick();}",
+    );
     js.push_str(concat!(
         "const setup=regionSetup;regionSetup=null;for(const start of setup)start();",
         "published=nav;record=null;",
@@ -283,12 +284,8 @@ fn continuation(
     if document.early_controls {
         js.push_str(crate::control::COLD_MODELS);
     }
-    if document.rebind_controls {
-        js.push_str("source=null;");
-    }
-    if !redirects {
-        js.push_str("return ()=>{");
-    }
+    js.push_if(document.rebind_controls, "source=null;");
+    js.push_if(!redirects, "return ()=>{");
     // The browser has committed the URL. Keep the source mounted until the entry accepts its stamp.
     js.push_str("traversing='install';try{");
     js.push_str(if literal_build {
@@ -333,11 +330,7 @@ fn scalar_cold_script(
     let entry = cold::cold_entry(press);
     let origin = crate::admission::clock::cold_origin(plan, timers);
     let recorder = document.cold.activation();
-    let finish = if document.cold.actions() {
-        "drain();"
-    } else {
-        ""
-    };
+    let finish = pick(document.cold.actions(), "drain();");
     cold::ColdScript::inline(format!(
         "<script>(()=>{{const r=document.currentScript.parentElement,regionState={{slots:[]{entry}}};{origin}{recorder}{js}{finish}"
     ))
@@ -705,7 +698,7 @@ fn node_codes(plan: &Plan, cold: bool, stack_views: &BTreeSet<usize>) -> Vec<Cod
         .iter()
         .filter(|n| included(plan, n.parent, n.arm))
     {
-        codes.extend(n.bindings.iter().map(|b| plan.binding(b).expr));
+        codes.extend(crate::plan::bindings(plan, &n).map(|b| b.expr));
         for h in n
             .handlers
             .iter()

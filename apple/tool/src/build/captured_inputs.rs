@@ -215,6 +215,13 @@ pub(super) struct DialogEntries {
     resident: bool,
 }
 
+pub(super) fn dialog_header(header: &mut String, prefix: &str) {
+    header.push_str(&format!(
+        "bool {prefix}acknowledge_dialogs(void *, const ExactSceneAcknowledgement *, void *, void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t));\n\
+         void {prefix}set_presented_dialogs(void *, const uint32_t *, size_t);\n"
+    ));
+}
+
 impl DialogEntries {
     pub fn for_plan(
         plan: &exact_plan::Plan,
@@ -247,10 +254,7 @@ impl DialogEntries {
             });
         }
         if self.commands {
-            *header += &format!(
-                "bool {prefix}acknowledge_dialogs(void *, const ExactSceneAcknowledgement *, void *, void (*)(void *, uint32_t, bool));\n\
-                 void {prefix}set_presented_dialogs(void *, const uint32_t *, size_t);\n"
-            );
+            dialog_header(header, prefix);
             *swift += &format!(
                 "let takeDialogCommands = {prefix}acknowledge_dialogs\n\
                  let publishDialogStack = {prefix}set_presented_dialogs\n"

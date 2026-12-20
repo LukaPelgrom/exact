@@ -1,5 +1,6 @@
 //! Transactional mutation lowering, compared with the runner (LLP 1172.011 E10).
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::plan::Plan;
 use crate::{
     census::Census,
@@ -218,9 +219,7 @@ pub(crate) fn script(
     let startup = routed && page.initial_read && !platform && large_view(shell);
     if launch {
         js.push_str(&crate::routes::requests::attach_launch(startup));
-        if development {
-            js.push_str("r.routeRequestWork=launch.work;");
-        }
+        js.push_if(development, "r.routeRequestWork=launch.work;");
     }
     js.push_str(&page.cold.activation());
     let restore_controls = startup && controls.restores_at_startup();
@@ -298,9 +297,7 @@ pub(crate) fn script(
                 .as_ref()
                 .is_some_and(|e| e.history != crate::route_embed::HistoryMode::Document),
         );
-        if route_blur {
-            js.push_str("const routeBlur={};");
-        }
+        js.push_if(route_blur, "const routeBlur={};");
         let build_session = |deferred_local, has_continuation| {
             let options = crate::routes::Session {
                 deferred_local,
@@ -416,9 +413,7 @@ pub(crate) fn script(
     let guards = routed && !plan.route_guards.is_empty();
     if guards {
         js.push_str(&crate::routes::emit_guards(plan, &reached)?);
-        if !startup {
-            js.push_str("routeGuardEnforce();");
-        }
+        js.push_if(!startup, "routeGuardEnforce();");
     }
     let f = &plan.facts;
     for flag in [
@@ -514,7 +509,7 @@ pub(crate) fn script(
     } else {
         let mut template = host::page_request_template(plan, writes, development || routed);
         if development && !crate::admission::auth::declared(plan) {
-            template = events::replace_once(&template, "crypto.randomUUID()", PREVIEW_ID)?;
+            template.patch("crypto.randomUUID()", PREVIEW_ID)?;
         }
         let template = crate::admission::auth::reply_fields(plan, &template)?;
         let template = reply_recovery(&template, reply_source, reply_cause)?;
@@ -562,15 +557,12 @@ pub(crate) fn script(
         js.push_str(crate::projection::props::SCROLL_OFFSETS);
         adopt_site.push_str("scrollOffsets(node,row.attrs);");
     }
-    if focus {
-        adopt_site.push_str("rememberFocusRow(node,row);");
-    }
+    adopt_site.push_if(focus, "rememberFocusRow(node,row);");
     crate::media::push_adopt_hooks(plan, &mut adopt_site);
-    if controls.ordinary && restore_controls {
-        adopt_site.push_str(
-            "if(controlRestored&&row.control)controlRestored.set(node,controlRead(node));",
-        );
-    }
+    adopt_site.push_if(
+        controls.ordinary && restore_controls,
+        "if(controlRestored&&row.control)controlRestored.set(node,controlRead(node));",
+    );
     adopt_site.push_str(if census.session_selection {
         concat!(
             "if(node.localName!==row.tag||node.dataset.testid!==row.attrs['data-testid'])hostAdoptionAgrees=false;",
@@ -754,8 +746,7 @@ pub(crate) fn script(
             || kinds.contains(&E::Change) && crate::active::departing_field(plan));
     let dialog = crate::commands::transactional(plan);
     if cooperative {
-        runtime = events::replace_once(
-            &runtime,
+        runtime.patch(
             "function turn(body){",
             "function turn(body){if(turn.boot){turn.boot.push(body);return 'Deferred';}",
         )?;
@@ -763,8 +754,7 @@ pub(crate) fn script(
     if patch_guard {
         // Dialog staging already owns its focus events and discards them on refusal.
         let idle = pick(dialog, "&&!dialogBusy");
-        runtime = events::replace_once(
-            &runtime,
+        runtime.patch(
             "function turn(body){",
             &format!(
                 "function turn(body){{if(patching{idle}){{queueMicrotask(()=>turn(body));return;}}"
@@ -783,8 +773,7 @@ pub(crate) fn script(
         sources::attach_pointers(plan, &mut runtime);
     }
     if cooperative {
-        runtime = events::replace_once(
-            &runtime,
+        runtime.patch(
             "function platformSample(first=false){platformFrame=null;",
             "function platformSample(first=false){platformFrame=null;if(turn.boot)return;",
         )?;
@@ -878,9 +867,7 @@ pub(crate) fn script(
         js.push_str(&crate::resource::each_runtime(plan, each, named)?);
         js.push('\n');
     }
-    if mode_sheet {
-        js.push_str("const modeSheet=Array.from(r.children).findLast(n=>n.matches('style[data-exact-mode-sheet]'));");
-    }
+    js.push_if(mode_sheet, "const modeSheet=Array.from(r.children).findLast(n=>n.matches('style[data-exact-mode-sheet]'));");
     let count_platform = development && platform;
     let count_scans = count_platform && !viewport_lists;
     let pins = match (census.mode_children, window_pins) {
@@ -912,8 +899,7 @@ pub(crate) fn script(
     // A managed field stops accepting events at controlDrop. Deliver its blur
     // before retirement when the patch owns focus loss.
     if patch_guard && row_hooks.control_drop && !retire && focus_loss {
-        row_hooks.listeners = events::replace_once(
-            &row_hooks.listeners,
+        row_hooks.listeners.patch(
             "function controlDrop(n){",
             "function controlDrop(n){const a=r.getRootNode().activeElement;if(a?._control&&n.contains(a))a.blur();",
         )?;
@@ -1034,7 +1020,7 @@ pub(crate) fn script(
         routed,
     )?;
     if development && crate::window_mode::bare(plan).is_some() {
-        dom = events::replace_once(&dom, "node.onclick=row.press?node._door:null;", "if(row.press&&!node._modePress)node.addEventListener('click',node._modePress=node._door);")?;
+        dom.patch("node.onclick=row.press?node._door:null;", "if(row.press&&!node._modePress)node.addEventListener('click',node._modePress=node._door);")?;
     }
     if census.split_regions && kinds.contains(&E::Submit) {
         // Keep the registration separate from the row writer's later transformations.
@@ -1074,22 +1060,19 @@ pub(crate) fn script(
                 "const old=new Map(Array.from(parent.children).filter(n=>n.dataset.routeSplitRail===undefined).map(n=>[n.dataset.k,n]));",
             )?
         };
-        dom = events::replace_once(
-            &dom,
+        dom.patch(
             "for(const row of rows){",
             "for(const row of rows){while(cursor&&cursor.dataset.routeSplitRail!==undefined)cursor=cursor.nextElementSibling;",
         )?;
     }
     let shared_door = row_hooks.text_input && row_hooks.control_dispatch == Some(true);
     if shared_door {
-        dom = events::replace_once(
-            &dom,
+        dom.patch(
             "r.contains(node)&&node._press?controlRun(node,e,node._press):'Dropped'",
             "controlRun(node,e,node._press)",
         )?;
     } else if retire {
-        dom = events::replace_once(
-            &dom,
+        dom.patch(
             "r.contains(node)&&node._press?",
             "r.contains(node)&&!node._retired&&node._press?",
         )?;
@@ -1097,9 +1080,7 @@ pub(crate) fn script(
     if retire {
         let anchor = "if(row.text!==undefined){";
         let drop_child = row_hooks.drop_child();
-        dom = events::replace_once(
-            &dom,
-            anchor,
+        dom.patch(anchor,
             &format!(
                 "{anchor}if(node.firstElementChild){{for(const child of node.children){{{drop_child}retireEvents(child);}}node.textContent='';node._text=null;node._rows=null;}}"
             ),
@@ -1116,7 +1097,7 @@ pub(crate) fn script(
     }
     if count_platform {
         const ROWS: &str = "for(const row of rows){";
-        dom = events::replace_once(&dom, ROWS, &format!("{ROWS}$work.patchRows++;"))?;
+        dom.patch(ROWS, &format!("{ROWS}$work.patchRows++;"))?;
     }
     if cold_patch {
         dom = crate::tx_patch::wire_cold_patch(
@@ -1162,8 +1143,7 @@ pub(crate) fn script(
     }
     if plan.facts.binding_graph.get() && crate::leaf_updates::text_preview(plan) {
         js.extend(include_str!("preview-text.js").lines().map(str::trim_start));
-        dom = events::replace_once(
-            &dom,
+        dom.patch(
             "if(node._text.data!==value)node._text.data=value;",
             "previewText(node._text,value);",
         )?;
@@ -1207,9 +1187,7 @@ pub(crate) fn script(
         window_pins,
     ));
     if development {
-        if local {
-            js.push_str("const work=[],cancelled=[],capabilities=[],deliveries=[],book=new Map(),wake=null,complete=()=>'UnknownCapability',land=()=>verdict='Accepted',schedule=()=>{};let sample=()=>performance.now();");
-        }
+        js.push_if(local, "const work=[],cancelled=[],capabilities=[],deliveries=[],book=new Map(),wake=null,complete=()=>'UnknownCapability',land=()=>verdict='Accepted',schedule=()=>{};let sample=()=>performance.now();");
         js.push_str(&crate::routes::select_template(
             include_str!("mutation-dev.js"),
             "writes",
@@ -1285,13 +1263,9 @@ pub(crate) fn script(
             crate::shapes::HOST,
         )?);
         edit_tables = host::install_inspector(census, &mut js, inline);
-        if routed {
-            js.push_str("r.routeCheck.open=raw=>{const result=hostOpen(raw);if(result.Err)throw result.Err;return verdict;};");
-        }
+        js.push_if(routed, "r.routeCheck.open=raw=>{const result=hostOpen(raw);if(result.Err)throw result.Err;return verdict;};");
     }
-    if drawing && delivery {
-        js.push_str("const drawCommit=commitView;commitView=(...args)=>{const n=drawBatch.length;try{drawCommit(...args);}catch(e){drawBatch.length=n;throw e;}finishDraw();};");
-    }
+    js.push_if(drawing && delivery, "const drawCommit=commitView;commitView=(...args)=>{const n=drawBatch.length;try{drawCommit(...args);}catch(e){drawBatch.length=n;throw e;}finishDraw();};");
     if platform && (controls.ordinary || !remove_script) {
         js.push_str(remove);
     }
@@ -1339,14 +1313,11 @@ pub(crate) fn script(
         } else {
             if fast_adopt {
                 js.push_str("const coldMatch=!location.search&&!location.hash");
-                if routed {
-                    js.push_str("&&!(globalThis.navigation?navigation.currentEntry?.getState():history.state)?.router");
-                }
-                if !persisted_slots.is_empty() {
-                    js.push_str(
-                        "&&PERSIST_SLOTS.every(row=>row.saved===persistSnapshot(row.initial))",
-                    );
-                }
+                js.push_if(routed, "&&!(globalThis.navigation?navigation.currentEntry?.getState():history.state)?.router");
+                js.push_if(
+                    !persisted_slots.is_empty(),
+                    "&&PERSIST_SLOTS.every(row=>row.saved===persistSnapshot(row.initial))",
+                );
                 js.push(';');
             }
             if cooperative {
@@ -1354,12 +1325,11 @@ pub(crate) fn script(
             } else {
                 js.push_str(crate::routes::requests::adopt(plan));
             }
-            if fast_adopt && plan.facts.mounted_refs && focus {
-                js.push_str("mountedReferences([]);");
-            }
-            if plan.facts.worlds.enabled() {
-                js.push_str("worldStart();");
-            }
+            js.push_if(
+                fast_adopt && plan.facts.mounted_refs && focus,
+                "mountedReferences([]);",
+            );
+            js.push_if(plan.facts.worlds.enabled(), "worldStart();");
             controls.boot_turn(&mut js, development, platform, page.cold.actions());
             if cooperative {
                 // The route loader owns both pauses and keeps capturing presses

@@ -166,7 +166,7 @@ impl<'a, 'b> Analyzer<'a, 'b> {
         arm: Option<ArmsId>,
         check_reads: bool,
     ) -> Result<AbsTy, &'static str> {
-        let Ok(insns) = instructions(self.plan.code(code)).collect::<Result<Vec<_>, _>>() else {
+        let Ok(insns) = crate::plan::decode(self.plan, code) else {
             return Err("query or fragment");
         };
         self.analyze_range(&insns, 0, insns.len(), &[], arm, check_reads)

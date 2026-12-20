@@ -47,9 +47,7 @@ pub(crate) fn dynamic_style(
         _ if style_id == StyleId::TextColor => {}
         _ => return Ok(None),
     }
-    let ops = exact_plan::bytecode::instructions(plan.code(b.expr))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{e:?}"))?;
+    let ops = crate::plan::decode(plan, b.expr).map_err(|e| format!("{e:?}"))?;
     if style_id == StyleId::TextColor {
         let [load, ret] = ops.as_slice() else {
             return Ok(None);

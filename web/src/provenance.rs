@@ -275,10 +275,7 @@ pub(crate) fn sites(
             if session_selection {
                 site["site"]["declaration"] = serde_json::json!(id);
             }
-            let css = node
-                .bindings
-                .iter()
-                .map(|id| plan.binding(id))
+            let css = crate::plan::bindings(plan, &node)
                 .filter(|b| b.kind == exact_plan::BindingKind::Style)
                 .filter_map(|b| exact_kernel_style::StyleId::from_bit(b.id.into()))
                 .filter(|&id| site_css(id))

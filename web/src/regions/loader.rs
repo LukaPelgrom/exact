@@ -1,5 +1,6 @@
 //! The region loaders a cold document opens its continuation by.
 use super::*;
+use crate::events::Template;
 
 pub(super) const LOADER: &str = include_str!("../region-loader.js");
 pub(super) const PRESS_LOADER: &str = include_str!("../region-press.js");
@@ -97,9 +98,7 @@ pub(super) fn loader(
         true => CONTINUATION.to_owned(),
         false => resource::quote(kernel),
     };
-    if integrity {
-        js.push_str("if(!document.createElement('link').relList.supports('modulepreload'))return;const loadRegion=regionState.loadTemplate;");
-    }
+    js.push_if(integrity, "if(!document.createElement('link').relList.supports('modulepreload'))return;const loadRegion=regionState.loadTemplate;");
     js.extend(include_str!("../literal-door.js").lines().map(str::trim));
     js.push_str(capture);
     js.push_str(&loader_from(

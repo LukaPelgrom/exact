@@ -362,8 +362,7 @@ pub(crate) fn control_paint(
     }
     for (site, node) in plan.view_nodes() {
         let mut slop = std::collections::BTreeMap::new();
-        for id in node.bindings.iter() {
-            let mut b = plan.binding(id);
+        for mut b in crate::plan::bindings(plan, &node) {
             if b.kind == exact_plan::BindingKind::Style {
                 if b.id == StyleId::Appearance as u16
                     && super::props::literal(plan, site, exact_kernel_style::PropId::Type)

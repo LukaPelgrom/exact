@@ -334,7 +334,12 @@ fn android_check_uses_the_packagers_collection_port() {
 fn strict_check_reports_preview_refusals_at_each_use() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("app.contract");
-    let source = "component App:\n  view:\n    column:\n      text \"One\" -exact-layout-transition=\"500ms ease-in-out\"\n      text \"Two\" -exact-layout-transition=\"200ms ease\"\n";
+    let source = r#"component App:
+  view:
+    column -exact-layout-transition="320ms ease":
+      textarea aria-label="One" field-sizing="content"
+      textarea aria-label="Two" field-sizing="content"
+"#;
     std::fs::write(entry, source).unwrap();
     let run = |flags: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_exact"))
@@ -348,8 +353,9 @@ fn strict_check_reports_preview_refusals_at_each_use() {
     assert_eq!(run(&[])["verdict"], "pass");
     let report = run(&["--strict"]);
     assert_eq!(report["verdict"], "findings", "{report}");
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
     let finding = &report["findings"][0];
-    assert_eq!(finding["actual"], "style.layout_transition");
+    assert_eq!(finding["actual"], "style.field_sizing");
     assert_eq!(finding["range"]["line"], 4);
     assert_eq!(finding["related"][0]["range"]["line"], 5);
 
@@ -367,11 +373,7 @@ fn strict_check_reports_preview_refusals_at_each_use() {
     }
     let message = startup["findings"][0]["message"].as_str().unwrap();
     assert!(
-        message.contains(finding["actual"].as_str().unwrap()),
-        "{message}"
-    );
-    assert!(
-        message.contains("\"style.layout_transition\": 2"),
+        message.contains(&format!("{}: 2", finding["actual"])),
         "{message}"
     );
 }

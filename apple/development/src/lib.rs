@@ -591,11 +591,7 @@ macro_rules! session_constructor {
                     slice::from_raw_parts(bytes, len),
                     id,
                     Box::new(exact_apple_session::$platform(measure)),
-                    exact_engine_api::Viewport {
-                        width,
-                        height,
-                        font,
-                    },
+                    exact_apple_session::host_viewport(width, height, font),
                 );
                 #[cfg(exact_native)]
                 let engine = engine.and_then(exact_apple_images::captured::select_dialog_carrier);

@@ -1,6 +1,7 @@
 //! Only live bindings and admitted action bodies enter the activation closure.
 #[path = "events.rs"]
 pub(crate) mod events;
+use crate::events::Template;
 use crate::lowering::{lower, parameters, Expr, Stage};
 use crate::plan::Plan;
 use crate::projection::props::{disposition, Disposition};
@@ -124,29 +125,13 @@ pub(crate) fn numeric(plan: &Plan, ty: TypesId) -> bool {
                 .is_some_and(|elem| plan.type_(elem).kind == TypeKind::Number)
 }
 
-pub(crate) fn in_region(plan: &Plan, mut node: exact_plan::NodesRow) -> bool {
-    loop {
-        if node.arm.is_some() {
-            return true;
-        }
-        let Some(parent) = node.parent else {
-            return false;
-        };
-        node = plan.node(parent);
-    }
-}
-
 fn handles_blur(plan: &Plan) -> bool {
     plan.handlers.iter().any(|h| h.event == EventKind::Blur)
 }
 
 fn change_without_blur(plan: &Plan) -> bool {
     plan.nodes.iter().any(|node| {
-        let listens = |event| {
-            node.handlers
-                .iter()
-                .any(|id| plan.handler(id).event == event)
-        };
+        let listens = |event| plan.events(&node).any(|kind| kind == event);
         node.node_type == NodeType::TextInput as u8
             && listens(EventKind::Change)
             && !listens(EventKind::Blur)
@@ -212,7 +197,7 @@ pub(crate) fn form(plan: &Plan) -> bool {
         let mut active = Active::default();
         let mut census = crate::census::Census::default();
         for (id, node) in plan.nodes.iter().enumerate() {
-            let events = || node.handlers.iter().map(|h| plan.handler(h).event);
+            let events = || plan.events(&node);
             if !events().all(|event| match event {
                 EventKind::Press => crate::projection::nodes::plan_element(plan, &node)
                     .is_ok_and(|(tag, _)| tag == "button"),
@@ -226,7 +211,7 @@ pub(crate) fn form(plan: &Plan) -> bool {
                 return false;
             }
             let marked = active.node(plan, NodesId(id as u32), false, false, true, &mut census);
-            if !census.refusals.is_empty() || marked && in_region(plan, node) {
+            if !census.refusals.is_empty() || marked && node.arm.is_some() {
                 return false;
             }
         }
@@ -704,9 +689,7 @@ impl Active {
                 check.helpers(&mut helpers);
                 js.push_str(&format!("if(!{}){}", check.js(), refusal()));
             }
-            if trapping {
-                js.push_str("try{");
-            }
+            js.push_if(trapping, "try{");
             let finite = |helpers: &mut crate::expr::Helpers, value: &str, name: &str| {
                 *helpers = helpers.with(crate::expr::Helper::Finite);
                 format!("finite({value},{});", crate::resource::quote(name))
@@ -769,9 +752,10 @@ impl Active {
                     }
                 }
             }
-            if trapping && census.development {
-                js.push_str("r.exact.verdict='Accepted';");
-            }
+            js.push_if(
+                trapping && census.development,
+                "r.exact.verdict='Accepted';",
+            );
             for (id, value) in writes {
                 js.push_str(&format!(
                     "s{id}={};",
@@ -890,9 +874,10 @@ impl Active {
                 js.push_str("controlActivate();");
             }
         }
-        if census.development && crate::resource::guarded(plan, None) {
-            js.push_str("r.exact={verdict:'Accepted',deliveries:[],work:[],cancelled:[]};");
-        }
+        js.push_if(
+            census.development && crate::resource::guarded(plan, None),
+            "r.exact={verdict:'Accepted',deliveries:[],work:[],cancelled:[]};",
+        );
         if let Some(node) = single {
             js.push_str(&crate::control::drain_button(
                 &format!("n{node}"),

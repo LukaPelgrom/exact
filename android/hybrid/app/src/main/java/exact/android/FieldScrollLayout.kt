@@ -50,7 +50,7 @@ internal class FieldPlacement {
                     portY = y
                 }
                 x -= (node.scrollX * density).roundToInt() / density
-                y -= (node.scrollY * density).roundToInt() / density
+                y -= (scene.shownScrollY(node) * density).roundToInt() / density
                 intersect(0f, 0f, node.width, node.height)
             } else if (node.clipEnabled) {
                 intersect(node.clipX, node.clipY, node.clipW, node.clipH)
@@ -110,7 +110,7 @@ internal class FieldFocus(private val id: Int, private val generation: Int) {
                     }
                 }
             }
-            top -= node.scrollY
+            top -= scene.shownScrollY(node)
         }
         return moved
     }

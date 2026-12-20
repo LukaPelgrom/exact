@@ -9,27 +9,27 @@ fn authored_refusals_name_the_fix() {
         assert_eq!(refused(src), (id.to_string(), message.to_string()), "{src}");
     };
     // D4: an initializer's scope is said, not guessed at.
-    let reads = "a state's initializer runs before any resource answers, and reads only props, injects and earlier states";
+    let reads = "State initializers run before resources answer and can read props, injects, static data and other states";
     says(
         "type Col = {\n  id: string,\n}\ntype Board = {\n  cols: Col[],\n}\ncomponent App:\n  resource board = loadBoard() as shape Board\n  resource boardX = loadBoard() as shape Board\n  state scrolls = board.cols.map(c => c.id)\n  view:\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`board` is a resource; {reads}. Derive it from `board`, or keep per-row state in a component used inside `for … in board.cols`"),
+        &format!("`board` is a resource. {reads}. Derive it from `board`, or keep per-row state in a component used inside `for … in board.cols`"),
     );
     says(
         "component App\n  derive two = 2\n  state n = two\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`two` is a derive; {reads}. Make `n` a derive too, or start it from a value and write it in an action"),
+        &format!("`two` is a derive. {reads}. Make `n` a derive too, or start it from a value and write it in an action"),
     );
     says(
-        "component App\n  state a = b\n  state b = 1\n  view\n    text \"a\"\n",
+        "component App\n  state a = b\n  state b = a + 1\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`b` is declared after `a`; {reads}: declare `b` above `a`"),
+        "The initializers for `a` and `b` depend on each other, directly or through other states. Start one from a value and write it in an action",
     );
     // A row's state is held to the same scope in its component.
     says(
         "component App\n  view\n    Row(n=1)\ncomponent Row\n  props\n    n: number\n  derive twice = n * 2\n  state x = twice\n  view\n    text \"a\"\n",
         "type-initializer-scope",
-        &format!("`twice` is a derive; {reads}. Make `x` a derive too, or start it from a value and write it in an action"),
+        &format!("`twice` is a derive. {reads}. Make `x` a derive too, or start it from a value and write it in an action"),
     );
     // D7.1: the declaration that fits, payload named and typed.
     says(

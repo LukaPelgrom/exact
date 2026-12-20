@@ -1,5 +1,6 @@
 //! Platform turns retain list regions as DOM ranges; no element wraps their rows.
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{expr::Scope, plan::Plan};
 use exact_plan::RegionKind;
 type Checked<T> = Result<T, String>;
@@ -95,7 +96,7 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
     }
     let hook = crate::active::events::replace_once;
     for &(from, to) in DOM_HOOKS {
-        source = hook(&source, from, to)?;
+        source.patch(from, to)?;
     }
     let anchor = "cursor=cursor.nextElementSibling";
     if source.matches(anchor).count() != 2 {
@@ -124,19 +125,16 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
                 "viewportGroup(unit,row);",
             ),
         ] {
-            source = hook(&source, from, to)?;
+            source.patch(from, to)?;
         }
         // A different event door can carry control, lifecycle or component work.
         let mut compared = compared_rows(plan.facts.filtered_rows.get())?;
         if source.contains(&format!("if(!node._door){{{PRESS}}}")) {
-            source = hook(
-                &source,
+            source.patch(
                 "function patch(parent,rows){",
                 "function patch(parent,rows,batch){",
             )?;
-            source = hook(
-                &source,
-                "let node=old.get(row.key);",
+            source.patch("let node=old.get(row.key);",
                 concat!(
                     "let node=old.get(row.key);",
                     "if(batch)position++;",
@@ -147,8 +145,7 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
                     "next.set(row.key,copy);parent.insertBefore(copy,cursor);continue;}}"
                 ),
             )?;
-            source = hook(
-                &source,
+            source.patch(
                 "node._row=row;",
                 "if(fresh&&batch&&!batch.tree){batch.tree=node.cloneNode(true);batch.row=row;}node._row=row;",
             )?;
@@ -157,9 +154,7 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
             } else {
                 "row.display&&!unit._rows&&row.children.length>1||"
             };
-            compared = hook(
-                &compared,
-                "patch(unit,row.children);",
+            compared.patch("patch(unit,row.children);",
                 &format!(
                     "const batch={fresh}row.compared&&unit._rows&&row.children.length>unit._rows.length+1?{{}}:null;\
                      if(row.compared&&viewportEdges(unit,row.children,batch))return;\
@@ -180,7 +175,7 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
         ));
         "node=>{viewportRetire(node);node.remove();}"
     };
-    runtime = hook(&runtime, "/*viewport.remove*/", remove)?;
+    runtime.patch("/*viewport.remove*/", remove)?;
     for (from, to) in [
         ("/*viewport.foreign*/", "$work.domScans++;"),
         ("/*viewport.scan*/", "$work.domScans++;"),
@@ -188,7 +183,7 @@ pub(crate) fn dom(plan: &Plan, mut source: String, retire: &str) -> Checked<Stri
         ("/*viewport.transfer*/", "$work.domScans++;"),
         ("/*viewport.flatten*/", "$work.patchRows+=rows.length;"),
     ] {
-        runtime = hook(&runtime, from, if plan.facts.development { to } else { "" })?;
+        runtime.patch(from, if plan.facts.development { to } else { "" })?;
     }
     source.push_str(&runtime);
     if crate::list_window::containment(plan) {
@@ -300,7 +295,7 @@ const ORDERED_HOOKS: &[(&str, &str)] = &[
 ];
 fn ordered(mut source: String) -> Checked<String> {
     for &(from, to) in ORDERED_HOOKS {
-        source = crate::active::events::replace_once(&source, from, to)?;
+        source.patch(from, to)?;
     }
     if source.matches(PLACE).count() != 2 {
         return Err("ordered viewport rows need both placement hooks".into());

@@ -186,7 +186,7 @@ fn is_prop(binding: &exact_plan::BindingsRow, id: PropId) -> bool {
 }
 
 fn says(plan: &Plan, node: &exact_plan::NodesRow, ids: &[StyleId]) -> bool {
-    node.bindings.iter().map(|id| plan.binding(id)).any(|b| {
+    crate::plan::bindings(plan, node).any(|b| {
         b.kind == BindingKind::Style && b.written && ids.iter().any(|&id| id as u16 == b.id)
     })
 }
@@ -506,9 +506,7 @@ fn stylesheet(plan: &Plan) -> String {
 }
 
 fn marked(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
-    node.bindings
-        .iter()
-        .any(|id| is_prop(&plan.binding(id), PropId::GroupedRowSeparator))
+    crate::plan::bindings(plan, node).any(|b| is_prop(&b, PropId::GroupedRowSeparator))
 }
 
 fn cards(plan: &Plan) -> BTreeSet<NodesId> {
@@ -588,9 +586,7 @@ fn visibility(plan: &Plan, node: &exact_plan::NodesRow) -> (bool, bool) {
     }
     // Some presentation-only inputs are consumed by the pointer lowerer.
     // Direct literals at the value's joins still establish the alternatives.
-    let ops = exact_plan::bytecode::instructions(plan.code(display.expr))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("compiled display bytecode");
+    let ops = crate::plan::decode(plan, display.expr).expect("compiled display bytecode");
     let leaves = result_operands(&ops);
     if !leaves.is_empty() && leaves.iter().all(|op| op.op == Opcode::Str) {
         let values = leaves

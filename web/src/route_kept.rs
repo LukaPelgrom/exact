@@ -1,5 +1,5 @@
+use crate::events::Template;
 use crate::{expr::Scope, plan::Plan, route_scroll::entry_tabs, visit_writes};
-use exact_plan::bytecode::instructions;
 use exact_plan::{ArmsId, Opcode, RegionKind, RegionsId, SlotsId, StrId, TypesId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -102,9 +102,7 @@ fn route_guard<'p>(plan: &'p Plan, arm: ArmsId, stack: RegionsId) -> Option<(&'p
     if region.kind != RegionKind::When {
         return None;
     }
-    let code = instructions(plan.code(region.subject))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let code = crate::plan::decode(plan, region.subject).ok()?;
     let [first, second, third, compare, end] = code.as_slice() else {
         return None;
     };
@@ -239,9 +237,7 @@ pub(crate) fn build_note(
     let mut message = String::from(
         "Kept values are off for this publication because it contains a sensitive field (LLP 1172.007.000 D1).",
     );
-    if crate::route_scroll::path_rules(plan).is_some() {
-        message.push_str(" A focus or scroll path is kept only for the document's life when an enclosing repetition belongs to neither the router's stack nor its tabs.");
-    }
+    message.push_if(crate::route_scroll::path_rules(plan).is_some(), " A focus or scroll path is kept only for the document's life when an enclosing repetition belongs to neither the router's stack nor its tabs.");
     let mut note = exact_diag::Diagnostic::new(id, message);
     note.range = crate::provenance::range(map, site, app).ok();
     note.doc = "llp/1172.007.000-the-web-route-session.spec.md#9-decisions".into();
@@ -417,10 +413,10 @@ pub(crate) fn standalone(plan: &Plan) -> bool {
             .all(|r| !plan.str(r.pattern).contains(':'))
         && plan.slots.iter().all(|s| s.owner.is_none())
         && plan.derives.iter().all(|d| d.owner.is_none())
-        && !plan.bindings.iter().any(|b| {
-            b.kind == exact_plan::BindingKind::Prop
-                && b.id == exact_kernel_style::PropId::NavigationKey as u16
-        })
+        && !crate::plan::has_prop(
+            plan.bindings.iter(),
+            exact_kernel_style::PropId::NavigationKey,
+        )
         && plan
             .router
             .is_some_and(|router| crate::mutation::unread_router(plan, router))

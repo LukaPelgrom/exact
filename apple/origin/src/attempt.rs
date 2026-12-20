@@ -4,7 +4,6 @@ use crate::presentation::Presentation;
 #[cfg(feature = "startup-probe")]
 use crate::probe::{Probe, ProbeWake};
 use exact_apple_session::{PlatformStyledMeasure, StyledMeasure};
-use exact_engine_api::Viewport;
 use exact_origin_start::{Progress, Retry, StartRefused, Started, Starting, Why};
 use exact_partition_writer::Refused;
 use exact_store_api::Refusal;
@@ -155,11 +154,7 @@ pub unsafe extern "C" fn exact_origin_begin(
             path,
             1,
             Box::new(PlatformStyledMeasure(measure)),
-            Viewport {
-                width,
-                height,
-                font,
-            },
+            exact_apple_session::host_viewport(width, height, font),
             Duration::from_secs(2),
             Box::new(signal),
             #[cfg(feature = "startup-probe")]

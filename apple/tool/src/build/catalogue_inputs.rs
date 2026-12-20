@@ -24,6 +24,7 @@ fn declared_sources(package: &str) -> &'static [&'static str] {
         ],
         "exact-apple-transport" => &["apple/link_table.rs", "apple/transport/tests/bridge.rs"],
         "exact-apple-images" | "exact-apple-images-shown" | "exact-apple-vectors" => &[
+            "apple/src/image_sizes.rs",
             "apple/src/observation.rs",
             "apple/src/revision.rs",
             "apple/src/snapshot.rs",

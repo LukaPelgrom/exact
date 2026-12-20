@@ -3,6 +3,7 @@
 //! Results merge in route order.
 
 use super::*;
+use crate::control_emission::pick;
 use crate::diagnostic::refusal;
 use std::collections::BTreeSet;
 
@@ -308,10 +309,8 @@ pub(crate) fn project(
         }
         let root_css = if page.root_height {
             projection::styles::ROOT_CHAIN
-        } else if routes::joined(plan) {
-            "html,body{height:100%}"
         } else {
-            ""
+            pick(routes::joined(plan), "html,body{height:100%}")
         };
         let paint_scheme =
             page.paired_paint || shared.control_paired_paint || census.edit_scheme != "light dark";

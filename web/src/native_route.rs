@@ -648,7 +648,7 @@ pub(crate) fn prove(
         let row = plan.node(site);
         let node = runner.view_node(id).unwrap();
         let arm = row.arm;
-        for binding in row.bindings.iter().map(|b| plan.binding(b)) {
+        for binding in crate::plan::bindings(plan, &row) {
             if let Some(reason) = check_expr_reason(
                 plan,
                 binding.expr,

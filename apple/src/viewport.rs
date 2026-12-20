@@ -47,6 +47,14 @@ impl<E: Engine> SessionState<E> {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! apple_scroll_query {
+    (@queries $prefix:literal, $session:ty, $export:meta;
+        $($name:ident => $query:ident: $output:ty;)+
+    ) => {$(
+        $crate::apple_scroll_query!(
+            cfg_attr($export, export_name = concat!($prefix, stringify!($query))),
+            $name, $session, $query, $output
+        );
+    )+};
     ($attr:meta, $name:ident, $session:ty, $query:ident, $output:ty) => {
         /// # Safety
         /// The session is live and exclusive. A non-null output is writable.
@@ -95,6 +103,26 @@ pub unsafe extern "C" fn exact_session_viewport_cover(raw: *mut c_void) -> bool 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! appkit_inset_entry {
+    (@reports $prefix:literal, $session:ty;
+        $($name:ident => $method:ident($($arg:ident: $ty:ty),+);)+
+    ) => {$(
+        /// # Safety
+        /// The session is live and exclusive. All reports are readable for this call.
+        #[cfg(not(exact_apple_canvas))]
+        #[export_name = concat!($prefix, stringify!($method))]
+        pub unsafe extern "C" fn $name(
+            raw: *mut c_void,
+            owner: $crate::ContentOwnerId,
+            $($arg: *const $ty),+
+        ) -> i32 {
+            let ($(Some(&$arg)),+) = ($($arg.as_ref()),+) else {
+                return -1;
+            };
+            let s = &mut *raw.cast::<$session>();
+            let result = s.engine().map(|e| e.engine.$method(owner, $($arg),+));
+            s.record_resize_with_insets(result)
+        }
+    )+};
     ($prefix:literal, $session:ty) => {
         /// # Safety
         /// The caller owns the live session.
@@ -115,50 +143,15 @@ macro_rules! appkit_inset_entry {
             }
         }
 
-        /// # Safety
-        /// The session is live and exclusive.
-        /// Both reports are readable for this call.
-        #[cfg(not(exact_apple_canvas))]
-        #[export_name = concat!($prefix, "update_sheet")]
-        pub unsafe extern "C" fn exact_session_update_sheet(
-            raw: *mut c_void,
-            owner: $crate::ContentOwnerId,
-            report: *const $crate::OwnerSample,
-            geometry: *const exact_engine_api::SheetGeometry,
-        ) -> i32 {
-            let (Some(&report), Some(&geometry)) = (report.as_ref(), geometry.as_ref()) else {
-                return -1;
-            };
-            let s = &mut *raw.cast::<$session>();
-            let result = s
-                .engine()
-                .map(|e| e.engine.update_sheet(owner, report, geometry));
-            s.record_resize_with_insets(result)
-        }
-
-        /// # Safety
-        /// The session is live and exclusive.
-        /// All reports are readable for this call.
-        #[cfg(not(exact_apple_canvas))]
-        #[export_name = concat!($prefix, "update_column")]
-        pub unsafe extern "C" fn exact_session_update_column(
-            raw: *mut c_void,
-            owner: $crate::ContentOwnerId,
-            report: *const $crate::OwnerSample,
-            geometry: *const exact_engine_api::SheetGeometry,
-            frames: *const exact_engine_api::WindowFrames,
-        ) -> i32 {
-            let (Some(&report), Some(&geometry), Some(&frames)) =
-                (report.as_ref(), geometry.as_ref(), frames.as_ref())
-            else {
-                return -1;
-            };
-            let s = &mut *raw.cast::<$session>();
-            let result = s
-                .engine()
-                .map(|e| e.engine.update_column(owner, report, geometry, frames));
-            s.record_resize_with_insets(result)
-        }
+        $crate::appkit_inset_entry!(@reports $prefix, $session;
+            exact_session_update_sheet => update_sheet(
+                report: $crate::OwnerSample, geometry: exact_engine_api::SheetGeometry
+            );
+            exact_session_update_column => update_column(
+                report: $crate::OwnerSample, geometry: exact_engine_api::SheetGeometry,
+                frames: exact_engine_api::WindowFrames
+            );
+        );
 
         $crate::appkit_window_entries!(
             $prefix,
@@ -251,27 +244,14 @@ macro_rules! view_geometry_entries {
             fields
         }
 
-        /// # Safety
-        /// The session is exclusive and each non-null observation is readable.
-        #[$update]
-        pub unsafe extern "C" fn exact_session_update_view_geometry(
-            raw: *mut c_void,
-            revision: u64,
-            id: $crate::ContentOwnerId,
-            regions: *const $crate::LayoutRegions,
-            guide: *const SafeAreaInsets,
-        ) -> i32 {
-            let s = &mut *raw.cast::<$session>();
-            let result = s.engine().map(|e| {
-                e.engine.update_view_geometry(
-                    revision,
-                    id,
-                    regions.as_ref().copied().unwrap_or_default(),
-                    guide.as_ref().copied(),
-                )
-            });
-            s.record_resize_with_insets(result)
-        }
+        $crate::viewport_entries!(@update $session, $update,
+            exact_session_update_view_geometry(
+                revision: u64, id: $crate::ContentOwnerId,
+                regions: *const $crate::LayoutRegions, guide: *const SafeAreaInsets
+            ) => update_view_geometry(
+                revision, id, regions.as_ref().copied().unwrap_or_default(), guide.as_ref().copied()
+            )
+        );
     };
 }
 
@@ -328,22 +308,11 @@ macro_rules! scroll_geometry_entries {
             $crate::write_scroll_target(target, out, fields, prior)
         }
 
-        /// # Safety
-        /// The session is exclusive and a non-null sample is readable.
-        #[$update]
-        pub unsafe extern "C" fn exact_session_update_scroll_geometry(
-            raw: *mut c_void,
-            revision: u64,
-            id: $crate::ContentOwnerId,
-            sample: *const $crate::ScrollMeasurement,
-        ) -> i32 {
-            let s = &mut *raw.cast::<$session>();
-            let result = s.engine().map(|e| {
-                e.engine
-                    .update_scroll_geometry(revision, id, sample.as_ref().copied())
-            });
-            s.record_resize_with_insets(result)
-        }
+        $crate::viewport_entries!(@update $session, $update,
+            exact_session_update_scroll_geometry(
+                revision: u64, id: $crate::ContentOwnerId, sample: *const $crate::ScrollMeasurement
+            ) => update_scroll_geometry(revision, id, sample.as_ref().copied())
+        );
     };
 }
 
@@ -357,6 +326,17 @@ scroll_geometry_entries!(
 #[doc(hidden)]
 #[macro_export]
 macro_rules! document_chain_entry {
+    (@bands $chain:ident, $count:ident) => {
+        if $count == 0 {
+            Some(&[][..])
+        } else if $chain.is_null()
+            || $count > isize::MAX as usize / ::core::mem::size_of::<$crate::NativeBand>()
+        {
+            None
+        } else {
+            Some(::core::slice::from_raw_parts($chain, $count))
+        }
+    };
     ($session:ty, $export:meta) => {
         /// # Safety
         /// The session is exclusive. The sample and all count entries are readable during the call.
@@ -369,20 +349,13 @@ macro_rules! document_chain_entry {
             count: usize,
         ) -> i32 {
             let s = &mut *raw.cast::<$session>();
-            let result = if sample.is_null()
-                || (count != 0 && chain.is_null())
-                || count > isize::MAX as usize / ::core::mem::size_of::<$crate::NativeBand>()
-            {
-                Err("supply a viewport sample and its document hierarchy".into())
+            let result = if sample.is_null() {
+                None
             } else {
-                let bands = if count == 0 {
-                    &[][..]
-                } else {
-                    ::core::slice::from_raw_parts(chain, count)
-                };
-                s.engine()
-                    .map(|e| e.engine.resize_placed_chain(*sample, gap, bands))
-            };
+                $crate::document_chain_entry!(@bands chain, count)
+            }
+            .ok_or_else(|| "supply a viewport sample and its document hierarchy".into())
+            .and_then(|bands| s.engine().map(|e| e.engine.resize_placed_chain(*sample, gap, bands)));
             s.record_resize_with_insets(result)
         }
     };
@@ -455,6 +428,17 @@ pub fn sheet_preferences(
 #[doc(hidden)]
 #[macro_export]
 macro_rules! viewport_entries {
+    (@update $session:ty, $export:meta, $name:ident($($arg:ident: $ty:ty),+)
+        => $method:ident($($value:expr),+)) => {
+        /// # Safety
+        /// The session is live and exclusive. Non-null inputs are readable for this call.
+        #[$export]
+        pub unsafe extern "C" fn $name(raw: *mut c_void, $($arg: $ty),+) -> i32 {
+            let s = &mut *raw.cast::<$session>();
+            let result = s.engine().map(|e| e.engine.$method($($value),+));
+            s.record_resize_with_insets(result)
+        }
+    };
     ($prefix:literal, $engine:ty) => {
         $crate::view_geometry_entries!(
             $crate::captured_session::Session<$engine>,
@@ -533,23 +517,11 @@ macro_rules! viewport_entries {
             cfg_attr($export, export_name = concat!($prefix, "resize_placed_chain"))
         );
 
-        /// # Safety
-        /// The session is live and exclusive.
-        #[cfg_attr($export, export_name = concat!($prefix, "resize_with_insets"))]
-        pub unsafe extern "C" fn exact_session_resize_with_insets(
-            raw: *mut c_void,
-            width: f32,
-            height: f32,
-            font: f32,
-            insets: SafeAreaInsets,
-        ) -> i32 {
-            let s = &mut *raw.cast::<$session>();
-            let viewport = $crate::host_viewport(width, height, font);
-            let result = s
-                .engine()
-                .map(|e| e.engine.resize_with_insets(viewport, insets));
-            s.record_resize_with_insets(result)
-        }
+        $crate::viewport_entries!(@update $session,
+            cfg_attr($export, export_name = concat!($prefix, "resize_with_insets")),
+            exact_session_resize_with_insets(width: f32, height: f32, font: f32, insets: SafeAreaInsets)
+                => resize_with_insets($crate::host_viewport(width, height, font), insets)
+        );
 
         /// # Safety
         /// The session is live and exclusive. A non-null sample is readable.
@@ -581,45 +553,16 @@ macro_rules! viewport_entries {
             s.record_resize_with_insets(result)
         }
 
-        /// # Safety
-        /// The session is live and exclusive.
-        #[cfg_attr($export, export_name = concat!($prefix, "keyboard_settled"))]
-        pub unsafe extern "C" fn exact_session_keyboard_settled(
-            raw: *mut c_void,
-            height: f32,
-        ) -> i32 {
-            let s = &mut *raw.cast::<$session>();
-            let result = s.engine().map(|e| e.engine.keyboard_settled(height));
-            s.record_resize_with_insets(result)
-        }
+        $crate::viewport_entries!(@update $session,
+            cfg_attr($export, export_name = concat!($prefix, "keyboard_settled")),
+            exact_session_keyboard_settled(height: f32) => keyboard_settled(height)
+        );
 
-        $crate::apple_scroll_query!(
-            cfg_attr($export, export_name = concat!($prefix, "scroll_terms")),
-            exact_session_scroll_terms,
-            $session,
-            scroll_terms,
-            $crate::ScrollTerms
-        );
-        $crate::apple_scroll_query!(
-            cfg_attr($export, export_name = concat!($prefix, "scroll_padding")),
-            exact_session_scroll_padding,
-            $session,
-            scroll_padding,
-            SafeAreaInsets
-        );
-        $crate::apple_scroll_query!(
-            cfg_attr($export, export_name = concat!($prefix, "scroll_clearance")),
-            exact_session_scroll_clearance,
-            $session,
-            scroll_clearance,
-            $crate::ScrollClearance
-        );
-        $crate::apple_scroll_query!(
-            cfg_attr($export, export_name = concat!($prefix, "navigation_clearance")),
-            exact_session_navigation_clearance,
-            $session,
-            navigation_clearance,
-            $crate::NavigationClearance
+        $crate::apple_scroll_query!(@queries $prefix, $session, $export;
+            exact_session_scroll_terms => scroll_terms: $crate::ScrollTerms;
+            exact_session_scroll_padding => scroll_padding: SafeAreaInsets;
+            exact_session_scroll_clearance => scroll_clearance: $crate::ScrollClearance;
+            exact_session_navigation_clearance => navigation_clearance: $crate::NavigationClearance;
         );
 
         /// # Safety

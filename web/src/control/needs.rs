@@ -90,7 +90,7 @@ pub(crate) fn needs(plan: &Plan, map: &contract::SourceMap, app: &Path) -> Needs
         }
         let bound = bound_value(plan, &node);
         let reader = reads_control(plan, &node);
-        let mut events = node.handlers.iter().map(|id| plan.handler(id).event);
+        let mut events = plan.events(&node);
         let change = events.any(|event| event == Change);
         #[rustfmt::skip]
         let parts: Vec<_> = [

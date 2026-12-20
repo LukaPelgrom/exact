@@ -100,16 +100,23 @@ pub(super) const COLUMN: Column = if cfg!(all(
     Column::Web
 };
 
-fn product(
+pub(super) fn product(
     plan: impl exact_core_plan::IntoPlan,
     id: u64,
-    mut host: HostInputs,
+    measure: impl Measurer,
+    viewport: Viewport,
 ) -> Result<Interim, String> {
-    let links = LINKS.in_column(host.column);
-    if cfg!(target_os = "ios") {
-        host.column = Column::Ios;
-    }
+    let links = LINKS.in_column(COLUMN);
     let plan = plan.into_input();
+    let host = HostInputs {
+        viewport,
+        platform: measure.for_plan(plan.plan()),
+        column: if cfg!(target_os = "ios") {
+            Column::Ios
+        } else {
+            COLUMN
+        },
+    };
     #[cfg(all(exact_grouped_rows, target_os = "ios"))]
     let (links, card_floor) = {
         let mut links = links;
@@ -229,88 +236,44 @@ pub(super) fn decode<const TABLES: u128>(
     Ok(input)
 }
 
-pub(super) fn engine(
-    bytes: &[u8],
-    id: u64,
-    measure: Box<dyn Platform>,
-    viewport: Viewport,
-    column: Column,
-    check_seek: bool,
-) -> Result<Interim, String> {
+// Styled sessions inspect run tables even in a fixed product. Only styled
+// AppKit list windows cache CoreText answers for the loaded plan.
+pub(super) trait Measurer {
+    fn load(bytes: &[u8], check_seek: bool) -> Result<exact_core_plan::PlanInput, String> {
+        decode::<{ LINKS.inspection_tables::<{ LINKS.selection() }>() }>(bytes, check_seek)
+    }
+    fn for_plan(self, plan: &exact_plan::Plan) -> Box<dyn StyledPlatform>;
+}
+
+impl Measurer for Box<dyn Platform> {
     #[cfg(not(exact_core_dynamic))]
-    const TABLES: u128 = LINKS.admitted_tables_mask();
-    #[cfg(exact_core_dynamic)]
-    const TABLES: u128 = LINKS.inspection_tables::<{ LINKS.selection() }>();
-    let input = decode::<TABLES>(bytes, check_seek)?;
-    product(
-        input,
-        id,
-        HostInputs {
-            viewport,
-            platform: Box::new(Plain(measure)),
-            column,
-        },
-    )
+    fn load(bytes: &[u8], check_seek: bool) -> Result<exact_core_plan::PlanInput, String> {
+        decode::<{ LINKS.admitted_tables_mask() }>(bytes, check_seek)
+    }
+
+    fn for_plan(self, _: &exact_plan::Plan) -> Box<dyn StyledPlatform> {
+        Box::new(Plain(self))
+    }
 }
 
-/// Share `app.plan()` across multiple windows in one process (`LLP 1212.000` D1).
-#[cfg(all(exact_core_product, not(exact_core_no_std)))]
-pub(super) fn engine_in_app(
-    app: alloc::sync::Arc<exact_core_engine::ExactApp>,
-    id: u64,
-    measure: Box<dyn Platform>,
-    viewport: Viewport,
-    column: Column,
-) -> Result<Interim, String> {
-    let host = HostInputs {
-        viewport,
-        platform: Box::new(Plain(measure)),
-        column,
-    };
-    product(app.plan(), id, host)
-}
-
-/// Share `app.plan()` across styled multi-window sessions (`LLP 1212.000` D1).
-#[cfg(all(exact_core_product, not(exact_core_no_std)))]
-pub(super) fn engine_styled_in_app(
-    app: alloc::sync::Arc<exact_core_engine::ExactApp>,
-    id: u64,
-    platform: Box<dyn StyledPlatform>,
-    viewport: Viewport,
-    column: Column,
-) -> Result<Interim, String> {
-    let host = HostInputs {
-        viewport,
-        #[cfg(exact_host_appkit)]
-        platform: mac_text::for_plan(platform, app.plan()),
-        #[cfg(not(exact_host_appkit))]
-        platform,
-        column,
-    };
-    product(app.plan(), id, host)
-}
-
-/// The core for a styled session: passes the platform's styled measurer directly.
 #[cfg(not(exact_core_no_std))]
-pub(super) fn engine_styled(
+impl Measurer for Box<dyn StyledPlatform> {
+    fn for_plan(self, _plan: &exact_plan::Plan) -> Box<dyn StyledPlatform> {
+        #[cfg(exact_host_appkit)]
+        return mac_text::for_plan(self, _plan);
+        #[cfg(not(exact_host_appkit))]
+        self
+    }
+}
+
+pub(super) fn engine<M: Measurer>(
     bytes: &[u8],
     id: u64,
-    platform: Box<dyn StyledPlatform>,
+    measure: M,
     viewport: Viewport,
-    column: Column,
     check_seek: bool,
 ) -> Result<Interim, String> {
-    let input =
-        decode::<{ LINKS.inspection_tables::<{ LINKS.selection() }>() }>(bytes, check_seek)?;
-    let host = HostInputs {
-        viewport,
-        #[cfg(exact_host_appkit)]
-        platform: mac_text::for_plan(platform, input.plan()),
-        #[cfg(not(exact_host_appkit))]
-        platform,
-        column,
-    };
-    product(input, id, host)
+    product(M::load(bytes, check_seek)?, id, measure, viewport)
 }
 
 #[cfg(exact_host_appkit)]

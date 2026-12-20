@@ -259,6 +259,14 @@ component A
   view
     text "a"
 ---
+== type-initializer-scope
+component App:
+  state total = price + tax
+  state tax = total * 0.1
+  state price = 10
+  view:
+    text total.toString()
+---
 == type-derive-cycle
 component A:
   derive a = b + 1

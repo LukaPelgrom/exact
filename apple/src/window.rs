@@ -4,9 +4,13 @@
 //! Zero process-wide mutable state (`P12`): every `ExactApp` handle is heap-allocated
 //! and owned by the host app instance; every `Session` owns its own reply/output buffers.
 
-use crate::{read, Measure, PlatformMeasure, Session, SessionState, StyledMeasure};
+use crate::{read, Session, SessionState};
+#[cfg(exact_core_product)]
+use crate::{Measure, PlatformMeasure, StyledMeasure};
 use core::{ffi::c_void, ptr, slice};
-use exact_engine_api::{Engine, Viewport, WindowIntent};
+#[cfg(exact_core_product)]
+use exact_engine_api::Viewport;
+use exact_engine_api::{Engine, WindowIntent};
 
 /// Retain a host wake callback through all in-flight notifications (LLP 1212.003 D1).
 #[doc(hidden)]
@@ -74,17 +78,13 @@ pub unsafe fn write_target_id_out<E: Engine>(
     target: Option<String>,
     len: *mut usize,
 ) -> *const u8 {
-    match target {
-        Some(value) if !value.is_empty() => {
-            let bytes = s.output(value);
-            *len = bytes.len();
-            bytes.as_ptr()
-        }
-        _ => {
-            *len = 0;
-            ptr::null()
-        }
-    }
+    let value = target.filter(|id| !id.is_empty()).map(|id| s.output(id));
+    borrowed_bytes(value, len)
+}
+
+unsafe fn borrowed_bytes(bytes: Option<&[u8]>, len: *mut usize) -> *const u8 {
+    *len = bytes.map_or(0, <[u8]>::len);
+    bytes.map_or(ptr::null(), <[u8]>::as_ptr)
 }
 
 #[inline]
@@ -151,18 +151,12 @@ pub unsafe fn write_export_nav_out<E: Engine>(
     exported: Option<Vec<u8>>,
     len: *mut usize,
 ) -> *const u8 {
-    match exported {
-        Some(bytes) if !bytes.is_empty() => {
-            let io = s.window_io();
-            io.nav_bytes = bytes;
-            *len = io.nav_bytes.len();
-            io.nav_bytes.as_ptr()
-        }
-        _ => {
-            *len = 0;
-            ptr::null()
-        }
-    }
+    let value = exported.filter(|nav| !nav.is_empty()).map(|nav| {
+        let io = s.window_io();
+        io.nav_bytes = nav;
+        io.nav_bytes.as_slice()
+    });
+    borrowed_bytes(value, len)
 }
 
 #[cfg(exact_apple_world)]
@@ -192,83 +186,69 @@ pub unsafe fn write_surface_message_out<E: Engine>(
     true
 }
 
-/// Shared CoreEngine-in-ExactApp builder used by both `apple::Session` and
-/// `captured_session::Session<CoreEngine>` (`LLP 1212.003` D1/D2).
+/// Both session families own the wake callback even when opening the initial URL
+/// fails (LLP 1212.003 D1 and D2).
 #[cfg(exact_core_product)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn build_core_in_app(
-    app_raw: *mut c_void,
-    id: u64,
-    primary: bool,
-    rooted: bool,
-    viewport: Viewport,
-    measure: Option<Measure>,
-    initial_url: *const u8,
-    initial_url_len: usize,
-    wake_ctx: *mut c_void,
-    wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-    wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-) -> Result<(crate::CoreEngine, Option<String>), String> {
-    let wake_box = WakeBox::new(wake_ctx, wake_fn, wake_drop);
-    let initial = if initial_url.is_null() || initial_url_len == 0 {
-        None
-    } else {
-        Some(read(initial_url, initial_url_len)?.to_owned())
+macro_rules! window_builder {
+    ($name:ident, $callback:ty, $build:ident, |$handle:ident, $measure:ident| ($app:expr, $platform:expr)) => {
+        /// # Safety
+        /// The app is live, a supplied URL is readable, and the wake context
+        /// transfers to this call. Its callbacks may run on any thread.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn $name(
+            app_raw: *mut c_void,
+            id: u64,
+            primary: bool,
+            rooted: bool,
+            viewport: Viewport,
+            $measure: $callback,
+            initial_url: *const u8,
+            initial_url_len: usize,
+            wake_ctx: *mut c_void,
+            wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+            wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> Result<(crate::CoreEngine, Option<String>), String> {
+            let wake = WakeBox::new(wake_ctx, wake_fn, wake_drop);
+            let initial = initial_location(initial_url, initial_url_len)?.map(str::to_owned);
+            let $handle = app_raw
+                .cast::<AppHandle>()
+                .as_ref()
+                .ok_or("missing ExactApp handle")?;
+            let engine = $build($app, id, primary, rooted, viewport, $platform, move || {
+                wake.call()
+            })?;
+            Ok((engine, initial))
+        }
     };
-    if app_raw.is_null() {
-        return Err("missing ExactApp handle".into());
-    }
-    let Some(m) = measure else {
-        return Err("missing text measurer; supply the platform callback".into());
-    };
-    let handle = &*app_raw.cast::<AppHandle>();
-    let mut engine = crate::exact_engine_selected::engine_in_app(
-        handle.app.clone(),
-        id,
-        Box::new(PlatformMeasure(m)),
-        viewport,
-        crate::exact_engine_selected::COLUMN,
-    )?;
-    engine.set_rooted(rooted);
-    engine.attach_app(handle.app.clone(), primary, move || wake_box.call());
-    Ok((engine, initial))
 }
 
-/// Shared styled CoreEngine-in-ExactApp builder used by both `apple::Session` and
-/// `captured_session::Session<CoreEngine>` (`LLP 1212.003` D1/D2).
-#[cfg(exact_core_product)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn build_core_styled_in_app(
-    app_raw: *mut c_void,
-    id: u64,
-    primary: bool,
-    rooted: bool,
-    viewport: Viewport,
-    measure: StyledMeasure,
-    initial_url: *const u8,
-    initial_url_len: usize,
-    wake_ctx: *mut c_void,
-    wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-    wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-) -> Result<(crate::CoreEngine, Option<String>), String> {
-    let wake_box = WakeBox::new(wake_ctx, wake_fn, wake_drop);
-    let initial = if initial_url.is_null() || initial_url_len == 0 {
-        None
+unsafe fn initial_location<'a>(bytes: *const u8, len: usize) -> Result<Option<&'a str>, String> {
+    if bytes.is_null() || len == 0 {
+        Ok(None)
     } else {
-        Some(read(initial_url, initial_url_len)?.to_owned())
-    };
-    let app = retain_app(app_raw).ok_or("missing ExactApp handle")?;
-    let engine = styled_window(
-        app,
-        id,
-        primary,
-        rooted,
-        viewport,
-        Box::new(crate::PlatformStyledMeasure(measure)),
-        move || wake_box.call(),
-    )?;
-    Ok((engine, initial))
+        read(bytes, len).map(Some)
+    }
 }
+
+#[cfg(exact_core_product)]
+window_builder!(
+    build_core_in_app,
+    Option<Measure>,
+    window,
+    |app, measure| (
+        app,
+        Box::new(PlatformMeasure(
+            measure.ok_or("missing text measurer; supply the platform callback")?
+        )) as Box<dyn exact_engine_api::Platform>
+    )
+);
+#[cfg(exact_core_product)]
+window_builder!(
+    build_core_styled_in_app,
+    StyledMeasure,
+    styled_window,
+    |app, measure| (app.clone(), Box::new(crate::PlatformStyledMeasure(measure)))
+);
 
 #[cfg(exact_core_product)]
 mod launch;
@@ -413,11 +393,7 @@ unsafe fn create_non_core_in_app(
     } else {
         crate::links::Registry::take(links)
     };
-    let url = if initial_url.is_null() || initial_url_len == 0 {
-        Ok(None)
-    } else {
-        read(initial_url, initial_url_len).map(Some)
-    };
+    let url = initial_location(initial_url, initial_url_len);
     let result: Result<Session, String> = (|| {
         let initial = url?;
         if app_raw.is_null() {
@@ -437,93 +413,14 @@ unsafe fn create_non_core_in_app(
     Box::into_raw(Box::new(result.unwrap_or_else(Session::failed))).cast()
 }
 
-// Both text measurers use the same viewport, initial route and wake lifetime.
-macro_rules! window_constructor {
-    ($name:ident, $callback:ty, $core:ident, $boot:ident, |$measure:ident| $adapter:expr) => {
-        /// # Safety
-        /// The app handle is live and ownership of links transfers once.
-        /// A non-null initial URL is readable for its length. The wake callbacks
-        /// accept the context until the last wake owner calls the drop callback.
-        #[cfg_attr(any(not(feature = "captured-archive"), exact_apple_canvas), no_mangle)]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $name(
-            app_raw: *mut c_void,
-            id: u64,
-            primary: bool,
-            rooted: bool,
-            width: f32,
-            height: f32,
-            font: f32,
-            $measure: $callback,
-            links: *mut c_void,
-            initial_url: *const u8,
-            initial_url_len: usize,
-            wake_ctx: *mut c_void,
-            wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-            wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-        ) -> *mut c_void {
-            let viewport = Viewport {
-                width,
-                height,
-                font,
-            };
-            #[cfg(exact_core_product)]
-            {
-                let _ = links;
-                let result = $core(
-                    app_raw,
-                    id,
-                    primary,
-                    rooted,
-                    viewport,
-                    $measure,
-                    initial_url,
-                    initial_url_len,
-                    wake_ctx,
-                    wake_fn,
-                    wake_drop,
-                )
-                .and_then(|(engine, initial)| {
-                    Session::prepare_with_url(engine, initial.as_deref())
-                });
-                Box::into_raw(Box::new(result.unwrap_or_else(Session::failed))).cast()
-            }
-            #[cfg(not(exact_core_product))]
-            {
-                let _ = (primary, rooted);
-                create_non_core_in_app(
-                    app_raw,
-                    links,
-                    initial_url,
-                    initial_url_len,
-                    wake_ctx,
-                    wake_fn,
-                    wake_drop,
-                    |plan_bytes, links| {
-                        Session::$boot::<true>(plan_bytes, id, viewport, Box::new($adapter), links)
-                    },
-                )
-            }
-        }
-    };
+#[cfg(exact_core_product)]
+fn prepare_window(
+    engine: crate::CoreEngine,
+    initial: Option<&str>,
+    _open_default: bool,
+) -> Result<Session, String> {
+    Session::prepare_with_url(engine, initial)
 }
-
-window_constructor!(
-    exact_session_create_in_app,
-    Option<Measure>,
-    build_core_in_app,
-    boot_selected,
-    |measure| PlatformMeasure(
-        measure.ok_or("missing text measurer; supply the platform callback")?
-    )
-);
-window_constructor!(
-    exact_session_create_styled_in_app,
-    StyledMeasure,
-    build_core_styled_in_app,
-    boot_styled_selected,
-    |measure| crate::PlatformStyledMeasure(measure)
-);
 
 #[doc(hidden)]
 pub use exact_core_engine::HostCommand;
@@ -630,6 +527,107 @@ macro_rules! window_entries {
             export_name = concat!($prefix, "update_controller_chain")
         );
     };
+    // Both constructor families transfer the same initial URL and wake callbacks.
+    // Captured sessions also consult the links handle for the default route.
+    (@constructors $prefix:literal, $export:meta, $plain:ident, $styled:ident) => {
+        $crate::window_entries!(@constructor
+            cfg_attr($export, export_name = concat!($prefix, "create_in_app")),
+            $plain, Option<$crate::Measure>, build_core_in_app, boot_selected,
+            |measure| $crate::PlatformMeasure(
+                measure.ok_or("missing text measurer; supply the platform callback")?
+            )
+        );
+        $crate::window_entries!(@constructor
+            cfg_attr($export, export_name = concat!($prefix, "create_styled_in_app")),
+            $styled, $crate::StyledMeasure, build_core_styled_in_app, boot_styled_selected,
+            |measure| $crate::PlatformStyledMeasure(measure)
+        );
+    };
+    (@constructor $attr:meta, $name:ident, $callback:ty, $core:ident, $boot:ident, |$measure:ident| $adapter:expr) => {
+        /// # Safety
+        /// The app handle is live and ownership of links transfers once.
+        /// A non-null initial URL is readable for its length. The wake callbacks
+        /// accept the context until the last wake owner calls the drop callback.
+        #[$attr]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $name(
+            app_raw: *mut c_void,
+            id: u64,
+            primary: bool,
+            rooted: bool,
+            width: f32,
+            height: f32,
+            font: f32,
+            $measure: $callback,
+            links: *mut c_void,
+            initial_url: *const u8,
+            initial_url_len: usize,
+            wake_ctx: *mut c_void,
+            wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+            wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> *mut c_void {
+            let viewport = $crate::host_viewport(width, height, font);
+            #[cfg(exact_core_product)]
+            {
+                let result = $crate::window::$core(
+                    app_raw,
+                    id,
+                    primary,
+                    rooted,
+                    viewport,
+                    $measure,
+                    initial_url,
+                    initial_url_len,
+                    wake_ctx,
+                    wake_fn,
+                    wake_drop,
+                )
+                .and_then(|(engine, initial)| {
+                    prepare_window(engine, initial.as_deref(), links.is_null())
+                });
+                Box::into_raw(Box::new(result.unwrap_or_else(Session::failed))).cast()
+            }
+            #[cfg(not(exact_core_product))]
+            {
+                let _ = (primary, rooted);
+                create_non_core_in_app(
+                    app_raw,
+                    links,
+                    initial_url,
+                    initial_url_len,
+                    wake_ctx,
+                    wake_fn,
+                    wake_drop,
+                    |plan_bytes, links| {
+                        Session::$boot::<true>(plan_bytes, id, viewport, Box::new($adapter), links)
+                    },
+                )
+            }
+        }
+    };
+    (@commands $prefix:literal, $session:ty;
+        $($name:ident($($shown:ident)?) => $symbol:literal, $ack:expr;)+
+    ) => {$(
+        /// Drain command-only turns in wire order (LLP 1258.001 D3).
+        /// # Safety
+        /// The session is exclusive. A non-null acknowledgement is readable.
+        /// The receiver must not reenter the session.
+        #[export_name = concat!($prefix, $symbol)]
+        pub unsafe extern "C" fn $name(
+            raw: *mut c_void,
+            $($shown: *const exact_scene::Acknowledgement,)?
+            context: *mut c_void,
+            receive: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
+        ) -> u32 {
+            if raw.is_null() $(|| $shown.is_null())? {
+                return 0;
+            }
+            let Ok(loaded) = (*raw.cast::<$session>()).engine() else {
+                return 0;
+            };
+            $crate::window::deliver_host_commands(&mut loaded.engine, $ack, context, receive)
+        }
+    )+};
     (@reports $prefix:literal, $session:ty, $export:meta;
         $($name:ident($($arg:ident: $ty:ty),*) => $symbol:literal, $canvas:expr,
           $method:ident($($value:expr),*);)*
@@ -867,49 +865,10 @@ macro_rules! window_entries {
 
         // Captured archives export both sets of names for host commands and the scheme.
 
-        /// # Safety
-        /// Drain command-only turns in wire order (LLP 1258.001 D3).
-        /// The session is exclusive. The receiver must not reenter the session.
-        #[export_name = concat!($prefix, "take_host_commands")]
-        pub unsafe extern "C" fn exact_session_take_host_commands(
-            raw: *mut c_void,
-            context: *mut c_void,
-            receive: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
-        ) -> u32 {
-            if raw.is_null() {
-                return 0;
-            }
-            let s = &mut *raw.cast::<$session>();
-            let Ok(loaded) = s.engine() else {
-                return 0;
-            };
-            $crate::window::deliver_host_commands(&mut loaded.engine, None, context, receive)
-        }
-
-        /// # Safety
-        /// The session is exclusive. A non-null acknowledgement is readable.
-        /// The receiver must not reenter the session.
-        #[export_name = concat!($prefix, "acknowledge_host_commands")]
-        pub unsafe extern "C" fn exact_session_acknowledge_host_commands(
-            raw: *mut c_void,
-            shown: *const exact_scene::Acknowledgement,
-            context: *mut c_void,
-            receive: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
-        ) -> u32 {
-            if raw.is_null() || shown.is_null() {
-                return 0;
-            }
-            let s = &mut *raw.cast::<$session>();
-            let Ok(loaded) = s.engine() else {
-                return 0;
-            };
-            $crate::window::deliver_host_commands(
-                &mut loaded.engine,
-                Some(*shown),
-                context,
-                receive,
-            )
-        }
+        $crate::window_entries!(@commands $prefix, $session;
+            exact_session_take_host_commands() => "take_host_commands", None;
+            exact_session_acknowledge_host_commands(shown) => "acknowledge_host_commands", Some(*shown);
+        );
 
         /// # Safety
         /// The session is live and exclusive.
@@ -934,6 +893,10 @@ macro_rules! window_entries {
     };
 }
 
+window_entries!(
+    @constructors "exact_session_", any(not(feature = "captured-archive"), exact_apple_canvas),
+    exact_session_create_in_app, exact_session_create_styled_in_app
+);
 window_entries!(
     @shared "exact_session_", Session,
     any(not(feature = "captured-archive"), exact_apple_canvas)

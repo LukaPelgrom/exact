@@ -1,5 +1,6 @@
 //! Scalar leaves update through the same prepared rows and DOM patcher.
 use crate::active::events::replace_once as hook;
+use crate::events::Template;
 use crate::{active, plan::Plan, projection::props};
 use exact_kernel_style::PropId;
 use exact_plan::{BindingKind, NodesId, Opcode, TypeKind};
@@ -103,7 +104,7 @@ pub(crate) fn slots<'a>(plan: &'a Plan) -> &'a BTreeSet<u32> {
                 });
             let leaf = matches!(plan.children(Some(NodesId(id as u32)), node.arm), ([], []));
             let repeated = plan.repeated(node.arm);
-            for binding in node.bindings.iter().map(|id| plan.binding(id)) {
+            for binding in crate::plan::bindings(plan, &node) {
                 let reads = active::access(plan, binding.expr, Opcode::LoadSlot);
                 if repeated {
                     observed.extend(reads.iter().copied());
@@ -208,7 +209,7 @@ const WORK: &[&str] = &[
 fn instrument(source: &str) -> Result<String, String> {
     let mut source = source.to_owned();
     for from in WORK {
-        source = hook(&source, from, &format!("{from}$work.leafWork++;"))?;
+        source.patch(from, &format!("{from}$work.leafWork++;"))?;
     }
     Ok(source)
 }
@@ -287,8 +288,7 @@ pub(crate) fn runtime(plan: &Plan, bindings: String) -> Result<String, String> {
         helper = journal(&helper)?;
         if plan.facts.route_blur.get() {
             // Restoring a reused parent skips leaves painted directly on their mounted nodes.
-            helper = hook(
-                &helper,
+            helper.patch(
                 "patch({children:[node],firstElementChild:node},[row]);",
                 "{
   const group={children:[node],firstElementChild:node};

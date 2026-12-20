@@ -18,6 +18,23 @@ pub fn reserved_literals_refusal(plan: &exact_plan::Plan) -> Option<&'static str
         )
 }
 
+/// Top-level directories reserved for files written by the web publisher.
+pub const WEB_OUTPUT_DIRECTORIES: &[&str] = &[
+    ".exact",
+    ".well-known",
+    "assets",
+    "drawers",
+    "exact-app-modules",
+    "exact-pkg",
+    "exact-texts",
+    "head",
+    "regions",
+    "routes",
+    "sdui",
+    "snapshots",
+    "worlds",
+];
+
 /// Read the prefixes shared by Contract checking and publication.
 pub fn external_paths(manifest: &Value) -> Result<Vec<String>, String> {
     let Some(entries) = manifest["web_routes"].get("external_paths") else {
@@ -30,24 +47,8 @@ pub fn external_paths(manifest: &Value) -> Result<Vec<String>, String> {
         let root = tail.split('/').next().unwrap();
         if tail.split('/').any(|s| !exact_route::loc::plain_literal(s))
             || root.starts_with("__exact")
-            || matches!(
-                root,
-                ".exact"
-                    | "_exact"
-                    | ".well-known"
-                    | "assets"
-                    | "regions"
-                    | "routes"
-                    | "worlds"
-                    | "drawers"
-                    | "exact-pkg"
-                    | "exact-app-modules"
-                    | "head"
-                    | "snapshots"
-                    | "index.html"
-                    | "404.html"
-                    | "routes.json"
-            )
+            || WEB_OUTPUT_DIRECTORIES.contains(&root)
+            || matches!(root, "_exact" | "index.html" | "404.html" | "routes.json")
         {
             return Err(format!(
                 "Remove reserved or invalid web_routes.external_paths entry {path:?}"

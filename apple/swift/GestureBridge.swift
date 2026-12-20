@@ -288,9 +288,10 @@ final class GestureSessionHost {
       }
     }
     for (node, wire, payload) in items {
-      // A timer can commit the hold while UIKit still tracks the original button.
-      if wire == SceneNativeEvent.longpress.rawValue, let bridge = bridges[node],
-        let root = bridge.view, let origin = bridge.pressOrigin,
+      // UIKit can still send touchUpInside after a hold or swipe commits.
+      if let event = SceneNativeEvent(rawValue: wire),
+        event == .longpress || event == .swipeleft || event == .swiperight,
+        let bridge = bridges[node], let root = bridge.view, let origin = bridge.pressOrigin,
         let button = sequence(first: origin, next: \.superview).first(where: { $0 is UIControl })
           as? UIControl,
         button.isTracking, button.isDescendant(of: root),

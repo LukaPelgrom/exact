@@ -229,6 +229,58 @@ pub fn uikit_panel_mode(mode: &str) -> bool {
     matches!(mode, "auto" | "manual")
 }
 
+pub struct PanelCommand<'a> {
+    pub target: &'a str,
+    pub source: Option<&'a str>,
+    pub opens: bool,
+}
+
+/// UIKit checks literal arguments against the same panels as button invocations.
+/// A jump into an argument list means the last arm alone cannot prove its value.
+pub fn panel_commands(plan: &Plan) -> Option<alloc::vec::Vec<PanelCommand<'_>>> {
+    let mut commands = alloc::vec::Vec::new();
+    let candidate = |name: &str| matches!(name, "showPopover" | "hidePopover");
+    if !plan.strings.iter().any(candidate) {
+        return Some(commands);
+    }
+    for row in plan.actions.iter() {
+        let mut joins = alloc::collections::BTreeSet::new();
+        let mut args = [None; 2];
+        for ins in exact_plan::bytecode::instructions_of(plan.code_at(row.body)) {
+            let ins = ins.ok()?;
+            if joins.remove(&ins.pc) {
+                args = [None; 2];
+            }
+            let word = || plan.str(StrId(ins.args[0] as u32));
+            match ins.op {
+                Opcode::Str | Opcode::None => {
+                    args = [args[1], (ins.op == Opcode::Str).then(word)];
+                    continue;
+                }
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfNone => {
+                    joins.insert(ins.args[0] as usize);
+                }
+                Opcode::Command if candidate(word()) => {
+                    let opens = word() == "showPopover";
+                    let (target, source) = match (opens, ins.args[1]) {
+                        (true, 2) => (args[0]?, args[1]),
+                        (false, 1) => (args[1]?, None),
+                        _ => return None,
+                    };
+                    commands.push(PanelCommand {
+                        target,
+                        source,
+                        opens,
+                    });
+                }
+                _ => {}
+            }
+            args = [None; 2];
+        }
+    }
+    Some(commands)
+}
+
 #[inline]
 pub fn uikit_refuses_popover_root(has_popover: bool, is_alertdialog: bool) -> bool {
     has_popover && !is_alertdialog

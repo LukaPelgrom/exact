@@ -304,49 +304,33 @@ fn eligible_plan(plan: &Plan, options: &crate::Build, census: &Census) -> bool {
         // A sign-in or sign-out press needs a confirmed login at dispatch.
         && !crate::admission::auth::declared(plan)
         && all_timers_cold_off(plan)
-        && plan.module_events.is_empty()
+        && can_wait_for_input(plan)
+        && !crate::web_persist::has_persisted_slots(plan)
+        && !crate::tx_opt::has_virtualized_list(plan)
+        && !crate::resource::sources::platforms(plan)
+}
+
+pub(crate) fn can_wait_for_input(plan: &Plan) -> bool {
+    plan.module_events.is_empty()
         && plan.tools.is_empty()
         && plan.sequences.is_empty()
         && !plan.facts.drawings.enabled()
         && !plan.facts.media.enabled()
         && !plan.facts.modules.enabled()
         && !crate::window_mode::enabled(plan)
-        && !crate::web_persist::has_persisted_slots(plan)
-        && !crate::tx_opt::has_virtualized_list(plan)
-        && !crate::resource::sources::platforms(plan)
 }
 
 /// True when the plan has zero timers, or every timer is statically proven off at cold load
 /// (gated solely by a boolean state slot initialized to `false` and never reading `performance.now()`).
 fn all_timers_cold_off(plan: &Plan) -> bool {
-    use exact_plan::{Opcode, Stdlib};
-    plan.timers.iter().all(|t| {
-        let body = plan.action(t.action).body;
-        if crate::active::walk(plan, vec![body])
-            .iter()
-            .any(|op| op.op == Opcode::Call && op.args[0] == Stdlib::PerformanceNow as u64)
-        {
-            return false;
-        }
-        let Ok(ops) =
-            exact_plan::bytecode::instructions(plan.code(t.gate)).collect::<Result<Vec<_>, _>>()
-        else {
-            return false;
-        };
-        if ops.len() == 2 && ops[0].op == Opcode::LoadSlot && ops[1].op == Opcode::Return {
-            if let Some(slot) = plan.slots.get(ops[0].args[0] as usize) {
-                let Ok(init_ops) = exact_plan::bytecode::instructions(plan.code(slot.init))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    return false;
-                };
-                return init_ops.len() == 2
-                    && init_ops[0].op == Opcode::Bool
-                    && init_ops[0].args[0] == 0
-                    && init_ops[1].op == Opcode::Return;
-            }
-        }
-        false
+    use exact_plan::Opcode;
+    plan.timers.iter().all(|timer| {
+        !crate::admission::clock::reads(plan, plan.action(timer.action).body)
+            && crate::plan::direct(plan, timer.gate)
+                .filter(|op| op.op == Opcode::LoadSlot)
+                .and_then(|op| plan.slots.get(op.args[0] as usize))
+                .and_then(|slot| crate::plan::direct(plan, slot.init))
+                .is_some_and(|op| op.op == Opcode::Bool && op.args[0] == 0)
     })
 }
 

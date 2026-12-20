@@ -477,8 +477,15 @@ fn seeded_source_initializers_admit_earlier_state_and_refuse_unavailable_inputs(
             "Draft(title=\"seed\", tags=[\"one\"]) with { title: \"record\" }",
             "other with { title: \"record\" }",
         );
-    let plan = contract::compile(&source).unwrap();
-    let plan = crate::plan::Plan::new(&plan);
+    let compiled = contract::compile(&source).unwrap();
+    // A state written after the state that reads it is ordered before it.
+    let forward = source.replace(
+        "  state other = Draft(title=\"other\", tags=[])\n  state draft = other with { title: \"record\" }\n",
+        "  state draft = other with { title: \"record\" }\n  state other = Draft(title=\"other\", tags=[])\n",
+    );
+    assert_ne!(forward, source);
+    assert_eq!(contract::compile(&forward).unwrap().slots, compiled.slots);
+    let plan = crate::plan::Plan::new(&compiled);
     assert_eq!(plan.str(state(&plan, 1).unwrap().name), "draft");
     let mut seeded = plan.clone();
     seeded.slots.swap(0, 1);

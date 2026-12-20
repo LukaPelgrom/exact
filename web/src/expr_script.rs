@@ -1,12 +1,9 @@
 use super::Checked;
+use crate::control_emission::pick;
 use crate::plan::Plan;
 
 pub(crate) fn finite_helper(plan: &Plan) -> &'static str {
-    if plan.facts.expr_finite.get() {
-        include_str!("finite.js")
-    } else {
-        ""
-    }
+    pick(plan.facts.expr_finite.get(), include_str!("finite.js"))
 }
 
 pub(crate) const SCRIPT_START: &str = "<script>(()=>{";

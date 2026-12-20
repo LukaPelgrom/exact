@@ -677,36 +677,13 @@ entry!(exact_origin_view_image_sizes(
     if n == 0 {
         return true;
     }
-    if records.is_null() || (arena.is_null() && len != 0) {
-        s.error = "image size records and source arena must be present; report the shown source".into();
-        return false;
-    }
-    let recs = slice::from_raw_parts(records, n);
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(arena, len)
-    };
-    let mut decoded = Vec::with_capacity(n);
-    for r in recs {
-        let Some(source) = bytes
-            .get(r.source_offset as usize..)
-            .and_then(|b| b.get(..r.source_count as usize))
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            s.error = "image size source is outside its UTF-8 arena; report the shown source".into();
+    let decoded = match exact_apple_session::decode_image_sizes(records, n, arena, len) {
+        Ok(sizes) => sizes,
+        Err(message) => {
+            s.error = message.into();
             return false;
-        };
-        decoded.push(exact_image_api::ImageSize {
-            session: r.session,
-            revision: r.revision,
-            node: r.node,
-            generation: r.generation,
-            width: r.width,
-            height: r.height,
-            source: source.into(),
-        });
-    }
+        }
+    };
     s.verdict(
         "report natural image sizes against an open origin session",
         |engine| engine.image_sizes(&decoded),

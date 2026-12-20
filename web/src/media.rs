@@ -1,5 +1,6 @@
 //! Pay-for-use HTML `<video>` / `<audio>` playback and gallery/route transition support.
 //! Emits zero bytes on plans with no `NodeType::Video` nodes (`P9`, `P12`).
+use crate::events::Template;
 use crate::{
     expr::{lower, Scope},
     plan::Plan,
@@ -99,8 +100,7 @@ pub(crate) fn wire(plan: &Plan, mut runtime: String) -> Result<String, String> {
     if !plan.facts.media.enabled() {
         return Ok(runtime);
     }
-    runtime = crate::active::events::replace_once(
-        &runtime,
+    runtime.patch(
         "addEventListener('pagehide',event=>{if(event.persisted)return;hidden=true;",
         "addEventListener('pagehide',event=>{if(event.persisted)return;hidden=true;mediaDestroyAll();",
     )?;
@@ -121,23 +121,27 @@ pub(crate) fn after_patch(head_nonempty: bool, split: bool, media: bool) -> &'st
 }
 
 fn push_surface_hooks(plan: &Plan, site: &mut String) {
-    if plan.facts.worlds.has_live_scale() {
-        site.push_str("if(row.worldScale!==undefined)gameScale(node,row.worldScale);");
-    }
-    if plan.facts.worlds.enabled() {
-        site.push_str("if(row.world)worldMount(node,row.world);");
-    }
-    if plan.facts.media.enabled() {
-        site.push_str("if(row.media)mediaSync(node,row.media);");
-    }
+    site.push_if(
+        plan.facts.worlds.has_live_scale(),
+        "if(row.worldScale!==undefined)gameScale(node,row.worldScale);",
+    );
+    site.push_if(
+        plan.facts.worlds.enabled(),
+        "if(row.world)worldMount(node,row.world);",
+    );
+    site.push_if(
+        plan.facts.media.enabled(),
+        "if(row.media)mediaSync(node,row.media);",
+    );
 }
 
 /// Append adoption hooks for worlds, media, and app-owned native views.
 pub(crate) fn push_adopt_hooks(plan: &Plan, adopt_site: &mut String) {
     push_surface_hooks(plan, adopt_site);
-    if plan.facts.modules.has_views() {
-        adopt_site.push_str("if(row.nativeView)$modMountView(node,row.nativeView);");
-    }
+    adopt_site.push_if(
+        plan.facts.modules.has_views(),
+        "if(row.nativeView)$modMountView(node,row.nativeView);",
+    );
 }
 
 /// Append per-row mount/update hooks for worlds, media, and app-owned native views.
@@ -149,15 +153,9 @@ pub(crate) fn push_row_hooks(plan: &Plan, row_hooks: &mut crate::control_emissio
 /// Collect surface retirement calls (`worldUnmount`, `mediaUnmount`, `$modUnmountView`) for removed rows.
 pub(crate) fn retire_surface_hooks(plan: &Plan) -> String {
     let mut out = String::new();
-    if plan.facts.worlds.enabled() {
-        out.push_str("worldUnmount(node);");
-    }
-    if plan.facts.media.enabled() {
-        out.push_str("mediaUnmount(node);");
-    }
-    if plan.facts.modules.has_views() {
-        out.push_str("$modUnmountView(node);");
-    }
+    out.push_if(plan.facts.worlds.enabled(), "worldUnmount(node);");
+    out.push_if(plan.facts.media.enabled(), "mediaUnmount(node);");
+    out.push_if(plan.facts.modules.has_views(), "$modUnmountView(node);");
     out
 }
 

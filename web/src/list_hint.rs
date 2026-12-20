@@ -3,7 +3,7 @@
 use crate::plan::{first_style, style_literal};
 use crate::{bindings::constant_value, plan::Plan, projection::styles};
 use exact_kernel_style::{Dimension, NodeType, RowValue, StyleId, StyleProps, StyleValue};
-use exact_plan::bytecode::{instructions, MAX_LIST_STEPS};
+use exact_plan::bytecode::MAX_LIST_STEPS;
 use exact_plan::{Code, NodesRow, Opcode, RegionKind, RegionsId, Stdlib, TypeKind, TypesId, Value};
 use serde::Serialize;
 use std::{
@@ -147,7 +147,7 @@ fn field_type(plan: &Plan, ty: TypesId, position: usize) -> Option<TypesId> {
 }
 
 fn resource_may_be_long(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) -> bool {
-    let Ok(ops) = instructions(plan.code(code)).collect::<Result<Vec<_>, _>>() else {
+    let Ok(ops) = crate::plan::decode(plan, code) else {
         return false;
     };
     let mut i = 0;
@@ -204,7 +204,7 @@ fn resource_may_be_long(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) ->
 }
 
 fn reads_any_resource(plan: &Plan, code: Code, visited: &mut BTreeSet<u32>) -> bool {
-    let Ok(ops) = instructions(plan.code(code)).collect::<Result<Vec<_>, _>>() else {
+    let Ok(ops) = crate::plan::decode(plan, code) else {
         return false;
     };
     for op in ops {
@@ -232,13 +232,10 @@ pub(crate) fn literal_range_count(plan: &Plan, code: Code) -> Option<usize> {
 }
 
 pub(crate) fn literal_range(plan: &Plan, code: Code) -> Option<f64> {
-    let mut ops = instructions(plan.code(code));
-    let (count, range, end) = (ops.next()?.ok()?, ops.next()?.ok()?, ops.next()?.ok()?);
+    let [count, range] = crate::plan::pair(plan, code)?;
     if count.op != Opcode::Number
         || range.op != Opcode::Call
         || range.args[0] != Stdlib::Range as u64
-        || end.op != Opcode::Return
-        || ops.next().is_some()
     {
         return None;
     }
@@ -247,9 +244,7 @@ pub(crate) fn literal_range(plan: &Plan, code: Code) -> Option<f64> {
 }
 
 fn literal_list_count(plan: &Plan, code: Code) -> Option<usize> {
-    let ops: Vec<_> = instructions(plan.code(code))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let ops: Vec<_> = crate::plan::decode(plan, code).ok()?;
     if ops.len() < 2 || ops.last()?.op != Opcode::Return {
         return None;
     }

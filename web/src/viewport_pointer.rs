@@ -199,9 +199,7 @@ impl Sheet {
 }
 
 fn size_choice(plan: &exact_plan::Plan, code: Code) -> Option<(String, Value, Value)> {
-    let ops = exact_plan::bytecode::instructions(plan.code(code))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let ops = crate::plan::decode(plan, code).ok()?;
     let [resource, field, bound, compare, branch, yes, jump, no, end] = ops.as_slice() else {
         return None;
     };

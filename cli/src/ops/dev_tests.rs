@@ -81,7 +81,7 @@ const ROUTED_APP: &str = r#"routes nav:
   notfound render=build
   redirect "/old/:id" -> item
   redirect "/info" -> about
-  redirect "/routes.json" -> home
+  redirect "/about/index.html" -> home
 
 component Example:
   view:
@@ -163,7 +163,7 @@ fn dev_server_serves_pages_routes_redirects_404_and_reload_script() {
     for (from, status, to) in [
         ("/%61%62%6F%75%74", 308, "/about"),
         ("/info", 302, "/about"),
-        ("/routes.json", 302, "/"),
+        ("/about/index.html", 302, "/"),
         ("/old/red%20bag?q=2", 302, "/items/red%20bag?q=2"),
     ] {
         let (actual, headers, _) = http_get(port, from);

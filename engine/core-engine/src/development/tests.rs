@@ -182,6 +182,42 @@ fn preview_cannot_answer_a_url_request_or_present_a_share_sheet() {
 }
 
 #[test]
+fn hostless_engines_carry_a_layout_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = compile(
+        &dir,
+        r#"component App:
+  state shown = true
+  action toggle:
+    shown = !shown
+  view:
+    column padding=16 gap=8:
+      button "Toggle" press=toggle testId="toggle"
+      box testId="tile" width=48 height=48 margin-left=(shown ? 0 : 100)
+        -exact-layout-transition="320ms ease"
+"#,
+    );
+    let tile = |engine: &CoreEngine| {
+        let session = engine.session.as_ref().unwrap();
+        let id = session.target("tile").unwrap();
+        let row = session.reader().get(id).unwrap();
+        let site = session.node_site(id).unwrap().0;
+        let duration = session
+            .style_reader()
+            .paint(site, &row, [0.; 2])
+            .and_then(|paint| paint.layout_duration);
+        (row.frame()[0], duration)
+    };
+    let mut engine = CoreEngine::compiled(&app, 1).unwrap();
+    engine.open("/").unwrap();
+    assert_eq!(tile(&engine), (16., Some(0.32)));
+    let node = find(&mut engine, "toggle");
+    assert_eq!(engine.post(Event::Press { node }), Verdict::Queued);
+    assert_eq!(engine.run(), Verdict::Accepted);
+    assert_eq!(tile(&engine), (116., Some(0.32)));
+}
+
+#[test]
 fn hostless_engines_carry_a_gradient_background() {
     let dir = tempfile::tempdir().unwrap();
     let app = compile(

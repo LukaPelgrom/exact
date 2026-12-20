@@ -312,10 +312,7 @@ fn enclosing(
 
 /// Every expression a node carries: its attributes, its styles and its drawing arguments.
 fn codes(plan: &Plan, node: &NodesRow) -> Vec<(exact_plan::BindingsRow, Code)> {
-    let mut codes: Vec<_> = node
-        .bindings
-        .iter()
-        .map(|id| plan.binding(id))
+    let mut codes: Vec<_> = crate::plan::bindings(plan, node)
         .map(|b| (b, b.expr))
         .collect();
     if let (Some(surface), Some(first)) = (node.surface, codes.first().copied()) {

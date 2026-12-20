@@ -787,15 +787,21 @@ fn motion_tables_append_after_glyph_lines_preserving_base_discriminants_across_c
     for (swift, paint, glyphs) in
         [(admission, cfg!(exact_vectors), cfg!(exact_tier2_text)), (vectors, true, false)]
     {
-        let mut number = 42;
-        for row in &tables[42..pos("ColourRoles")] {
+        // SceneArray repeats some cases and can hide a wrong SceneTable ID.
+        let (_, cases) = swift.split_once("enum SceneTable: UInt32 {").unwrap();
+        let (swift, _) = cases.split_once('}').unwrap();
+        let mut number = 0;
+        for row in &tables[..pos("ColourRoles")] {
             let name = row["name"].as_str().unwrap().to_ascii_lowercase();
             let prefix = format!("case `{name}` = ");
-            if (name == "vectorpaint" && !paint)
-                || (name == "glyphlines" && !glyphs)
-                || (name == "audioplayback" && !cfg!(exact_audio))
-                || (name == "hatch" && !cfg!(exact_hatches))
-            {
+            let included = match name.as_str() {
+                "vectorpaint" => paint,
+                "glyphlines" => glyphs,
+                "audioplayback" => cfg!(exact_audio),
+                "hatch" => cfg!(exact_hatches),
+                _ => true,
+            };
+            if !included {
                 assert!(!swift.contains(&prefix), "{name}");
                 continue;
             }

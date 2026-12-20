@@ -13,7 +13,23 @@ pub unsafe fn retain_app(raw: *mut c_void) -> Option<AppHandle> {
     raw.cast::<AppHandle>().as_ref().cloned()
 }
 
-/// Construct and register one window on its engine's owning thread.
+// Windows share the app's plan (LLP 1212.000 D1).
+pub(super) fn window(
+    handle: &AppHandle,
+    id: u64,
+    primary: bool,
+    rooted: bool,
+    viewport: Viewport,
+    platform: impl crate::core_product::Measurer,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> Result<crate::CoreEngine, String> {
+    let mut engine = crate::core_product::product(handle.app.plan(), id, platform, viewport)?;
+    engine.set_rooted(rooted);
+    engine.attach_app(handle.app.clone(), primary, wake);
+    Ok(engine)
+}
+
+/// Construct and register one styled window on its engine's owning thread.
 pub fn styled_window(
     handle: AppHandle,
     id: u64,
@@ -23,16 +39,8 @@ pub fn styled_window(
     platform: Box<dyn exact_engine_api::StyledPlatform>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Result<crate::CoreEngine, String> {
-    let app = handle.app;
-    let mut engine = crate::exact_engine_selected::engine_styled_in_app(
-        app.clone(),
-        id,
-        platform,
-        viewport,
-        crate::exact_engine_selected::COLUMN,
-    )?;
-    engine.set_rooted(rooted);
-    engine.attach_app(app, primary, wake);
+    #[allow(unused_mut)]
+    let mut engine = window(&handle, id, primary, rooted, viewport, platform, wake)?;
     #[cfg(exact_host_appkit)]
     if let Some(name) = handle.window_name {
         engine.set_window_name(name);

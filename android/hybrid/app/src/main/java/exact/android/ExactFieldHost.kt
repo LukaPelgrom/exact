@@ -130,8 +130,8 @@ internal class ExactFieldHost(
             return super.dispatchTouchEvent(event)
         }
 
-        private var imeBatchDepth: Int = 0
-        internal val inImeBatchEdit: Boolean get() = imeBatchDepth > 0
+        private var connection: FieldConnection? = null
+        internal val inImeBatchEdit: Boolean get() = (connection?.depth ?: 0) > 0
 
         override fun bringPointIntoView(offset: Int): Boolean {
             val moved = super.bringPointIntoView(offset)
@@ -165,56 +165,49 @@ internal class ExactFieldHost(
         }
 
         override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-            val base = super.onCreateInputConnection(outAttrs) ?: return null
-            return object : InputConnectionWrapper(base, true) {
-                override fun beginBatchEdit(): Boolean {
-                    val ok = super.beginBatchEdit()
-                    if (ok) imeBatchDepth++
-                    return ok
-                }
+            val next = super.onCreateInputConnection(outAttrs)?.let { FieldConnection(it) }
+            val wasBatching = inImeBatchEdit
+            connection = next
+            if (wasBatching) onCompositionChanged?.invoke()
+            return next
+        }
 
-                override fun endBatchEdit(): Boolean {
-                    val stillOpen = super.endBatchEdit()
-                    imeBatchDepth = if (stillOpen) (imeBatchDepth - 1).coerceAtLeast(1) else 0
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return stillOpen
-                }
+        // Connections share the editable. Even a replaced connection can finish its
+        // composing span, but only the current connection controls the batch.
+        private fun changed() {
+            if (!inImeBatchEdit) onCompositionChanged?.invoke()
+        }
 
-                override fun finishComposingText(): Boolean {
-                    val ok = super.finishComposingText()
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return ok
-                }
+        private inner class FieldConnection(base: InputConnection) : InputConnectionWrapper(base, true) {
+            var depth = 0
 
-                override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                    val ok = super.commitText(text, newCursorPosition)
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return ok
-                }
+            override fun beginBatchEdit() = super.beginBatchEdit().also { if (it) depth++ }
 
-                override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                    val ok = super.setComposingText(text, newCursorPosition)
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return ok
-                }
-
-                override fun setComposingRegion(start: Int, end: Int): Boolean {
-                    val ok = super.setComposingRegion(start, end)
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return ok
-                }
-
-                override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                    val ok = super.deleteSurroundingText(beforeLength, afterLength)
-                    if (imeBatchDepth == 0) onCompositionChanged?.invoke()
-                    return ok
-                }
+            override fun endBatchEdit() = super.endBatchEdit().also {
+                if (depth > 0) depth--
+                if (connection === this) changed()
             }
+
+            override fun closeConnection() {
+                super.closeConnection()
+                if (connection === this) connection = null
+                changed()
+            }
+
+            override fun finishComposingText() = super.finishComposingText().also { changed() }
+            override fun commitText(text: CharSequence?, newCursorPosition: Int) =
+                super.commitText(text, newCursorPosition).also { changed() }
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int) =
+                super.setComposingText(text, newCursorPosition).also { changed() }
+            override fun setComposingRegion(start: Int, end: Int) =
+                super.setComposingRegion(start, end).also { changed() }
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) =
+                super.deleteSurroundingText(beforeLength, afterLength).also { changed() }
         }
 
         override fun onSelectionChanged(selStart: Int, selEnd: Int) {
             super.onSelectionChanged(selStart, selEnd)
-            if (imeBatchDepth == 0) onCompositionChanged?.invoke()
+            changed()
         }
     }
 

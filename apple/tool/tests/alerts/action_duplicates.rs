@@ -67,7 +67,7 @@ func stringBytes(_ read: (UnsafeMutablePointer<Int>) -> UnsafePointer<UInt8>?) -
 }
 func takeDialogCommands(
   _ s: UnsafeMutableRawPointer, _ ack: UnsafeMutablePointer<ExactSceneAcknowledgement>,
-  _ ctx: UnsafeMutableRawPointer?, _ cb: @convention(c) (UnsafeMutableRawPointer?, UInt32, Bool) -> Void
+  _ ctx: UnsafeMutableRawPointer?, _ cb: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32) -> Void
 ) -> Bool { true }
 func publishDialogStack(_ s: UnsafeMutableRawPointer, _ p: UnsafePointer<UInt32>?, _ n: Int) {}
 

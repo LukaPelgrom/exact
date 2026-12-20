@@ -73,26 +73,25 @@ pub unsafe extern "C" fn exact_session_native(
     s.record(result)
 }
 
-/// # Safety
-/// Session is live; output is writable for one typed decision.
-#[cfg_attr(any(not(feature = "captured-archive"), exact_apple_canvas), no_mangle)]
-pub unsafe extern "C" fn exact_session_native_decision(
-    raw: *mut c_void,
-    out: *mut NativeDecision,
-) -> bool {
-    let s = &mut *raw.cast::<Session>();
-    match s.engine() {
-        Ok(e) => {
-            *out = e.engine.native_decision();
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 #[doc(hidden)]
 #[macro_export]
 macro_rules! native_entries {
+    (@decision $session:ty, $export:meta) => {
+        /// # Safety
+        /// The session is live and the output is writable for one typed decision.
+        #[$export]
+        pub unsafe extern "C" fn exact_session_native_decision(
+            raw: *mut c_void,
+            out: *mut NativeDecision,
+        ) -> bool {
+            let s = &mut *raw.cast::<$session>();
+            let Ok(e) = s.engine() else {
+                return false;
+            };
+            *out = e.engine.native_decision();
+            true
+        }
+    };
     ($prefix:literal, $engine:ty) => {
         use exact_scene::NativeDecision;
 
@@ -136,24 +135,15 @@ macro_rules! native_entries {
             }
         }
 
-        /// # Safety
-        /// Session is live; output is writable for one typed decision.
-        #[export_name = concat!($prefix, "native_decision")]
-        pub unsafe extern "C" fn exact_session_native_decision(
-            raw: *mut c_void,
-            out: *mut NativeDecision,
-        ) -> bool {
-            let s = &mut *raw.cast::<$crate::captured_session::Session<$engine>>();
-            match s.engine() {
-                Ok(e) => {
-                    *out = e.engine.native_decision();
-                    true
-                }
-                Err(_) => false,
-            }
-        }
+        $crate::native_entries!(@decision $crate::captured_session::Session<$engine>,
+            export_name = concat!($prefix, "native_decision")
+        );
     };
 }
+
+native_entries!(@decision Session,
+    cfg_attr(any(not(feature = "captured-archive"), exact_apple_canvas), no_mangle)
+);
 
 /// A one-based document id authorizes the shown frame's initial local load. Zero cancels.
 /// # Safety

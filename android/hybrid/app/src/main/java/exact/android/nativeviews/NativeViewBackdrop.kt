@@ -190,7 +190,7 @@ internal fun resolveNativeBackdropPlan(
         }
         ancMatrices[i] = m.copy()
         if (p.isScrollable) {
-            m.preTranslate(-p.scrollX, -p.scrollY)
+            m.preTranslate(-p.scrollX, -scene.shownScrollY(p))
         }
     }
     val selfCol = scene.columnOf(node.id)
@@ -453,7 +453,7 @@ internal fun resolveNativeBackdropPlan(
             if (mAnc != null && anc.children.size > 1) {
                 val pathChildId = if (i == 0) node.id else chain[i - 1]
                 val childBase = mAnc.copy()
-                if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -anc.scrollY)
+                if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -scene.shownScrollY(anc))
                 scanSiblingsAt(
                     parentKey = anc.id,
                     siblings = anc.children,
@@ -496,7 +496,7 @@ internal fun resolveNativeBackdropPlan(
             if (anc.children.size <= 1) continue
             val pathChildId = if (i == 0) node.id else chain[i - 1]
             val childBase = ancMat.copy()
-            if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -anc.scrollY)
+            if (anc.isScrollable) childBase.preTranslate(-anc.scrollX, -scene.shownScrollY(anc))
             val cuts = finalCutouts ?: ArrayList<NativeViewProjection.BackdropLayer>(2)
             val canvasExcl = canvasPunchExclusions ?: ArrayList<NativeViewProjection.BackdropLayer>(2)
             val beforeCuts = cuts.size
@@ -858,7 +858,7 @@ private fun collectSubtreeBackdropShapes(
             }
         }
         if (canDescend) {
-            if (n.isScrollable) mBox.preTranslate(-n.scrollX, -n.scrollY)
+            if (n.isScrollable) mBox.preTranslate(-n.scrollX, -scene.shownScrollY(n))
             for (cid in n.children) {
                 collectSubtreeBackdropShapes(
                     scene = scene,

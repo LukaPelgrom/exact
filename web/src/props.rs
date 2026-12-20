@@ -1,4 +1,5 @@
 //! Static and live attribute rows share their element scope and value printer.
+use crate::events::Template;
 use crate::expr::{lower, Scope};
 use crate::plan::Plan;
 use exact_kernel_style::{PropId, PropValue};
@@ -787,9 +788,10 @@ fn expression(
                 return Ok(format!("href:{}", crate::resource::quote(&raw)));
             };
             let mut attrs = format!("href:{}", crate::resource::quote(&href));
-            if raw != href && routes::external(plan, &href) {
-                attrs.push_str(",'data-exact-local':1");
-            }
+            attrs.push_if(
+                raw != href && routes::external(plan, &href),
+                ",'data-exact-local':1",
+            );
             return Ok(attrs);
         }
         plan.facts.route_href.set(true);
@@ -1225,14 +1227,9 @@ pub(crate) fn viewport_meta(plan: &Plan, fragment: bool) -> Result<String, (usiz
         }
         let mut selected = None;
         for (site, node) in plan.nodes.iter().enumerate() {
-            for binding in node
-                .bindings
-                .iter()
-                .map(|id| plan.binding(id))
-                .filter(|binding| {
-                    binding.kind == exact_plan::BindingKind::Prop && binding.id == prop as u16
-                })
-            {
+            for binding in crate::plan::bindings(plan, &node).filter(|binding| {
+                binding.kind == exact_plan::BindingKind::Prop && binding.id == prop as u16
+            }) {
                 if prop == PropId::InteractiveWidget && (fragment || root != Some(site)) {
                     return Err((
                         site,

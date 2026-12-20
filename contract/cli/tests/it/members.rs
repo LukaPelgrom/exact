@@ -311,9 +311,8 @@ fn fmt_uses_writes_no_use_back_to_the_file_that_lists_a_members_file() {
 
 #[test]
 fn an_initializer_sees_another_files_members_as_it_sees_its_own() {
-    // A state's initializer sees props, injects and the states before it,
-    // not actions: a call there of a name only another file's `fn` and a
-    // members file's action declare is the `fn`'s, which needs its `use`.
+    // The action in the members file cannot supply an initializer's call.
+    // The function still needs its own `use`.
     let app = App::new("initializer");
     app.write(
         "math.contract",
@@ -324,6 +323,31 @@ fn an_initializer_sees_another_files_members_as_it_sees_its_own() {
         "use one from \"./math.contract\"\ncomponent App\n  state n = helper(one())\n  members \"./more.contract\"\n  view\n    text `${n}`\n",
     );
     assert_eq!(error.id, "contract-use-missing", "{error}");
+}
+
+#[test]
+fn a_state_initializer_finds_later_members_before_another_files_data() {
+    let app = App::new("initializer-data");
+    app.write("value.txt", "unrelated");
+    app.write(
+        "math.contract",
+        "data base: string from \"./value.txt\"\ndata step: string from \"./value.txt\"\nfn one() -> number = 1\n",
+    );
+    app.write("more.contract", "members App\n  state step = base + 1\n");
+    let root = app.write(
+        "app.contract",
+        r#"use one from "./math.contract"
+component App:
+  state total = base + step
+  members "./more.contract"
+  state base = one()
+  view:
+    text total.toString()
+"#,
+    );
+    let plan = contract::compile_path(&root).unwrap();
+    let slots: Vec<_> = plan.slots.iter().map(|s| plan.str(s.name)).collect();
+    assert_eq!(slots, ["base", "step", "total"]);
 }
 
 #[test]

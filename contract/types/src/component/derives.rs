@@ -3,7 +3,6 @@
 use super::first_free;
 use crate::{infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types};
 use contract_syntax::{Component, Expr, Span, TemplatePart};
-use std::collections::HashMap;
 
 pub(super) struct Dependencies {
     reads: Vec<Vec<usize>>,
@@ -13,61 +12,11 @@ pub(super) struct Dependencies {
 
 impl Dependencies {
     pub(super) fn new(c: &Component) -> Self {
-        if c.derives.is_empty() {
-            return Self {
-                reads: Vec::new(),
-                order: Vec::new(),
-                cyclic: Vec::new(),
-            };
-        }
-        let index: HashMap<_, _> = c
-            .derives
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (d.name.as_str(), i))
-            .collect();
-        let reads: Vec<Vec<usize>> = c
-            .derives
-            .iter()
-            .map(|d| {
-                let mut out = Vec::new();
-                first_free(&d.expr, &|_| false, &mut |name| {
-                    if let Some(&i) = index.get(name) {
-                        out.push(i);
-                    }
-                    false
-                });
-                out
-            })
-            .collect();
-        let n = reads.len();
-        let (mut seen, mut order) = (vec![false; n], Vec::new());
-        for i in 0..n {
-            visit(i, &reads, &mut seen, &mut order);
-        }
-        // Reverse traversal groups strongly connected components. Only their
-        // members depend on themselves; a reader of a cycle does not.
-        let mut reverse = vec![Vec::new(); n];
-        for (i, deps) in reads.iter().enumerate() {
-            for &d in deps {
-                reverse[d].push(i);
-            }
-        }
-        seen.fill(false);
-        let mut cyclic = vec![false; n];
-        for &i in order.iter().rev() {
-            let mut group = Vec::new();
-            visit(i, &reverse, &mut seen, &mut group);
-            if group.len() > 1 || reads[i].contains(&i) {
-                for d in group {
-                    cyclic[d] = true;
-                }
-            }
-        }
+        let graph = contract_syntax::BindingDependencies::new(&c.derives);
         Self {
-            reads,
-            order,
-            cyclic,
+            cyclic: graph.cyclic(),
+            reads: graph.reads,
+            order: graph.order,
         }
     }
 
@@ -166,25 +115,6 @@ impl Dependencies {
                     }
                 }
             }
-        }
-    }
-}
-
-fn visit(start: usize, reads: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
-    if std::mem::replace(&mut seen[start], true) {
-        return;
-    }
-    let mut stack = vec![(start, 0usize)];
-    while let Some((node, next)) = stack.last_mut() {
-        if let Some(&dep) = reads[*node].get(*next) {
-            *next += 1;
-            if !std::mem::replace(&mut seen[dep], true) {
-                stack.push((dep, 0));
-            }
-        } else {
-            let node = *node;
-            stack.pop();
-            order.push(node);
         }
     }
 }

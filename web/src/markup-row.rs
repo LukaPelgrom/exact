@@ -420,8 +420,7 @@ fn inspect(
     if !node.handlers.is_empty() {
         return Err("row has a handler; attach the handler outside the Markdown loop".into());
     }
-    for id in node.bindings.iter() {
-        let binding = plan.binding(id);
+    for binding in crate::plan::bindings(plan, &node) {
         if source_binding(true, &binding)
             || crate::expr::constant(plan, binding.expr, &Scope::default()).is_some()
         {

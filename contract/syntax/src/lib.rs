@@ -26,6 +26,7 @@ mod clock;
 mod colours;
 pub mod cst;
 mod cst_build;
+mod dependencies;
 pub mod fmt;
 pub mod fmt_slate;
 pub mod grammar_table;
@@ -59,6 +60,7 @@ pub use cst::{
     lex_cst, measure_edit_geometry, parse_cst, CstChild, CstNode, CstToken, EditGeometryReport,
     SyntaxKind,
 };
+pub use dependencies::{first_free, BindingDependencies};
 pub use inline::{
     expand, expand_all, expand_checked, expand_mapped, expand_typed, hygiene, inline, Expanded,
     Instance, OwnedRow, Owner,

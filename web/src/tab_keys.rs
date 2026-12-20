@@ -1,4 +1,5 @@
 //! Build-time selection of the optional browser role keys (LLP 1172.011 E6).
+use crate::events::Template;
 use crate::{expr, plan::Plan, projection::props};
 use exact_kernel_style::{NodeType, PropId, RoleAxis, ROLE_KEYS};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,9 +22,7 @@ pub(crate) fn select(plan: &Plan) -> Selection {
 }
 
 pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Selection {
-    if !plan.bindings.iter().any(|b| {
-        b.kind == exact_plan::BindingKind::Prop && b.id == PropId::AccessibilityRole as u16
-    }) {
+    if !crate::plan::has_prop(plan.bindings.iter(), PropId::AccessibilityRole) {
         return Selection::default();
     }
     let mut lists = BTreeMap::new();
@@ -191,9 +190,7 @@ fn install(script: Script, fragment: bool) -> String {
         keys = crate::routes::select_template(&keys, part, selected);
     }
     out.extend(keys.lines().map(str::trim));
-    if roving {
-        out.push_str("})();");
-    }
+    out.push_if(roving, "})();");
     out
 }
 

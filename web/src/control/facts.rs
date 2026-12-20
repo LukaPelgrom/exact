@@ -10,14 +10,6 @@ use exact_plan::EventKind::{Change, Input};
 /// a keyed region, a component instance under one) and no list window is among its ancestors.
 /// What a region's subject reads is not asked.
 pub(crate) fn unconditional(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
-    let mut parent = node.parent;
-    while let Some(id) = parent {
-        let node = plan.node(id);
-        if node.arm.is_some() {
-            return false;
-        }
-        parent = node.parent;
-    }
     node.arm.is_none() && !crate::list_window::contains_node(plan, node)
 }
 

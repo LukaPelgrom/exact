@@ -1,4 +1,5 @@
 //! The document owns metadata; embedded mounts never write it (LLP 1172.011 E14).
+use crate::control_emission::pick;
 use crate::plan::Plan;
 use crate::projection::props;
 use exact_kernel_style::PropId;
@@ -91,7 +92,7 @@ pub(crate) fn helper(plan: &Plan, census: &crate::census::Census) -> String {
     let fields = plan
         .view_nodes()
         .filter(|(_, node)| node.node_type == exact_kernel_style::NodeType::Head as u8)
-        .flat_map(|(_, node)| node.bindings.iter().map(|id| plan.binding(id)))
+        .flat_map(|(_, node)| crate::plan::bindings(plan, &node))
         .filter(|b| b.kind == exact_plan::BindingKind::Prop)
         .map(|b| b.id)
         .collect::<BTreeSet<_>>();
@@ -118,11 +119,10 @@ pub(crate) fn helper(plan: &Plan, census: &crate::census::Census) -> String {
 }
 
 pub(crate) fn patch_end(plan: &Plan, census: &crate::census::Census) -> &'static str {
-    if census.fragment.is_none() && census.embed.is_none() && enabled(plan) {
-        "if(parent===r)documentHead();"
-    } else {
-        ""
-    }
+    pick(
+        census.fragment.is_none() && census.embed.is_none() && enabled(plan),
+        "if(parent===r)documentHead();",
+    )
 }
 
 pub(crate) fn simple_patch(
@@ -155,10 +155,8 @@ fn query_independent(plan: &Plan) -> bool {
             let region = plan.region(id);
             [region.subject, region.key]
         });
-        if node
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b).expr)
+        if crate::plan::bindings(plan, &node)
+            .map(|b| b.expr)
             .chain(guards)
             .any(|code| crate::url_inputs::reads(plan, code, false).is_some())
         {

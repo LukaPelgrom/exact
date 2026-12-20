@@ -1,7 +1,7 @@
 //! Collect the literal strings that can reach a background through state.
 use crate::plan::Plan;
 use exact_kernel_style::style::theme::Kind;
-use exact_plan::bytecode::{instructions, Instruction};
+use exact_plan::bytecode::Instruction;
 use exact_plan::{Opcode, StrId, TypeKind};
 use std::{collections::BTreeSet, rc::Rc};
 
@@ -49,14 +49,10 @@ fn collect(plan: &Plan, id: u32) -> Option<BTreeSet<StrId>> {
         return None;
     }
     let mut names = BTreeSet::new();
-    let init = instructions(plan.code(slot.init))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let init = crate::plan::decode(plan, slot.init).ok()?;
     prove(&init, |op| op.op == Opcode::Return, optional, &mut names)?;
     for action in &plan.actions {
-        let ops = instructions(plan.code(action.body))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
+        let ops = crate::plan::decode(plan, action.body).ok()?;
         prove(
             &ops,
             |op| op.op == Opcode::StoreSlot && op.args[0] == u64::from(id),

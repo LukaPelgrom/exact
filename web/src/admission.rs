@@ -122,12 +122,7 @@ pub(crate) fn snapshot_data(
         if !crate::regions::included(&selected, node.parent, node.arm) {
             continue;
         }
-        for binding in node
-            .bindings
-            .iter()
-            .map(|id| plan.binding(id))
-            .filter(props::dataset)
-        {
+        for binding in crate::plan::bindings(plan, &node).filter(props::dataset) {
             let scope = crate::expr::Scope::at_arm(plan, node.arm);
             let diagnostic = |why: String| {
                 let mut diagnostic = refusal(
@@ -169,11 +164,7 @@ pub(crate) fn omit_native_hatch_props(plan: &mut exact_plan::Plan) {
     }
     let mut omitted = Vec::new();
     for node in plan.nodes.iter() {
-        let hatch = node
-            .bindings
-            .iter()
-            .map(|id| plan.binding(id))
-            .find(props::hatch);
+        let hatch = crate::plan::bindings(plan, &node).find(props::hatch);
         if let Some(hatch) = hatch.filter(|h| {
             crate::plan::literal_string(plan, h.expr)
                 .is_some_and(|word| !plan.handles_hatch(word, "web"))
@@ -202,12 +193,7 @@ fn authored_hatches(
 ) {
     use crate::projection::props;
     for (site, node) in plan.view_nodes() {
-        for binding in node
-            .bindings
-            .iter()
-            .map(|id| plan.binding(id))
-            .filter(props::hatch)
-        {
+        for binding in crate::plan::bindings(plan, &node).filter(props::hatch) {
             let word = crate::plan::literal_string(plan, binding.expr);
             let (message, fix) = match word {
                 Some(word) if plan.handles_hatch(word, "web") => {
@@ -436,7 +422,7 @@ pub(crate) fn admit_static(
 ) -> Result<(), Box<Diagnostic>> {
     for (site, node) in plan.view_nodes() {
         let active = !node.handlers.is_empty()
-            || node.bindings.iter().map(|id| plan.binding(id)).any(|b| {
+            || crate::plan::bindings(plan, &node).any(|b| {
                 !crate::projection::props::inert_binding(&b)
                     && !crate::projection::props::dataset(&b)
                     && !crate::bindings::fixed_style(plan, &b)

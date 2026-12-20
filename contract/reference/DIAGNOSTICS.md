@@ -794,6 +794,21 @@ component A:
 5:32 [type-persist-type] `items` is a list of records (`Item`), which is app data: keep app data in a source (a resource your data module answers and a mutation that saves it). `persist` keeps a small setting: a number, string or bool, or an option or list of those
 ```
 
+### `type-initializer-scope`
+
+```contract
+component App:
+  state total = price + tax
+  state tax = total * 0.1
+  state price = 10
+  view:
+    text total.toString()
+```
+
+```text
+2:25 [type-initializer-scope] The initializers for `total` and `tax` depend on each other, directly or through other states. Start one from a value and write it in an action
+```
+
 ### `type-derive-cycle`
 
 ```contract

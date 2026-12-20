@@ -1,4 +1,5 @@
 //! Build-time drawing layouts derived from checked Contract surface calls.
+use crate::events::Template;
 use contract::SourceMap;
 use contract_lower::SurfaceType;
 use exact_plan::{Plan, SurfaceArgsMode, SurfacesId};
@@ -113,13 +114,9 @@ impl Writer {
 
     pub(crate) fn emit(js: &mut String, writers: &BTreeSet<Self>, arguments: &str) {
         let text = writers.contains(&Self::Text);
-        if text {
-            js.push_str("const drawEncoder = new TextEncoder();\n");
-        }
+        js.push_if(text, "const drawEncoder = new TextEncoder();\n");
         js.push_str(include_str!("drawing-pack.js"));
-        if text || writers.contains(&Self::List) {
-            js.push_str(SPAN_WRITER);
-        }
+        js.push_if(text || writers.contains(&Self::List), SPAN_WRITER);
         for writer in writers {
             js.push_str(match writer {
                 Self::Number => "",

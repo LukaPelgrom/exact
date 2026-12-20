@@ -28,7 +28,7 @@ pub fn encode(bodies: &BTreeSet<impl core::borrow::Borrow<[u8]>>) -> Result<Inde
     let mut hashed = false;
     let mut directory = Vec::new();
     let mut data = Vec::new();
-    for group in sorted.chunk_by(|a, b| a.len() == b.len()) {
+    for group in sorted.chunk_by_mut(|a, b| a.len() == b.len()) {
         let first = group[0];
         directory.push([offset(first)?, offset(&data)?]);
         if group.len() == 1 {
@@ -49,10 +49,9 @@ pub fn encode(bodies: &BTreeSet<impl core::borrow::Borrow<[u8]>>) -> Result<Inde
         if width > 16 {
             let start = data.len();
             data.extend_from_slice(&u32::MAX.to_le_bytes());
-            indexed(group, &mut data)?;
             // Both formats have an eight-byte header. Compare the actual payloads.
             let literal = (first.len() - width).saturating_add(width.saturating_mul(group.len()));
-            if data.len() - start - 8 < literal {
+            if indexed(group, &mut data, literal)? {
                 hashed = true;
                 continue;
             }
@@ -76,17 +75,54 @@ pub fn encode(bodies: &BTreeSet<impl core::borrow::Borrow<[u8]>>) -> Result<Inde
 
 // A digest selects a row. Even a colliding candidate must match every byte.
 // A row stores a template offset and the runs where it differs from that template.
-fn indexed(group: &[&[u8]], data: &mut Vec<u8>) -> Result<(), &'static str> {
-    let mut rows = Vec::with_capacity(group.len());
-    data.extend_from_slice(
-        &u32::try_from(group.len())
-            .map_err(|_| "too many linked bodies")?
-            .to_le_bytes(),
-    );
+fn indexed(group: &mut [&[u8]], data: &mut Vec<u8>, literal: usize) -> Result<bool, &'static str> {
+    let count = u32::try_from(group.len()).map_err(|_| "too many linked bodies")?;
+    data.extend_from_slice(&count.to_le_bytes());
 
+    let start = data.len();
+    let (mut rows, templates) = template_rows(group, data, usize::MAX)?;
+    // Each row also needs a four-byte offset and a 16-byte key.
+    if (data.len() - start).saturating_add(group.len().saturating_mul(4 + 16)) >= literal {
+        return Ok(false);
+    }
+    // Leading operands can separate wires with a common tail. Only literal
+    // lookup needs the group in wire order, so we can sort it in place here.
+    if templates > 1 {
+        group.sort_unstable_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
+        let end = data.len();
+        let forward = data.split_off(start);
+        match template_rows(group, data, end) {
+            Ok((candidate, _)) if data.len() - start < forward.len() => rows = candidate,
+            _ => {
+                data.truncate(start);
+                data.extend_from_slice(&forward);
+            }
+        }
+    }
+    let mut rows: Vec<_> = rows.into_iter().map(|(wire, at)| (key(wire), at)).collect();
+    rows.sort_unstable();
+    for (_, at) in &rows {
+        data.extend_from_slice(&at.to_le_bytes());
+    }
+    for (digest, _) in rows {
+        data.extend_from_slice(&digest);
+    }
+    Ok(true)
+}
+
+fn template_rows<'a>(
+    group: &[&'a [u8]],
+    data: &mut Vec<u8>,
+    end: usize,
+) -> Result<(Vec<(&'a [u8], u32)>, usize), &'static str> {
+    let mut rows = Vec::with_capacity(group.len());
+    let mut templates = 0;
     let mut template = &[][..];
     let mut base = 0u32;
     for &wire in group {
+        if data.len() >= end {
+            return Err("template rows reached the forward encoding size");
+        }
         let at = offset(data)?;
         data.extend_from_slice(&base.to_le_bytes());
         let mut i = 0;
@@ -111,19 +147,13 @@ fn indexed(group: &[&[u8]], data: &mut Vec<u8>) -> Result<(), &'static str> {
             data.truncate(at as usize);
             base = at.checked_add(4).ok_or("linked body index exceeds 4 GiB")?;
             template = wire;
+            templates += 1;
             data.extend_from_slice(&base.to_le_bytes());
             data.extend_from_slice(wire);
         }
-        rows.push((key(wire), at));
+        rows.push((wire, at));
     }
-    rows.sort_unstable();
-    for (_, at) in &rows {
-        data.extend_from_slice(&at.to_le_bytes());
-    }
-    for (digest, _) in rows {
-        data.extend_from_slice(&digest);
-    }
-    Ok(())
+    Ok((rows, templates))
 }
 
 fn put(data: &mut Vec<u8>, n: usize) {
@@ -215,55 +245,4 @@ pub fn contains<const HASHED: bool>(groups: &[[u32; 2]], data: &[u8], wire: &[u8
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_operands_keep_literals_when_templates_would_grow_the_index() {
-        let wires = [[1; 64], [2; 64], [3; 64]];
-        let set = wires.iter().map(|w| w.as_slice()).collect();
-        let Index {
-            directory,
-            data,
-            hashed,
-        } = encode(&set).unwrap();
-        assert!(!hashed);
-        assert!(
-            data.len() <= core::mem::size_of_val(&wires) + 8,
-            "{} bytes",
-            data.len()
-        );
-        for wire in &wires {
-            assert!(contains::<false>(&directory, &data, wire));
-        }
-        assert!(!contains::<false>(&directory, &data, &[4; 64]));
-    }
-
-    #[test]
-    fn colliding_keys_still_require_the_entire_wire() {
-        let mut wires = [[0; 1024]; 3];
-        wires[1][0] = 1;
-        wires[1][800] = 1;
-        wires[2][300..600].fill(2);
-        let set = wires.iter().map(|w| w.as_slice()).collect();
-        let Index {
-            directory,
-            mut data,
-            hashed,
-        } = encode(&set).unwrap();
-        assert!(hashed);
-        let start = data.len() - wires.len() * 16;
-        let mut foreign = wires[1];
-        foreign[799] ^= 1;
-        // Force one search range for every query, including the foreign wire.
-        for wire in wires.iter().chain([&foreign]) {
-            for digest in data[start..].chunks_exact_mut(16) {
-                digest.copy_from_slice(&key(wire));
-            }
-            assert_eq!(
-                contains::<true>(&directory, &data, wire),
-                set.contains(wire.as_slice())
-            );
-        }
-    }
-}
+mod tests;

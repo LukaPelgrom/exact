@@ -323,6 +323,61 @@ fn unsigned_preflight_names_the_exact_manifest_for_the_signer() {
     );
 }
 
+fn ios_repair(out: &exact_op::Envelope, parts: &[&str]) {
+    let json = serde_json::to_value(&out.findings[0]).unwrap();
+    let repair = json["expected"].as_str().unwrap_or_default();
+    for part in parts {
+        assert!(repair.contains(part), "missing {part} in {json}");
+    }
+    assert!(out.findings[0].message.contains(repair));
+    let text = exact_cli::render::envelope(out);
+    assert_eq!(text.matches(repair).count(), 1, "{text}");
+}
+
+#[test]
+fn ios_paste_refusal_distinguishes_text_from_image_attachments() {
+    let source = r#"component App:
+  state draft = ""
+  state count = 0
+  action edit(value: string):
+    draft = value
+  action pasted:
+    count = count + 1
+  action picked(files: Picked[]):
+    count = files.length
+  view:
+    column:
+      textarea value=draft input=edit paste=pasted aria-label="Note"
+"#;
+    let check = |source: &str| {
+        super::run(
+            "exact check ios --json",
+            &[("app.contract", source.as_bytes())],
+        )
+        .0
+    };
+    let out = check(source);
+    assert_eq!(out.exit_code, 1);
+    assert_eq!(
+        out.findings[0].actual.as_deref(),
+        Some("handlers.event.paste")
+    );
+    let range = out.findings[0].range.as_ref().unwrap();
+    assert_eq!(&source[range.start..range.end], "paste");
+    let picker = r#"input type="file" accept="image/*" change=picked"#;
+    ios_repair(
+        &out,
+        &["`input`", "`change`", "pasted text", "image picker", picker],
+    );
+    for handler in ["input=edit", "change=edit"] {
+        let text = source.replace("input=edit paste=pasted", handler);
+        let out = check(&format!(
+            r#"{text}      {picker} aria-label="Attach image""#
+        ));
+        assert_eq!(out.exit_code, 0, "{:?}", out.findings);
+    }
+}
+
 #[test]
 fn named_checks_report_the_missing_account_door_before_a_missing_grant() {
     let source = br#"source read(id: string) -> string:
@@ -371,24 +426,30 @@ fn apple_collection_preflight_selects_the_standalone_product() {
     let account = [("app.contract", source), ("app.json", manifest)];
     let bundled = [account[0], account[1], ("app.ibc", &b"fixture"[..])];
     let local_app = [("app.contract", local), ("app.json", unsigned)];
-    for (files, reason) in [
-        (
-            local_app.as_slice(),
-            "Ordinary Apple builds do not yet carry origin collections",
-        ),
-        (bundled.as_slice(), "loose `app.ibc`"),
-    ] {
-        let (out, _) = super::run("exact check ios", files);
-        let finding = out
-            .findings
-            .iter()
-            .find(|d| d.message.contains(reason))
-            .unwrap_or_else(|| panic!("{reason}: {:?}", out.findings));
+    let refused = |files: super::Files<'_>| {
+        let (out, _) = super::run("exact check ios --json", files);
         assert_eq!(out.verdict, Verdict::Findings);
-        let range = finding.range.as_ref().unwrap();
+        assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
+        let range = out.findings[0].range.as_ref().unwrap();
         assert_eq!(range.file, "app.contract");
         assert!(files[0].1[range.start..].starts_with(b"collection notes"));
-    }
+        out
+    };
+    let out = refused(&local_app);
+    ios_repair(
+        &out,
+        &[
+            "same id, fields and order",
+            "partition account keep-sealed",
+            "exactAccount()",
+            "oauth2-pkce",
+            "`auth` block of `app.json`",
+        ],
+    );
+    assert!(out.next.is_empty());
+    assert!(refused(&bundled).findings[0]
+        .message
+        .contains("loose `app.ibc`"));
     let (supported, _) = super::run("exact check ios", &account);
     assert_eq!(supported.verdict, Verdict::Pass, "{supported:?}");
 

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 pub(crate) fn uses_ink(plan: &Plan, site: usize) -> bool {
     let node = plan.node(NodesId(site as u32));
-    if node.bindings.iter().map(|id| plan.binding(id)).any(|row| {
+    if crate::plan::bindings(plan, &node).any(|row| {
         row.kind == BindingKind::Style && row.id == StyleId::TextColor as u16
             || row.kind == BindingKind::Prop && row.id == PropId::GroupedAction as u16
     }) {
@@ -23,9 +23,7 @@ pub(crate) fn live(
     plan: &Plan,
     runner: &exact_core_engine::DevStyleSnapshot,
 ) -> (bool, BTreeSet<NodesId>) {
-    if !plan.bindings.iter().any(|binding| {
-        binding.kind == BindingKind::Prop && binding.id == PropId::Destructive as u16
-    }) {
+    if !crate::plan::has_prop(plan.bindings.iter(), PropId::Destructive) {
         return (false, BTreeSet::new());
     }
     let fixed_route = !plan.facts.development

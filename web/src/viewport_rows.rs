@@ -6,6 +6,7 @@ use super::{
     Plan, VIEWPORT_PLACEHOLDER_REFUSAL,
 };
 use crate::control_emission::pick;
+use crate::events::Template;
 use exact_plan::TypeKind;
 use exact_plan_analysis::viewport_reads::Reads;
 
@@ -377,13 +378,11 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     let projected = projected_viewport(plan, read_fields, gated);
     let transactional_sample = projected && gated;
     let replace = crate::active::events::replace_once;
-    runtime = replace(
-        &runtime,
+    runtime.patch(
         "resources:resources.map(r=>({...r}))",
         "resources:resources.map(r=>({...r,...(r.platform?{platform:{...r.platform}}:{})}))",
     )?;
-    runtime = replace(
-        &runtime,
+    runtime.patch(
         "if(hidden)return 'OwnerGone';if(entry.status!==",
         "if(entry.platform)return platformDeliver(entry,reply);if(hidden)return 'OwnerGone';if(entry.status!==",
     )?;
@@ -392,10 +391,9 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     if let Some(slot) = crate::texts::clock_slot(plan) {
         gates.push_str(&format!("s{slot}=$textsReady;"));
     }
-    runtime = replace(&runtime, "function gates(){", &gates)?;
+    runtime.patch("function gates(){", &gates)?;
     if keyed(plan) {
-        runtime = replace(
-            &runtime,
+        runtime.patch(
             "do{changed=false;",
             "do{changed=false;for(const i of platformRows){const row=resources[i],before=row.enabled;platformGate(row,forced.has(i));if(row.enabled!==before)changed=true;}",
         )?;
@@ -403,25 +401,19 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     let lists = crate::viewport_list::enabled(plan);
     if lists || transactional_sample {
         let mut save = String::from("const saved=snapshot();");
-        if lists {
-            save.push_str("viewportBegin();");
-        }
-        if transactional_sample {
-            save.push_str("const savedProjection=platformNeedsProjection;");
-        }
-        runtime = replace(&runtime, "const saved=snapshot();", &save)?;
+        save.push_if(lists, "viewportBegin();");
+        save.push_if(
+            transactional_sample,
+            "const savedProjection=platformNeedsProjection;",
+        );
+        runtime.patch("const saved=snapshot();", &save)?;
     }
     if transactional_sample {
-        runtime = replace(
-            &runtime,
-            "commitView();",
-            "commitView();platformTurnFacts=undefined;",
+        runtime.patch("commitView();", "commitView();platformTurnFacts=undefined;")?;
+        runtime.patch(
+            "putBack(saved);forced.clear();",
+            "platformTurnFacts=undefined;platformNeedsProjection=savedProjection;putBack(saved);forced.clear();",
         )?;
-        runtime = replace(
-                &runtime,
-                "putBack(saved);forced.clear();",
-                "platformTurnFacts=undefined;platformNeedsProjection=savedProjection;putBack(saved);forced.clear();",
-            )?;
         runtime.push_str(
             "let platformNeedsProjection=false,platformSampling=false,platformTurnFacts;\n",
         );
@@ -489,17 +481,11 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     }
     runtime.push_str(PLATFORM_SAMPLE_START);
     if projected {
-        if plan.facts.development {
-            runtime.push_str(PLATFORM_SAMPLE_COUNT);
-        }
+        runtime.push_if(plan.facts.development, PLATFORM_SAMPLE_COUNT);
         runtime.push_str("const facts=platformMeasure();if(!first&&equal(facts,platformFacts)");
-        if gated {
-            runtime.push_str("&&!platformNeedsProjection");
-        }
+        runtime.push_if(gated, "&&!platformNeedsProjection");
         runtime.push_str(")return;platformFacts=facts;");
-        if gated {
-            runtime.push_str("platformNeedsProjection=false;");
-        }
+        runtime.push_if(gated, "platformNeedsProjection=false;");
     }
     runtime.push_str(if scalar_resize {
         PLATFORM_SAMPLE_SINGLE
@@ -508,9 +494,7 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
     });
     // A shared carrier publishes a new value only when that row's key changes.
     // Replaying equal comparisons would dirty the row on a sibling's turn.
-    if !projected && !gated {
-        runtime.push_str("platformLatest.set(index,value);");
-    }
+    runtime.push_if(!projected && !gated, "platformLatest.set(index,value);");
     runtime.push_str("if(first||row.platform.key(value)!==");
     if gated {
         runtime.push_str("(row.platform.gateFrom===platformLatest.get(index)?row.platform.gateKey:platformAttempted.get(index))");
@@ -518,15 +502,11 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
         runtime.push_str("platformAttempted.get(index)");
     }
     runtime.push_str(")values.push([index,value]);}if(first||values.length)");
-    if projected && gated {
-        runtime.push_str("{platformSampling=true;try{");
-    }
+    runtime.push_if(projected && gated, "{platformSampling=true;try{");
     runtime.push_str(
         "complete(platformCapability,{first,kind:'Platform',sequence:++platformSequence,values});",
     );
-    if projected && gated {
-        runtime.push_str("}finally{platformSampling=false;}}");
-    }
+    runtime.push_if(projected && gated, "}finally{platformSampling=false;}}");
     runtime.push_str("}\n");
     if topology.is_empty() {
         runtime.push_str(PLATFORM_CHANGED);
@@ -537,16 +517,15 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
         runtime.push_str("}platformSample();});}\n");
     }
     runtime.push_str("r._viewportReveal?.();");
-    if resize {
-        runtime.push_str("addEventListener('resize',platformChanged);");
-    }
+    runtime.push_if(resize, "addEventListener('resize',platformChanged);");
     if let Some(pointer) = &pointer {
         runtime.push_str(pointer);
     }
     topology.install(&mut runtime, "platformTopologyChanged");
-    if !topology.is_empty() {
-        runtime.push_str("function platformTopologyChanged(){platformChanged();}");
-    }
+    runtime.push_if(
+        !topology.is_empty(),
+        "function platformTopologyChanged(){platformChanged();}",
+    );
     let wall_events = crate::wall_time::events(plan);
     if let Some(events) = &wall_events {
         runtime.push_str(events);
@@ -556,35 +535,27 @@ pub(super) fn platform_wire(plan: &Plan, mut runtime: String) -> Checked<String>
         runtime.push_str("const pageEvents=['focus','blur','visibilitychange','online','offline'],pageChanged=()=>platformSample();for(const e of pageEvents)(e==='visibilitychange'?document:window).addEventListener(e,pageChanged);");
     }
     runtime.push_str(PLATFORM_RETIRE);
-    if page {
-        runtime.push_str("for(const e of pageEvents)(e==='visibilitychange'?document:window).removeEventListener(e,pageChanged);");
-    }
-    if wall_events.is_some() {
-        runtime.push_str("wallStop();");
-    }
-    if plan.facts.development {
-        runtime.push_str("hostRetireStyles?.();");
-    }
-    if resize {
-        runtime.push_str("removeEventListener('resize',platformChanged);");
-    }
-    if pointer.is_some() {
-        runtime.push_str("for(const [,list]of platformPointer)list.removeEventListener('change',platformChanged);");
-    }
+    runtime.push_if(page, "for(const e of pageEvents)(e==='visibilitychange'?document:window).removeEventListener(e,pageChanged);");
+    runtime.push_if(wall_events.is_some(), "wallStop();");
+    runtime.push_if(plan.facts.development, "hostRetireStyles?.();");
+    runtime.push_if(resize, "removeEventListener('resize',platformChanged);");
+    runtime.push_if(
+        pointer.is_some(),
+        "for(const [,list]of platformPointer)list.removeEventListener('change',platformChanged);",
+    );
     topology.close(&mut runtime, "platformTopologyChanged");
     runtime.push_str(PLATFORM_REMOVE);
-    if !super::read_only(plan) {
-        runtime.push_str("if(wake!==null)clearTimeout(wake);wake=null;");
-    }
+    runtime.push_if(
+        !super::read_only(plan),
+        "if(wake!==null)clearTimeout(wake);wake=null;",
+    );
     runtime.push_str(if plan.facts.development {
         "for(const entry of book.values())if(entry.status==='Pending'){entry.status='OwnerGone';entry.controller.abort();}}"
     } else {
         "for(const entry of book.values())if(entry.status==='Pending'){book.delete(entry.capability);entry.controller.abort();}}"
     });
     runtime.push_str(PLATFORM_LIFETIME);
-    if !topology.is_empty() {
-        runtime.push_str("true");
-    }
+    runtime.push_if(!topology.is_empty(), "true");
     runtime.push_str(PLATFORM_LIFETIME_END);
     // Rebuilding here would retire the mounted owners before the blur rollback restores its rows.
     if plan.facts.route_blur.get() {
@@ -702,7 +673,7 @@ fn platform_helpers(
             },
         ),
     ] {
-        source = crate::active::events::replace_once(&source, anchor, hook)?;
+        source.patch(anchor, hook)?;
     }
     Ok(source)
 }

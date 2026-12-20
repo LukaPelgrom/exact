@@ -537,6 +537,29 @@ fn a_local_binding_does_not_propagate_an_unrelated_derive_refusal() {
 }
 
 #[test]
+fn a_state_initializer_cycle_spares_its_readers_and_independent_states() {
+    let file = contract_syntax::parse(
+        "component App
+  state copy = later
+  state later = 8
+  state reader = a
+  state a = b
+  state b = a + later
+  view
+    text \"ok\"
+",
+    )
+    .unwrap();
+    let errors = crate::check_all(&file, false, |_| false, None)
+        .err()
+        .unwrap();
+    let [error] = errors.as_slice() else {
+        panic!("expected one cycle, got {errors:?}");
+    };
+    assert_eq!((error.id, error.span.line), ("type-initializer-scope", 5));
+}
+
+#[test]
 fn incomplete_derive_cycles_are_reported_only_for_their_members() {
     for (declarations, mut expected) in [
         (

@@ -16,9 +16,7 @@ pub(crate) fn read(manifest: &serde_json::Value, plan: &Plan) -> Result<Option<P
         return Ok(None);
     };
     let policy: Policy = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    let uses = plan.view_bindings().any(|b| {
-        b.kind == exact_plan::BindingKind::Prop && b.id == PropId::AccessibilityKeyShortcuts as u16
-    });
+    let uses = crate::plan::has_prop(plan.view_bindings(), PropId::AccessibilityKeyShortcuts);
     Ok(uses.then_some(policy))
 }
 

@@ -287,11 +287,7 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
         return None;
     }
     let node = plan.node(NodesId(site as u32));
-    let src_binding = node
-        .bindings
-        .iter()
-        .map(|id| plan.binding(id))
-        .find(|b| b.kind == BindingKind::Prop && b.id == PropId::ImageSource as u16)?;
+    let src_binding = crate::plan::first_prop(plan, &node, PropId::ImageSource)?;
     let Ok(crate::lowering::Body {
         value: crate::lowering::Expr::Text(source),
         ..
@@ -311,8 +307,7 @@ pub(crate) fn resolve(plan: &Plan, site: usize, tag: &str) -> Option<ImgPolicy> 
 
     let (mut has_w, mut has_h, mut has_w_bound, mut has_h_bound, mut has_ratio) =
         (false, false, false, false, false);
-    for id in node.bindings.iter() {
-        let b = plan.binding(id);
+    for b in crate::plan::bindings(plan, &node) {
         if b.kind != BindingKind::Style {
             continue;
         }

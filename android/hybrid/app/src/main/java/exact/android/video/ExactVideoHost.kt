@@ -1140,7 +1140,7 @@ internal class ExactVideoHost(
                 canvas.clipRect(0f, 0f, wPx, hPx)
                 canvas.translate(
                     -(container.scrollX * density).roundToInt().toFloat(),
-                    -(container.scrollY * density).roundToInt().toFloat(),
+                    -(scene.shownScrollY(container) * density).roundToInt().toFloat(),
                 )
             } else if (container.clipEnabled) {
                 canvas.clipRect(

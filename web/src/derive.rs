@@ -1,4 +1,5 @@
 //! The declared dependency graph is emitted data, not discovered by executing a derive.
+use crate::events::Template;
 use crate::{expr::Scope, plan::Plan, resource::slots};
 use exact_plan::bytecode::{
     instructions, page_derive, page_projection, Instruction, PageProjection,
@@ -374,9 +375,7 @@ fn define(plan: &Plan, root: u32) -> Result<(), String> {
         };
         let comma = if params.is_empty() { "" } else { "," };
         let mut definition = format!("function d{id}(k{comma}{params}){{");
-        if joined {
-            definition.push_str("const v=items[0];");
-        }
+        definition.push_if(joined, "const v=items[0];");
         if trivial_tx {
             definition.push_str(&format!("return {raw_body};"));
         } else {

@@ -1,4 +1,6 @@
 //! Deadlines use the runner's gate/key transition (LLP 1172.011 E10).
+use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{expr::Scope, plan::Plan, resource};
 use exact_plan::{Opcode, Stdlib};
 
@@ -29,7 +31,7 @@ pub(crate) fn requirement(plan: &Plan, snapshot: bool) -> Option<&'static str> {
     })
 }
 
-fn reads(plan: &Plan, body: exact_plan::Code) -> bool {
+pub(crate) fn reads(plan: &Plan, body: exact_plan::Code) -> bool {
     crate::active::walk(plan, vec![body])
         .iter()
         .any(|op| op.op == Opcode::Call && op.args[0] == Stdlib::PerformanceNow as u64)
@@ -118,10 +120,8 @@ pub(crate) fn wire(
             crate::window_mode::argument(plan),
             if timer_clock && t.frame {
                 "const $clockAt=frameNow-$clockOrigin;"
-            } else if timer_clock {
-                "const $clockAt=c.now()-$clockOrigin;"
             } else {
-                ""
+                pick(timer_clock, "const $clockAt=c.now()-$clockOrigin;")
             },
             crate::expr::lower(plan, body, &scope)?
         ));
@@ -183,13 +183,10 @@ pub(crate) fn wire(
     } else {
         include_str!("clock.js").into()
     };
-    if computed {
-        helper.push_str(include_str!("clock-delay.js"));
-    }
+    helper.push_if(computed, include_str!("clock-delay.js"));
     if frames {
-        let replace = crate::active::events::replace_once;
-        helper = replace(&helper, "t.k=k;", "if(t.frame)t.epoch++;t.k=k;")?;
-        helper = replace(&helper, "const t=T.reduce", "syncFrames();const t=T.reduce")?;
+        helper.patch("t.k=k;", "if(t.frame)t.epoch++;t.k=k;")?;
+        helper.patch("const t=T.reduce", "syncFrames();const t=T.reduce")?;
         helper.push_str(include_str!("clock-frame.js"));
     }
     let origin = if reads_clock {
@@ -222,7 +219,7 @@ fn elapsed_runtime(plan: &Plan, mut runtime: String) -> Result<String, String> {
     let action = action_clock(plan);
     const ENTRY: &str = "/*clock.entry*/";
     if action {
-        runtime = crate::active::events::replace_once(&runtime, ENTRY, "$turnElapsed=undefined;")?;
+        runtime.patch(ENTRY, "$turnElapsed=undefined;")?;
         runtime.push_str(
             "let $turnElapsed;function actionElapsed(){return $turnElapsed??=sessionElapsed();}\n",
         );

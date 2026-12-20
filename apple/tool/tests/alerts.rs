@@ -404,9 +404,9 @@ extension DialogHost {
 var reportedStacks: [[UInt32]] = []
 var queuedDialogCommands: [(UInt32, Bool)] = []
 #if DIALOG_COMMANDS
-func takeDialogCommands(_ s: UnsafeMutableRawPointer, _ ack: UnsafePointer<ExactSceneAcknowledgement>, _ ctx: UnsafeMutableRawPointer?, _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, Bool) -> Void) -> Bool {
+func takeDialogCommands(_ s: UnsafeMutableRawPointer, _ ack: UnsafePointer<ExactSceneAcknowledgement>, _ ctx: UnsafeMutableRawPointer?, _ recv: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UInt32) -> Void) -> Bool {
     let pending = queuedDialogCommands; queuedDialogCommands.removeAll()
-    for (node, opens) in pending { recv(ctx, node, opens) }
+    for (node, opens) in pending { recv(ctx, node, opens ? 1 : 2, 0, 0, 0) }
     return true
 }
 func publishDialogStack(_ s: UnsafeMutableRawPointer, _ ptr: UnsafePointer<UInt32>?, _ count: Int) {

@@ -601,6 +601,7 @@ fn prepare_inner(
     plan.facts.development = options.development;
     census.app_id = manifest["app"]["id"].as_str().map(str::to_owned);
     plan.facts.app_id = census.app_id.clone();
+    output::check_declared_paths(&plan, manifest)?;
     routes::codec::read_options(&mut plan, manifest)
         .map_err(|why| refusal(INPUT, why, "Check web route options in app.json"))?;
     census.read_settings(manifest, &plan)?;

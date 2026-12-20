@@ -6,6 +6,7 @@
 //! and fresh `getAttribute` / `firstChild` / `textContent` reads, and preserving `node.dataset.k`.
 use crate::active::events;
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::resource::range_rows::{PRESS, WRITE_KEY};
 
 /// Wire single-pass settled cold activation (`coldPatch`), lazy `_door` allocation,
@@ -58,7 +59,7 @@ pub(crate) fn wire_cold_patch(
         // Keep a distinct callable per element without a closure environment.
         // Controls and retirement have their own checks at this site.
         if out.contains(PRESS) {
-            out = events::replace_once(&out, PRESS, "node._door=pressDoor.bind(node);")?;
+            out.patch(PRESS, "node._door=pressDoor.bind(node);")?;
             out.insert_str(0, "function pressDoor(e){return r.contains(this)&&this._press?this._press(e):'Dropped'}");
         }
         (
@@ -99,12 +100,12 @@ pub(crate) fn wire_cold_patch(
         let preamble_to = format!(
             "let coldPatch=false;function patch(parent,rows){{if(parent._rows===rows)return;parent._rows=rows;let coldKids=null,coldHeads=null,coldIdx=0;if(coldPatch){{const k=parent===r?Array.from(parent.children).filter(n=>n.localName!=='script'):{children};{head_filter}if(k.length===live.length){{coldKids=k;rows=live;}}}}let old,cursor{ordered},empty=false;if(!coldKids){{empty=!parent.firstElementChild;if(!empty{direct}){{old=new Map();for(const n of parent.children){{const k=n._k??n.dataset.k;old.set(old.has(k)?Symbol():k,n);}}{dead_before_place}}}}}"
         );
-        out = events::replace_once(&out, graph_preamble, &preamble_to)?;
+        out.patch(graph_preamble, &preamble_to)?;
     } else {
         let preamble_to = format!(
             "let coldPatch=false;function patch(parent,rows){{let coldKids=null,coldHeads=null,coldIdx=0;if(coldPatch){{const k=parent===r?Array.from(parent.children).filter(n=>n.localName!=='script'):{children};{head_filter}if(k.length===live.length){{coldKids=k;rows=live;}}}}let old,cursor,empty=false;if(!coldKids){{empty=!parent.firstElementChild;if(!empty){{old=new Map(Array.from(parent.children,n=>[n._k??n.dataset.k,n]));{dead_before_place}}}}}"
         );
-        out = events::replace_once(&out, plain_preamble, &preamble_to)?;
+        out.patch(plain_preamble, &preamble_to)?;
     }
 
     // 2. Single row loop: positional cold path vs empty-parent / keyed live path, keeping ONE
@@ -133,15 +134,11 @@ pub(crate) fn wire_cold_patch(
         String::new()
     };
     // The SVG owns its published paths. They have no child rows to adopt.
-    let descend = if artwork {
-        "&&!row.attrs?.['data-symbol']"
-    } else {
-        ""
-    };
+    let descend = pick(artwork, "&&!row.attrs?.['data-symbol']");
     let loop_head_to = format!(
         "for(const row of rows){{let node,fresh;if(coldKids){{node=coldKids[coldIdx++];fresh=false;node._k=row.key;{route_keys}{mount}if(row.keep){{node._row=row;continue;}}if(row.text===undefined{descend})patch(node,row.children);if(!row.press&&!row.events&&!row.event&&!row.control{frame}){{node._row=row;continue;}}}}else{{if(empty){{node=null;fresh=true;}}else{{{lookup}if(row.keep&&node){{{placement}continue;}}{identity_check}}}if(!node){{node=document.createElement(row.tag);node._k=row.key;{key}{mount}}}}}if((row.press||row.events||row.event||row.control)&&!node._door){{"
     );
-    out = events::replace_once(&out, &format!("{loop_head_from}{mount}"), &loop_head_to)?;
+    out.patch(&format!("{loop_head_from}{mount}"), &loop_head_to)?;
 
     // 3. Guard attr/text/children diffing with `if(!coldKids){...}`, replace `Object.entries`
     // with zero-alloc `for..in`, skip `getAttribute` on fresh nodes, and skip `firstChild` /
@@ -157,21 +154,18 @@ pub(crate) fn wire_cold_patch(
         .ok_or("coldPatch: missing children patch")?;
     out.insert(children_pos, '}');
     out.insert_str(attrs_pos, "if(!coldKids){");
-    out = events::replace_once(
-        &out,
+    out.patch(
         attrs_anchor,
         "for(const name in row.attrs){const value=row.attrs[name];",
     )?;
-    out = events::replace_once(
-        &out,
+    out.patch(
         "if(node.getAttribute(name)!==String(value))node.setAttribute(name,value);",
         "if(fresh||node.getAttribute(name)!==String(value))node.setAttribute(name,value);",
     )?;
     // Specialize fresh text node write when `bindings::dom` installed `node._text` fast path.
     let text_graph = "if(row.text!==undefined){const value=String(row.text);node._text??=node.firstChild;if(node._text){if(node._text.data!==value)node._text.data=value;}else if(node.textContent!==value){node.textContent=value;node._text=node.firstChild;}}";
     if out.contains(text_graph) {
-        out = events::replace_once(
-            &out,
+        out.patch(
             text_graph,
             "if(row.text!==undefined){const value=String(row.text);if(fresh)node.textContent=value;else{node._text??=node.firstChild;if(node._text){if(node._text.data!==value)node._text.data=value;}else if(node.textContent!==value){node.textContent=value;node._text=node.firstChild;}}}",
         )?;

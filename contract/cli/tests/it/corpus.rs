@@ -265,11 +265,32 @@ fn state_initializers_keep_earlier_bindings_after_local_shadowing() {
 }
 
 #[test]
-fn state_initializers_refuse_later_names_and_leaked_locals() {
+fn a_state_initializer_reads_a_state_declared_after_it() {
+    let src = r#"component App
+  state total = base + step
+  state label = `${total} of ${base}`
+  state base = 10
+  state step = match some(base) { case some(total) => total / 5, case none => 0 }
+  view
+    text label testId="values"
+"#;
+    let r = Runner::boot(
+        contract::compile(src).unwrap(),
+        Schedule,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text_of(&r, "values").as_deref(), Some("12 of 10"));
+}
+
+#[test]
+fn state_initializers_refuse_cycles_duplicate_names_and_leaked_locals() {
     for (declarations, id, line) in [
-        // LLP 1088 D4: a later state is named as one.
+        // LLP 1088 D4: states that read each other are refused at the first.
         (
-            "  state next = later\n  state later = 1\n",
+            "  state next = later\n  state later = next + 1\n",
             "type-initializer-scope",
             2,
         ),

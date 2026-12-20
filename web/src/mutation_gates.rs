@@ -1,5 +1,6 @@
 //! Which turns need a guard: reachable arithmetic, and resource gates that can feed themselves.
 use super::*;
+use crate::events::Template;
 
 // Only reachable arithmetic can make a finite input non-finite.
 pub(crate) fn guarded(plan: &Plan, root: Option<exact_plan::Code>) -> bool {
@@ -133,8 +134,7 @@ pub(crate) fn guard_gates(plan: &Plan, runtime: String, keyed: bool) -> Checked<
     };
     let mut runtime = crate::active::events::replace_once(&runtime, head_from, head_to)?;
     if keyed && !plan.resource_pages.is_empty() {
-        runtime = crate::active::events::replace_once(
-            &runtime,
+        runtime.patch(
             "r.entries||r.platform",
             "r.entries||r.platform||r.pageLimit||r.inputs",
         )?;

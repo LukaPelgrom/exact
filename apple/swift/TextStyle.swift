@@ -52,7 +52,7 @@ extension SessionView {
       applyAlignment(label, id)
       applyTypography(label, id, text: content)
     #else
-      if let text, label.text != text { label.text = text }
+      if let text, label.text?.utf8.elementsEqual(text.utf8) != true { label.text = text }
       applyAlignment(label, id)
     #endif
   }

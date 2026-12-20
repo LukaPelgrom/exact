@@ -2,6 +2,7 @@
 //! and the omitted-style and member-target hooks it places in that template.
 use super::*;
 use crate::control_emission::pick;
+use crate::events::Template;
 use std::fmt::Write;
 const MEMBER_TARGET: &str = "hostTargets[0][e.resource]";
 pub(super) fn mutation_sends(plan: &Plan) -> Checked<(bool, bool)> {
@@ -80,9 +81,7 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         (stamp,
          "      const entry=hostSites[n.dataset.site],selection=n.dataset.selection?JSON.parse(n.dataset.selection)[property]:undefined;\n")
     };
-    if window {
-        stamp.push_str("  const stamp=rows===hostStamp?.rows&&tuple===hostStamp.mode?hostStamp:{rows,mode:tuple};\n");
-    }
+    stamp.push_if(window, "  const stamp=rows===hostStamp?.rows&&tuple===hostStamp.mode?hostStamp:{rows,mode:tuple};\n");
     let revision =
         format!("  if(stamp!==hostStamp){{hostStamp=stamp;hostAdvance();}}\n{finish}}};\n");
     let mut runtime = String::with_capacity(32 * 1024);
@@ -124,13 +123,12 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         components,
     ));
     runtime.push_str(&host_reply(include_str!("host-dev-end.js"), reply_cause)?);
-    if census.session_selection {
-        runtime.push_str(include_str!("host-dev-selection.js"));
-    }
+    runtime.push_if(
+        census.session_selection,
+        include_str!("host-dev-selection.js"),
+    );
     if modes {
-        if leaves {
-            runtime.push_str(include_str!("host-mode-leaves.js"));
-        }
+        runtime.push_if(leaves, include_str!("host-mode-leaves.js"));
         runtime.push_str(include_str!("host-mode-stamp.js"));
         runtime.push_str(if leaves {
             "    const entry=before?.fields===fields&&before.below===below?before:{fields,below};\n    hostModeEntries.set(row,Object.assign(entry,{row}));\n    return entry;\n"
@@ -147,8 +145,7 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         runtime.push_str(include_str!("host-mode.js"));
     }
     if crate::resource::sources::keyed(plan) {
-        runtime = crate::active::events::replace_once(
-            &runtime,
+        runtime.patch(
             MEMBER_TARGET,
             "hostTargets[0][resources[e.resource].family??e.resource]",
         )?;
@@ -162,9 +159,10 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         .is_some_and(|paint| paint.install_ranges)
     {
         runtime.push_str(&callers(include_str!("host-edit-ranges.js")));
-        if census.editable_button_layout {
-            runtime.push_str(include_str!("host-edit-layout.js"));
-        }
+        runtime.push_if(
+            census.editable_button_layout,
+            include_str!("host-edit-layout.js"),
+        );
     }
     let mut compact = String::with_capacity(runtime.len());
     runtime
@@ -477,7 +475,6 @@ pub(super) fn route_turn(
     local: bool,
     data_module: bool,
 ) -> Checked<String> {
-    let hook = crate::active::events::replace_once;
     let (prepare_hook, gates) = if local {
         ("/*route.prepare*/", "")
     } else if crate::resource::sources::keyed(plan) {
@@ -488,7 +485,7 @@ pub(super) fn route_turn(
     let commit = crate::routes::commit_body(plan, true);
     let blur = plan.facts.route_blur.get();
     let paint = pick(blur, "function routePaint(){patch(r,prepared);}");
-    runtime = hook(&runtime, prepare_hook, gates)?;
+    runtime.patch(prepare_hook, gates)?;
     if blur && (!local || !plan.timers.is_empty() || crate::web_persist::has_persisted_slots(plan))
     {
         // Only the enclosing turn can release requests, timers and persisted writes.
@@ -496,8 +493,7 @@ pub(super) fn route_turn(
         let (outer, nested) = if plan.timers.is_empty() {
             ("", "")
         } else {
-            runtime = hook(
-                &runtime,
+            runtime.patch(
                 "/*clock.prepare*/",
                 "/*clock.prepare*/if(!routeBlur.field)routeBlur.timing=timing;",
             )?;
@@ -507,13 +503,11 @@ pub(super) fn route_turn(
             !local && crate::app_data::esm::enabled(plan),
             "$appPending=saved.jobs.concat($appPending);",
         );
-        runtime = hook(
-            &runtime,
+        runtime.patch(
             "/*clock.release*/",
             &format!("if(!routeBlur.field){{{outer}/*clock.release*/"),
         )?;
-        runtime = hook(
-            &runtime,
+        runtime.patch(
             "/*mode.accept*/",
             &format!("}}else{{{nested}{jobs}verdict='Accepted';}}/*mode.accept*/"),
         )?;
@@ -530,8 +524,7 @@ pub(super) fn route_turn(
         } else {
             "if(saved?.rows&&prepared!==saved.rows)patch(r,prepared=saved.rows);"
         };
-        runtime = hook(
-            &runtime,
+        runtime.patch(
             "turn.error=error;",
             &format!("{restore_rows}turn.error=error;"),
         )?;
@@ -542,8 +535,7 @@ pub(super) fn route_turn(
     if !plan.facts.embed_non_doc.get() && crate::regions::redirects(plan) {
         // The address already changed. Give it a fresh turn while the failed
         // handler still returns refusal to the queue that owns its commands.
-        runtime = hook(
-            &runtime,
+        runtime.patch(
             "turn.error=error;",
             concat!(
                 "if(traversing==='refused'){",
@@ -567,7 +559,7 @@ pub(super) fn route_turn(
             "restore(saved.slots);nav=saved.navigation;",
         ),
     ] {
-        runtime = hook(&runtime, anchor, replacement)?;
+        runtime.patch(anchor, replacement)?;
     }
     Ok(runtime)
 }

@@ -1,4 +1,5 @@
 //! Declared, opt-in web replies (LLP 1016.000 and 1264.002 D4).
+use crate::events::Template;
 use crate::{census::Census, plan::Plan};
 use base64::Engine;
 use exact_plan::{ActionsId, Code, Opcode, ResourcesId, StrId};
@@ -32,24 +33,20 @@ struct Stream {
 impl Replies {
     // Parse only after reconciliation has identified the current keyed element.
     pub fn patch(&self, mut dom: String) -> Result<String, String> {
-        use crate::active::events::replace_once;
         let anchor = "if(row.text!==undefined){";
         if self.styled {
             let create = "document.createElement(row.tag)";
-            dom = replace_once(
-                &dom,
+            dom.patch(
                 create,
                 &format!("row.tag==='textarea'&&'data-exact-editor' in row.attrs?styledEditor():{create}"),
             )?;
-            dom = replace_once(
-                &dom,
+            dom.patch(
                 anchor,
                 &format!("if(node._styled)node._styled.sync();else {anchor}"),
             )?;
         }
         if !self.sites.is_empty() {
-            dom = replace_once(
-                &dom,
+            dom.patch(
                 anchor,
                 &format!("if(row.reader)patchMarkdown(node,row);else {anchor}"),
             )?;
@@ -58,9 +55,7 @@ impl Replies {
     }
 
     pub fn style(&self, css: &mut String) {
-        if self.styled {
-            css.push_str("[data-exact-editor][contenteditable]{white-space:pre-wrap;overflow-wrap:anywhere}[data-exact-editor][contenteditable]:empty::before{content:attr(placeholder);color:GrayText;pointer-events:none}");
-        }
+        css.push_if(self.styled, "[data-exact-editor][contenteditable]{white-space:pre-wrap;overflow-wrap:anywhere}[data-exact-editor][contenteditable]:empty::before{content:attr(placeholder);color:GrayText;pointer-events:none}");
     }
 
     pub fn select_reader(&mut self, site: usize, text: Code) {
@@ -221,9 +216,7 @@ pub fn emit(plan: &Plan, census: &mut Census, js: &mut String) {
     }
     if replies.editor || !replies.sites.is_empty() {
         let module: &[u8] = if replies.editor {
-            if replies.styled {
-                js.push_str(include_str!("styled_editor.js"));
-            }
+            js.push_if(replies.styled, include_str!("styled_editor.js"));
             js.push_str(include_str!("editor.js"));
             include_bytes!(concat!(env!("OUT_DIR"), "/editor.wasm"))
         } else {

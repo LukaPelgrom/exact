@@ -70,8 +70,7 @@ pub(super) fn classify(
             || crate::active::events::form(plan, node)
             || plan.facts.drawings.admits(plan, node)
             || plan.facts.worlds.admits(plan, node)
-            || node.bindings.iter().any(|b| {
-                let b = plan.binding(b);
+            || crate::plan::bindings(plan, node).any(|b| {
                 b.kind == BindingKind::Prop
                     && (b.id == PropId::Autofocus as u16 || b.id == PropId::Mode as u16)
             })
@@ -256,10 +255,8 @@ pub(super) fn parts(
     Ok(LazyParts {
         recycle_selection: if mixed_recycle {
             "recycle:row.windowRecycle,pool:[],"
-        } else if selection.recycle {
-            "pool:[],"
         } else {
-            ""
+            pick(selection.recycle, "pool:[],")
         },
         close_scopes,
         discover_open: discover("if(!(rows._same&&before._same===rows._same)){"),

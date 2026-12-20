@@ -51,7 +51,7 @@ pub unsafe extern "C" fn exact_links_list_seek(raw: *mut c_void) {
 }
 
 #[cfg(not(exact_apple_canvas))]
-fn create<E: Engine>(engine: Result<E, String>, open: bool) -> *mut c_void {
+fn create<E: Engine>(_: u64, engine: Result<E, String>, open: bool) -> *mut c_void {
     let session = engine
         .and_then(|engine| Session::prepare(engine, open))
         .unwrap_or_else(Session::failed);
@@ -310,41 +310,6 @@ pub fn live_alert_target(engine: &exact_apple_session::CoreEngine, target: Targe
     engine.live_alert_target(target)
 }
 
-#[cfg(not(exact_apple_canvas))]
-macro_rules! constructors {
-    ($prefix:literal, $($vis:vis $name:ident: $suffix:expr, $factory:ident, $measure:ty $(, $select:path)?);+ $(;)?) => {
-        $(
-            /// # Safety
-            /// Nonempty plan bytes must be readable for `len` bytes during this call, and a supplied
-            /// measurement callback must remain callable on the session thread until the session is freed.
-            /// Transfer an owned registry from this archive exactly once (or null for core products).
-            #[export_name = concat!($prefix, $suffix)]
-            $vis unsafe extern "C" fn $name(
-                bytes: *const u8,
-                len: usize,
-                id: u64,
-                width: f32,
-                height: f32,
-                font: f32,
-                measure: $measure,
-                links: *mut c_void,
-            ) -> *mut c_void {
-                #[cfg(exact_core_product)]
-                let open = links.is_null();
-                #[cfg(not(exact_core_product))]
-                let open = if links.is_null() {
-                    true
-                } else {
-                    (*links.cast::<Registry>()).open_at_creation
-                };
-                create($factory(
-                    (bytes, len), id, Viewport { width, height, font }, measure, links,
-                )$(.and_then($select))?, open)
-            }
-        )+
-    };
-}
-
 macro_rules! shown_entries {
     ($prefix:literal, $e:ty) => {
         #[cfg(exact_native)]
@@ -573,51 +538,6 @@ pub(crate) fn prepare_window(
     Session::prepare_with_url(engine, initial.or_else(|| open_default.then_some("/")))
 }
 
-#[cfg(all(exact_core_product, not(exact_apple_canvas)))]
-macro_rules! window_constructor {
-    ($prefix:literal, $name:ident, $callback:ty, $factory:ident) => {
-        #[export_name = concat!($prefix, stringify!($name))]
-        #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $name(
-            app_raw: *mut c_void,
-            id: u64,
-            primary: bool,
-            rooted: bool,
-            width: f32,
-            height: f32,
-            font: f32,
-            measure: $callback,
-            links: *mut c_void,
-            initial_url: *const u8,
-            initial_url_len: usize,
-            wake_ctx: *mut c_void,
-            wake_fn: Option<unsafe extern "C" fn(*mut c_void)>,
-            wake_drop: Option<unsafe extern "C" fn(*mut c_void)>,
-        ) -> *mut c_void {
-            let open_default = links.is_null();
-            let res = exact_apple_session::window::$factory(
-                app_raw,
-                id,
-                primary,
-                rooted,
-                Viewport {
-                    width,
-                    height,
-                    font,
-                },
-                measure,
-                initial_url,
-                initial_url_len,
-                wake_ctx,
-                wake_fn,
-                wake_drop,
-            )
-            .and_then(|(engine, initial)| prepare_window(engine, initial.as_deref(), open_default));
-            Box::into_raw(Box::new(res.unwrap_or_else(Session::failed))).cast()
-        }
-    };
-}
-
 macro_rules! host {
     ($module:ident, $prefix:literal, $clock:literal, $shown:literal; $($extra:ident $(($flag:literal))?),*) => {
         pub mod $module {
@@ -634,16 +554,16 @@ macro_rules! host {
             exact_apple_session::viewport_entries!($prefix, E);
             $(enable!($extra, $prefix $(, $flag)?);)*
             #[cfg(not(exact_apple_canvas))]
-            constructors!($prefix,
+            exact_apple_session::input_constructors!(@archive $prefix, create, registry = not(exact_core_product);
                 pub plain: "create", unstyled_engine_paired, Option<Measure>;
                 pub styled: "create_styled", styled_engine_paired, StyledMeasure;
                 pub plain_scroll: "create_inputs", unstyled_engine_paired, Option<Measure>;
                 pub styled_scroll: "create_styled_inputs", styled_engine_paired, StyledMeasure;
             );
             #[cfg(all(exact_core_product, not(exact_apple_canvas)))]
-            window_constructor!($prefix, create_in_app, Option<Measure>, build_core_in_app);
-            #[cfg(all(exact_core_product, not(exact_apple_canvas)))]
-            window_constructor!($prefix, create_styled_in_app, StyledMeasure, build_core_styled_in_app);
+            exact_apple_session::window_entries!(
+                @constructors $prefix, all(), create_in_app, create_styled_in_app
+            );
         }
     }
 }
@@ -729,7 +649,7 @@ pub(crate) mod dialogs {
     type DialogSession = Session<Selected<{ !cfg!(feature = "shown-archive") }, true>>;
 
     #[cfg(not(exact_apple_canvas))]
-    constructors!("exact_clock_shown_",
+    exact_apple_session::input_constructors!(@archive "exact_clock_shown_", create, registry = not(exact_core_product);
         pub(crate) exact_clock_shown_create_dialogs: "create_dialogs", unstyled_engine_paired, Option<Measure>, select_dialog_carrier;
         pub(crate) exact_clock_shown_create_inputs_dialogs: "create_inputs_dialogs", unstyled_engine_paired, Option<Measure>, select_dialog_carrier;
         pub(crate) exact_clock_shown_create_styled_dialogs: "create_styled_dialogs", styled_engine_paired, StyledMeasure, select_dialog_carrier;
@@ -784,7 +704,7 @@ pub fn select_back_guard_carrier(
 mod back_guards {
     use super::*;
 
-    constructors!("exact_clock_shown_",
+    exact_apple_session::input_constructors!(@archive "exact_clock_shown_", create, registry = not(exact_core_product);
         pub plain: "create_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;
         pub styled: "create_styled_back_guards", styled_engine_paired, StyledMeasure, select_back_guard_carrier;
         pub plain_scroll: "create_inputs_back_guards", unstyled_engine_paired, Option<Measure>, select_back_guard_carrier;

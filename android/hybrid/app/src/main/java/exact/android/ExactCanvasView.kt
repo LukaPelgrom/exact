@@ -102,14 +102,7 @@ class ExactCanvasView(
         scene,
         density,
         touchSlop / density,
-        onCommit = { nodeId, wireKind, payload ->
-            val node = scene.nodes[nodeId]
-            if (node == null) {
-                if (wireKind == 17) rejectReorderHold()
-                return@GestureController
-            }
-            onGestureCommit(scene.revision, nodeId, node.generation, wireKind, payload)
-        },
+        onCommit = ::commitGesture,
         onAutoScroll = { node, force ->
             scrolledLocally(node)
             if (!node.reportsScrollX) maybeReportScroll(node, force = force)
@@ -205,6 +198,14 @@ class ExactCanvasView(
         ripple.cancel()
         rippleNodeId = 0
         rippleNodeGen = 0
+    }
+
+    internal fun commitGesture(id: Int, kind: Int, payload: String) {
+        // A long press can remove its recognizer before the matching Up.
+        if (kind == LONG_PRESS && downTargetId != 0) cancelActivePress()
+        val node = scene.nodes[id]
+        if (node != null) onGestureCommit(scene.revision, id, node.generation, kind, payload)
+        else if (kind == 17) rejectReorderHold()
     }
 
     private fun cancelActivePress() {
@@ -1011,7 +1012,7 @@ class ExactCanvasView(
                 val scSave = target.save()
                 target.clipRect(0f, 0f, wPx, hPx)
                 val scrollX = node.scrollX
-                val scrollY = node.scrollY
+                val scrollY = scene.shownScrollY(node)
                 target.translate(-(scrollX * density).roundToInt().toFloat(), -(scrollY * density).roundToInt().toFloat())
                 val visLeft = scrollX - 64f
                 val visRight = scrollX + node.shownWidth + 64f
@@ -1136,6 +1137,16 @@ class ExactCanvasView(
 
     override fun onTouchEvent(event: MotionEvent): Boolean = handleTouch(event, null)
 
+    private fun claimedByGesture(event: MotionEvent): Boolean {
+        if (!gestures.hasGestures()) return false
+        val decision = gestures.onTouchEvent(event, SceneNode.EMPTY_INTS, activeScrollId)
+        if (decision != GestureController.TouchDecision.CLAIMED) return false
+        if (LIST_PLACEMENT) scene.placements.rest(scene, activeScrollId, downHit)
+        dragging = false
+        cancelActivePress()
+        return true
+    }
+
     internal fun handleTouch(event: MotionEvent, fieldHit: CanvasHitResult?): Boolean {
         if (ExactPredictiveBack.ENABLED) {
             val action = event.actionMasked
@@ -1222,30 +1233,22 @@ class ExactCanvasView(
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
-                if (gestures.hasGestures()) {
-                    val decision = gestures.onTouchEvent(event, SceneNode.EMPTY_INTS, activeScrollId)
-                    if (decision == GestureController.TouchDecision.CLAIMED) {
-                        if (LIST_PLACEMENT) scene.placements.rest(scene, activeScrollId, downHit)
-                        dragging = false
-                        cancelActivePress()
-                    }
-                }
+                claimedByGesture(event)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (gestures.hasGestures()) {
-                    val decision = gestures.onTouchEvent(event, SceneNode.EMPTY_INTS, activeScrollId)
-                    if (decision == GestureController.TouchDecision.CLAIMED) {
-                        if (LIST_PLACEMENT) scene.placements.rest(scene, activeScrollId, downHit)
-                        dragging = false
-                        cancelActivePress()
-                        lastX = event.x
-                        lastY = event.y
-                        return true
-                    }
+                if (claimedByGesture(event)) {
+                    lastX = event.x
+                    lastY = event.y
+                    return true
                 }
-                val dxPx = event.x - lastX
-                val dyPx = event.y - lastY
+                // The finger can leave the tap radius and return within one batch.
+                for (i in 0 until event.historySize) {
+                    if (downTargetId == 0) break
+                    val dx = event.getHistoricalX(i) - downX
+                    val dy = event.getHistoricalY(i) - downY
+                    if (exceededTouchSlop(dx, dy, touchSlop.toFloat())) cancelActivePress()
+                }
                 val totalDx = abs(event.x - downX)
                 val totalDy = abs(event.y - downY)
                 if (!dragging && exceededTouchSlop(totalDx, totalDy, touchSlop.toFloat())) {
@@ -1265,41 +1268,28 @@ class ExactCanvasView(
                     cancelActivePress()
                 }
                 if (dragging && activeScrollId != 0 && activeScrollAxis != SCROLL_AXIS_NONE) {
-                    val node = scene.nodes[activeScrollId]
-                    if (node != null) {
-                        if (activeScrollAxis == SCROLL_AXIS_X) {
-                            val prev = node.scrollX
-                            val next = (prev - dxPx / density).coerceIn(0f, node.maxScrollX)
-                            if (next != prev) {
-                                val report = node.moveScroll(next, node.scrollY)
-                                scrolledLocally(node)
-                                if (report) maybeReportScroll(node, force = false)
-                                reportVelocity(abs(dxPx) * 60f)
-                                invalidate()
-                            } else if (dxPx > 0 && prev <= 0f) {
-                                edges.left.onPull(dxPx / width.coerceAtLeast(1))
-                                invalidate()
-                            } else if (dxPx < 0 && prev >= node.maxScrollX) {
-                                edges.right.onPull(-dxPx / width.coerceAtLeast(1))
-                                invalidate()
-                            }
+                    scene.nodes[activeScrollId]?.let { node ->
+                        val across = activeScrollAxis == SCROLL_AXIS_X
+                        val delta = if (across) event.x - lastX else event.y - lastY
+                        val prev = if (across) node.scrollX else node.scrollY
+                        val limit = if (across) node.maxScrollX else node.maxScrollY
+                        val next = (prev - delta / density).coerceIn(0f, limit)
+                        if (next != prev) {
+                            val report = if (across) node.moveScroll(next, node.scrollY)
+                            else node.moveScroll(node.scrollX, next)
+                            scrolledLocally(node)
+                            if (report) maybeReportScroll(node, force = false)
+                            reportVelocity(abs(delta) * 60f)
                         } else {
-                            val prev = node.scrollY
-                            val next = (prev - dyPx / density).coerceIn(0f, node.maxScrollY)
-                            if (next != prev) {
-                                val report = node.moveScroll(node.scrollX, next)
-                                scrolledLocally(node)
-                                if (report) maybeReportScroll(node, force = false)
-                                reportVelocity(abs(dyPx) * 60f)
-                                invalidate()
-                            } else if (dyPx > 0 && prev <= 0f) {
-                                edges.top.onPull(dyPx / height.coerceAtLeast(1))
-                                invalidate()
-                            } else if (dyPx < 0 && prev >= node.maxScrollY) {
-                                edges.bottom.onPull(-dyPx / height.coerceAtLeast(1))
-                                invalidate()
+                            val edge = when {
+                                delta > 0 && prev <= 0 -> if (across) edges.left else edges.top
+                                delta < 0 && prev >= limit -> if (across) edges.right else edges.bottom
+                                else -> return@let
                             }
+                            val span = if (across) width else height
+                            edge.onPull(abs(delta) / span.coerceAtLeast(1))
                         }
+                        invalidate()
                     }
                 }
                 lastX = event.x
@@ -1308,15 +1298,9 @@ class ExactCanvasView(
             }
             MotionEvent.ACTION_UP -> {
                 val video = if (EXACT_VIDEO_CONTROLS_ENABLED) downHit?.videoTap else null
-                if (gestures.hasGestures()) {
-                    val decision = gestures.onTouchEvent(event, SceneNode.EMPTY_INTS, activeScrollId)
-                    if (decision == GestureController.TouchDecision.CLAIMED) {
-                        if (LIST_PLACEMENT) scene.placements.rest(scene, activeScrollId, downHit)
-                        dragging = false
-                        cancelActivePress()
-                        releaseVelocityTracker()
-                        return true
-                    }
+                if (claimedByGesture(event)) {
+                    releaseVelocityTracker()
+                    return true
                 }
                 if (dragging && activeScrollId != 0 && activeScrollAxis != SCROLL_AXIS_NONE) {
                     edges.release()
@@ -1454,6 +1438,7 @@ class ExactCanvasView(
     internal data class ScrollStepResult(val nextX: Float, val nextY: Float)
 
     internal companion object {
+        private const val LONG_PRESS = 15
         private const val MAX_RENDER_NODE_PX = 4096f
         internal const val PUNCH_SKIP_HIDDEN = -2
         const val SCROLL_AXIS_NONE = 0

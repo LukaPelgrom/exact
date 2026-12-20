@@ -109,8 +109,13 @@ function styledEditor(){
   function input(type,data=null){
     n.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:type,data}));
   }
+  // A saved draft may already exceed the limit. Let each edit shorten it.
+  function overLimit(text){
+    const max=n.maxLength;
+    return max>=0&&text.length>max&&text.length>=value.length;
+  }
   function write(text,a,b,type,data,prior=snapshot()){
-    if(closed()||n.maxLength>=0&&text.length>n.maxLength)return false;
+    if(closed()||overLimit(text))return false;
     const now=performance.now(),simple=type==='insertText'&&data?.length===1&&prior[1]===prior[2];
     if(!simple||!typing||typing.pos!==prior[1]||now-typing.at>1000){
       undo.push(prior);
@@ -162,6 +167,9 @@ function styledEditor(){
     },
     refresh(){if(!composing){read();draw()}},
     replace(text,a,b){
+      if(overLimit(text))return;
+      n.focus({preventScroll:true});
+      if(document.activeElement!==n)return;
       read();
       if(write(text,a,b,'insertReplacementText'))input('insertReplacementText');
     },

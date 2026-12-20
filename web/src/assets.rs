@@ -355,9 +355,7 @@ struct BodyFlow {
 }
 
 fn analyze_flow(plan: &Plan, code: Code) -> Option<BodyFlow> {
-    let insns = instructions(plan.code(code))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let insns = crate::plan::decode(plan, code).ok()?;
     let pc_map: BTreeMap<usize, usize> = insns
         .iter()
         .enumerate()
@@ -977,8 +975,7 @@ pub(crate) fn collect(
     let mut sources = Vec::new();
     let mut dynamic_seeds: Vec<(Code, Option<ArmsId>)> = Vec::new();
     for (_, node) in plan.view_nodes() {
-        for bid in node.bindings.iter() {
-            let binding = plan.binding(bid);
+        for binding in crate::plan::bindings(plan, &node) {
             let is_media_src = binding.id == PropId::Src as u16
                 && node.node_type == exact_kernel_style::NodeType::Video as u8;
             if binding.kind != BindingKind::Prop

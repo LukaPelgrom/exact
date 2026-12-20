@@ -1,5 +1,6 @@
 //! Explicit sibling sites share their three node functions (LLP 1172.011 §1a).
 use crate::control_emission::pick;
+use crate::events::Template;
 use crate::{census::Census, plan::Plan};
 use exact_kernel_style::{NodeType, PropId, StyleId};
 use exact_plan::{ArmsId, BindingKind, EventKind, NodesId, Opcode, Stdlib};
@@ -277,9 +278,7 @@ fn column(plan: &Plan, proof: &Plan, census: &Census, id: usize) -> Option<Colum
     }
     let binding = text_binding?;
     let expr = plan.binding(binding).expr;
-    let ops: Vec<_> = exact_plan::bytecode::instructions(plan.code(expr))
-        .collect::<Result<_, _>>()
-        .ok()?;
+    let ops: Vec<_> = crate::plan::decode(plan, expr).ok()?;
     let stringify = match ops.as_slice() {
         [load, ret] if load.op == Opcode::LoadSlot && ret.op == Opcode::Return => false,
         [load, call, ret]
@@ -482,9 +481,10 @@ impl Shapes {
             "const shapeData=document.currentScript.previousElementSibling,shapeSites=JSON.parse(shapeData.textContent);shapeData.remove();".into()
         };
         js.push_str(&format!("function shapeSlot(i){{switch(i){{{cases}}}throw Error('Unknown shape slot; rebuild the page')}}function shapeDoor(e){{const row=this._row;if((this._k??this.dataset.k)!==row.key||this.disabled||this.closest('[inert]'))return 'Dropped';return row.action(e,row.site,row.instance)}}"));
-        if self.sites.values().any(|site| site.fast) {
-            js.push_str("const shapeEnv=[];");
-        }
+        js.push_if(
+            self.sites.values().any(|site| site.fast),
+            "const shapeEnv=[];",
+        );
         for ((_, body), i) in self.bodies.borrow().iter() {
             js.push_str(&format!("function shape{i}{body}"));
         }
@@ -634,11 +634,7 @@ pub(crate) fn kept(
     let compute = if scoped { COMPUTE_SCOPED } else { COMPUTE };
     let mut kept = hooks(kept.to_owned(), &[KEPT, SAME_INPUTS, compute])?;
     if root_only && plan.facts.flat_view.get() && !crate::viewport_list::enabled(plan) {
-        kept = crate::active::events::replace_once(
-            &kept,
-            "const identity=id+'|'+key,",
-            "const identity=id,",
-        )?;
+        kept.patch("const identity=id+'|'+key,", "const identity=id,")?;
     }
     if plan.facts.range_prior.get() {
         let prior = if scoped {
@@ -646,7 +642,7 @@ pub(crate) fn kept(
         } else {
             "const value=compute(site,key,inputs,old?.value);"
         };
-        kept = crate::active::events::replace_once(&kept, compute.1, prior)?;
+        kept.patch(compute.1, prior)?;
     }
     if root_only
         && plan.regions.len() == 1

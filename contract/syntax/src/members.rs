@@ -67,6 +67,15 @@ pub struct Members {
     pub outer: Vec<(String, bool)>,
 }
 
+impl Members {
+    pub(crate) fn outer_names(&self, actions: bool) -> impl Iterator<Item = String> + '_ {
+        self.outer
+            .iter()
+            .filter(move |(_, callable)| *callable == actions)
+            .map(|(name, _)| name.clone())
+    }
+}
+
 /// A refusal the parser cannot decide in a file that is part of a component
 /// across files: whether a method's name (`trim`) is an action, which another
 /// of the component's files may declare (LLP 1116.015 D2, 1116.016 D2). The

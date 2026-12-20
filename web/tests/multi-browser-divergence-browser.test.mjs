@@ -92,6 +92,11 @@ component App:
 function mutatePublicationHtml(html, seed, mode) {
   if (!seed) return html;
   const isChromeExpr = '/\\b(?:Headless)?Chrome\\//.test(navigator.userAgent)';
+  if (seed === 'android-platform-divergence') {
+    return replaceOnce(html, 'function routeCapture(){',
+      `function routeCapture(){if(/\\bAndroid\\b/.test(navigator.userAgent)&&${isChromeExpr})return;`,
+      `${seed} (${mode})`);
+  }
   if (seed === SEED_NAME) {
     return replaceOnce(
       html,
@@ -517,10 +522,18 @@ async function verifyDevelopmentRouteCheck(context, origin, engineLabel, timeout
   }
 }
 
-async function driveJourney(browser, origin, engineLabel, mode, {disableNavigationApi = false, timeoutMs = 5000, backTimeoutMs = timeoutMs, verifyDevHost = false} = {}) {
-  const context = await browser.newContext({viewport: VIEWPORT});
+async function driveJourney(browser, origin, engineLabel, mode, options = {}) {
+  const context = await browser.newContext({viewport: options.viewport ?? VIEWPORT});
   try {
-    const page = await context.newPage();
+    return await drivePage(context, origin, engineLabel, mode, options);
+  } finally {
+    await context.close();
+  }
+}
+
+async function drivePage(context, origin, engineLabel, mode, {disableNavigationApi = false, timeoutMs = 5000, backTimeoutMs = timeoutMs, verifyDevHost = false} = {}) {
+  const page = await context.newPage();
+  try {
     const {errors, wait} = await openPublication(page, origin, engineLabel, timeoutMs, disableNavigationApi);
     const identity = await page.evaluate(() => {
       const rc = document.body?.routeCheck;
@@ -540,6 +553,7 @@ async function driveJourney(browser, origin, engineLabel, mode, {disableNavigati
       }
       return {
         userAgent: navigator.userAgent,
+        viewport: {width: innerWidth, height: innerHeight},
         historyLength: history.length,
         hasNavigationApi: typeof globalThis.navigation !== 'undefined',
         hasRouteCheck: typeof rc !== 'undefined',
@@ -648,11 +662,12 @@ async function driveJourney(browser, origin, engineLabel, mode, {disableNavigati
     return {
       engine: engineLabel,
       userAgent: identity.userAgent,
+      viewport: identity.viewport,
       ...errors,
       steps,
     };
   } finally {
-    await context.close();
+    await page.close();
   }
 }
 
@@ -678,10 +693,139 @@ async function launchOwnedBrowser(engine) {
   return playwright[engine].launch(options);
 }
 
-let tempDir, chromiumBrowser, peerBrowser, scriptExtractor;
+const chromeFlags = '/data/local/tmp/chrome-command-line';
+
+async function chromeAvailable(device) {
+  const ready = await device.shell(
+    `test ! -e ${chromeFlags} && ! pidof com.android.chrome && pm path com.android.chrome`,
+  );
+  return ready.toString().startsWith('package:');
+}
+
+async function idleEmulator() {
+  const {_android} = await import('playwright-core');
+  const devices = await _android.devices({omitDriverInstall: true});
+  const serial = process.env.EXACT_ANDROID_SERIAL?.trim();
+  const matches = devices.filter(d => /^emulator-\d+$/.test(d.serial()) && (!serial || d.serial() === serial));
+  const device = matches.length === 1 ? matches[0] : null;
+  for (const other of devices) if (other !== device) await other.close();
+  if (device && await chromeAvailable(device)) return {device};
+  await device?.close();
+  console.error('Android Chrome unavailable. Select one idle emulator with EXACT_ANDROID_SERIAL.');
+  process.exit(77);
+}
+
+function reversePort(device, ...args) {
+  const result = Bun.spawnSync(['adb', '-s', device.serial(), 'reverse', ...args]);
+  if (result.exitCode !== 0) throw new Error(`adb reverse failed: ${result.stderr.toString()}`);
+}
+
+async function chromePid(device) {
+  return (await device.shell('pidof com.android.chrome')).toString().trim();
+}
+
+function removeReverse(run) {
+  if (!run.port) return;
+  reversePort(run.device, '--remove', run.port);
+  run.port = null;
+}
+
+// Bun can time out a pending launch or page without running its finally block.
+// Keep the resources we own reachable from afterAll until each is released.
+async function closeAndroid(run, failures) {
+  const {device, marker} = run;
+  let {pid} = run;
+  try {
+    removeReverse(run);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    // Playwright only removes the flags after connecting to Chrome.
+    if (marker && !pid) {
+      const owned = await device.shell(
+        `if grep -qF -- '${marker}' ${chromeFlags} 2>/dev/null; then rm ${chromeFlags} && pidof com.android.chrome; fi`,
+      );
+      pid = owned.toString().trim();
+    }
+    if (/^\d+$/.test(pid) && await chromePid(device) === pid) {
+      if (!run.pid) {
+        console.error('Chrome started but Playwright could not connect. If this dedicated emulator ignores launch flags, ' +
+          `select Chrome as its debug app with adb -s ${device.serial()} shell am set-debug-app --persistent com.android.chrome`);
+      }
+      await device.shell('am force-stop com.android.chrome');
+    }
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await device.close();
+  } catch (error) {
+    failures.push(error);
+  }
+}
+
+async function compareAndroid(run) {
+  const {device} = run;
+  // Playwright stops Chrome before launch. Check again after the publications build.
+  if (!await chromeAvailable(device)) throw new Error('Android Chrome became busy during setup.');
+  run.marker = `--exact-browser-test=${crypto.randomUUID()}`;
+  const context = await device.launchBrowser({args: [run.marker]});
+  let releaseDiagnostic;
+  try {
+    run.pid = await chromePid(device);
+    expect(run.pid).toMatch(/^\d+$/);
+    for (const mode of MODES) {
+      const server = servers.get(mode);
+      const port = 'tcp:' + new URL(server.origin).port;
+      reversePort(device, '--no-rebind', port, port);
+      run.port = port;
+      try {
+        for (const seed of [null, 'android-platform-divergence']) {
+          server.setSeed(seed);
+          const chrome = await drivePage(context, server.origin, 'chromium', mode);
+          expect(chrome.userAgent).toMatch(/\bAndroid\b.*\bChrome\//);
+          const peer = await driveJourney(peerBrowser, server.origin, 'firefox', mode, {viewport: chrome.viewport});
+          expect(peer.viewport).toEqual(chrome.viewport);
+          assertExpectedTranscript(peer, mode);
+          if (!seed) {
+            assertExpectedTranscript(chrome, mode);
+            compareBrowserTranscripts(chrome, peer, mode);
+            continue;
+          }
+          assertNoRuntimeErrors(chrome, mode);
+          const diagnostic = captureError(() => compareBrowserTranscripts(chrome, peer, mode));
+          const differences = [
+            'back-home.activeTestId: chromium="home-heading" peer="open-detail"',
+            'back-home.activeKeyboardReachable: chromium=false peer=true',
+            'returned-other.activeTestId: chromium="other-heading" peer="tab-home"',
+            'returned-other.activeKeyboardReachable: chromium=false peer=true',
+          ];
+          expect(diagnostic).toBe(`cross-browser divergence: chromium diverged from peer (firefox, ${mode}): ` +
+            differences.map(field => `${field} (${mode})`).join('; '));
+          if (mode === 'release') releaseDiagnostic = diagnostic;
+        }
+      } finally {
+        server.setSeed(null);
+        removeReverse(run);
+      }
+    }
+  } finally {
+    await context.close();
+  }
+  expect(releaseDiagnostic).toBeTruthy();
+  run.diagnostic = releaseDiagnostic;
+}
+
+let tempDir, chromiumBrowser, peerBrowser, scriptExtractor, emulator;
+const ANDROID = process.env.EXACT_DEFECTS_PLATFORM === 'android';
 const servers = new Map();
 
 beforeAll(async () => {
+  if (ANDROID) {
+    if (PEER_ENGINE !== 'firefox') throw new Error('Android Chrome needs Firefox as its peer.');
+    emulator = await idleEmulator();
+  }
   tempDir = mkdtempSync(join(tmpdir(), 'exact-multi-browser-divergence-'));
   const appDir = join(tempDir, 'app');
   const publisher = tool(ROOT, 'exact', ['-p', 'exact-cli', '--bin', 'exact']);
@@ -709,6 +853,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   const failures = [];
+  if (emulator) await closeAndroid(emulator, failures);
   for (const server of servers.values()) {
     try {
       await server.stop();
@@ -754,6 +899,9 @@ afterAll(async () => {
   failures.push(...chromeFailures, ...peerFailures);
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, `multiple browser cleanup failures (${failures.length})`);
+  if (emulator?.diagnostic) {
+    console.error(`seed refused: android-platform-divergence :: Android Chrome ${emulator.diagnostic}`);
+  }
 }, 60000);
 
 test('comparator refuses same-engine UA, runtime errors, position/size/gap/NaN drift, keyboard reachability drift, and broken transcripts', async () => {
@@ -976,7 +1124,9 @@ test('comparator refuses same-engine UA, runtime errors, position/size/gap/NaN d
   }
 });
 
-test(`unseeded release and development publications match across chromium and ${PEER_ENGINE}, and refuse platform-specific divergence`, async () => {
+const chromeLabel = ANDROID ? 'Android Chrome' : 'chromium';
+test(`unseeded release and development publications match across ${chromeLabel} and ${PEER_ENGINE}, and refuse platform-specific divergence`, async () => {
+  if (ANDROID) return compareAndroid(emulator);
   // Direct branch coverage for assertKeyboardControl refusal predicates.
   const controlCheckCtx = await chromiumBrowser.newContext({viewport: VIEWPORT});
   try {

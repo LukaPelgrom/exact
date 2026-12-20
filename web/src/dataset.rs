@@ -1,4 +1,5 @@
 use super::{collect, entry, known, lower_checked, quote, Checked, Entry, Helper};
+use crate::events::Template;
 use crate::{active, plan::Plan};
 use exact_plan::bytecode::Instruction;
 use exact_plan::{Code, Opcode, Stdlib, Value};
@@ -375,9 +376,7 @@ pub(crate) fn guard_resource_turn(
     js.push_str(&format!(
         "const read=()=>[{values}],restore=v=>{{[{values}]=v}};"
     ));
-    if finite {
-        js.push_str(include_str!("finite.js"));
-    }
+    js.push_if(finite, include_str!("finite.js"));
     // A refresh asks nothing of a resource whose gate is closed, so it marks nothing pending.
     let turn = include_str!("resource-turn.js");
     if plan.resources.iter().any(|r| !r.gate.is_empty()) {
@@ -414,7 +413,7 @@ pub(crate) fn guard_resource_turn(
         ),
         ("gates();render();", "turn(()=>{});"),
     ] {
-        runtime = crate::active::events::replace_once(&runtime, anchor, replacement)?;
+        runtime.patch(anchor, replacement)?;
     }
     Ok(runtime)
 }

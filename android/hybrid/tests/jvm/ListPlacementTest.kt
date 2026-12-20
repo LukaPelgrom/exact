@@ -186,6 +186,48 @@ object ListPlacementTest {
         }
 
         with(Trace()) {
+            viewport = 380f
+            extent = 8000f
+            publish(top = 1200f)
+            val drag = Any()
+            begin(drag)
+            node.scrollY = 712f
+            scene.placements.move(scene, node, false)
+            val row = SceneNode(49).apply {
+                parentId = 7
+                flags = FLAG_PRESSABLE
+                role = ROLE_BUTTON
+                width = 320f
+                height = 80f
+                y = 720f
+            }
+            scene.nodes[row.id] = row
+            node.children = intArrayOf(row.id)
+            fun checkRow(top: Float) {
+                val hit = hitTestScene(scene, 0, { null }, 10f, top + 1f)
+                check(hit.pressableId == row.id && hit.pressableY == top) { "r49 missing at $top" }
+                check(CanvasAccessibility.hitVirtualAt(scene, 10f, top + 1f, 320f, viewport) == row.id)
+            }
+            checkRow(8f)
+            row.y += 1600f
+            publish(1, 1, 1600f, requestsOnly = true) { checkRow(8f) }
+            checkRow(8f)
+            node.quietLo = 2300f
+            node.quietHi = 2400f
+            node.scrollY = 710f
+            scene.placements.move(scene, node, false)
+            checkRow(10f)
+            check(reports.none { it.live })
+            node.scrollY = 690f
+            scene.placements.move(scene, node, false)
+            check(reports.single { it.live }.offset == 690f)
+            check(writes.isEmpty() && answers().isEmpty())
+            rest(drag)
+            check(writes == listOf(2290f))
+            checkRow(30f)
+        }
+
+        with(Trace()) {
             publish()
             val drag = Any()
             begin(drag)
@@ -314,7 +356,9 @@ object ListPlacementTest {
             val drag = Any()
             begin(drag)
             publish(2, 1, 35f)
-            publish(1, 1, 12f, renewed = true)
+            check(scene.shownScrollY(node) == 35f)
+            publish(1, 1, 20f, requestsOnly = true) { check(scene.shownScrollY(node) == 35f) }
+            publish(1, 1, 12f, renewed = true) { check(scene.shownScrollY(node) == 0f) }
             rest(drag)
             check(node.scrollY == 12f && answers().last().epoch == 0)
             check(writes == listOf(20f, 12f))
@@ -342,7 +386,10 @@ object ListPlacementTest {
             begin(fling)
             publish(1, 1, 20f, top = 0f)
             check(node.scrollY == 0f && writes.isEmpty())
-            publish(top = 100f) { rest(fling) }
+            publish(top = 100f) {
+                check(scene.shownScrollY(node) == 100f)
+                rest(fling)
+            }
             check(node.scrollY == 100f && writes.isEmpty()) {
                 "a fling stopped before commit applied a revoked correction: ${node.scrollY} $writes"
             }

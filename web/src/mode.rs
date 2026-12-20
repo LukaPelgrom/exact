@@ -82,7 +82,7 @@ fn chain(plan: &Plan, site: NodesId) -> Vec<Pin> {
     let mut pins = Vec::new();
     for site in ancestry(plan, Some(site)) {
         let node = plan.node(site);
-        let bindings = node.bindings.iter().map(|id| plan.binding(id));
+        let bindings = crate::plan::bindings(plan, &node);
         pins.extend(bindings.filter(pin).map(|b| (node.arm, b.expr)));
     }
     pins.reverse();
