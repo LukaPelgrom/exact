@@ -396,7 +396,7 @@ seeded = "cargo test -p exact-governs --test pieces seeded_"
 interface = "cli/op/src/lib.rs"
 ceiling = 7750
 grow = [
-  [15, "Handle interrupts and load browser tools only after a web test passes preflight (LLP 1172.025.000 §1.1)."],
+  [22, "Handle interrupts and load browser tools only after a web test passes preflight (LLP 1172.025.000 §1.1)."],
   [41, "Check each configured app target and collect its diagnostics before verification (LLP 1258.003 D4.2)."],
   [6, "Compile checked TypeScript for signed-in Linux collections (LLP 1231.000 D25)."],
   [21, "Type-check imported functions for Linux device collections (LLP 1231.000 D25)."],
@@ -1454,7 +1454,7 @@ interface = "session/api/src/lib.rs"
 interim = "session/host/engine"
 ceiling = 31500
 grow = [
-  [566, "Run private browser cases with preflight, verified input, presented text and bounded cleanup (LLP 1172.025.000 §1.1)."],
+  [572, "Run private browser cases with preflight, verified input, presented text and bounded cleanup (LLP 1172.025.000 §1.1)."],
   [1, "Identify field events separately from edits in the session record (LLP 1231.000 D10)."],
   [25, "Report missing hostless provider answers without issuing a receipt (LLP 1172.025 A8)."],
     [82, "Resolve session paths without storage work and prepare shared storage only at origin startup."],

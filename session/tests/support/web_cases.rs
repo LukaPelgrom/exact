@@ -14,6 +14,9 @@ const APP: &str = r#"routes nav:
 component Probe:
   state hit = "none"
   state value = ""
+  state amount = 2
+  action slide(v: number):
+    amount = v
   action under:
     hit = "bottom"
   action over:
@@ -41,7 +44,11 @@ component Probe:
         button "Inner" testId="inner" press=over width="12rem" height=42
       column role="button" testId="parent" press=under width="12rem" height=42:
         text "Label" testId="label" width="12rem" height=42
-      input input=edit aria-label="Unbound" testId="free"
+      column testId="box":
+        input input=edit aria-label="Unbound" testId="free"
+      column testId="group":
+        text "Control"
+        input type="range" value=amount min=0 max=9 step=3 change=slide testId="range" aria-label="Range"
       button "Far" testId="far" press=under position="absolute" top=4000
 "#;
 
@@ -119,6 +126,17 @@ fn run(steps: &str, seed: &str) -> Value {
         "back" => (
             "await call('Page.navigateToHistoryEntry',{entryId:previous.id});",
             "await evaluate('history.replaceState(null,\"\",\"/\")');",
+        ),
+        "declared-only" => (
+            "const result=await act(record,receipt);",
+            r#"if(record.texts)await evaluate(`document.body.sessionHost.node('free').remove()`);
+            const result=await act(record,receipt);"#,
+        ),
+        "mounted-only" => (
+            "const result=await act(record,receipt);",
+            r#"if(record.texts)await evaluate(`document.body.sessionHost.node('label').insertAdjacentHTML('afterend',
+              '<div><select data-testid="choice"></select></div><textarea data-testid="later"></textarea>')`);
+            const result=await act(record,receipt);"#,
         ),
         "disappear" => (
             "const result=await act(record,receipt);",
@@ -275,7 +293,8 @@ fn seeded_web_inputs_need_the_intended_control_and_value() {
 #[ignore = "real Chrome and development publications"]
 fn seeded_web_observes_the_presented_document() {
     let out = run(
-        r#"  tap "parent"
+        r#"  expect text "parent" == "Label"
+  tap "parent"
   expect text "hit" == "bottom"
   type "free" "X"
   expect text "echo" == "X"
@@ -294,6 +313,7 @@ fn seeded_web_observes_the_presented_document() {
         ("open", "  at \"/detail\"", "/detail"),
         ("back", "  tap \"go\"\n  back", "history"),
         ("", "  expect text \"now\" == \"wrong\"", "exists"),
+        ("", r#"  expect text "parent" == """#, "Label"),
         ("", "  at \"/refused\"", "/refused"),
         (
             "",
@@ -312,6 +332,54 @@ fn seeded_web_observes_the_presented_document() {
                 .contains(why),
             "{out}"
         );
+    }
+}
+
+#[test]
+#[ignore = "real Chrome and development publications"]
+fn seeded_web_container_text_with_fields_is_unknown() {
+    for (seed, steps, field) in [
+        (
+            "",
+            r#"  type "free" "X"
+  expect text "echo" == "X"
+  expect text "free" == "X"
+  expect text "box" == """#,
+            "free",
+        ),
+        (
+            "",
+            r#"  expect text "range" == "3"
+  expect text "group" == "Control2""#,
+            "range",
+        ),
+        ("declared-only", r#"  expect text "box" == """#, "free"),
+        (
+            "mounted-only",
+            r#"  expect text "parent" == "Label""#,
+            "choice",
+        ),
+    ] {
+        let out = run(steps, seed);
+        assert_eq!(out["exit_code"], 1, "{out}");
+        assert_eq!(out["verdict"], "findings", "{out}");
+        let finding = &out["findings"][0];
+        assert_eq!(finding["id"], "verify.incomplete", "{out}");
+        assert_eq!(
+            finding["range"]["line"],
+            APP.lines().count() + 2 + steps.lines().count(),
+            "{out}"
+        );
+        let row = &out["result"]["tests"][0];
+        assert_eq!(row["checkpoint"], Value::Null, "{out}");
+        assert_eq!(row["failures"], json!([]), "{out}");
+        let why = row["unknown"].as_str().unwrap();
+        assert!(why.contains(&format!("field `{field}`")), "{out}");
+        assert!(
+            why.contains("Assert on the field or on the text node directly"),
+            "{out}"
+        );
+        assert!(finding["message"].as_str().unwrap().contains(why), "{out}");
     }
 }
 

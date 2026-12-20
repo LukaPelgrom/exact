@@ -50,6 +50,20 @@ function hostMountedSite({file,site},id){
   return {file,site:{...site,instance:{use_id:id,file:call.file,source:{file:0,start,end}}}};
 }
 Object.assign(r.sessionHost,{
+  // Covered rows can differ from the DOM. Check the view used by a named text read.
+  declaredFieldUnder(id){
+    function first(parent){
+      for(const row of parent?.children||[]){
+        const {tag,attrs}=row;
+        if(row.control||['input','textarea','select'].includes(tag)||
+           ['','true','plaintext-only'].includes(String(attrs.contenteditable).toLowerCase()))
+          return attrs['data-testid']||attrs.id||tag;
+        const nested=first(row);
+        if(nested)return nested;
+      }
+    }
+    return first(hostFind(hostReadRows(),id));
+  },
   readSelected(expected,property){
     if(hostSelectionPending())throw Error('The server children differ from the development rows; open the page first');
     const node=hostSelectedNode;

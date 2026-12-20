@@ -156,8 +156,10 @@ async function presented(documentId,op,value){
       const node=value&&host.node(value);
       if(!node)return {at,missing:true};
       if(node.type==='password')return {at,secure:node.value?'value present':'empty'};
-      if(node.querySelector('input[type="password"]'))return {at,secure:'contains a password field'};
       if(node.matches('input,textarea'))return {at,texts:[node.value]};
+      const mounted=node.querySelector('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-exact-editor]');
+      const field=mounted?(mounted.dataset.testid||mounted.id||mounted.localName):host.declaredFieldUnder(value);
+      if(field)return {at,field};
       return {at,texts:host.texts(value)};
     }
     if(op==='press'||op==='type'){
@@ -187,6 +189,7 @@ async function observe(op,value){
   const found=await evaluate(`(${presented})(${JSON.stringify(documentId)},${JSON.stringify(op)},${JSON.stringify(value)})`);
   at=found.at;
   if(found.secure)throw Error('Cannot compare secure text for '+value+' ('+found.secure+')');
+  if(found.field)throw Error('Cannot compare text for `'+value+'` because it contains field `'+found.field+'`. Assert on the field or on the text node directly.');
   if(found.missing)throw new InputRefusal('expect text',value,'missing mounted target',true);
   if(found.reason)throw new InputRefusal(op,value.test_id??value,found.reason);
   return found;
