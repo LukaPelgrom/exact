@@ -191,8 +191,7 @@ internal class ExactTopAppBar(
     private fun applySurfaceStyle(dark: Boolean, scrolled: Boolean) {
         if (scrolled) {
             val base = themeState.sheetSurfaceArgb(dark)
-            val tinted = (base and 0x00FFFFFF) or (0xF2 shl 24)
-            setBackgroundColor(tinted)
+            setBackgroundColor((base and 0x00FFFFFF) or (0xFF shl 24))
             divider.setBackgroundColor(if (dark) 0x24FFFFFF else 0x1A000000)
             divider.visibility = VISIBLE
         } else {
