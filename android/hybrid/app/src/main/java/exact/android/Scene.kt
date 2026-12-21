@@ -295,10 +295,6 @@ class SceneNode(var id: Int) {
     }
 }
 
-data class SelectOption(val title: String, val value: String, val enabled: Boolean)
-
-data class SelectControlState(val selectedIndex: Int, val options: List<SelectOption>)
-
 class SceneState : PlacementOwner() {
     internal val layoutMotion = LayoutMotion(this)
     internal val transforms = ExactTransforms()
@@ -790,16 +786,7 @@ class SceneState : PlacementOwner() {
                     }
                     4 -> FieldHints(0, 0, buf.float, buf.float, buf.float, buf.float)
                     8 -> {
-                        val selIdx = buf.int
-                        val optCount = buf.short.toInt() and 0xFFFF
-                        val opts = ArrayList<SelectOption>(optCount)
-                        repeat(optCount) {
-                            val title = readUtf8(buf)
-                            val value = readUtf8(buf)
-                            val enabled = buf.get().toInt() != 0
-                            opts.add(SelectOption(title, value, enabled))
-                        }
-                        val nextSelect = SelectControlState(selIdx, opts)
+                        val nextSelect = readSelectControl(buf)
                         selectControls[id] = nextSelect
                         selectChanged = prevSelect != nextSelect
                         null
@@ -1277,15 +1264,7 @@ class SceneState : PlacementOwner() {
         if (TRACK_OVERFLOW) {
             sceneOverflowFinishDelta(this, ovChildTouched, ovParentTouched, oldEntries)
         }
-        if (buf.remaining() >= 4) {
-            val pos = buf.position()
-            val magic = buf.int
-            if (magic == CHROME_TAIL_MAGIC) {
-                readChromeTail(buf)
-            } else {
-                buf.position(pos)
-            }
-        }
+        consumeChromeTail(buf)
         if (layoutMotion.commit(whole)) rebuildGestureAncestors()
         check(buf.remaining() == 0) { "trailing ${buf.remaining()} unconsumed delta bytes" }
         if (DATE_PICKERS) reconcilePicker()
@@ -1362,132 +1341,6 @@ class SceneState : PlacementOwner() {
         return false
     }
 
-    /** True when any active route entry is a modal or sheet that may escape an inert ancestor. */
-    fun hasActiveModalEntry(): Boolean {
-        for (i in 0 until entries.size) {
-            val e = entries[i]
-            if (e.modalGroup != 0 || e.presentation == PRESENTATION_SHEET) return true
-        }
-        return false
-    }
-
-    /**
-     * Resolve the unique engine-authoritative poppable stack-top visit (`isBackTop`, from
-     * `CoreEngine::back_top_visit`, `P12`), excluding depth-1 roots/rooted modals, inactive tabs,
-     * `empty=` split placeholders, and `FLAG_DIALOG_ROOT` nodes. Returns `-1L` when none exists.
-     */
-    fun backTopVisit(): Long {
-        var top: SceneEntry? = null
-        for (i in 0 until entries.size) {
-            val e = entries[i]
-            if (!e.isBackTop) continue
-            if (top != null) return -1L
-            top = e
-        }
-        val entry = top ?: return -1L
-        if (!entry.selected || entry.isPlaceholder) return -1L
-        if (entry.nodeId != 0 && nodes[entry.nodeId]?.isDialogRoot == true) return -1L
-        return entry.visit
-    }
-
-    /** Engine-authoritative API 33+ Predictive Back registration predicate (`LLP 1212.003` D3). */
-    fun predictiveBackEnabled(): Boolean = backTopVisit() >= 0L
-
-    /** Active top-bar chrome for the topmost visible selected route, or null when none applies. */
-    fun activeChromeBar(): ChromeBarState? {
-        if (chromeBars.isEmpty()) return null
-        if (entries.isEmpty()) return chromeBars.last()
-        var bestEntry: SceneEntry? = null
-        var bestIsModal = false
-        for (i in 0 until entries.size) {
-            val e = entries[i]
-            if (!e.selected || e.isPlaceholder || e.nodeId == 0) continue
-            val isModal = e.modalGroup != 0 || e.presentation == PRESENTATION_SHEET
-            if (bestEntry == null ||
-                (isModal && !bestIsModal) ||
-                (isModal == bestIsModal && (e.modalGroup > bestEntry.modalGroup ||
-                    (e.modalGroup == bestEntry.modalGroup && e.order >= bestEntry.order)))
-            ) {
-                bestEntry = e
-                bestIsModal = isModal
-            }
-        }
-        val topRouteId = bestEntry?.nodeId ?: return chromeBars.last()
-        for (i in chromeBars.lastIndex downTo 0) {
-            if (chromeBars[i].routeNodeId == topRouteId) return chromeBars[i]
-        }
-        return null
-    }
-
-    private fun readChromeTail(buf: ByteBuffer) {
-        check(buf.remaining() >= 4) { "truncated CHRM count" }
-        val count = buf.int
-        check(count >= 0 && count <= 64) { "invalid CHRM count $count" }
-        chromeBars.clear()
-        for (i in 0 until count) {
-            val routeNodeId = buf.int
-            val headerNodeId = buf.int
-            val scrollNodeId = buf.int
-            val backNodeId = buf.int
-            val backGeneration = buf.int
-            val barMode = buf.get().toInt() and 0xFF
-            val flags = buf.get().toInt() and 0xFF
-            val titleWeight = buf.short.toInt() and 0xFFFF
-            val title = readUtf8(buf)
-            val titleTestId = readUtf8(buf)
-            val subtitle = readUtf8(buf)
-            val subtitleTestId = readUtf8(buf)
-            val leadingCount = buf.short.toInt() and 0xFFFF
-            val leading = ArrayList<ChromeItemState>(leadingCount)
-            for (j in 0 until leadingCount) leading.add(readChromeItem(buf))
-            val trailingCount = buf.short.toInt() and 0xFFFF
-            val trailing = ArrayList<ChromeItemState>(trailingCount)
-            for (j in 0 until trailingCount) trailing.add(readChromeItem(buf))
-            chromeBars.add(
-                ChromeBarState(
-                    routeNodeId = routeNodeId,
-                    headerNodeId = headerNodeId,
-                    scrollNodeId = scrollNodeId,
-                    backNodeId = backNodeId,
-                    backGeneration = backGeneration,
-                    barMode = barMode,
-                    flags = flags,
-                    titleWeight = titleWeight,
-                    title = title,
-                    titleTestId = titleTestId,
-                    subtitle = subtitle,
-                    subtitleTestId = subtitleTestId,
-                    leading = leading,
-                    trailing = trailing,
-                ),
-            )
-        }
-        chromeVersion++
-    }
-
-    private fun readChromeItem(buf: ByteBuffer): ChromeItemState {
-        val nodeId = buf.int
-        val generation = buf.int
-        val groupId = buf.int
-        val flags = buf.get().toInt() and 0xFF
-        val tintArgb = buf.int
-        val title = readUtf8(buf)
-        val iconVec = readUtf8(buf)
-        val label = readUtf8(buf)
-        val testId = readUtf8(buf)
-        return ChromeItemState(
-            nodeId = nodeId,
-            generation = generation,
-            groupId = groupId,
-            flags = flags,
-            tintArgb = tintArgb,
-            title = title,
-            iconVec = iconVec,
-            label = label,
-            testId = testId,
-        )
-    }
-
     fun markEnclosingRowDirty(startId: Int) {
         var cur = nodes[startId] ?: return
         var steps = 0
@@ -1510,16 +1363,6 @@ class SceneState : PlacementOwner() {
         var face: SceneNode? = null
         var symbol: SceneNode? = null
         var leading = false
-    }
-
-    fun selectDisplayTitle(node: SceneNode): String {
-        val state = selectControls[node.id]
-        if (state != null) {
-            val opt = state.options.getOrNull(state.selectedIndex)
-            if (opt != null && opt.title.isNotEmpty()) return opt.title
-            if (opt != null && opt.value.isNotEmpty()) return opt.value
-        }
-        return node.text
     }
 
     fun buttonCaption(node: SceneNode) = ButtonCaption().also {
@@ -1576,48 +1419,6 @@ class SceneState : PlacementOwner() {
     /** The split column `id`'s entry is drawn in (its offset and width), or null. */
     fun columnOf(id: Int): SceneEntry? = entryByNode[id]?.takeIf { it.colW > 0f && it.modalGroup == 0 }
 
-    /** The visit identifier of the nearest enclosing `SceneEntry` for `nodeId`, or `0L` if unrouted. */
-    fun enclosingEntryVisit(nodeId: Int): Long {
-        var cur = nodeId
-        var depth = 0
-        val maxSteps = nodes.size
-        while (cur != 0) {
-            entryByNode[cur]?.let { return it.visit }
-            val pid = nodes[cur]?.parentId ?: 0
-            if (pid == 0 || pid == cur || depth >= maxSteps) break
-            cur = pid
-            depth++
-        }
-        return 0L
-    }
-
-    fun hasEntryVisit(visit: Long): Boolean {
-        if (visit == 0L) return false
-        for (i in 0 until entries.size) {
-            if (entries[i].visit == visit) return true
-        }
-        return false
-    }
-
-    fun isHiddenByCoverOrInert(nodeId: Int, rootOverride: Int = 0): Boolean {
-        var cur = nodeId
-        var depth = 0
-        val maxSteps = nodes.size
-        while (cur != 0) {
-            val n = nodes[cur] ?: return false
-            // Effective authored inertness (stopping at modal boundaries) is projected onto every
-            // node by Rust (`node.inert`), while `FLAG_COVERED` is set on the covered route root.
-            if (n.isCovered || (depth == 0 && n.inert)) return true
-            if (rootOverride != 0 && cur == rootOverride) break
-            val pid = n.parentId
-            if (pid == 0) return false
-            if (pid == cur || depth >= maxSteps) return true
-            cur = pid
-            depth++
-        }
-        return false
-    }
-
     private fun decodeStrictUtf8(bytes: ByteArray, offset: Int, len: Int): String {
         if (len == 0) return ""
         utf8Decoder.reset()
@@ -1628,7 +1429,7 @@ class SceneState : PlacementOwner() {
         }
     }
 
-    private fun readUtf8(buf: ByteBuffer): String {
+    internal fun readUtf8(buf: ByteBuffer): String {
         val len = buf.int
         check(len >= 0 && len <= buf.remaining()) {
             "invalid UTF-8 string length $len (remaining=${buf.remaining()})"

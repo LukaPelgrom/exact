@@ -167,6 +167,7 @@ fn resolve_item_tint(
     #[cfg(exact_dynamic_colours)] palette: Option<&crate::dynamic_colours::DynamicPalette>,
 ) -> Option<u32> {
     let dark = crate::material::effective_dark(snapshot, item_id, host_dark, ignore_colour_scope);
+    #[allow(unused_mut)]
     let mut color = snapshot
         .row::<TextColour>(item_id)
         .map(|(c, _)| rgba_to_argb(if dark { c.dark } else { c.light }));
@@ -189,6 +190,7 @@ fn resolve_item_tint(
         for &child in &item.children {
             let child_dark =
                 crate::material::effective_dark(snapshot, child, host_dark, ignore_colour_scope);
+            #[allow(unused_mut)]
             let mut child_color = snapshot
                 .row::<TextColour>(child)
                 .map(|(c, _)| rgba_to_argb(if child_dark { c.dark } else { c.light }));
@@ -250,7 +252,9 @@ fn build_item_wire(
         #[cfg(exact_dynamic_colours)]
         palette,
     );
+    #[allow(unused_mut)]
     let mut icon_vec = find_symbol_vec_in_subtree(snapshot, node_id, spec_symbol);
+    #[allow(unused_mut)]
     let mut title = if !spec_title.is_empty() {
         spec_title.to_owned()
     } else if icon_vec.is_empty() {
@@ -322,6 +326,10 @@ fn build_item_wire(
     }
 }
 
+const BAR_HIDDEN: u32 = 2;
+#[cfg(any(exact_canvas_images, exact_dynamic_colours))]
+const _: () = assert!(BAR_HIDDEN == exact_schema::bars::Bar::Hidden as u32);
+
 pub fn extract_chrome_bars(
     snapshot: &Snapshot,
     entries: &[EntryDeltaRow],
@@ -361,7 +369,7 @@ pub fn extract_chrome_bars(
 
     let mut out = Vec::with_capacity(chrome_rows.len());
     for (chrome, title) in chrome_rows.values() {
-        if chrome.bar == exact_schema::bars::Bar::Hidden as u32 {
+        if chrome.bar == BAR_HIDDEN {
             continue;
         }
         let entry = entries.iter().find(|e| e.node_id == chrome.node);
@@ -430,10 +438,12 @@ pub fn extract_chrome_bars(
                 ),
             );
         } else if chrome.back == 0 && leading.is_empty() && (pushed || modal_backable) {
-            let symbol_name = if modal_backable && !pushed { "close" } else { "back" };
             let back_label = if modal_backable && !pushed { "Close" } else { "Back" };
             #[cfg(exact_canvas_images)]
-            let back_vec = crate::symbols::encode_symbol(symbol_name).unwrap_or_default();
+            let back_vec = {
+                let symbol_name = if modal_backable && !pushed { "close" } else { "back" };
+                crate::symbols::encode_symbol(symbol_name).unwrap_or_default()
+            };
             #[cfg(not(exact_canvas_images))]
             let back_vec = String::new();
             leading.push(ChromeItemWire {
