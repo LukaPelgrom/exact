@@ -2554,7 +2554,7 @@
           "u32",
           [
             1,
-            4
+            5
           ]
         ],
         [
@@ -2679,6 +2679,22 @@
         [
           "padding_left",
           "f32"
+        ],
+        [
+          "swipe_content",
+          "u32"
+        ],
+        [
+          "swipe_trailing",
+          "u32"
+        ],
+        [
+          "swipe_flags",
+          "u32",
+          [
+            0,
+            3
+          ]
         ]
       ]
     },
@@ -2950,6 +2966,12 @@
           "u32",
           [0, 1000],
           "Heading's own font weight, or zero for the platform title font."
+        ],
+        [
+          "title_align",
+          "u32",
+          [0, 3],
+          "Heading's own text alignment (0=default, 1=leading, 2=center, 3=trailing)."
         ],
         [
           "subtitle",

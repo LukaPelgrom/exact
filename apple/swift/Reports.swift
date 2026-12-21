@@ -139,11 +139,13 @@ extension SessionView: UIScrollViewDelegate {
     scroll.setContentOffset(.zero, animated: false)
     scroll.panGestureRecognizer.isEnabled = true
     scroll.delegate = delegate
+    retireSwipeRowHook(self, id)
     reports.retire(id)
   }
   func scrollViewWillBeginDragging(_ scroll: UIScrollView) {
     let id = UInt32(clamping: scroll.tag)
     guard views[id] === scroll else { return }
+    swipeRowWillBeginDraggingHook(self, scroll)
     beginSnapDrag(self, scroll)
     (scroll as? CompletionScroll)?.requestedAnimation = false
     reports.scrollingToTop.remove(id)
@@ -160,6 +162,7 @@ extension SessionView: UIScrollViewDelegate {
   }
   func scrollViewDidScroll(_ scroll: UIScrollView) {
     let id = UInt32(clamping: scroll.tag)
+    swipeRowDidScrollHook(self, scroll)
     // A resting touch has no drag-end callback.
     let active = scroll.isDragging || scroll.isDecelerating
     if active { setRowRasterScrollerActive(self, id, true) }
@@ -432,3 +435,6 @@ private func listGestureHook(_: some UIView, _: UInt32, _: UInt32) -> Bool { fal
 private func beginListGestureHook(_: some UIView, _: UIScrollView) {}
 private func resumeListPlacementsHook(_: some UIView, _: UIScrollView) {}
 private func beginSnapDrag(_: some UIView, _: UIScrollView) {}
+@inline(__always) private func retireSwipeRowHook(_: some UIView, _: UInt32) {}
+@inline(__always) private func swipeRowWillBeginDraggingHook(_: some UIView, _: UIScrollView) {}
+@inline(__always) private func swipeRowDidScrollHook(_: some UIView, _: UIScrollView) {}

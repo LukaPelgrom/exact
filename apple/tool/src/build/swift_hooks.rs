@@ -268,7 +268,7 @@ impl SwiftHooks {
             chrome && !menus => ["@MainActor @inline(__always) func barMenu(_ host: SessionView, _ id: UInt32, _ item: UIBarButtonItem) -> UIMenu? { nil }\n"];
             menus => [
                 "@MainActor func menuSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) -> UIImage? {\n",
-                swift(contexts && images, "var ids = [id] + scene.children(id)\nreturn host.buttonSymbol(scene, &ids)?.1\n", "return nil\n"),
+                swift(images, "var ids = [id] + scene.children(id)\nreturn host.buttonSymbol(scene, &ids)?.1\n", "return nil\n"),
                 "}\n"
             ] else "@inline(__always) func bindButtonMenu(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {}\n";
             !(menus && contexts) => ["@inline(__always) func bindLinkMenu(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {}\n"];

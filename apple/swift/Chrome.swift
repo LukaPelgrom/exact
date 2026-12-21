@@ -40,6 +40,47 @@ private class ProjectedBarButton: UIBarButtonItem {
 
 private final class ProjectedBarSpace: ProjectedBarButton {}
 
+private final class ProjectedLeadingTitle: ProjectedBarButton {
+  let titleLabel = UILabel()
+  let subtitleLabel = UILabel()
+  private let stack = UIStackView()
+
+  override init() {
+    super.init()
+    stack.axis = .vertical
+    stack.alignment = .leading
+    stack.spacing = 0
+    titleLabel.textColor = .label
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.adjustsFontForContentSizeCategory = true
+    subtitleLabel.textColor = .secondaryLabel
+    subtitleLabel.lineBreakMode = .byTruncatingTail
+    subtitleLabel.adjustsFontForContentSizeCategory = true
+    stack.addArrangedSubview(titleLabel)
+    stack.addArrangedSubview(subtitleLabel)
+    customView = stack
+    if #available(iOS 26.0, *) { hidesSharedBackground = true }
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func update(title: String, subtitle: String?, weight: UInt32, traits: UITraitCollection) {
+    titleLabel.text = title
+    let headSize = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: traits).pointSize
+    titleLabel.font =
+      weight == 0
+      ? UIFont.preferredFont(forTextStyle: .headline, compatibleWith: traits)
+      : UIFont.systemFont(
+        ofSize: headSize, weight: weight >= 700 ? .bold : (weight >= 600 ? .semibold : .medium))
+    subtitleLabel.font = UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traits)
+    subtitleLabel.text = subtitle
+    subtitleLabel.isHidden = subtitle == nil
+    stack.layoutIfNeeded()
+    stack.bounds.size = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+    stack.invalidateIntrinsicContentSize()
+  }
+}
+
 @MainActor
 private func groupedBarItems(_ items: [UIBarButtonItem]) -> [UIBarButtonItem]? {
   if items.isEmpty { return nil }
@@ -136,6 +177,7 @@ private struct ChromeBarSignature: Equatable {
   let route: UInt32
   let back: ChromeBackKey?
   let leading: [ChromeBarItemKey]
+  let leadingTitle: Bool
   let trailing: [ChromeBarItemKey]
 }
 
@@ -144,9 +186,12 @@ private struct ChromeBarSignature: Equatable {
 @MainActor
 private final class ChromeTitle {
   weak var controller: UIViewController?
+  weak var leadingTitleItem: ProjectedLeadingTitle?
   private let saved: [UINavigationBarAppearance?]
   private var weight: UInt32 = 0
   private var transparent = false
+  private var leading = false
+  private var titleText = ""
   private(set) var subtitle: UInt32 = 0
   var projected = false
   var needsAppearance = false
@@ -161,11 +206,29 @@ private final class ChromeTitle {
   }
 
   func apply(
-    _ row: ExactSceneChrome?, in scene: Snapshot, traits: UITraitCollection, on bar: UINavigationBar
+    _ row: ExactSceneChrome?, titleText nextTitle: String, in scene: Snapshot,
+    traits: UITraitCollection, on bar: UINavigationBar
   ) {
+    titleText = nextTitle
     let previous = subtitle
     subtitle = row?.subtitle ?? 0
-    if subtitle != 0 || previous != 0 { updateSubtitle(in: scene) }
+    let wasLeading = leading
+    leading = row?.title_align == 1 && row?.large == 0
+    if leading {
+      if let item = controller?.navigationItem {
+        item.title = nil
+        item.backButtonTitle = titleText
+        if #available(iOS 26.0, *) { item.subtitle = nil }
+      }
+      leadingTitleItem?.update(
+        title: titleText, subtitle: collapsedSubtitle(in: scene), weight: row?.title_weight ?? 0,
+        traits: traits)
+    } else if wasLeading {
+      leadingTitleItem = nil
+      controller?.title = titleText
+      controller?.navigationItem.title = titleText
+    }
+    if !leading && (subtitle != 0 || previous != 0) { updateSubtitle(in: scene) }
     let next = row?.title_weight ?? 0
     let clear = row?.mode == 2
     if next != weight || clear != transparent || needsAppearance {
@@ -175,13 +238,23 @@ private final class ChromeTitle {
     }
   }
 
+  func collapsedSubtitle(in scene: Snapshot) -> String? {
+    let raw = subtitle == 0 ? "" : scene.text(subtitle)
+    let text = raw.components(separatedBy: CharacterSet(charactersIn: " \t\n\r"))
+      .filter { !$0.isEmpty }.joined(separator: " ")
+    return text.isEmpty ? nil : text
+  }
+
   func updateSubtitle(in scene: Snapshot) {
+    let value = collapsedSubtitle(in: scene)
+    if leading, let item = leadingTitleItem {
+      item.update(
+        title: titleText, subtitle: value, weight: weight,
+        traits: controller?.traitCollection ?? .current)
+      return
+    }
     #if os(iOS)
       if #available(iOS 26.0, *), let item = controller?.navigationItem {
-        let raw = subtitle == 0 ? "" : scene.text(subtitle)
-        let text = raw.components(separatedBy: CharacterSet(charactersIn: " \t\n\r"))
-          .filter { !$0.isEmpty }.joined(separator: " ")
-        let value = text.isEmpty ? nil : text
         if item.subtitle != value { item.subtitle = value }
       }
     #endif
@@ -552,9 +625,11 @@ extension SessionView {
       }
       rows.sort { $0.0 < $1.0 }
     }
+    let wantsLeadingTitle = hasHeader && chrome?.title_align == 1 && chrome?.large == 0
     let sig = ChromeBarSignature(
       route: routeNode, back: backKey,
       leading: rows.compactMap { $0.1.flags & 1 == 0 ? $0.1 : nil },
+      leadingTitle: wantsLeadingTitle,
       trailing: rows.compactMap { $0.1.flags & 1 != 0 ? $0.1 : nil })
     guard cache.updateSignature(projecting ? sig : nil, for: controller) else { return }
     func makeBarItem(_ item: ChromeBarItemKey) -> UIBarButtonItem? {
@@ -629,6 +704,15 @@ extension SessionView {
       leftItems.append(backButton)
     }
     leftItems.append(contentsOf: sig.leading.compactMap { makeBarItem($0) })
+    if sig.leadingTitle {
+      let titleItem = ProjectedLeadingTitle()
+      let titleObj = cache.titles[ObjectIdentifier(controller)]
+      titleItem.update(
+        title: chromeTitle(routeNode), subtitle: titleObj?.collapsedSubtitle(in: s),
+        weight: chrome?.title_weight ?? 0, traits: traitCollection)
+      titleObj?.leadingTitleItem = titleItem
+      leftItems.append(titleItem)
+    }
     if projecting || bar.hidesBackButton
       || bar.leftBarButtonItems?.contains(where: { $0 is ProjectedBarButton }) == true
     {
@@ -669,14 +753,21 @@ extension SessionView {
     if !arrangementOwnsBar(self, c) {
       c.navigationItem.largeTitleDisplayMode = row?.large == 1 ? .always : .never
     }
+    let titleText = chromeTitle(node)
+    let wantsLeading = row?.title_align == 1 && row?.large == 0
     syncBlankLargeTitle(self, c, node)
+    if wantsLeading {
+      c.navigationItem.title = nil
+      c.navigationItem.backButtonTitle = titleText
+    }
     let key = ObjectIdentifier(c)
     let prior = ChromeBarCache.attached(to: self)?.titles[key]
-    let styled = row.map { $0.mode == 2 || $0.subtitle != 0 || $0.title_weight != 0 } ?? false
+    let styled =
+      row.map { $0.mode == 2 || $0.subtitle != 0 || $0.title_weight != 0 || wantsLeading } ?? false
     guard styled || prior != nil else { return row }
     let title = prior.flatMap { $0.controller === c ? $0 : nil } ?? ChromeTitle(c)
     title.projected = true
-    title.apply(row, in: scene, traits: traitCollection, on: bar)
+    title.apply(row, titleText: titleText, in: scene, traits: traitCollection, on: bar)
     ChromeBarCache.ensure(on: self).titles[key] = styled ? title : nil
     return row
   }

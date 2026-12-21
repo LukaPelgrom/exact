@@ -974,7 +974,7 @@ mod authored_inert_tests {
         for bar in [Bar::Back, Bar::Hidden, Bar::Header] {
             scene.sides.chrome.insert(
                 1,
-                (Chrome::new(1, bar as u32, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0), String::new()),
+                (Chrome::new(1, bar as u32, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0), String::new()),
             );
             if bar != Bar::Header {
                 assert_eq!(scene.document_title(unique), Some("Fallback"));

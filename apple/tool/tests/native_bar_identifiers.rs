@@ -598,6 +598,7 @@ fn link_menu() -> Probe {
 import UIKit
 
 enum SceneTable { case invocation, authored, dialogpart, contextmenu }
+enum SceneKind: UInt32 { case text = 1 }
 enum SceneRole { case menu, none }
 final class SceneButton: UIButton {}
 enum SceneFlag { static let disabled: UInt32 = 1, authoredInert: UInt32 = 2 }
@@ -610,7 +611,7 @@ struct ExactSceneInvocation {
 }
 struct ExactSceneContextMenu { var target: UInt32 }
 struct ExactSceneDialogPart { var owner: UInt32, part: UInt32 = 4, style: UInt32 = 0 }
-struct ExactSceneNode { var node: UInt32, generation: UInt32 = 1, flags: UInt32 = 0 }
+struct ExactSceneNode { var node: UInt32, generation: UInt32 = 1, flags: UInt32 = 0, kind: UInt32 = 0 }
 struct ExactSceneEntry { var visit: UInt64 }
 
 final class Snapshot {
@@ -639,6 +640,7 @@ final class Snapshot {
     return id == 5 ? 4 : 2
   }
   func name(_ id: UInt32) -> String { id == 3 ? "Collections" : "Trip" }
+  func text(_ id: UInt32) -> String { "" }
   func inert(_ id: UInt32) -> Bool { covered }
   func acceptsTarget(_ id: UInt32, generation: UInt32) -> Bool {
     !inert(id) && node(id)?.generation == generation

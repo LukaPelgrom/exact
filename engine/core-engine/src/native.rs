@@ -325,11 +325,21 @@ impl Navigation {
             let large = shape.as_ref().is_some_and(|s| s.level == 1);
             let heading = shape.as_ref().and_then(|s| s.heading);
             let subtitle = shape.as_ref().and_then(|s| s.subtitle).unwrap_or(0);
-            let title_weight = heading
+            let heading_layout = heading
                 .and_then(|h| numbers.resolve(reader, h))
-                .and_then(|slot| reader.get(slot)?.layout)
+                .and_then(|slot| reader.get(slot)?.layout);
+            let title_weight = heading_layout
                 .filter(|l| l.text.own_weight())
                 .map_or(0, |l| u32::from(l.text.start.weight));
+            let title_align =
+                heading_layout
+                    .filter(|l| l.text.aligned())
+                    .map_or(0, |l| match l.text.alignment {
+                        1 | 5 => 1,
+                        2 => 2,
+                        3 | 6 => 3,
+                        _ => 0,
+                    });
             let title = heading
                 .and_then(|h| sides.texts.get(&u64::from(h)))
                 .map(|(_, s)| exact_text::whitespace::collapse_normal(s))
@@ -480,6 +490,7 @@ impl Navigation {
                     header,
                     back,
                     title_weight,
+                    title_align,
                     subtitle,
                     implicit_backgrounds,
                     selected,
@@ -733,6 +744,15 @@ const UIKIT_BAR_MENUS: bool = cfg!(all(
     any(not(exact_core_product), exact_bar_menus)
 ));
 
+pub(super) fn is_separator(props: &Properties) -> bool {
+    props
+        .string(StringProperty::SemanticTag)
+        .is_some_and(|s| s == "hr")
+        || props
+            .string(StringProperty::RoleTokens)
+            .is_some_and(|r| r == "separator")
+}
+
 impl Dialogs {
     pub fn entry(
         host: &HostRow,
@@ -784,7 +804,9 @@ impl Dialogs {
                 popover: has_popover,
             });
         }
+        let separator = is_separator(props);
         if links.is_some_and(|l| l.dialog_part.is_some())
+            || separator
             || props.carried().is_some_and(|c| {
                 c.get(PropId::ContextPopover as u16).is_some()
                     || c.get(PropId::Popover as u16).is_some()
@@ -793,7 +815,7 @@ impl Dialogs {
             entry.id = props
                 .owned(StringProperty::Id)
                 .map_err(|e| format!("{e:?}"))?;
-            if props.carried().is_some() {
+            if props.carried().is_some() || separator {
                 entry.part = Some((props.clone(), pressed));
             }
         }
@@ -1050,6 +1072,10 @@ impl Dialogs {
                 let (part, destructive) = authored
                     .zip(links.and_then(|l| l.dialog_part))
                     .map_or(Ok((None, false)), |((props, _), read)| read(props))?;
+                if root.popover && authored.is_some_and(|(props, _)| is_separator(props)) {
+                    side(&mut tables.sides, DialogPart::new(child, node, 5, 0));
+                    continue;
+                }
                 if item.node.kind == Kind::Button as u32 || menus.openers.contains_key(&child) {
                     let closes = if root.popover {
                         matches!(authored.and_then(|(props, _)| popover_target_cmd(props)), Some((target, "close" | "hide-popover")) if target == node)

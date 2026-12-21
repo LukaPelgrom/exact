@@ -252,9 +252,38 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
             && plan.code_at(left.subject) == plan.code_at(right.subject)
     };
     let names = |id, root| same_guard(id, root) && expr(id, Popovertarget) == expr(root, Id);
+    let is_separator = |id: NodesId| {
+        word(id, SemanticTag).as_deref() == Some("hr")
+            || word(id, AccessibilityRole).as_deref() == Some("separator")
+    };
+    let in_header = |id: NodesId, route: NodesId| {
+        mounts
+            .ancestors(&plan.node(id))
+            .into_iter()
+            .take_while(|&a| a != route)
+            .any(|a| word(a, SemanticTag).as_deref() == Some("header"))
+    };
     let choice = |id: NodesId, root| {
-        let &[label] = child_ids(id) else {
+        let mut labels = children(id);
+        let Some(mut label) = labels.next() else {
             return false;
+        };
+        if plan.node(label).node_type == NodeType::Image as u8 {
+            if plan.node(label).parent != Some(id) {
+                return false;
+            }
+            let Some(next) = labels.next() else {
+                return false;
+            };
+            label = next;
+        }
+        let subtitle_ok = match labels.next() {
+            None => true,
+            Some(sub) => {
+                plan.node(sub).node_type == NodeType::Text as u8
+                    && plan.node(sub).parent == Some(id)
+                    && labels.next().is_none()
+            }
         };
         button(id)
             && match word(id, AccessibilityRole).as_deref() {
@@ -263,10 +292,12 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
                 _ => false,
             }
             && (points_to(id, Popovertarget, root) == Some(true)
-                || word(root, Id).is_some_and(|s| word(id, Popovertarget) == Some(s)))
+                || word(root, Id).is_some_and(|s| word(id, Popovertarget) == Some(s))
+                || expr(id, Popovertarget) == expr(root, Id))
             && word(id, Popovertargetaction).is_some_and(|s| is_popover_hide_action(&s))
             && handles(&plan.node(id), EventKind::Press)
             && text_label(id, label)
+            && subtitle_ok
     };
     let opener = |id, root| {
         button(id)
@@ -294,20 +325,32 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
             && children(parent).all(|id| {
                 id == root || prop(id, Id).is_none_or(|b| all_closed_words(plan, &b, |s| s != name))
             })
-            && children(root).next().is_some()
-            && children(root).all(|id| choice(id, root)))
+            && children(root).any(|id| choice(id, root))
+            && children(root).all(|id| is_separator(id) || choice(id, root)))
         .then_some(opener)
     };
     let group_opener = |id| {
         let n = plan.node(id);
         let mut labels = children(id);
+        let Some(mut first) = labels.next() else {
+            return false;
+        };
+        if plan.node(first).node_type == NodeType::Image as u8 {
+            if plan.node(first).parent != Some(id) {
+                return false;
+            }
+            let Some(next) = labels.next() else {
+                return false;
+            };
+            first = next;
+        }
         // A pressable has no native button appearance. UIKit supplies its menu row.
         (button(id) || (n.node_type == NodeType::Pressable as u8 && standalone(plan, &n)))
             && visible(id, false)
             && word(id, AccessibilityRole).as_deref() == Some("menuitem")
             && n.handlers.len == 0
             && !has(id, Popovertargetaction)
-            && labels.next().is_some_and(|label| text_label(id, label))
+            && text_label(id, first)
             && labels.all(|label| {
                 let hidden = [Opcode::Bool as u8, 1, Opcode::Return as u8];
                 plan.node(label).node_type == NodeType::Text as u8
@@ -423,7 +466,7 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
             ..Default::default()
         })
     };
-    'menus: for (at, node) in plan.nodes.iter().enumerate() {
+    for (at, node) in plan.nodes.iter().enumerate() {
         let root = NodesId(at as u32);
         if !menu(root) || inactive_site(plan, root) {
             continue;
@@ -457,115 +500,21 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
             }
             continue;
         }
-        if !child_ids(route).contains(&root)
-            || last_prop(plan, &node, Id).is_some_and(|b| all_closed_words(plan, &b, str::is_empty))
-            || prop(route, NavigationBar)
-                .is_some_and(|b| !all_closed_words(plan, &b, |s| s != "none"))
-            || children(route)
+        let menu_parent = if child_ids(route).contains(&root) {
+            route
+        } else if let Some(parent) = node.parent.or_else(|| mounts.ancestors(&node).first().copied())
+        {
+            parent
+        } else {
+            continue;
+        };
+        if last_prop(plan, &node, Id).is_some_and(|b| all_closed_words(plan, &b, str::is_empty))
+            || children(menu_parent)
                 .filter(|&child| expr(child, Id).as_ref() == Some(&id_code))
                 .count()
                 != 1
         {
             continue;
-        }
-        let tree = Header {
-            route,
-            tree: &by_parent,
-            shared: &shared,
-            read: &read,
-        };
-        let Some(shape) = exact_schema::bars::header_bar(&tree, None, true) else {
-            continue;
-        };
-        let Some(header) = shape.header else {
-            continue;
-        };
-        // The header shape above must hold for every mount. A conditional
-        // or repeated heading can change which controls have a native slot.
-        enum Visit {
-            Check(NodesId, Option<NodesId>),
-            Finish(NodesId),
-        }
-        let mut header_nodes = vec![Visit::Check(header, None)];
-        let mut link_groups = BTreeSet::new();
-        let mut visiting = BTreeSet::new();
-        let mut checked = BTreeSet::new();
-        while let Some(visit) = header_nodes.pop() {
-            let (id, spacer_parent) = match visit {
-                Visit::Check(id, parent) => (id, parent),
-                Visit::Finish(id) => {
-                    visiting.remove(&id);
-                    checked.insert(id);
-                    continue;
-                }
-            };
-            let facts = read(id);
-            if facts & (fact::METADATA | fact::HIDDEN) != 0 {
-                continue;
-            }
-            // A page can nest the same component in its own slot. Check the
-            // attachment to this parent before treating it as a header cycle.
-            let node = plan.node(id);
-            if node.parent.is_none()
-                && spacer_parent.is_some_and(|parent| !mounts.mounts_under(&node, parent, header))
-            {
-                continue;
-            }
-            if id == route {
-                continue 'menus;
-            }
-            // The shape assumes an uncertain destination is empty. A nonempty
-            // one can absorb its own children unless the group wraps a heading.
-            if id != header
-                && facts & fact::LINK == 0
-                && last_prop(plan, &node, Href)
-                    .is_some_and(|b| !all_closed_words(plan, &b, str::is_empty))
-                && !exact_schema::bars::holds_heading(&tree, Some(id))
-            {
-                link_groups.insert(id);
-            }
-            // A single optional search field has its own native slot. Showing it
-            // does not move the menu button or change the heading.
-            let optional_search = shape.search.flatten() == Some(id)
-                && node.arm.is_some_and(|arm| {
-                    let region = plan.region(plan.arm(arm).region);
-                    region.kind == exact_plan::RegionKind::When
-                        && region.parent == Some(header)
-                        && region.arm == plan.node(route).arm
-                });
-            let variable = node.arm != plan.node(route).arm;
-            let guarded_button = variable
-                && same_guard(id, root)
-                && (has(id, Popovertarget) || node.parent.is_some_and(|p| has(p, Popovertarget)));
-            // A retained box can appear or disappear without moving an item
-            // only if the whole subtree contributes no bar content.
-            let common = shared.contains(&id);
-            if common {
-                if checked.contains(&id) {
-                    continue;
-                }
-                if !visiting.insert(id) {
-                    continue 'menus;
-                }
-                header_nodes.push(Visit::Finish(id));
-            }
-            let spacer = spacer_parent.is_some()
-                || common
-                || (variable && !optional_search && !guarded_button);
-            if (spacer
-                && (facts != fact::BOX
-                    || !standalone(plan, &node)
-                    || node.handlers.len != 0
-                    || exact_core_plan::binds_focus_or_link(plan, &node)))
-                || !visible(id, true)
-                || [Type, SemanticTag, AccessibilityRole, Commandfor]
-                    .into_iter()
-                    .any(|prop| has(id, prop) && word(id, prop).is_none())
-            {
-                continue 'menus;
-            }
-            header_nodes
-                .extend(children(id).map(|child| Visit::Check(child, spacer.then_some(id))));
         }
         if contexts.iter().any(|&(id, owner)| {
             (owner == Some(route) || owner.is_none() || !contextual(id))
@@ -576,31 +525,46 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
         }
         let mut actions = Vec::new();
         let mut groups = BTreeSet::new();
+        let mut root_items = 0usize;
         if !children(root).all(|id| {
             actions.push(id);
+            if is_separator(id) {
+                return true;
+            }
             if choice(id, root) {
+                root_items += 1;
                 return true;
             }
             if !group_opener(id) || plan.node(id).arm != node.arm {
                 return false;
             }
-            let mut targets = children(route).filter(|&n| menu(n) && names(id, n));
+            let mut targets = children(menu_parent).filter(|&n| menu(n) && names(id, n));
             let Some(group) = targets.next() else {
                 return false;
             };
-            if group == root
-                || targets.next().is_some()
-                || !groups.insert(group)
-                || child_ids(group).is_empty()
-            {
+            if group == root || targets.next().is_some() || !groups.insert(group) {
                 return false;
             }
+            let mut group_items = 0usize;
             actions.push(group);
-            children(group).all(|child| {
+            let group_ok = children(group).all(|child| {
                 actions.push(child);
-                choice(child, root)
-            })
-        }) || actions.is_empty()
+                if is_separator(child) {
+                    return true;
+                }
+                if choice(child, root) {
+                    group_items += 1;
+                    return true;
+                }
+                false
+            });
+            if group_ok && group_items > 0 {
+                root_items += 1;
+                true
+            } else {
+                false
+            }
+        }) || root_items == 0
         {
             continue;
         }
@@ -613,22 +577,141 @@ fn menu_nodes(mounts: &Mounts<'_>, inactive_site: fn(&Plan, NodesId) -> bool) ->
                         })
                 })
         };
-        let openers = shape
-            .leading
-            .into_iter()
-            .chain(shape.trailing)
-            .flatten()
-            .filter(|&id| {
-                opener(id, root)
-                    && word(id, AccessibilityRole).as_deref() == Some("button")
-                    && (link_groups.is_empty()
-                        || !mounts
-                            .ancestors(&plan.node(id))
-                            .iter()
-                            .any(|p| link_groups.contains(p)))
-                    && !is_back(id)
-            })
-            .collect::<Vec<_>>();
+        let valid_opener = |id| {
+            opener(id, root)
+                && word(id, AccessibilityRole).as_deref() == Some("button")
+                && !is_back(id)
+        };
+        let mut openers = Vec::new();
+        if menu_parent == route
+            && prop(route, NavigationBar)
+                .is_none_or(|b| all_closed_words(plan, &b, |s| s != "none"))
+        {
+            let tree = Header {
+                route,
+                tree: &by_parent,
+                shared: &shared,
+                read: &read,
+            };
+            if let Some(shape) = exact_schema::bars::header_bar(&tree, None, true) {
+                if let Some(header) = shape.header {
+                    enum Visit {
+                        Check(NodesId, Option<NodesId>),
+                        Finish(NodesId),
+                    }
+                    let mut header_nodes = vec![Visit::Check(header, None)];
+                    let mut link_groups = BTreeSet::new();
+                    let mut visiting = BTreeSet::new();
+                    let mut checked = BTreeSet::new();
+                    let mut fixed = true;
+                    while let Some(visit) = header_nodes.pop() {
+                        let (id, spacer_parent) = match visit {
+                            Visit::Check(id, parent) => (id, parent),
+                            Visit::Finish(id) => {
+                                visiting.remove(&id);
+                                checked.insert(id);
+                                continue;
+                            }
+                        };
+                        let facts = read(id);
+                        if facts & (fact::METADATA | fact::HIDDEN) != 0 {
+                            continue;
+                        }
+                        let hnode = plan.node(id);
+                        if hnode.parent.is_none()
+                            && spacer_parent
+                                .is_some_and(|parent| !mounts.mounts_under(&hnode, parent, header))
+                        {
+                            continue;
+                        }
+                        if id == route {
+                            fixed = false;
+                            break;
+                        }
+                        if id != header
+                            && facts & fact::LINK == 0
+                            && last_prop(plan, &hnode, Href)
+                                .is_some_and(|b| !all_closed_words(plan, &b, str::is_empty))
+                            && !exact_schema::bars::holds_heading(&tree, Some(id))
+                        {
+                            link_groups.insert(id);
+                        }
+                        let optional_search = shape.search.flatten() == Some(id)
+                            && hnode.arm.is_some_and(|arm| {
+                                let region = plan.region(plan.arm(arm).region);
+                                region.kind == exact_plan::RegionKind::When
+                                    && region.parent == Some(header)
+                                    && region.arm == plan.node(route).arm
+                            });
+                        let variable = hnode.arm != plan.node(route).arm;
+                        let guarded_button = variable
+                            && same_guard(id, root)
+                            && (has(id, Popovertarget)
+                                || hnode.parent.is_some_and(|p| has(p, Popovertarget)));
+                        let common = shared.contains(&id);
+                        if common {
+                            if checked.contains(&id) {
+                                continue;
+                            }
+                            if !visiting.insert(id) {
+                                fixed = false;
+                                break;
+                            }
+                            header_nodes.push(Visit::Finish(id));
+                        }
+                        let spacer = spacer_parent.is_some()
+                            || common
+                            || (variable && !optional_search && !guarded_button);
+                        if (spacer
+                            && (facts != fact::BOX
+                                || !standalone(plan, &hnode)
+                                || hnode.handlers.len != 0
+                                || exact_core_plan::binds_focus_or_link(plan, &hnode)))
+                            || !visible(id, true)
+                            || [Type, SemanticTag, AccessibilityRole, Commandfor]
+                                .into_iter()
+                                .any(|prop| has(id, prop) && word(id, prop).is_none())
+                        {
+                            fixed = false;
+                            break;
+                        }
+                        header_nodes.extend(
+                            children(id).map(|child| Visit::Check(child, spacer.then_some(id))),
+                        );
+                    }
+                    if fixed {
+                        openers.extend(
+                            shape
+                                .leading
+                                .into_iter()
+                                .chain(shape.trailing)
+                                .flatten()
+                                .filter(|&id| {
+                                    valid_opener(id)
+                                        && (link_groups.is_empty()
+                                            || !mounts
+                                                .ancestors(&plan.node(id))
+                                                .iter()
+                                                .any(|p| link_groups.contains(p)))
+                                }),
+                        );
+                    }
+                }
+            }
+        }
+        if openers.is_empty() {
+            openers.extend(
+                children(menu_parent).filter(|&id| valid_opener(id) && !in_header(id, route)),
+            );
+        }
+        if openers.is_empty() {
+            for idx in 0..plan.nodes.len() {
+                let cand = NodesId(idx as u32);
+                if route_of(cand) == Some(route) && !in_header(cand, route) && valid_opener(cand) {
+                    openers.push(cand);
+                }
+            }
+        }
         if !openers.is_empty() {
             accepted.extend(openers);
             accepted.extend(actions);

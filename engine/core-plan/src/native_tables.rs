@@ -876,6 +876,7 @@ mod rows {
         u8,
         [f32; 4],
         Option<(u32, u8, [f32; 2])>,
+        (u32, u32, u32),
         &mut Sides,
     );
 
@@ -1173,6 +1174,7 @@ mod rows {
         snap: u8,
         frame: [f32; 4],
         port: Option<(u32, u8, [f32; 2])>,
+        swipe: (u32, u32, u32),
         sides: &mut Sides,
     ) {
         let (x, y, mandatory) = exact_core::style_ir::literal::scroll_snap_type_axes(snap);
@@ -1187,6 +1189,9 @@ mod rows {
                 right,
                 bottom,
                 left,
+                swipe.0,
+                swipe.1,
+                swipe.2,
             );
             exact_scene::SnapPort::of_mut(sides).insert(row.key(), (row, String::new()));
         }

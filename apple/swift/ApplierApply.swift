@@ -860,6 +860,7 @@ extension SessionView {
     }
     retireMotionHook(self, id)
     let view = views.removeValue(forKey: id)
+    retireSwipeRowHook(self, id)
     #if REPORTS
       if view is UIScrollView { reports.retire(id) }
     #endif
@@ -1421,6 +1422,7 @@ private func syncRouteBarSettings(_: some UIView, _: Revision, _: Bool) {}
 private func syncArrangements(_: some UIView, _: Revision) {}
 private func arrangedParent(_: some UIView, _: UInt32) -> UIView? { nil }
 private func applySystemBars(_: some UIView, _: Revision) {}
+@inline(__always) private func retireSwipeRowHook(_: some UIView, _: UInt32) {}
 private func syncControllerMargins(_: some UIView, _: Revision, _: Bool) {}
 private func applyViewMargins(_: some UIView, _: UIView, _: UInt32) {}
 private func revealResizedEditor(_: UIScrollView, in _: some UIView) {}

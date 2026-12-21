@@ -439,7 +439,12 @@ impl<const SELECT: u32> Sites<SELECT> {
                         None
                     })
                     .flatten();
-                emit(core, slot, node, snap, frame, port, &mut tables.sides);
+    let swipe = if snap & 0x0f != 0 {
+                    swipe_row_nodes(&reader, numbers, slot)
+                } else {
+                    (0, 0, 0)
+                };
+                emit(core, slot, node, snap, frame, port, swipe, &mut tables.sides);
             }
         }
         #[cfg(exact_native)]
@@ -1462,6 +1467,78 @@ impl AsRef<Tables> for Projection {
     fn as_ref(&self) -> &Tables {
         &self.tables
     }
+}
+
+#[cfg(exact_native)]
+fn carried_nonempty_str(
+    row: &exact_core::scene_delta::TextNode,
+    prop: PropId,
+) -> Option<alloc::string::String> {
+    let cols = row.properties.carried()?;
+    let exact_core::scene_delta::columns::Value::Str(text) = cols.get(prop as u16)? else {
+        return None;
+    };
+    text.with_str(|s| (!s.is_empty()).then(|| alloc::string::String::from(s)))
+}
+
+#[cfg(exact_native)]
+fn swipe_row_nodes(
+    reader: &exact_core::scene_delta::ReaderProjection,
+    numbers: &NodeNumbers,
+    slot: SlotId,
+) -> (u32, u32, u32) {
+    let Some(row) = reader.get(slot) else {
+        return (0, 0, 0);
+    };
+    let Some(content_id) = carried_nonempty_str(&row, PropId::SwipeContent) else {
+        return (0, 0, 0);
+    };
+    let Some(trailing_id) = carried_nonempty_str(&row, PropId::SwipeTrailing) else {
+        return (0, 0, 0);
+    };
+    let has_leading = carried_nonempty_str(&row, PropId::SwipeLeading).is_some();
+    let mut content_node = 0u32;
+    let mut trailing_node = 0u32;
+    let mut destructive = false;
+    let mut stack = Vec::new();
+    let root_order = reader.child_order(slot);
+    for i in (0..root_order.len()).rev() {
+        if let Some(child) = root_order.get(i) {
+            stack.push(child);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        let Some(cur_row) = reader.get(cur) else {
+            continue;
+        };
+        if let Some(id_val) = cur_row.properties.string(StringProperty::Id) {
+            if content_node == 0 && id_val.with_str(|s| s == content_id) {
+                content_node = numbers.held(cur).unwrap_or(0);
+            } else if trailing_node == 0 && id_val.with_str(|s| s == trailing_id) {
+                trailing_node = numbers.held(cur).unwrap_or(0);
+                destructive = cur_row.properties.carried().is_some_and(|cols| {
+                    matches!(
+                        cols.get(PropId::Destructive as u16),
+                        Some(exact_core::scene_delta::columns::Value::Bool(true))
+                    )
+                });
+            }
+            if content_node != 0 && trailing_node != 0 {
+                break;
+            }
+        }
+        let order = reader.child_order(cur);
+        for i in (0..order.len()).rev() {
+            if let Some(child) = order.get(i) {
+                stack.push(child);
+            }
+        }
+    }
+    if content_node == 0 || trailing_node == 0 {
+        return (0, 0, 0);
+    }
+    let flags = u32::from(destructive) | (u32::from(has_leading) << 1);
+    (content_node, trailing_node, flags)
 }
 
 #[path = "publication_helpers.rs"]

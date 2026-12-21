@@ -293,6 +293,10 @@ final class SessionView: UIView {
   #endif
   #if REPORTS
     let reports = ScrollReports()
+    var rowArchetypePool: [UInt32: [UIView]] = [:]
+  #endif
+  #if SNAP
+    var swipeRows = SwipeRowState()
   #endif
   #if CLOCK
     let wake = Wake()
@@ -891,6 +895,7 @@ final class SessionView: UIView {
     )
     (orderIndex, orderKeeps) = (nil, [:])
     clearDepartingLayers()
+    clearSwipeRowsHook(self)
     #if SCROLL && VIEWPORT
       scrollInsets = ViewportScrollInsets()
     #endif
@@ -961,7 +966,8 @@ final class SessionView: UIView {
         var size = scroll.contentSize
         size.width = max(size.width, CGFloat(extent.width))
         size.height = max(size.height, CGFloat(extent.height))
-        resize(scroll, id, size)
+        resize(scroll, id, adjustSwipeScrollExtentHook(self, scroll, id, size))
+        applySwipeRowVisualsHook(self, scroll, id)
       }
     }
     // Fit a short document to the pixel-aligned port. Authored margins
@@ -1013,7 +1019,8 @@ final class SessionView: UIView {
         {
           size.height = scroll.bounds.height
         }
-        resize(scroll, id, size)
+        resize(scroll, id, adjustSwipeScrollExtentHook(self, scroll, id, size))
+        applySwipeRowVisualsHook(self, scroll, id)
         #if APPEARANCE
           (scroll as? SceneScroll)?.hasFocusableChildren = scrollContainsFocusable(id, snapshot)
         #endif
@@ -1107,6 +1114,13 @@ private func inspectorAutomation(
   _: some UIView, _ content: [Any], container _: @MainActor (NSObject) -> UIView?
 ) -> [Any] { content }
 private func closeScrollEdgeHost(_: some UIView) {}
+@inline(__always) private func clearSwipeRowsHook(_: some UIView) {}
+@inline(__always) private func adjustSwipeScrollExtentHook(
+  _: some UIView, _: UIScrollView, _: UInt32, _ size: CGSize
+) -> CGSize { size }
+@inline(__always) private func applySwipeRowVisualsHook(
+  _: some UIView, _: UIScrollView, _: UInt32
+) {}
 private func enableListPlacement<T>(_: T) {}
 private func closeRefreshHost(_: some UIView) {}
 private func closeMotionHost(_: some UIView) {}

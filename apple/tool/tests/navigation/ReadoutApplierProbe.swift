@@ -136,6 +136,7 @@ struct ExactSceneChrome {
   var back: UInt32 = 0
   var title_weight: UInt32 = 0
   var subtitle: UInt32 = 0
+  var title_align: UInt32 = 0
 }
 struct ExactSceneChromeItem {
   var node: UInt32
