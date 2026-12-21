@@ -238,6 +238,9 @@ internal class LocalCalls(context: Activity) {
                 override val context = EmptyCoroutineContext
                 override fun resumeWith(result: Result<ByteArray>) {
                     lease.finishSamples()
+                    result.exceptionOrNull()?.let { err ->
+                        android.util.Log.w("Exact", "LocalCalls $pkg/$op failed", err)
+                    }
                     owner.post {
                         if (retire(id, lease) && !worker.isShutdown && handle() == h) {
                             complete(h, id, result.getOrNull(), now())

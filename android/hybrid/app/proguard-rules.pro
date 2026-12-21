@@ -83,14 +83,19 @@
 -keep interface exact.android.ExactModuleEntry {
     *;
 }
--keep class exact.android.app.GeneratedExactModuleEntry {
+-keep class exact.android.app.GeneratedExactModuleEntry implements exact.android.ExactModuleEntry {
     public <init>();
+    *;
 }
 -keep class exact.android.LocalCalls {
     private native <methods>;
 }
--keep class exact.android.app.GeneratedLocalCalls {
+-keep interface exact.android.ExactOperationEntry {
+    *;
+}
+-keep class exact.android.app.GeneratedLocalCalls implements exact.android.ExactOperationEntry {
     public <init>();
+    *;
 }
 -keep class exact.android.app.ExactModuleRelease_*
 -keep class exact.android.NativeMeasurement {

@@ -1454,3 +1454,24 @@ fn build_script_uses_positional_args_for_all_optional_kotlin_sources_and_stub_om
         "ExactNativeViewHostStub.kt must declare only inline functions (zero stub classes or lambdas) so D8 fallback builds emit zero native-view classes"
     );
 }
+
+#[test]
+fn proguard_keeps_local_operation_entry_interface_and_generated_methods() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let proguard = std::fs::read_to_string(root.join("app/proguard-rules.pro")).unwrap();
+    for needle in [
+        "-keep interface exact.android.ExactOperationEntry",
+        "-keep class exact.android.app.GeneratedLocalCalls implements exact.android.ExactOperationEntry",
+        "-keep class exact.android.app.GeneratedExactModuleEntry implements exact.android.ExactModuleEntry",
+    ] {
+        assert!(
+            proguard.contains(needle),
+            "proguard-rules.pro missing keep rule `{needle}` required so R8 preserves reflective local module bridges"
+        );
+    }
+    let build_sh = std::fs::read_to_string(root.join("build.sh")).unwrap();
+    assert!(
+        build_sh.contains("kotlin-stdlib-\"$compiler_ver\".jar"),
+        "build.sh must pair Gradle kotlin-compiler-embeddable with its matching kotlin-stdlib version"
+    );
+}

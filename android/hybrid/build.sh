@@ -262,7 +262,18 @@ kotlin_compiler_jar=""
 if [ ! -x "$kotlinc" ] && [ -d "$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-compiler-embeddable" ]; then
     kotlin_compiler_jar=$(ls -1 "$HOME"/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-compiler-embeddable/*/*/kotlin-compiler-embeddable-*.jar 2>/dev/null | sort -V | tail -1)
 fi
-kotlin_stdlib="${KOTLIN_STDLIB:-/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/lib/kotlin-stdlib.jar}"
+kotlin_stdlib="${KOTLIN_STDLIB:-}"
+if [ -z "$kotlin_stdlib" ] && [ -n "$kotlin_compiler_jar" ]; then
+    # Pair Gradle's kotlin-compiler-embeddable with the matching kotlin-stdlib version so
+    # compiler-emitted coroutine helpers (e.g. SpillingKt in Kotlin 2.2+) match the packaged stdlib.
+    compiler_ver=$(basename "$kotlin_compiler_jar" .jar | sed 's/^kotlin-compiler-embeddable-//')
+    if [ -n "$compiler_ver" ] && [ -d "$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/$compiler_ver" ]; then
+        kotlin_stdlib=$(ls -1 "$HOME"/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/"$compiler_ver"/*/kotlin-stdlib-"$compiler_ver".jar 2>/dev/null | head -1)
+    fi
+    if [ ! -f "$kotlin_stdlib" ] && [ -d "$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib" ]; then
+        kotlin_stdlib=$(ls -1 "$HOME"/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/*/*/kotlin-stdlib-*.jar 2>/dev/null | grep -v -- "-sources\|-javadoc" | sort -V | tail -1)
+    fi
+fi
 if [ ! -f "$kotlin_stdlib" ] && [ -x "$kotlinc" ]; then
     real_kotlinc=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$kotlinc" 2>/dev/null || printf '%s' "$kotlinc")
     kdir=$(CDPATH= cd -P -- "$(dirname -- "$real_kotlinc")/.." && pwd)
@@ -271,6 +282,9 @@ if [ ! -f "$kotlin_stdlib" ] && [ -x "$kotlinc" ]; then
     elif [ -f "$kdir/libexec/lib/kotlin-stdlib.jar" ]; then
         kotlin_stdlib="$kdir/libexec/lib/kotlin-stdlib.jar"
     fi
+fi
+if [ ! -f "$kotlin_stdlib" ] && [ -f "/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/lib/kotlin-stdlib.jar" ]; then
+    kotlin_stdlib="/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/lib/kotlin-stdlib.jar"
 fi
 if [ ! -f "$kotlin_stdlib" ] && [ -d "$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib" ]; then
     kotlin_stdlib=$(ls -1 "$HOME"/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/*/*/kotlin-stdlib-*.jar 2>/dev/null | grep -v -- "-sources\|-javadoc" | sort -V | tail -1)
