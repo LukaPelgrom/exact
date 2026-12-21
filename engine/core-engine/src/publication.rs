@@ -35,6 +35,9 @@ pub(super) struct Sites<const SELECT: u32> {
     unsupported_colours: Vec<(u32, &'static str, String)>,
     pub back_guards: bool,
     pub drawn_bars: bool,
+    /// When true alongside `drawn_bars`, route `<header>` chrome is covered in layout and
+    /// rendered by the host's native top app bar while root tablists remain canvas-drawn.
+    pub native_top_bar: bool,
     uikit: bool,
     #[cfg(exact_canvas_images)]
     pub portable_symbols: bool,
@@ -174,6 +177,7 @@ impl<const SELECT: u32> Sites<SELECT> {
             unsupported_colours: crate::border::unsupported_colours(plan),
             back_guards: false,
             drawn_bars: false,
+            native_top_bar: false,
             uikit: links.uikit_scene(),
             #[cfg(exact_canvas_images)]
             portable_symbols: false,
@@ -334,9 +338,9 @@ impl<const SELECT: u32> Sites<SELECT> {
         let mut stacking_inputs = crate::stacking::Retained::new(&self.stacking_written);
         tables.sides.entries.clone_from(&entries.rows);
         #[cfg(exact_native)]
-        let mut navigation = self
-            .navigation
-            .then(|| crate::native::Navigation::new(&self.plan, self.drawn_bars));
+        let mut navigation = self.navigation.then(|| {
+            crate::native::Navigation::new(&self.plan, self.drawn_bars && !self.native_top_bar)
+        });
         #[cfg(exact_native)]
         let mut dialogs = crate::native::Dialogs::default();
         #[cfg(exact_native)]

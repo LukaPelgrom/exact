@@ -331,6 +331,8 @@ class SceneState : PlacementOwner() {
     val reorderHandles = ArrayList<ReorderHandleMeta>(32)
     val entries = ArrayList<SceneEntry>(8)
     val entryByNode = HashMap<Int, SceneEntry>(8)
+    val chromeBars = ArrayList<ChromeBarState>(4)
+    var chromeVersion: Int = 0
     internal val tier2 = Tier2Host()
     var editableChanged: Boolean = true
     var gesturesChanged: Boolean = true
@@ -392,6 +394,8 @@ class SceneState : PlacementOwner() {
         roots = SceneNode.EMPTY_INTS
         entries.clear()
         entryByNode.clear()
+        chromeBars.clear()
+        chromeVersion++
         dirtyVisual.clear()
         dirtyPos.clear()
         _axTouchedIds?.clear()
@@ -1116,6 +1120,8 @@ class SceneState : PlacementOwner() {
         }
         entries.clear()
         entryByNode.clear()
+        chromeBars.clear()
+        chromeVersion++
         if (buf.remaining() >= 4) {
             val pos = buf.position()
             val magic = buf.int
@@ -1238,6 +1244,15 @@ class SceneState : PlacementOwner() {
         if (TRACK_OVERFLOW) {
             sceneOverflowFinishDelta(this, ovChildTouched, ovParentTouched, oldEntries)
         }
+        if (buf.remaining() >= 4) {
+            val pos = buf.position()
+            val magic = buf.int
+            if (magic == CHROME_TAIL_MAGIC) {
+                readChromeTail(buf)
+            } else {
+                buf.position(pos)
+            }
+        }
         if (layoutMotion.commit(whole)) rebuildGestureAncestors()
         check(buf.remaining() == 0) { "trailing ${buf.remaining()} unconsumed delta bytes" }
         if (DATE_PICKERS) reconcilePicker()
@@ -1344,6 +1359,101 @@ class SceneState : PlacementOwner() {
 
     /** Engine-authoritative API 33+ Predictive Back registration predicate (`LLP 1212.003` D3). */
     fun predictiveBackEnabled(): Boolean = backTopVisit() >= 0L
+
+    /** Active top-bar chrome for the topmost visible selected route, or null when none applies. */
+    fun activeChromeBar(): ChromeBarState? {
+        if (chromeBars.isEmpty()) return null
+        if (entries.isEmpty()) return chromeBars.last()
+        var bestEntry: SceneEntry? = null
+        var bestIsModal = false
+        for (i in 0 until entries.size) {
+            val e = entries[i]
+            if (!e.selected || e.isPlaceholder || e.nodeId == 0) continue
+            val isModal = e.modalGroup != 0 || e.presentation == PRESENTATION_SHEET
+            if (bestEntry == null ||
+                (isModal && !bestIsModal) ||
+                (isModal == bestIsModal && (e.modalGroup > bestEntry.modalGroup ||
+                    (e.modalGroup == bestEntry.modalGroup && e.order >= bestEntry.order)))
+            ) {
+                bestEntry = e
+                bestIsModal = isModal
+            }
+        }
+        val topRouteId = bestEntry?.nodeId ?: return chromeBars.last()
+        for (i in chromeBars.lastIndex downTo 0) {
+            if (chromeBars[i].routeNodeId == topRouteId) return chromeBars[i]
+        }
+        return null
+    }
+
+    private fun readChromeTail(buf: ByteBuffer) {
+        check(buf.remaining() >= 4) { "truncated CHRM count" }
+        val count = buf.int
+        check(count >= 0 && count <= 64) { "invalid CHRM count $count" }
+        chromeBars.clear()
+        for (i in 0 until count) {
+            val routeNodeId = buf.int
+            val headerNodeId = buf.int
+            val scrollNodeId = buf.int
+            val backNodeId = buf.int
+            val backGeneration = buf.int
+            val barMode = buf.get().toInt() and 0xFF
+            val flags = buf.get().toInt() and 0xFF
+            val titleWeight = buf.short.toInt() and 0xFFFF
+            val title = readUtf8(buf)
+            val titleTestId = readUtf8(buf)
+            val subtitle = readUtf8(buf)
+            val subtitleTestId = readUtf8(buf)
+            val leadingCount = buf.short.toInt() and 0xFFFF
+            val leading = ArrayList<ChromeItemState>(leadingCount)
+            for (j in 0 until leadingCount) leading.add(readChromeItem(buf))
+            val trailingCount = buf.short.toInt() and 0xFFFF
+            val trailing = ArrayList<ChromeItemState>(trailingCount)
+            for (j in 0 until trailingCount) trailing.add(readChromeItem(buf))
+            chromeBars.add(
+                ChromeBarState(
+                    routeNodeId = routeNodeId,
+                    headerNodeId = headerNodeId,
+                    scrollNodeId = scrollNodeId,
+                    backNodeId = backNodeId,
+                    backGeneration = backGeneration,
+                    barMode = barMode,
+                    flags = flags,
+                    titleWeight = titleWeight,
+                    title = title,
+                    titleTestId = titleTestId,
+                    subtitle = subtitle,
+                    subtitleTestId = subtitleTestId,
+                    leading = leading,
+                    trailing = trailing,
+                ),
+            )
+        }
+        chromeVersion++
+    }
+
+    private fun readChromeItem(buf: ByteBuffer): ChromeItemState {
+        val nodeId = buf.int
+        val generation = buf.int
+        val groupId = buf.int
+        val flags = buf.get().toInt() and 0xFF
+        val tintArgb = buf.int
+        val title = readUtf8(buf)
+        val iconVec = readUtf8(buf)
+        val label = readUtf8(buf)
+        val testId = readUtf8(buf)
+        return ChromeItemState(
+            nodeId = nodeId,
+            generation = generation,
+            groupId = groupId,
+            flags = flags,
+            tintArgb = tintArgb,
+            title = title,
+            iconVec = iconVec,
+            label = label,
+            testId = testId,
+        )
+    }
 
     fun markEnclosingRowDirty(startId: Int) {
         var cur = nodes[startId] ?: return

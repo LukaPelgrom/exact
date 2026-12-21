@@ -16,6 +16,8 @@ use exact_scene::{Snapshot, Target};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod core_engine;
+#[cfg(exact_native)]
+pub mod chrome_delta;
 #[cfg(any(not(exact_core_product), exact_clock))]
 pub mod deadlines;
 mod delta;
@@ -173,6 +175,10 @@ pub struct Session {
     pub(crate) delta_buf: Vec<u8>,
     dark: bool,
     pub(crate) pending_theme_refresh: bool,
+    #[cfg(exact_native)]
+    pub(crate) native_top_bar: bool,
+    #[cfg(exact_native)]
+    pub(crate) sent_chrome_bars: bool,
     pub(crate) flight: FlightState,
     pub(crate) next_flight_seq: u64,
     pub(crate) need_whole_delta: bool,
@@ -441,6 +447,10 @@ impl Session {
             delta_buf: Vec::with_capacity(16 * 1024),
             dark: false,
             pending_theme_refresh: false,
+            #[cfg(exact_native)]
+            native_top_bar: false,
+            #[cfg(exact_native)]
+            sent_chrome_bars: false,
             flight: FlightState::Idle,
             next_flight_seq: 0,
             need_whole_delta: false,
@@ -527,6 +537,27 @@ impl Session {
             self.pending_theme_refresh = true;
         }
         true
+    }
+
+    /// Enable or disable the host's native top app bar chrome projection.
+    pub fn set_native_top_bar(&mut self, enabled: bool) -> bool {
+        #[cfg(exact_native)]
+        {
+            if self.native_top_bar == enabled {
+                return false;
+            }
+            self.native_top_bar = enabled;
+            self.engine.set_native_top_bar(enabled);
+            if !self.roots.is_empty() {
+                self.need_whole_delta = true;
+            }
+            true
+        }
+        #[cfg(not(exact_native))]
+        {
+            let _ = enabled;
+            false
+        }
     }
 
     pub(crate) fn pump_loader(&mut self, now_ms: u64) {

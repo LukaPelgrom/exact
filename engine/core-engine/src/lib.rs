@@ -919,7 +919,10 @@ where
         if ROUTES {
             self.view.covered.clear();
             #[cfg(exact_native)]
-            self.view.covered_headers.clear();
+            {
+                self.view.covered_headers.clear();
+                self.view.last_top_bar_inset_units = 0;
+            }
         }
         #[cfg(any(exact_wakelock, feature = "development"))]
         self.wake.open();

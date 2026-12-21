@@ -188,6 +188,8 @@ pub(super) struct PaneStyleState {
     pub(super) saved: BTreeMap<SlotId, SavedPane>,
     pub(super) requests: Option<BTreeMap<u64, StackPresentation>>,
     pub(super) modal_bounds: BTreeMap<u32, (i32, i32)>,
+    /// Native top-bar padding overrides per slot: `(saved_inline_pad_top, authored_base_units, applied_units)`.
+    pub(super) top_bar_padding: BTreeMap<SlotId, (Option<StyleOperand>, i32, i32)>,
 }
 
 impl PaneStyleState {
@@ -281,6 +283,103 @@ impl<const DATA: bool, const SELECT: u32> super::Session<DATA, SELECT> {
         if let Some(state) = self.state.as_mut() {
             for (slot, pane, _, _) in updates {
                 state.split_saved_styles.saved.insert(slot, pane);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Previously applied native top-bar padding override (in 1/64 px units) for `slot`, or 0.
+    pub fn top_bar_padding_units(&self, slot: SlotId) -> i32 {
+        self.state
+            .as_ref()
+            .and_then(|s| s.split_saved_styles.top_bar_padding.get(&slot))
+            .map_or(0, |&(_, base, applied)| applied.saturating_sub(base))
+    }
+
+    /// Apply or restore native top-bar clearance (`StylePropId::PAD_TOP`) for slots whose top edge
+    /// overlaps the host's native top app bar, preserving each slot's authored `padding-top`.
+    pub fn set_navigation_top_padding(
+        &mut self,
+        desired_overlap: &BTreeMap<SlotId, i32>,
+    ) -> Result<bool, exact_core::CoreVerdict> {
+        let (to_remove, to_apply): (
+            Vec<(SlotId, Option<StyleOperand>)>,
+            Vec<(SlotId, bool, Option<StyleOperand>, i32, i32)>,
+        ) = {
+            let Some(state) = self.state.as_ref() else {
+                return Ok(false);
+            };
+            let table = &state.split_saved_styles.top_bar_padding;
+            if desired_overlap.is_empty() && table.is_empty() {
+                return Ok(false);
+            }
+            let mut to_remove = Vec::new();
+            for (&slot, &(saved_inline, _, _)) in table.iter() {
+                if !desired_overlap.contains_key(&slot) {
+                    to_remove.push((slot, saved_inline));
+                }
+            }
+            let mut to_apply = Vec::new();
+            for (&slot, &overlap_units) in desired_overlap {
+                if let Some(&(saved_inline, base_units, prev_applied)) = table.get(&slot) {
+                    let next_units = base_units.saturating_add(overlap_units);
+                    if next_units != prev_applied {
+                        to_apply.push((slot, true, saved_inline, base_units, next_units));
+                    }
+                } else {
+                    let base_units = self
+                        .core
+                        .computed_style(slot)
+                        .map_or(0, |s| match s.padding[0] {
+                            StyleValue::Length(n) => n,
+                            _ => 0,
+                        });
+                    let next_units = base_units.saturating_add(overlap_units);
+                    to_apply.push((slot, false, None, base_units, next_units));
+                }
+            }
+            (to_remove, to_apply)
+        };
+        if to_remove.is_empty() && to_apply.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let mut newly_saved: Vec<(SlotId, Option<StyleOperand>, i32, i32)> = Vec::new();
+        self.core.turn(|turn| {
+            for &(slot, saved_inline) in &to_remove {
+                if turn.layout_parent(slot).is_some() {
+                    let live = turn.inline_style_value(slot, StylePropId::PAD_TOP);
+                    if live != saved_inline {
+                        turn.set_style_value(slot, StylePropId::PAD_TOP, saved_inline)?;
+                        changed = true;
+                    }
+                }
+            }
+            for &(slot, already_tracked, existing_saved, base_units, next_units) in &to_apply {
+                if turn.layout_parent(slot).is_none() {
+                    continue;
+                }
+                let saved_inline = if already_tracked {
+                    existing_saved
+                } else {
+                    turn.inline_style_value(slot, StylePropId::PAD_TOP)
+                };
+                let value = Some(StyleOperand::Value(StyleValue::Length(next_units)));
+                if turn.inline_style_value(slot, StylePropId::PAD_TOP) != value {
+                    turn.set_style_value(slot, StylePropId::PAD_TOP, value)?;
+                    changed = true;
+                }
+                newly_saved.push((slot, saved_inline, base_units, next_units));
+            }
+            Ok(())
+        })?;
+        if let Some(state) = self.state.as_mut() {
+            let table = &mut state.split_saved_styles.top_bar_padding;
+            for (slot, _) in to_remove {
+                table.remove(&slot);
+            }
+            for (slot, saved_inline, base_units, applied_units) in newly_saved {
+                table.insert(slot, (saved_inline, base_units, applied_units));
             }
         }
         Ok(changed)

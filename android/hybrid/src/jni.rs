@@ -1056,6 +1056,13 @@ session_jni!(Java_exact_android_Native_setDark(
     u8::from(session.set_dark(dark != 0))
 });
 
+session_jni!(Java_exact_android_Native_setNativeTopBar(
+    _env, session: &mut Session,
+    enabled: JBoolean,
+) -> JBoolean, fallback(0) {
+    u8::from(session.set_native_top_bar(enabled != 0))
+});
+
 session_jni!(Java_exact_android_Native_lastError(
     env, session: &Session
 ) -> JString, fallback(new_jstring(env, "")) {

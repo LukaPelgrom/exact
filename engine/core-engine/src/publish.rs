@@ -156,24 +156,32 @@ where
     /// where only a walk can publish it, then compared against the producer's tables.
     #[cfg(exact_native)]
     pub(super) fn walk_native(&mut self, allowed: bool) -> Result<Option<Revision>, String> {
-        self.walk_navigation(allowed, false)
+        self.walk_navigation(allowed, 0)
     }
 
     #[cfg(exact_native)]
-    fn walk_navigation(&mut self, allowed: bool, retry: bool) -> Result<Option<Revision>, String> {
+    fn walk_navigation(&mut self, allowed: bool, retry: u8) -> Result<Option<Revision>, String> {
         let allowed = self.view.delta_allowed(
             allowed,
             #[cfg(test)]
             self.tests.seed,
         );
+        let current_top_bar_units = if self.view.sites.native_top_bar {
+            ((self.window.layout_env().safe_area[0].max(0.0) + 56.0) * 64.0).round() as i32
+        } else {
+            0
+        };
         let session = self.session.as_ref().expect("a booted session");
         let core = &session.style_reader();
         let based = allowed && self.view.last.is_some();
         let (change, structural, stacking) =
             self.view
                 .pending_projection::<EDITS>(core, &self.view.numbers, based);
-        let direct_structural =
-            based && self.view.scene.based() && !self.receiver.needs_text_comparison();
+        let direct_structural = based
+            && self.view.scene.based()
+            && !self.receiver.needs_text_comparison()
+            && (!self.view.sites.native_top_bar
+                || current_top_bar_units == self.view.last_top_bar_inset_units);
         #[cfg(exact_host_appkit)]
         let history = self.view.sites.history_policy || self.view.entries.history.is_some();
         // A structural change can replace a guard without touching the root.
@@ -366,14 +374,18 @@ where
             let reader = session.reader();
             let sides = &projection.tables.sides;
             // The projection has already resolved each scroll selector within its visit.
-            let bars = sides.entries.values().filter_map(|(entry, _)| {
-                let slot = numbers.resolve(&reader, entry.node)?;
-                let bar = sides
-                    .chrome
-                    .get(&u64::from(entry.node))
-                    .and_then(|(bar, _)| crate::native::content_scroll_bar(bar));
-                Some((slot, bar))
-            });
+            let bars: Vec<(exact_core::SlotId, Option<bool>)> = sides
+                .entries
+                .values()
+                .filter_map(|(entry, _)| {
+                    let slot = numbers.resolve(&reader, entry.node)?;
+                    let bar = sides
+                        .chrome
+                        .get(&u64::from(entry.node))
+                        .and_then(|(bar, _)| crate::native::content_scroll_bar(bar));
+                    Some((slot, bar))
+                })
+                .collect();
             let next_covered: alloc::collections::BTreeSet<exact_core::SlotId> = sides
                 .covered
                 .keys()
@@ -388,16 +400,102 @@ where
                     next_covered.difference(prior).copied().collect(),
                 )
             };
-            if session
-                .set_navigation_coverage(&leaving, &entering, bars)
-                .map_err(|error| format!("navigation coverage: {error:?}"))?
-            {
+            let mut desired_top_padding: alloc::collections::BTreeMap<exact_core::SlotId, i32> =
+                alloc::collections::BTreeMap::new();
+            if self.view.sites.native_top_bar && !sides.chrome.is_empty() {
+                let top_bar_dp = current_top_bar_units as f32 / 64.0;
+                let mut node_geom: alloc::collections::BTreeMap<u32, (f32, f32)> =
+                    alloc::collections::BTreeMap::new();
+                let mut parent_of: alloc::collections::BTreeMap<u32, u32> =
+                    alloc::collections::BTreeMap::new();
+                for item in &projection.tables.items {
+                    node_geom.insert(item.node.node, (item.node.y, item.node.height));
+                    for &child in &item.children {
+                        parent_of.insert(child, item.node.node);
+                    }
+                }
+                for (chrome, _) in sides.chrome.values() {
+                    if chrome.bar == exact_schema::bars::Bar::Hidden as u32 || chrome.header == 0 {
+                        continue;
+                    }
+                    let Some(route_slot) = numbers.resolve(&reader, chrome.node) else {
+                        continue;
+                    };
+                    let header_h = numbers
+                        .resolve(&reader, chrome.header)
+                        .filter(|slot| !self.view.covered_headers.contains(slot))
+                        .and_then(|_| node_geom.get(&chrome.header))
+                        .map_or(0.0, |g| g.1);
+                    let route_applied_dp = session.top_bar_padding_units(route_slot) as f32 / 64.0;
+                    if chrome.scroll != 0 {
+                        if let Some(scroll_slot) = numbers.resolve(&reader, chrome.scroll) {
+                            let mut cur = chrome.scroll;
+                            let mut scroll_y = 0.0f32;
+                            let mut steps = 0usize;
+                            while cur != 0 && cur != chrome.node && steps < 64 {
+                                let Some(&(y, _)) = node_geom.get(&cur) else {
+                                    break;
+                                };
+                                scroll_y += y;
+                                cur = parent_of.get(&cur).copied().unwrap_or(0);
+                                steps += 1;
+                            }
+                            let eff_y = (scroll_y - header_h - route_applied_dp).max(0.0);
+                            let overlap = (top_bar_dp - eff_y).max(0.0);
+                            if overlap > 0.5 {
+                                desired_top_padding
+                                    .insert(scroll_slot, (overlap * 64.0).round() as i32);
+                            }
+                        }
+                    } else if let Some(route_item) = projection
+                        .tables
+                        .items
+                        .iter()
+                        .find(|it| it.node.node == chrome.node)
+                    {
+                        let first_inflow_y = route_item
+                            .children
+                            .iter()
+                            .copied()
+                            .filter(|&cid| cid != chrome.header && !sides.covered.contains_key(&u64::from(cid)))
+                            .filter_map(|cid| {
+                                let child = projection
+                                    .tables
+                                    .items
+                                    .iter()
+                                    .find(|it| it.node.node == cid)?;
+                                let is_bg = sides
+                                    .effects
+                                    .get(&u64::from(cid))
+                                    .is_some_and(|(ef, _)| ef.interactive == 0);
+                                (!is_bg).then_some(child.node.y)
+                            })
+                            .next()
+                            .unwrap_or(0.0);
+                        let eff_y = (first_inflow_y - header_h - route_applied_dp).max(0.0);
+                        let overlap = (top_bar_dp - eff_y).max(0.0);
+                        if overlap > 0.5 {
+                            desired_top_padding
+                                .insert(route_slot, (overlap * 64.0).round() as i32);
+                        }
+                    }
+                }
+            }
+            drop(reader);
+            let coverage_changed = session
+                .set_navigation_coverage(&leaving, &entering, bars.into_iter())
+                .map_err(|error| format!("navigation coverage: {error:?}"))?;
+            let padding_changed = session
+                .set_navigation_top_padding(&desired_top_padding)
+                .map_err(|error| format!("navigation top padding: {error:?}"))?;
+            self.view.last_top_bar_inset_units = current_top_bar_units;
+            if coverage_changed || padding_changed {
                 self.view.covered_headers = next_covered;
-                if retry {
+                if retry >= 2 {
                     return Err("navigation coverage did not settle".into());
                 }
                 drop(projection);
-                return self.walk_navigation(allowed, true);
+                return self.walk_navigation(allowed, retry + 1);
             }
         }
         let core = session.core();

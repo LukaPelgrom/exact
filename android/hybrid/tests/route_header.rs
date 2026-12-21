@@ -112,4 +112,122 @@ component App:
         assert_eq!(headers.len(), 1);
         assert!(scene.row::<exact_scene::Covered>(headers[0]).is_some());
     }
+
+    #[test]
+    fn native_top_bar_covers_header_emits_chrome_tail_and_insets_overlapping_scroll() {
+        use exact_android::chrome_delta::{CHROME_TAIL_MAGIC, ITEM_FLAG_IS_BACK};
+        let app = r##"
+routes nav:
+  tab chats "/":
+    detail "/detail"
+  tab settings "/settings"
+
+component App:
+  action openDetail:
+    nav = push(nav, "/detail")
+  action goBack:
+    nav = back(nav)
+  action pick(name: string):
+    nav = select(nav, name)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="goBack" width="100%" height="100%" display="flex" flex-direction="column":
+      for tab in nav.tabs key=tab.name:
+        column role="tabpanel" id=`panel-${tab.name}` flex=1 position="relative":
+          for e in tab.stack key=e.id:
+            if e.name == "chats":
+              column navigationKey=`${e.id}` navigationBar="auto" navigationScroll="chat-list" position="absolute" inset=0 display="flex" flex-direction="column":
+                header testId="chats-header":
+                  h2 "Chats" testId="chats-title"
+                  text "2026" testId="chats-sub"
+                  button press=openDetail aria-label="Open detail" testId="open-detail":
+                    text "Open"
+                list id="chat-list" flex=1 testId="chat-list":
+                  text "First" testId="first-row"
+            if e.name == "detail":
+              column navigationKey=`${e.id}` navigationBar="auto" navigationScroll="detail-list" position="absolute" inset=0 display="flex" flex-direction="column":
+                header testId="detail-header":
+                  h2 "Detail" testId="detail-title"
+                list id="detail-list" flex=1 testId="detail-list":
+                  text "Inside detail" testId="detail-row"
+      row role="tablist" testId="tab-bar" height=56:
+        button role="tab" aria-controls="panel-chats" aria-selected=(nav.tab == "chats") press=pick("chats") flex=1:
+          text "Chats"
+        button role="tab" aria-controls="panel-settings" aria-selected=(nav.tab == "settings") press=pick("settings") flex=1:
+          text "Settings"
+"##;
+        let plan = contract::compile(app).unwrap().encode();
+        let insets = SafeAreaInsets {
+            top: 24.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        };
+        let mut session = Session::boot(&plan, 1, DEFAULT_VIEWPORT, insets, FixedMeasure).unwrap();
+        assert!(session.set_native_top_bar(true));
+        let delta = session.take_and_acknowledge_delta().unwrap();
+        // Verify CHRM tail magic is present in the wire buffer.
+        assert!(
+            delta
+                .windows(4)
+                .any(|w| u32::from_le_bytes(w.try_into().unwrap()) == CHROME_TAIL_MAGIC),
+            "expected CHRM tail when native top bar is enabled"
+        );
+        // Header is covered while tab bar stays drawn.
+        let snap = session.snapshot();
+        let chrome_bars = exact_android::chrome_delta::extract_chrome_bars(
+            snap,
+            &exact_android::entries_delta::extract_entries_with(snap, &[], None, None),
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        assert_eq!(chrome_bars.len(), 1);
+        let root_bar = &chrome_bars[0];
+        assert_eq!(root_bar.title, "Chats");
+        assert_eq!(root_bar.subtitle, "2026");
+        assert_eq!(root_bar.trailing.len(), 1);
+        assert_eq!(root_bar.trailing[0].label, "Open detail");
+        assert!(snap.row::<exact_scene::Covered>(root_bar.header_node_id).is_some());
+
+        // First row inside chat-list starts at >= statusBar(24) + topBar(56) = 80dp.
+        let scroll_item = snap.item(root_bar.scroll_node_id).unwrap();
+        let first_child_id = scroll_item.children[0];
+        let first_child = snap.item(first_child_id).unwrap();
+        assert!(
+            first_child.node.y >= 79.0,
+            "expected overlapping scroll first child y >= 79dp, got {}",
+            first_child.node.y
+        );
+
+        // Pressing trailing chrome item inside the covered header opens the pushed route.
+        let open_item = &root_bar.trailing[0];
+        assert!(session.press(
+            snap.header.revision,
+            open_item.node_id,
+            open_item.generation,
+            1
+        ));
+        while let Some(_d) = session.take_and_acknowledge_delta() {}
+        let snap2 = session.snapshot();
+        let entries2 = exact_android::entries_delta::extract_entries_with(snap2, &[], None, None);
+        let bars2 = exact_android::chrome_delta::extract_chrome_bars(
+            snap2,
+            &entries2,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let detail_bar = bars2
+            .iter()
+            .find(|b| b.title == "Detail")
+            .expect("pushed Detail chrome bar");
+        assert!(
+            detail_bar.leading.iter().any(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0),
+            "pushed route without custom leading item must synthesize Back"
+        );
+    }
 }

@@ -42,6 +42,54 @@ data class SceneEntry(
     val isBackIncoming: Boolean = false,
 )
 
+internal const val CHROME_TAIL_MAGIC: Int = 0x4D524843
+internal const val CHROME_ITEM_DISABLED: Int = 1 shl 0
+internal const val CHROME_ITEM_PROMINENT: Int = 1 shl 1
+internal const val CHROME_ITEM_IS_BACK: Int = 1 shl 2
+internal const val CHROME_ITEM_HAS_TINT: Int = 1 shl 3
+internal const val CHROME_ITEM_HAS_POPUP: Int = 1 shl 4
+internal const val CHROME_BAR_LARGE: Int = 1 shl 0
+internal const val CHROME_BAR_PUSHED: Int = 1 shl 1
+
+data class ChromeItemState(
+    val nodeId: Int,
+    val generation: Int,
+    val groupId: Int,
+    val flags: Int,
+    val tintArgb: Int,
+    val title: String,
+    val iconVec: String,
+    val label: String,
+    val testId: String,
+) {
+    val disabled: Boolean get() = (flags and CHROME_ITEM_DISABLED) != 0
+    val prominent: Boolean get() = (flags and CHROME_ITEM_PROMINENT) != 0
+    val isBack: Boolean get() = (flags and CHROME_ITEM_IS_BACK) != 0
+    val hasTint: Boolean get() = (flags and CHROME_ITEM_HAS_TINT) != 0
+    val hasPopup: Boolean get() = (flags and CHROME_ITEM_HAS_POPUP) != 0
+}
+
+data class ChromeBarState(
+    val routeNodeId: Int,
+    val headerNodeId: Int,
+    val scrollNodeId: Int,
+    val backNodeId: Int,
+    val backGeneration: Int,
+    val barMode: Int,
+    val flags: Int,
+    val titleWeight: Int,
+    val title: String,
+    val titleTestId: String,
+    val subtitle: String,
+    val subtitleTestId: String,
+    val leading: List<ChromeItemState>,
+    val trailing: List<ChromeItemState>,
+) {
+    val isLarge: Boolean get() = (flags and CHROME_BAR_LARGE) != 0
+    val isPushed: Boolean get() = (flags and CHROME_BAR_PUSHED) != 0
+    val titleAlign: Int get() = (flags ushr 2) and 3
+}
+
 internal fun SceneNode.readTextStyle(buf: ByteBuffer) {
     textColor = buf.int
     fontSize = buf.float

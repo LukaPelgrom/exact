@@ -1159,6 +1159,8 @@ impl Session {
             &mut self.prev_gesture_styles,
             &self.snapshot,
         );
+        #[cfg(exact_native)]
+        let mut chrome_entry_rows: Vec<crate::entries_delta::EntryDeltaRow> = Vec::new();
         #[cfg(any(exact_back_fence, not(target_os = "android")))]
         if !self.snapshot.entries().is_empty() {
             #[cfg(not(exact_native))]
@@ -1202,6 +1204,10 @@ impl Session {
                 }
             }
             crate::entries_delta::encode_entries_tail(&mut buf, &entry_rows);
+            #[cfg(exact_native)]
+            if self.native_top_bar {
+                chrome_entry_rows = entry_rows;
+            }
         }
         if !valued_entries.is_empty() {
             push_u32(&mut buf, AX_VALUE_TAIL_MAGIC);
@@ -1324,6 +1330,36 @@ impl Session {
                     );
                 }
             }
+        }
+
+        #[cfg(exact_native)]
+        if self.native_top_bar || self.sent_chrome_bars {
+            if self.native_top_bar && chrome_entry_rows.is_empty() && !self.snapshot.entries().is_empty() {
+                chrome_entry_rows = crate::entries_delta::extract_entries_with(
+                    &self.snapshot,
+                    &[],
+                    None,
+                    None,
+                );
+            }
+            let chrome_bars = if self.native_top_bar {
+                crate::chrome_delta::extract_chrome_bars(
+                    &self.snapshot,
+                    &chrome_entry_rows,
+                    host_dark,
+                    ignore_colour_scope,
+                    &self.test_ids,
+                    #[cfg(exact_dynamic_colours)]
+                    self.dynamic_colours.palette.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
+            crate::chrome_delta::encode_chrome_tail(
+                &mut buf,
+                &chrome_bars,
+                &mut self.sent_chrome_bars,
+            );
         }
 
         self.delta_buf = buf;

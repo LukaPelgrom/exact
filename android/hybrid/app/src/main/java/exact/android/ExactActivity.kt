@@ -62,6 +62,7 @@ class ExactActivity : PageActivity() {
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var canvasView: ExactCanvasView
+    private lateinit var topAppBar: ExactTopAppBar
     private lateinit var fieldHost: ExactFieldHost
     private lateinit var videoHost: ExactVideoHost
     private val localCalls: LocalCallSlot? = if (EXACT_LOCAL_CALLS) localCallHost(this) else null
@@ -231,6 +232,10 @@ class ExactActivity : PageActivity() {
                 sized = initialWindow
                 // Before the first revision is taken: a plan without cover is laid out in the safe area.
                 syncViewportFit(h)
+                try {
+                    Native.setNativeTopBar(h, true)
+                } catch (_: UnsatisfiedLinkError) {
+                }
                 if (bootDark) {
                     Native.setDark(h, true)
                 }
@@ -295,6 +300,7 @@ class ExactActivity : PageActivity() {
             onLocalScroll = {
                 syncNativeFields()
                 syncSceneImages()
+                if (::topAppBar.isInitialized) topAppBar.onScrollChanged(scene, darkMode)
                 if (::videoHost.isInitialized) videoHost.sync()
                 if (EXACT_NATIVE_VIEWS_ENABLED) nativeViewHost?.syncNativeViewHost()
             },
@@ -365,6 +371,20 @@ class ExactActivity : PageActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        topAppBar = ExactTopAppBar(
+            context = this,
+            themeState = themeState,
+            onPressItem = ::dispatchPressOnOwner,
+            onNavigateBack = ::dispatchTopBarBack,
+        )
+        rootLayout.addView(
+            topAppBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP,
             ),
         )
         videoHost = ExactVideoHost(this, rootLayout, scene, canvasView, preloadCache::rewriteOrigin)
@@ -769,6 +789,26 @@ class ExactActivity : PageActivity() {
         }
     }
 
+    private fun dispatchTopBarBack() {
+        if (::dialogHost.isInitialized && dialogHost.hasOpenDialog()) return
+        val expectedVisit = scene.backTopVisit()
+        if (expectedVisit < 0L) return
+        checkInputFrame()
+        owner.execute {
+            val h = sessionHandle
+            if (h != 0L) {
+                Native.back(h, nowMs(), expectedVisit)
+                drainOwner()
+            }
+        }
+    }
+
+    private fun syncTopAppBar() {
+        if (!::topAppBar.isInitialized) return
+        val topInsetDp = if (windowInsets.padded != null) 0f else windowInsets.current.top
+        topAppBar.sync(scene, topInsetDp, darkMode)
+    }
+
     private fun dispatchInvokedBack() {
         if (::dialogHost.isInitialized && dialogHost.hasOpenDialog()) {
             canvasView.cancelPredictiveBackImmediate(clearGestureFence = true)
@@ -841,6 +881,7 @@ class ExactActivity : PageActivity() {
         }
         if (darkChanged) window.applySystemBarAppearance(nextDark)
         windowInsets.padded?.let(::padSafeArea)
+        syncTopAppBar()
         owner.execute {
             val h = sessionHandle
             if (h == 0L) return@execute
@@ -913,6 +954,7 @@ class ExactActivity : PageActivity() {
     }
 
     private fun resizeWindow(sample: WindowSample) {
+        syncTopAppBar()
         owner.execute {
             sized = sample
             val h = sessionHandle
@@ -1116,6 +1158,7 @@ class ExactActivity : PageActivity() {
                         window.setBackgroundDrawable(null)
                     }
                     canvasView.onSceneUpdated()
+                    syncTopAppBar()
                     if (::dialogHost.isInitialized) dialogHost.onSceneUpdated()
                     if (ExactPredictiveBack.ENABLED) {
                         canvasView.onPredictiveBackSceneUpdated(

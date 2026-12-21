@@ -871,6 +871,17 @@ where
         self.view.sites.drawn_bars = enabled;
     }
 
+    /// Declare that the host renders a native top app bar from published `Chrome` rows while
+    /// keeping root tablists drawn on the canvas. Covers route `<header>` subtrees in layout
+    /// and applies top-bar clearance to overlapping scroll/content containers.
+    pub fn set_native_top_bar(&mut self, enabled: bool) {
+        if self.view.sites.native_top_bar != enabled {
+            self.view.sites.native_top_bar = enabled;
+            self.view.last = None;
+            self.view.status.changed(true);
+        }
+    }
+
     fn tab_return(&self) -> Option<(u64, &str)> {
         if !ROUTES || !self.window.back_to_first_tab || self.window.rooted {
             return None;

@@ -1140,6 +1140,7 @@ where
             sites.dialogs = false;
         }
         sites.drawn_bars = self.view.sites.drawn_bars;
+        sites.native_top_bar = self.view.sites.native_top_bar;
         #[cfg(exact_canvas_images)]
         {
             sites.portable_symbols = self.view.sites.portable_symbols;
