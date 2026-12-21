@@ -402,7 +402,7 @@ fi
 if [ "$force_tier2" = "1" ]; then
     has_tier2="1"
 fi
-rustflags="--cfg exact_android_canvas --cfg exact_native -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--no-eh-frame-hdr -C link-arg=-Wl,--pack-dyn-relocs=android+relr -C link-arg=-Wl,--use-android-relr-tags -C link-arg=-Wl,--exclude-libs,ALL -C link-arg=-Wl,-z,max-page-size=16384"
+rustflags="--cfg exact_android_canvas --cfg exact_native --cfg exact_select_control --cfg exact_switch_control -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -C link-arg=-Wl,--no-eh-frame-hdr -C link-arg=-Wl,--pack-dyn-relocs=android+relr -C link-arg=-Wl,--use-android-relr-tags -C link-arg=-Wl,--exclude-libs,ALL -C link-arg=-Wl,-z,max-page-size=16384"
 if [ "$material_sp" != 0 ]; then
     rustflags="--cfg exact_material_type $rustflags"
 fi

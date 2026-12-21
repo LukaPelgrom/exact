@@ -1017,6 +1017,15 @@ class ExactCanvasView(
         if (node.kind == KIND_BUTTON && wPx > 0f && hPx > 0f) {
             primitives.drawButtonCaption(canvas, scene, node, wPx, hPx, symbols, ink())
         }
+        if (node.kind == KIND_SWITCH && wPx > 0f && hPx > 0f) {
+            primitives.drawSwitch(canvas, node, wPx, hPx, isDarkMode)
+        }
+        if (node.kind == KIND_CHECKBOX && wPx > 0f && hPx > 0f) {
+            primitives.drawCheckbox(canvas, node, wPx, hPx, isDarkMode)
+        }
+        if (node.kind == KIND_SELECT && wPx > 0f && hPx > 0f) {
+            primitives.drawSelect(canvas, scene, node, wPx, hPx, ink())
+        }
         if (node.kind == KIND_TEXT && wPx > 0f) {
             // Shape at the committed width once. Only the visible bounds change on a frame.
             val edges = node.fieldHints
@@ -1072,7 +1081,7 @@ class ExactCanvasView(
                 target.restoreToCount(scSave)
             }
             if (more) postInvalidateOnAnimation()
-        } else if (node.children.isNotEmpty() && node.kind != KIND_SVG) {
+        } else if (node.children.isNotEmpty() && node.kind != KIND_SVG && node.kind != KIND_SELECT) {
             val clipSave = if (node.clipEnabled) {
                 canvas.save().also { primitives.clipChildren(canvas, node, wPx, hPx, hasRadius) }
             } else -1

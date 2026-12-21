@@ -545,6 +545,29 @@ class ExactActivity : PageActivity() {
 
     private fun dispatchPressOnOwner(rev: Long, node: Int, gen: Int) {
         checkInputFrame()
+        val targetNode = scene.nodes[node]
+        if (targetNode != null && !targetNode.isDisabled && targetNode.generation == gen) {
+            if (targetNode.kind == KIND_SWITCH || targetNode.kind == KIND_CHECKBOX) {
+                canvasView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                val nextValue = if (targetNode.isAxChecked) "false" else "true"
+                owner.execute {
+                    val h = sessionHandle
+                    if (h == 0L) return@execute
+                    val ts = nowMs()
+                    Native.nativeEvent(h, rev, node, gen, NATIVE_EVENT_CONTROL_INPUT, nextValue, ts)
+                    Native.nativeEvent(h, rev, node, gen, NATIVE_EVENT_CONTROL_CHANGE, nextValue, ts)
+                    drainOwner()
+                }
+                return
+            }
+            if (targetNode.kind == KIND_SELECT) {
+                val selectState = scene.selectControls[node]
+                if (selectState != null && selectState.options.isNotEmpty()) {
+                    showSelectDialog(rev, node, gen, targetNode.label, selectState)
+                    return
+                }
+            }
+        }
         if (DATE_PICKERS) {
             val handled = scene.showPicker(this, node, gen, darkMode) { value ->
                 checkInputFrame()
@@ -562,6 +585,44 @@ class ExactActivity : PageActivity() {
             externalLink.dispatchPress(this, appHandle, h, rev, node, gen, nowMs())
             drainOwner()
         }
+    }
+
+    private fun showSelectDialog(
+        rev: Long,
+        node: Int,
+        gen: Int,
+        title: String,
+        selectState: SelectControlState,
+    ) {
+        if (isDestroyed || isFinishing) return
+        val theme = if (darkMode) {
+            android.R.style.Theme_DeviceDefault_Dialog_Alert
+        } else {
+            android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+        }
+        val labels = Array<CharSequence>(selectState.options.size) { i ->
+            val opt = selectState.options[i]
+            opt.title.ifEmpty { opt.value }
+        }
+        val builder = android.app.AlertDialog.Builder(this, theme)
+        if (title.isNotEmpty()) builder.setTitle(title)
+        builder.setSingleChoiceItems(labels, selectState.selectedIndex) { dialog, which ->
+            val chosen = selectState.options.getOrNull(which)
+            if (chosen != null && chosen.enabled) {
+                dialog.dismiss()
+                checkInputFrame()
+                owner.execute {
+                    val h = sessionHandle
+                    if (h == 0L) return@execute
+                    val ts = nowMs()
+                    Native.nativeEvent(h, rev, node, gen, NATIVE_EVENT_CONTROL_INPUT, chosen.value, ts)
+                    Native.nativeEvent(h, rev, node, gen, NATIVE_EVENT_CONTROL_CHANGE, chosen.value, ts)
+                    drainOwner()
+                }
+            }
+        }
+        builder.setNegativeButton(android.R.string.cancel, null)
+        builder.show()
     }
 
     private fun dispatchScrollReportOnOwner(targetCanvas: ExactCanvasView, nodeId: Int, offset: Float) {
@@ -1359,6 +1420,8 @@ class ExactActivity : PageActivity() {
         const val EXTRA_INTERNAL_TOKEN = "exact_launch_token"
         const val NATIVE_EVENT_FOCUS = 4
         const val NATIVE_EVENT_BLUR = 5
+        const val NATIVE_EVENT_CONTROL_INPUT = 19
+        const val NATIVE_EVENT_CONTROL_CHANGE = 20
         fun shouldInterceptBack(predictiveBackEnabled: Boolean): Boolean = predictiveBackEnabled
 
         fun shouldSyncFieldText(

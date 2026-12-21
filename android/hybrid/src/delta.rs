@@ -27,6 +27,12 @@ const KIND_VIDEO: u8 = 7;
 const KIND_SVG: u8 = 8;
 #[cfg(all(exact_native, exact_native_views))]
 const KIND_NATIVE_VIEW: u8 = 9;
+#[cfg(exact_native)]
+const KIND_SWITCH: u8 = 10;
+#[cfg(exact_native)]
+const KIND_CHECKBOX: u8 = 11;
+#[cfg(exact_native)]
+const KIND_SELECT: u8 = 12;
 pub(crate) const MASK_PAINT: u8 = 1 << 1;
 pub(crate) const MASK_TEXT_STYLE: u8 = 1 << 2;
 pub(crate) const MASK_CLIP: u8 = 1 << 3;
@@ -529,9 +535,45 @@ impl Session {
             }
             for row in &rev.texts {
                 add_mask(row.node, MASK_TEXT_STR);
+                #[cfg(exact_native)]
+                if snapshot
+                    .item(row.node)
+                    .is_some_and(|i| i.node.kind == Kind::Select as u32)
+                {
+                    add_mask(row.node, MASK_META_STR);
+                } else if let Some(parent) = snapshot.parent(row.node) {
+                    if snapshot
+                        .item(parent)
+                        .is_some_and(|i| i.node.kind == Kind::Select as u32)
+                    {
+                        add_mask(parent, MASK_META_STR | MASK_TEXT_STR);
+                    }
+                }
             }
             for row in &rev.labels {
                 add_mask(row.node, MASK_META_STR);
+                #[cfg(exact_native)]
+                if let Some(parent) = snapshot.parent(row.node) {
+                    if snapshot
+                        .item(parent)
+                        .is_some_and(|i| i.node.kind == Kind::Select as u32)
+                    {
+                        add_mask(parent, MASK_META_STR | MASK_TEXT_STR);
+                    }
+                }
+            }
+            #[cfg(exact_native)]
+            for n in &rev.nodes {
+                if n.kind == Kind::Select as u32 {
+                    add_mask(n.node, MASK_META_STR | MASK_TEXT_STR);
+                } else if let Some(parent) = snapshot.parent(n.node) {
+                    if snapshot
+                        .item(parent)
+                        .is_some_and(|i| i.node.kind == Kind::Select as u32)
+                    {
+                        add_mask(parent, MASK_META_STR | MASK_TEXT_STR);
+                    }
+                }
             }
             #[cfg(exact_native)]
             for row in &rev.fields {
@@ -812,9 +854,21 @@ impl Session {
                         {
                             KIND_NATIVE_VIEW
                         }
+                        #[cfg(exact_native)]
+                        k if k == Kind::Switch as u32 => KIND_SWITCH,
+                        #[cfg(exact_native)]
+                        k if k == Kind::Checkbox as u32 => KIND_CHECKBOX,
+                        #[cfg(exact_native)]
+                        k if k == Kind::Select as u32 => KIND_SELECT,
                         _ => 0,
                     }
                 };
+                #[cfg(exact_native)]
+                if matches!(wire_kind, KIND_SWITCH | KIND_CHECKBOX | KIND_SELECT)
+                    && n.flags & flag::DISABLED == 0
+                {
+                    wire_flags |= flag::PRESSABLE;
+                }
                 push_u32(&mut buf, n.generation);
                 buf.push(wire_kind);
                 buf.push(role);
@@ -1004,6 +1058,25 @@ impl Session {
                 );
                 #[cfg(exact_canvas_images)]
                 if text_color_opt.is_none() && is_symbol {
+                    text_color_opt = Some(self.default_on_surface_argb(dark));
+                }
+                #[cfg(exact_native)]
+                if n.kind == Kind::Switch as u32 || n.kind == Kind::Checkbox as u32 {
+                    #[cfg(exact_dynamic_colours)]
+                    let accent = dynamic_colours::effective_accent_argb(&self.snapshot, id, dark)
+                        .or_else(|| {
+                            self.dynamic_colours
+                                .palette
+                                .map(|p| p.role(dynamic_colours::MaterialRole::Primary, dark))
+                        });
+                    #[cfg(not(exact_dynamic_colours))]
+                    let accent: Option<u32> = None;
+                    text_color_opt = Some(accent.unwrap_or(if dark {
+                        0xFF0A_84FF
+                    } else {
+                        0xFF00_7AFF
+                    }));
+                } else if n.kind == Kind::Select as u32 && text_color_opt.is_none() {
                     text_color_opt = Some(self.default_on_surface_argb(dark));
                 }
                 #[cfg(not(exact_canvas_images))]

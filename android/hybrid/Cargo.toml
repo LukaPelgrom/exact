@@ -75,6 +75,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(exact_video)',
   'cfg(exact_dialogs)',
   'cfg(exact_date_input)',
+  'cfg(exact_select_control)',
+  'cfg(exact_switch_control)',
   'cfg(exact_vectors)',
   'cfg(exact_dynamic_colours)',
   'cfg(exact_no_scene_colours)',

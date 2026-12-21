@@ -140,6 +140,50 @@ pub fn encode_field_hints(
             }
             return;
         }
+        if snapshot
+            .item(node)
+            .is_some_and(|i| i.node.kind == exact_scene::Kind::Select as u32)
+        {
+            buf.push(8);
+            let current_val = snapshot
+                .row::<exact_scene::Text>(node)
+                .map_or("", |(_, t)| t.as_str());
+            let item = snapshot.item(node).unwrap();
+            let mut options: Vec<(&str, &str, bool)> = Vec::new();
+            for &child_id in &item.children {
+                let Some(child) = snapshot.item(child_id) else {
+                    continue;
+                };
+                let title = snapshot
+                    .row::<exact_scene::Text>(child_id)
+                    .map_or("", |(_, t)| t.as_str());
+                let value = snapshot
+                    .row::<exact_scene::Label>(child_id)
+                    .map_or(title, |(_, l)| l.as_str());
+                let enabled = child.node.flags & exact_scene::flag::DISABLED == 0
+                    && !snapshot.authored_inert(child_id);
+                options.push((title, value, enabled));
+            }
+            let selected_idx: i32 = options
+                .iter()
+                .position(|(_, v, _)| *v == current_val)
+                .or_else(|| options.iter().position(|(_, _, en)| *en))
+                .or_else(|| (!options.is_empty()).then_some(0))
+                .map_or(-1, |idx| idx as i32);
+            buf.extend_from_slice(&selected_idx.to_le_bytes());
+            let count = options.len().min(u16::MAX as usize) as u16;
+            buf.extend_from_slice(&count.to_le_bytes());
+            for &(title, value, enabled) in options.iter().take(count as usize) {
+                let tb = title.as_bytes();
+                buf.extend_from_slice(&(tb.len() as u32).to_le_bytes());
+                buf.extend_from_slice(tb);
+                let vb = value.as_bytes();
+                buf.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+                buf.extend_from_slice(vb);
+                buf.push(u8::from(enabled));
+            }
+            return;
+        }
         if !seed_drop {
             if snapshot
                 .item(node)

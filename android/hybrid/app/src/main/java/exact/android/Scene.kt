@@ -20,6 +20,9 @@ const val KIND_IMAGE = 6
 const val KIND_VIDEO = 7
 const val KIND_SVG = 8
 const val KIND_NATIVE_VIEW = 9
+const val KIND_SWITCH = 10
+const val KIND_CHECKBOX = 11
+const val KIND_SELECT = 12
 const val VECTOR_TAIL_MAGIC = 0x45585643
 
 const val FLAG_PRESSABLE = 1 shl 0
@@ -292,6 +295,10 @@ class SceneNode(var id: Int) {
     }
 }
 
+data class SelectOption(val title: String, val value: String, val enabled: Boolean)
+
+data class SelectControlState(val selectedIndex: Int, val options: List<SelectOption>)
+
 class SceneState : PlacementOwner() {
     internal val layoutMotion = LayoutMotion(this)
     internal val transforms = ExactTransforms()
@@ -333,6 +340,7 @@ class SceneState : PlacementOwner() {
     val entryByNode = HashMap<Int, SceneEntry>(8)
     val chromeBars = ArrayList<ChromeBarState>(4)
     var chromeVersion: Int = 0
+    val selectControls = HashMap<Int, SelectControlState>(8)
     internal val tier2 = Tier2Host()
     var editableChanged: Boolean = true
     var gesturesChanged: Boolean = true
@@ -419,6 +427,7 @@ class SceneState : PlacementOwner() {
             if (hardReset) dismissPicker()
             clearPickers()
         }
+        selectControls.clear()
         imageNodesByUrl.clear()
         editableIds.clear()
         _liveRegionIds?.clear()
@@ -516,6 +525,7 @@ class SceneState : PlacementOwner() {
                 scrollRequests?.remove(id)
                 val old = nodes.remove(id)
                 if (DATE_PICKERS) removePicker(id)
+                selectControls.remove(id)
                 if (SCROLL_SNAP) removeSnap(id)
                 vectorRemoveHook?.invoke(id)
                 layoutMotion.remove(id)
@@ -762,12 +772,14 @@ class SceneState : PlacementOwner() {
             if ((mask and MASK_TEXT_STR) != 0) {
                 node.text = readUtf8(buf)
             }
+            var selectChanged = false
             if ((mask and MASK_META_STR) != 0) {
                 node.label = readUtf8(buf)
                 node.testId = readUtf8(buf)
                 node.imageUrl = readUtf8(buf)
                 node.placeholder = readUtf8(buf)
                 if (DATE_PICKERS) removePicker(id)
+                val prevSelect = selectControls.remove(id)
                 node.fieldHints = when (val tag = buf.get().toInt() and 0xFF) {
                     0 -> null
                     1, 3, 5, 6, 7 -> buf.readFieldHints(tag)
@@ -777,7 +789,25 @@ class SceneState : PlacementOwner() {
                         null
                     }
                     4 -> FieldHints(0, 0, buf.float, buf.float, buf.float, buf.float)
+                    8 -> {
+                        val selIdx = buf.int
+                        val optCount = buf.short.toInt() and 0xFFFF
+                        val opts = ArrayList<SelectOption>(optCount)
+                        repeat(optCount) {
+                            val title = readUtf8(buf)
+                            val value = readUtf8(buf)
+                            val enabled = buf.get().toInt() != 0
+                            opts.add(SelectOption(title, value, enabled))
+                        }
+                        val nextSelect = SelectControlState(selIdx, opts)
+                        selectControls[id] = nextSelect
+                        selectChanged = prevSelect != nextSelect
+                        null
+                    }
                     else -> error("unexpected field_hints tag $tag")
+                }
+                if (prevSelect != null && id !in selectControls) {
+                    selectChanged = true
                 }
             }
 
@@ -931,7 +961,10 @@ class SceneState : PlacementOwner() {
                 }
             }
 
-            val visualChanged = isNew || scrolled ||
+            val controlVisualChanged = selectChanged ||
+                ((node.kind == KIND_SWITCH || node.kind == KIND_CHECKBOX || node.kind == KIND_SELECT) &&
+                    ((oldFlags xor node.flags) and (FLAG_AX_CHECKED or FLAG_DISABLED)) != 0)
+            val visualChanged = isNew || scrolled || controlVisualChanged ||
                 oldKind != node.kind ||
                 ((oldFlags xor node.flags) and VISUAL_FLAGS_MASK) != 0 ||
                 oldW != node.width ||
@@ -1477,6 +1510,16 @@ class SceneState : PlacementOwner() {
         var face: SceneNode? = null
         var symbol: SceneNode? = null
         var leading = false
+    }
+
+    fun selectDisplayTitle(node: SceneNode): String {
+        val state = selectControls[node.id]
+        if (state != null) {
+            val opt = state.options.getOrNull(state.selectedIndex)
+            if (opt != null && opt.title.isNotEmpty()) return opt.title
+            if (opt != null && opt.value.isNotEmpty()) return opt.value
+        }
+        return node.text
     }
 
     fun buttonCaption(node: SceneNode) = ButtonCaption().also {

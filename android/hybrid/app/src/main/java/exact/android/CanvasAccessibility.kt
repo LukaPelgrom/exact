@@ -1011,6 +1011,9 @@ internal class CanvasAccessibility(
         val isLiveOrContainer = node.isAxLive || isContainerRole(node.role)
         if (node.kind == KIND_TEXT) {
             info.text = if (INLINE_PARAGRAPHS) scene.paragraphText(node) else node.text
+        } else if (node.kind == KIND_SELECT) {
+            val title = scene.selectDisplayTitle(node)
+            if (title.isNotEmpty()) info.text = title
         } else if (node.isPressable ||
             (isSemanticRole(node.role) && !isLiveOrContainer) ||
             ((node.isAxLive || isLiveContainerRole(node.role)) && virtualChildren.isNullOrEmpty())
