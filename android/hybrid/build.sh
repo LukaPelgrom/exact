@@ -1397,7 +1397,7 @@ if [ -f "$nv_stage/src/resources.zip" ]; then
     set -- --stable-ids "$nv_stage/src/resource-ids.txt" "$nv_stage/src/resources.zip"
 else
     python3 - "$app_dir" "$stage/AndroidManifest.xml" "$stage/app_res" <<'PYEOF'
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, struct, subprocess, sys, zlib
 from pathlib import Path
 
 app_dir, manifest_path, res_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
@@ -1421,6 +1421,154 @@ def norm_hex(raw, fallback):
         # CSS #RRGGBBAA -> Android #AARRGGBB
         return "#" + s[7:9] + s[1:7]
     return fallback
+
+def decode_png_rgba(path):
+    raw = path.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    w = h = depth = ctype = interlace = 0
+    idat = bytearray()
+    while pos + 8 <= len(raw):
+        length, kind = struct.unpack(">I4s", raw[pos:pos + 8])
+        chunk = raw[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR" and len(chunk) >= 13:
+            w, h, depth, ctype, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+    if w <= 0 or h <= 0 or depth != 8 or interlace != 0 or ctype not in (0, 2, 4, 6):
+        return None
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    stride = w * bpp
+    data = zlib.decompress(bytes(idat))
+    if len(data) < h * (stride + 1):
+        return None
+    rows = []
+    prev = bytes(stride)
+    idx = 0
+    for _ in range(h):
+        ftype = data[idx]
+        idx += 1
+        cur = bytearray(data[idx:idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (cur[i] + pr) & 0xFF
+        elif ftype != 0:
+            return None
+        rows.append(bytes(cur))
+        prev = rows[-1]
+    rgba = []
+    for row in rows:
+        out = bytearray(w * 4)
+        if ctype == 6:
+            out[:] = row
+        elif ctype == 2:
+            for x in range(w):
+                out[x * 4:x * 4 + 3] = row[x * 3:x * 3 + 3]
+                out[x * 4 + 3] = 255
+        elif ctype == 4:
+            for x in range(w):
+                g, a = row[x * 2], row[x * 2 + 1]
+                out[x * 4:x * 4 + 4] = bytes((g, g, g, a))
+        else:
+            for x in range(w):
+                g = row[x]
+                out[x * 4:x * 4 + 4] = bytes((g, g, g, 255))
+        rgba.append(bytes(out))
+    return w, h, rgba
+
+def encode_png_rgba(path, w, h, rows):
+    def chunk(kind, payload):
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        raw.extend(row)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    out.extend(chunk(b"IHDR", ihdr))
+    out.extend(chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
+    out.extend(chunk(b"IEND", b""))
+    path.write_bytes(bytes(out))
+
+def build_adaptive_foreground(src_icon, dst_fg, fallback_bg):
+    canvas = 432
+    inner = 288
+    pad = (canvas - inner) // 2
+    tmp_inner = dst_fg.parent / ".ic_launcher_inner.png"
+    sips = shutil.which("sips")
+    if sips:
+        subprocess.run([sips, "-z", str(inner), str(inner), "-s", "format", "png", str(src_icon), "--out", str(tmp_inner)],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    decoded = decode_png_rgba(tmp_inner) if tmp_inner.is_file() else decode_png_rgba(src_icon)
+    if tmp_inner.is_file():
+        tmp_inner.unlink()
+    if decoded is None:
+        return None
+    w, h, rows = decoded
+    if w != inner or h != inner:
+        # Nearest-neighbor downscale fallback when sips is unavailable (e.g., Linux).
+        scaled = []
+        for y in range(inner):
+            sy = (y * h) // inner
+            srow = rows[sy]
+            out = bytearray(inner * 4)
+            for x in range(inner):
+                sx = (x * w) // inner
+                out[x * 4:x * 4 + 4] = srow[sx * 4:sx * 4 + 4]
+            scaled.append(bytes(out))
+        w, h, rows = inner, inner, scaled
+    corners = [
+        rows[0][0:4],
+        rows[0][(w - 1) * 4:w * 4],
+        rows[h - 1][0:4],
+        rows[h - 1][(w - 1) * 4:w * 4],
+    ]
+    opaque = all(c[3] == 255 for c in corners)
+    bg_hex = fallback_bg
+    if opaque:
+        r = sum(c[0] for c in corners) // 4
+        g = sum(c[1] for c in corners) // 4
+        b = sum(c[2] for c in corners) // 4
+        bg_hex = f"#{r:02X}{g:02X}{b:02X}"
+    out_rows = []
+    empty_row = bytes(canvas * 4)
+    for y in range(canvas):
+        iy = y - pad
+        if not opaque and (iy < 0 or iy >= h):
+            out_rows.append(empty_row)
+            continue
+        sy = 0 if iy < 0 else (h - 1 if iy >= h else iy)
+        srow = rows[sy]
+        if opaque:
+            left_px = srow[0:4]
+            right_px = srow[(w - 1) * 4:w * 4]
+            out_rows.append(left_px * pad + srow + right_px * (canvas - pad - w))
+        else:
+            out_rows.append(bytes(pad * 4) + srow + bytes((canvas - pad - w) * 4))
+    encode_png_rgba(dst_fg, canvas, canvas, out_rows)
+    return bg_hex
 
 light_bg = norm_hex(manifest_json.get("background_color"), "#FFFFFF")
 dark_obj = manifest_json.get("color_scheme_dark")
@@ -1456,6 +1604,8 @@ if isinstance(icons, list):
         icon_file = candidates[0][2]
 
 has_icon = False
+has_adaptive = False
+adaptive_bg = light_bg
 if icon_file is not None:
     mip = res_dir / "mipmap-xxxhdpi"
     mip.mkdir(parents=True, exist_ok=True)
@@ -1467,6 +1617,20 @@ if icon_file is not None:
     if not dst.is_file():
         shutil.copyfile(icon_file, dst)
     has_icon = dst.is_file()
+    fg = mip / "ic_launcher_foreground.png"
+    sampled_bg = build_adaptive_foreground(icon_file, fg, light_bg)
+    if sampled_bg is not None and fg.is_file():
+        adaptive_bg = sampled_bg
+        has_adaptive = True
+        anydpi = res_dir / "mipmap-anydpi-v26"
+        anydpi.mkdir(parents=True, exist_ok=True)
+        adaptive_xml = """<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background"/>
+    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+</adaptive-icon>
+"""
+        (anydpi / "ic_launcher.xml").write_text(adaptive_xml, encoding="utf-8")
 
 icon_splash = '\n        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>' if has_icon else ""
 styles = {
@@ -1501,6 +1665,12 @@ styles = {
 </resources>
 """,
 }
+if has_adaptive:
+    styles["values/ic_launcher_background.xml"] = f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">{adaptive_bg}</color>
+</resources>
+"""
 for rel, body in styles.items():
     out = res_dir / rel
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -1185,6 +1185,42 @@ component App
             "EXDG decoder must fail closed on invalid grabber mode"
         );
     }
+
+    #[test]
+    fn alert_message_deduplicates_leading_line_matching_dialog_title() {
+        const DUP_ALERT: &str = r##"
+component App:
+  view:
+    column width="100%" height="100%":
+      button commandfor="opts" command="show-modal" testId="open-opts":
+        text "Open"
+      dialog id="opts" role="alertdialog" aria-label="Options" testId="opts-dlg":
+        text "Options"
+        text "Choose an action."
+        button commandfor="opts" command="close" testId="act-ok":
+          text "OK"
+"##;
+        let plan = contract::compile(DUP_ALERT).expect("compile").encode();
+        let mut session =
+            Session::boot(&plan, 1, viewport(), SafeAreaInsets::default(), FixedMeasure)
+                .expect("boot");
+        let mut mirror = Mirror::default();
+        pump_all(&mut session, &mut mirror);
+
+        let open_id = mirror.by_test_id("open-opts").unwrap();
+        assert!(session.press(mirror.revision, open_id, mirror.nodes[&open_id].generation, 1));
+        pump_all(&mut session, &mut mirror);
+        let row = mirror
+            .dialogs
+            .as_ref()
+            .unwrap()
+            .dialogs
+            .first()
+            .expect("alert row");
+        assert!(row.open);
+        assert_eq!(row.title, "Options");
+        assert_eq!(row.message, "Choose an action.");
+    }
 }
 
 #[cfg(not(exact_dialogs))]

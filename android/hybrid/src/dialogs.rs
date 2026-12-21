@@ -371,6 +371,7 @@ pub fn classify_press(snapshot: &Snapshot, node: u32) -> DialogPressAction {
 fn collect_dialog_message_and_actions(
     snapshot: &Snapshot,
     dialog_id: u32,
+    dialog_title: &str,
     test_ids: &std::collections::HashMap<u32, String>,
 ) -> (String, Vec<DialogTailAction>) {
     let mut messages = Vec::new();
@@ -421,6 +422,14 @@ fn collect_dialog_message_and_actions(
             }
         }
     }
+    let trimmed_title = dialog_title.trim();
+    if !trimmed_title.is_empty()
+        && messages
+            .first()
+            .is_some_and(|first| first.trim() == trimmed_title)
+    {
+        messages.remove(0);
+    }
     (messages.join("\n"), actions)
 }
 
@@ -446,7 +455,7 @@ fn build_dialog_tail(
             (text.clone(), String::new())
         };
         let (message, actions) = if dlg.kind == 0 || dlg.kind == 2 {
-            collect_dialog_message_and_actions(snapshot, id, test_ids)
+            collect_dialog_message_and_actions(snapshot, id, &title, test_ids)
         } else {
             (String::new(), Vec::new())
         };

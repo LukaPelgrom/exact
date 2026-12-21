@@ -509,6 +509,37 @@ component App
         let r2 = decode_paint_with_radii(&d2);
         assert_eq!(r2[&cap_id].3, [40.0; 4]);
     }
+
+    #[test]
+    fn low_alpha_glaze_over_glass_material_composites_opaque_elevated_surface() {
+        const APP: &str = r##"
+component App
+  view
+    column width="100%" height="100%"
+      row backgroundMaterial="glass" background-color="rgba(255, 255, 255, 0.04)" width=180 height=56
+        text "GlazedPill"
+"##;
+        let mut session = Session::boot(
+            &compile_plan(APP),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .expect("boot");
+        assert!(session.set_dark(true));
+        let delta = session.take_and_acknowledge_delta().expect("delta");
+        let paint = decode_paint_rows(&delta);
+        let (pill_id, _) = find_by_text(&session, "GlazedPill");
+        let (bg_argb, bt, bc) = paint[&pill_id];
+        let alpha = bg_argb >> 24;
+        assert!(
+            alpha >= 0xF0,
+            "low-alpha glaze over glass must composite onto an opaque-elevated surface, got 0x{bg_argb:08X}"
+        );
+        assert!((bt - 0.5).abs() < 0.01, "glazed glass keeps 0.5pt hairline border");
+        assert_eq!(bc, 0x2EFF_FFFF);
+    }
 }
 
 #[test]

@@ -234,6 +234,27 @@ pub(crate) fn button_face_background_rgba(face: &ButtonFace, dark: bool) -> Opti
 }
 
 #[cfg(exact_native)]
+fn composite_rgba_over(src: u32, dst: u32) -> u32 {
+    let sa = (src & 0xFF) as f32 / 255.0;
+    let da = (dst & 0xFF) as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return 0;
+    }
+    let blend = |shift: u32| -> u32 {
+        let s = ((src >> shift) & 0xFF) as f32;
+        let d = ((dst >> shift) & 0xFF) as f32;
+        let c = (s * sa + d * da * (1.0 - sa)) / out_a;
+        c.round().clamp(0.0, 255.0) as u32
+    };
+    let r = blend(24);
+    let g = blend(16);
+    let b = blend(8);
+    let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+#[cfg(exact_native)]
 fn apply_translucent_fallback(
     fallback_rgba: u32,
     dark: bool,
@@ -241,10 +262,20 @@ fn apply_translucent_fallback(
     borders: &mut [f32; 4],
     colors: &mut [u32; 4],
 ) {
-    let applied_fallback_bg = (*bg & 0xFF) == 0 && fallback_rgba != 0;
-    if applied_fallback_bg {
+    let bg_alpha = *bg & 0xFF;
+    let applied_fallback_bg = if bg_alpha == 0 && fallback_rgba != 0 {
         *bg = fallback_rgba;
-    }
+        true
+    } else if bg_alpha > 0 && bg_alpha < 0x40 && fallback_rgba != 0 {
+        // A faint glaze authored over a blur material (e.g., 4% white over dark glass) needs the
+        // opaque-elevated material surface underneath on Android HWUI so scrolled content behind
+        // floating pills cannot bleed through.
+        let elevated = (fallback_rgba & 0xFFFF_FF00) | (fallback_rgba & 0xFF).max(0xF5);
+        *bg = composite_rgba_over(*bg, elevated);
+        true
+    } else {
+        false
+    };
     if applied_fallback_bg && *borders == [0.0; 4] {
         let hairline = if dark { 0xFFFF_FF2E } else { 0x0000_001F };
         *borders = [0.5; 4];

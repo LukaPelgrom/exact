@@ -61,6 +61,9 @@ fn app_launcher_mipmap_icon_passes_without_library_inventory() {
     for (name, data) in [
         ("resources.arsc", &b"table"[..]),
         ("res/mipmap-xxxhdpi/ic_launcher.png", &b"png"[..]),
+        ("res/mipmap-xxxhdpi/ic_launcher_foreground.png", &b"fg"[..]),
+        ("res/mipmap-anydpi-v26/ic_launcher.xml", &b"xml"[..]),
+        ("res/mipmap-anydpi-v26/ic_launcher_round.xml", &b"rxml"[..]),
     ] {
         receipt
             .record(&Entry {

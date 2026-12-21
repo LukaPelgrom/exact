@@ -424,4 +424,135 @@ component App:
         assert_eq!(close_item.node_id, 0);
         assert_eq!(close_item.label, "Close");
     }
+
+    #[test]
+    fn native_top_bar_maps_plain_back_text_to_back_icon_and_keeps_cancel_text() {
+        use exact_android::chrome_delta::ITEM_FLAG_IS_BACK;
+        let app = r##"
+routes nav:
+  home "/":
+    detail "/detail"
+    sheet "/sheet" modal
+
+component App:
+  action openDetail:
+    nav = push(nav, "/detail")
+  action openSheet:
+    nav = push(nav, "/sheet")
+  action goBack:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              h2 "Home"
+              button press=openDetail testId="open-detail":
+                text "Detail"
+              button press=openSheet testId="open-sheet":
+                text "Sheet"
+            text "Root"
+        if e.name == "detail":
+          column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              button id="back" press=goBack aria-label="Back" testId="detail-back":
+                text "Back"
+              h2 "Detail"
+            text "Body"
+        if e.name == "sheet":
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              button id="back" press=goBack aria-label="Cancel" testId="sheet-cancel":
+                text "Cancel"
+              h2 "Sheet"
+            text "Modal"
+"##;
+        let plan = contract::compile(app).unwrap().encode();
+        let mut session =
+            Session::boot(&plan, 1, DEFAULT_VIEWPORT, SafeAreaInsets::default(), FixedMeasure)
+                .unwrap();
+        assert!(session.set_native_top_bar(true));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        let snap1 = session.snapshot();
+        let entries1 = exact_android::entries_delta::extract_entries_with(snap1, &[], None, None);
+        let bars1 = exact_android::chrome_delta::extract_chrome_bars(
+            snap1,
+            &entries1,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let open_detail = &bars1[0].trailing[0];
+        assert!(session.press(snap1.header.revision, open_detail.node_id, open_detail.generation, 1));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        let snap2 = session.snapshot();
+        let entries2 = exact_android::entries_delta::extract_entries_with(snap2, &[], None, None);
+        let bars2 = exact_android::chrome_delta::extract_chrome_bars(
+            snap2,
+            &entries2,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let detail_bar = bars2.iter().find(|b| b.title == "Detail").expect("Detail bar");
+        let back_item = detail_bar
+            .leading
+            .iter()
+            .find(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0)
+            .expect("Detail leading back item");
+        assert_eq!(back_item.label, "Back");
+        #[cfg(exact_canvas_images)]
+        {
+            assert!(
+                back_item.icon_vec.starts_with("exact-vec:"),
+                "plain text Back button must synthesize back arrow vector"
+            );
+            assert!(back_item.title.is_empty(), "icon-backed Back must clear duplicate text title");
+        }
+
+        // Go back and open sheet with explicit "Cancel" text action.
+        assert!(session.press(snap2.header.revision, back_item.node_id, back_item.generation, 2));
+        while session.take_and_acknowledge_delta().is_some() {}
+        let snap3 = session.snapshot();
+        let entries3 = exact_android::entries_delta::extract_entries_with(snap3, &[], None, None);
+        let bars3 = exact_android::chrome_delta::extract_chrome_bars(
+            snap3,
+            &entries3,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let open_sheet = &bars3[0].trailing[1];
+        assert!(session.press(snap3.header.revision, open_sheet.node_id, open_sheet.generation, 3));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        let snap4 = session.snapshot();
+        let entries4 = exact_android::entries_delta::extract_entries_with(snap4, &[], None, None);
+        let bars4 = exact_android::chrome_delta::extract_chrome_bars(
+            snap4,
+            &entries4,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let sheet_bar = bars4.iter().find(|b| b.title == "Sheet").expect("Sheet bar");
+        let cancel_item = sheet_bar
+            .leading
+            .iter()
+            .find(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0)
+            .expect("Sheet Cancel item");
+        assert_eq!(cancel_item.title, "Cancel");
+        assert!(cancel_item.icon_vec.is_empty(), "explicit Cancel label must stay text");
+    }
 }

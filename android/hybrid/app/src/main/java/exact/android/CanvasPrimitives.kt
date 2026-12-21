@@ -352,12 +352,14 @@ internal class CanvasPrimitives(
     fun drawBackground(canvas: Canvas, scene: SceneState, node: SceneNode, wPx: Float, hPx: Float, hasRadius: Boolean) {
         if (!EXACT_GRADIENTS_ENABLED || (node.bgColor != 0 && !scene.gradients.isOpaque(node.id))) {
             val paint = if (hasRadius) fillPaint else rectFillPaint
-            // Android HWUI renders glass materials without live backdrop blur; elevate untinted
-            // glass fallback tokens to crisp Material 3 high-opacity containers so scrolling list
-            // text never bleeds sharply through floating search bars or action pills.
+            // Android HWUI renders blur materials without live backdrop blur; elevate untinted
+            // glass and sidebar fallback tokens to crisp Material 3 high-opacity containers so
+            // scrolling list text never bleeds sharply through floating bars or action pills.
             paint.color = when (node.bgColor) {
-                0xB3262629.toInt() -> 0xFC1C1F27.toInt()
-                0xB3FFFFFF.toInt() -> 0xFCFFFFFF.toInt()
+                0xB3262629.toInt() -> 0xFF1C1F27.toInt()
+                0xB3FFFFFF.toInt() -> 0xFFFFFFFF.toInt()
+                0xB31E1E1E.toInt() -> 0xFA14171E.toInt()
+                0xB3EEEEEE.toInt() -> 0xFAF2F3F7.toInt()
                 else -> node.bgColor
             }
             drawFill(canvas, paint, node, wPx, hPx, hasRadius)

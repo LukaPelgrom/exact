@@ -251,17 +251,32 @@ fn build_item_wire(
         palette,
     );
     let mut icon_vec = find_symbol_vec_in_subtree(snapshot, node_id, spec_symbol);
-    let title = if !spec_title.is_empty() {
+    let mut title = if !spec_title.is_empty() {
         spec_title.to_owned()
     } else if icon_vec.is_empty() {
         find_text_in_subtree(snapshot, node_id)
     } else {
         String::new()
     };
-    if is_back && icon_vec.is_empty() && title.is_empty() {
-        #[cfg(exact_canvas_images)]
-        {
-            icon_vec = crate::symbols::encode_symbol("back").unwrap_or_default();
+    let original_title = title.clone();
+    if is_back && icon_vec.is_empty() {
+        let synthesized = if title.is_empty() || title.eq_ignore_ascii_case("back") {
+            Some("back")
+        } else if title.eq_ignore_ascii_case("close") {
+            Some("close")
+        } else {
+            None
+        };
+        if let Some(sym) = synthesized {
+            #[cfg(exact_canvas_images)]
+            {
+                icon_vec = crate::symbols::encode_symbol(sym).unwrap_or_default();
+                if !icon_vec.is_empty() {
+                    title.clear();
+                }
+            }
+            #[cfg(not(exact_canvas_images))]
+            let _ = sym;
         }
     }
     let label = if !spec_label.is_empty() {
@@ -271,8 +286,8 @@ fn build_item_wire(
         .filter(|(_, s)| !s.is_empty())
     {
         ax_label.clone()
-    } else if !title.is_empty() {
-        title.clone()
+    } else if !original_title.is_empty() {
+        original_title
     } else if is_back {
         "Back".to_owned()
     } else {

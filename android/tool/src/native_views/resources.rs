@@ -255,7 +255,11 @@ fn is_app_launcher_icon(name: &str) -> bool {
         folder.starts_with("mipmap-")
             && matches!(
                 file,
-                "ic_launcher.png" | "ic_launcher_foreground.png" | "ic_launcher.xml"
+                "ic_launcher.png"
+                    | "ic_launcher_round.png"
+                    | "ic_launcher_foreground.png"
+                    | "ic_launcher.xml"
+                    | "ic_launcher_round.xml"
             )
     })
 }
