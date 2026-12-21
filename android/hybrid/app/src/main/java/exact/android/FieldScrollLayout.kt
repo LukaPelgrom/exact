@@ -172,11 +172,18 @@ internal open class FieldScrollLayout(context: Context) : FrameLayout(context) {
     ) {
         var scrolling = false
 
-        fun canHandOff(dx: Float, dy: Float): Boolean {
-            if (dx >= abs(dy) || edit.canScrollVertically(if (dy < 0) 1 else -1)) return false
+        fun canHandOff(dx: Float, dy: Float, deltaX: Float): Boolean {
             if (!isCanvasTargetLive(scene, id, generation, canvas.renderRootOverride)) return false
             val lock = hit.choose(scene, dx, abs(dy))
-            return lock.axis == ExactCanvasView.SCROLL_AXIS_Y && scene.nodes[lock.nodeId]?.canScrollY == true
+            return when (lock.axis) {
+                ExactCanvasView.SCROLL_AXIS_Y ->
+                    dx < abs(dy) && !edit.canScrollVertically(if (dy < 0) 1 else -1) &&
+                        scene.nodes[lock.nodeId]?.canScrollY == true
+                ExactCanvasView.SCROLL_AXIS_X ->
+                    dx >= abs(dy) && !edit.canScrollHorizontally(if (deltaX < 0) 1 else -1) &&
+                        scene.nodes[lock.nodeId]?.canScrollX == true
+                else -> false
+            }
         }
     }
 
@@ -216,10 +223,11 @@ internal open class FieldScrollLayout(context: Context) : FrameLayout(context) {
                 contact = null
                 return super.dispatchTouchEvent(event)
             }
-            val dx = abs(event.x - c.x)
+            val deltaX = event.x - c.x
+            val dx = abs(deltaX)
             val dy = event.y - c.y
             if (maxOf(dx, abs(dy)) <= canvas.touchSlop) return super.dispatchTouchEvent(event)
-            if (!c.canHandOff(dx, dy)) {
+            if (!c.canHandOff(dx, dy, deltaX)) {
                 contact = null
                 return super.dispatchTouchEvent(event)
             }
