@@ -741,6 +741,7 @@ use menus::POPOVER_ERR;
 
 const UIKIT_BAR_MENUS: bool = cfg!(all(
     not(exact_host_appkit),
+    not(target_os = "android"),
     any(not(exact_core_product), exact_bar_menus)
 ));
 
@@ -943,7 +944,7 @@ impl Dialogs {
         tables.sides.dialogparts.clear();
         tables.sides.invocations.clear();
         tables.sides.context_menus.clear();
-        let popovers_presented = cfg!(exact_host_appkit);
+        let popovers_presented = cfg!(any(exact_host_appkit, target_os = "android"));
         // The projection has already placed every row, including rows shifted by splices.
         let item_at = |node| {
             numbers
