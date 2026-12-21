@@ -163,6 +163,71 @@ component App
     );
 }
 
+#[test]
+fn dark_mode_updates_viewport_prefers_color_scheme_on_boot_and_live_toggle() {
+    let src = r##"
+type Prefs = { prefersColorScheme: string }
+component App
+  resource vp = exactViewport() as shape Prefs
+  view
+    column width="100%" height="100%" background-color="light-dark(#ffffff, #000000)"
+      text vp.prefersColorScheme testId="scheme"
+"##;
+    let plan = contract::compile(src).unwrap().encode();
+    let viewport = Viewport {
+        width: 390.0,
+        height: 844.0,
+        font: 16.0,
+    };
+    let read_scheme = |session: &Session| -> String {
+        session
+            .snapshot()
+            .all_reading_order()
+            .into_iter()
+            .find_map(|id| {
+                session
+                    .snapshot()
+                    .row::<exact_scene::Text>(id)
+                    .map(|(_, s)| s.clone())
+            })
+            .unwrap_or_default()
+    };
+
+    // Live toggle: light -> dark -> geometry resize -> light.
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    assert!(session.take_and_acknowledge_delta().is_some());
+    assert_eq!(read_scheme(&session), "light");
+
+    assert!(session.set_dark(true));
+    let dark_delta = session
+        .take_and_acknowledge_delta()
+        .expect("dark toggle emits whole refresh delta")
+        .to_vec();
+    assert_eq!(dark_delta[12], 1);
+    assert_eq!(read_scheme(&session), "dark");
+
+    // A geometry resize preserves prefersColorScheme="dark".
+    let taller = Viewport {
+        height: 900.0,
+        ..viewport
+    };
+    let _ = session.resize(taller, SafeAreaInsets::default(), 10);
+    let _ = session.take_and_acknowledge_delta();
+    assert_eq!(read_scheme(&session), "dark");
+
+    assert!(session.set_dark(false));
+    assert!(session.take_and_acknowledge_delta().is_some());
+    assert_eq!(read_scheme(&session), "light");
+
+    // Cold boot in dark mode before the first revision is taken.
+    let mut cold_dark =
+        Session::boot(&plan, 2, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    assert!(cold_dark.set_dark(true));
+    assert!(cold_dark.take_and_acknowledge_delta().is_some());
+    assert_eq!(read_scheme(&cold_dark), "dark");
+}
+
 #[cfg(all(exact_native, exact_scene_admission))]
 #[test]
 fn colour_scope_overrides_host_scheme_for_material_paint_and_text_and_refuses_seed() {

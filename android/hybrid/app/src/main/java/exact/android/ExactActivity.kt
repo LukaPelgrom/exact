@@ -882,6 +882,7 @@ class ExactActivity : PageActivity() {
         if (darkChanged) window.applySystemBarAppearance(nextDark)
         windowInsets.padded?.let(::padSafeArea)
         syncTopAppBar()
+        syncNativeFields()
         owner.execute {
             val h = sessionHandle
             if (h == 0L) return@execute

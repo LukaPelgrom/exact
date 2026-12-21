@@ -525,6 +525,7 @@ impl Session {
     /// Update the active colour scheme (`true` = dark, `false` = light).
     /// Returns `true` when the colour scheme changed.
     pub fn set_dark(&mut self, dark: bool) -> bool {
+        const PREF_DARK_SCHEME: u32 = 16;
         #[cfg(test)]
         if self.seed_ignore_dark {
             return false;
@@ -533,6 +534,13 @@ impl Session {
             return false;
         }
         self.dark = dark;
+        let mut sample = self.engine.viewport_sample();
+        if dark {
+            sample.preferences |= PREF_DARK_SCHEME;
+        } else {
+            sample.preferences &= !PREF_DARK_SCHEME;
+        }
+        let _ = self.engine.resize_with_sample(sample);
         if !self.roots.is_empty() {
             self.pending_theme_refresh = true;
         }

@@ -703,6 +703,9 @@ class ExactCanvasView(
                     canvas.restoreToCount(save)
                 }
             } else {
+                if (!hasOpaqueCanvasCover()) {
+                    canvas.drawColor(themeState.surfaceArgb(isDarkMode))
+                }
                 for (rootId in scene.roots) {
                     val root = scene.nodes[rootId] ?: continue
                     drawNode(canvas, root, canCache = true, cacheDepth = 0)
@@ -744,6 +747,27 @@ class ExactCanvasView(
 
     /** The scheme's colour for text that names none. */
     private fun ink(dark: Boolean = isDarkMode): Int = themeState.onSurfaceArgb(dark)
+
+    private fun hasOpaqueCanvasCover(): Boolean {
+        if (width <= 0 || height <= 0 || density <= 0f) return false
+        val vw = width / density
+        val vh = height / density
+        for (rootId in scene.roots) {
+            val root = scene.nodes[rootId] ?: continue
+            if (root.isCovered || root.isDialogRoot || root.opacity < 0.999f) continue
+            if ((root.bgColor ushr 24) == 0xFF &&
+                root.shownX <= 0.5f &&
+                root.shownY <= 0.5f &&
+                root.shownX + root.shownWidth >= vw - 0.5f &&
+                root.shownY + root.shownHeight >= vh - 0.5f &&
+                root.radiusTL <= 0f && root.radiusTR <= 0f &&
+                root.radiusBR <= 0f && root.radiusBL <= 0f
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun isOccludedByOpaqueChild(node: SceneNode, parentHasRadius: Boolean): Boolean {
         val pbOutId = if (ExactPredictiveBack.ENABLED && drawPbFrame != null) predictiveBack?.outgoingNodeId ?: 0 else 0
