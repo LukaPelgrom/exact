@@ -831,6 +831,42 @@ fn passive_readout_chrome_item_is_refused_by_accepts_target() {
     );
 }
 
+#[cfg(exact_native)]
+#[test]
+fn chrome_back_control_inside_covered_header_passes_accepts_target() {
+    let route = node_item(1, 1, 0., 0, vec![2]);
+    let header = node_item(2, 1, 0., 0, vec![3, 4]);
+    let mut back = node_item(3, 1, 0., flag::PRESSABLE, vec![]);
+    back.node.kind = Kind::Button as u32;
+    let mut disabled_back = node_item(4, 1, 0., flag::PRESSABLE | flag::DISABLED, vec![]);
+    disabled_back.node.kind = Kind::Button as u32;
+    let mut sides = Sides::default();
+    sides.chrome.insert(
+        1,
+        (Chrome { node: 1, bar: 1, header: 2, back: 3, ..Chrome::default() }, String::new()),
+    );
+    sides.covered.insert(2, (Covered::new(2, 1), String::new()));
+    let h = Header {
+        schema: SCHEMA,
+        session: 1,
+        generation: 1,
+        revision: 1,
+        whole: 1,
+        ..Header::default()
+    };
+    let rev = encode(h, &[1], &[&route, &header, &back, &disabled_back], &sides, vec![]).unwrap();
+    let mut snap = Snapshot::default();
+    snap.apply(&rev).unwrap();
+    assert!(
+        snap.accepts_target(&Target { revision: 1, node: 3, generation: 1 }),
+        "authored Chrome.back button inside covered header must pass accepts_target"
+    );
+    assert!(
+        !snap.accepts_target(&Target { revision: 1, node: 4, generation: 1 }),
+        "non-back button inside covered header without ChromeItem must remain refused"
+    );
+}
+
 #[test]
 fn direct_side_apply_matches_reference_across_deltas_utf8_unsorted_and_fail_closed() {
     let mut direct = Snapshot::default();

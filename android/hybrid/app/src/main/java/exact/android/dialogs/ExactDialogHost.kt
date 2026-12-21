@@ -819,6 +819,7 @@ internal class ExactDialogHost(
             android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
         }
         val builder = AlertDialog.Builder(activity, theme)
+        val dialogCtx = builder.context
         if (spec.title.isNotEmpty()) builder.setTitle(spec.title)
         // We intercept Back and outside-touch ourselves so `cancel` + `preventDefault()` never
         // auto-dismisses the Android dialog before Rust decides.
@@ -833,14 +834,14 @@ internal class ExactDialogHost(
         var recordRef: PresentedDialog? = null
 
         if (useList || hasPromptField) {
-            val container = LinearLayout(activity).apply {
+            val container = LinearLayout(dialogCtx).apply {
                 orientation = LinearLayout.VERTICAL
                 val padH = (20 * density).roundToInt()
                 val padTop = (8 * density).roundToInt()
                 setPadding(padH, padTop, padH, padTop)
             }
             if (spec.message.isNotEmpty()) {
-                val tv = TextView(activity).apply {
+                val tv = TextView(dialogCtx).apply {
                     text = spec.message
                     textSize = 15f
                     setPadding(0, 0, 0, (12 * density).roundToInt())
@@ -855,7 +856,7 @@ internal class ExactDialogHost(
                 )
             }
             if (hasPromptField) {
-                val fieldFrame = FrameLayout(activity)
+                val fieldFrame = FrameLayout(dialogCtx)
                 val fh = onCreateSheetFieldHost(fieldFrame, null) {
                     activityActive && recordRef != null && presented[spec.node] === recordRef && isTopmostDialog(spec.node)
                 }
@@ -870,13 +871,13 @@ internal class ExactDialogHost(
                 )
             }
             if (useList) {
-                adapter = AlertActionAdapter(activity, activity.packageName) { act ->
+                adapter = AlertActionAdapter(dialogCtx, activity.packageName) { act ->
                     if (presented[spec.node] === recordRef) {
                         dispatchActivateAlertAction(scene.revision, act.node, act.generation)
                     }
                 }
                 adapter.replaceAll(spec.actions)
-                val listView = ListView(activity).apply {
+                val listView = ListView(dialogCtx).apply {
                     this.adapter = adapter
                 }
                 container.addView(

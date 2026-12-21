@@ -380,6 +380,45 @@ impl Snapshot {
                     );
                 }
             }
+            if self.has_covered() {
+                let mut at = input_read(facts, || self.parent(id));
+                let mut saw_covered_header: Option<u32> = None;
+                while let Some(ancestor) = at {
+                    if saw_covered_header.is_none()
+                        && input_read(facts, || self.row::<crate::Covered>(ancestor))
+                            .is_some_and(|(r, _)| r.whole != 0)
+                    {
+                        saw_covered_header = Some(ancestor);
+                    }
+                    if let Some((chrome, _)) =
+                        input_read(facts, || self.row::<crate::Chrome>(ancestor))
+                    {
+                        if chrome.back == id
+                            && chrome.bar != 2
+                            && chrome.header != 0
+                            && saw_covered_header == Some(chrome.header)
+                        {
+                            let enabled = input_read(facts, || self.item(id))
+                                .is_some_and(|it| it.node.flags & flag::DISABLED == 0);
+                            if !enabled {
+                                return false;
+                            }
+                            if self.presenter_blocked() && !self.modals.contains(&ancestor) {
+                                return false;
+                            }
+                            return !self.inert_reading_skipping(
+                                id,
+                                facts,
+                                self.authored_inert != 0,
+                                self.has_coverage(),
+                                Some(chrome.header),
+                            );
+                        }
+                        break;
+                    }
+                    at = input_read(facts, || self.parent(ancestor));
+                }
+            }
         }
         let _ = (id, facts);
         false

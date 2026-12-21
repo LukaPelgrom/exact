@@ -130,7 +130,7 @@ component App:
   action pick(name: string):
     nav = select(nav, name)
   view:
-    main navigationKey=`${top(nav).id}` navigationBack="goBack" width="100%" height="100%" display="flex" flex-direction="column":
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
       for tab in nav.tabs key=tab.name:
         column role="tabpanel" id=`panel-${tab.name}` flex=1 position="relative":
           for e in tab.stack key=e.id:
@@ -228,6 +228,116 @@ component App:
         assert!(
             detail_bar.leading.iter().any(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0),
             "pushed route without custom leading item must synthesize Back"
+        );
+    }
+
+    #[test]
+    fn native_top_bar_authored_back_button_inside_covered_header_is_pressable() {
+        use exact_android::chrome_delta::ITEM_FLAG_IS_BACK;
+        let app = r##"
+routes nav:
+  home "/":
+    editor "/editor"
+
+component App:
+  action openEditor:
+    nav = push(nav, "/editor")
+  action goBack:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              h2 "Home"
+              button press=openEditor testId="open-editor":
+                text "Edit"
+            text "Root body"
+        if e.name == "editor":
+          column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              button id="back" press=goBack aria-label="Back" testId="editor-back":
+                text "Back"
+              h2 "Editor"
+            text "Editor body"
+"##;
+        let plan = contract::compile(app).unwrap().encode();
+        let mut session =
+            Session::boot(&plan, 1, DEFAULT_VIEWPORT, SafeAreaInsets::default(), FixedMeasure)
+                .unwrap();
+        assert!(session.set_native_top_bar(true));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        // Open Editor via trailing header button.
+        let snap1 = session.snapshot();
+        let entries1 = exact_android::entries_delta::extract_entries_with(snap1, &[], None, None);
+        let bars1 = exact_android::chrome_delta::extract_chrome_bars(
+            snap1,
+            &entries1,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let open_item = &bars1[0].trailing[0];
+        assert!(session.press(
+            snap1.header.revision,
+            open_item.node_id,
+            open_item.generation,
+            1
+        ));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        // Press the authored `button id="back"` projected onto the native top bar.
+        let snap2 = session.snapshot();
+        let entries2 = exact_android::entries_delta::extract_entries_with(snap2, &[], None, None);
+        let bars2 = exact_android::chrome_delta::extract_chrome_bars(
+            snap2,
+            &entries2,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let editor_bar = bars2
+            .iter()
+            .find(|b| b.title == "Editor")
+            .expect("pushed Editor chrome bar");
+        let back_item = editor_bar
+            .leading
+            .iter()
+            .find(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0)
+            .expect("authored back item in Editor leading chrome");
+        assert_ne!(back_item.node_id, 0, "authored back item must carry node_id");
+        assert!(
+            session.press(
+                snap2.header.revision,
+                back_item.node_id,
+                back_item.generation,
+                2
+            ),
+            "pressing authored button id=back inside covered header must succeed"
+        );
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        // Verify navigation returned to Home.
+        let snap3 = session.snapshot();
+        let entries3 = exact_android::entries_delta::extract_entries_with(snap3, &[], None, None);
+        let bars3 = exact_android::chrome_delta::extract_chrome_bars(
+            snap3,
+            &entries3,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        assert!(
+            bars3.iter().all(|b| b.title != "Editor"),
+            "Editor route should have popped after pressing authored back button"
         );
     }
 }

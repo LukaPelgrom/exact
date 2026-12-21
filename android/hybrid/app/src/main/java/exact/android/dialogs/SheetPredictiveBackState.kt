@@ -2,6 +2,7 @@ package exact.android
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.os.Build
 import android.text.SpannableString
 import android.text.Spanned
@@ -559,10 +560,10 @@ internal fun computeSheetPredictiveBackFrame(
 }
 
 internal class AlertActionAdapter(
-    activity: Activity,
+    context: Context,
     private val packageName: String,
     private val onChoose: (ExactDialogHost.AlertActionSpec) -> Unit,
-) : ArrayAdapter<ExactDialogHost.AlertActionSpec>(activity, android.R.layout.simple_list_item_1, ArrayList()) {
+) : ArrayAdapter<ExactDialogHost.AlertActionSpec>(context, android.R.layout.simple_list_item_1, ArrayList()) {
     private var current: List<ExactDialogHost.AlertActionSpec> = emptyList()
     private var defaultTextColors: android.content.res.ColorStateList? = null
 
