@@ -581,8 +581,9 @@ fn resolve_effective_accent_surface_argb(
                 .row::<Material>(id)
                 .and_then(|(mat, _)| crate::material::material_background_rgba(mat, id_dark))
                 .or_else(|| {
+                    let flags = snap.item(id).map_or(0, |it| it.node.flags);
                     snap.row::<ButtonFace>(id).and_then(|(face, _)| {
-                        crate::material::button_face_background_rgba(face, id_dark)
+                        crate::material::button_face_background_rgba(snap, id, flags, face, id_dark)
                     })
                 });
             if let Some(rgba) = rgba {

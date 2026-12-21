@@ -154,6 +154,104 @@ component App
             .collect()
     }
 
+    fn decode_text_colors(delta: &[u8]) -> HashMap<u32, u32> {
+        let mut at = 0usize;
+        let u8_at = |b: &[u8], i: &mut usize| -> u8 {
+            let v = b[*i];
+            *i += 1;
+            v
+        };
+        let u32_at = |b: &[u8], i: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(b[*i..*i + 4].try_into().unwrap());
+            *i += 4;
+            v
+        };
+        let skip_ids = |b: &[u8], i: &mut usize| {
+            let n = u32_at(b, i) as usize;
+            *i += n * 4;
+        };
+        let skip_str = |b: &[u8], i: &mut usize| {
+            let n = u32_at(b, i) as usize;
+            *i += n;
+        };
+
+        at += 8 + 4 + 1;
+        skip_ids(delta, &mut at);
+        skip_ids(delta, &mut at);
+        skip_ids(delta, &mut at);
+        let count = u32_at(delta, &mut at) as usize;
+        let mut out = HashMap::new();
+        for _ in 0..count {
+            let id = u32_at(delta, &mut at);
+            let mask = u8_at(delta, &mut at);
+            if mask & (1 << 0) != 0 {
+                at += 4 + 1 + 1 + 4 + 4 + 16 + 1;
+            }
+            if mask & (1 << 1) != 0 {
+                at += 4 + 16 + 16 + 16;
+            }
+            if mask & (1 << 2) != 0 {
+                let color = u32_at(delta, &mut at);
+                at += 4 + 2 + 4; // font_size, font_weight, line_height
+                let align_byte = u8_at(delta, &mut at);
+                let flags_byte = u8_at(delta, &mut at);
+                at += 4 + 1 + 2; // opacity, object_fit, font_family
+                if (flags_byte & 0xC0) == 0x80 {
+                    at += 4; // multiline max_lines
+                }
+                if (align_byte & 0x80) != 0 {
+                    at += 4; // spacing
+                }
+                out.insert(id, color);
+            }
+            if mask & (1 << 3) != 0 {
+                at += 1 + 16;
+            }
+            if mask & (1 << 4) != 0 {
+                at += 16;
+            }
+            if mask & (1 << 5) != 0 {
+                skip_ids(delta, &mut at);
+            }
+            if mask & (1 << 6) != 0 {
+                skip_str(delta, &mut at);
+            }
+            if mask & (1 << 7) != 0 {
+                skip_str(delta, &mut at);
+                skip_str(delta, &mut at);
+                skip_str(delta, &mut at);
+                skip_str(delta, &mut at);
+                at += match u8_at(delta, &mut at) {
+                    0 => 0,
+                    1 | 2 => 8,
+                    3 | 7 => 24,
+                    4 | 5 => 16,
+                    6 => 32,
+                    tag => panic!("unexpected field_hints tag {tag}"),
+                };
+            }
+        }
+        out
+    }
+
+    fn find_text_node_id(session: &Session, needle: &str) -> u32 {
+        for id in session.snapshot().all_reading_order() {
+            if session
+                .snapshot()
+                .item(id)
+                .is_some_and(|it| it.node.kind == exact_scene::Kind::Text as u32)
+                && session
+                    .snapshot()
+                    .row::<exact_scene::Text>(id)
+                    .map(|(_, s)| s.as_str())
+                    == Some(needle)
+            {
+                return id;
+            }
+        }
+        panic!("text node '{needle}' not found")
+    }
+
     #[test]
     fn liquid_glass_materials_groups_tints_and_button_styles_project_and_update_dynamically() {
         let plan_bytes = compile_plan(GLASS_APP);
@@ -539,6 +637,126 @@ component App
         );
         assert!((bt - 0.5).abs() < 0.01, "glazed glass keeps 0.5pt hairline border");
         assert_eq!(bc, 0x2EFF_FFFF);
+    }
+
+    #[test]
+    fn prominent_button_uses_contrasting_caption_ink_and_updates_on_style_disabled_and_accent() {
+        const APP: &str = r##"
+component App
+  state active = true
+  state locked = false
+  state brightAccent = false
+  action toggleActive
+    active = !active
+  action toggleLocked
+    locked = !locked
+  action toggleAccent
+    brightAccent = !brightAccent
+  view
+    column width="100%" height="100%" color="light-dark(#15161A, #F7F7FA)"
+      button press=toggleActive buttonStyle=(active ? "prominent-glass" : "glass")
+        text "PrimaryAction"
+      button press=toggleLocked disabled=locked buttonStyle="prominent-glass"
+        text "SubmitAction"
+      button press=toggleLocked buttonStyle="glass"
+        text "ToggleLock"
+      button press=toggleAccent buttonStyle="prominent-glass" accent-color=(brightAccent ? "#FFD60A" : "#245C46")
+        text "AccentedAction"
+      button press=toggleActive buttonStyle="prominent-glass"
+        text "CustomInk" color="#FFE066"
+"##;
+        let mut session = Session::boot(
+            &compile_plan(APP),
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .expect("boot prominent ink test");
+        let d1 = session.take_and_acknowledge_delta().expect("initial delta");
+        let colors1 = decode_text_colors(&d1);
+        let paint1 = decode_paint_rows(&d1);
+
+        let primary_txt = find_text_node_id(&session, "PrimaryAction");
+        let submit_txt = find_text_node_id(&session, "SubmitAction");
+        let toggle_lock_txt = find_text_node_id(&session, "ToggleLock");
+        let accented_txt = find_text_node_id(&session, "AccentedAction");
+        let custom_txt = find_text_node_id(&session, "CustomInk");
+
+        let (primary_btn, primary_gen) = find_by_text(&session, "PrimaryAction");
+        let (submit_btn, _) = find_by_text(&session, "SubmitAction");
+        let (toggle_lock_btn, toggle_lock_gen) = find_by_text(&session, "ToggleLock");
+        let (accented_btn, accented_gen) = find_by_text(&session, "AccentedAction");
+
+        // In light mode, prominent-glass labels must render white over saturated accent fill,
+        // while ordinary glass keeps dark on-surface ink and explicit author colors stay untouched.
+        assert_eq!(
+            colors1[&primary_txt], 0xFFFF_FFFF,
+            "enabled prominent-glass label must use white ink in light mode"
+        );
+        assert_eq!(colors1[&submit_txt], 0xFFFF_FFFF);
+        assert_ne!(
+            colors1[&toggle_lock_txt], 0xFFFF_FFFF,
+            "ordinary glass button must keep dark on-surface ink in light mode"
+        );
+        assert_eq!(
+            colors1[&custom_txt], 0xFFFF_E066,
+            "explicit author text color inside prominent-glass must be preserved"
+        );
+        // Dark green accent-color (#245C46) tints prominent-glass fill and uses white ink.
+        assert_eq!(paint1[&accented_btn].0, 0xFF24_5C46);
+        assert_eq!(colors1[&accented_txt], 0xFFFF_FFFF);
+
+        // Switching prominent-glass -> glass incrementally updates caption ink back to dark.
+        assert!(session.press(session.snapshot().header.revision, primary_btn, primary_gen, 10));
+        let d2 = session.take_and_acknowledge_delta().expect("style delta");
+        let colors2 = decode_text_colors(&d2);
+        assert_ne!(
+            colors2.get(&primary_txt).copied(),
+            Some(0xFFFF_FFFF),
+            "downgrading prominent-glass to glass must incrementally restore dark ink"
+        );
+        assert!(
+            colors2.contains_key(&primary_txt),
+            "buttonStyle change must invalidate child text style in incremental delta"
+        );
+
+        // Disabling a prominent-glass button transitions to neutral 12% container + on-surface ink.
+        assert!(session.press(
+            session.snapshot().header.revision,
+            toggle_lock_btn,
+            toggle_lock_gen,
+            20
+        ));
+        let d3 = session.take_and_acknowledge_delta().expect("disabled delta");
+        let paint3 = decode_paint_rows(&d3);
+        let colors3 = decode_text_colors(&d3);
+        assert_eq!(
+            paint3[&submit_btn].0, 0x1F1C_1B1F,
+            "disabled default prominent-glass button uses 12% neutral Material container"
+        );
+        assert_ne!(
+            colors3.get(&submit_txt).copied(),
+            Some(0xFFFF_FFFF),
+            "disabled default prominent-glass label must fall back to on-surface ink"
+        );
+
+        // Switching accent-color to bright yellow (#FFD60A) flips prominent ink to black.
+        assert!(session.press(
+            session.snapshot().header.revision,
+            accented_btn,
+            accented_gen,
+            30
+        ));
+        let d4 = session.take_and_acknowledge_delta().expect("accent delta");
+        let paint4 = decode_paint_rows(&d4);
+        let colors4 = decode_text_colors(&d4);
+        assert_eq!(paint4[&accented_btn].0, 0xFFFF_D60A);
+        assert_eq!(
+            colors4.get(&accented_txt).copied(),
+            Some(0xFF00_0000),
+            "bright yellow prominent fill must select black ink for contrast"
+        );
     }
 }
 

@@ -63,6 +63,28 @@ fn update_inert(sent: &mut BTreeSet<u32>, id: u32, inert: bool) -> bool {
     }
 }
 
+#[cfg(exact_native)]
+fn invalidate_descendant_text_styles(
+    snapshot: &Snapshot,
+    root: u32,
+    add_mask: &mut impl FnMut(u32, u8),
+) {
+    let mut stack: Vec<u32> = snapshot
+        .item(root)
+        .map(|it| it.children.clone())
+        .unwrap_or_default();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        add_mask(cur, MASK_TEXT_STYLE);
+        if let Some(item) = snapshot.item(cur) {
+            stack.extend_from_slice(&item.children);
+        }
+    }
+}
+
 impl Session {
     fn rebuild_sent_inert(&mut self) {
         self.sent_inert.clear();
@@ -350,6 +372,11 @@ impl Session {
             self.prev_quiet = feedback;
             for n in &rev.nodes {
                 add_mask(n.node, MASK_GEOM | MASK_CHILDREN);
+                #[cfg(exact_native)]
+                if snapshot.row::<ButtonFace>(n.node).is_some() {
+                    add_mask(n.node, MASK_PAINT);
+                    invalidate_descendant_text_styles(snapshot, n.node, &mut add_mask);
+                }
             }
             if !inert_toggled.is_empty() {
                 let mut visited: BTreeSet<u32> = inert_toggled.keys().copied().collect();
@@ -420,6 +447,10 @@ impl Session {
             #[cfg(exact_native)]
             for row in &rev.effects {
                 add_mask(row.node, MASK_TEXT_STYLE);
+                if snapshot.row::<ButtonFace>(row.node).is_some() {
+                    add_mask(row.node, MASK_PAINT);
+                    invalidate_descendant_text_styles(snapshot, row.node, &mut add_mask);
+                }
             }
             #[cfg(exact_native)]
             for row in &rev.materials {
@@ -428,6 +459,7 @@ impl Session {
             #[cfg(exact_native)]
             for row in &rev.button_faces {
                 add_mask(row.node, MASK_PAINT | MASK_META_STR);
+                invalidate_descendant_text_styles(snapshot, row.node, &mut add_mask);
             }
             #[cfg(all(exact_native, exact_scene_admission))]
             let need_scope_reparent =
@@ -502,9 +534,12 @@ impl Session {
                         scope_changed.push(id);
                     }
                 }
-                #[cfg(exact_dynamic_colours)]
                 for id in inv.accent {
                     add_mask(id, MASK_PAINT | MASK_TEXT_STYLE);
+                    if snapshot.row::<ButtonFace>(id).is_some() {
+                        invalidate_descendant_text_styles(snapshot, id, &mut add_mask);
+                    }
+                    #[cfg(exact_dynamic_colours)]
                     if track_scope {
                         scope_changed.push(id);
                     }
@@ -611,7 +646,10 @@ impl Session {
                     #[cfg(exact_native)]
                     Some(Table::Material) => MASK_PAINT,
                     #[cfg(exact_native)]
-                    Some(Table::ButtonFace) => MASK_PAINT | MASK_META_STR,
+                    Some(Table::ButtonFace) => {
+                        invalidate_descendant_text_styles(snapshot, id, &mut add_mask);
+                        MASK_PAINT | MASK_META_STR
+                    }
                     #[cfg(exact_dynamic_colours)]
                     Some(Table::ColourRoles) => MASK_PAINT | MASK_TEXT_STYLE,
                     #[cfg(exact_canvas_images)]
@@ -1056,6 +1094,22 @@ impl Session {
                     is_symbol,
                     &mut text_color_opt,
                 );
+                #[cfg(exact_native)]
+                if text_color_opt.is_none()
+                    && (n.kind == Kind::Text as u32 || {
+                        #[cfg(exact_canvas_images)]
+                        {
+                            is_symbol
+                        }
+                        #[cfg(not(exact_canvas_images))]
+                        {
+                            false
+                        }
+                    })
+                {
+                    text_color_opt =
+                        material::prominent_button_foreground_argb(&self.snapshot, id, dark);
+                }
                 #[cfg(exact_canvas_images)]
                 if text_color_opt.is_none() && is_symbol {
                     text_color_opt = Some(self.default_on_surface_argb(dark));
