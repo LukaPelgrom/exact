@@ -228,7 +228,11 @@ impl Receipt {
 
     pub(crate) fn verify(mut self, manifest: Option<&[u8]>, modules: Option<&[u8]>) -> Result<()> {
         let Some(bytes) = manifest else {
-            if self.files.len() > 1 {
+            if self
+                .files
+                .keys()
+                .any(|k| k != "resources.arsc" && !is_app_launcher_icon(k))
+            {
                 return Err("Android library resources require ExactResources.json".into());
             }
             return Ok(());
@@ -241,6 +245,19 @@ impl Receipt {
         }
         Ok(())
     }
+}
+
+fn is_app_launcher_icon(name: &str) -> bool {
+    name.strip_prefix("res/").is_some_and(|rest| {
+        let Some((folder, file)) = rest.split_once('/') else {
+            return false;
+        };
+        folder.starts_with("mipmap-")
+            && matches!(
+                file,
+                "ic_launcher.png" | "ic_launcher_foreground.png" | "ic_launcher.xml"
+            )
+    })
 }
 
 #[cfg(test)]

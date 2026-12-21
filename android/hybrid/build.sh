@@ -1381,6 +1381,134 @@ fi
 set --
 if [ -f "$nv_stage/src/resources.zip" ]; then
     set -- --stable-ids "$nv_stage/src/resource-ids.txt" "$nv_stage/src/resources.zip"
+else
+    python3 - "$app_dir" "$stage/AndroidManifest.xml" "$stage/app_res" <<'PYEOF'
+import json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+app_dir, manifest_path, res_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+manifest_json = {}
+app_json = app_dir / "app.json"
+if app_json.is_file():
+    try:
+        manifest_json = json.loads(app_json.read_text(encoding="utf-8"))
+    except Exception:
+        manifest_json = {}
+
+def norm_hex(raw, fallback):
+    if not isinstance(raw, str):
+        return fallback
+    s = raw.strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
+        return "#" + "".join(c * 2 for c in s[1:])
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        return s
+    if re.fullmatch(r"#[0-9a-fA-F]{8}", s):
+        # CSS #RRGGBBAA -> Android #AARRGGBB
+        return "#" + s[7:9] + s[1:7]
+    return fallback
+
+light_bg = norm_hex(manifest_json.get("background_color"), "#FFFFFF")
+dark_obj = manifest_json.get("color_scheme_dark")
+dark_bg = norm_hex(dark_obj.get("background_color") if isinstance(dark_obj, dict) else None, "#000000")
+
+icon_file = None
+icons = manifest_json.get("icons")
+if isinstance(icons, list):
+    candidates = []
+    for item in icons:
+        if not isinstance(item, dict):
+            continue
+        src = item.get("src")
+        if not isinstance(src, str) or not src.lower().endswith(".png"):
+            continue
+        p = (app_dir / src).resolve()
+        if not p.is_file():
+            continue
+        try:
+            p.relative_to(app_dir.resolve())
+        except ValueError:
+            continue
+        purpose = str(item.get("purpose") or "any")
+        prefer = 1 if "maskable" in purpose else 0
+        sizes = str(item.get("sizes") or "")
+        dim = 0
+        m = re.match(r"(\d+)x(\d+)", sizes)
+        if m:
+            dim = min(int(m.group(1)), int(m.group(2)))
+        candidates.append((prefer, dim, p))
+    if candidates:
+        candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        icon_file = candidates[0][2]
+
+has_icon = False
+if icon_file is not None:
+    mip = res_dir / "mipmap-xxxhdpi"
+    mip.mkdir(parents=True, exist_ok=True)
+    dst = mip / "ic_launcher.png"
+    sips = shutil.which("sips")
+    if sips:
+        subprocess.run([sips, "-z", "192", "192", str(icon_file), "--out", str(dst)],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not dst.is_file():
+        shutil.copyfile(icon_file, dst)
+    has_icon = dst.is_file()
+
+icon_splash = '\n        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>' if has_icon else ""
+styles = {
+    "values/styles.xml": f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ExactAppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">{light_bg}</item>
+    </style>
+</resources>
+""",
+    "values-night/styles.xml": f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ExactAppTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">{dark_bg}</item>
+    </style>
+</resources>
+""",
+    "values-v31/styles.xml": f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ExactAppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">{light_bg}</item>
+        <item name="android:windowSplashScreenBackground">{light_bg}</item>{icon_splash}
+    </style>
+</resources>
+""",
+    "values-night-v31/styles.xml": f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ExactAppTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">{dark_bg}</item>
+        <item name="android:windowSplashScreenBackground">{dark_bg}</item>{icon_splash}
+    </style>
+</resources>
+""",
+}
+for rel, body in styles.items():
+    out = res_dir / rel
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(body, encoding="utf-8")
+
+xml = manifest_path.read_text(encoding="utf-8")
+xml = xml.replace(
+    'android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"',
+    'android:theme="@style/ExactAppTheme"',
+)
+if has_icon and 'android:icon=' not in xml:
+    xml = xml.replace(
+        '<application',
+        '<application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"',
+        1,
+    )
+manifest_path.write_text(xml, encoding="utf-8")
+PYEOF
+    if [ -d "$stage/app_res" ]; then
+        "$build_tools/aapt2" compile --dir "$stage/app_res" -o "$stage/app_res.zip"
+        set -- "$stage/app_res.zip"
+    fi
 fi
 "$build_tools/aapt2" link \
     -I "$android_jar" \

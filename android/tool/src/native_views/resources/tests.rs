@@ -53,3 +53,23 @@ fn preview_reads_only_the_declared_entries() {
     assert_eq!(receipt.files.len(), 1);
     assert!(receipt.files.contains_key("resources.arsc"));
 }
+
+#[test]
+fn app_launcher_mipmap_icon_passes_without_library_inventory() {
+    use verify::Entry;
+    let mut receipt = Receipt::default();
+    for (name, data) in [
+        ("resources.arsc", &b"table"[..]),
+        ("res/mipmap-xxxhdpi/ic_launcher.png", &b"png"[..]),
+    ] {
+        receipt
+            .record(&Entry {
+                name,
+                data,
+                uncompressed_len: data.len(),
+                method: 0,
+            })
+            .unwrap();
+    }
+    receipt.verify(None, None).unwrap();
+}
