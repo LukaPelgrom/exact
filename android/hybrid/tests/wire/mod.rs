@@ -22,6 +22,7 @@ const TRANSFORM_TAIL_MAGIC: u32 = 0x4558_5446;
 #[cfg(all(exact_native, exact_gradients))]
 pub mod gradients;
 const DIALOG_TAIL_MAGIC: u32 = 0x4558_4447;
+const MENU_TAIL_MAGIC: u32 = 0x4E4D_5845;
 const NATIVE_VIEW_TAIL_MAGIC: u32 = 0x4558_4E56;
 
 pub const PRESSABLE: u32 = 1 << 0;
@@ -109,6 +110,8 @@ pub struct Mirror {
     pub placements: HashMap<u32, [u32; 5]>,
     #[cfg(all(exact_native, exact_dialogs))]
     pub dialogs: Option<exact_android::dialogs::DialogTail>,
+    #[cfg(all(exact_native, exact_dialogs))]
+    pub menus: Option<exact_android::dialogs::MenuTail>,
     #[cfg(all(exact_native, exact_native_views))]
     pub native_views: Option<exact_android::native_views::NativeViewTail>,
 }
@@ -497,6 +500,16 @@ impl Mirror {
                 exact_android::dialogs::decode_dialog_tail_prefix(&bytes[r.at..])
                     .expect("valid EXDG dialog tail");
             self.dialogs = Some(tail);
+            r.at += consumed;
+        }
+        #[cfg(all(exact_native, exact_dialogs))]
+        if r.at + 4 <= bytes.len()
+            && u32::from_le_bytes(bytes[r.at..r.at + 4].try_into().unwrap()) == MENU_TAIL_MAGIC
+        {
+            let (tail, consumed) =
+                exact_android::dialogs::decode_menu_tail_prefix(&bytes[r.at..])
+                    .expect("valid EXMN menu tail");
+            self.menus = Some(tail);
             r.at += consumed;
         }
         self.reveals.clear();

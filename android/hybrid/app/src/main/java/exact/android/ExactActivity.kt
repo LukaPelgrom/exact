@@ -451,6 +451,7 @@ class ExactActivity : PageActivity() {
                     canvasView.onSurfaceActivityChanged(canvasView.isAnnouncementSurfaceActive())
                 }
             },
+            anchorProvider = ::resolveMenuAnchor,
         )
         scene.dialogTailHook = { buf -> dialogHost.applyTail(buf) }
         scene.dialogClearHook = { dialogHost.clear() }
@@ -585,6 +586,55 @@ class ExactActivity : PageActivity() {
             externalLink.dispatchPress(this, appHandle, h, rev, node, gen, nowMs())
             drainOwner()
         }
+    }
+
+    private fun resolveMenuAnchor(nodeId: Int): View? {
+        if (nodeId == 0) return null
+        if (::topAppBar.isInitialized) {
+            topAppBar.anchorViewFor(nodeId)?.let { return it }
+        }
+        val node = scene.nodes[nodeId] ?: return null
+        val targetCanvas = (if (::dialogHost.isInitialized) dialogHost.sheetCanvasFor(node) else null) ?: canvasView
+        val host = targetCanvas.parent as? FrameLayout ?: rootLayout
+        val density = resources.displayMetrics.density
+        val placement = FieldPlacement()
+        if (!placement.resolve(scene, node, targetCanvas.renderRootOverride, density)) {
+            return null
+        }
+        val wPx = Math.round(node.width * density).coerceAtLeast(1)
+        val hPx = Math.round(node.height * density).coerceAtLeast(1)
+        val lPx = targetCanvas.left + Math.round(placement.x * density)
+        val tPx = targetCanvas.top + Math.round(placement.y * density)
+        var anchor: View? = null
+        for (i in 0 until host.childCount) {
+            val child = host.getChildAt(i)
+            if (child.tag == "exact_menu_anchor") {
+                anchor = child
+                break
+            }
+        }
+        if (anchor == null) {
+            anchor = View(this).apply {
+                tag = "exact_menu_anchor"
+                visibility = View.INVISIBLE
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            host.addView(anchor, FrameLayout.LayoutParams(wPx, hPx))
+        }
+        val lp = (anchor.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(wPx, hPx)
+        lp.width = wPx
+        lp.height = hPx
+        lp.leftMargin = lPx
+        lp.topMargin = tPx
+        anchor.layoutParams = lp
+        anchor.measure(
+            View.MeasureSpec.makeMeasureSpec(wPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(hPx, View.MeasureSpec.EXACTLY),
+        )
+        anchor.layout(lPx, tPx, lPx + wPx, tPx + hPx)
+        return anchor
     }
 
     private fun showSelectDialog(

@@ -959,7 +959,39 @@ impl Dialogs {
         } else {
             self.menus(reader, &tables.sides, item_at)?
         };
-        let popover_target_cmd = |props: &Properties| -> Option<(u32, &'static str)> {
+        let parent_of = |n: u32| -> Option<u32> {
+            reader
+                .resolve(n)
+                .and_then(|slot| reader.get(slot)?.layout?.parent)
+                .and_then(|slot| reader.get(slot).map(|row| row.number))
+        };
+        let route_of = |n: u32| -> Option<u32> {
+            let mut id = reader.resolve(n)?;
+            loop {
+                let row = reader.get(id)?;
+                if row
+                    .properties
+                    .string(StringProperty::NavigationKey)
+                    .is_some()
+                {
+                    return Some(row.number);
+                }
+                id = row.layout?.parent?;
+            }
+        };
+        let is_ancestor_of = |anc: u32, mut cur: u32| -> bool {
+            for _ in 0..256 {
+                let Some(p) = parent_of(cur) else {
+                    return false;
+                };
+                if p == anc {
+                    return true;
+                }
+                cur = p;
+            }
+            false
+        };
+        let popover_target_cmd = |caller: u32, props: &Properties| -> Option<(u32, &'static str)> {
             let columns = props.carried()?;
             if columns.get(PropId::Commandfor as u16).is_some() {
                 return None;
@@ -968,9 +1000,25 @@ impl Dialogs {
                 return None;
             };
             let target = target_name.with_str(|id| {
-                self.targets
-                    .get(id)
-                    .and_then(|nodes| nodes.first().copied())
+                let nodes = self.targets.get(id)?;
+                if nodes.len() <= 1 {
+                    return nodes.first().copied();
+                }
+                let caller_parent = parent_of(caller);
+                if let Some(cp) = caller_parent {
+                    if let Some(&t) = nodes.iter().find(|&&t| parent_of(t) == Some(cp)) {
+                        return Some(t);
+                    }
+                }
+                if let Some(&t) = nodes.iter().find(|&&t| is_ancestor_of(t, caller)) {
+                    return Some(t);
+                }
+                if let Some(cr) = route_of(caller) {
+                    if let Some(&t) = nodes.iter().find(|&&t| route_of(t) == Some(cr)) {
+                        return Some(t);
+                    }
+                }
+                nodes.first().copied()
             })?;
             let action = match columns.get(PropId::Popovertargetaction as u16) {
                 Some(Value::Str(a)) => a.with_str(|s| match s.to_ascii_lowercase().as_str() {
@@ -1027,7 +1075,7 @@ impl Dialogs {
                 }
             }
             if has_popovertarget {
-                if let Some((target, cmd_name)) = popover_target_cmd(props) {
+                if let Some((target, cmd_name)) = popover_target_cmd(node, props) {
                     side(
                         &mut tables.sides,
                         Invocation::new(node, target, exact_scene::native_command(cmd_name)?),
@@ -1079,7 +1127,7 @@ impl Dialogs {
                 }
                 if item.node.kind == Kind::Button as u32 || menus.openers.contains_key(&child) {
                     let closes = if root.popover {
-                        matches!(authored.and_then(|(props, _)| popover_target_cmd(props)), Some((target, "close" | "hide-popover")) if target == node)
+                        matches!(authored.and_then(|(props, _)| popover_target_cmd(child, props)), Some((target, "close" | "hide-popover")) if target == node)
                     } else {
                         authored
                             .and_then(|(props, _)| close_id(props))

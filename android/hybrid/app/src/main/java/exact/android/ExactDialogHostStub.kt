@@ -1,5 +1,6 @@
 package exact.android
 
+import android.view.View
 import android.widget.FrameLayout
 import exact.android.images.ImageStore
 import java.nio.ByteBuffer
@@ -30,6 +31,7 @@ internal class ExactDialogHost(
     @Suppress("UNUSED_PARAMETER") onRestoreHostFocus: (ExactFieldHost.SavedFieldFocus?, Long) -> Unit = { _, _ -> },
     @Suppress("UNUSED_PARAMETER") onDrainOwnerAndSettle: ((() -> Unit) -> Unit)? = null,
     @Suppress("UNUSED_PARAMETER") onSurfaceActivityChanged: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") anchorProvider: (Int) -> View? = { null },
 ) {
     fun clear() {}
     fun resetNativeViews() {}

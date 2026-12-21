@@ -290,4 +290,36 @@ internal fun testDialogSheetDetentsAndGrabber() {
     )
     settleAnim.finish()
     requireHybridEquals(false, settleAnim.isAnimating, "finish clears animator state")
+
+    // 9. EXMN anchored menu tail decode round-trip.
+    val menuBuf = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN)
+    fun putMenuStr(s: String) {
+        val raw = s.toByteArray(Charsets.UTF_8)
+        menuBuf.putInt(raw.size)
+        menuBuf.put(raw)
+    }
+    menuBuf.putInt(ExactDialogHost.MENU_TAIL_MAGIC)
+    menuBuf.putInt(1) // menu count
+    menuBuf.putInt(50) // menu node
+    menuBuf.putInt(3) // generation
+    menuBuf.putInt(12) // invoker
+    menuBuf.putInt(1) // item count
+    menuBuf.putInt(51) // item node
+    menuBuf.putInt(3) // item gen
+    menuBuf.putShort(1.toShort()) // groupId
+    menuBuf.put((ExactDialogHost.MENU_ITEM_ENABLED or ExactDialogHost.MENU_ITEM_DESTRUCTIVE).toByte())
+    putMenuStr("Remove")
+    putMenuStr("Now")
+    putMenuStr("act-remove")
+    menuBuf.putInt(0) // submenu children
+    menuBuf.flip()
+    val decodedMenus = decodeMenuTail(menuBuf, ExactDialogHost.MENU_TAIL_MAGIC)
+    requireHybridTrue(decodedMenus != null && decodedMenus.size == 1) { "valid EXMN decodes" }
+    val m = decodedMenus!![0]
+    requireHybridEquals(50, m.node, "menu node")
+    requireHybridEquals(12, m.invoker, "menu invoker")
+    requireHybridEquals(1, m.items.size, "menu item count")
+    requireHybridEquals("Remove", m.items[0].title, "menu item title")
+    requireHybridEquals("Now", m.items[0].subtitle, "menu item subtitle")
+    requireHybridEquals(true, m.items[0].destructive, "destructive flag")
 }

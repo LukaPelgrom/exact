@@ -668,6 +668,130 @@ component App
     }
 
     #[test]
+    fn popover_role_menu_emits_anchored_exmn_with_groups_checks_destructive_and_submenu() {
+        use exact_android::dialogs::{
+            MENU_ITEM_CHECKABLE, MENU_ITEM_CHECKED, MENU_ITEM_DESTRUCTIVE, MENU_ITEM_ENABLED,
+            MENU_ITEM_SUBMENU,
+        };
+        let bytes = compile_plan(
+            r#"
+component App:
+  state pinned = true
+  state lastAction = "none"
+  action togglePin:
+    pinned = !pinned
+    lastAction = "pin"
+  action pickShort:
+    lastAction = "short"
+  action removeItem:
+    lastAction = "delete"
+  view:
+    column(padding=16, gap=8):
+      text(lastAction, testId="status")
+      button("Options", popovertarget="item-menu", testId="trigger")
+      column(id="item-menu", popover="auto", role="menu", aria-label="Options", testId="menu"):
+        button(role="menuitemcheckbox", aria-checked=pinned, popovertarget="item-menu", popovertargetaction="hide", press=togglePin, testId="m-pin"):
+          text("Pin")
+        button(role="menuitem", popovertarget="timing-sub", testId="m-timing"):
+          text("Timing")
+        view(role="separator")
+        button(role="menuitem", destructive=true, popovertarget="item-menu", popovertargetaction="hide", press=removeItem, testId="m-del"):
+          text("Delete")
+      column(id="timing-sub", popover="auto", role="menu", aria-label="Timing", testId="sub"):
+        button(role="menuitem", popovertarget="item-menu", popovertargetaction="hide", press=pickShort, testId="m-short"):
+          text("Short")
+"#,
+        );
+        let mut session = Session::boot(
+            &bytes,
+            1,
+            viewport(),
+            SafeAreaInsets::default(),
+            FixedMeasure,
+        )
+        .unwrap();
+        let mut mirror = Mirror::default();
+        pump_all(&mut session, &mut mirror);
+        assert!(mirror.menus.is_none(), "closed menu emits zero EXMN bytes");
+
+        let trigger = mirror.by_test_id("trigger").unwrap();
+        assert!(session.press(
+            mirror.revision,
+            trigger,
+            mirror.nodes[&trigger].generation,
+            1
+        ));
+        pump_all(&mut session, &mut mirror);
+        let menu_tail = mirror.menus.as_ref().expect("EXMN tail emitted on open");
+        assert_eq!(menu_tail.menus.len(), 1);
+        let row = &menu_tail.menus[0];
+        assert_eq!(row.invoker, trigger, "EXMN records opening invoker node");
+        assert_eq!(row.items.len(), 3);
+        assert_eq!(row.items[0].title, "Pin");
+        assert_eq!(row.items[0].group_id, 0);
+        assert_eq!(
+            row.items[0].flags,
+            MENU_ITEM_ENABLED | MENU_ITEM_CHECKABLE | MENU_ITEM_CHECKED
+        );
+        assert_eq!(row.items[1].title, "Timing");
+        assert_eq!(row.items[1].group_id, 0);
+        assert_ne!(row.items[1].flags & MENU_ITEM_SUBMENU, 0);
+        assert_eq!(row.items[1].children.len(), 1);
+        assert_eq!(row.items[1].children[0].title, "Short");
+        assert_eq!(row.items[2].title, "Delete");
+        assert_eq!(row.items[2].group_id, 1, "separator increments group_id");
+        assert_ne!(row.items[2].flags & MENU_ITEM_DESTRUCTIVE, 0);
+
+        // Activating a nested submenu item runs its handler and closes the outer menu.
+        let short_item = row.items[1].children[0].clone();
+        assert!(session.activate_dialog_action(
+            mirror.revision,
+            short_item.node,
+            short_item.generation,
+            2
+        ));
+        pump_all(&mut session, &mut mirror);
+        assert!(
+            mirror.dialogs.as_ref().unwrap().open_stack.is_empty(),
+            "submenu activation closes outer menu"
+        );
+        assert!(
+            mirror.menus.as_ref().unwrap().menus.is_empty(),
+            "closing menu clears EXMN"
+        );
+        let status = mirror.by_test_id("status").unwrap();
+        assert_eq!(mirror.nodes[&status].text, "short");
+
+        // Re-open and activate the checkable item.
+        assert!(session.press(
+            mirror.revision,
+            trigger,
+            mirror.nodes[&trigger].generation,
+            3
+        ));
+        pump_all(&mut session, &mut mirror);
+        let pin_item = mirror.menus.as_ref().unwrap().menus[0].items[0].clone();
+        assert!(session.activate_dialog_action(
+            mirror.revision,
+            pin_item.node,
+            pin_item.generation,
+            4
+        ));
+        pump_all(&mut session, &mut mirror);
+        assert_eq!(mirror.nodes[&status].text, "pin");
+        // Re-opening reflects the toggled unchecked state.
+        assert!(session.press(
+            mirror.revision,
+            trigger,
+            mirror.nodes[&trigger].generation,
+            5
+        ));
+        pump_all(&mut session, &mut mirror);
+        let pin_after = &mirror.menus.as_ref().unwrap().menus[0].items[0];
+        assert_eq!(pin_after.flags & MENU_ITEM_CHECKED, 0);
+    }
+
+    #[test]
     fn uncommanded_role_alertdialog_stays_inline_and_alert_enabled_toggles_update_exdg() {
         let src = r##"
 component App

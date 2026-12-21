@@ -1332,13 +1332,22 @@ impl Session {
         #[cfg(all(exact_native, exact_gradients))]
         self.encode_gradient_tail(&mut buf, whole, _rev, node_entries, ignore_colour_scope);
         #[cfg(all(exact_native, exact_dialogs))]
-        crate::dialogs::encode_dialog_tail(
-            &mut buf,
-            whole,
-            &self.snapshot,
-            &self.test_ids,
-            &mut self.dialogs,
-        );
+        {
+            crate::dialogs::encode_dialog_tail(
+                &mut buf,
+                whole,
+                &self.snapshot,
+                &self.test_ids,
+                &mut self.dialogs,
+            );
+            crate::dialogs::encode_menu_tail(
+                &mut buf,
+                whole,
+                &self.snapshot,
+                &self.test_ids,
+                &mut self.dialogs,
+            );
+        }
         #[cfg(any(exact_list_reveals, exact_field_commands))]
         if !self.host_commands.is_empty() {
             use exact_core_engine::{HostCommand as Command, RevealPosition::*};
