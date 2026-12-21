@@ -360,6 +360,12 @@ pub fn extract_chrome_bars(
                         .get(&e.outlet)
                         .is_some_and(|&min_order| e.order > min_order))
         });
+        let modal_backable = entry.is_some_and(|e| {
+            e.selected
+                && !e.is_placeholder()
+                && (e.presentation != 0 || e.modal_group != 0)
+                && e.is_back_top
+        });
         let (mut leading_raw, mut trailing_raw) = items_by_route
             .remove(&chrome.node)
             .unwrap_or_default();
@@ -408,9 +414,11 @@ pub fn extract_chrome_bars(
                     palette,
                 ),
             );
-        } else if chrome.back == 0 && leading.is_empty() && pushed {
+        } else if chrome.back == 0 && leading.is_empty() && (pushed || modal_backable) {
+            let symbol_name = if modal_backable && !pushed { "close" } else { "back" };
+            let back_label = if modal_backable && !pushed { "Close" } else { "Back" };
             #[cfg(exact_canvas_images)]
-            let back_vec = crate::symbols::encode_symbol("back").unwrap_or_default();
+            let back_vec = crate::symbols::encode_symbol(symbol_name).unwrap_or_default();
             #[cfg(not(exact_canvas_images))]
             let back_vec = String::new();
             leading.push(ChromeItemWire {
@@ -421,7 +429,7 @@ pub fn extract_chrome_bars(
                 tint_argb: 0,
                 title: String::new(),
                 icon_vec: back_vec,
-                label: "Back".to_owned(),
+                label: back_label.to_owned(),
                 test_id: String::new(),
             });
         }

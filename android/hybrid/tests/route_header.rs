@@ -340,4 +340,88 @@ component App:
             "Editor route should have popped after pressing authored back button"
         );
     }
+
+    #[test]
+    fn native_top_bar_synthesizes_close_for_modal_without_leading_item() {
+        use exact_android::chrome_delta::ITEM_FLAG_IS_BACK;
+        let app = r##"
+routes nav:
+  home "/":
+    details "/details" modal
+
+component App:
+  action openDetails:
+    nav = push(nav, "/details")
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      for e in stack(nav) key=e.id:
+        if e.name == "home":
+          column navigationKey=`${e.id}` navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              h2 "Home"
+              button press=openDetails testId="open-details":
+                text "Details"
+            text "Root"
+        if e.name == "details":
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationBar="auto" position="absolute" inset=0 display="flex" flex-direction="column":
+            header:
+              h2 "Details"
+            text "Modal body"
+"##;
+        let plan = contract::compile(app).unwrap().encode();
+        let mut session =
+            Session::boot(&plan, 1, DEFAULT_VIEWPORT, SafeAreaInsets::default(), FixedMeasure)
+                .unwrap();
+        assert!(session.set_native_top_bar(true));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        let snap1 = session.snapshot();
+        let entries1 = exact_android::entries_delta::extract_entries_with(snap1, &[], None, None);
+        let bars1 = exact_android::chrome_delta::extract_chrome_bars(
+            snap1,
+            &entries1,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let open_item = &bars1[0].trailing[0];
+        assert!(session.press(
+            snap1.header.revision,
+            open_item.node_id,
+            open_item.generation,
+            1
+        ));
+        while session.take_and_acknowledge_delta().is_some() {}
+
+        let snap2 = session.snapshot();
+        let back_top = snap2
+            .entries()
+            .iter()
+            .find(|(e, _)| e.presentation != 0)
+            .map(|(e, _)| e.visit);
+        let entries2 =
+            exact_android::entries_delta::extract_entries_with(snap2, &[], None, back_top);
+        let bars2 = exact_android::chrome_delta::extract_chrome_bars(
+            snap2,
+            &entries2,
+            false,
+            false,
+            &std::collections::HashMap::new(),
+            #[cfg(exact_dynamic_colours)]
+            None,
+        );
+        let details_bar = bars2
+            .iter()
+            .find(|b| b.title == "Details")
+            .expect("modal Details chrome bar");
+        let close_item = details_bar
+            .leading
+            .iter()
+            .find(|i| (i.flags & ITEM_FLAG_IS_BACK) != 0)
+            .expect("modal route without leading item must synthesize Close");
+        assert_eq!(close_item.node_id, 0);
+        assert_eq!(close_item.label, "Close");
+    }
 }
