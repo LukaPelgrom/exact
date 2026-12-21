@@ -205,7 +205,11 @@ const PLACES: &[(&str, Place, &[&str])] = &[
     (
         "LayoutDriver",
         Outside,
-        &["set_text_source", "set_native_button_sizing"],
+        &[
+            "set_text_source",
+            "set_native_button_sizing",
+            "set_portable_symbols",
+        ],
     ),
     (
         "LayoutDriver",

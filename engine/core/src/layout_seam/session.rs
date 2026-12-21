@@ -412,6 +412,7 @@ pub(crate) struct LayoutLinks {
     pub(crate) borders: Option<BorderReader>,
     pub(crate) driver: Option<Box<dyn LayoutDriver>>,
     native_button_sizing: bool,
+    portable_symbols: bool,
     retiring: Option<Box<LinkedList<LayoutRetirement>>>,
 }
 
@@ -469,6 +470,8 @@ pub struct SessionInputs {
     pub driver: Option<LayoutDriverFactory>,
     /// Opt-in native button caption sizing policy (`LLP 1258.003` D1).
     pub native_button_sizing: bool,
+    /// Opt-in font-size intrinsic sizing for standalone `symbol:` images on path-drawing hosts.
+    pub portable_symbols: bool,
     #[cfg(exact_tier2_text)]
     pub driver_instance: Option<Box<dyn LayoutDriver>>,
     #[cfg(exact_tier2_text)]
@@ -494,6 +497,7 @@ impl From<u64> for SessionInputs {
             border_grid: None,
             driver: None,
             native_button_sizing: false,
+            portable_symbols: false,
             #[cfg(exact_tier2_text)]
             driver_instance: None,
             #[cfg(exact_tier2_text)]
@@ -538,6 +542,7 @@ impl SessionInputs {
             switch_size: self.switch_size,
         };
         result.layout_links.native_button_sizing = self.native_button_sizing;
+        result.layout_links.portable_symbols = self.portable_symbols;
         result.set_layout_factory(self.driver);
         result
     }
@@ -567,6 +572,14 @@ impl CoreSession {
         }
     }
 
+    /// Set portable symbol intrinsic sizing for current and future layout drivers.
+    pub fn set_portable_symbols(&mut self, enabled: bool) {
+        self.layout_links.portable_symbols = enabled;
+        if let Some(driver) = self.layout_links.driver.as_mut() {
+            driver.set_portable_symbols(enabled);
+        }
+    }
+
     /// Detach the current and displaced layout drivers so a closing host can poll their storage.
     pub fn take_layout_retirement(&mut self) -> Option<LayoutRetirement> {
         let links = &mut self.layout_links;
@@ -585,6 +598,7 @@ impl CoreSession {
     pub fn set_layout_driver(&mut self, mut driver: Option<Box<dyn LayoutDriver>>) {
         if let Some(driver) = &mut driver {
             driver.set_native_button_sizing(self.layout_links.native_button_sizing);
+            driver.set_portable_symbols(self.layout_links.portable_symbols);
             driver.set_text_source(&self.layout_links.text);
             driver
                 .set_root_font(self.layout.body)

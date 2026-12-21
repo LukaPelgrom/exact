@@ -667,13 +667,13 @@ where
     /// Preserve portable symbol roles and `app.forma` `icon|...` tokens in `ImageSource.kind = 2`
     /// for path-drawing hosts instead of collapsing to Apple SF Symbol names (`LLP 1224.000` D2).
     pub fn set_portable_symbols(&mut self, enabled: bool) {
+        self.host.portable_symbols = enabled;
+        if let Some(session) = self.session.as_mut() {
+            session.set_portable_symbols(enabled);
+        }
         #[cfg(exact_canvas_images)]
         {
             self.view.sites.portable_symbols = enabled;
-        }
-        #[cfg(not(exact_canvas_images))]
-        {
-            let _ = enabled;
         }
     }
 

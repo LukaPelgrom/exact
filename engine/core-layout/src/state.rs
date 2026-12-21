@@ -51,6 +51,7 @@ impl CoreLayoutDriver {
             tables_before,
             terminal_tables: _,
             native_button_sizing: _,
+            portable_symbols: _,
             dirty_buttons: _,
             unmounting: _, // Complete before any other call.
             columns: _,

@@ -450,6 +450,9 @@ pub trait LayoutDriver: core::any::Any {
     /// Opt-in native button caption sizing policy (`LLP 1258.003` D1). Off by default so
     /// hostless comparison tests and kernel previews keep exact `64×34 pt` geometry.
     fn set_native_button_sizing(&mut self, _enabled: bool) {}
+    /// Opt-in intrinsic square sizing for standalone `symbol:` images on path-drawing hosts
+    /// that resolve symbols directly from `font-size` without asynchronous host image-size probes.
+    fn set_portable_symbols(&mut self, _enabled: bool) {}
     #[cfg(any(exact_host_appkit, exact_button_metrics))]
     fn remeasure_text(&mut self) {}
     fn constrain_root(&mut self, id: SlotId, space: Constraints) -> Result<(), CoreFault>;

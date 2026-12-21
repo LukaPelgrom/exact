@@ -504,7 +504,15 @@ impl super::CoreLayoutDriver {
         text: &DriverText,
         markdown: bool,
     ) -> Rc<dyn MeasureLeaf> {
-        let natural = self.intrinsic.get(&id).copied();
+        let font = font_size(kind, style).with_markdown(markdown);
+        let natural = self.intrinsic.get(&id).copied().or_else(|| {
+            if self.portable_symbols && kind == LayoutKind::Image && text.starts_with("symbol:") {
+                let pt = font.points().max(1.0);
+                Some((pt, pt))
+            } else {
+                None
+            }
+        });
         let reservation = self.reservations.get(&id).cloned();
         #[cfg(exact_select_control)]
         let reservation = self.option_labels(id, kind).or(reservation);
@@ -517,7 +525,6 @@ impl super::CoreLayoutDriver {
         } else {
             text.clone()
         };
-        let font = font_size(kind, style).with_markdown(markdown);
         let (measured_kind, text, reservation) =
             if kind == LayoutKind::TextArea && style.content_sized_field() {
                 let value = if text.is_empty() {

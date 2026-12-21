@@ -363,3 +363,80 @@ fn a_small_view_box_still_draws_a_triangle() {
         "exact-vec:0,0,0.0004,0.0004,1:M0.0002,0;L0.0004,0.0004;L0,0.0004;Z;"
     );
 }
+
+#[cfg(exact_dynamic_colours)]
+#[test]
+fn portable_symbols_lay_out_to_font_size_without_explicit_dimensions() {
+    let plan = contract::compile(
+        r##"
+component App:
+  view:
+    column width="100%" height="100%":
+      row width=44 height=44 display="flex" align-items="center" justify-content="center":
+        image "symbol:checkmark" font-size=17 color="light-dark(#111111, #eeeeee)" testId="auto-check"
+      row width=44 height=44 display="flex" align-items="center" justify-content="center":
+        image "symbol:add" font-size=22 color="CanvasText" testId="auto-add"
+      row width=44 height=44 display="flex" align-items="center" justify-content="center":
+        image "symbol:search" width=28 height=28 font-size=17 testId="explicit-search"
+"##,
+    )
+    .unwrap();
+    let encoded = plan.encode();
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut session =
+        Session::boot(&encoded, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let light_delta = session
+        .take_and_acknowledge_delta()
+        .expect("light delta")
+        .to_vec();
+    let mut found = std::collections::HashMap::new();
+    for id in session.snapshot().all_reading_order() {
+        if let Some((_, src)) = session.snapshot().row::<ImageSource>(id) {
+            if let Some(item) = session.snapshot().item(id) {
+                found.insert(src.clone(), (item.node.width, item.node.height));
+            }
+        }
+    }
+    assert_eq!(found.get("checkmark"), Some(&(17.0, 17.0)));
+    assert_eq!(found.get("add"), Some(&(22.0, 22.0)));
+    assert_eq!(found.get("search"), Some(&(28.0, 28.0)));
+
+    let light_images = decode_images_from_delta(&light_delta);
+    assert_eq!(light_images.len(), 3);
+    assert!(light_images.iter().all(|img| img.url.starts_with("exact-vec:")));
+    assert_eq!(light_images[0].tint_argb, 0xFF11_1111);
+
+    assert!(session.set_dark(true));
+    let dark_delta = session
+        .take_and_acknowledge_delta()
+        .expect("dark delta")
+        .to_vec();
+    let dark_images = decode_images_from_delta(&dark_delta);
+    assert_eq!(dark_images[0].tint_argb, 0xFFee_eeee);
+
+    // Default (non-portable) CoreEngine keeps 0x0 until the host supplies image_sizes.
+    let host = HostInputs {
+        viewport,
+        platform: Box::new(FixedStyled),
+        column: StyleColumn::Web,
+    };
+    let mut non_portable = CoreEngine::new(plan, 2, host).unwrap();
+    non_portable.open("/").unwrap();
+    let rev = non_portable.take_revision().unwrap().unwrap();
+    let mut snap = Snapshot::default();
+    snap.apply(&rev).unwrap();
+    let auto_check = rev
+        .images
+        .iter()
+        .find(|img| {
+            snap.row::<ImageSource>(img.node)
+                .is_some_and(|(_, s)| s == "checkmark")
+        })
+        .expect("checkmark image");
+    let item = snap.item(auto_check.node).unwrap();
+    assert_eq!((item.node.width, item.node.height), (0.0, 0.0));
+}

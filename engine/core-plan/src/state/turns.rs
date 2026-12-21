@@ -55,6 +55,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
     pub fn set_native_button_sizing(&mut self, enabled: bool) {
         self.core.set_native_button_sizing(enabled);
     }
+    /// Opt-in font-size intrinsic sizing for standalone `symbol:` images on path-drawing hosts.
+    pub fn set_portable_symbols(&mut self, enabled: bool) {
+        self.core.set_portable_symbols(enabled);
+    }
     /// Bump the layout driver's environment revision (Dynamic Type, Bold Text,
     /// locale, or registered fonts changed) so cached text runs re-shape.
     pub fn set_layout_env_revision(&mut self, rev: u64) {

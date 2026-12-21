@@ -182,6 +182,8 @@ pub struct CoreLayoutDriver {
     terminal_tables: bool,
     /// Opt-in native button caption sizing policy (`LLP 1258.003` D1).
     native_button_sizing: bool,
+    /// Opt-in font-size intrinsic square sizing for standalone `symbol:` images.
+    portable_symbols: bool,
     /// Button owners whose caption subtree or style changed and need one coalesced leaf rebuild
     /// inside `flush_at` after `TextSource` is installed.
     dirty_buttons: BTreeSet<SlotId>,
@@ -473,6 +475,7 @@ impl CoreLayoutDriver {
             tables_before: None,
             terminal_tables: false,
             native_button_sizing: false,
+            portable_symbols: false,
             dirty_buttons: BTreeSet::new(),
             unmounting: None,
             columns: None,
@@ -1141,13 +1144,31 @@ impl LayoutDriver for CoreLayoutDriver {
         let Some(meta) = self.nodes.find(&slot_key(id)) else {
             return Ok(false);
         };
-        if !meta.is_caption || meta.kind != LayoutKind::Image || &*meta.text == source {
+        if meta.kind != LayoutKind::Image || &*meta.text == source {
             return Ok(false);
         }
+        if meta.is_caption {
+            self.save_meta(id);
+            self.nodes.find_mut(&slot_key(id)).unwrap().text = DriverText::from_owned(source.into());
+            self.mark_button_dirty(id);
+            return Ok(true);
+        }
+        if !self.portable_symbols {
+            return Ok(false);
+        }
+        let was_symbol = meta.text.starts_with("symbol:");
+        let is_symbol = source.starts_with("symbol:");
+        if !was_symbol && !is_symbol {
+            return Ok(false);
+        }
+        let key = meta.key;
         self.save_meta(id);
         self.nodes.find_mut(&slot_key(id)).unwrap().text = DriverText::from_owned(source.into());
-        self.mark_button_dirty(id);
-        Ok(true)
+        if let Some(key) = key {
+            self.refresh_leaf(id, key);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn set_text(&mut self, id: SlotId, text: &str) -> Result<bool, CoreFault> {
@@ -1325,6 +1346,10 @@ impl LayoutDriver for CoreLayoutDriver {
 
     fn set_native_button_sizing(&mut self, enabled: bool) {
         self.native_button_sizing = enabled;
+    }
+
+    fn set_portable_symbols(&mut self, enabled: bool) {
+        self.portable_symbols = enabled;
     }
 
     fn constrain_root(&mut self, id: SlotId, space: Constraints) -> Result<(), CoreFault> {

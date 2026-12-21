@@ -269,6 +269,7 @@ pub(super) struct HostConfig {
     #[cfg(exact_switch_control)]
     pub(super) switch_size: Option<[i32; 2]>,
     pub(super) native_button_sizing: bool,
+    pub(super) portable_symbols: bool,
     pub(super) grouped_card_floor: Option<i32>,
     pub(super) border_grid: Option<exact_core::style_ir::BorderGrid>,
 }
@@ -294,6 +295,7 @@ impl HostConfig {
             #[cfg(exact_switch_control)]
             switch_size: None,
             native_button_sizing: false,
+            portable_symbols: false,
             grouped_card_floor: None,
             border_grid: None,
         }
@@ -312,6 +314,7 @@ impl HostConfig {
             #[cfg(exact_switch_control)]
             switch_size: self.switch_size,
             native_button_sizing: self.native_button_sizing,
+            portable_symbols: self.portable_symbols,
             grouped_card_floor: self.grouped_card_floor,
             border_grid: self.border_grid,
             ..host
@@ -364,6 +367,7 @@ impl HostConfig {
             inputs.switch_size = self.switch_size;
         }
         inputs.native_button_sizing = self.native_button_sizing;
+        inputs.portable_symbols = self.portable_symbols;
         inputs.border_grid = self.border_grid;
         #[cfg(exact_tier2_text)]
         if let Some(hook) = self.tier2_driver.as_mut() {
